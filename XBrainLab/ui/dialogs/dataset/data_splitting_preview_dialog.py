@@ -70,6 +70,30 @@ _PREVIEW_FAILURE_MESSAGE = (
 _CHEVRON_DOWN_ICON = icon_path("chevron-down.svg")
 
 
+def reflow_split_controls(
+    layout: QBoxLayout | None,
+    controls: QWidget | None,
+    *,
+    narrow: bool,
+    wide_limit: int,
+) -> None:
+    """Both split steps start with a fixed side column and stack at compact widths."""
+    if layout is None or controls is None:
+        return
+    direction = (
+        QBoxLayout.Direction.TopToBottom if narrow else QBoxLayout.Direction.LeftToRight
+    )
+    if layout.direction() == direction:
+        return
+    layout.setDirection(direction)
+    controls.setMaximumWidth(QWIDGETSIZE_MAX if narrow else wide_limit)
+    controls.setSizePolicy(
+        QSizePolicy.Policy.Expanding if narrow else QSizePolicy.Policy.Fixed,
+        QSizePolicy.Policy.Maximum,
+    )
+    layout.invalidate()
+
+
 def split_control_defaults(
     saved: DatasetSplitSpecification | None,
 ) -> DatasetSplitSpecification | None:
@@ -117,6 +141,21 @@ def _preview_evidence_tooltip(row: DatasetSplitPreviewRow) -> str:
     )
 
 
+SPLIT_COMBO_ARROW_STYLE = f"""
+    QComboBox::drop-down {{
+        subcontrol-origin: padding;
+        subcontrol-position: top right;
+        border: none;
+        background: transparent;
+        width: 24px;
+    }}
+    QComboBox::down-arrow {{
+        image: url("{_CHEVRON_DOWN_ICON}");
+        width: 10px;
+        height: 10px;
+    }}
+"""
+
 _PREVIEW_DIALOG_STYLE = f"""
     QDialog {{
         background-color: {Theme.BACKGROUND_DARK};
@@ -162,18 +201,7 @@ _PREVIEW_DIALOG_STYLE = f"""
         padding: 5px 28px 5px 8px;
         min-height: 24px;
     }}
-    QComboBox::drop-down {{
-        subcontrol-origin: padding;
-        subcontrol-position: top right;
-        border: none;
-        background: transparent;
-        width: 24px;
-    }}
-    QComboBox::down-arrow {{
-        image: url("{_CHEVRON_DOWN_ICON}");
-        width: 10px;
-        height: 10px;
-    }}
+    {SPLIT_COMBO_ARROW_STYLE}
     QPushButton#PrimaryConfirmButton {{
         background-color: #0069a8;
         color: {Theme.TEXT_PRIMARY};
@@ -314,7 +342,7 @@ class DataSplittingPreviewDialog(BaseDialog):
         self._preview_rows: tuple[DatasetSplitPreviewRow, ...] = ()
         self._preview_receipt: DatasetSplitPreviewReceipt | None = None
         self._active_preview_request: tuple[int, str] | None = None
-        self._cancel_requested_generations: set[int] = set()
+        self._preview_cancel_requested = False
         self.preview_worker: threading.Thread | None = None
         self.preview_debounce_timer: QTimer | None = None
         self._preview_close_retry_pending = False
@@ -339,7 +367,7 @@ class DataSplittingPreviewDialog(BaseDialog):
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_table)
-        self.timer.start(500)
+        self.timer.setInterval(500)
 
         preview_debounce_timer = QTimer(self)
         self.preview_debounce_timer = preview_debounce_timer
@@ -580,29 +608,12 @@ class DataSplittingPreviewDialog(BaseDialog):
         QTimer.singleShot(0, self._fit_tree_columns_to_viewport)
 
     def _update_content_flow(self, width: int) -> None:
-        if self.content_layout is None or self.controls_column is None:
-            return
-        is_narrow = width <= _NARROW_FLOW_BREAKPOINT
-        direction = (
-            QBoxLayout.Direction.TopToBottom
-            if is_narrow
-            else QBoxLayout.Direction.LeftToRight
+        reflow_split_controls(
+            self.content_layout,
+            self.controls_column,
+            narrow=width <= _NARROW_FLOW_BREAKPOINT,
+            wide_limit=320,
         )
-        if self.content_layout.direction() != direction:
-            self.content_layout.setDirection(direction)
-        if is_narrow:
-            self.controls_column.setMaximumWidth(QWIDGETSIZE_MAX)
-            self.controls_column.setSizePolicy(
-                QSizePolicy.Policy.Expanding,
-                QSizePolicy.Policy.Maximum,
-            )
-        else:
-            self.controls_column.setMaximumWidth(320)
-            self.controls_column.setSizePolicy(
-                QSizePolicy.Policy.Fixed,
-                QSizePolicy.Policy.Maximum,
-            )
-        self.content_layout.invalidate()
 
     def _refit_to_current_content(self) -> None:
         """Fit the active responsive layout without drifting off screen."""
@@ -753,12 +764,9 @@ class DataSplittingPreviewDialog(BaseDialog):
             if self.preview_debounce_timer:
                 self.preview_debounce_timer.start(PREVIEW_DEBOUNCE_MS)
             return
-        if self.tree:
-            self.tree.clear()
-            item = QTreeWidgetItem(self.tree)
-            item.setSizeHint(0, QSize(0, 28))
-            item.setText(0, "Calculating")
-            self._resize_tree_to_rows()
+        if not self.timer.isActive():
+            self.timer.start()
+        self._set_tree_message("Calculating")
         self._set_preview_feedback("")
 
         self._preview_generation_id += 1
@@ -779,7 +787,7 @@ class DataSplittingPreviewDialog(BaseDialog):
             return
         with self._preview_state_lock:
             self._active_preview_request = (generation_id, request.request_id)
-            self._cancel_requested_generations.discard(generation_id)
+            self._preview_cancel_requested = False
         self._set_preview_state(
             generation_id,
             PREVIEW_STATUS_RUNNING,
@@ -801,6 +809,16 @@ class DataSplittingPreviewDialog(BaseDialog):
                 _public_split_failure(exc, fallback=_PREVIEW_FAILURE_MESSAGE),
             )
 
+    def _validated_publication(
+        self, request: DatasetSplitPreviewRequest
+    ) -> DatasetSplitPreviewPublication:
+        publication = self.preview_provider(request)
+        if not isinstance(publication, DatasetSplitPreviewPublication):
+            raise TypeError("Dataset split preview returned an invalid publication.")
+        if publication.request != request:
+            raise ValueError("Dataset split preview returned a mismatched request.")
+        return publication
+
     def _run_preview_generation(
         self,
         generation_id: int,
@@ -808,42 +826,24 @@ class DataSplittingPreviewDialog(BaseDialog):
     ) -> None:
         """Capture completion so the GUI never infers success from thread exit."""
         try:
-            publication = self.preview_provider(request)
-            publication = self._validated_preview_publication(publication, request)
+            publication = self._validated_publication(request)
         except KeyboardInterrupt:
             self._set_preview_state(generation_id, PREVIEW_STATUS_CANCELLED)
-            return
         except Exception as exc:
-            if not self._cancel_was_requested(generation_id):
-                if not isinstance(exc, PreconditionError):
-                    logger.exception("Data-splitting preview generation failed")
-                self._set_preview_state(
-                    generation_id,
-                    PREVIEW_STATUS_FAILED,
-                    _public_split_failure(exc, fallback=_PREVIEW_FAILURE_MESSAGE),
-                )
-                return
+            published = self._set_preview_state(
+                generation_id,
+                PREVIEW_STATUS_FAILED,
+                _public_split_failure(exc, fallback=_PREVIEW_FAILURE_MESSAGE),
+            )
+            if published and not isinstance(exc, PreconditionError):
+                logger.exception("Data-splitting preview generation failed")
         else:
-            if not self._cancel_was_requested(generation_id):
-                self._set_preview_state(
-                    generation_id,
-                    PREVIEW_STATUS_SUCCEEDED,
-                    rows=publication.rows,
-                    receipt=publication.receipt,
-                )
-                return
-        self._set_preview_state(generation_id, PREVIEW_STATUS_CANCELLED)
-
-    @staticmethod
-    def _validated_preview_publication(
-        publication: Any,
-        request: DatasetSplitPreviewRequest,
-    ) -> DatasetSplitPreviewPublication:
-        if not isinstance(publication, DatasetSplitPreviewPublication):
-            raise TypeError("Dataset split preview returned an invalid publication.")
-        if publication.request != request:
-            raise ValueError("Dataset split preview returned a mismatched request.")
-        return publication
+            self._set_preview_state(
+                generation_id,
+                PREVIEW_STATUS_SUCCEEDED,
+                rows=publication.rows,
+                receipt=publication.receipt,
+            )
 
     def _set_preview_state(
         self,
@@ -853,22 +853,30 @@ class DataSplittingPreviewDialog(BaseDialog):
         *,
         rows: tuple[DatasetSplitPreviewRow, ...] = (),
         receipt: DatasetSplitPreviewReceipt | None = None,
-    ) -> None:
-        """Publish one generation result without letting stale workers overwrite it."""
+    ) -> bool:
+        """Resolve cancellation and publication in one critical section."""
         with self._preview_state_lock:
-            # A retired worker releases only its own request. Its rows, errors
-            # and receipt can never replace the current generation.
-            if status != PREVIEW_STATUS_RUNNING:
-                active = self._active_preview_request
-                if active is not None and active[0] == generation_id:
-                    self._active_preview_request = None
-                self._cancel_requested_generations.discard(generation_id)
+            active = self._active_preview_request
+            if (
+                status != PREVIEW_STATUS_RUNNING
+                and active
+                and active[0] == generation_id
+            ):
+                self._active_preview_request = None
+                if self._preview_cancel_requested:
+                    status, error, rows, receipt = (
+                        PREVIEW_STATUS_CANCELLED,
+                        "",
+                        (),
+                        None,
+                    )
             if generation_id != self._preview_generation_id:
-                return
+                return False
             self._preview_status = status
             self._preview_error = error
             self._preview_rows = tuple(rows)
             self._preview_receipt = receipt
+            return status != PREVIEW_STATUS_CANCELLED
 
     def _preview_state(
         self,
@@ -877,10 +885,6 @@ class DataSplittingPreviewDialog(BaseDialog):
         with self._preview_state_lock:
             return self._preview_status, self._preview_error, self._preview_rows
 
-    def _cancel_was_requested(self, generation_id: int) -> bool:
-        with self._preview_state_lock:
-            return generation_id in self._cancel_requested_generations
-
     def update_table(self):
         """Render detached preview rows without touching Dataset objects."""
         tree = self.tree
@@ -888,6 +892,11 @@ class DataSplittingPreviewDialog(BaseDialog):
             return
 
         status, error, rows = self._preview_state()
+        if status == PREVIEW_STATUS_RUNNING:
+            return
+        # All edits invalidate the receipt synchronously through schedule_preview.
+        # Nothing else can add rows to a completed publication.
+        self.timer.stop()
         if status == PREVIEW_STATUS_IDLE:
             self._set_tree_message("Updating preview")
             self._set_preview_feedback("")
@@ -920,8 +929,6 @@ class DataSplittingPreviewDialog(BaseDialog):
                 self._append_preview_row(tree, rows[i])
             self._clear_tree_current_item()
             self._resize_tree_to_rows()
-            if status != PREVIEW_STATUS_SUCCEEDED:
-                return
             if current_count < len(rows):
                 self._schedule_content_refit()
             confirm = self.btn_confirm
@@ -1178,8 +1185,8 @@ class DataSplittingPreviewDialog(BaseDialog):
         with self._preview_state_lock:
             active = self._active_preview_request
             if active is not None:
-                generation_id, request_id = active
-                self._cancel_requested_generations.add(generation_id)
+                _, request_id = active
+                self._preview_cancel_requested = True
             else:
                 request_id = None
         if request_id is not None:

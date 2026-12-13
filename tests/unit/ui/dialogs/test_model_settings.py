@@ -367,6 +367,16 @@ class TestAssistantRestartSettings:
             assert left.geometry().right() < right.geometry().left()
 
 
+def _inspect_missing_model(dialog, **details):
+    dialog.check_local_model_status()
+    dialog.download_lifecycle.complete_inspection(
+        installed=False,
+        runtime_ready=False,
+        runtime_message="Local runtime unavailable. Model cache not found.",
+        **details,
+    )
+
+
 class TestModelSettingsInit:
     def test_creates_dialog(self, dialog):
         assert dialog.windowTitle() == "Assistant Settings"
@@ -629,12 +639,7 @@ class TestModelSettingsInit:
     ):
         dialog.show()
         dialog.resize(520, 560)
-        dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=False,
-            runtime_ready=False,
-            runtime_message="Local runtime unavailable. Model cache not found.",
-        )
+        _inspect_missing_model(dialog)
 
         dialog._start_download()
         dialog.on_download_progress(
@@ -724,12 +729,7 @@ class TestModelSettingsInit:
 
 class TestLocalModelSection:
     def test_check_local_model_status_not_downloaded(self, dialog):
-        dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=False,
-            runtime_ready=False,
-            runtime_message="Local runtime unavailable. Model cache not found.",
-        )
+        _inspect_missing_model(dialog)
 
         assert dialog.local_status_label.text() == "Not installed"
         assert dialog.local_action_btn.text() == "Install Model"
@@ -758,11 +758,8 @@ class TestLocalModelSection:
 
     def test_status_summary_never_exposes_the_local_cache_path(self, dialog):
         sensitive_cache = dialog.config.cache_dir
-        dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=False,
-            runtime_ready=False,
-            runtime_message="Local runtime unavailable. Model cache not found.",
+        _inspect_missing_model(
+            dialog,
             current_cache_bytes=3_000_000_000,
             projected_cache_bytes=10_000_000_000,
         )
@@ -790,12 +787,7 @@ class TestLocalModelSection:
         qtbot,
     ):
         dialog.show()
-        dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=False,
-            runtime_ready=False,
-            runtime_message="Local runtime unavailable. Model cache not found.",
-        )
+        _inspect_missing_model(dialog)
 
         assert not dialog.local_runtime_label.isVisibleTo(dialog)
         assert not dialog.check_runtime_btn.isVisibleTo(dialog)
@@ -808,11 +800,8 @@ class TestLocalModelSection:
 
     def test_start_download(self, dialog):
         dialog.is_downloading = False
-        dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=False,
-            runtime_ready=False,
-            runtime_message="Local runtime unavailable. Model cache not found.",
+        _inspect_missing_model(
+            dialog,
             preflight_ok=True,
             preflight_message="Download allowed",
         )
@@ -845,12 +834,7 @@ class TestLocalModelSection:
 
     def test_start_failure_is_not_misreported_as_an_active_download(self, dialog):
         dialog.is_downloading = False
-        dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=False,
-            runtime_ready=False,
-            runtime_message="Local runtime unavailable. Model cache not found.",
-        )
+        _inspect_missing_model(dialog)
         with patch.object(
             dialog.download_lifecycle,
             "start_download",
@@ -865,11 +849,8 @@ class TestLocalModelSection:
 
     def test_start_download_blocks_failed_preflight(self, dialog):
         dialog.is_downloading = False
-        dialog.check_local_model_status()
-        dialog.download_lifecycle.complete_inspection(
-            installed=False,
-            runtime_ready=False,
-            runtime_message="Local runtime unavailable. Model cache not found.",
+        _inspect_missing_model(
+            dialog,
             preflight_ok=False,
             preflight_message="cache too large",
             current_cache_bytes=15_000_000_000,

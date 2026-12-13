@@ -1,6 +1,7 @@
 """User-visible Python preview and file export behavior."""
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from PyQt6.QtCore import Qt
@@ -127,7 +128,28 @@ def test_open_local_source_and_switch_back_without_running_it(
 
     newer = tmp_path / "new.py"
     newer.write_text("answer = '雪'\n", encoding="utf-8-sig")
-    _pick_file(dialog, monkeypatch, newer)
+    from XBrainLab.ui.dialogs import python_script_dialog as scripts
+
+    # Replace an edited file before its deferred highlight can run.
+    dialog.preview.insertPlainText("# edited\n")
+    assert "*" in dialog.windowTitle()
+    with (
+        patch.object(scripts, "ask_confirmation", return_value=True) as discard,
+        patch.object(
+            scripts, "highlight_python_source", wraps=scripts.highlight_python_source
+        ) as highlight,
+    ):
+        _pick_file(dialog, monkeypatch, newer)
+        discard.assert_called_once()
+        assert dialog.preview.extraSelections()
+        qtbot.wait(210)
+        highlight.assert_called_once_with(dialog.preview)
+    assert not dialog.preview.document().isModified()
+    assert "*" not in dialog.windowTitle()
+    dialog.preview.insertPlainText("# next\n")
+    assert "*" in dialog.windowTitle()
+    dialog.preview.undo()
+    assert "*" not in dialog.windowTitle()
     assert dialog.source_tabs.count() == 2
     assert newer.name in dialog.windowTitle()
     assert dialog.preview.toPlainText() == "answer = '雪'\n"

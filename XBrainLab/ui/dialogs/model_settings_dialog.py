@@ -341,7 +341,6 @@ class ModelSettingsDialog(BaseDialog):
         )
         self._pending_inspection_request_id: int | None = None
         self._current_local_model_state: ModelStatusInspectionResult | None = None
-        self._updating_response_presets = False
         self._subscriptions: list[QMetaObject.Connection] = []
         self._assistant_runtime_snapshot: AssistantRuntimeSnapshot | None = None
 
@@ -596,13 +595,10 @@ class ModelSettingsDialog(BaseDialog):
         exact_form.setFormAlignment(Qt.AlignmentFlag.AlignLeft)
 
         self.temperature_spin = QDoubleSpinBox()
-        self.temperature_spin.setObjectName("AssistantExactValue")
         self.temperature_spin.setRange(0.0, 2.0)
         self.temperature_spin.setSingleStep(0.1)
         self.temperature_spin.setDecimals(2)
         self.temperature_spin.setValue(self.config.temperature)
-        self.temperature_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.temperature_spin.setFixedWidth(160)
         self.temperature_spin.setToolTip(
             "Controls variety in explanatory answers. Workflow actions always "
             "use deterministic decoding."
@@ -610,28 +606,26 @@ class ModelSettingsDialog(BaseDialog):
         exact_form.addRow("Temperature", self.temperature_spin)
 
         self.top_p_spin = QDoubleSpinBox()
-        self.top_p_spin.setObjectName("AssistantExactValue")
         self.top_p_spin.setRange(0.0, 1.0)
         self.top_p_spin.setSingleStep(0.05)
         self.top_p_spin.setDecimals(2)
         self.top_p_spin.setValue(self.config.top_p)
-        self.top_p_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.top_p_spin.setFixedWidth(160)
         self.top_p_spin.setToolTip("Nucleus sampling cutoff for explanatory answers.")
         exact_form.addRow("Top-p", self.top_p_spin)
 
         self.max_tokens_spin = QSpinBox()
-        self.max_tokens_spin.setObjectName("AssistantExactValue")
         self.max_tokens_spin.setRange(64, 8192)
         self.max_tokens_spin.setSingleStep(64)
         self.max_tokens_spin.setValue(self.config.max_new_tokens)
-        self.max_tokens_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.max_tokens_spin.setFixedWidth(160)
         self.max_tokens_spin.setToolTip(
             "Maximum length of explanatory answers. Workflow actions use a "
             "separate safety limit."
         )
         exact_form.addRow("Maximum tokens", self.max_tokens_spin)
+        for spin in (self.temperature_spin, self.top_p_spin, self.max_tokens_spin):
+            spin.setObjectName("AssistantExactValue")
+            spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            spin.setFixedWidth(160)
         advanced_layout.addLayout(exact_form)
 
         self.assistant_group_label = self._section_label("Assistant")
@@ -736,33 +730,20 @@ class ModelSettingsDialog(BaseDialog):
         values = _RESPONSE_STYLE_PRESETS.get(key)
         if values is None:
             return
-        self._updating_response_presets = True
-        try:
-            with (
-                QSignalBlocker(self.temperature_spin),
-                QSignalBlocker(self.top_p_spin),
-            ):
-                self.temperature_spin.setValue(values[0])
-                self.top_p_spin.setValue(values[1])
-        finally:
-            self._updating_response_presets = False
+        with QSignalBlocker(self.temperature_spin), QSignalBlocker(self.top_p_spin):
+            self.temperature_spin.setValue(values[0])
+            self.top_p_spin.setValue(values[1])
         self._sync_response_presets_from_exact_values()
 
     def _apply_response_length_preset(self, key: str) -> None:
         value = _RESPONSE_LENGTH_PRESETS.get(key)
         if value is None:
             return
-        self._updating_response_presets = True
-        try:
-            with QSignalBlocker(self.max_tokens_spin):
-                self.max_tokens_spin.setValue(value)
-        finally:
-            self._updating_response_presets = False
+        with QSignalBlocker(self.max_tokens_spin):
+            self.max_tokens_spin.setValue(value)
         self._sync_response_presets_from_exact_values()
 
     def _sync_response_presets_from_exact_values(self, *_args) -> None:
-        if self._updating_response_presets:
-            return
         style_key = next(
             (
                 key
@@ -895,13 +876,6 @@ class ModelSettingsDialog(BaseDialog):
         """Render a coherent model state without re-querying the filesystem."""
         self._current_local_model_state = state
         self.local_downloaded = state.installed
-        if not state.installed:
-            self.local_status_label.setText("Not installed")
-            self._set_status_text_color(
-                self.local_status_label,
-                Theme.TEXT_SECONDARY,
-            )
-            self._set_model_status_tone("neutral")
         self._render_local_model_action(state)
 
         if state.installed:
@@ -916,45 +890,24 @@ class ModelSettingsDialog(BaseDialog):
             )
 
         if state.runtime_ready:
-            self.local_status_label.setText("Ready")
-            self._set_status_text_color(self.local_status_label, Theme.LOG_INFO)
-            self._set_model_status_tone("ready")
+            status, color, tone = "Ready", Theme.LOG_INFO, "ready"
             detail = state.runtime_message.removeprefix("Local runtime ready.").strip()
-            if not detail:
-                self.local_runtime_label.setText("Environment check: Ready")
-                self._set_status_text_color(
-                    self.local_runtime_label,
-                    Theme.LOG_INFO,
-                )
-            else:
-                self.local_runtime_label.setText(
-                    f"Environment check: Ready with notes — {detail}"
-                )
-                self._set_status_text_color(
-                    self.local_runtime_label,
-                    Theme.LOG_WARNING,
-                )
-            return
-
-        if state.installed:
-            self.local_status_label.setText("Runtime unavailable")
-            self._set_status_text_color(self.local_status_label, Theme.LOG_ERROR)
-            self._set_model_status_tone("error")
-        detail = state.runtime_message.removeprefix("Local runtime unavailable. ")
-        self.local_runtime_label.setText(f"Environment check: Not ready — {detail}")
-        if "Missing optional packages" in state.runtime_message:
-            self._set_status_text_color(
-                self.local_runtime_label,
-                Theme.LOG_ERROR,
-            )
-            self._set_model_status_tone("error")
+            runtime = f"Ready with notes — {detail}" if detail else "Ready"
+            runtime_color = Theme.LOG_WARNING if detail else Theme.LOG_INFO
         else:
-            self._set_status_text_color(
-                self.local_runtime_label,
-                Theme.LOG_WARNING,
-            )
-            if not state.installed:
-                self._set_model_status_tone("neutral")
+            missing = "Missing optional packages" in state.runtime_message
+            status = "Runtime unavailable" if state.installed else "Not installed"
+            color = Theme.LOG_ERROR if state.installed else Theme.TEXT_SECONDARY
+            tone = "error" if state.installed or missing else "neutral"
+            detail = state.runtime_message.removeprefix("Local runtime unavailable. ")
+            runtime = f"Not ready — {detail}"
+            runtime_color = Theme.LOG_ERROR if missing else Theme.LOG_WARNING
+
+        self.local_status_label.setText(status)
+        self._set_status_text_color(self.local_status_label, color)
+        self._set_model_status_tone(tone)
+        self.local_runtime_label.setText(f"Environment check: {runtime}")
+        self._set_status_text_color(self.local_runtime_label, runtime_color)
 
     def _render_local_model_action(
         self,
@@ -1051,9 +1004,14 @@ class ModelSettingsDialog(BaseDialog):
             if index >= 0:
                 self.local_model_combo.setCurrentIndex(index)
         self._update_model_migration_notice()
-        self.temperature_spin.setValue(self.config.temperature)
-        self.top_p_spin.setValue(self.config.top_p)
-        self.max_tokens_spin.setValue(self.config.max_new_tokens)
+        with (
+            QSignalBlocker(self.temperature_spin),
+            QSignalBlocker(self.top_p_spin),
+            QSignalBlocker(self.max_tokens_spin),
+        ):
+            self.temperature_spin.setValue(self.config.temperature)
+            self.top_p_spin.setValue(self.config.top_p)
+            self.max_tokens_spin.setValue(self.config.max_new_tokens)
         self._sync_response_presets_from_exact_values()
 
     def _update_model_migration_notice(self) -> None:

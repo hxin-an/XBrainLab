@@ -500,17 +500,18 @@ def test_update_sidebar_reads_one_atomic_capability_publication(qtbot):
     assert runtime.publication_reads == 1
 
 
-def test_update_sidebar_refuses_real_study_no_capability_lock_data_fallback(qtbot):
-    from types import SimpleNamespace
-
-    panel_mock = MagicMock()
-    panel_mock.action_handler = MagicMock()
-    panel_mock.action_handler._data_interpretation.is_busy = False
-    panel_mock.main_window = QWidget()
-    panel_mock.main_window.study = Study()
-
-    widget = DatasetSidebar(panel_mock, parent=None)
+def _study_sidebar(qtbot, study):
+    panel = MagicMock()
+    panel.action_handler._data_interpretation.is_busy = False
+    panel.main_window = QWidget()
+    panel.main_window.study = study
+    widget = DatasetSidebar(panel, parent=None)
     qtbot.addWidget(widget)
+    return widget
+
+
+def test_update_sidebar_refuses_real_study_no_capability_lock_data_fallback(qtbot):
+    widget = _study_sidebar(qtbot, Study())
 
     def execute_for(_, command, refresh=True):
         if isinstance(command, QueryStateCommand):
@@ -536,48 +537,19 @@ def test_update_sidebar_refuses_real_study_no_capability_lock_data_fallback(qtbo
     assert "unavailable" in widget.import_btn.toolTip()
 
 
-def test_update_sidebar_missing_publication_fails_closed(
-    qtbot,
-):
-    panel = MagicMock()
-    panel.action_handler = MagicMock()
-    panel.action_handler._data_interpretation.is_busy = False
-    panel.main_window = QWidget()
-    panel.main_window.study = Study()
-    widget = DatasetSidebar(panel, parent=None)
-    qtbot.addWidget(widget)
-
-    with patch(
-        "XBrainLab.ui.panels.dataset.sidebar.get_application_view_publication",
-        return_value=None,
-    ):
+@pytest.mark.parametrize("deferred_startup", [True, False])
+def test_update_sidebar_missing_publication_fails_closed(qtbot, deferred_startup):
+    widget = _study_sidebar(qtbot, Study())
+    unavailable = (
+        patch.object(widget, "_uses_startup_bootstrap_state", return_value=True)
+        if deferred_startup
+        else patch(
+            "XBrainLab.ui.panels.dataset.sidebar.get_application_view_publication",
+            return_value=None,
+        )
+    )
+    with unavailable:
         widget.update_sidebar()
-    expected = {
-        widget.import_btn: "Data interpretation availability is unavailable right now.",
-        widget.reload_recipe_btn: (
-            "Recipe reload availability is unavailable right now."
-        ),
-        widget.chan_select_btn: (
-            "Channel selection availability is unavailable right now."
-        ),
-    }
-    for button, tooltip in expected.items():
-        assert button.isEnabled() is False
-        assert button.toolTip() == tooltip
-
-
-def test_deferred_startup_real_study_missing_publication_fails_closed(qtbot):
-    panel = MagicMock()
-    panel.action_handler = MagicMock()
-    panel.action_handler._data_interpretation.is_busy = False
-    panel.main_window = QWidget()
-    panel.main_window.study = Study()
-    widget = DatasetSidebar(panel, parent=None)
-    qtbot.addWidget(widget)
-
-    with patch.object(widget, "_uses_startup_bootstrap_state", return_value=True):
-        widget.update_sidebar()
-
     expected = {
         widget.import_btn: "Data interpretation availability is unavailable right now.",
         widget.reload_recipe_btn: (
@@ -593,15 +565,7 @@ def test_deferred_startup_real_study_missing_publication_fails_closed(qtbot):
 
 
 def test_open_channel_selection_refuses_real_study_preflight_fallback(qtbot):
-    panel_mock = MagicMock()
-    panel_mock.action_handler = MagicMock()
-    panel_mock.action_handler._data_interpretation.is_busy = False
-    panel_mock.main_window = QWidget()
-    panel_mock.main_window.study = Study()
-
-    widget = DatasetSidebar(panel_mock, parent=None)
-    qtbot.addWidget(widget)
-
+    widget = _study_sidebar(qtbot, Study())
     warning_calls = []
     with (
         patch(
@@ -632,22 +596,13 @@ def reviewed_channels(qtbot):
     raw = MagicMock()
     raw.get_filename.return_value = "sub-01_task-mi_raw.fif"
     study.data_manager.loaded_data_list = [raw]
-    panel = MagicMock()
-    panel.action_handler = MagicMock()
-    panel.action_handler._data_interpretation.is_busy = False
-    panel.main_window = QWidget()
-    panel.main_window.study = study
-    widget = DatasetSidebar(panel, parent=None)
-    qtbot.addWidget(widget)
+    widget = _study_sidebar(qtbot, study)
     publication = get_application_service(study).get_view_publication()
     return widget, raw, publication
 
 
-def test_channel_selection_binds_reviewed_publication_without_false_warning(
-    reviewed_channels,
-):
+def _select_reviewed_channels(reviewed_channels, result):
     widget, raw, publication = reviewed_channels
-    success_result = MagicMock(failed=False)
 
     def execute(_context, command, **kwargs):
         if isinstance(command, QueryStateCommand):
@@ -663,7 +618,7 @@ def test_channel_selection_binds_reviewed_publication_without_false_warning(
         assert boundary.publication_generation == publication.generation
         assert boundary.publication_revision == publication.revision
         assert boundary.state == publication.state
-        return success_result
+        return result
 
     with (
         patch(
@@ -681,8 +636,18 @@ def test_channel_selection_binds_reviewed_publication_without_false_warning(
         dialog.return_value.get_result.return_value = ["C3", "C4"]
         widget.open_channel_selection()
 
-    warning.assert_not_called()
     critical.assert_not_called()
+    return warning, show_status
+
+
+def test_channel_selection_binds_reviewed_publication_without_false_warning(
+    reviewed_channels,
+):
+    widget, _, _ = reviewed_channels
+    warning, show_status = _select_reviewed_channels(
+        reviewed_channels, MagicMock(failed=False)
+    )
+    warning.assert_not_called()
     show_status.assert_called_once_with("Channel selection applied")
     widget.panel.update_panel.assert_not_called()
 
@@ -705,13 +670,7 @@ def test_channel_selection_uses_captured_channels_when_montage_settles(
         ),
     )
     study.set_loaded_data_list([raw], force_update=True)
-    panel = MagicMock()
-    panel.action_handler = MagicMock()
-    panel.action_handler._data_interpretation.is_busy = False
-    panel.main_window = QWidget()
-    panel.main_window.study = study
-    widget = DatasetSidebar(panel, parent=None)
-    qtbot.addWidget(widget)
+    widget = _study_sidebar(qtbot, study)
     service = get_application_service(study)
     montage_status = [
         MontagePreparationSnapshot.pending(
@@ -762,7 +721,7 @@ def test_channel_selection_uses_captured_channels_when_montage_settles(
 def test_channel_selection_warns_about_changed_review(
     reviewed_channels, stale_diagnostic, raw_change, warning_subject
 ):
-    widget, raw, publication = reviewed_channels
+    widget, _, publication = reviewed_channels
     state = publication.state
     if raw_change:
         state = replace(state, raw=replace(state.raw, **raw_change))
@@ -776,38 +735,12 @@ def test_channel_selection_warns_about_changed_review(
         diagnostics={stale_diagnostic: True},
     )
 
-    def execute(_context, command, **kwargs):
-        if isinstance(command, QueryStateCommand):
-            return MagicMock(
-                failed=False,
-                diagnostics={"loaded_data_list": [raw]},
-                runtime={},
-            )
-        assert isinstance(command, PreprocessCommand)
-        return stale_result
-
-    with (
-        patch(
-            "XBrainLab.ui.panels.dataset.sidebar.ChannelSelectionDialog",
-        ) as dialog,
-        patch(
-            "XBrainLab.ui.panels.dataset.sidebar.execute_application_command",
-            side_effect=execute,
-        ),
-        patch("XBrainLab.ui.panels.dataset.sidebar.show_warning") as warning,
-        patch("XBrainLab.ui.panels.dataset.sidebar.show_error") as critical,
-        patch.object(widget, "_show_status") as show_status,
-    ):
-        dialog.return_value.exec.return_value = True
-        dialog.return_value.get_result.return_value = ["C3", "C4"]
-        widget.open_channel_selection()
-
+    warning, show_status = _select_reviewed_channels(reviewed_channels, stale_result)
     warning.assert_called_once_with(
         widget,
         f"{warning_subject} Changed",
         f"Nothing was applied. Review the latest {warning_subject.lower()} and try again.",
     )
-    critical.assert_not_called()
     show_status.assert_not_called()
 
 

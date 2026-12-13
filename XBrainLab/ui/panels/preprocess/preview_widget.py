@@ -82,6 +82,10 @@ class PreviewWidget(QWidget):
         self.plot_tabs = QTabWidget()
         self.plot_tabs.setStyleSheet(Stylesheets.TAB_WIDGET_CLEAN)
 
+        self._event_pen = pg.mkPen(color=Theme.ACCENT_SUCCESS + "80", width=1)
+        self._excluded_pen = pg.mkPen(
+            color=Theme.ACCENT_ERROR, width=1, style=Qt.PenStyle.DashLine
+        )
         self.time_event_markers = []
         self.time_excluded_regions = []
         (
@@ -103,6 +107,10 @@ class PreviewWidget(QWidget):
             self.h_line_freq,
             self.label_freq,
         ) = self._add_plot("Frequency (PSD)", ("Power", "dB/Hz"), ("Frequency", "Hz"))
+        self._crosshairs = {
+            self.plot_time: (self.v_line_time, self.h_line_time, self.label_time),
+            self.plot_freq: (self.v_line_freq, self.h_line_freq, self.label_freq),
+        }
         self._connect_mouse_proxies()
         self.plot_time.installEventFilter(self)
         self.plot_freq.installEventFilter(self)
@@ -390,15 +398,9 @@ class PreviewWidget(QWidget):
         """Hide the matching crosshair before its plot receives a leave event."""
         if event is None:
             return False
-        if event.type() == QEvent.Type.Leave:
-            if watched is self.plot_time:
-                self.v_line_time.hide()
-                self.h_line_time.hide()
-                self.label_time.hide()
-            elif watched is self.plot_freq:
-                self.v_line_freq.hide()
-                self.h_line_freq.hide()
-                self.label_freq.hide()
+        if event.type() == QEvent.Type.Leave and isinstance(watched, pg.PlotWidget):
+            for item in self._crosshairs.get(watched, ()):
+                item.hide()
         return super().eventFilter(watched, event)
 
     def prepare_for_shutdown(self) -> None:
@@ -473,18 +475,14 @@ class PreviewWidget(QWidget):
         time_items: tuple[tuple[Any, bool], ...] = (
             (self.time_original_curve, False),
             (self.time_current_curve, False),
-            (self.v_line_time, True),
-            (self.h_line_time, True),
-            (self.label_time, True),
+            *((item, True) for item in self._crosshairs[self.plot_time]),
             *((marker, False) for marker in self.time_event_markers),
             *((region, False) for region in self.time_excluded_regions),
         )
         frequency_items: tuple[tuple[Any, bool], ...] = (
             (self.freq_original_curve, False),
             (self.freq_current_curve, False),
-            (self.v_line_freq, True),
-            (self.h_line_freq, True),
-            (self.label_freq, True),
+            *((item, True) for item in self._crosshairs[self.plot_freq]),
         )
         return (
             (self.plot_time, time_items),
@@ -580,29 +578,16 @@ class PreviewWidget(QWidget):
         self._schedule_plot_update()
 
     def _mouse_moved_time(self, evt):
-        self._update_crosshair(
-            evt[0],
-            self.plot_time,
-            self.time_current_curve,
-            self.v_line_time,
-            self.h_line_time,
-            self.label_time,
-        )
+        self._update_crosshair(evt[0], self.plot_time, self.time_current_curve)
 
     def _mouse_moved_freq(self, evt):
-        self._update_crosshair(
-            evt[0],
-            self.plot_freq,
-            self.freq_current_curve,
-            self.v_line_freq,
-            self.h_line_freq,
-            self.label_freq,
-        )
+        self._update_crosshair(evt[0], self.plot_freq, self.freq_current_curve)
 
-    def _update_crosshair(self, pos, plot, curve, v_line, h_line, label):
+    def _update_crosshair(self, pos, plot, curve):
         """Snap to the nearest current sample, falling back to mouse coordinates."""
         if self._native_plot_shutdown:
             return
+        v_line, h_line, label = self._crosshairs[plot]
         if not plot.sceneBoundingRect().contains(pos):
             for item in (v_line, h_line, label):
                 item.hide()
@@ -713,15 +698,9 @@ class PreviewWidget(QWidget):
             self.freq_current_curve,
         ):
             curve.setData([], [])
-        for item in (
-            self.v_line_time,
-            self.h_line_time,
-            self.label_time,
-            self.v_line_freq,
-            self.h_line_freq,
-            self.label_freq,
-        ):
-            item.hide()
+        for crosshair in self._crosshairs.values():
+            for item in crosshair:
+                item.hide()
         self.clear_time_event_markers()
 
     def clear_time_event_markers(self) -> None:
@@ -747,15 +726,7 @@ class PreviewWidget(QWidget):
             excluded = description.casefold().startswith("bad")
             tip = f"{description} ({duration:g} s)" if duration > 0 else description
             marker.setPos(onset)
-            marker.setPen(
-                pg.mkPen(
-                    color=Theme.ACCENT_ERROR
-                    if excluded
-                    else Theme.ACCENT_SUCCESS + "80",
-                    width=1,
-                    style=Qt.PenStyle.DashLine if excluded else Qt.PenStyle.SolidLine,
-                )
-            )
+            marker.setPen(self._excluded_pen if excluded else self._event_pen)
             marker.setToolTip(tip)
             marker.show()
             if excluded:
@@ -863,7 +834,7 @@ class PreviewWidget(QWidget):
                 pos=0,
                 angle=90,
                 movable=False,
-                pen=pg.mkPen(color=(Theme.ACCENT_SUCCESS + "80"), width=1),
+                pen=self._event_pen,
             )
             marker.setZValue(500)
             marker.hide()

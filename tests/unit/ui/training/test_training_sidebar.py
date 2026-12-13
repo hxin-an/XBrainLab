@@ -266,6 +266,41 @@ def test_training_resource_preview_is_single_flight_and_delivers_only_latest(
         assert coordinator.close(timeout=2.0)
 
 
+def test_failed_resource_preview_replacement_drops_completed_older_draft(
+    sidebar, qtbot
+):
+    coordinator = TrainingResourcePreviewCoordinator(
+        estimate=lambda request, _context: _resource_preview_result(request),
+        generation_is_current=lambda _generation: True,
+        registry=OwnedWorkRegistry(),
+    )
+    port = _ResourcePreviewPort(coordinator)
+    sidebar.panel._query_port = port
+    delivered = []
+    try:
+        assert sidebar._dispatch_training_resource_preview(
+            _resource_preview_request(1), delivered.append
+        )
+        with patch.object(
+            port, "begin_training_resource_preview", side_effect=RuntimeError
+        ):
+            assert not sidebar._dispatch_training_resource_preview(
+                _resource_preview_request(2), delivered.append
+            )
+        qtbot.waitUntil(lambda: bool(coordinator.background_work_snapshot()["idle"]))
+        assert not sidebar._training_resource_preview_timer.isActive()
+        # A timeout already queued before the failed submission must be harmless.
+        sidebar._poll_training_resource_preview()
+        assert delivered == []
+        assert sidebar._dispatch_training_resource_preview(
+            _resource_preview_request(3), delivered.append
+        )
+        qtbot.waitUntil(lambda: bool(delivered))
+        assert [result.request_generation for result in delivered] == [3]
+    finally:
+        assert coordinator.close(timeout=2.0)
+
+
 def test_panel_close_abandons_preview_without_waiting_or_late_delivery(qtbot):
     panel = QMainWindow()
     cast(Any, panel).main_window = None

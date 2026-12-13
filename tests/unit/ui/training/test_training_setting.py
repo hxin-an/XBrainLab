@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from copy import deepcopy
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -141,6 +142,45 @@ def _device_dialog(qtbot, **options):
         **options,
     )
     return dialog, recommendation_provider
+
+
+@contextmanager
+def _scaled_font(scale):
+    app = QApplication.instance()
+    assert isinstance(app, QApplication)
+    original_font = QFont(app.font())
+    scaled_font = QFont(original_font)
+    scaled_font.setPointSizeF(original_font.pointSizeF() * scale)
+    app.setFont(scaled_font)
+    try:
+        yield
+    finally:
+        app.setFont(original_font)
+
+
+def _visible_checkpoint_label(window, qtbot):
+    checkpoint_label = next(
+        label
+        for label in window.findChildren(QLabel)
+        if label.text() == "Checkpoint interval (training epochs)"
+    )
+
+    if (
+        checkpoint_label.fontMetrics().horizontalAdvance(checkpoint_label.text())
+        > checkpoint_label.width()
+    ):
+        assert checkpoint_label.wordWrap()
+        assert checkpoint_label.height() >= (
+            checkpoint_label.fontMetrics().lineSpacing() * 2
+        )
+    assert window.content_scroll is not None
+    window.content_scroll.ensureWidgetVisible(checkpoint_label)
+    qtbot.wait(0)
+    viewport = window.content_scroll.viewport()
+    bounds = QRect(checkpoint_label.mapTo(viewport, QPoint()), checkpoint_label.size())
+    assert viewport.rect().contains(bounds)
+    assert checkpoint_label.visibleRegion().contains(checkpoint_label.rect())
+    return checkpoint_label
 
 
 class TestTrainingSetting:
@@ -493,83 +533,22 @@ class TestTrainingSetting:
         qtbot,
         font_scale,
     ):
-        app = QApplication.instance()
-        assert isinstance(app, QApplication)
-        original_font = QFont(app.font())
-        scaled_font = QFont(original_font)
-        scaled_font.setPointSizeF(original_font.pointSizeF() * font_scale)
-        app.setFont(scaled_font)
-        try:
+        with _scaled_font(font_scale):
             window.adjustSize()
             window.show()
             qtbot.wait(0)
-            checkpoint_label = next(
-                label
-                for label in window.findChildren(QLabel)
-                if label.text() == "Checkpoint interval (training epochs)"
-            )
-
-            if (
-                checkpoint_label.fontMetrics().horizontalAdvance(
-                    checkpoint_label.text()
-                )
-                > checkpoint_label.width()
-            ):
-                assert checkpoint_label.wordWrap()
-                assert checkpoint_label.height() >= (
-                    checkpoint_label.fontMetrics().lineSpacing() * 2
-                )
-            assert window.content_scroll is not None
-            window.content_scroll.ensureWidgetVisible(checkpoint_label)
-            qtbot.wait(0)
-            viewport = window.content_scroll.viewport()
-            bounds = QRect(
-                checkpoint_label.mapTo(viewport, QPoint()), checkpoint_label.size()
-            )
-            assert viewport.rect().contains(bounds)
-            assert checkpoint_label.visibleRegion().contains(checkpoint_label.rect())
-        finally:
-            app.setFont(original_font)
+            _visible_checkpoint_label(window, qtbot)
 
     def test_training_setting_constructed_at_150_percent_keeps_labels_visible(
         self,
         qtbot,
     ):
-        app = QApplication.instance()
-        assert isinstance(app, QApplication)
-        original_font = QFont(app.font())
-        scaled_font = QFont(original_font)
-        scaled_font.setPointSizeF(original_font.pointSizeF() * 1.5)
-        app.setFont(scaled_font)
-        try:
+        with _scaled_font(1.5):
             dialog = _settings_dialog(qtbot)
             dialog.show()
             qtbot.wait(0)
 
-            checkpoint_label = next(
-                label
-                for label in dialog.findChildren(QLabel)
-                if label.text() == "Checkpoint interval (training epochs)"
-            )
-            if (
-                checkpoint_label.fontMetrics().horizontalAdvance(
-                    checkpoint_label.text()
-                )
-                > checkpoint_label.width()
-            ):
-                assert checkpoint_label.wordWrap()
-                assert checkpoint_label.height() >= (
-                    checkpoint_label.fontMetrics().lineSpacing() * 2
-                )
-            assert dialog.content_scroll is not None
-            dialog.content_scroll.ensureWidgetVisible(checkpoint_label)
-            qtbot.wait(0)
-            viewport = dialog.content_scroll.viewport()
-            bounds = QRect(
-                checkpoint_label.mapTo(viewport, QPoint()), checkpoint_label.size()
-            )
-            assert viewport.rect().contains(bounds)
-            assert checkpoint_label.visibleRegion().contains(checkpoint_label.rect())
+            checkpoint_label = _visible_checkpoint_label(dialog, qtbot)
             assert checkpoint_label.geometry().right() < (
                 dialog.checkpoint_entry.geometry().left()
             )
@@ -581,26 +560,18 @@ class TestTrainingSetting:
                 bounds = QRect(button.mapTo(viewport, QPoint(0, 0)), button.size())
                 assert viewport.rect().contains(bounds)
                 assert button.visibleRegion().contains(button.rect())
-        finally:
-            app.setFont(original_font)
 
     def test_training_setting_footer_stays_reachable_on_720p_at_150_percent(
         self,
         qtbot,
     ):
-        app = QApplication.instance()
-        assert isinstance(app, QApplication)
-        original_font = QFont(app.font())
-        scaled_font = QFont(original_font)
-        scaled_font.setPointSizeF(original_font.pointSizeF() * 1.5)
-        app.setFont(scaled_font)
         recommendation = _recommendation(
             "compact-training-dialog",
             epochs=20,
             batch_size=16,
             learning_rate=0.0005,
         )
-        try:
+        with _scaled_font(1.5):
             dialog = _settings_dialog(
                 qtbot,
                 recommendation=recommendation,
@@ -628,8 +599,6 @@ class TestTrainingSetting:
             )
             assert dialog.repeat_entry is not None
             assert dialog.repeat_entry.isVisibleTo(content_scroll.viewport())
-        finally:
-            app.setFont(original_font)
 
     def test_set_values_and_confirm(self, window):
         # Set simple values
@@ -1095,15 +1064,9 @@ class TestTrainingSetting:
         qtbot,
         font_scale,
     ):
-        app = QApplication.instance()
-        assert isinstance(app, QApplication)
-        original_font = QFont(app.font())
-        scaled_font = QFont(original_font)
-        scaled_font.setPointSizeF(original_font.pointSizeF() * font_scale)
-        app.setFont(scaled_font)
         dispatched = []
         request_template = _preview_request(27, batch_size=32)
-        try:
+        with _scaled_font(font_scale):
             dialog = _settings_dialog(
                 qtbot,
                 initial_option={"device": "cuda:0", "batch_size": 32},
@@ -1152,8 +1115,6 @@ class TestTrainingSetting:
                 )
             )
             assert viewport.rect().contains(note_rect) is False
-        finally:
-            app.setFont(original_font)
 
     def test_resource_preview_never_overwrites_manual_batch_or_stale_generation(
         self,

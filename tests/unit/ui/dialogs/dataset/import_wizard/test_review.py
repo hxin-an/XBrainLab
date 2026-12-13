@@ -176,56 +176,50 @@ def test_edited_draft_cannot_recheck_legacy_blocker_without_typed_actions(qtbot)
     )
 
 
-def test_review_resource_check_uses_contract_risk_language(qtbot):
+def test_review_refresh_replaces_stale_status_and_actions_without_duplicate_rows(qtbot):
     dialog = _make_dialog(
-        qtbot,
-        decision="safe",
-    )
-
-    expected = {
-        "safe": ("Safe", ""),
-        "warning": ("Warning", ""),
-        "blocking": ("Blocking", "Go to EEG Data"),
-        "unknown": ("Unknown", ""),
-    }
-    for risk_level, (status, action) in expected.items():
-        dialog.preview = {
-            "resource_preflight": {
-                "risk_level": risk_level,
-                "message": f"Backend resource status: {risk_level}",
-            }
-        }
-
-        row = dialog._resource_check_status_row()
-
-        assert row["status"] == status
-        assert row["summary"] == f"Backend resource status: {risk_level}"
-        assert row["action"] == action
-
-
-def test_import_review_refresh_detaches_previous_rows_before_rebuild(qtbot):
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_gdf_scan(),
-        validation_decision=_validation_decision("safe"),
+        qtbot, scan_result=_gdf_scan(), validation_decision=_validation_decision("safe")
     )
     dialog.resize(1040, 760)
     dialog.show()
     _show_step(dialog, "Review and Import")
     qtbot.wait(10)
 
-    previous_rows = [
-        widget
-        for widget in dialog.findChildren(QLabel)
-        if widget.objectName().startswith("DataImportReview")
-        and widget.isVisibleTo(dialog)
-    ]
-    assert previous_rows
+    def visible_labels():
+        return {
+            widget
+            for widget in dialog.findChildren(QLabel)
+            if widget.objectName().startswith("DataImportReview")
+            and widget.isVisibleTo(dialog)
+        }
 
-    dialog._refresh_review_import_summary()
-
-    assert all(widget.parent() is None for widget in previous_rows)
-    assert all(not widget.isVisibleTo(dialog) for widget in previous_rows)
+    previous = visible_labels()
+    assert previous
+    for risk, status, tone, action in (
+        ("safe", "Safe", "Ready", ""),
+        ("warning", "Warning", "NeedsReview", ""),
+        ("blocking", "Blocking", "Missing", "Go to EEG Data"),
+        ("unknown", "Unknown", "NeedsReview", ""),
+    ):
+        message = f"Backend resource status: {risk}"
+        dialog.preview = {
+            "resource_preflight": {"risk_level": risk, "message": message}
+        }
+        dialog._refresh_review_import_summary()
+        labels = visible_labels()
+        assert labels == previous
+        assert [
+            label.text()
+            for label in labels
+            if label.text().startswith("Backend resource status:")
+        ] == [message]
+        badge, button = dialog._review_controls["Resource check"]
+        assert badge in labels
+        assert badge.text() == status
+        assert badge.objectName() == f"DataImportReviewStatus{tone}"
+        assert button is not None
+        assert button.text() == action
+        assert button.isVisibleTo(dialog) is bool(action)
 
 
 def test_review_and_import_describes_a_load_only_recipe(qtbot):

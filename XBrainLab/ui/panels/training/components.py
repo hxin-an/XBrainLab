@@ -57,23 +57,7 @@ class MetricTab(QWidget):
         self.canvas: OwnedDrawFigureCanvas | None = canvas
         self.ax: Any = figure.add_subplot(111)
 
-        self.ax.set_title(f"{self.metric_name} vs Training Epoch")
-        self.ax.set_xlabel("Training epoch")
-
-        # Add Units
-        ylabel = self.metric_name
-        if "Accuracy" in self.metric_name:
-            ylabel += " (%)"
-        self.ax.set_ylabel(ylabel)
-
-        self.ax.grid(
-            True,
-            linestyle="--",
-            alpha=0.3,
-            color=Theme.TEXT_SECONDARY,
-        )  # Subtle grid
-        Theme.apply_matplotlib_dark_theme(figure, ax=self.ax)
-        self._fit_axes()
+        self._style_axes()
         layout.addWidget(canvas, stretch=1)
         canvas.hide()
 
@@ -96,91 +80,48 @@ class MetricTab(QWidget):
             return
         self.ax.clear()
 
-        # Plot Lines
-        train_points = [
-            (epoch_value, value)
-            for epoch_value, value in zip(self.epochs, self.train_vals, strict=False)
-            if value is not None
-        ]
-        val_points = [
-            (epoch_value, value)
-            for epoch_value, value in zip(self.epochs, self.val_vals, strict=False)
-            if value is not None
-        ]
-        test_points = self._right_aligned_points(self.test_vals)
-        if not train_points and not val_points and not test_points:
-            self._set_empty_state_visible(True)
+        # Final-only test scores belong to the last published training epochs.
+        test_epochs = self.epochs[-len(self.test_vals) :]
+        test_values = self.test_vals[-len(self.epochs) :]
+        for label, epochs, values, marker, size, style, color in (
+            ("Train", self.epochs, self.train_vals, "o", 4, "-", self.color),
+            ("Val", self.epochs, self.val_vals, "o", 4, "--", Theme.TEXT_SECONDARY),
+            ("Test", test_epochs, test_values, "D", 5, ":", Theme.ACCENT_PRIMARY),
+        ):
+            points = [
+                (epoch, value)
+                for epoch, value in zip(epochs, values, strict=False)
+                if value is not None
+            ]
+            if points:
+                xs, ys = zip(*points, strict=False)
+                self.ax.plot(
+                    xs,
+                    ys,
+                    marker=marker,
+                    markersize=size,
+                    linestyle=style,
+                    color=color,
+                    label=f"{label} {self.metric_name}",
+                )
+
+        self._set_empty_state_visible(not self.ax.lines)
+        if self.ax.lines:
+            self._style_axes(legend=True)
+            self._draw_canvas_now()
+
+    def _style_axes(self, *, legend: bool = False) -> None:
+        if self.fig is None:
             return
-
-        self._set_empty_state_visible(False)
-        if train_points:
-            xs, ys = zip(*train_points, strict=False)
-            self.ax.plot(
-                xs,
-                ys,
-                marker="o",
-                markersize=4,
-                linestyle="-",
-                color=self.color,
-                label=f"Train {self.metric_name}",
-            )
-        if val_points:
-            xs, ys = zip(*val_points, strict=False)
-            self.ax.plot(
-                xs,
-                ys,
-                marker="o",
-                markersize=4,
-                linestyle="--",
-                color=Theme.TEXT_SECONDARY,
-                label=f"Val {self.metric_name}",
-            )
-        if test_points:
-            xs, ys = zip(*test_points, strict=False)
-            self.ax.plot(
-                xs,
-                ys,
-                marker="D",
-                markersize=5,
-                linestyle=":",
-                color=Theme.ACCENT_PRIMARY,
-                label=f"Test {self.metric_name}",
-            )
-
         self.ax.set_title(f"{self.metric_name} vs Training Epoch")
         self.ax.set_xlabel("Training epoch")
-
-        # Add Units
-        ylabel = self.metric_name
-        if "Accuracy" in self.metric_name:
-            ylabel += " (%)"
-        self.ax.set_ylabel(ylabel)
-
+        suffix = " (%)" if "Accuracy" in self.metric_name else ""
+        self.ax.set_ylabel(self.metric_name + suffix)
         self.ax.grid(True, linestyle="--", alpha=0.3, color=Theme.TEXT_SECONDARY)
-
-        # Create Legend (Standard colors, will be themed)
-        if train_points or val_points or test_points:
+        if legend:
             self.ax.legend(facecolor=Theme.BACKGROUND_MID, edgecolor=Theme.TEXT_MUTED)
-
-        # Apply Theme (Handles styles for axes, ticks, spines, labels, and legend)
         Theme.apply_matplotlib_dark_theme(self.fig, ax=self.ax)
-        self._fit_axes()
-
-        self._draw_canvas_now()
-
-    def _right_aligned_points(self, values):
-        """Align final-only metric publications to the last training epochs."""
-        usable_values = list(values)[-len(self.epochs) :]
-        aligned_epochs = self.epochs[-len(usable_values) :] if usable_values else []
-        return [
-            (epoch_value, value)
-            for epoch_value, value in zip(
-                aligned_epochs,
-                usable_values,
-                strict=False,
-            )
-            if value is not None
-        ]
+        self.fig.subplots_adjust(left=0.14, right=0.95, top=0.88, bottom=0.16)
 
     def _set_empty_state_visible(self, visible: bool) -> None:
         self.empty_state_label.setVisible(visible)
@@ -195,42 +136,18 @@ class MetricTab(QWidget):
         with suppress(RuntimeError):
             canvas.draw()
 
-    def _fit_axes(self):
-        """Keep dark themed axis labels visible in compact panel captures."""
-        if self.fig is None:
-            return
-        self.fig.subplots_adjust(left=0.14, right=0.95, top=0.88, bottom=0.16)
-
     def clear(self, *, redraw: bool = True):
         """Clear the plot and reset accumulated data history."""
         if self.fig is None or self.canvas is None or self.ax is None:
             return
-        # Clear plot
         self.ax.clear()
-        self.ax.set_title(f"{self.metric_name} vs Training Epoch")
-        self.ax.set_xlabel("Training epoch")
-
-        # Add Units
-        ylabel = self.metric_name
-        if "Accuracy" in self.metric_name:
-            ylabel += " (%)"
-        self.ax.set_ylabel(ylabel)
-
-        self.ax.grid(True, linestyle="--", alpha=0.3, color=Theme.TEXT_SECONDARY)
-        Theme.apply_matplotlib_dark_theme(self.fig, ax=self.ax)
-        self._fit_axes()
+        self._style_axes()
         if redraw:
             self._draw_canvas_now()
-
-        # Clear history data
-        if hasattr(self, "epochs"):
-            self.epochs = []
-        if hasattr(self, "train_vals"):
-            self.train_vals = []
-        if hasattr(self, "val_vals"):
-            self.val_vals = []
-        if hasattr(self, "test_vals"):
-            self.test_vals = []
+        self.epochs = []
+        self.train_vals = []
+        self.val_vals = []
+        self.test_vals = []
         self._set_empty_state_visible(True)
 
     def _release_canvas(self) -> None:

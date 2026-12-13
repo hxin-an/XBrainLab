@@ -90,29 +90,35 @@ def _async_preview_provider(
     return provide
 
 
-def _make_dialog(qtbot, *, row_count: int):
+def _pending_dialog(qtbot, rows):
     release = threading.Event()
     dialog = DataSplittingPreviewDialog(
         None,
         "Data Splitting Step 2",
         config=_preview_config(),
         **dialog_context_kwargs(
-            preview_provider=_async_preview_provider(
-                _preview_rows(row_count),
-                release,
-            )
+            preview_provider=_async_preview_provider(rows, release)
         ),
     )
     qtbot.addWidget(dialog)
-    dialog.show()
-    qtbot.wait(10)
-    center_before = dialog.geometry().center()
+    return dialog, release
+
+
+def _complete_preview(qtbot, dialog, release):
     release.set()
     qtbot.waitUntil(
         lambda: dialog._preview_state()[0] == PREVIEW_STATUS_SUCCEEDED,
         timeout=3000,
     )
     dialog.update_table()
+
+
+def _make_dialog(qtbot, *, row_count: int):
+    dialog, release = _pending_dialog(qtbot, _preview_rows(row_count))
+    dialog.show()
+    qtbot.wait(10)
+    center_before = dialog.geometry().center()
+    _complete_preview(qtbot, dialog, release)
     qtbot.waitUntil(
         lambda: dialog.tree is not None
         and dialog.tree.topLevelItemCount() == row_count,
@@ -208,7 +214,6 @@ def test_more_than_fifty_rows_remains_complete_and_scrollable(qtbot):
 
 
 def test_each_preview_row_exposes_split_evidence_without_changing_count_columns(qtbot):
-    release = threading.Event()
     row = DatasetSplitPreviewRow(
         name="Fold_0",
         train_count=80,
@@ -226,22 +231,9 @@ def test_each_preview_row_exposes_split_evidence_without_changing_count_columns(
         validation_missing_class_names=(),
         saliency_source="validation",
     )
-    dialog = DataSplittingPreviewDialog(
-        None,
-        "Data Splitting Step 2",
-        config=_preview_config(),
-        **dialog_context_kwargs(
-            preview_provider=_async_preview_provider((row,), release)
-        ),
-    )
-    qtbot.addWidget(dialog)
+    dialog, release = _pending_dialog(qtbot, (row,))
     dialog.show()
-    release.set()
-    qtbot.waitUntil(
-        lambda: dialog._preview_state()[0] == PREVIEW_STATUS_SUCCEEDED,
-        timeout=3000,
-    )
-    dialog.update_table()
+    _complete_preview(qtbot, dialog, release)
 
     assert dialog.tree is not None
     item = dialog.tree.topLevelItem(0)
@@ -257,7 +249,6 @@ def test_each_preview_row_exposes_split_evidence_without_changing_count_columns(
 
 
 def test_disabled_validation_evidence_does_not_claim_missing_classes(qtbot):
-    release = threading.Event()
     row = DatasetSplitPreviewRow(
         name="Fold_0",
         train_count=80,
@@ -270,22 +261,9 @@ def test_disabled_validation_evidence_does_not_claim_missing_classes(qtbot):
         test_missing_class_names=(),
         saliency_source="test",
     )
-    dialog = DataSplittingPreviewDialog(
-        None,
-        "Data Splitting Step 2",
-        config=_preview_config(),
-        **dialog_context_kwargs(
-            preview_provider=_async_preview_provider((row,), release)
-        ),
-    )
-    qtbot.addWidget(dialog)
+    dialog, release = _pending_dialog(qtbot, (row,))
     dialog.show()
-    release.set()
-    qtbot.waitUntil(
-        lambda: dialog._preview_state()[0] == PREVIEW_STATUS_SUCCEEDED,
-        timeout=3000,
-    )
-    dialog.update_table()
+    _complete_preview(qtbot, dialog, release)
 
     assert dialog.tree is not None
     evidence = dialog.tree.topLevelItem(0).toolTip(0)
@@ -294,16 +272,7 @@ def test_disabled_validation_evidence_does_not_claim_missing_classes(qtbot):
 
 
 def test_success_rows_schedule_one_refit_not_one_per_poll(qtbot, monkeypatch):
-    release = threading.Event()
-    dialog = DataSplittingPreviewDialog(
-        None,
-        "Data Splitting Step 2",
-        config=_preview_config(),
-        **dialog_context_kwargs(
-            preview_provider=_async_preview_provider(_preview_rows(5), release)
-        ),
-    )
-    qtbot.addWidget(dialog)
+    dialog, release = _pending_dialog(qtbot, _preview_rows(5))
     dialog.show()
 
     refit_calls = 0
@@ -315,13 +284,7 @@ def test_success_rows_schedule_one_refit_not_one_per_poll(qtbot, monkeypatch):
         original_refit()
 
     monkeypatch.setattr(dialog, "_refit_to_current_content", counted_refit)
-    release.set()
-    qtbot.waitUntil(
-        lambda: dialog._preview_state()[0] == PREVIEW_STATUS_SUCCEEDED,
-        timeout=3000,
-    )
-
-    dialog.update_table()
+    _complete_preview(qtbot, dialog, release)
     dialog.update_table()
     qtbot.waitUntil(lambda: refit_calls == 1, timeout=1000)
     dialog.update_table()
@@ -337,16 +300,7 @@ def test_success_rows_do_not_resize_the_visible_wide_dialog(qtbot, monkeypatch):
         "resize_preserving_center",
         lambda self, size: self.resize(size),
     )
-    release = threading.Event()
-    dialog = DataSplittingPreviewDialog(
-        None,
-        "Data Splitting Step 2",
-        config=_preview_config(),
-        **dialog_context_kwargs(
-            preview_provider=_async_preview_provider(_preview_rows(5), release)
-        ),
-    )
-    qtbot.addWidget(dialog)
+    dialog, release = _pending_dialog(qtbot, _preview_rows(5))
     recorder = _VisibleResizeRecorder(dialog)
     dialog.installEventFilter(recorder)
     dialog.show()
@@ -355,12 +309,7 @@ def test_success_rows_do_not_resize_the_visible_wide_dialog(qtbot, monkeypatch):
     initial_center = dialog.geometry().center()
     recorder.armed = True
 
-    release.set()
-    qtbot.waitUntil(
-        lambda: dialog._preview_state()[0] == PREVIEW_STATUS_SUCCEEDED,
-        timeout=3000,
-    )
-    dialog.update_table()
+    _complete_preview(qtbot, dialog, release)
     qtbot.waitUntil(
         lambda: dialog.tree is not None
         and dialog.tree.topLevelItemCount() == 5

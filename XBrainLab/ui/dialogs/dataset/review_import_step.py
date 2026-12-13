@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
+from XBrainLab.backend.application.resource_guard import ResourceChecker
 from XBrainLab.backend.load_data.pairing import (
     LabelPairingResult,
     resolve_label_file_pairing,
@@ -67,99 +68,82 @@ class ReviewImportStepMixin(WizardStepHost):
     """Render helpers for final review, action items, and recipe trace."""
 
     def _build_review_import_summary(self, layout: QVBoxLayout) -> None:
-        self._review_import_rows_layout = QGridLayout()
-        self._review_import_rows_layout.setContentsMargins(0, 0, 0, 0)
-        self._review_import_rows_layout.setHorizontalSpacing(10)
-        self._review_import_rows_layout.setVerticalSpacing(6)
-        self._review_import_rows_layout.setColumnMinimumWidth(0, 118)
-        self._review_import_rows_layout.setColumnMinimumWidth(1, 132)
-        self._review_import_rows_layout.setColumnStretch(2, 1)
-        # Parent the rows before rendering can show their controls. Otherwise Qt
-        # briefly creates independent native windows for these labels/buttons.
-        layout.addLayout(self._review_import_rows_layout)
+        grid = self._review_import_rows_layout = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
+        grid.setColumnMinimumWidth(0, 118)
+        grid.setColumnMinimumWidth(1, 132)
+        grid.setColumnStretch(2, 1)
+        layout.addLayout(grid)
+        self._review_controls: dict[str, tuple[QLabel, QPushButton | None]] = {}
         self._build_recipe_replacements(layout)
 
-    def _render_review_import_rows(self, render: _ReviewRender) -> None:
-        layout = self._review_import_rows_layout
-        self._clear_review_import_rows()
-        self._review_summary_value_labels.clear()
-        for row_index, row in enumerate(self._review_import_status_rows(render)):
-            item_label = QLabel(row["item"])
-            item_label.setObjectName("DataImportReviewItem")
-            status_label = QLabel(row["status"])
-            status_label.setObjectName(self._review_status_object_name(row["status"]))
-            status_label.setAlignment(
-                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter
-            )
-            status_label.setSizePolicy(
-                QSizePolicy.Policy.Fixed,
-                QSizePolicy.Policy.Fixed,
-            )
-            status_label.setFixedWidth(132)
-            status_height = max(status_label.fontMetrics().height() + 14, 30)
-            status_label.setFixedHeight(status_height)
-            summary_label = QLabel(row["summary"])
-            summary_label.setObjectName("DataImportReviewSummary")
-            summary_label.setWordWrap(True)
-            summary_label.setToolTip(row.get("detail", ""))
-            summary_label.setAccessibleDescription(row.get("detail", ""))
-            summary_label.setSizePolicy(
-                QSizePolicy.Policy.Ignored,
-                QSizePolicy.Policy.Minimum,
-            )
-            summary_label.setAlignment(
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-            )
-            summary_minimum_height = max(
-                status_height, self._wrapped_review_height(summary_label, 220) + 10
-            )
-            summary_label.setMinimumHeight(summary_minimum_height)
-            summary_label.setTextInteractionFlags(
-                Qt.TextInteractionFlag.TextSelectableByMouse
-            )
-            self._review_summary_value_labels[row["item"]] = summary_label
+    def _mount_review_row(self, index: int, row: dict[str, str]) -> None:
+        """Mount the fixed rows once, after the grid has a parent widget."""
+        grid = self._review_import_rows_layout
+        item = row["item"]
+        center = Qt.AlignmentFlag.AlignVCenter
+        left = Qt.AlignmentFlag.AlignLeft | center
+        name = QLabel(item)
+        name.setObjectName("DataImportReviewItem")
+        name.setAlignment(left)
+        grid.addWidget(name, index, 0, alignment=center)
 
-            item_label.setAlignment(
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        badge = QLabel()
+        badge.setObjectName(self._review_status_object_name(row["status"]))
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setFixedSize(132, max(badge.fontMetrics().height() + 14, 30))
+        grid.addWidget(badge, index, 1, alignment=left)
+
+        summary = QLabel()
+        summary.setObjectName("DataImportReviewSummary")
+        summary.setWordWrap(True)
+        summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        summary.setAlignment(left)
+        summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        grid.addWidget(summary, index, 2)
+        self._review_summary_value_labels[item] = summary
+
+        button = None
+        if item == "Recipe":
+            button = self.save_recipe_check
+        elif target := row.get("target_step"):
+            button = QPushButton()
+            button.setObjectName("DataImportReviewAction")
+            button.clicked.connect(
+                lambda _checked=False: self._go_to_review_target(target)
             )
-            layout.addWidget(
-                item_label,
-                row_index,
-                0,
-                alignment=Qt.AlignmentFlag.AlignVCenter,
+        if button is not None:
+            grid.addWidget(
+                button, index, 3, alignment=Qt.AlignmentFlag.AlignRight | center
             )
-            layout.addWidget(
-                status_label,
-                row_index,
-                1,
-                alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-            )
-            layout.addWidget(summary_label, row_index, 2)
-            action = row.get("action", "")
-            if action:
-                layout.addWidget(
-                    self._review_import_action(row),
-                    row_index,
-                    3,
-                    alignment=(
-                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                    ),
-                )
-            layout.setRowMinimumHeight(
-                row_index,
-                summary_minimum_height,
-            )
-        self.save_recipe_check.setVisible(True)
-        layout.invalidate()
-        layout.activate()
-        for index in range(layout.count()):
-            item = layout.itemAt(index)
-            widget = item.widget() if item is not None else None
-            if widget is not None:
-                widget.show()
-        parent = layout.parentWidget()
-        if parent is not None:
-            parent.updateGeometry()
+        self._review_controls[item] = badge, button
+
+    def _render_review_import_rows(self, render: _ReviewRender) -> None:
+        for index, row in enumerate(self._review_import_status_rows(render)):
+            item = row["item"]
+            if item not in self._review_controls:
+                self._mount_review_row(index, row)
+            badge, button = self._review_controls[item]
+            badge.setText(row["status"])
+            name = self._review_status_object_name(row["status"])
+            if badge.objectName() != name:
+                badge.setObjectName(name)
+                if style := badge.style():
+                    style.unpolish(badge)
+                    style.polish(badge)
+            summary = self._review_summary_value_labels[item]
+            summary.setText(row["summary"])
+            summary.setToolTip(row.get("detail", ""))
+            summary.setAccessibleDescription(summary.toolTip())
+            height = max(badge.height(), self._wrapped_review_height(summary, 220) + 10)
+            summary.setMinimumHeight(height)
+            self._review_import_rows_layout.setRowMinimumHeight(index, height)
+            if button is not None:
+                button.setText(row.get("action", ""))
+                button.setVisible(bool(button.text()))
+        self._review_import_rows_layout.activate()
 
     @staticmethod
     def _wrapped_review_height(summary: QLabel, width: int) -> int:
@@ -218,38 +202,6 @@ class ReviewImportStepMixin(WizardStepHost):
             "Action required": "DataImportReviewStatusIncomplete",
             "Not saved": "DataImportReviewStatusNeutral",
         }.get(status, "DataImportReviewStatus")
-
-    def _clear_review_import_rows(self) -> None:
-        if not hasattr(self, "_review_import_rows_layout"):
-            return
-        while self._review_import_rows_layout.count():
-            item = self._review_import_rows_layout.takeAt(0)
-            if item is None:
-                continue
-            widget = item.widget()
-            if widget is not None:
-                widget.hide()
-                widget.setParent(None)
-                if widget is self.save_recipe_check:
-                    continue
-                widget.deleteLater()
-
-    def _review_import_action(self, row: dict[str, str]) -> QPushButton:
-        action = row.get("action", "")
-        if action in {
-            "Save recipe",
-            "Cancel save",
-        }:
-            self.save_recipe_check.setText(action)
-            return self.save_recipe_check
-        button = QPushButton(action)
-        button.setObjectName("DataImportReviewAction")
-        target_step = row.get("target_step", "")
-        if target_step:
-            button.clicked.connect(
-                lambda _checked=False, step=target_step: self._go_to_review_target(step)
-            )
-        return button
 
     def _review_import_status_rows(
         self, render: _ReviewRender | None = None
@@ -873,16 +825,7 @@ class ReviewImportStepMixin(WizardStepHost):
     def _format_resource_memory_size(value: Any) -> str:
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
             return "Unknown"
-        number = float(value)
-        units = ("B", "KB", "MB", "GB", "TB")
-        unit = units[0]
-        for unit in units:
-            if number < 1024 or unit == units[-1]:
-                break
-            number /= 1024
-        if unit == "B":
-            return f"{int(number)} {unit}"
-        return f"{number:.1f} {unit}"
+        return ResourceChecker.format_memory_size(value)
 
     def _populate_review_action_cards(self, render: _ReviewRender) -> None:
         """The validated decision determines one heading for all primary actions."""

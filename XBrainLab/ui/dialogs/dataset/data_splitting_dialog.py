@@ -12,7 +12,6 @@ from enum import Enum
 from PyQt6.QtCore import QRect, Qt
 from PyQt6.QtGui import QBrush, QColor, QPainter
 from PyQt6.QtWidgets import (
-    QWIDGETSIZE_MAX,
     QBoxLayout,
     QCheckBox,
     QComboBox,
@@ -42,16 +41,16 @@ from XBrainLab.backend.splitting.options import (
 from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.dialogs.common import checkbox_stylesheet
-from XBrainLab.ui.styles import icon_path
 from XBrainLab.ui.styles.theme import Theme
 
 from .data_splitting_preview_dialog import (
+    SPLIT_COMBO_ARROW_STYLE,
     DataSplittingPreviewDialog,
+    reflow_split_controls,
     split_control_defaults,
 )
 
 _NARROW_FLOW_BREAKPOINT = 800
-_CHEVRON_DOWN_ICON = icon_path("chevron-down.svg")
 
 
 class DrawColor(Enum):
@@ -478,38 +477,12 @@ class DataSplittingDialog(BaseDialog):
         super().resizeEvent(event)
 
     def _update_content_flow(self, width: int) -> None:
-        if (
-            self.content_layout is None
-            or self.preview_group is None
-            or self.options_group is None
-        ):
-            return
-        is_narrow = width < _NARROW_FLOW_BREAKPOINT
-        direction = (
-            QBoxLayout.Direction.TopToBottom
-            if is_narrow
-            else QBoxLayout.Direction.LeftToRight
-        )
-        if self.content_layout.direction() != direction:
-            self.content_layout.setDirection(direction)
-
-        if is_narrow:
-            self.options_group.setMaximumWidth(QWIDGETSIZE_MAX)
-            self.options_group.setSizePolicy(
-                QSizePolicy.Policy.Expanding,
-                QSizePolicy.Policy.Maximum,
-            )
-        else:
-            self.options_group.setMaximumWidth(360)
-            self.options_group.setSizePolicy(
-                QSizePolicy.Policy.Fixed,
-                QSizePolicy.Policy.Maximum,
-            )
-        self.content_layout.setAlignment(
+        reflow_split_controls(
+            self.content_layout,
             self.options_group,
-            Qt.AlignmentFlag.AlignTop,
+            narrow=width < _NARROW_FLOW_BREAKPOINT,
+            wide_limit=360,
         )
-        self.content_layout.invalidate()
 
     @staticmethod
     def _configure_split_combo(combo: QComboBox) -> None:
@@ -757,18 +730,9 @@ class DataSplittingDialog(BaseDialog):
             border-radius: 4px;
             padding: 5px 28px 5px 8px;
         }
-        QComboBox::drop-down {
-            subcontrol-origin: padding;
-            subcontrol-position: top right;
-            border: none;
-            background: transparent;
-            width: 24px;
-        }
-        QComboBox::down-arrow {
-            image: url("__CHEVRON_DOWN_ICON__");
-            width: 10px;
-            height: 10px;
-        }
+        """
+            + SPLIT_COMBO_ARROW_STYLE
+            + """
         QComboBox QAbstractItemView {
             background: #25272a;
             color: #f2f5f8;
@@ -801,7 +765,7 @@ class DataSplittingDialog(BaseDialog):
         }
         """
         )
-        return style.replace("__CHEVRON_DOWN_ICON__", _CHEVRON_DOWN_ICON).replace(
+        return style.replace(
             "__TABLE_SELECTION__",
             Theme.TABLE_SELECTION,
         )

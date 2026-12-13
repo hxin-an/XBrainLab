@@ -108,6 +108,44 @@ class TestDataSplittingPreviewDialogSplitters:
         assert dlg.tree.topLevelItem(0).text(3) == "10"
         assert dlg.tree.columnCount() == 4
 
+    def test_preview_stops_polling_until_the_next_edit(self, dlg, qtbot):
+        dlg.timer.start()
+        dlg.preview()
+        qtbot.waitUntil(dlg.btn_confirm.isEnabled, timeout=2000)
+        first = dlg.get_preview_receipt()
+        assert first is not None and not dlg.timer.isActive()
+        dlg.test_widgets[0][1].setText("0.3")
+        assert not dlg.btn_confirm.isEnabled()
+        assert dlg.get_preview_receipt() is None
+        qtbot.waitUntil(dlg.btn_confirm.isEnabled, timeout=2000)
+        assert not dlg.timer.isActive()
+        assert dlg.get_preview_receipt().request_id != first.request_id
+
+    def test_close_wins_between_result_validation_and_publication(
+        self, dlg, monkeypatch, qtbot
+    ):
+        ready, release = threading.Event(), threading.Event()
+        publish = dlg._set_preview_state
+
+        def hold_result(generation, status, *args, **kwargs):
+            if status == "succeeded":
+                ready.set()
+                assert release.wait(3)
+            return publish(generation, status, *args, **kwargs)
+
+        monkeypatch.setattr(dlg, "_set_preview_state", hold_result)
+        dlg.show()
+        dlg.preview()
+        try:
+            assert ready.wait(1)
+            dlg.reject()
+        finally:
+            release.set()
+        qtbot.waitUntil(lambda: not dlg.isVisible(), timeout=2000)
+        assert dlg.get_preview_receipt() is None
+        assert dlg.get_result() is None
+        assert dlg._preview_status == "cancelled"
+
     def test_on_entry_change_debounces_preview_worker_restart(self, dlg):
         splitter = dlg.config.val_splitter_list[0]
         with patch.object(dlg, "preview") as preview:
@@ -567,39 +605,9 @@ class TestDataSplittingPreviewDialogSplitters:
             assert not dlg.isVisible()
             retry.assert_called_once()
 
-    def test_escape_waits_for_real_preview_worker_before_rejecting(self, dlg, qtbot):
-        release_worker = threading.Event()
-        worker = _REAL_THREAD_CLASS(target=release_worker.wait)
-        worker.start()
-        dlg.preview_canceller = MagicMock(return_value=True)
-        dlg._active_preview_request = (9, "active-preview")
-        dlg.preview_worker = worker
-        dlg.show()
-
-        callbacks = []
-        with patch(
-            "XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog.QTimer.singleShot",
-            side_effect=lambda _delay, callback: callbacks.append(callback),
-        ):
-            qtbot.keyClick(dlg, Qt.Key.Key_Escape)
-
-        assert dlg.isVisible() is True
-        dlg.preview_canceller.assert_called_once_with("active-preview")
-        assert len(callbacks) == 1
-        assert dlg._preview_pending_close_action == "reject"
-
-        release_worker.set()
-        worker.join(timeout=1.0)
-        assert worker.is_alive() is False
-        callbacks[0]()
-        assert dlg.result() == QDialog.DialogCode.Rejected
-        assert dlg._preview_pending_close_action is None
-        qtbot.waitUntil(lambda: not dlg.isVisible(), timeout=1000)
-
-    def test_window_close_waits_for_real_preview_worker_and_clears_timers(
-        self,
-        dlg,
-        qtbot,
+    @pytest.mark.parametrize("action", ["reject", "close"])
+    def test_close_waits_for_real_preview_worker_and_clears_timers(
+        self, dlg, qtbot, action
     ):
         release_worker = threading.Event()
         worker = _REAL_THREAD_CLASS(target=release_worker.wait)
@@ -609,27 +617,30 @@ class TestDataSplittingPreviewDialogSplitters:
         dlg.preview_worker = worker
         dlg.show()
         callbacks = []
-
-        with patch(
-            "XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog.QTimer.singleShot",
-            side_effect=lambda _delay, callback: callbacks.append(callback),
-        ):
-            assert dlg.close() is False
-
-        assert dlg.isVisible() is True
-        assert len(callbacks) == 1
-        assert dlg._preview_pending_close_action == "close"
-
-        release_worker.set()
-        worker.join(timeout=1.0)
-        assert worker.is_alive() is False
+        try:
+            with patch(
+                "XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog.QTimer.singleShot",
+                side_effect=lambda _delay, callback: callbacks.append(callback),
+            ):
+                if action == "reject":
+                    qtbot.keyClick(dlg, Qt.Key.Key_Escape)
+                else:
+                    assert dlg.close() is False
+            assert dlg.isVisible()
+            dlg.preview_canceller.assert_called_once_with("active-preview")
+            assert len(callbacks) == 1
+            assert dlg._preview_pending_close_action == action
+        finally:
+            release_worker.set()
+            worker.join(timeout=1.0)
+        assert not worker.is_alive()
         callbacks[0]()
-
+        assert dlg.result() == QDialog.DialogCode.Rejected
         qtbot.waitUntil(lambda: not dlg.isVisible(), timeout=1000)
         assert dlg._preview_pending_close_action is None
-        assert dlg._preview_close_retry_pending is False
-        assert dlg.preview_debounce_timer.isActive() is False
-        assert dlg.timer.isActive() is False
+        assert not dlg._preview_close_retry_pending
+        assert not dlg.preview_debounce_timer.isActive()
+        assert not dlg.timer.isActive()
 
     def test_preview_close_retry_continues_safely_after_timeout(self, dlg):
         dlg.preview_canceller = MagicMock(return_value=True)

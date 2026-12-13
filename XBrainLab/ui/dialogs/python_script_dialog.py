@@ -6,7 +6,7 @@ from encodings.aliases import aliases as encoding_aliases
 from pathlib import Path
 from typing import cast
 
-from PyQt6.QtCore import QIODevice, QSaveFile, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QIODevice, QSaveFile, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCloseEvent, QTextCursor, QTextDocument
 from PyQt6.QtWidgets import (
     QDialog,
@@ -179,8 +179,8 @@ class PythonScriptDialog(QDialog):
         self._file_editor = QTextEdit()
         self._file_editor.setAcceptRichText(False)
         self._file_editor.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
-        for editor in (self._study_editor, self._file_editor):
-            self._configure_editor(editor)
+        self._configure_editor(self._study_editor)
+        self._file_highlight = self._configure_editor(self._file_editor)
         self._study_editor.setVisible(bool(source))
         self._file_editor.hide()
         content.addWidget(self._study_editor, 1)
@@ -254,7 +254,7 @@ class PythonScriptDialog(QDialog):
             else self._study_editor
         )
 
-    def _configure_editor(self, editor: QTextEdit | StudyScriptEditor) -> None:
+    def _configure_editor(self, editor: QTextEdit | StudyScriptEditor) -> QTimer:
         editor.setAccessibleName("Python script editor")
         editor.setStyleSheet(
             "QTextEdit, QPlainTextEdit { "
@@ -267,6 +267,7 @@ class PythonScriptDialog(QDialog):
         timer.timeout.connect(lambda: highlight_python_source(editor))
         editor.textChanged.connect(timer.start)
         editor.textChanged.connect(self._sync_actions)
+        return timer
 
     def _discard_changes(self, names: list[str]) -> bool:
         return not names or ask_confirmation(
@@ -329,14 +330,18 @@ class PythonScriptDialog(QDialog):
             return
         expand = self.preview.isHidden()
         self._opened_path = path.absolute()
-        self._file_editor.setPlainText(source)
+        self._file_highlight.stop()
+        with QSignalBlocker(self._file_editor):
+            self._file_editor.setPlainText(source)
         highlight_python_source(self._file_editor)
         if self.source_tabs.count() == 1:
             self.source_tabs.addTab("")
             self.study_heading.hide()
             self.source_tabs.show()
-        self.source_tabs.setCurrentIndex(1)
-        self._show_source(1)
+        if self.source_tabs.currentIndex() == 1:
+            self._show_source(1)
+        else:
+            self.source_tabs.setCurrentIndex(1)
         if expand:
             self.resize(self.width(), max(400, self.height()))
 

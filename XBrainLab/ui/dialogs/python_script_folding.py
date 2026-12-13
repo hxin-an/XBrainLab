@@ -42,6 +42,8 @@ def _fold_size(literal: str, closing: str) -> int:
 
 def _file_lists(source: str) -> Iterator[tuple[str, int, int, int]]:
     """Read standalone import literals even while another expression is unfinished."""
+    if not any(key in source for key in _FILE_FIELDS):
+        return
     lines = source.split("\n")
     try:
         tokens = tokenize.generate_tokens(StringIO(source).readline)

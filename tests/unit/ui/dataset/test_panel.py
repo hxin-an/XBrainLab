@@ -928,7 +928,7 @@ def test_dataset_panel_clears_state_when_product_publication_is_missing(qtbot):
     assert panel.data_surface.currentWidget() is panel.empty_state
 
 
-def test_dataset_panel_metadata_cells_fail_closed_without_product_capability(
+def test_dataset_panel_metadata_cells_and_edits_fail_closed_without_product_capability(
     qtbot,
 ):
     """Real Study metadata cells stay read-only when capability truth is absent."""
@@ -975,43 +975,7 @@ def test_dataset_panel_metadata_cells_fail_closed_without_product_capability(
     )
     assert session_item.toolTip() == subject_item.toolTip()
 
-
-def test_dataset_panel_metadata_edit_fails_closed_without_product_capability(qtbot):
-    """A direct edit signal cannot bypass missing product capability truth."""
-    window = QMainWindow()
-    qtbot.addWidget(window)
-    cast(Any, window).study = Study()
-    data = loaded_data_stub("sub-01_task-mi_raw.fif")
-    publication = SimpleNamespace(
-        usable=True,
-        generation=42,
-        effective_capabilities={},
-        state=SimpleNamespace(active_dataset=None),
-    )
-    panel = DatasetPanel(parent=window)
-    qtbot.addWidget(panel)
-
-    with (
-        patch.object(panel.sidebar, "update_sidebar"),
-        patch.object(
-            panel,
-            "_query_loaded_data_list_for_render",
-            return_value=SimpleNamespace(
-                rows=[data],
-                retryable=False,
-                message="",
-            ),
-        ),
-        patch.object(
-            panel,
-            "_read_application_publication",
-            return_value=publication,
-        ),
-    ):
-        panel.update_panel()
-
-    subject_item = panel.table.item(0, 1)
-    assert subject_item is not None
+    # A direct edit signal must not bypass the missing capability either.
     panel._capture_metadata_edit(0, 1)
     panel.table.blockSignals(True)
     subject_item.setText("S02")

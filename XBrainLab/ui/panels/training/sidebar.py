@@ -107,9 +107,8 @@ _PUBLICATION_UNSET = object()
 
 @dataclass(frozen=True, slots=True)
 class _TrainingResourcePreviewTask:
-    request: TrainingResourcePreviewRequest
+    ticket: TrainingResourcePreviewTicket
     callback: Callable[[TrainingResourcePreviewResult], object]
-    token: int
 
 
 class TrainingSidebar(QWidget):
@@ -141,9 +140,6 @@ class TrainingSidebar(QWidget):
         """
         super().__init__()
         self.panel = panel
-        self._training_resource_preview_ticket: TrainingResourcePreviewTicket | None = (
-            None
-        )
         self._training_resource_preview_active_task: (
             _TrainingResourcePreviewTask | None
         ) = None
@@ -1080,92 +1076,51 @@ class TrainingSidebar(QWidget):
         if query_port is None or self._training_resource_preview_shutdown_requested:
             return False
 
+        # Supersede the prior draft even if submitting this one fails.
+        self._training_resource_preview_timer.stop()
+        self._training_resource_preview_active_task = None
         self._training_resource_preview_token += 1
-        task = _TrainingResourcePreviewTask(
-            request=request,
-            callback=callback,
-            token=self._training_resource_preview_token,
-        )
-        return self._start_training_resource_preview(query_port, task)
-
-    def _start_training_resource_preview(
-        self,
-        query_port: Any,
-        task: _TrainingResourcePreviewTask,
-    ) -> bool:
-        """Start one detached advisory query and retain terminal ownership."""
-        if (
-            self._training_resource_preview_shutdown_requested
-            or task.token != self._training_resource_preview_token
-        ):
-            return False
-
+        token = self._training_resource_preview_token
         submit = getattr(query_port, "begin_training_resource_preview", None)
         if not callable(submit):
             logger.info("Training resource preview query is unavailable.")
             return False
         try:
-            ticket = submit(task.request)
+            ticket = submit(request)
         except Exception as exc:
             logger.info("Training resource preview could not start: %s", exc)
             return False
         if not isinstance(ticket, TrainingResourcePreviewTicket):
             logger.info("Training resource preview returned an invalid ticket.")
             return False
-        self._training_resource_preview_ticket = ticket
-        self._training_resource_preview_active_task = task
+        if token != self._training_resource_preview_token:
+            return False
+        self._training_resource_preview_active_task = _TrainingResourcePreviewTask(
+            ticket, callback
+        )
         self._training_resource_preview_timer.start()
         return True
 
     def _poll_training_resource_preview(self) -> None:
-        """Observe backend completion without introducing a second UI worker."""
-        ticket = self._training_resource_preview_ticket
+        """Deliver only the latest backend ticket on the GUI thread."""
         task = self._training_resource_preview_active_task
-        if ticket is None or task is None:
-            self._training_resource_preview_timer.stop()
-            return
-        if not ticket.done:
+        if task is None or not task.ticket.done:
             return
         self._training_resource_preview_timer.stop()
-        self._training_resource_preview_ticket = None
         self._training_resource_preview_active_task = None
+        token = self._training_resource_preview_token
         try:
-            result = ticket.result(timeout=0.0)
+            result = task.ticket.result(timeout=0.0)
         except Exception as exc:
-            self._report_training_resource_preview_error(task, exc)
+            if token == self._training_resource_preview_token:
+                logger.info("Training resource preview unavailable: %s", exc)
             return
-        self._deliver_training_resource_preview(task, result)
-
-    def _deliver_training_resource_preview(
-        self,
-        task: _TrainingResourcePreviewTask,
-        result: TrainingResourcePreviewResult,
-    ) -> None:
-        """Deliver a result only while its task is still the newest draft."""
-        if (
-            self._training_resource_preview_shutdown_requested
-            or task.token != self._training_resource_preview_token
-        ):
+        if token != self._training_resource_preview_token:
             return
         try:
             task.callback(result)
         except RuntimeError:
             logger.info("Training resource preview receiver is no longer available.")
-
-    def _report_training_resource_preview_error(
-        self,
-        task: _TrainingResourcePreviewTask,
-        error: BaseException,
-    ) -> None:
-        if (
-            self._training_resource_preview_shutdown_requested
-            or task.token != self._training_resource_preview_token
-        ):
-            return
-        logger.info(
-            "Training resource preview unavailable: %s",
-            error,
-        )
 
     def _shutdown_training_resource_previews(self, *_args: Any) -> None:
         """Fence backend previews and invalidate callback delivery during close."""
@@ -1174,7 +1129,6 @@ class TrainingSidebar(QWidget):
         self._training_resource_preview_shutdown_requested = True
         self._training_resource_preview_token += 1
         self._training_resource_preview_timer.stop()
-        self._training_resource_preview_ticket = None
         self._training_resource_preview_active_task = None
         query_port = self._panel_port("_query_port")
         begin_shutdown = getattr(
