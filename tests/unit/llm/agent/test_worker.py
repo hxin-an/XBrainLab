@@ -197,33 +197,34 @@ class TestGenerationThread:
 
 
 @pytest.fixture
-def worker():
-    """Return an AgentWorker with mocked Qt signals.
-
-    Patches ``QObject.__init__`` so the real ``AgentWorker.__init__``
-    executes (setting ``engine`` and ``generation_thread``) without
-    requiring a running ``QApplication``.
-    """
-    from PyQt6.QtCore import QObject
+def worker(qtbot):
+    """Observe real signals, leaving the worker's Qt wiring intact."""
+    from types import SimpleNamespace
 
     from XBrainLab.llm.agent.worker import AgentWorker
 
-    with patch.object(QObject, "__init__", lambda self: None):
-        w = AgentWorker()
-    # Signals need explicit mocking because QObject was not fully initialised
-    w.error = MagicMock()
-    w.generation_finished = MagicMock()
-    w.generation_chunk_received = MagicMock()
-    w.generation_error = MagicMock()
-    w.generation_dispatch_acknowledged = MagicMock()
-    w.generation_stop_finished = MagicMock()
-    w.log = MagicMock()
-    w.runtime_snapshot_changed = MagicMock()
+    w = AgentWorker()
+    w.observed = SimpleNamespace()
+    for name in (
+        "error",
+        "generation_finished",
+        "generation_chunk_received",
+        "generation_error",
+        "generation_dispatch_acknowledged",
+        "generation_stop_finished",
+        "log",
+        "runtime_snapshot_changed",
+    ):
+        events = []
+        getattr(w, name).connect(lambda *args, events=events: events.append(args))
+        setattr(w.observed, name, events)
     yield w
 
     generation_thread = w.generation_thread
     if generation_thread is not None:
         w._release_generation_thread(generation_thread)
+    w.deleteLater()
+    qtbot.wait(0)
 
 
 @pytest.fixture
@@ -257,7 +258,7 @@ class TestInitializeAgent:
         assert worker.engine is engine
         assert engine.load_calls == 1
         assert engine.close_calls == 0
-        worker.log.emit.assert_not_called()
+        assert not worker.observed.log
 
     def test_initialize_agent_uses_frozen_spec_settings(self, owned_worker, qtbot):
         spec = _launch_spec(LOWER_MEMORY_LOCAL_MODEL_ID)
@@ -304,7 +305,7 @@ class TestInitializeAgent:
 
         worker._emit_runtime_snapshot(launch_spec=spec)
 
-        snapshot = worker.runtime_snapshot_changed.emit.call_args.args[0]
+        snapshot = worker.observed.runtime_snapshot_changed[-1][0]
         public_output = repr(snapshot)
         assert private_path not in public_output
         assert private_token not in public_output
@@ -317,10 +318,10 @@ class TestInitializeAgent:
             worker.initialize_agent("invalid")
 
         engine.assert_not_called()
-        snapshot = worker.runtime_snapshot_changed.emit.call_args.args[0]
+        snapshot = worker.observed.runtime_snapshot_changed[-1][0]
         assert snapshot.phase is AssistantRuntimePhase.FAILED
         assert "launch spec" in snapshot.error
-        worker.error.emit.assert_called_once()
+        assert len(worker.observed.error) == 1
 
     def test_initialize_agent_logs_cpu_fallback_note(self, owned_worker, qtbot):
         spec = _launch_spec(fallback_reason="CUDA is unavailable")
@@ -345,10 +346,10 @@ class TestInitializeAgent:
 
         assert worker.engine is None
         assert worker.runtime_load_thread is None
-        snapshot = worker.runtime_snapshot_changed.emit.call_args.args[0]
+        snapshot = worker.observed.runtime_snapshot_changed[-1][0]
         assert snapshot.phase is AssistantRuntimePhase.FAILED
         assert "boom" not in snapshot.error
-        worker.error.emit.assert_called_once()
+        assert len(worker.observed.error) == 1
 
     @pytest.mark.parametrize(
         "error",
@@ -399,8 +400,8 @@ class TestGenerateFromMessages:
         worker.initialize_agent = MagicMock()
         worker.generate_from_messages(_request())
         worker.initialize_agent.assert_called_once_with(spec)
-        worker.generation_error.emit.assert_called_once()
-        assert worker.generation_error.emit.call_args.args[0] == 1
+        assert len(worker.observed.generation_error) == 1
+        assert worker.observed.generation_error[-1][0] == 1
         assert worker.generation_thread is None
 
     def test_dispatch_and_stream_keep_request_id_without_logging_prompt(self, qtbot):
@@ -485,16 +486,18 @@ class TestGenerateFromMessages:
                 worker.generate_from_messages(request)
                 failing_step.assert_called_once()
 
-        worker.generation_dispatch_acknowledged.emit.assert_called_once_with(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=request_id,
-                phase=AssistantGenerationDispatchPhase.ACCEPTED,
+        assert worker.observed.generation_dispatch_acknowledged == [
+            (
+                AssistantGenerationDispatchAcknowledgement(
+                    generation_id=request_id,
+                    phase=AssistantGenerationDispatchPhase.ACCEPTED,
+                ),
             )
-        )
-        worker.generation_error.emit.assert_called_once_with(
-            request_id, SAFE_UNEXPECTED_FAILURE_MESSAGE
-        )
-        assert detail not in worker.generation_error.emit.call_args.args[1]
+        ]
+        assert worker.observed.generation_error == [
+            (request_id, SAFE_UNEXPECTED_FAILURE_MESSAGE)
+        ]
+        assert detail not in worker.observed.generation_error[-1][1]
         assert worker._active_generation_id is None
         assert worker._generation_thread_id is None
         assert worker.generation_thread is None
@@ -512,12 +515,10 @@ class TestGenerateFromMessages:
 
         worker.generate_from_messages(payload)
 
-        worker.error.emit.assert_called_once_with(
-            f"Assistant generation requires {reason}."
-        )
-        worker.generation_finished.emit.assert_not_called()
-        worker.generation_chunk_received.emit.assert_not_called()
-        worker.generation_error.emit.assert_not_called()
+        assert worker.observed.error == [(f"Assistant generation requires {reason}.",)]
+        assert not worker.observed.generation_finished
+        assert not worker.observed.generation_chunk_received
+        assert not worker.observed.generation_error
 
     def test_does_not_overlap_generation_that_is_still_stopping(self, worker):
         cfg = LLMConfig()
@@ -546,12 +547,12 @@ class TestGenerateFromMessages:
         load_config.assert_not_called()
         engine.close.assert_not_called()
         assert worker.generation_thread is running_thread
-        worker.error.emit.assert_not_called()
-        worker.generation_error.emit.assert_called_once()
-        generation_id, message = worker.generation_error.emit.call_args.args
+        assert not worker.observed.error
+        assert len(worker.observed.generation_error) == 1
+        generation_id, message = worker.observed.generation_error[-1]
         assert generation_id == 29
         assert "still stopping" in message.lower()
-        worker.generation_finished.emit.assert_not_called()
+        assert not worker.observed.generation_finished
 
     @pytest.mark.parametrize(
         ("saved_mode", "saved_model"),
@@ -626,50 +627,26 @@ class TestGenerateFromMessages:
 
         assert worker.engine is engine
         assert engine.config is config
-        worker.error.emit.assert_not_called()
-        worker.generation_error.emit.assert_called_once_with(
-            31,
-            SAFE_UNEXPECTED_FAILURE_MESSAGE,
-        )
-        worker.generation_finished.emit.assert_not_called()
+        assert not worker.observed.error
+        assert worker.observed.generation_error == [
+            (31, SAFE_UNEXPECTED_FAILURE_MESSAGE)
+        ]
+        assert not worker.observed.generation_finished
         MockGT.assert_not_called()
 
 
-class TestCancelGeneration:
-    def test_stale_stop_request_does_not_touch_active_generation(self, worker):
-        worker._active_generation_id = 42
-        worker.generation_thread = MagicMock()
-        worker._cleanup_generation_thread = MagicMock()
-
-        worker.cancel_generation(AssistantGenerationStopRequest(generation_id=41))
-
-        worker._cleanup_generation_thread.assert_not_called()
-        worker.generation_stop_finished.emit.assert_called_once_with(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=41,
-                stopped=False,
-            )
-        )
-        assert worker._active_generation_id == 42
-
-    def test_stop_request_fails_closed_when_thread_ownership_is_unknown(
-        self,
-        worker,
-    ):
-        worker._active_generation_id = None
-        worker._generation_thread_id = None
-        worker.generation_thread = MagicMock()
-        worker._cleanup_generation_thread = MagicMock()
-
-        worker.cancel_generation(AssistantGenerationStopRequest(generation_id=41))
-
-        worker._cleanup_generation_thread.assert_not_called()
-        worker.generation_stop_finished.emit.assert_called_once_with(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=41,
-                stopped=False,
-            )
-        )
+@pytest.mark.parametrize("active", [42, None], ids=["stale", "unknown-owner"])
+def test_unmatched_stop_preserves_generation(worker, active):
+    worker._active_generation_id = active
+    worker._generation_thread_id = None
+    worker.generation_thread = MagicMock()
+    worker._cleanup_generation_thread = MagicMock()
+    worker.cancel_generation(AssistantGenerationStopRequest(generation_id=41))
+    worker._cleanup_generation_thread.assert_not_called()
+    assert worker.observed.generation_stop_finished == [
+        (AssistantGenerationStopAcknowledgement(generation_id=41, stopped=False),)
+    ]
+    assert worker._active_generation_id == active
 
 
 class TestOnTimeout:
@@ -684,18 +661,17 @@ class TestOnTimeout:
         worker._on_timeout()
 
         assert worker._is_timed_out
-        worker.error.emit.assert_not_called()
-        worker.generation_error.emit.assert_not_called()
-        worker.generation_finished.emit.assert_not_called()
+        assert not worker.observed.error
+        assert not worker.observed.generation_error
+        assert not worker.observed.generation_finished
 
         worker._release_generation_thread(gt)
 
-        worker.error.emit.assert_not_called()
-        worker.generation_error.emit.assert_called_once_with(
-            41,
-            "Error: Generation timed out (Local LLM is too slow).",
-        )
-        worker.generation_finished.emit.assert_not_called()
+        assert not worker.observed.error
+        assert worker.observed.generation_error == [
+            (41, "Error: Generation timed out (Local LLM is too slow).")
+        ]
+        assert not worker.observed.generation_finished
 
     def test_already_stopped_noop(self, worker):
         gt = MagicMock()
@@ -706,28 +682,26 @@ class TestOnTimeout:
         assert not worker._is_timed_out
 
 
-class TestOnGenerationFinished:
-    def test_normal(self, worker):
-        worker._is_timed_out = False
-        worker._active_generation_id = 51
-        worker.timeout_timer = MagicMock()
-        worker._on_generation_finished(51)
-        worker.timeout_timer.stop.assert_called_once_with()
-        worker.generation_finished.emit.assert_called_once_with(51, [])
-        worker.generation_error.emit.assert_not_called()
-        assert worker._active_generation_id is None
-
-
-class TestOnGenerationError:
-    def test_normal(self, worker):
-        worker._is_timed_out = False
-        worker._active_generation_id = 61
-        worker.timeout_timer = MagicMock()
-        worker._on_generation_error(61, "oops")
-        worker.timeout_timer.stop.assert_called_once_with()
-        worker.generation_error.emit.assert_called_once_with(61, "oops")
-        worker.error.emit.assert_not_called()
-        assert worker._active_generation_id is None
+@pytest.mark.parametrize("generation,success", [(51, True), (61, False)])
+def test_current_terminal_stops_timer_and_clears_generation(
+    worker, generation, success
+):
+    worker._is_timed_out = False
+    worker._active_generation_id = generation
+    worker.timeout_timer = MagicMock()
+    if success:
+        worker._on_generation_finished(generation)
+    else:
+        worker._on_generation_error(generation, "oops")
+    worker.timeout_timer.stop.assert_called_once_with()
+    assert worker.observed.generation_finished == (
+        [(generation, [])] if success else []
+    )
+    assert worker.observed.generation_error == (
+        [] if success else [(generation, "oops")]
+    )
+    assert not worker.observed.error
+    assert worker._active_generation_id is None
 
 
 @pytest.mark.parametrize("outcome", ["success", "error"])
@@ -745,9 +719,9 @@ def test_late_generation_terminal_preserves_active_request(worker, outcome, time
 
     assert worker._active_generation_id == 62
     worker.timeout_timer.stop.assert_not_called()
-    worker.generation_finished.emit.assert_not_called()
-    worker.generation_error.emit.assert_not_called()
-    worker.error.emit.assert_not_called()
+    assert not worker.observed.generation_finished
+    assert not worker.observed.generation_error
+    assert not worker.observed.error
 
 
 class TestReinitializeAgent:
@@ -779,9 +753,9 @@ class TestReinitializeAgent:
 
         engine.close.assert_not_called()
         running_thread.requestInterruption.assert_not_called()
-        worker.error.emit.assert_called_once()
-        assert "generation" in worker.error.emit.call_args.args[0].lower()
-        snapshot = worker.runtime_snapshot_changed.emit.call_args.args[0]
+        assert len(worker.observed.error) == 1
+        assert "generation" in worker.observed.error[-1][0].lower()
+        snapshot = worker.observed.runtime_snapshot_changed[-1][0]
         assert snapshot.phase is AssistantRuntimePhase.FAILED
         assert snapshot.activation_id == 31
         assert "generation" in snapshot.error.lower()
@@ -839,7 +813,7 @@ class TestReinitializeAgent:
 
         worker.reinitialize_agent(request)
 
-        terminal = worker.runtime_snapshot_changed.emit.call_args.args[0]
+        terminal = worker.observed.runtime_snapshot_changed[-1][0]
         assert terminal.phase is AssistantRuntimePhase.FAILED
         assert terminal.activation_id == 33
         assert terminal.error == SAFE_UNEXPECTED_FAILURE_MESSAGE
@@ -915,8 +889,8 @@ class TestReinitializeAgent:
     def test_uninitialized_runtime_rejects_non_catalog_model(self, worker):
         worker.engine = None
         worker.reinitialize_agent("Gemini")
-        worker.error.emit.assert_called_once()
-        assert "launch spec" in worker.error.emit.call_args.args[0]
+        assert len(worker.observed.error) == 1
+        assert "launch spec" in worker.observed.error[-1][0]
 
     def test_error_emits_signal(self, worker):
         engine = MagicMock()
@@ -926,5 +900,5 @@ class TestReinitializeAgent:
         worker.engine = engine
         worker._runtime_launch_spec = old_spec
         worker.reinitialize_agent(_launch_spec(LLMConfig.default_local_model_id()))
-        worker.error.emit.assert_called_once()
+        assert len(worker.observed.error) == 1
         assert engine.config.model_name == old_spec.model_id

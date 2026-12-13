@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from XBrainLab.llm.core import model_catalog
+from XBrainLab.llm.core import downloader, model_catalog
 from XBrainLab.llm.core.downloader import (
     DOWNLOAD_CONSUMPTION_POLL_INTERVAL_SEC,
     MODEL_DOWNLOAD_INACTIVITY_DIAGNOSTIC,
@@ -265,7 +265,13 @@ def _download_messages(cache_dir):
         q.join_thread()
 
 
-# Mock multiprocessing.Process AND Queue
+def _queue_messages(queue, *messages):
+    pending = stdlib_queue.Queue()
+    for message in messages:
+        pending.put(message)
+    queue.get_nowait.side_effect = pending.get_nowait
+
+
 @pytest.fixture
 def mock_multiprocessing():
     with patch("XBrainLab.llm.core.downloader.multiprocessing") as mock_mp:
@@ -278,7 +284,7 @@ def mock_multiprocessing():
         mock_context.Process.return_value = mock_process
 
         mock_queue = MagicMock()
-        mock_queue.get_nowait.side_effect = list
+        mock_queue.get_nowait.side_effect = stdlib_queue.Empty
 
         mock_context.Queue.return_value = mock_queue
 
@@ -286,57 +292,32 @@ def mock_multiprocessing():
 
 
 class TestModelDownloader:
-    def test_download_success(self, mock_multiprocessing, qtbot):
-        """Test successful download signal emission via queue."""
-        mock_mp, mock_process, mock_queue = mock_multiprocessing
-
-        messages = [("progress", (50, "Halfway")), ("finished", "/path/to/model")]
-
-        def get_msg():
-            if messages:
-                return messages.pop(0)
-            raise stdlib_queue.Empty
-
-        mock_queue.get_nowait.side_effect = get_msg
-
+    @pytest.mark.parametrize("success", [True, False])
+    def test_download_queue_terminal(self, mock_multiprocessing, qtbot, success):
+        context, process, queue = mock_multiprocessing
+        messages = (
+            [("progress", (50, "Halfway")), ("finished", "/path/to/model")]
+            if success
+            else [("error", "Network Error")]
+        )
+        _queue_messages(queue, *messages)
         downloader = ModelDownloader()
-
-        with qtbot.waitSignal(downloader.finished, timeout=1000) as blocker:
+        signal = downloader.finished if success else downloader.failed
+        with qtbot.waitSignal(signal, timeout=1000) as blocker:
             downloader.start_download("repo/id", "/cache")
-
         outcome = blocker.args[0]
         assert isinstance(outcome, ModelDownloadOutcome)
-        assert outcome.status is ModelDownloadStatus.SUCCEEDED
         assert outcome.target.repo_id == "repo/id"
         assert outcome.target.cache_dir == str(Path("/cache").resolve(strict=False))
-        assert outcome.model_path == "/path/to/model"
-        mock_mp.Process.assert_called_once()
-        mock_process.start.assert_called_once()
-
-    def test_download_failure(self, mock_multiprocessing, qtbot):
-        """Test failure signal emission."""
-        _, _, mock_queue = mock_multiprocessing
-
-        messages = [("error", "Network Error")]
-
-        def get_msg():
-            if messages:
-                return messages.pop(0)
-            raise stdlib_queue.Empty
-
-        mock_queue.get_nowait.side_effect = get_msg
-
-        downloader = ModelDownloader()
-
-        with qtbot.waitSignal(downloader.failed, timeout=1000) as blocker:
-            downloader.start_download("repo/id", "/cache")
-
-        outcome = blocker.args[0]
-        assert isinstance(outcome, ModelDownloadOutcome)
-        assert outcome.status is ModelDownloadStatus.FAILED
-        assert outcome.target.repo_id == "repo/id"
-        assert "Network Error" in outcome.diagnostic_message
-        assert "Network Error" not in outcome.message
+        context.Process.assert_called_once()
+        process.start.assert_called_once()
+        if success:
+            assert outcome.status is ModelDownloadStatus.SUCCEEDED
+            assert outcome.model_path == "/path/to/model"
+        else:
+            assert outcome.status is ModelDownloadStatus.FAILED
+            assert "Network Error" in outcome.diagnostic_message
+            assert "Network Error" not in outcome.message
 
     def test_download_deadline_terminates_owned_process_and_is_retryable(
         self,
@@ -469,14 +450,7 @@ class TestModelDownloader:
     ):
         """Terminal means both the worker thread and child process are gone."""
         _, mock_process, mock_queue = mock_multiprocessing
-        messages = [("finished", "/path/to/model")]
-
-        def get_msg():
-            if messages:
-                return messages.pop(0)
-            raise stdlib_queue.Empty
-
-        mock_queue.get_nowait.side_effect = get_msg
+        _queue_messages(mock_queue, ("finished", "/path/to/model"))
         mock_process.is_alive.side_effect = [True, False, False]
         downloader = ModelDownloader()
 
@@ -813,107 +787,69 @@ class TestDownloadWorker:
             (99, "Finalizing and verifying model…"),
         ]
 
-    def test_inactive_child_recovers_success_only_from_valid_pinned_snapshot(
-        self,
-    ) -> None:
-        worker = DownloadWorker(PRIMARY_MODEL_ID, "/cache")
-        observation = DownloadConsumptionResult(
-            ok=True,
-            public_message="",
-            diagnostic_message="",
-            model_cache_bytes=5_080_000_000,
-            total_cache_bytes=5_080_000_000,
-            available_disk_bytes=10_000_000_000,
-        )
-        validation = MagicMock(ok=True, snapshot_path="/cache/pinned-snapshot")
-
-        with (
-            patch(
-                "XBrainLab.llm.core.downloader.inspect_model_download_consumption",
-                return_value=observation,
-            ),
-            patch(
-                "XBrainLab.llm.core.downloader.model_snapshot_path",
-                return_value=Path("/cache/pinned-snapshot"),
-            ),
-            patch(
-                "XBrainLab.llm.core.downloader.validate_downloaded_model_cache",
-                return_value=validation,
-            ) as validate,
-        ):
-            assert worker._check_consumption_if_due(now=100.0) is True
-            assert (
-                worker._check_consumption_if_due(
-                    now=100.0 + MODEL_DOWNLOAD_INACTIVITY_SEC
-                )
-                is False
+    @pytest.fixture
+    def stalled_snapshot(self, monkeypatch):
+        def install(valid):
+            size = 5_080_000_000 if valid else 4_000_000_000
+            observation = DownloadConsumptionResult(
+                ok=True,
+                public_message="",
+                diagnostic_message="",
+                model_cache_bytes=size,
+                total_cache_bytes=size,
+                available_disk_bytes=10_000_000_000,
             )
+            snapshot = "/cache/pinned-snapshot"
+            validate = MagicMock(
+                return_value=MagicMock(
+                    ok=valid, snapshot_path=snapshot if valid else None
+                )
+            )
+            monkeypatch.setattr(
+                downloader,
+                "inspect_model_download_consumption",
+                lambda *args, **kwargs: observation,
+            )
+            monkeypatch.setattr(
+                downloader,
+                "model_snapshot_path",
+                lambda *args, **kwargs: Path(snapshot),
+            )
+            monkeypatch.setattr(downloader, "validate_downloaded_model_cache", validate)
+            return validate
 
+        return install
+
+    @pytest.mark.parametrize("valid", [True, False])
+    def test_stalled_download_requires_a_valid_pinned_snapshot(
+        self, stalled_snapshot, valid
+    ):
+        worker = DownloadWorker(PRIMARY_MODEL_ID, "/cache")
+        validate = stalled_snapshot(valid)
+        assert worker._check_consumption_if_due(now=100.0) is True
+        assert (
+            worker._check_consumption_if_due(now=100.0 + MODEL_DOWNLOAD_INACTIVITY_SEC)
+            is False
+        )
         validate.assert_called_once_with(
-            PRIMARY_MODEL_ID,
-            "/cache",
-            str(Path("/cache/pinned-snapshot")),
+            PRIMARY_MODEL_ID, "/cache", str(Path("/cache/pinned-snapshot"))
         )
-        assert worker._pending_terminal_kind == "finished"
-        assert worker._pending_terminal_payload == "/cache/pinned-snapshot"
-
-    def test_inactive_child_times_out_when_pinned_snapshot_is_not_valid(
-        self,
-    ) -> None:
-        worker = DownloadWorker(PRIMARY_MODEL_ID, "/cache")
-        observation = DownloadConsumptionResult(
-            ok=True,
-            public_message="",
-            diagnostic_message="",
-            model_cache_bytes=4_000_000_000,
-            total_cache_bytes=4_000_000_000,
-            available_disk_bytes=10_000_000_000,
+        assert worker._pending_terminal_kind == ("finished" if valid else "failed")
+        assert worker._pending_terminal_payload == (
+            "/cache/pinned-snapshot" if valid else MODEL_DOWNLOAD_INACTIVITY_DIAGNOSTIC
         )
-
-        with (
-            patch(
-                "XBrainLab.llm.core.downloader.inspect_model_download_consumption",
-                return_value=observation,
-            ),
-            patch(
-                "XBrainLab.llm.core.downloader.model_snapshot_path",
-                return_value=Path("/cache/pinned-snapshot"),
-            ),
-            patch(
-                "XBrainLab.llm.core.downloader.validate_downloaded_model_cache",
-                return_value=MagicMock(ok=False, snapshot_path=None),
-            ),
-        ):
-            assert worker._check_consumption_if_due(now=100.0) is True
-            assert (
-                worker._check_consumption_if_due(
-                    now=100.0 + MODEL_DOWNLOAD_INACTIVITY_SEC
-                )
-                is False
-            )
-
-        assert worker._pending_terminal_kind == "failed"
-        assert worker._pending_terminal_payload == MODEL_DOWNLOAD_INACTIVITY_DIAGNOSTIC
 
     def test_valid_stalled_snapshot_reaps_child_before_success_terminal(
-        self,
-    ) -> None:
+        self, stalled_snapshot
+    ):
         worker = DownloadWorker(PRIMARY_MODEL_ID, "/cache")
+        stalled_snapshot(True)
         successes: list[str] = []
         worker.download_finished.connect(successes.append)
         process = MagicMock()
         process.is_alive.side_effect = lambda: not process.terminate.called
         result_queue = MagicMock()
         result_queue.get_nowait.side_effect = stdlib_queue.Empty
-        observation = DownloadConsumptionResult(
-            ok=True,
-            public_message="",
-            diagnostic_message="",
-            model_cache_bytes=5_080_000_000,
-            total_cache_bytes=5_080_000_000,
-            available_disk_bytes=10_000_000_000,
-        )
-
         with (
             _patch_download_process_context(process, result_queue),
             patch(
@@ -923,21 +859,6 @@ class TestDownloadWorker:
             patch(
                 "XBrainLab.llm.core.downloader.MODEL_DOWNLOAD_INACTIVITY_SEC",
                 0.0,
-            ),
-            patch(
-                "XBrainLab.llm.core.downloader.inspect_model_download_consumption",
-                return_value=observation,
-            ),
-            patch(
-                "XBrainLab.llm.core.downloader.model_snapshot_path",
-                return_value=Path("/cache/pinned-snapshot"),
-            ),
-            patch(
-                "XBrainLab.llm.core.downloader.validate_downloaded_model_cache",
-                return_value=MagicMock(
-                    ok=True,
-                    snapshot_path="/cache/pinned-snapshot",
-                ),
             ),
         ):
             worker.run()
@@ -1165,14 +1086,7 @@ class TestDownloadWorker:
         mock_process = MagicMock()
         mock_process.is_alive.side_effect = [alive_at_poll, False, False]
         mock_queue = MagicMock()
-        messages = [("finished", "/model/path")]
-
-        def get_message():
-            if messages:
-                return messages.pop(0)
-            raise stdlib_queue.Empty
-
-        mock_queue.get_nowait.side_effect = get_message
+        _queue_messages(mock_queue, ("finished", "/model/path"))
 
         with _patch_download_process_context(mock_process, mock_queue):
             worker.run()

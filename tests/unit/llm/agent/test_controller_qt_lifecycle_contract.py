@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable
 from pathlib import Path
 from threading import Event
 from time import monotonic
@@ -12,6 +11,24 @@ from typing import Any, cast
 import pytest
 from PyQt6 import sip
 from PyQt6.QtCore import QObject, Qt, pyqtSignal, pyqtSlot
+
+from tests.qt_lifecycle import close_controller_and_wait
+from XBrainLab.backend.study import Study
+from XBrainLab.llm.agent import controller as controller_module
+from XBrainLab.llm.agent.controller import LLMController
+from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
+from XBrainLab.llm.agent.turn import (
+    AssistantGenerationRequest,
+    AssistantGenerationStopAcknowledgement,
+    AssistantTurnCorrelation,
+    AssistantTurnDeliveryPhase,
+    AssistantTurnRequest,
+    AssistantTurnTerminal,
+)
+from XBrainLab.llm.agent.worker import AgentWorker
+from XBrainLab.llm.core.config import LLMConfig
+
+from .controller_support import DeferredRagLifecycle, observe_shutdown
 
 CONTROLLER_SOURCE = Path(__file__).parents[4] / "XBrainLab/llm/agent/controller.py"
 WORKER_SOURCE = Path(__file__).parents[4] / "XBrainLab/llm/agent/worker.py"
@@ -32,52 +49,10 @@ class _WorkerThreadBlocker(QObject):
         self._release.wait(timeout=2)
 
 
-class _DeferredRagLifecycle:
-    """External RAG seam that leaves completion timing under the test's control."""
-
-    retriever = object()
-
-    def __init__(self, close_outcomes: list[bool | BaseException]) -> None:
-        self._close_outcomes = close_outcomes
-        self.close_calls = 0
-        self.cancelled_turn_ids: list[int] = []
-        self._callbacks: list[
-            tuple[int, str, Callable[[int, str, str, str], None]]
-        ] = []
-
-    @property
-    def pending_result_count(self) -> int:
-        return len(self._callbacks)
-
-    def retrieve(
-        self,
-        turn_id: int,
-        query: str,
-        callback: Callable[[int, str, str, str], None],
-        *,
-        allowed_tool_names: frozenset[str] | None = None,
-    ) -> bool:
-        del allowed_tool_names
-        self._callbacks.append((turn_id, query, callback))
-        return True
-
-    def cancel_retrieval(self, turn_id: int) -> bool:
-        self.cancelled_turn_ids.append(turn_id)
-        return True
-
-    def close(self) -> bool:
-        self.close_calls += 1
-        outcome = self._close_outcomes.pop(0)
-        if isinstance(outcome, BaseException):
-            raise outcome
-        return outcome
-
-    def deliver_latest_result(self) -> None:
-        turn_id, query, callback = self._callbacks[-1]
-        callback(turn_id, query, "late context", "")
-
-    def permit_final_cleanup(self) -> None:
-        self._close_outcomes[:] = [True]
+def _wait_for_exit(qtbot, thread):
+    qtbot.waitUntil(
+        lambda: sip.isdeleted(thread) or not thread.isRunning(), timeout=2000
+    )
 
 
 def test_assistant_shutdown_source_forbids_nested_loops_and_blocking_waits() -> None:
@@ -138,8 +113,6 @@ def test_assistant_shutdown_source_forbids_nested_loops_and_blocking_waits() -> 
 
 def test_real_controller_close_completes_from_worker_and_thread_signals(qtbot) -> None:
     """The first close returns immediately; Qt terminals complete ownership."""
-    from XBrainLab.backend.study import Study
-    from XBrainLab.llm.agent.controller import LLMController
 
     class _Retriever:
         def __init__(self) -> None:
@@ -161,20 +134,14 @@ def test_real_controller_close_completes_from_worker_and_thread_signals(qtbot) -
     controller = LLMController(Study(), rag_lifecycle=rag_lifecycle)  # type: ignore[arg-type]
     worker = controller.worker
     thread = controller.worker_thread
-    terminals: list[tuple[bool, str]] = []
-    controller.shutdown_finished.connect(
-        lambda ok, message: terminals.append((ok, message))
-    )
+    terminals = observe_shutdown(controller)
 
     started = monotonic()
     assert controller.close() is False
     assert monotonic() - started < 0.1
 
     qtbot.waitUntil(lambda: bool(terminals), timeout=2_000)
-    qtbot.waitUntil(
-        lambda: sip.isdeleted(thread) or not thread.isRunning(),
-        timeout=2_000,
-    )
+    _wait_for_exit(qtbot, thread)
     assert terminals == [(True, "")]
     assert controller.worker is None
     assert controller.close() is True
@@ -194,22 +161,15 @@ def test_real_qt_close_retries_failed_rag_cleanup(
     first_close_outcome: bool | BaseException,
 ) -> None:
     """RAG failure stays retryable while real QObject/QThread cleanup completes."""
-    from XBrainLab.backend.study import Study
-    from XBrainLab.llm.agent.controller import LLMController
-    from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
-    from XBrainLab.llm.agent.worker import AgentWorker
 
-    rag_lifecycle = _DeferredRagLifecycle([first_close_outcome, True])
+    rag_lifecycle = DeferredRagLifecycle([first_close_outcome, True])
     controller = LLMController(
         Study(),
         rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, rag_lifecycle),
     )
     worker = controller.worker
     thread = controller.worker_thread
-    terminals: list[tuple[bool, str]] = []
-    controller.shutdown_finished.connect(
-        lambda ok, message: terminals.append((bool(ok), str(message or "")))
-    )
+    terminals = observe_shutdown(controller)
 
     try:
         assert isinstance(worker, AgentWorker)
@@ -234,39 +194,22 @@ def test_real_qt_close_retries_failed_rag_cleanup(
             qtbot.waitUntil(lambda: controller.worker is None, timeout=2_000)
             assert controller.close() is True
 
-    qtbot.waitUntil(
-        lambda: sip.isdeleted(thread) or not thread.isRunning(),
-        timeout=2_000,
-    )
+    _wait_for_exit(qtbot, thread)
 
 
 def test_real_qt_shutdown_fences_late_rag_stop_and_new_typed_turn(qtbot) -> None:
     """Shutdown cancels one deferred RAG turn before any later delivery can run."""
-    from tests.qt_lifecycle import close_controller_and_wait
-    from XBrainLab.backend.study import Study
-    from XBrainLab.llm.agent.controller import LLMController
-    from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
-    from XBrainLab.llm.agent.turn import (
-        AssistantTurnCorrelation,
-        AssistantTurnDeliveryPhase,
-        AssistantTurnRequest,
-        AssistantTurnTerminal,
-    )
-    from XBrainLab.llm.agent.worker import AgentWorker
 
-    rag_lifecycle = _DeferredRagLifecycle([True])
+    rag_lifecycle = DeferredRagLifecycle([True])
     controller = LLMController(
         Study(),
         rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, rag_lifecycle),
     )
     worker = controller.worker
     thread = controller.worker_thread
-    shutdown_terminals: list[tuple[bool, str]] = []
     turn_terminals: list[AssistantTurnTerminal] = []
     generation_requests: list[object] = []
-    controller.shutdown_finished.connect(
-        lambda ok, message: shutdown_terminals.append((bool(ok), str(message or "")))
-    )
+    shutdown_terminals = observe_shutdown(controller)
     controller.turn_finished.connect(turn_terminals.append)
     controller.sig_generate.connect(generation_requests.append)
 
@@ -292,7 +235,7 @@ def test_real_qt_shutdown_fences_late_rag_stop_and_new_typed_turn(qtbot) -> None
         assert rejected.phase is AssistantTurnDeliveryPhase.REJECTED
         assert rejected.message == "Assistant controller is closing."
 
-        rag_lifecycle.deliver_latest_result()
+        rag_lifecycle.complete(features="late context")
         controller.stop_generation()
         qtbot.waitUntil(lambda: bool(shutdown_terminals), timeout=2_000)
 
@@ -309,28 +252,13 @@ def test_real_qt_shutdown_fences_late_rag_stop_and_new_typed_turn(qtbot) -> None
 
     assert worker is not None
     qtbot.waitUntil(lambda: sip.isdeleted(worker), timeout=2_000)
-    qtbot.waitUntil(
-        lambda: sip.isdeleted(thread) or not thread.isRunning(),
-        timeout=2_000,
-    )
+    _wait_for_exit(qtbot, thread)
 
 
 def test_real_qt_shutdown_supersedes_a_pending_worker_stop_ack(qtbot) -> None:
     """A real worker's delayed cancellation acknowledgement cannot reopen shutdown."""
-    from tests.qt_lifecycle import close_controller_and_wait
-    from XBrainLab.backend.study import Study
-    from XBrainLab.llm.agent.controller import LLMController
-    from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
-    from XBrainLab.llm.agent.turn import (
-        AssistantGenerationStopAcknowledgement,
-        AssistantTurnCorrelation,
-        AssistantTurnDeliveryPhase,
-        AssistantTurnRequest,
-        AssistantTurnTerminal,
-    )
-    from XBrainLab.llm.agent.worker import AgentWorker
 
-    rag_lifecycle = _DeferredRagLifecycle([True])
+    rag_lifecycle = DeferredRagLifecycle([True])
     controller = LLMController(
         Study(),
         rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, rag_lifecycle),
@@ -354,7 +282,7 @@ def test_real_qt_shutdown_supersedes_a_pending_worker_stop_ack(qtbot) -> None:
             )
         )
         assert accepted.phase is AssistantTurnDeliveryPhase.ACCEPTED
-        rag_lifecycle.deliver_latest_result()
+        rag_lifecycle.complete(features="late context")
         generation_id = controller._turn_orchestrator.active_generation_id
         assert generation_id is not None
 
@@ -389,16 +317,11 @@ def test_real_qt_shutdown_supersedes_a_pending_worker_stop_ack(qtbot) -> None:
         close_controller_and_wait(controller, qtbot)
 
     qtbot.waitUntil(lambda: sip.isdeleted(worker), timeout=2_000)
-    qtbot.waitUntil(
-        lambda: sip.isdeleted(thread) or not thread.isRunning(),
-        timeout=2_000,
-    )
+    _wait_for_exit(qtbot, thread)
 
 
 def test_controller_terminal_waits_for_native_cleanup_after_finished(qtbot) -> None:
     """A finished signal must not release ownership before deferred deletion."""
-    from XBrainLab.backend.study import Study
-    from XBrainLab.llm.agent.controller import LLMController
 
     controller = LLMController(Study())
     worker = controller.worker
@@ -407,10 +330,7 @@ def test_controller_terminal_waits_for_native_cleanup_after_finished(qtbot) -> N
     release = Event()
     blocker = _WorkerThreadBlocker(entered, release)
     thread.finished.connect(blocker._block, Qt.ConnectionType.DirectConnection)
-    terminals: list[tuple[bool, str]] = []
-    controller.shutdown_finished.connect(
-        lambda ok, message: terminals.append((ok, message))
-    )
+    terminals = observe_shutdown(controller)
 
     try:
         assert controller.close() is False
@@ -436,8 +356,6 @@ def test_shutdown_timeout_stays_pending_until_the_native_thread_exits(
     monkeypatch,
 ) -> None:
     """Timeout reports pending cleanup and only succeeds after native exit."""
-    from XBrainLab.backend.study import Study
-    from XBrainLab.llm.agent import controller as controller_module
 
     monkeypatch.setattr(controller_module, "WORKER_SHUTDOWN_TIMEOUT_MS", 25)
     controller = controller_module.LLMController(Study())
@@ -452,12 +370,9 @@ def test_shutdown_timeout_stays_pending_until_the_native_thread_exits(
     blocker.block_requested.emit()
     assert entered.wait(timeout=1)
 
-    terminals: list[tuple[bool, str]] = []
     late_statuses: list[str] = []
     late_runtime_snapshots: list[Any] = []
-    controller.shutdown_finished.connect(
-        lambda ok, message: terminals.append((ok, message))
-    )
+    terminals = observe_shutdown(controller)
     controller.status_update.connect(late_statuses.append)
     controller.runtime_state_changed.connect(late_runtime_snapshots.append)
 
@@ -480,10 +395,7 @@ def test_shutdown_timeout_stays_pending_until_the_native_thread_exits(
         assert terminals == [terminals[0]]
     finally:
         release.set()
-        qtbot.waitUntil(
-            lambda: sip.isdeleted(thread) or not thread.isRunning(),
-            timeout=2_000,
-        )
+        _wait_for_exit(qtbot, thread)
 
     qtbot.waitUntil(lambda: len(terminals) == 2, timeout=2_000)
     assert terminals[1] == (True, "")
@@ -491,17 +403,7 @@ def test_shutdown_timeout_stays_pending_until_the_native_thread_exits(
     assert controller.close() is True
 
 
-def test_real_qobject_worker_shutdown_waits_only_for_finished_signal(
-    qtbot,
-    monkeypatch,
-) -> None:
-    """A live native generation makes shutdown pending without blocking its owner."""
-    from XBrainLab.llm.agent.turn import (
-        AssistantGenerationRequest,
-    )
-    from XBrainLab.llm.agent.worker import AgentWorker
-    from XBrainLab.llm.core.config import LLMConfig
-
+def _blocked_generation(timeout):
     started = Event()
     release = Event()
 
@@ -516,7 +418,7 @@ def test_real_qobject_worker_shutdown_waits_only_for_finished_signal(
         def generate_stream(self, _messages, *, profile):
             del profile
             started.set()
-            release.wait(timeout=2)
+            release.wait(timeout=timeout)
             yield "done"
 
         def cancel_generation(self, *, wait_timeout: float) -> bool:
@@ -529,7 +431,16 @@ def test_real_qobject_worker_shutdown_waits_only_for_finished_signal(
             self.active_backend = None
             return True
 
-    engine = _BlockingEngine()
+    return started, release, _BlockingEngine()
+
+
+def test_real_qobject_worker_shutdown_waits_only_for_finished_signal(
+    qtbot,
+    monkeypatch,
+) -> None:
+    """A live native generation makes shutdown pending without blocking its owner."""
+
+    started, release, engine = _blocked_generation(2)
     worker = AgentWorker()
     worker.engine = engine  # type: ignore[assignment]
     terminals: list[bool] = []
@@ -563,11 +474,7 @@ def test_real_qobject_worker_shutdown_waits_only_for_finished_signal(
         release.set()
         generation_thread = worker.generation_thread
         if generation_thread is not None:
-            qtbot.waitUntil(
-                lambda: sip.isdeleted(generation_thread)
-                or not generation_thread.isRunning(),
-                timeout=2_000,
-            )
+            _wait_for_exit(qtbot, generation_thread)
         if worker.timeout_timer is not None:
             worker.timeout_timer.stop()
 
@@ -577,40 +484,8 @@ def test_controller_timeout_does_not_finalize_with_live_generation(
     monkeypatch,
 ) -> None:
     """A timeout stays pending until the worker's generation thread is terminal."""
-    from XBrainLab.backend.study import Study
-    from XBrainLab.llm.agent import controller as controller_module
-    from XBrainLab.llm.agent.turn import (
-        AssistantGenerationRequest,
-    )
-    from XBrainLab.llm.core.config import LLMConfig
 
-    started = Event()
-    release = Event()
-
-    class _BlockingEngine:
-        def __init__(self) -> None:
-            self.config = LLMConfig()
-            self.config.timeout = 60
-            self.close_calls = 0
-            self.active_backend = self
-            self.restart_required = False
-
-        def generate_stream(self, _messages, *, profile):
-            del profile
-            started.set()
-            release.wait(timeout=3)
-            yield "done"
-
-        def cancel_generation(self, *, wait_timeout: float) -> bool:
-            del wait_timeout
-            return False
-
-        def close(self, *, wait_timeout: float = 0.0) -> bool:
-            del wait_timeout
-            self.close_calls += 1
-            self.active_backend = None
-            return True
-
+    started, release, engine = _blocked_generation(3)
     monkeypatch.setattr(controller_module, "WORKER_SHUTDOWN_TIMEOUT_MS", 25)
     monkeypatch.setattr(
         controller_module,
@@ -622,12 +497,8 @@ def test_controller_timeout_does_not_finalize_with_live_generation(
     worker = controller.worker
     assert worker is not None
     worker_thread = controller.worker_thread
-    engine = _BlockingEngine()
     worker.engine = engine  # type: ignore[assignment]
-    terminals: list[tuple[bool, str]] = []
-    controller.shutdown_finished.connect(
-        lambda ok, message: terminals.append((ok, message))
-    )
+    terminals = observe_shutdown(controller)
     request = AssistantGenerationRequest.from_messages(
         [{"role": "user", "content": "run"}],
     ).correlated(1)
@@ -651,10 +522,7 @@ def test_controller_timeout_does_not_finalize_with_live_generation(
         release.set()
 
     qtbot.waitUntil(lambda: any(ok for ok, _ in terminals), timeout=2_000)
-    qtbot.waitUntil(
-        lambda: sip.isdeleted(worker_thread) or not worker_thread.isRunning(),
-        timeout=2_000,
-    )
+    _wait_for_exit(qtbot, worker_thread)
     assert terminals[-1] == (True, "")
     assert controller.worker is None
     assert engine.close_calls == 1

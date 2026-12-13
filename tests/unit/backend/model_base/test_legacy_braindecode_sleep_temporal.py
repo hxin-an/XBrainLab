@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import pytest
-import torch
 
-from .model_parity import assert_same_output, copy_upstream_weights, resolve_model_class
+from .model_parity import (
+    assert_finite_backward,
+    assert_parity,
+    inputs_for,
+)
 
 _SLEEP_TEMPORAL_MODELS = (
     ("tcn", "BDTCN"),
@@ -105,19 +108,8 @@ def test_local_sleep_temporal_strictly_loads_upstream_state_and_matches_output(
     module_name: str,
     class_name: str,
 ) -> None:
-    upstream_class = resolve_model_class(module_name, class_name, bundled=False)
-    legacy_class = resolve_model_class(module_name, class_name, bundled=True)
-    kwargs, input_shape = _model_case(class_name)
-
-    torch.manual_seed(71)
-    upstream = upstream_class(**kwargs).eval()
-    legacy = legacy_class(**kwargs).eval()
-
-    copy_upstream_weights(upstream, legacy)
-
-    generator = torch.Generator().manual_seed(73)
-    inputs = torch.randn(*input_shape, generator=generator)
-    assert_same_output(upstream, legacy, inputs)
+    kwargs, shape = _model_case(class_name)
+    assert_parity(module_name, class_name, kwargs, inputs_for(73, *shape), seed=71)
 
 
 @pytest.mark.parametrize(
@@ -128,19 +120,7 @@ def test_local_sleep_temporal_representatives_support_finite_backward(
     module_name: str,
     class_name: str,
 ) -> None:
-    model_class = resolve_model_class(module_name, class_name, bundled=True)
-    kwargs, input_shape = _model_case(class_name)
-    model = model_class(**kwargs).train()
-    inputs = torch.randn(*input_shape, generator=torch.Generator().manual_seed(79))
-
-    loss = model(inputs).square().mean()
-    loss.backward()
-
-    gradients = [
-        parameter.grad for parameter in model.parameters() if parameter.requires_grad
-    ]
-    assert gradients
-    assert all(gradient is not None for gradient in gradients)
-    assert all(
-        torch.isfinite(gradient).all() for gradient in gradients if gradient is not None
+    kwargs, shape = _model_case(class_name)
+    assert_finite_backward(
+        module_name, class_name, kwargs, inputs_for(79, *shape), all_parameters=True
     )

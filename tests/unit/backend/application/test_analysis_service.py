@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
@@ -11,7 +11,6 @@ import numpy as np
 import pytest
 import torch
 
-from tests.split_data import materialized_dataset
 from tests.unit.backend.application.application_test_support import (
     _valid_training_option,
 )
@@ -60,7 +59,6 @@ from XBrainLab.backend.application.training_runtime import (
     TrainingProjectionReadPort,
     TrainingRuntimeContext,
 )
-from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.saliency.policy import normalize_saliency_params
 from XBrainLab.backend.training.manager import (
     PostTrainingSaliencyTarget,
@@ -77,6 +75,8 @@ from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingRunIdentity,
 )
+
+from .analysis_data import analysis_dataset
 
 
 @dataclass
@@ -123,20 +123,6 @@ class _Plan:
         return list(self._runs)
 
 
-def _dataset(shape=(8, 2, 16)):
-    epoch = Epochs([])
-    epoch.data = np.broadcast_to(np.float32(0), shape)
-    epoch.label = np.zeros(shape[0], dtype=np.int64)
-    epoch.label_map = {0: "Left"}
-    epoch.ch_names = [f"C{i}" for i in range(shape[1])]
-    epoch.sfreq = 128
-    dataset = materialized_dataset(epoch)
-    dataset.train_mask.fill(False)
-    dataset.val_mask.fill(False)
-    dataset.test_mask.fill(True)
-    return dataset
-
-
 def _runtime(
     plans=(),
     *,
@@ -148,7 +134,7 @@ def _runtime(
     runtime = Mock(spec_set=TrainingProjectionReadPort)
     runtime.training_plan_holders.side_effect = lambda: tuple(plans)
     runtime.resource_context.return_value = TrainingRuntimeContext(
-        datasets=datasets or (_dataset(),),
+        datasets=datasets or (analysis_dataset(),),
         training_option=training_option or _valid_training_option(batch_size=2),
         model_holder=model_holder
         or ModelHolder(lambda **_: torch.nn.Linear(32, 32, bias=False), {}),
@@ -642,6 +628,7 @@ def test_analysis_service_never_returns_ui_evaluation_objects() -> None:
     )
 
     assert "plan_objects" not in diagnostics
+    assert "metrics" not in diagnostics["plans"][0]
     assert "pooled_eval_results" not in diagnostics
     assert "model_summaries" not in diagnostics
     assert diagnostics["plans"][0]["identity"] == {"plan_index": 0}
@@ -649,20 +636,6 @@ def test_analysis_service_never_returns_ui_evaluation_objects() -> None:
         "plan_index": 0,
         "run_index": 0,
     }
-
-
-def test_analysis_service_catalog_is_summary_only() -> None:
-    plan = _Plan("Plan A", [_Run(finished=True), _Run(finished=False)])
-    service, _visualization = _service(plans=[plan])
-
-    _message, diagnostics = _expect_payload(
-        service.handle_evaluate(EvaluateCommand()),
-    )
-
-    assert "plan_objects" not in diagnostics
-    assert "metrics" not in diagnostics["plans"][0]
-    assert "pooled_eval_results" not in diagnostics
-    assert "model_summaries" not in diagnostics
 
 
 def test_analysis_service_visualize_and_saliency_handlers() -> None:
@@ -778,7 +751,9 @@ def test_analysis_service_rejects_oversized_saliency_before_evaluator(
     option = _valid_training_option(batch_size=32)
     option.use_cpu = False
     option.gpu_idx = 0
-    runtime = _runtime(datasets=(_dataset((64, 128, 4096)),), training_option=option)
+    runtime = _runtime(
+        datasets=(analysis_dataset((64, 128, 4096)),), training_option=option
+    )
     visualization = _EvaluatorSentinelController()
     service = AnalysisCommandService(
         training_runtime=runtime,
@@ -816,7 +791,7 @@ def test_analysis_service_recomputes_actual_warning_preflight_before_receipt_con
 ) -> None:
     """Exercise real admission/storage without starting an attribution job."""
 
-    dataset = _dataset()
+    dataset = analysis_dataset()
     dataset.epoch_data.data = dataset.epoch_data.data.copy()
     holder = ModelHolder(lambda **_: torch.nn.Linear(32, 2), {})
     option = _valid_training_option(batch_size=2)
@@ -879,16 +854,13 @@ def test_analysis_service_recomputes_actual_warning_preflight_before_receipt_con
     assert manager.get_saliency_params() is None
     assert notifications == []
 
-    _message, diagnostics = _expect_payload(
-        service.handle_saliency(
-            SaliencyCommand(
-                method="SmoothGrad",
-                params=command_params,
-                resource_preflight_confirmed=True,
-                resource_preflight_token=challenge.challenge_id,
-            )
-        )
+    approved = SaliencyCommand(
+        method="SmoothGrad",
+        params=command_params,
+        resource_preflight_confirmed=True,
+        resource_preflight_token=challenge.challenge_id,
     )
+    _message, diagnostics = _expect_payload(service.handle_saliency(approved))
 
     assert probes == [None, None]
     assert diagnostics["resource_preflight"]["risk_level"] == "warning"
@@ -897,14 +869,7 @@ def test_analysis_service_recomputes_actual_warning_preflight_before_receipt_con
     assert notifications == ["changed"]
 
     with pytest.raises(ResourceConfirmationRequiredError):
-        service.handle_saliency(
-            SaliencyCommand(
-                method="SmoothGrad",
-                params=command_params,
-                resource_preflight_confirmed=True,
-                resource_preflight_token=challenge.challenge_id,
-            )
-        )
+        service.handle_saliency(replace(approved))
 
     assert probes == [None, None, None]
     assert manager.get_saliency_params() == expected_params
@@ -932,28 +897,19 @@ def test_analysis_service_requires_matching_receipt_for_risky_saliency(
     assert challenge.command_name == "saliency"
     assert visualization.params is None
 
-    _message, diagnostics = _expect_payload(
-        service.handle_saliency(
-            SaliencyCommand(
-                method="Gradient",
-                resource_preflight_confirmed=True,
-                resource_preflight_token=challenge.challenge_id,
-            )
-        )
+    approved = SaliencyCommand(
+        method="Gradient",
+        resource_preflight_confirmed=True,
+        resource_preflight_token=challenge.challenge_id,
     )
+    _message, diagnostics = _expect_payload(service.handle_saliency(approved))
 
     assert visualization.params is not None
     assert diagnostics["resource_preflight"]["risk_level"] == risk_level
     assert diagnostics["resource_preflight"]["confirmation_receipt_reused"] is True
 
     with pytest.raises(ResourceConfirmationRequiredError) as replayed:
-        service.handle_saliency(
-            SaliencyCommand(
-                method="Gradient",
-                resource_preflight_confirmed=True,
-                resource_preflight_token=challenge.challenge_id,
-            )
-        )
+        service.handle_saliency(replace(approved))
 
     assert _resource_challenge(replayed.value).challenge_id != challenge.challenge_id
     assert visualization.saliency_set_calls == 1
@@ -1193,50 +1149,32 @@ def test_analysis_service_reports_montage_setup_without_plot_views() -> None:
     assert visualize["plot_views_available"] is False
 
 
-def test_analysis_service_requires_channel_positions_for_3d_plot() -> None:
+@pytest.mark.parametrize("preparation", ["not_applicable", "pending"])
+def test_summary_explains_missing_channel_positions(preparation):
     state = _state(
         saliency_available=True,
         saliency_configured=True,
         finished_runs=1,
         montage_available=False,
         channel_positions_available=False,
+        montage_preparation_state=preparation,
     )
-    service, _visualization = _service(state=state)
-
-    _message, visualize = _expect_payload(
-        service.handle_visualize(VisualizeCommand(view="summary")),
+    service, _ = _service(state=state)
+    _, summary = _expect_payload(
+        service.handle_visualize(VisualizeCommand(view="summary"))
     )
-
-    assert "saliency map" in visualize["available_views"]
-    assert "3D plot" not in visualize["available_views"]
-    assert visualize["blocked_views"]["3D plot"] == [
-        "Configure a 3D Electrode Layout in Dataset before opening the 3D plot."
-    ]
-    assert "topographic map" not in visualize["available_views"]
-    assert visualize["blocked_views"]["topographic map"] == [
-        "Configure Electrode Layout in Dataset before opening the topographic map."
-    ]
-
-
-def test_analysis_service_keeps_pending_position_blocks_in_preparing_state() -> None:
-    state = _state(
-        saliency_available=True,
-        saliency_configured=True,
-        finished_runs=1,
-        montage_available=False,
-        channel_positions_available=False,
-        montage_preparation_state="pending",
-    )
-    service, _visualization = _service(state=state)
-
-    _message, visualize = _expect_payload(
-        service.handle_visualize(VisualizeCommand(view="summary")),
-    )
-
-    assert visualize["blocked_views"]["topographic map"] == [
-        "Preparing electrode positions..."
-    ]
-    assert visualize["blocked_views"]["3D plot"] == ["Preparing electrode positions..."]
+    assert "saliency map" in summary["available_views"]
+    for view, layout in [
+        ("3D plot", "a 3D Electrode Layout"),
+        ("topographic map", "Electrode Layout"),
+    ]:
+        assert view not in summary["available_views"]
+        reason = (
+            "Preparing electrode positions..."
+            if preparation == "pending"
+            else f"Configure {layout} in Dataset before opening the {view}."
+        )
+        assert summary["blocked_views"][view] == [reason]
 
 
 def test_analysis_service_returns_only_detached_visualization_summary() -> None:

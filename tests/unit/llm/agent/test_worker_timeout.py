@@ -33,46 +33,53 @@ def _request(
     return request.correlated(generation_id)
 
 
+def _blocking_generation(timeout):
+    started = Event()
+    cancellation = Event()
+    release = Event()
+
+    class BlockingEngine:
+        def __init__(self) -> None:
+            self.config = LLMConfig()
+            self.config.timeout = timeout
+            self.active_backend = self
+            self.restart_required = False
+            self.calls = 0
+            self.active = 0
+            self.max_active = 0
+            self.lock = Lock()
+
+        def generate_stream(self, _messages, *, profile):
+            del profile
+            with self.lock:
+                self.calls += 1
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+            started.set()
+            release.wait(timeout=2)
+            try:
+                yield "done"
+            finally:
+                with self.lock:
+                    self.active -= 1
+
+        def cancel_generation(self, *, wait_timeout: float) -> bool:
+            del wait_timeout
+            cancellation.set()
+            return release.is_set()
+
+        def close(self, *, wait_timeout):
+            return release.is_set()
+
+    return started, cancellation, release, BlockingEngine()
+
+
 class TestAgentWorkerTimeout:
     """Test suite for Agent timeout protection."""
 
     def test_timeout_retry_never_overlaps_live_generation(self, qtbot):
-        started = Event()
-        cancellation = Event()
-        release = Event()
-
-        class BlockingEngine:
-            def __init__(self) -> None:
-                self.config = LLMConfig()
-                self.config.timeout = 30
-                self.active_backend = self
-                self.restart_required = False
-                self.calls = 0
-                self.active = 0
-                self.max_active = 0
-                self.lock = Lock()
-
-            def generate_stream(self, _messages, *, profile):
-                del profile
-                with self.lock:
-                    self.calls += 1
-                    self.active += 1
-                    self.max_active = max(self.max_active, self.active)
-                started.set()
-                release.wait(timeout=2)
-                try:
-                    yield "done"
-                finally:
-                    with self.lock:
-                        self.active -= 1
-
-            def cancel_generation(self, *, wait_timeout: float) -> bool:
-                del wait_timeout
-                cancellation.set()
-                return release.is_set()
-
+        started, cancellation, release, engine = _blocking_generation(30)
         worker = AgentWorker()
-        engine = BlockingEngine()
         worker.engine = cast(Any, engine)
         lifecycle_errors: list[str] = []
         generation_errors: list[tuple[int, str]] = []
@@ -141,33 +148,8 @@ class TestAgentWorkerTimeout:
             assert lifecycle_errors == []
 
     def test_cancel_ack_reaches_controller_only_after_thread_exit(self, qtbot):
-        started = Event()
-        cancellation = Event()
-        release = Event()
-
-        class BlockingEngine:
-            def __init__(self) -> None:
-                self.config = LLMConfig()
-                self.config.timeout = 60
-                self.active_backend = self
-                self.restart_required = False
-
-            def generate_stream(self, _messages, *, profile):
-                del profile
-                started.set()
-                release.wait(timeout=2)
-                yield "done"
-
-            def cancel_generation(self, *, wait_timeout: float) -> bool:
-                del wait_timeout
-                cancellation.set()
-                return release.is_set()
-
-            def close(self, *, wait_timeout: float) -> bool:
-                return release.is_set()
-
+        started, cancellation, release, engine = _blocking_generation(60)
         worker = AgentWorker()
-        engine = BlockingEngine()
         worker.engine = cast(Any, engine)
         controller = LLMController(
             Study(), worker_factory=lambda: worker, rag_enabled=False

@@ -2,16 +2,14 @@ from __future__ import annotations
 
 # pyright: reportArgumentType=false
 import importlib
-from pathlib import Path
 
 import pytest
-import torch
 
 from .model_parity import (
     assert_finite_backward,
-    assert_same_output,
-    copy_upstream_weights,
-    resolve_model_class,
+    assert_offline,
+    assert_parity,
+    inputs_for,
 )
 
 _ATTENTION_MODELS = (
@@ -159,18 +157,13 @@ def test_local_attention_strictly_loads_upstream_state_and_matches_output(
     module_name: str,
     class_name: str,
 ) -> None:
-    upstream_class = resolve_model_class(module_name, class_name, bundled=False)
-    legacy_class = resolve_model_class(module_name, class_name, bundled=True)
-    kwargs = _model_kwargs(class_name)
-
-    torch.manual_seed(151)
-    upstream = upstream_class(**kwargs).eval()
-    legacy = legacy_class(**kwargs).eval()
-
-    copy_upstream_weights(upstream, legacy)
-
-    inputs = torch.randn(2, 4, 256, generator=torch.Generator().manual_seed(157))
-    assert_same_output(upstream, legacy, inputs)
+    assert_parity(
+        module_name,
+        class_name,
+        _model_kwargs(class_name),
+        inputs_for(157, 2, 4, 256),
+        seed=151,
+    )
 
 
 @pytest.mark.parametrize(
@@ -185,31 +178,13 @@ def test_local_attention_representatives_support_finite_backward(
     module_name: str,
     class_name: str,
 ) -> None:
-    model_class = resolve_model_class(module_name, class_name, bundled=True)
-    model = model_class(**_model_kwargs(class_name)).train()
-    inputs = torch.randn(2, 4, 256, generator=torch.Generator().manual_seed(163))
-
-    assert_finite_backward(model, inputs)
+    assert_finite_backward(
+        module_name, class_name, _model_kwargs(class_name), inputs_for(163, 2, 4, 256)
+    )
 
 
 def test_local_steegformer_never_downloads_channel_metadata() -> None:
-    source_path = Path(
-        importlib.import_module(
-            "XBrainLab.backend.model_base.legacy_braindecode.models.steegformer"
-        ).__file__
-    )
-    source = source_path.read_text(encoding="utf-8")
-
-    for forbidden_surface in (
-        "Hugging Face Hub",
-        "Hub API",
-        "_hub_mixin_config",
-        "from_pretrained",
-        "hf_hub_download",
-        "huggingface_hub",
-    ):
-        assert forbidden_surface not in source
-
+    assert_offline("steegformer", "Hub API")
     with pytest.raises(ValueError, match="chan_pos_idx"):
         importlib.import_module(
             "XBrainLab.backend.model_base.legacy_braindecode.models.steegformer"

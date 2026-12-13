@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 import XBrainLab.backend.dataset.epochs as epochs_module
 from XBrainLab.backend.dataset.epochs import Epochs
@@ -21,69 +22,35 @@ from .test_epochs import (
 )
 
 
-def test_dataset_generator_handle_individual(
-    epochs,  # noqa: F811
-):
-    train_type = TrainingType.IND
-    is_cross_validation = False
-    split_value = 1
-    split_unit = SplitUnit.NUMBER
-    test_splitter_list = [DataSplitter(SplitByType.SESSION, split_value, split_unit)]
-    split_value = 0.25
-    split_unit = SplitUnit.RATIO
-    val_splitter_list = [DataSplitter(ValSplitByType.TRIAL, split_value, split_unit)]
-    config = DataSplittingConfig(
-        train_type, is_cross_validation, val_splitter_list, test_splitter_list
+@pytest.mark.parametrize("cv", [False, True])
+def test_individual_session_holdout(epochs, cv):  # noqa: F811
+    test = (
+        DataSplitter(SplitByType.SESSION, 2, SplitUnit.KFOLD)
+        if cv
+        else DataSplitter(SplitByType.SESSION, 1, SplitUnit.NUMBER)
     )
-    generator = DatasetGenerator(epochs, config)
+    validation = DataSplitter(ValSplitByType.TRIAL, 0.25, SplitUnit.RATIO)
+    generator = DatasetGenerator(
+        epochs, DataSplittingConfig(TrainingType.IND, cv, [validation], [test])
+    )
     result = generator.generate()
     assert generator.generate() is result
-    assert len(result) == len(subject_list)
-    for subject, dataset in enumerate(result):
-        assert dataset.get_name() == f"Subject-{subject + 1}_0"
-        assert set(epochs.subject[dataset.test_mask]) == {subject}
-        test_sessions = set(epochs.session[dataset.test_mask])
-        assert len(test_sessions) == 1
-        assert not test_sessions & set(
-            epochs.session[dataset.train_mask | dataset.val_mask]
-        )
-        assert dataset.get_test_len() == block_size
-        assert dataset.get_val_len() == block_size // 4
-        assert dataset.get_train_len() == block_size - block_size // 4
-
-
-def test_dataset_generator_handle_individual_cross_validation(
-    epochs,  # noqa: F811
-):
-    train_type = TrainingType.IND
-    is_cross_validation = True
-    split_value = 2
-    split_unit = SplitUnit.KFOLD
-    test_splitter_list = [DataSplitter(SplitByType.SESSION, split_value, split_unit)]
-    split_value = 0.25
-    split_unit = SplitUnit.RATIO
-    val_splitter_list = [DataSplitter(ValSplitByType.TRIAL, split_value, split_unit)]
-    config = DataSplittingConfig(
-        train_type, is_cross_validation, val_splitter_list, test_splitter_list
-    )
-    generator = DatasetGenerator(epochs, config)
-    result = generator.generate()
-    assert len(result) == len(subject_list) * len(session_list)
-    cohort_ids = [dataset.cross_validation_cohort_id for dataset in result]
-    assert all(isinstance(cohort_id, str) and cohort_id for cohort_id in cohort_ids)
-    assert len(set(cohort_ids)) == len(subject_list)
-    for i in range(len(subject_list)):
-        subject_cohort_ids = {
-            cohort_ids[i * len(session_list) + j] for j in range(len(session_list))
-        }
-        assert len(subject_cohort_ids) == 1
-        folds = result[i * len(session_list) : (i + 1) * len(session_list)]
-        assert np.array_equal(
-            np.logical_or.reduce([d.test_mask for d in folds]), epochs.subject == i
-        )
-        for j, dataset in enumerate(folds):
-            assert dataset.get_name() == f"Subject-{i + 1}_{j}"
-            assert set(epochs.subject[dataset.test_mask]) == {i}
+    count = len(session_list) if cv else 1
+    assert len(result) == len(subject_list) * count
+    if cv:
+        cohorts = [d.cross_validation_cohort_id for d in result]
+        assert all(isinstance(c, str) and c for c in cohorts)
+        assert len(set(cohorts)) == len(subject_list)
+    for subject in range(len(subject_list)):
+        folds = result[subject * count : (subject + 1) * count]
+        if cv:
+            assert len({d.cross_validation_cohort_id for d in folds}) == 1
+            np.testing.assert_array_equal(
+                np.sum([d.test_mask for d in folds], axis=0), epochs.subject == subject
+            )
+        for index, dataset in enumerate(folds):
+            assert dataset.get_name() == f"Subject-{subject + 1}_{index}"
+            assert set(epochs.subject[dataset.test_mask]) == {subject}
             test_sessions = set(epochs.session[dataset.test_mask])
             assert len(test_sessions) == 1
             assert not test_sessions & set(
@@ -91,57 +58,22 @@ def test_dataset_generator_handle_individual_cross_validation(
             )
             assert dataset.get_test_len() == block_size
             assert dataset.get_val_len() == block_size // 4
+            assert dataset.get_train_len() == block_size - block_size // 4
 
 
-def test_dataset_generator_handle_full(
-    epochs,  # noqa: F811
-):
-    train_type = TrainingType.FULL
-    is_cross_validation = False
-    split_value = 1
-    split_unit = SplitUnit.NUMBER
-    test_splitter_list = [DataSplitter(SplitByType.SUBJECT, split_value, split_unit)]
-    split_value = 1
-    split_unit = SplitUnit.NUMBER
-    val_splitter_list = [DataSplitter(ValSplitByType.SESSION, split_value, split_unit)]
-    config = DataSplittingConfig(
-        train_type, is_cross_validation, val_splitter_list, test_splitter_list
+@pytest.mark.parametrize("cv", [False, True])
+def test_full_subject_holdout(epochs, cv):  # noqa: F811
+    test = (
+        DataSplitter(SplitByType.SUBJECT, 3, SplitUnit.KFOLD)
+        if cv
+        else DataSplitter(SplitByType.SUBJECT, 1, SplitUnit.NUMBER)
     )
-    generator = DatasetGenerator(epochs, config)
-    result = generator.generate()
-    assert len(result) == 1
-    result = result[0]
-    assert result.get_name() == "Fold_0"
-    test_subjects = set(epochs.subject[result.test_mask])
-    assert len(test_subjects) == 1
-    assert not test_subjects & set(epochs.subject[result.train_mask | result.val_mask])
-    assert result.get_test_len() == block_size * len(session_list)
-    assert result.get_val_len() == block_size * (len(subject_list) - 1)
-    assert result.get_train_len() == block_size * (len(subject_list) - 1)
-    for subject in set(epochs.subject) - test_subjects:
-        assert (
-            len(set(epochs.session[result.val_mask & (epochs.subject == subject)])) == 1
-        )
-
-
-def test_dataset_generator_handle_full_cross_validation(
-    epochs,  # noqa: F811
-):
-    train_type = TrainingType.FULL
-    is_cross_validation = True
-    split_value = 3
-    split_unit = SplitUnit.KFOLD
-    test_splitter_list = [DataSplitter(SplitByType.SUBJECT, split_value, split_unit)]
-    split_value = 1
-    split_unit = SplitUnit.NUMBER
-    val_splitter_list = [DataSplitter(ValSplitByType.SESSION, split_value, split_unit)]
-    config = DataSplittingConfig(
-        train_type, is_cross_validation, val_splitter_list, test_splitter_list
-    )
-    generator = DatasetGenerator(epochs, config)
-    result = generator.generate()
-    assert len(result) == len(subject_list)
-    assert np.all(np.sum([dataset.test_mask for dataset in result], axis=0) == 1)
+    validation = DataSplitter(ValSplitByType.SESSION, 1, SplitUnit.NUMBER)
+    config = DataSplittingConfig(TrainingType.FULL, cv, [validation], [test])
+    result = DatasetGenerator(epochs, config).generate()
+    assert len(result) == (len(subject_list) if cv else 1)
+    if cv:
+        assert np.all(np.sum([d.test_mask for d in result], axis=0) == 1)
     for i, dataset in enumerate(result):
         assert dataset.get_name() == f"Fold_{i}"
         test_subjects = set(epochs.subject[dataset.test_mask])
@@ -152,6 +84,11 @@ def test_dataset_generator_handle_full_cross_validation(
         assert dataset.get_test_len() == block_size * len(session_list)
         assert dataset.get_val_len() == block_size * (len(subject_list) - 1)
         assert dataset.get_train_len() == block_size * (len(subject_list) - 1)
+        for subject in set(epochs.subject) - test_subjects:
+            assert (
+                len(set(epochs.session[dataset.val_mask & (epochs.subject == subject)]))
+                == 1
+            )
 
 
 def test_dataset_generator_trial_kfold_cross_validation_is_non_leaking(
@@ -176,20 +113,8 @@ def test_dataset_generator_trial_kfold_cross_validation_is_non_leaking(
 
     assert len(datasets) == 5
     assert audit.ok
-    assert [dataset.get_name() for dataset in datasets] == [
-        "Fold_0",
-        "Fold_1",
-        "Fold_2",
-        "Fold_3",
-        "Fold_4",
-    ]
+    assert [d.get_name() for d in datasets] == [f"Fold_{i}" for i in range(5)]
     for dataset in datasets:
-        train = set(np.flatnonzero(dataset.train_mask))
-        val = set(np.flatnonzero(dataset.val_mask))
-        test = set(np.flatnonzero(dataset.test_mask))
-        assert train
-        assert val
-        assert test
-        assert not (train & val)
-        assert not (train & test)
-        assert not (val & test)
+        masks = np.stack([dataset.train_mask, dataset.val_mask, dataset.test_mask])
+        assert masks.any(axis=1).all()
+        assert (masks.sum(axis=0) == 1).all()

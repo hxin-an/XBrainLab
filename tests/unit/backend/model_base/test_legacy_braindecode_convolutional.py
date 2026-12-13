@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import pytest
-import torch
 
 from .model_parity import (
     assert_finite_backward,
-    assert_same_output,
-    copy_upstream_weights,
-    resolve_model_class,
+    assert_parity,
+    inputs_for,
 )
 
 _CONVOLUTIONAL_MODELS = (
@@ -107,18 +105,13 @@ def test_local_convolutional_strictly_loads_upstream_state_and_matches_output(
     module_name: str,
     class_name: str,
 ) -> None:
-    upstream_class = resolve_model_class(module_name, class_name, bundled=False)
-    legacy_class = resolve_model_class(module_name, class_name, bundled=True)
-    kwargs = _model_kwargs(class_name)
-
-    torch.manual_seed(101)
-    upstream = upstream_class(**kwargs).eval()
-    legacy = legacy_class(**kwargs).eval()
-
-    copy_upstream_weights(upstream, legacy)
-
-    inputs = torch.randn(2, 4, 256, generator=torch.Generator().manual_seed(103))
-    assert_same_output(upstream, legacy, inputs)
+    assert_parity(
+        module_name,
+        class_name,
+        _model_kwargs(class_name),
+        inputs_for(103, 2, 4, 256),
+        seed=101,
+    )
 
 
 @pytest.mark.parametrize(
@@ -133,8 +126,6 @@ def test_local_convolutional_representatives_support_finite_backward(
     module_name: str,
     class_name: str,
 ) -> None:
-    model_class = resolve_model_class(module_name, class_name, bundled=True)
-    model = model_class(**_model_kwargs(class_name)).train()
-    inputs = torch.randn(2, 4, 256, generator=torch.Generator().manual_seed(107))
-
-    assert_finite_backward(model, inputs)
+    assert_finite_backward(
+        module_name, class_name, _model_kwargs(class_name), inputs_for(107, 2, 4, 256)
+    )

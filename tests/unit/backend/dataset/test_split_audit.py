@@ -38,6 +38,10 @@ class _EpochData:
         return self.trial_group
 
 
+def _issue(result, kind):
+    return next(issue for issue in result.issues if issue.details.get("kind") == kind)
+
+
 def _dataset(train, val, test, name="split_0") -> Dataset:
     train_mask = np.array(train, dtype=bool)
     val_mask = np.array(val, dtype=bool)
@@ -163,11 +167,7 @@ def test_audit_dataset_splits_rejects_one_class_supervised_data() -> None:
 
     result = audit_dataset_splits([dataset])
 
-    issue = next(
-        issue
-        for issue in result.issues
-        if issue.details.get("kind") == "insufficient_usable_classes"
-    )
+    issue = _issue(result, "insufficient_usable_classes")
     assert result.ok is False
     assert issue.severity == "error"
     assert issue.details["usable_class_labels"] == [0]
@@ -254,57 +254,39 @@ def test_trial_wise_audit_checks_every_cross_split_epoch_window_pair(
 
     result = audit_dataset_splits([dataset], protocol="trial-wise")
 
-    issue = next(
-        issue
-        for issue in result.issues
-        if issue.details.get("kind") == "epoch_window_overlap"
-    )
+    issue = _issue(result, "epoch_window_overlap")
     assert result.ok is False
     assert issue.indices == [0, 1]
     assert issue.details["left_split"] == left_split
     assert issue.details["right_split"] == right_split
 
 
-def test_trial_wise_audit_accepts_non_overlapping_epoch_windows():
+@pytest.mark.parametrize(
+    ("samples", "validation", "test"),
+    [
+        ([100, 250, 400, 550, 700, 850], [2, 3], [4, 5]),
+        ([100, 200, 400, 500, 700, 800], [2, 3], [4, 5]),
+        ([100, 150, 400, 600], [2], [3]),
+        ([100, 200, 300, 400], [2], [3]),
+    ],
+    ids=[
+        "disjoint",
+        "adjacent-within-split",
+        "overlap-within-train",
+        "adjacent-across-splits",
+    ],
+)
+def test_trial_wise_audit_allows_windows_without_cross_split_overlap(
+    samples, validation, test
+):
     dataset = _recording_window_dataset(
-        [100, 250, 400, 550, 700, 850],
-        train=[0, 1],
-        validation=[2, 3],
-        test=[4, 5],
+        samples, train=[0, 1], validation=validation, test=test
     )
-
     result = audit_dataset_splits([dataset], protocol="trial-wise")
-
     assert result.ok is True
     assert not any(
         issue.details.get("kind") == "epoch_window_overlap" for issue in result.issues
     )
-
-
-def test_trial_wise_audit_treats_adjacent_half_open_windows_as_disjoint():
-    dataset = _recording_window_dataset(
-        [100, 200, 400, 500, 700, 800],
-        train=[0, 1],
-        validation=[2, 3],
-        test=[4, 5],
-    )
-
-    result = audit_dataset_splits([dataset], protocol="trial-wise")
-
-    assert result.ok is True
-
-
-def test_trial_wise_audit_ignores_overlaps_within_one_split():
-    dataset = _recording_window_dataset(
-        [100, 150, 400, 600],
-        train=[0, 1],
-        validation=[2],
-        test=[3],
-    )
-
-    result = audit_dataset_splits([dataset], protocol="trial-wise")
-
-    assert result.ok is True
 
 
 def test_trial_wise_audit_does_not_match_sample_ranges_across_recordings():
@@ -374,11 +356,7 @@ def test_trial_wise_audit_blocks_when_epoch_window_provenance_is_missing():
 
     result = audit_dataset_splits([dataset], protocol="trial-wise")
 
-    issue = next(
-        issue
-        for issue in result.issues
-        if issue.details.get("kind") == "missing_epoch_window_provenance"
-    )
+    issue = _issue(result, "missing_epoch_window_provenance")
     assert result.ok is False
     assert issue.severity == "error"
     assert issue.indices == [0, 1, 2, 3, 4, 5]
@@ -411,11 +389,7 @@ def test_trial_wise_audit_blocks_unverified_epoch_array_coordinates():
 
     result = audit_dataset_splits([dataset], protocol="trial-wise")
 
-    issue = next(
-        issue
-        for issue in result.issues
-        if issue.details.get("kind") == "missing_epoch_window_provenance"
-    )
+    issue = _issue(result, "missing_epoch_window_provenance")
     assert result.ok is False
     assert issue.severity == "error"
     assert issue.details["missing_count"] == 0
@@ -432,11 +406,7 @@ def test_subject_wise_audit_keeps_unknown_coordinates_non_blocking() -> None:
 
     result = audit_dataset_splits([dataset], protocol="subject-wise")
 
-    issue = next(
-        issue
-        for issue in result.issues
-        if issue.details.get("kind") == "missing_epoch_window_provenance"
-    )
+    issue = _issue(result, "missing_epoch_window_provenance")
     assert result.ok is True
     assert issue.severity == "warning"
     assert issue.details["protocol"] == "subject-wise"
@@ -529,11 +499,7 @@ def test_mixed_session_test_and_trial_validation_blocks_unverified_coordinates()
         protocols={"test": "session-wise", "validation": "trial-wise"},
     )
 
-    issue = next(
-        issue
-        for issue in result.issues
-        if issue.details.get("kind") == "missing_epoch_window_provenance"
-    )
+    issue = _issue(result, "missing_epoch_window_provenance")
     assert result.ok is False
     assert issue.severity == "error"
     assert issue.details["protocol"] == "trial-wise"

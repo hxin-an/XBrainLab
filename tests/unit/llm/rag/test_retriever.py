@@ -3,7 +3,6 @@ import json
 import threading
 import time
 from types import SimpleNamespace
-from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -37,17 +36,23 @@ def _metadata(example_id, action="start_training", text="Start training now."):
     }
 
 
-def test_get_similar_examples_success(mock_retriever):
-    """Test successful retrieval and formatting."""
-    point = SimpleNamespace(
-        score=0.95,
-        payload={
-            "page_content": "Unverified search text",
-            "metadata": _metadata("example", "import_eeg_data", "User input"),
-        },
+def _point(point_id, score, content, metadata):
+    return SimpleNamespace(
+        id=point_id,
+        score=score,
+        payload={"page_content": content, "metadata": metadata},
     )
-    mock_retriever.client.query_points.return_value = SimpleNamespace(points=[point])
 
+
+def test_get_similar_examples_success(mock_retriever):
+    mock_retriever.client.query_points.return_value.points = [
+        _point(
+            "example",
+            0.95,
+            "Unverified search text",
+            _metadata("example", "import_eeg_data", "User input"),
+        )
+    ]
     result = mock_retriever.get_similar_examples("query")
 
     payload = json.loads(result)
@@ -71,14 +76,8 @@ def test_get_similar_examples_success(mock_retriever):
 
 
 def test_get_similar_examples_empty(mock_retriever):
-    """Test empty result handling."""
-    mock_result = MagicMock()
-    mock_result.points = []
-    mock_retriever.client.query_points.return_value = mock_result
-
-    result = mock_retriever.get_similar_examples("query")
-
-    assert result == ""
+    mock_retriever.client.query_points.return_value.points = []
+    assert mock_retriever.get_similar_examples("query") == ""
 
 
 def test_indexes_share_one_verified_corpus_even_when_file_is_replaced(
@@ -149,17 +148,16 @@ def test_sparse_failure_is_not_misreported_as_successful_hybrid(dense_only):
             retriever.close()
 
 
-def test_raw_semantic_score_below_threshold_is_not_injected(mock_retriever):
-    low_relevance = MagicMock(
-        id="low",
-        score=RAGConfig.SIMILARITY_THRESHOLD - 0.01,
-        payload={
-            "page_content": "start training",
-            "metadata": _metadata("low"),
-        },
+def _low_score(content):
+    return _point(
+        "low", RAGConfig.SIMILARITY_THRESHOLD - 0.01, content, _metadata("low")
     )
-    mock_retriever.client.query_points.return_value.points = [low_relevance]
 
+
+def test_raw_semantic_score_below_threshold_is_not_injected(mock_retriever):
+    mock_retriever.client.query_points.return_value.points = [
+        _low_score("start training")
+    ]
     result = mock_retriever.get_similar_examples(
         "inspect this unrelated recording",
         allowed_tool_names=frozenset({"start_training"}),
@@ -170,16 +168,8 @@ def test_raw_semantic_score_below_threshold_is_not_injected(mock_retriever):
 
 @pytest.mark.parametrize("dense_present", [False, True])
 def test_sparse_can_recall_without_dense_admission(mock_retriever, dense_present):
-    low_relevance = MagicMock(
-        id="low",
-        score=RAGConfig.SIMILARITY_THRESHOLD - 0.01,
-        payload={
-            "page_content": "start training with EEGNet",
-            "metadata": _metadata("low"),
-        },
-    )
     mock_retriever.client.query_points.return_value.points = (
-        [low_relevance] if dense_present else []
+        [_low_score("start training with EEGNet")] if dense_present else []
     )
     mock_retriever.bm25_index = MagicMock()
     mock_retriever.bm25_index.query.return_value = [
@@ -199,60 +189,38 @@ def test_sparse_can_recall_without_dense_admission(mock_retriever, dense_present
     assert "start training with EEGNet" in result
 
 
-def test_rrf_promotes_shared_identity_and_uses_only_admitted_branch_ranks():
-    class _Embeddings:
-        @staticmethod
-        def embed_query(_query: str) -> list[float]:
-            return [0.1, 0.2, 0.3]
+def test_rrf_promotes_shared_identity_and_uses_only_admitted_branch_ranks(
+    mock_retriever,
+):
+    retriever = mock_retriever
+    retriever.embeddings.embed_query.return_value = [0.1, 0.2, 0.3]
+    retriever.client.query_points.return_value.points = [
+        _point(
+            "semantic-first",
+            0.9,
+            "semantic match",
+            _metadata("semantic-first", text="semantic match"),
+        ),
+        _point(
+            "keyword-first",
+            0.8,
+            "shared match",
+            _metadata("shared-id", text="shared match"),
+        ),
+    ]
 
-    semantic_first = SimpleNamespace(
-        id="semantic-first",
-        score=0.9,
-        payload={
-            "page_content": "semantic match",
-            "metadata": _metadata("semantic-first", text="semantic match"),
-        },
-    )
-    keyword_first = SimpleNamespace(
-        id="keyword-first",
-        score=0.8,
-        payload={
-            "page_content": "shared match",
-            "metadata": _metadata("shared-id", text="shared match"),
-        },
-    )
-
-    class _Client:
-        @staticmethod
-        def query_points(**_kwargs):
-            return SimpleNamespace(points=[semantic_first, keyword_first])
-
-    class _BM25:
-        @staticmethod
-        def query(_query: str, *, k: int, eligible):
-            assert k == 10
-            assert eligible(_metadata("sparse-only"))
-            return [
-                (
-                    10.0,
-                    "shared-id",
-                    "shared match",
-                    _metadata("shared-id", text="shared match"),
-                ),
-                (
-                    5.0,
-                    "sparse-only",
-                    "lexical match",
-                    _metadata("sparse-only", text="lexical match"),
-                ),
+    def query(_query, *, k, eligible):
+        assert k == 10
+        assert eligible(_metadata("sparse-only"))
+        return [
+            (score, identity, text, _metadata(identity, text=text))
+            for score, identity, text in [
+                (10.0, "shared-id", "shared match"),
+                (5.0, "sparse-only", "lexical match"),
             ]
+        ]
 
-    retriever = RAGRetriever()
-    retriever.is_initialized = True
-    retriever.embeddings = cast(Any, _Embeddings())
-    retriever.client = cast(Any, _Client())
-    retriever.bm25_index = cast(Any, _BM25())
-
+    retriever.bm25_index = SimpleNamespace(query=query)
     payload = json.loads(
         retriever.get_similar_examples(
             "current workflow status",
@@ -273,27 +241,10 @@ def test_rrf_promotes_shared_identity_and_uses_only_admitted_branch_ranks():
 
 
 def test_retriever_filters_examples_to_request_scoped_tools(mock_retriever):
-    scan_point = MagicMock(
-        id="scan",
-        score=0.8,
-        payload={
-            "page_content": "Scan the source",
-            "metadata": _metadata("scan", "import_eeg_data"),
-        },
-    )
-    browse_point = MagicMock(
-        id="browse",
-        score=0.95,
-        payload={
-            "page_content": "List the files",
-            "metadata": _metadata("browse", "list_files"),
-        },
-    )
     mock_retriever.client.query_points.return_value.points = [
-        browse_point,
-        scan_point,
+        _point("browse", 0.95, "List the files", _metadata("browse", "list_files")),
+        _point("scan", 0.8, "Scan the source", _metadata("scan", "import_eeg_data")),
     ]
-
     result = mock_retriever.get_similar_examples(
         "Use the EEG recording at /data/eeg",
         allowed_tool_names=frozenset({"import_eeg_data"}),
@@ -305,14 +256,7 @@ def test_retriever_filters_examples_to_request_scoped_tools(mock_retriever):
 
 def test_rrf_deduplicates_by_example_id_and_breaks_ties_stably(mock_retriever):
     mock_retriever.client.query_points.return_value.points = [
-        SimpleNamespace(
-            id=point_id,
-            score=0.9,
-            payload={
-                "page_content": f"Example {example_id}",
-                "metadata": _metadata(example_id),
-            },
-        )
+        _point(point_id, 0.9, f"Example {example_id}", _metadata(example_id))
         for point_id, example_id in [(99, "z"), (21, "a"), (22, "a")]
     ]
     payload = json.loads(mock_retriever.get_similar_examples("training", k=20))
@@ -324,11 +268,7 @@ def test_sparse_failure_never_falls_back_to_available_dense_result(
     mock_retriever, missing
 ):
     mock_retriever.client.query_points.return_value.points = [
-        SimpleNamespace(
-            id=1,
-            score=0.9,
-            payload={"page_content": "Start training.", "metadata": _metadata("dense")},
-        )
+        _point(1, 0.9, "Start training.", _metadata("dense"))
     ]
     if missing:
         mock_retriever.bm25_index = None
@@ -374,15 +314,10 @@ def test_initialize_failure_remains_unavailable_and_closes_created_client(
     client.close.assert_called_once_with()
 
 
-def test_retrieval_failure_propagates_and_releases_lifecycle_lease():
-    retriever = RAGRetriever()
-    client = MagicMock()
-    embeddings = MagicMock()
-    embeddings.embed_query.side_effect = RuntimeError("embedding failed")
-    retriever.client = client
-    retriever.embeddings = embeddings
-    retriever.is_initialized = True
-
+def test_retrieval_failure_propagates_and_releases_lifecycle_lease(mock_retriever):
+    retriever = mock_retriever
+    client = retriever.client
+    retriever.embeddings.embed_query.side_effect = RuntimeError("embedding failed")
     with pytest.raises(RuntimeError, match="embedding failed"):
         retriever.get_similar_examples("inspect the dataset")
 

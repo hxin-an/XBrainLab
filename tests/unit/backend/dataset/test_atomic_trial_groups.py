@@ -150,30 +150,46 @@ def _multi_subject_kfold_epochs(subject_count: int = 2) -> Epochs:
 
 @pytest.mark.parametrize("training_type", [TrainingType.FULL, TrainingType.IND])
 @pytest.mark.parametrize("fold_count", [2, 3, 5, 7])
-def test_trial_kfold_generates_exact_disjoint_union_for_every_scope(
-    training_type: TrainingType,
-    fold_count: int,
-) -> None:
+@pytest.mark.parametrize("split_type", [SplitByType.TRIAL, SplitByType.SESSION])
+def test_kfold_covers_every_scope_exactly_once(training_type, fold_count, split_type):
     epoch_data = _multi_subject_kfold_epochs()
-    config = _kfold(training_type, SplitByType.TRIAL, fold_count)
-
+    if split_type is SplitByType.SESSION:
+        _assign_seven_sessions(epoch_data, 2)
+    config = _kfold(training_type, split_type, fold_count)
     datasets = DatasetGenerator(epoch_data, config).generate()
-
-    expected_scopes = 1 if training_type is TrainingType.FULL else 2
-    assert len(datasets) == expected_scopes * fold_count
-    for subject in range(expected_scopes):
-        scope_datasets = (
-            datasets
-            if training_type is TrainingType.FULL
-            else datasets[subject * fold_count : (subject + 1) * fold_count]
+    scopes = 1 if training_type is TrainingType.FULL else 2
+    assert len(datasets) == scopes * fold_count
+    for i in range(scopes):
+        folds = datasets[i * fold_count : (i + 1) * fold_count]
+        scope = (
+            epoch_data.subject == i
+            if scopes == 2
+            else np.ones(epoch_data.get_data_length(), dtype=bool)
         )
-        tests = [dataset.test_mask for dataset in scope_datasets]
-        assert all(mask.any() for mask in tests)
-        assert not np.any(np.sum(np.asarray(tests, dtype=int), axis=0) > 1)
-        expected = np.ones(epoch_data.get_data_length(), dtype=bool)
-        if training_type is TrainingType.IND:
-            expected = epoch_data.subject == subject
-        assert np.array_equal(np.any(tests, axis=0), expected)
+        _assert_partition(folds, scope)
+        if split_type is SplitByType.SESSION:
+            for subject in set(epoch_data.subject[scope]):
+                sessions = [
+                    set(
+                        epoch_data.session[
+                            d.test_mask & (epoch_data.subject == subject)
+                        ]
+                    )
+                    for d in folds
+                ]
+                assert all(sessions)
+                assert sorted(s for fold in sessions for s in fold) == list(range(7))
+
+
+def _assert_partition(folds, scope):
+    masks = np.stack([d.test_mask for d in folds])
+    assert masks.any(axis=1).all()
+    np.testing.assert_array_equal(masks.sum(axis=0), scope)
+
+
+def _assign_seven_sessions(epoch_data, count):
+    epoch_data.session = np.tile(np.repeat(np.arange(7), [2, 1, 1, 1, 1, 1, 1]), count)
+    epoch_data.session_map = {index: f"ses-{index}" for index in range(7)}
 
 
 def test_trial_kfold_blocks_when_one_individual_scope_has_too_few_groups():
@@ -221,8 +237,7 @@ def test_generator_interrupts_between_individual_subject_scopes_and_restores_sta
 def test_five_subject_individual_kfold_is_exact_and_scope_isolated(split_type):
     epoch_data = _multi_subject_kfold_epochs(subject_count=5)
     if split_type is SplitByType.SESSION:
-        epoch_data.session = np.tile(np.repeat(np.arange(7), [2, 1, 1, 1, 1, 1, 1]), 5)
-        epoch_data.session_map = {index: f"ses-{index}" for index in range(7)}
+        _assign_seven_sessions(epoch_data, 5)
     config = _kfold(TrainingType.IND, split_type, 3)
 
     datasets = DatasetGenerator(epoch_data, config).generate()
@@ -235,16 +250,7 @@ def test_five_subject_individual_kfold_is_exact_and_scope_isolated(split_type):
     )
     for subject in range(5):
         subject_datasets = datasets[subject * 3 : (subject + 1) * 3]
-        test_masks = np.asarray(
-            [dataset.test_mask for dataset in subject_datasets], dtype=int
-        )
-        subject_scope = epoch_data.subject == subject
-        assert all(
-            np.all(epoch_data.subject[dataset.test_mask] == subject)
-            for dataset in subject_datasets
-        )
-        assert not np.any(test_masks.sum(axis=0) > 1)
-        assert np.array_equal(test_masks.any(axis=0), subject_scope)
+        _assert_partition(subject_datasets, epoch_data.subject == subject)
         assert sorted(
             len(set(target_values[dataset.test_mask])) for dataset in subject_datasets
         ) == [2, 2, 3]
@@ -252,41 +258,6 @@ def test_five_subject_individual_kfold_is_exact_and_scope_isolated(split_type):
             set(epoch_data.label[dataset.train_mask].tolist()) == {0, 1}
             for dataset in subject_datasets
         )
-
-
-@pytest.mark.parametrize("training_type", [TrainingType.FULL, TrainingType.IND])
-@pytest.mark.parametrize("fold_count", [2, 3, 5, 7])
-def test_session_kfold_generates_exact_folds_for_full_and_individual_scopes(
-    training_type: TrainingType,
-    fold_count: int,
-) -> None:
-    epoch_data = _multi_subject_kfold_epochs()
-    session_values = np.tile(np.repeat(np.arange(7), [2, 1, 1, 1, 1, 1, 1]), 2)
-    epoch_data.session = session_values
-    epoch_data.session_map = {index: f"ses-{index}" for index in range(7)}
-    config = _kfold(training_type, SplitByType.SESSION, fold_count)
-
-    datasets = DatasetGenerator(epoch_data, config).generate()
-
-    scope_count = 1 if training_type is TrainingType.FULL else 2
-    assert len(datasets) == scope_count * fold_count
-    for subject in range(2):
-        subject_datasets = (
-            datasets
-            if training_type is TrainingType.FULL
-            else datasets[subject * fold_count : (subject + 1) * fold_count]
-        )
-        selected_sessions = [
-            set(epoch_data.session[dataset.test_mask & (epoch_data.subject == subject)])
-            for dataset in subject_datasets
-        ]
-        assert all(selected_sessions)
-        assert not any(
-            left & right
-            for index, left in enumerate(selected_sessions)
-            for right in selected_sessions[index + 1 :]
-        )
-        assert set().union(*selected_sessions) == set(range(7))
 
 
 def test_individual_subject_kfold_is_rejected_by_the_public_config_contract() -> None:
@@ -325,10 +296,7 @@ def test_subject_kfold_generates_exact_folds_for_full_scope(fold_count: int) -> 
     datasets = DatasetGenerator(epoch_data, config).generate()
 
     assert len(datasets) == fold_count
-    tests = [dataset.test_mask for dataset in datasets]
-    assert all(mask.any() for mask in tests)
-    assert not np.any(np.sum(np.asarray(tests, dtype=int), axis=0) > 1)
-    assert np.array_equal(np.any(tests, axis=0), np.ones(7, dtype=bool))
+    _assert_partition(datasets, np.ones(7, dtype=bool))
 
 
 def test_generator_joint_high_trial_ratios_reject_oversized_targets():

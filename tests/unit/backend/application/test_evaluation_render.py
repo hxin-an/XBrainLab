@@ -173,6 +173,11 @@ class _Runtime:
         return None
 
 
+_FIRST_RUN = EvaluationRunIdentity(
+    plan=EvaluationPlanIdentity(plan_index=0), run_index=0
+)
+
+
 def _request(
     selection: EvaluationSelectionIdentity, *, split: str = "test"
 ) -> EvaluationRenderRequest:
@@ -184,6 +189,10 @@ def _request(
         split_epoch_revision=11,
         split=split,
     )
+
+
+def _completed_runtime():
+    return _Runtime([_Plan([_Run(np.array([0]), np.array([[1.0, 0.0]]))])])
 
 
 def _publisher(
@@ -219,10 +228,7 @@ def test_run_publication_is_detached_immutable_and_identity_bound() -> None:
     run = _Run(source_labels, source_outputs)
     plan = _Plan([run])
     publisher = _publisher(_Runtime([plan]))
-    run_identity = EvaluationRunIdentity(
-        plan=EvaluationPlanIdentity(plan_index=0),
-        run_index=0,
-    )
+    run_identity = _FIRST_RUN
     request = _request(run_identity)
 
     publication = publisher.publish(request)
@@ -341,7 +347,7 @@ def test_queued_request_with_replaced_origin_fails_before_copy(
     fingerprint: str,
     revision: int,
 ) -> None:
-    runtime = _Runtime([_Plan([_Run(np.array([0]), np.array([[1.0, 0.0]]))])])
+    runtime = _completed_runtime()
     publication = SimpleNamespace(
         generation=3,
         usable=True,
@@ -560,13 +566,7 @@ def test_publication_rejects_nonfinite_or_nonnumeric_metrics(
     publisher = _publisher(_Runtime([_Plan([run])]))
 
     with pytest.raises((TypeError, ValueError), match="metric values"):
-        publisher.publish(
-            _request(
-                EvaluationRunIdentity(
-                    plan=EvaluationPlanIdentity(plan_index=0), run_index=0
-                )
-            )
-        )
+        publisher.publish(_request(_FIRST_RUN))
 
 
 def test_plan_publication_rejects_class_mapping_drift_between_runs() -> None:
@@ -707,58 +707,34 @@ def test_cross_fold_publication_pools_predictions_and_recomputes_metrics() -> No
 
 
 def _disjoint_fold_datasets():
-    epoch_data = _EpochData()
+    epoch = _EpochData()
     config = SimpleNamespace(is_cross_validation=True)
-    first_dataset = _Dataset(
-        epoch_data=epoch_data,
-        config=config,
-        test_mask=np.array([True, False]),
+    return tuple(
+        _Dataset(epoch_data=epoch, config=config, test_mask=np.arange(2) == i)
+        for i in range(2)
     )
-    second_dataset = _Dataset(
-        epoch_data=epoch_data,
-        config=config,
-        test_mask=np.array([False, True]),
-    )
-    return first_dataset, second_dataset
 
 
-def test_cross_fold_choices_keep_repeats_as_distinct_summaries() -> None:
-    first_dataset, second_dataset = _disjoint_fold_datasets()
-    plans = [
-        _Plan(
-            [
-                _Run(
-                    np.array([0]),
-                    np.array([[0.8, 0.2]]),
-                    dataset=first_dataset,
-                ),
-                _Run(
-                    np.array([0]),
-                    np.array([[0.7, 0.3]]),
-                    repeat=1,
-                    dataset=first_dataset,
-                ),
-            ],
-            dataset=first_dataset,
-        ),
-        _Plan(
-            [
-                _Run(
-                    np.array([1]),
-                    np.array([[0.1, 0.9]]),
-                    dataset=second_dataset,
-                ),
-                _Run(
-                    np.array([1]),
-                    np.array([[0.2, 0.8]]),
-                    repeat=1,
-                    dataset=second_dataset,
-                ),
-            ],
-            dataset=second_dataset,
-        ),
-    ]
+def _round_plans(datasets, round_id=None, *, finished=True, repeats=1):
+    predictions = (((0.8, 0.2), (0.7, 0.3)), ((0.1, 0.9), (0.2, 0.8)))
+    plans = []
+    for label, dataset in enumerate(datasets):
+        runs = [
+            _Run(
+                np.array([label]),
+                np.array([prediction]),
+                dataset=dataset,
+                repeat=repeat,
+                finished=finished,
+            )
+            for repeat, prediction in enumerate(predictions[label][:repeats])
+        ]
+        plans.append(_Plan(runs, dataset=dataset, training_round_id=round_id))
+    return plans
 
+
+def test_cross_fold_choices_keep_repeats_as_distinct_summaries():
+    plans = _round_plans(_disjoint_fold_datasets(), repeats=2)
     choices = build_evaluation_cross_fold_choices(plans)
 
     assert [choice.identity.run_index for choice in choices] == [0, 1]
@@ -769,27 +745,9 @@ def test_cross_fold_choices_keep_repeats_as_distinct_summaries() -> None:
 
 
 def test_cross_fold_choices_keep_appended_training_rounds_separate() -> None:
-    first_dataset, second_dataset = _disjoint_fold_datasets()
-
-    def round_plans(round_id: str, *, finished: bool) -> list[_Plan]:
-        return [
-            _Plan(
-                [
-                    _Run(
-                        np.array([label]),
-                        np.array([[0.8, 0.2] if label == 0 else [0.1, 0.9]]),
-                        dataset=dataset,
-                        finished=finished,
-                    )
-                ],
-                dataset=dataset,
-                training_round_id=round_id,
-            )
-            for label, dataset in enumerate((first_dataset, second_dataset))
-        ]
-
-    first_round = round_plans("training-round-1", finished=True)
-    pending_second_round = round_plans("training-round-2", finished=False)
+    datasets = _disjoint_fold_datasets()
+    first_round = _round_plans(datasets, "training-round-1", finished=True)
+    pending_second_round = _round_plans(datasets, "training-round-2", finished=False)
 
     while_second_round_is_pending = build_evaluation_cross_fold_choices(
         [*first_round, *pending_second_round]
@@ -802,7 +760,7 @@ def test_cross_fold_choices_keep_appended_training_rounds_separate() -> None:
         for member in while_second_round_is_pending[0].identity.members
     ) == (0, 1)
 
-    completed_second_round = round_plans("training-round-2", finished=True)
+    completed_second_round = _round_plans(datasets, "training-round-2", finished=True)
     after_second_round_finishes = build_evaluation_cross_fold_choices(
         [*first_round, *completed_second_round]
     )
@@ -818,44 +776,18 @@ def test_cross_fold_choices_keep_appended_training_rounds_separate() -> None:
 
 
 def test_cross_fold_choices_do_not_merge_distinct_subject_cohorts() -> None:
-    epoch_data = _EpochData()
-    config = SimpleNamespace(is_cross_validation=True)
-    first_dataset = _Dataset(
-        epoch_data=epoch_data,
-        config=config,
-        test_mask=np.array([True, False]),
-        cross_validation_cohort_id="subject-1",
-    )
-    second_dataset = _Dataset(
-        epoch_data=epoch_data,
-        config=config,
-        test_mask=np.array([False, True]),
-        cross_validation_cohort_id="subject-2",
-    )
-    plans = [
-        _Plan(
-            [_Run(np.array([0]), np.array([[0.8, 0.2]]), dataset=first_dataset)],
-            dataset=first_dataset,
-        ),
-        _Plan(
-            [_Run(np.array([1]), np.array([[0.1, 0.9]]), dataset=second_dataset)],
-            dataset=second_dataset,
-        ),
-    ]
-
+    datasets = _disjoint_fold_datasets()
+    for i, dataset in enumerate(datasets, 1):
+        dataset.cross_validation_cohort_id = f"subject-{i}"
+    plans = _round_plans(datasets)
     assert build_evaluation_cross_fold_choices(plans) == ()
 
 
 def test_cross_fold_publication_requires_the_split_in_every_finished_run() -> None:
-    first_dataset, second_dataset = _disjoint_fold_datasets()
-    first = _Run(np.array([0]), np.array([[0.8, 0.2]]), dataset=first_dataset)
-    second = _Run(np.array([1]), np.array([[0.1, 0.9]]), dataset=second_dataset)
+    plans = _round_plans(_disjoint_fold_datasets())
+    second = plans[1].get_plans()[0]
     second.evaluation_records = {}
     second.eval_record = None
-    plans = [
-        _Plan([first], dataset=first_dataset),
-        _Plan([second], dataset=second_dataset),
-    ]
     publisher = _publisher(_Runtime(plans))
     identity = EvaluationCrossFoldIdentity(
         members=(
@@ -969,10 +901,7 @@ def test_run_publication_selects_the_requested_saved_split() -> None:
         evaluation_split="training",
     )
     publisher = _publisher(_Runtime([_Plan([run])]))
-    identity = EvaluationRunIdentity(
-        plan=EvaluationPlanIdentity(plan_index=0),
-        run_index=0,
-    )
+    identity = _FIRST_RUN
 
     publication = publisher.publish(_request(identity, split="training"))
 
@@ -1009,13 +938,7 @@ def test_render_rejects_metrics_without_held_out_provenance(
     publisher = _publisher(_Runtime([_Plan([run])]))
 
     with pytest.raises(PreconditionError) as raised:
-        publisher.publish(
-            _request(
-                EvaluationRunIdentity(
-                    plan=EvaluationPlanIdentity(plan_index=0), run_index=0
-                )
-            )
-        )
+        publisher.publish(_request(_FIRST_RUN))
 
     assert raised.value.diagnostics == {
         "evaluation_split_unavailable": True,
@@ -1037,15 +960,7 @@ def test_render_rejects_metrics_without_held_out_provenance(
 def test_invalid_render_identity_fails_closed(
     render_request: EvaluationRenderRequest,
 ) -> None:
-    publisher = _publisher(
-        _Runtime(
-            [
-                _Plan(
-                    [_Run(np.array([0]), np.array([[1.0, 0.0]]))],
-                )
-            ]
-        )
-    )
+    publisher = _publisher(_completed_runtime())
 
     with pytest.raises(PreconditionError) as exc_info:
         publisher.publish(render_request)
@@ -1054,29 +969,21 @@ def test_invalid_render_identity_fails_closed(
     assert exc_info.value.diagnostics["retryable"] is True
 
 
-def test_global_publication_generation_change_does_not_stale_selected_result() -> None:
-    runtime = _Runtime([_Plan([_Run(np.array([0]), np.array([[1.0, 0.0]]))])])
-    publisher = _publisher(runtime, publication_generation=4)
-
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"publication_generation": 4},
+        {"boundaries": [_boundary(), _boundary(generation=8)]},
+    ],
+)
+def test_unrelated_generation_change_preserves_selected_result(changes):
+    publisher = _publisher(_completed_runtime(), **changes)
     result = publisher.publish(_request(EvaluationPlanIdentity(plan_index=0)))
-
-    assert result.data.labels.tolist() == [0]
-
-
-def test_global_training_token_change_does_not_stale_selected_result() -> None:
-    runtime = _Runtime([_Plan([_Run(np.array([0]), np.array([[1.0, 0.0]]))])])
-    publisher = _publisher(
-        runtime,
-        boundaries=[_boundary(), _boundary(generation=8)],
-    )
-
-    result = publisher.publish(_request(EvaluationPlanIdentity(plan_index=0)))
-
     assert result.data.labels.tolist() == [0]
 
 
 def test_render_fails_closed_without_backend_split_provenance() -> None:
-    runtime = _Runtime([_Plan([_Run(np.array([0]), np.array([[1.0, 0.0]]))])])
+    runtime = _completed_runtime()
     publisher = _publisher(
         runtime,
         split_specification_fingerprint=None,

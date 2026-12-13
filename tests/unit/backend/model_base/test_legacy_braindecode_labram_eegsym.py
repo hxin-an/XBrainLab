@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-import importlib
-from pathlib import Path
-
 import pytest
 import torch
 
-from .model_parity import copy_upstream_weights, resolve_model_class
+from .model_parity import (
+    assert_finite_backward,
+    assert_offline,
+    assert_parity,
+    resolve_model_class,
+)
 
 _LABRAM_EEGSYM_MODELS = (
     ("labram", "Labram", False),
@@ -70,22 +72,10 @@ def test_local_labram_eegsym_strictly_loads_upstream_state_and_matches_output(
     interpolated: bool,
 ) -> None:
     del interpolated
-    upstream_class = getattr(
-        importlib.import_module(f"braindecode.models.{module_name}"), class_name
+    upstream_class = resolve_model_class(module_name, class_name, bundled=False)
+    assert_parity(
+        module_name, class_name, *_model_case(class_name, upstream_class), seed=401
     )
-    legacy_class = resolve_model_class(module_name, class_name, bundled=True)
-    kwargs, inputs = _model_case(class_name, upstream_class)
-
-    torch.manual_seed(401)
-    upstream = upstream_class(**kwargs).eval()
-    legacy = legacy_class(**kwargs).eval()
-
-    copy_upstream_weights(upstream, legacy)
-
-    with torch.inference_mode():
-        expected = upstream(inputs)
-        actual = legacy(inputs)
-    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
 
 
 @pytest.mark.parametrize(
@@ -94,43 +84,12 @@ def test_local_labram_eegsym_strictly_loads_upstream_state_and_matches_output(
 def test_local_labram_eegsym_supports_finite_backward(
     module_name: str, class_name: str
 ) -> None:
-    upstream_class = getattr(
-        importlib.import_module(
-            "braindecode.models.labram"
-            if class_name == "Labram"
-            else "braindecode.models.eegsym"
-        ),
-        class_name,
+    upstream_class = resolve_model_class(module_name, class_name, bundled=False)
+    assert_finite_backward(
+        module_name, class_name, *_model_case(class_name, upstream_class)
     )
-    kwargs, inputs = _model_case(class_name, upstream_class)
-    model = resolve_model_class(module_name, class_name, bundled=True)(**kwargs).train()
-
-    model(inputs).square().mean().backward()
-
-    gradients = [
-        parameter.grad for parameter in model.parameters() if parameter.requires_grad
-    ]
-    finite_gradients = [gradient for gradient in gradients if gradient is not None]
-    assert finite_gradients
-    assert all(torch.isfinite(gradient).all() for gradient in finite_gradients)
 
 
 def test_local_labram_eegsym_has_no_remote_loader_surface() -> None:
-    for module_name in ("labram", "eegsym"):
-        source = Path(
-            importlib.import_module(
-                f"XBrainLab.backend.model_base.legacy_braindecode.models.{module_name}"
-            ).__file__
-        ).read_text(encoding="utf-8")
-        for forbidden_surface in (
-            "Hugging Face Hub",
-            "HuggingFace",
-            "from_pretrained",
-            "push_to_hub",
-            "torch.hub",
-            "load_state_dict_from_url",
-            "hf_hub_download",
-            "huggingface_hub",
-            "requests.get",
-        ):
-            assert forbidden_surface not in source
+    for name in ("labram", "eegsym"):
+        assert_offline(name)

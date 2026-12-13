@@ -1,15 +1,12 @@
 from __future__ import annotations
 
-import importlib
-from pathlib import Path
-
 import pytest
-import torch
 
 from .model_parity import (
     assert_finite_backward,
-    assert_same_output,
-    copy_upstream_weights,
+    assert_offline,
+    assert_parity,
+    inputs_for,
     resolve_model_class,
 )
 
@@ -89,27 +86,15 @@ def test_local_foundation_core_strictly_loads_upstream_state_and_matches_output(
     interpolated: bool,
 ) -> None:
     upstream_class = resolve_model_class(module_name, class_name, bundled=False)
-    legacy_class = resolve_model_class(module_name, class_name, bundled=True)
     kwargs, n_chans, n_times = _base_kwargs(class_name)
     if interpolated:
         kwargs["chs_info"] = upstream_class._TARGET_CHS_INFO
         n_chans = len(upstream_class._TARGET_CHS_INFO)
     else:
         kwargs["n_chans"] = n_chans
-
-    torch.manual_seed(211)
-    upstream = upstream_class(**kwargs).eval()
-    legacy = legacy_class(**kwargs).eval()
-
-    copy_upstream_weights(upstream, legacy)
-
-    inputs = torch.randn(
-        2,
-        n_chans,
-        n_times,
-        generator=torch.Generator().manual_seed(223),
+    assert_parity(
+        module_name, class_name, kwargs, inputs_for(223, 2, n_chans, n_times), seed=211
     )
-    assert_same_output(upstream, legacy, inputs)
 
 
 @pytest.mark.parametrize(
@@ -120,33 +105,13 @@ def test_local_foundation_core_supports_finite_backward(
     module_name: str,
     class_name: str,
 ) -> None:
-    model_class = resolve_model_class(module_name, class_name, bundled=True)
     kwargs, n_chans, n_times = _base_kwargs(class_name)
     kwargs["n_chans"] = n_chans
-    model = model_class(**kwargs).train()
-    inputs = torch.randn(
-        2,
-        n_chans,
-        n_times,
-        generator=torch.Generator().manual_seed(227),
+    assert_finite_backward(
+        module_name, class_name, kwargs, inputs_for(227, 2, n_chans, n_times)
     )
-
-    assert_finite_backward(model, inputs)
 
 
 def test_local_foundation_core_has_no_remote_loader_surface() -> None:
-    for module_name in ("eegpt", "biot", "bendr"):
-        source = Path(
-            importlib.import_module(
-                f"XBrainLab.backend.model_base.legacy_braindecode.models.{module_name}"
-            ).__file__
-        ).read_text(encoding="utf-8")
-        for forbidden_surface in (
-            "Hugging Face Hub",
-            "_hub_mixin_config",
-            "from_pretrained",
-            "hf_hub_download",
-            "huggingface_hub",
-            "requests.get",
-        ):
-            assert forbidden_surface not in source
+    for name in ("eegpt", "biot", "bendr"):
+        assert_offline(name)

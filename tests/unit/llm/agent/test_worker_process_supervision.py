@@ -232,13 +232,7 @@ def test_repeated_initialization_does_not_announce_allocated_owner_as_ready(
         worker.deleteLater()
 
 
-@pytest.mark.parametrize(
-    "terminal", ["failed", "shutdown_failed", "shutdown_succeeded", "restart"]
-)
-@pytest.mark.parametrize("close_raises", [False, True])
-def test_load_terminal_retains_owner_until_failed_close_can_be_retried(
-    terminal, close_raises
-):
+def _retained_owner(worker, spec, *, close_raises=False):
     class _UnstoppedOwner(_ReadyOwner):
         def __init__(self, config):
             super().__init__(config)
@@ -252,13 +246,24 @@ def test_load_terminal_retains_owner_until_failed_close_can_be_retried(
                 raise OSError("owned process join failed")
             return self.allow_close
 
-    worker = AgentWorker()
-    spec = replace(_launch_spec(), activation_id=1)
     owner = _UnstoppedOwner(spec.build_config())
     worker.engine = cast(Any, owner)
     worker._runtime_launch_spec = spec
     load_thread = worker_module.RuntimeLoadThread(cast(Any, owner))
     worker.runtime_load_thread = load_thread
+    return owner, load_thread
+
+
+@pytest.mark.parametrize(
+    "terminal", ["failed", "shutdown_failed", "shutdown_succeeded", "restart"]
+)
+@pytest.mark.parametrize("close_raises", [False, True])
+def test_load_terminal_retains_owner_until_failed_close_can_be_retried(
+    terminal, close_raises
+):
+    worker = AgentWorker()
+    spec = replace(_launch_spec(), activation_id=1)
+    owner, load_thread = _retained_owner(worker, spec, close_raises=close_raises)
     snapshots = []
     worker.runtime_snapshot_changed.connect(snapshots.append)
     worker._shutdown_requested = terminal.startswith("shutdown")
@@ -286,13 +291,6 @@ def test_load_terminal_retains_owner_until_failed_close_can_be_retried(
 
 
 def test_unready_retained_owner_blocks_model_deletion_until_cleanup_succeeds():
-    class _UnstoppedOwner(_ReadyOwner):
-        active_backend = None
-        allow_close = False
-
-        def close(self, wait_timeout=0.25):
-            return self.allow_close
-
     worker = AgentWorker()
     lifecycle = AssistantRuntimeLifecycle(
         study=object(), controller_factory=lambda _study: worker
@@ -300,13 +298,7 @@ def test_unready_retained_owner_blocks_model_deletion_until_cleanup_succeeds():
     lifecycle._controller = worker
     worker.runtime_snapshot_changed.connect(lifecycle.accept_runtime_snapshot)
     spec = _launch_spec()
-    owner = _UnstoppedOwner(spec.build_config())
-    owner.active_backend = None
-    worker.engine = cast(Any, owner)
-    worker._runtime_launch_spec = spec
-    load_thread = worker_module.RuntimeLoadThread(cast(Any, owner))
-    worker.runtime_load_thread = load_thread
-
+    owner, load_thread = _retained_owner(worker, spec)
     worker._on_runtime_load_failed(load_thread, RuntimeError("load failed"))
 
     assert worker.engine is owner
