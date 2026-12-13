@@ -24,7 +24,7 @@ from scripts.validation.fetch_public_eeg_fixtures import (
 )
 from scripts.validation.report_data_interpretation_format_matrix import (
     PUBLIC_FIXTURE_FACT_CONTRACTS,
-    REAL_WORKFLOW_CASES,
+    PUBLIC_WORKFLOWS,
     REQUIRED_CASE_EVIDENCE_SCOPES,
     REQUIRED_EXTERNAL_LABEL_CONTRACTS,
     REQUIRED_INTERNAL_EVENT_PROFILES,
@@ -50,9 +50,6 @@ MULTIFORMAT_FILES = (
 )
 
 
-_PUBLIC_CASES = {
-    case.case_id: case for case in REAL_WORKFLOW_CASES if case.fixture_group
-}
 _PUBLIC_FILES = {
     key: Path(contract["source_entry"]).relative_to(REPO_PUBLIC_FIXTURE_DIR).as_posix()
     for key, contract in PUBLIC_FIXTURE_FACT_CONTRACTS.items()
@@ -101,7 +98,7 @@ def _nonempty_file(path: Path) -> bool:
 
 
 def _public_sources(case_ids: tuple[str, ...]) -> list[str]:
-    return sorted({_PUBLIC_CASES[key].source_family for key in case_ids})
+    return sorted({PUBLIC_WORKFLOWS[key].source_family for key in case_ids})
 
 
 def _dataset_rows(
@@ -146,7 +143,7 @@ def _dataset_rows(
         return DatasetLayerRow(
             layer=f"public local-only {layer}",
             representative_data=", ".join(
-                _DISPLAY_FORMATS.get(key, _PUBLIC_CASES[key].format_name)
+                _DISPLAY_FORMATS.get(key, PUBLIC_WORKFLOWS[key].format_name)
                 for key in available
             )
             or "not downloaded",
@@ -296,7 +293,9 @@ def _inventory_requirements(
             key="public_bids_eeg",
             label="Public BIDS EEG folder fixture",
             ok=_BIDS in public,
-            observed=_PUBLIC_CASES[_BIDS].source_family if _BIDS in public else "none",
+            observed=PUBLIC_WORKFLOWS[_BIDS].source_family
+            if _BIDS in public
+            else "none",
             required=("downloaded MNE-BIDS tiny EEG root with events.tsv and sidecars"),
         ),
     ]

@@ -635,18 +635,7 @@ def fixture_manifest_sha256(groups: list[FixtureGroup]) -> str:
         {
             "name": group["name"],
             "entrypoint": group["entrypoint"],
-            "files": sorted(
-                (
-                    {
-                        "filename": fixture_file["filename"],
-                        "url": fixture_file["url"],
-                        "sha256": fixture_file["sha256"],
-                        "size_bytes": fixture_file["size_bytes"],
-                    }
-                    for fixture_file in group["files"]
-                ),
-                key=lambda fixture_file: fixture_file["filename"],
-            ),
+            "files": sorted(group["files"], key=lambda item: item["filename"]),
         }
         for group in sorted(groups, key=lambda group: group["name"])
     ]
@@ -730,14 +719,8 @@ def download_file(url: str, destination: Path, *, max_bytes: int) -> None:
 
 def sha256_file(path: Path) -> str:
     """Return the SHA-256 digest for ``path``."""
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def fixture_file_is_valid(
@@ -746,11 +729,11 @@ def fixture_file_is_valid(
     expected_size_bytes: int | None = None,
 ) -> bool:
     """Return whether a downloaded fixture exists, is non-empty, and matches hash."""
-    if not path.exists() or path.stat().st_size <= 0:
+    try:
+        validate_fixture_file(path, expected_sha256, expected_size_bytes)
+    except (FileNotFoundError, ValueError):
         return False
-    if expected_size_bytes is not None and path.stat().st_size != expected_size_bytes:
-        return False
-    return sha256_file(path) == expected_sha256
+    return True
 
 
 def validate_fixture_file(
@@ -759,14 +742,16 @@ def validate_fixture_file(
     expected_size_bytes: int | None = None,
 ) -> None:
     """Raise if a downloaded fixture is missing, empty, or hash-mismatched."""
-    if not path.exists():
-        raise FileNotFoundError(f"Downloaded fixture is missing: {path}")
-    if path.stat().st_size <= 0:
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Downloaded fixture is missing: {path}") from None
+    if size <= 0:
         raise ValueError(f"Downloaded fixture is empty: {path}")
-    if expected_size_bytes is not None and path.stat().st_size != expected_size_bytes:
+    if expected_size_bytes is not None and size != expected_size_bytes:
         raise ValueError(
             f"Downloaded fixture size mismatch for {path.name}: "
-            f"expected {expected_size_bytes}, got {path.stat().st_size}"
+            f"expected {expected_size_bytes}, got {size}"
         )
     actual = sha256_file(path)
     if actual != expected_sha256:

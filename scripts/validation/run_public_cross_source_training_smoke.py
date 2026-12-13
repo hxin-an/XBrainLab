@@ -29,6 +29,10 @@ assert_active_checkout_import(ROOT)
 
 from scripts.validation.capture_artifacts import publication_io_path
 from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from scripts.validation.report_data_interpretation_format_matrix import (
+    PUBLIC_WORKFLOWS,
+    reviewed_internal_events,
+)
 from scripts.validation.training_evidence_fixture import verify_real_training_artifacts
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -68,76 +72,56 @@ class PublicTrainingFixture(TypedDict):
     split_ratio: NotRequired[float]
 
 
-PUBLIC_TRAINING_FIXTURES: tuple[PublicTrainingFixture, ...] = (
-    {
-        "name": "physionet-edf",
-        "filename": "physionet-eegmmidb-S008R04.edf",
-        "source_family": "PhysioNet",
-        "label_event_ids": ["T1", "T2"],
-        "epoch_event_ids": ["T1", "T2"],
-        "not_label_event_ids": ["T0"],
-        "class_map": {"T1": "left fist", "T2": "right fist"},
-        "run_event_mappings": {
-            "physionet-eegmmidb-S008R04.edf": {
-                "T1": "left fist",
-                "T2": "right fist",
-            },
-        },
+def _fixture(
+    name: str, case_id: str, *, blocked: str = "", reason: str = ""
+) -> PublicTrainingFixture:
+    """Use the reviewed import input, retaining the smoke-specific epoch protocol."""
+    case = PUBLIC_WORKFLOWS[case_id]
+    filename = Path(case.source_entry).name
+    classes, excluded, mappings = reviewed_internal_events(
+        case.choice_profile, filename
+    )
+    # The smoke protocol orders non-class codes lexically; the matrix
+    # submits them in their original reviewed order.
+    excluded.sort()
+    fixture: PublicTrainingFixture = {
+        "name": name,
+        "filename": filename,
+        "source_family": case.source_family,
+        "label_event_ids": list(classes),
+        "epoch_event_ids": list(classes or excluded),
+        "not_label_event_ids": excluded,
+        "class_map": classes,
+        "run_event_mappings": mappings,
         "tmin": 0,
-        "tmax": 2,
-        "split_ratio": 0.2,
-    },
-    {
-        "name": "bbci-gdf",
-        "filename": "bbci-competition-iii-O3VR.gdf",
-        "source_family": "BBCI",
-        "label_event_ids": ["769", "770"],
-        "epoch_event_ids": ["769", "770"],
-        "not_label_event_ids": ["768", "781", "783", "785"],
-        "class_map": {"769": "769", "770": "770"},
-        "run_event_mappings": {},
-        "tmin": 0,
-        "tmax": 2,
-        "split_ratio": 0.2,
-    },
+        "tmax": 1.5 if blocked else 2,
+    }
+    if blocked:
+        fixture["expected_epoch_block"] = blocked
+        fixture["boundary_reason"] = reason
+    else:
+        fixture["split_ratio"] = 0.2
+    return fixture
+
+
+PUBLIC_TRAINING_FIXTURES = (
+    _fixture("physionet-edf", "public_physionet_motor_edf"),
+    _fixture("bbci-gdf", "public_bbci_gdf"),
 )
 
-PUBLIC_EPOCH_ONLY_FIXTURES: tuple[PublicTrainingFixture, ...] = (
-    {
-        "name": "sccn-eeglab",
-        "filename": "sccn-eeglab_data.set",
-        "source_family": "SCCN / EEGLAB",
-        # The public tutorial file exposes these annotation values, but the
-        # fixture does not carry a protocol ground truth that defines them as
-        # supervised classes.
-        "label_event_ids": [],
-        "epoch_event_ids": ["rt", "square"],
-        "not_label_event_ids": ["rt", "square"],
-        "class_map": {},
-        "run_event_mappings": {},
-        "tmin": 0,
-        "tmax": 1.5,
-        "expected_epoch_block": "does not provide event timing",
-        "boundary_reason": (
-            "public fixture lacks protocol ground truth for supervised classes"
-        ),
-    },
-    {
-        "name": "mne-cnt",
-        "filename": "scan41_short.cnt",
-        "source_family": "MNE testing-data",
-        "label_event_ids": ["7"],
-        "epoch_event_ids": ["7"],
-        "not_label_event_ids": ["0", "109"],
-        "class_map": {"7": "7"},
-        "run_event_mappings": {},
-        "tmin": 0,
-        "tmax": 1.5,
-        "expected_epoch_block": "at least 2 selected class labels",
-        "boundary_reason": (
-            "fixture is too small for class-balanced training evidence"
-        ),
-    },
+PUBLIC_EPOCH_ONLY_FIXTURES = (
+    _fixture(
+        "sccn-eeglab",
+        "public_sccn_eeglab",
+        blocked="does not provide event timing",
+        reason="public fixture lacks protocol ground truth for supervised classes",
+    ),
+    _fixture(
+        "mne-cnt",
+        "public_mne_cnt",
+        blocked="at least 2 selected class labels",
+        reason="fixture is too small for class-balanced training evidence",
+    ),
 )
 
 REQUIRED_PUBLIC_SMOKE_PROTOCOLS = {

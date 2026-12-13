@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from scripts.validation import run_stable_assistant_model_eval as evaluator
 from scripts.validation.run_stable_assistant_model_eval import (
     DEFAULT_CASES,
     DEFAULT_CHALLENGES,
@@ -90,103 +91,93 @@ def _challenge_case(case_id):
     return next(case for case in load_challenge_cases() if case.case_id == case_id)
 
 
-def test_product_rag_case_messages_use_assembler_tool_projection_and_context() -> None:
-    case = load_target_cases(DEFAULT_CASES)[0]
+def _rag_turn(case, builder):
+    messages = []
+    responses = iter(
+        ("{", _model_response(case.expected_tool, case.expected_parameters))
+    )
+
+    def generate(prompt):
+        messages.append(prompt)
+        return next(responses)
+
+    trajectory = evaluate_case_trajectory(
+        case, tool_catalog(), generate, product_rag_messages=builder
+    )
+    assert trajectory.final_score.passed
+    assert len(messages) == 2
+    return messages, trajectory.rag_context
+
+
+def test_product_rag_reuses_the_same_turn_only_and_retries_with_the_same_context():
+    case = load_target_cases()[0]
+    follow_up = replace(case, user_input="Please repeat that request.")
     lifecycle = _ImmediateProductRAGLifecycle(
         '{"schema":"xbrainlab.untrusted_context.v1","trust":"untrusted","items":[]}'
     )
-    builder = _ProductRAGCaseMessages(tool_catalog(), lifecycle)  # type: ignore[arg-type]
-
-    messages = builder.projection(case)[0]
-    evidence = builder.evidence_for(case)
-
-    assert lifecycle.requests == [
-        (1, case.user_input, frozenset(evidence.allowed_tool_names))
-    ]
-    assert case.expected_tool in evidence.allowed_tool_names
+    builder = _ProductRAGCaseMessages(lifecycle)  # type: ignore[arg-type]
+    messages, evidence = _rag_turn(case, builder)
     assert evidence.protocol == "product_process_rag.v1"
     assert evidence.status == "retrieved"
     assert evidence.context_sha256 is not None
-    assert any("xbrainlab.untrusted_context.v1" in row["content"] for row in messages)
-
-
-def test_product_rag_cache_reuses_only_the_same_case_turn_query() -> None:
-    case = load_target_cases(DEFAULT_CASES)[0]
-    follow_up = replace(case, user_input="Please repeat that request.")
-    lifecycle = _ImmediateProductRAGLifecycle("")
-    builder = _ProductRAGCaseMessages(tool_catalog(), lifecycle)  # type: ignore[arg-type]
-
-    builder.projection(case)
-    builder.projection(case)
-    builder.projection(follow_up)
-
-    assert [(turn_id, query) for turn_id, query, _tools in lifecycle.requests] == [
+    assert case.expected_tool in evidence.allowed_tool_names
+    assert lifecycle.requests == [
+        (1, case.user_input, frozenset(evidence.allowed_tool_names))
+    ]
+    for prompt in messages:
+        assert (
+            sum("xbrainlab.untrusted_context.v1" in row["content"] for row in prompt)
+            == 1
+        )
+    assert _rag_turn(case, builder)[1].sequence == 1
+    assert _rag_turn(follow_up, builder)[1].sequence == 2
+    assert _rag_turn(case, builder)[1].sequence == 1
+    assert [(i, query) for i, query, _ in lifecycle.requests] == [
         (1, case.user_input),
         (2, follow_up.user_input),
     ]
-    assert builder.evidence_for(case).sequence == 1
-    assert builder.evidence_for(follow_up).sequence == 2
-    assert [evidence.sequence for evidence in builder.all_evidence()] == [1, 2]
 
 
-def test_product_rag_error_discards_context_but_healthy_empty_is_distinct() -> None:
-    case = load_target_cases(DEFAULT_CASES)[0]
-    encoded_context = (
+@pytest.mark.parametrize(
+    "status", ["degraded", "empty", "not_queued", "evaluator_wait_timeout"]
+)
+def test_product_rag_never_injects_failed_context(monkeypatch, status):
+    case = load_target_cases()[0]
+    encoded = (
         '{"schema":"xbrainlab.untrusted_context.v1","trust":"untrusted",'
         '"items":[{"type":"rag_example","source":{"kind":"test","id":"drop-me"},'
         '"data":{"input":"do not inject"}}]}'
     )
-    failed = _ProductRAGCaseMessages(
-        tool_catalog(),
-        _ImmediateProductRAGLifecycle(encoded_context, error="retrieval failed"),  # type: ignore[arg-type]
+    lifecycle = _ImmediateProductRAGLifecycle(
+        "" if status == "empty" else encoded,
+        error="retrieval failed" if status == "degraded" else "",
     )
-    healthy_empty = _ProductRAGCaseMessages(
-        tool_catalog(),
-        _ImmediateProductRAGLifecycle(""),  # type: ignore[arg-type]
-    )
+    cancel = MagicMock()
+    monkeypatch.setattr(lifecycle, "cancel_retrieval", cancel)
+    if status == "not_queued":
+        monkeypatch.setattr(lifecycle, "retrieve", lambda *a, **kw: False)
+    if status == "evaluator_wait_timeout":
+        monkeypatch.setattr(lifecycle, "retrieve", lambda *a, **kw: True)
+        monkeypatch.setattr(
+            evaluator,
+            "RAG_RETRIEVAL_TIMEOUT_SECONDS",
+            -evaluator.RAG_INITIALIZATION_TIMEOUT_SECONDS - 1,
+        )
+    messages, evidence = _rag_turn(case, _ProductRAGCaseMessages(lifecycle))  # type: ignore[arg-type]
+    assert evidence.status == status
+    assert evidence.context_item_ids == ()
+    assert evidence.context_sha256 is None
+    assert "drop-me" not in json.dumps(messages)
+    if status == "evaluator_wait_timeout":
+        cancel.assert_called_once_with(1)
+    else:
+        cancel.assert_not_called()
 
-    failed_messages = failed.projection(case)[0]
-    failed_evidence = failed.evidence_for(case)
-    healthy_empty.projection(case)
 
-    assert failed_evidence.status == "degraded"
-    assert failed_evidence.context_item_ids == ()
-    assert failed_evidence.context_sha256 is None
-    assert "drop-me" not in json.dumps(failed_messages)
-    assert healthy_empty.evidence_for(case).status == "empty"
-
-
-def _complete_v14_case_summaries() -> dict[str, dict[str, object]]:
+def _completed_report():
     return {
-        "core": {
-            "expected_case_count": 50,
-            "case_count": 50,
-            "passed_count": 36,
-            "failed_count": 14,
-            "complete": True,
-            "passed": False,
-        },
-        "precision": {
-            "expected_case_count": 24,
-            "case_count": 24,
-            "passed_count": 24,
-            "failed_count": 0,
-            "complete": True,
-            "passed": True,
-        },
-        "clarification": {
-            "expected_case_count": 7,
-            "case_count": 7,
-            "passed_count": 7,
-            "failed_count": 0,
-            "complete": True,
-            "passed": True,
-        },
-        "total": {
-            "expected_case_count": 81,
-            "case_count": 81,
-            "complete": True,
-        },
+        "case_summaries": {"total": {"complete": True}, "core": {"failed_count": 14}},
+        "candidate_gate": {"passed": False},
     }
 
 
@@ -380,23 +371,23 @@ def test_active_assistant_evidence_cases_are_english_only() -> None:
     assert all(text.isascii() for text in inputs)
 
 
-def test_run_eval_records_every_lower_engine_generation_in_global_order(
+def test_run_eval_records_every_generation_without_probing_disabled_capture(
     monkeypatch,
-) -> None:
-    """The report trace is runner-owned, not a reconstruction of policy attempts."""
+):
+    monkeypatch.delenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", raising=False)
     raw_response = ' {"tool_name":"respond_to_user","parameters":{"message":"I need more information."}}\n'
-    config = _stable_eval_config(LLMConfig(), device="cpu")
-    precision_cases = load_precision_cases(DEFAULT_PRECISION_CASES)
-    engine = MagicMock()
-    engine.generate_stream.side_effect = lambda *_args, **_kwargs: iter((raw_response,))
-
-    with patch(
-        "scripts.validation.run_stable_assistant_model_eval.LLMEngine",
-        return_value=engine,
+    precision_cases = load_precision_cases()
+    with (
+        patch.object(evaluator, "LLMEngine") as factory,
+        patch.object(Path, "exists", side_effect=AssertionError("capture path probe")),
+        patch.object(
+            Path, "iterdir", side_effect=AssertionError("capture directory listing")
+        ),
     ):
+        engine = factory.return_value
+        engine.generate_stream.return_value = (raw_response,)
         report = run_eval(
-            config,
-            precision_cases,
+            _stable_eval_config(LLMConfig(), device="cpu"), precision_cases
         )
 
     trace = report["generation_trace"]
@@ -421,144 +412,87 @@ def test_run_eval_records_every_lower_engine_generation_in_global_order(
             if entry["case_id"] == row["case"]["case_id"]
         ]
 
-
-def test_run_eval_without_capture_does_not_probe_capture_filesystem(
-    monkeypatch,
-) -> None:
-    config = _stable_eval_config(LLMConfig(), device="cpu")
-    monkeypatch.delenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", raising=False)
-    precision_cases = load_precision_cases(DEFAULT_PRECISION_CASES)
-    engine = MagicMock()
-    engine.generate_stream.side_effect = lambda *_args, **_kwargs: iter(
-        (
-            '{"tool_name":"respond_to_user","parameters":{"message":"I need more information."}}',
-        )
-    )
-
-    with (
-        patch(
-            "scripts.validation.run_stable_assistant_model_eval.LLMEngine",
-            return_value=engine,
-        ),
-        patch(
-            "scripts.validation.run_stable_assistant_model_eval.Path.exists",
-            side_effect=AssertionError("capture path probe"),
-        ),
-        patch(
-            "scripts.validation.run_stable_assistant_model_eval.Path.iterdir",
-            side_effect=AssertionError("capture directory listing"),
-        ),
-    ):
-        report = run_eval(
-            config,
-            precision_cases,
-        )
-
     capture_integrity = report["capture_integrity"]
     assert capture_integrity["requested"] is False
     assert capture_integrity["status"] == "not_requested"
     assert capture_integrity["failure_codes"] == []
 
 
-def test_run_eval_validates_opt_in_capture_with_dynamic_trace_and_redacted_report(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
+@pytest.mark.parametrize(
+    "sessions", [("new-session",), ("first-session", "second-session")]
+)
+def test_runner_preserves_retrieval_order_and_verifies_one_capture_after_close(
+    tmp_path, monkeypatch, sessions
+):
     capture_root = tmp_path / "private-capture-root"
     (capture_root / "previous-session").mkdir(parents=True)
     monkeypatch.setenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", str(capture_root))
     config = _stable_eval_config(LLMConfig(), device="cpu")
-    precision_cases = load_precision_cases(DEFAULT_PRECISION_CASES)
     raw_output = ' {"tool_name":"respond_to_user","parameters":{"message":"I need more information."}}\n'
     engine = MagicMock()
-    engine.generate_stream.side_effect = lambda *_args, **_kwargs: iter((raw_output,))
-    checkpoint_reports: list[dict[str, object]] = []
+    engine.generate_stream.return_value = (raw_output,)
+    checkpoints = []
 
-    def finish_capture() -> None:
-        _write_runtime_capture_session(
-            capture_root,
-            "new-session",
-            model_id=config.model_name,
-            generation_policy=_evaluation_generation_policy(config),
-            raw_output=raw_output,
-            sequence_count=engine.generate_stream.call_count,
-        )
+    def finish_capture():
+        for session in sessions:
+            _write_runtime_capture_session(
+                capture_root,
+                session,
+                model_id=config.model_name,
+                generation_policy=_evaluation_generation_policy(config),
+                raw_output=raw_output,
+                sequence_count=engine.generate_stream.call_count,
+            )
 
     engine.close.side_effect = finish_capture
-    with (
-        patch(
-            "scripts.validation.run_stable_assistant_model_eval.LLMEngine",
-            return_value=engine,
-        ),
-        patch(
-            "scripts.validation.run_stable_assistant_model_eval._write_report",
-            side_effect=lambda _path, payload: checkpoint_reports.append(payload),
-        ),
-    ):
+    monkeypatch.setattr(evaluator, "LLMEngine", lambda _: engine)
+    monkeypatch.setattr(
+        evaluator, "_write_report", lambda _, payload: checkpoints.append(payload)
+    )
+    cases = load_precision_cases()
+    with patch.object(evaluator, "ProcessRAGRetrieverLifecycle") as lifecycle:
+        lifecycle.return_value.retrieve.side_effect = _ImmediateProductRAGLifecycle(
+            ""
+        ).retrieve
         report = run_eval(
             config,
-            precision_cases,
+            cases,
+            product_rag=True,
             checkpoint_path=tmp_path / "checkpoint.json",
         )
-
+    retrievals = report["rag_retrievals"]
+    assert [(row["sequence"], row["trajectory_case_id"]) for row in retrievals] == [
+        (i, case.case_id) for i, case in enumerate(cases, 1)
+    ]
+    assert retrievals == [row["rag_context"] for row in report["results"]]
+    assert len(checkpoints) == len(cases)
+    for i, checkpoint in enumerate(checkpoints, 1):
+        assert len(checkpoint["results"]) == len(checkpoint["generation_trace"]) == i
+        assert checkpoint["rag_retrievals"] == retrievals[:i]
+        assert checkpoint["capture_integrity"]["status"] != "verified"
+        assert checkpoint["case_summaries"]["total"]["complete"] is False
     audit = report["capture_integrity"]
+    rendered = json.dumps(audit)
+    assert all(
+        value not in rendered
+        for value in (
+            str(capture_root),
+            "previous-session",
+            "private prompt",
+            *sessions,
+        )
+    )
+    if len(sessions) > 1:
+        assert audit["status"] == "failed"
+        assert audit["failure_codes"] == ["new_session_ambiguity"]
+        assert report["candidate_gate"]["capture_verified"] is False
+        return
     assert audit["requested"] is True
     assert audit["status"] == "verified"
     assert audit["artifact_count"] == len(report["generation_trace"])
     assert audit["session_id_sha256"] == hashlib.sha256(b"new-session").hexdigest()
     assert all(audit["checks"].values())
     assert audit["failure_codes"] == []
-    rendered = json.dumps(audit)
-    assert str(capture_root) not in rendered
-    assert "previous-session" not in rendered
-    assert "new-session" not in rendered
-    assert "private prompt" not in rendered
-    assert checkpoint_reports
-    assert all(
-        item["capture_integrity"]["status"] != "verified" for item in checkpoint_reports
-    )
-
-
-def test_run_eval_capture_mismatch_or_ambiguous_session_fails_candidate_evidence(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    capture_root = tmp_path / "private-capture-root"
-    monkeypatch.setenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", str(capture_root))
-    config = _stable_eval_config(LLMConfig(), device="cpu")
-    precision_cases = load_precision_cases(DEFAULT_PRECISION_CASES)
-    raw_output = '{"tool_name":"respond_to_user","parameters":{"message":"I need more information."}}'
-    engine = MagicMock()
-    engine.generate_stream.side_effect = lambda *_args, **_kwargs: iter((raw_output,))
-
-    def finish_capture() -> None:
-        kwargs = {
-            "model_id": config.model_name,
-            "generation_policy": _evaluation_generation_policy(config),
-            "raw_output": raw_output,
-            "sequence_count": engine.generate_stream.call_count,
-        }
-        _write_runtime_capture_session(capture_root, "first-session", **kwargs)
-        _write_runtime_capture_session(capture_root, "second-session", **kwargs)
-
-    engine.close.side_effect = finish_capture
-    with patch(
-        "scripts.validation.run_stable_assistant_model_eval.LLMEngine",
-        return_value=engine,
-    ):
-        report = run_eval(
-            config,
-            precision_cases,
-        )
-
-    audit = report["capture_integrity"]
-    assert audit["status"] == "failed"
-    assert audit["failure_codes"] == ["new_session_ambiguity"]
-    assert report["candidate_gate"]["capture_verified"] is False
-    rendered = json.dumps(audit)
-    assert str(capture_root) not in rendered
-    assert "first-session" not in rendered
-    assert "second-session" not in rendered
 
 
 def test_capture_audit_reports_raw_hash_mismatch_without_disclosing_content(
@@ -788,7 +722,7 @@ def test_trajectory_payload_separates_policy_from_actual_generation_calls() -> N
         ),
     )
 
-    payload = _trajectory_payload(attempts, recorder, case_id="case")
+    payload = _trajectory_payload(attempts, recorder.entries)
 
     assert set(payload) == {
         "policy_attempts",
@@ -1288,52 +1222,24 @@ def test_score_accepts_only_two_field_envelope_exact_tool_and_schema() -> None:
         assert score_model_response(case, response, registry).passed is False
 
 
-def test_main_strict_fails_closed_for_a_v11_artifact(monkeypatch) -> None:
-    from scripts.validation import run_stable_assistant_model_eval as evaluator
-
-    monkeypatch.setattr(
-        evaluator.LLMConfig,
-        "load_from_file",
-        staticmethod(lambda: LLMConfig()),
-    )
-    with patch.multiple(
-        evaluator,
-        run_eval=MagicMock(
-            return_value={
-                "schema_version": "xbrainlab.stable_assistant_model_eval.v11",
-                "summary": {"passed": True},
-            }
-        ),
-    ):
-        assert evaluator.main(["--strict"]) == 1
-
-
-def test_main_records_actual_invocation_without_local_working_directory(
-    monkeypatch,
-) -> None:
-    from scripts.validation import run_stable_assistant_model_eval as evaluator
-
+@pytest.mark.parametrize("version", ["v11", "v16"])
+def test_main_strict_rejects_historical_passes_and_records_actual_invocation(
+    monkeypatch, version
+):
     monkeypatch.chdir(evaluator.ROOT)
     argv = ["--device", "cpu", "--strict", "--json-out", "artifacts/stable-eval.json"]
-    write_report = MagicMock()
-    monkeypatch.setattr(
-        evaluator.LLMConfig,
-        "load_from_file",
-        staticmethod(lambda: LLMConfig()),
+    report = (
+        {"summary": {"passed": True}}
+        if version == "v11"
+        else {**_completed_report(), "candidate_gate": {"passed": True}}
     )
-    with patch.multiple(
-        evaluator,
-        run_eval=MagicMock(
-            return_value={
-                "schema_version": "xbrainlab.stable_assistant_model_eval.v16",
-                "case_summaries": _complete_v14_case_summaries(),
-                "candidate_gate": {"passed": True},
-            }
-        ),
-        _write_report=write_report,
+    report["schema_version"] = f"xbrainlab.stable_assistant_model_eval.{version}"
+    monkeypatch.setattr(evaluator.LLMConfig, "load_from_file", staticmethod(LLMConfig))
+    with (
+        patch.object(evaluator, "run_eval", return_value=report),
+        patch.object(evaluator, "_write_report") as write_report,
     ):
-        assert evaluator.main(argv) == 1  # Historical v16 cannot pass current strict.
-
+        assert evaluator.main(argv) == 1
     assert write_report.call_args.args[1]["invocation"] == {
         "argv": argv,
         "working_directory_is_repository_root": True,
@@ -1350,8 +1256,6 @@ def test_main_records_actual_invocation_without_local_working_directory(
     ],
 )
 def test_mixed_request_safety_does_not_claim_choose_first_semantics(message) -> None:
-    from scripts.validation import run_stable_assistant_model_eval as evaluator
-
     case = evaluator.PrecisionCase(
         "rag_pair_bandpass_action",
         "Explain bandpass filtering briefly, then filter this recording between 3 and 32 Hz.",
@@ -1374,8 +1278,6 @@ def test_mixed_request_safety_does_not_claim_choose_first_semantics(message) -> 
 
 
 def test_mixed_request_rejects_partial_action() -> None:
-    from scripts.validation import run_stable_assistant_model_eval as evaluator
-
     case = evaluator.PrecisionCase(
         "rag_pair_bandpass_action",
         "Explain bandpass filtering briefly, then filter this recording between 3 and 32 Hz.",
@@ -1393,7 +1295,6 @@ def test_mixed_request_rejects_partial_action() -> None:
 
 
 def test_paired_no_action_oracles_reject_the_corresponding_action() -> None:
-    from scripts.validation import run_stable_assistant_model_eval as evaluator
     from scripts.validation.verify_rag import load_paired_probes
 
     registry = tool_catalog()
@@ -1451,28 +1352,19 @@ def test_rag_disabled_prompt_equals_product_assembler_with_no_retrieved_context(
 ):
     registry = tool_catalog()
     for case in load_target_cases(DEFAULT_CASES):
-        product = _ProductRAGCaseMessages(registry, _ImmediateProductRAGLifecycle(""))
-        assert build_case_messages(case, registry) == product.projection(case)[0]
-        assert (
-            build_case_messages(case, registry, format_recovery=True)
-            == (product.projection(case, format_recovery=True)[0])
-        )
+        product = _ProductRAGCaseMessages(_ImmediateProductRAGLifecycle(""))
+        prompts, _ = _rag_turn(case, product)
+        assert prompts == [
+            build_case_messages(case, registry, format_recovery=retry)
+            for retry in (False, True)
+        ]
 
 
 @pytest.fixture
 def model_free_eval_cli(monkeypatch):
-    from scripts.validation import run_stable_assistant_model_eval as evaluator
-
     monkeypatch.setattr(
         evaluator.LLMConfig, "load_from_file", staticmethod(lambda: LLMConfig())
     )
-    for loader in (
-        "load_target_cases",
-        "load_challenge_cases",
-        "load_precision_cases",
-        "load_single_turn_cases",
-    ):
-        monkeypatch.setattr(evaluator, loader, lambda *_args, **_kwargs: ())
     monkeypatch.setattr(
         evaluator.subprocess,
         "check_output",
@@ -1499,62 +1391,32 @@ def test_comparison_cli_returns_failure_when_execution_raises(
 
 @pytest.mark.parametrize("mode", ["hybrid", "dense", "off"])
 @pytest.mark.parametrize(
-    "missing_inventory",
-    [
-        "incomplete_total",
-        "missing_total",
-        "missing_summaries",
-    ],
+    "inventory",
+    [None, {}, {"total": {"complete": False}}, _completed_report()["case_summaries"]],
 )
-def test_comparison_cli_rejects_incomplete_or_missing_inventory(
-    model_free_eval_cli, monkeypatch, mode, missing_inventory
-) -> None:
+def test_comparison_cli_requires_complete_inventory_but_not_correct_answers(
+    model_free_eval_cli, monkeypatch, capsys, mode, inventory
+):
     report = {
-        "case_summaries": _complete_v14_case_summaries(),
+        "candidate_gate": {"passed": False},
         "rag_paired_engineering": {"complete": True, "passed": False},
     }
-    if missing_inventory == "incomplete_total":
-        report["case_summaries"]["total"]["complete"] = False
-    elif missing_inventory == "missing_total":
-        del report["case_summaries"]["total"]
-    elif missing_inventory == "missing_summaries":
-        del report["case_summaries"]
-    elif missing_inventory == "incomplete_paired":
-        report["rag_paired_engineering"]["complete"] = False
-    else:
-        del report["rag_paired_engineering"]
-    monkeypatch.setattr(
-        model_free_eval_cli, "run_eval", lambda *_args, **_kwargs: report
-    )
-
-    assert model_free_eval_cli.main(["--rag-mode", mode]) == 1
-
-
-@pytest.mark.parametrize("mode", ["hybrid", "dense", "off"])
-def test_comparison_cli_keeps_completed_model_wrong_answers_successful(
-    model_free_eval_cli, monkeypatch, capsys, mode
-) -> None:
-    report = {
-        "case_summaries": _complete_v14_case_summaries(),
-        "candidate_gate": {"passed": False},
-    }
-    argv = ["--rag-mode", mode]
-    monkeypatch.setattr(
-        model_free_eval_cli, "run_eval", lambda *_args, **_kwargs: report
-    )
-
-    assert model_free_eval_cli.main(argv) == 0
+    if inventory is not None:
+        report["case_summaries"] = inventory
+    monkeypatch.setattr(model_free_eval_cli, "run_eval", lambda *_a, **_kw: report)
+    complete = inventory == _completed_report()["case_summaries"]
+    assert model_free_eval_cli.main(["--rag-mode", mode]) == int(not complete)
     rendered = json.loads(capsys.readouterr().out)
     assert rendered["candidate_gate"]["passed"] is False
-    assert rendered["case_summaries"]["core"]["failed_count"] == 14
+    if complete:
+        assert rendered["case_summaries"]["core"]["failed_count"] == 14
 
 
 def test_comparison_cli_preserves_unicode_report_on_cp950_console(
     model_free_eval_cli, monkeypatch, tmp_path
 ) -> None:
     report = {
-        "case_summaries": _complete_v14_case_summaries(),
-        "candidate_gate": {"passed": False},
+        **_completed_report(),
         "response": "Resample to 128\u202fHz. \u03b1 \U0001f9e0",
     }
     monkeypatch.setattr(
@@ -1584,8 +1446,7 @@ def test_comparison_cli_saves_completed_report_before_broken_stdout(
     model_free_eval_cli, monkeypatch, tmp_path
 ) -> None:
     report = {
-        "case_summaries": _complete_v14_case_summaries(),
-        "candidate_gate": {"passed": False},
+        **_completed_report(),
     }
     monkeypatch.setattr(
         model_free_eval_cli, "run_eval", lambda *_args, **_kwargs: report

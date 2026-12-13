@@ -304,35 +304,45 @@ def test_strict_matrix_checks_each_requested_report_in_one_workflow_run(
     tmp_path, monkeypatch, capsys, dataset_ok, interpretation_ok, exit_code
 ):
     combined = interpretation_ok is not None
-    workflows = {"cases": [{"case_id": "fixture"}]}
+    workflows = _workflow_snapshot()
     calls = []
 
-    def interpretation():
-        calls.append("formats")
-        return {
-            "strict_validation": {"ok": interpretation_ok},
-            "real_workflows": workflows,
-        }
+    def run_workflows(*args):
+        calls.append("workflows")
+        return workflows
 
-    def dataset(*, workflow_snapshot=None):
-        assert workflow_snapshot is (workflows if combined else None)
-        calls.append("datasets")
-        return {"strict_validation": {"ok": dataset_ok}}
+    from scripts.validation import report_data_interpretation_format_matrix as formats
 
-    target = tmp_path / "format-matrix.json"
+    monkeypatch.setattr(
+        validation_matrix, "build_real_workflow_snapshot", run_workflows
+    )
+    monkeypatch.setattr(formats, "build_real_workflow_snapshot", run_workflows)
+    monkeypatch.setattr(
+        formats,
+        "build_format_capability_snapshot",
+        lambda: {
+            "summary": {
+                "all_expected_capabilities_match": interpretation_ok,
+                "all_expected_capabilities_observed": True,
+            }
+        },
+    )
+    original = validation_matrix.build_snapshot
+    if dataset_ok:
+        _write_required_inventory(tmp_path)
     monkeypatch.setattr(
         validation_matrix,
-        "build_data_interpretation_validation_snapshot",
-        interpretation,
+        "build_snapshot",
+        lambda **kwargs: original(tmp_path, **kwargs),
     )
-    monkeypatch.setattr(validation_matrix, "build_snapshot", dataset)
+    target = tmp_path / "format-matrix.json"
     argv = ["report", "--strict"]
     if combined:
         argv.extend(["--format", "json", "--interpretation-json", str(target)])
     monkeypatch.setattr(sys, "argv", argv)
     assert validation_matrix.main() == exit_code
     assert json.loads(capsys.readouterr().out)["strict_validation"]["ok"] is dataset_ok
-    assert calls == (["formats", "datasets"] if combined else ["datasets"])
+    assert calls == ["workflows"]
     if combined:
         report = json.loads(target.read_text(encoding="utf-8"))
         assert report["strict_validation"]["ok"] is interpretation_ok

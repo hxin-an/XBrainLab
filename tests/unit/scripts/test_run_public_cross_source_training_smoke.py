@@ -299,47 +299,28 @@ def test_build_snapshot_summarizes_and_renders_runner_results(public_runner_rows
     assert "training smoke" in rendered
 
 
-def test_cnt_fixture_is_epoch_only_for_tiny_event_count():
-    training_fixture_names = {fixture["name"] for fixture in PUBLIC_TRAINING_FIXTURES}
-    epoch_fixture_by_name = {
-        fixture["name"]: fixture for fixture in PUBLIC_EPOCH_ONLY_FIXTURES
+def test_public_smoke_protocol_keeps_reviewed_roles_and_source_boundaries():
+    training, boundary = PUBLIC_TRAINING_FIXTURES, PUBLIC_EPOCH_ONLY_FIXTURES
+    fixtures = {item["name"]: item for item in (*training, *boundary)}
+    assert len(training) + len(boundary) == len(fixtures)
+    assert set(fixtures) == REQUIRED_PUBLIC_SMOKE_CASE_IDS
+    assert {item["name"] for item in boundary} == {"mne-cnt", "sccn-eeglab"}
+    assert fixtures["mne-cnt"]["filename"] == "scan41_short.cnt"
+    assert "lacks protocol ground truth" in fixtures["sccn-eeglab"]["boundary_reason"]
+    for name, labels, excluded in (
+        ("physionet-edf", ["T1", "T2"], ["T0"]),
+        ("bbci-gdf", ["769", "770"], ["768", "781", "783", "785"]),
+        ("mne-cnt", ["7"], ["0", "109"]),
+        ("sccn-eeglab", [], ["rt", "square"]),
+    ):
+        fixture = fixtures[name]
+        assert fixture["label_event_ids"] == labels
+        assert fixture["not_label_event_ids"] == excluded
+        assert fixture["epoch_event_ids"] == (labels or excluded)
+        assert fixture["tmax"] == (1.5 if fixture in boundary else 2)
+    assert fixtures["physionet-edf"]["run_event_mappings"] == {
+        "physionet-eegmmidb-S008R04.edf": {"T1": "left fist", "T2": "right fist"}
     }
-
-    assert "mne-cnt" not in training_fixture_names
-    assert epoch_fixture_by_name["mne-cnt"]["filename"] == "scan41_short.cnt"
-    assert epoch_fixture_by_name["mne-cnt"]["label_event_ids"] == ["7"]
-    assert epoch_fixture_by_name["mne-cnt"]["epoch_event_ids"] == ["7"]
-    assert epoch_fixture_by_name["mne-cnt"]["not_label_event_ids"] == ["0", "109"]
-    assert epoch_fixture_by_name["mne-cnt"]["tmax"] == 1.5
-
-
-def test_sccn_fixture_uses_recording_boundary_safe_epoch_window():
-    training_names = {fixture["name"] for fixture in PUBLIC_TRAINING_FIXTURES}
-    fixture_by_name = {
-        fixture["name"]: fixture for fixture in PUBLIC_EPOCH_ONLY_FIXTURES
-    }
-
-    assert "sccn-eeglab" not in training_names
-    assert fixture_by_name["sccn-eeglab"]["label_event_ids"] == []
-    assert fixture_by_name["sccn-eeglab"]["epoch_event_ids"] == ["rt", "square"]
-    assert fixture_by_name["sccn-eeglab"]["not_label_event_ids"] == [
-        "rt",
-        "square",
-    ]
-    assert fixture_by_name["sccn-eeglab"]["tmax"] == 1.5
-    assert "lacks protocol ground truth" in fixture_by_name["sccn-eeglab"].get(
-        "boundary_reason", ""
-    )
-
-
-def test_public_smoke_case_configuration_has_unique_canonical_ids():
-    configured_case_ids = [
-        str(fixture["name"])
-        for fixture in (*PUBLIC_TRAINING_FIXTURES, *PUBLIC_EPOCH_ONLY_FIXTURES)
-    ]
-
-    assert len(configured_case_ids) == len(set(configured_case_ids))
-    assert set(configured_case_ids) == REQUIRED_PUBLIC_SMOKE_CASE_IDS
 
 
 def test_cli_help_does_not_require_writable_mne_home(tmp_path):

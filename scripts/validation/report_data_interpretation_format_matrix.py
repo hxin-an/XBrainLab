@@ -439,6 +439,11 @@ REAL_WORKFLOW_CASES: tuple[RealWorkflowCase, ...] = (
 )
 
 
+PUBLIC_WORKFLOWS = {
+    case.case_id: case for case in REAL_WORKFLOW_CASES if case.fixture_group
+}
+
+
 REQUIRED_CASE_EVIDENCE_SCOPES = {
     "checked_in_graz_gdf_mat": "checked_in_source",
     "derived_bdf": "derived_format",
@@ -1575,12 +1580,23 @@ def _fixture_manifest_evidence(
     )
 
 
-_INTERNAL_EVENTS = {
-    "physionet_r04_internal": (("T1", "T2"), ("T0",)),
-    "bbci_internal": (("769", "770"), ("768", "781", "785", "783")),
-    "cnt_internal": (("7",), ("0", "109")),
-    "sccn_internal": ((), ("rt", "square")),
+# Inputs shared by the matrix and public CPU smoke. The applied-state
+# expectations above are deliberately independent of these submitted choices.
+_INTERNAL_EVENTS: dict[str, tuple[dict[str, str], tuple[str, ...]]] = {
+    "physionet_r04_internal": ({"T1": "left fist", "T2": "right fist"}, ("T0",)),
+    "bbci_internal": ({"769": "769", "770": "770"}, ("768", "781", "785", "783")),
+    "cnt_internal": ({"7": "7"}, ("0", "109")),
+    "sccn_internal": ({}, ("rt", "square")),
 }
+
+
+def reviewed_internal_events(
+    profile: str, filename: str
+) -> tuple[dict[str, str], list[str], dict[str, dict[str, str]]]:
+    """Return independent class, non-label and run mappings for one recording."""
+    classes, excluded = _INTERNAL_EVENTS[profile]
+    mappings = {filename: classes.copy()} if profile == "physionet_r04_internal" else {}
+    return classes.copy(), list(excluded), mappings
 
 
 def _workflow_choices(
@@ -1598,17 +1614,19 @@ def _workflow_choices(
             }
         }
     if case.choice_profile in _INTERNAL_EVENTS:
-        codes, excluded = _INTERNAL_EVENTS[case.choice_profile]
-        class_map = {code: code for code in codes}
-        choices: dict[str, Any] = {"label_carrier": "embedded_events"}
-        if case.choice_profile == "physionet_r04_internal":
-            class_map = {"T1": "left fist", "T2": "right fist"}
-            choices["run_event_mappings"] = {source_path.name: class_map.copy()}
-        choices["internal_event_selection"] = {
-            "label_event_codes": list(codes),
-            "not_label_event_codes": list(excluded),
-            "class_map": class_map,
+        classes, excluded, mappings = reviewed_internal_events(
+            case.choice_profile, source_path.name
+        )
+        choices: dict[str, Any] = {
+            "label_carrier": "embedded_events",
+            "internal_event_selection": {
+                "label_event_codes": list(classes),
+                "not_label_event_codes": excluded,
+                "class_map": classes,
+            },
         }
+        if mappings:
+            choices["run_event_mappings"] = mappings
         return choices
     if case.choice_profile == "bids_events":
         stem = "sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest"

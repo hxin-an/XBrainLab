@@ -76,8 +76,9 @@ def test_recovery_cases_publish_expected_action_without_oracle_in_request():
         "TEST-A15-02-V1",
     ]
     for case in cases:
-        messages, publication, _ = runner._case_projection(case, registry)
-        assert publication.permits(case.expected_tool)
+        assembler, _ = runner._case_assembler(case, registry)
+        messages, _ = runner._assemble_messages(case, assembler, None)
+        assert assembler.latest_tool_publication.permits(case.expected_tool)
         assert case.user_input in messages[-1]["content"]
         assert "source_sha256" not in str(messages)
         assert "expected_tool" not in str(messages)

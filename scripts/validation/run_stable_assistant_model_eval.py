@@ -257,92 +257,31 @@ class ProductRAGContextEvidence:
 
 
 class _ProductRAGCaseMessages:
-    """Build evaluator prompts through the same bounded RAG lifecycle as product turns."""
+    """Retrieve once per case turn. Keep report evidence in retrieval order."""
 
-    def __init__(
-        self,
-        registry: Mapping[str, BaseTool],
-        lifecycle: ProcessRAGRetrieverLifecycle,
-    ) -> None:
-        self._registry = registry
+    def __init__(self, lifecycle: ProcessRAGRetrieverLifecycle) -> None:
         self._lifecycle = lifecycle
-        self._next_turn_id = 0
         self._contexts: dict[
             tuple[str, str, str], tuple[str, ProductRAGContextEvidence]
         ] = {}
 
-    def projection(
-        self,
-        case: _EvalCase,
-        *,
-        trace_case_id: str | None = None,
-        format_recovery: bool = False,
-    ) -> tuple[list[dict[str, str]], PromptToolPublication, ApplicationViewPublication]:
-        context, evidence = self._context_for(case, trace_case_id=trace_case_id)
-        projection = _case_projection(
-            case, self._registry, format_recovery=format_recovery, rag_context=context
-        )
-        self._record_assembled_context(case, evidence, projection[0])
-        return projection
-
-    def evidence_for(
-        self,
-        case: _EvalCase,
-        *,
-        trace_case_id: str | None = None,
+    def attach(
+        self, case: _EvalCase, assembler: ContextAssembler, trace_case_id: str
     ) -> ProductRAGContextEvidence:
-        _context, evidence = self._context_for(case, trace_case_id=trace_case_id)
-        return evidence
-
-    def all_evidence(self) -> list[ProductRAGContextEvidence]:
-        """Return every observed retrieval in product turn order for the report."""
-        return sorted(
-            (evidence for _context, evidence in self._contexts.values()),
-            key=lambda evidence: evidence.sequence,
-        )
-
-    def _context_for(
-        self,
-        case: _EvalCase,
-        *,
-        trace_case_id: str | None = None,
-    ) -> tuple[str, ProductRAGContextEvidence]:
-        trajectory_case_id = trace_case_id or case.case_id
         query = ContextAssembler.retrieval_query(case.user_input)
-        key = (case.case_id, query, trajectory_case_id)
-        cached = self._contexts.get(key)
-        if cached is not None:
-            return cached
-        assembler, _publication = _case_assembler(case, self._registry)
-        self._next_turn_id += 1
-        result = _retrieve_product_rag_context(
-            assembler,
-            query,
-            lifecycle=self._lifecycle,
-            turn_id=self._next_turn_id,
-            trajectory_case_id=trajectory_case_id,
-        )
-        self._contexts[key] = result
-        return result
-
-    def _record_assembled_context(
-        self,
-        case: _EvalCase,
-        evidence: ProductRAGContextEvidence,
-        messages: list[dict[str, str]],
-    ) -> None:
-        assembled_ids = tuple(
-            item_id
-            for message in messages
-            for item_id in _rag_item_ids(message.get("content", ""))
-        )
-        if assembled_ids == evidence.assembled_context_item_ids:
-            return
-        key = (case.case_id, evidence.query, evidence.trajectory_case_id)
-        self._contexts[key] = (
-            self._contexts[key][0],
-            replace(evidence, assembled_context_item_ids=assembled_ids),
-        )
+        key = (case.case_id, query, trace_case_id)
+        if key not in self._contexts:
+            self._contexts[key] = _retrieve_product_rag_context(
+                assembler,
+                query,
+                lifecycle=self._lifecycle,
+                turn_id=len(self._contexts) + 1,
+                trajectory_case_id=trace_case_id,
+            )
+        context, evidence = self._contexts[key]
+        if context:
+            assembler.add_context(context)
+        return evidence
 
 
 @dataclass(frozen=True, slots=True)
@@ -421,6 +360,7 @@ class CaseTrajectoryResult:
     # Controller-observed evidence remains separate from raw and semantic scores.
     host_admission: dict[str, Any] | None = None
     product_terminal: dict[str, Any] | None = None
+    rag_context: ProductRAGContextEvidence | None = None
 
 
 def _first_stage_for_tool(tool_name: str) -> PipelineStage:
@@ -1132,45 +1072,21 @@ def _retrieve_product_rag_context(
         receive,
         allowed_tool_names=frozenset(allowed_tool_names),
     )
-    if not queued:
-        evidence = ProductRAGContextEvidence(
-            protocol="product_process_rag.v1",
-            sequence=turn_id,
-            trajectory_case_id=trajectory_case_id,
-            query=query,
-            allowed_tool_names=allowed_tool_names,
-            status="not_queued",
-            error="Product RAG lifecycle did not accept the request.",
-            context_item_ids=(),
-            assembled_context_item_ids=(),
-            context_sha256=None,
-            elapsed_seconds=perf_counter() - started,
-        )
-        return "", evidence
-
     wait_seconds = (
         RAG_INITIALIZATION_TIMEOUT_SECONDS + RAG_RETRIEVAL_TIMEOUT_SECONDS + 1.0
     )
-    if not completed.wait(wait_seconds):
+    context = ""
+    if not queued:
+        status = "not_queued"
+        error = "Product RAG lifecycle did not accept the request."
+    elif not completed.wait(wait_seconds):
         lifecycle.cancel_retrieval(turn_id)
-        evidence = ProductRAGContextEvidence(
-            protocol="product_process_rag.v1",
-            sequence=turn_id,
-            trajectory_case_id=trajectory_case_id,
-            query=query,
-            allowed_tool_names=allowed_tool_names,
-            status="evaluator_wait_timeout",
-            error="Evaluator did not receive the bounded product RAG callback.",
-            context_item_ids=(),
-            assembled_context_item_ids=(),
-            context_sha256=None,
-            elapsed_seconds=perf_counter() - started,
-        )
-        return "", evidence
-
-    error = result["error"] or None
-    context = "" if error else result["context"]
-    status = "degraded" if error else "retrieved" if context else "empty"
+        status = "evaluator_wait_timeout"
+        error = "Evaluator did not receive the bounded product RAG callback."
+    else:
+        error = result["error"] or None
+        context = "" if error else result["context"]
+        status = "degraded" if error else "retrieved" if context else "empty"
     return context, ProductRAGContextEvidence(
         protocol="product_process_rag.v1",
         sequence=turn_id,
@@ -1188,21 +1104,14 @@ def _retrieve_product_rag_context(
     )
 
 
-def _case_projection(
+def _assemble_messages(
     case: _EvalCase,
-    registry: Mapping[str, BaseTool],
+    assembler: ContextAssembler,
+    evidence: ProductRAGContextEvidence | None,
     *,
     format_recovery: bool = False,
-    rag_context: str = "",
-) -> tuple[
-    list[dict[str, str]],
-    PromptToolPublication,
-    ApplicationViewPublication,
-]:
-    """Build one first-turn request from the product publication boundary."""
-    assembler, publication = _case_assembler(case, registry)
-    if rag_context:
-        assembler.add_context(rag_context)
+) -> tuple[list[dict[str, str]], ProductRAGContextEvidence | None]:
+    """Project the same publication and bounded retrieval for both attempts."""
     messages = assembler.get_messages(
         [{"role": "user", "content": case.user_input}],
         format_recovery=format_recovery,
@@ -1214,7 +1123,16 @@ def _case_projection(
             f"Target case {case.case_id} is not callable from its production "
             f"fixture at {case.workflow_stage}."
         )
-    return messages, assembler.latest_tool_publication, publication
+    if evidence is not None:
+        evidence = replace(
+            evidence,
+            assembled_context_item_ids=tuple(
+                item_id
+                for message in messages
+                for item_id in _rag_item_ids(message.get("content", ""))
+            ),
+        )
+    return messages, evidence
 
 
 def build_case_messages(
@@ -1224,7 +1142,8 @@ def build_case_messages(
     format_recovery: bool = False,
 ) -> list[dict[str, str]]:
     """Assemble a first turn or a format retry without retrieval."""
-    return _case_projection(case, registry, format_recovery=format_recovery)[0]
+    assembler, _ = _case_assembler(case, registry)
+    return _assemble_messages(case, assembler, None, format_recovery=format_recovery)[0]
 
 
 def score_model_response(
@@ -1591,19 +1510,18 @@ def evaluate_case_trajectory(
     """Generate and score one case through the product strict-recovery policy."""
     trajectory_case_id = trace_case_id or case.case_id
 
-    def projection(*, retry: bool):
-        if product_rag_messages is not None:
-            return product_rag_messages.projection(
-                case, trace_case_id=trajectory_case_id, format_recovery=retry
-            )
-        return _case_projection(case, registry, format_recovery=retry)
-
-    messages, prompt_publication, backend_publication = projection(retry=False)
+    assembler, backend_publication = _case_assembler(case, registry)
+    evidence = (
+        product_rag_messages.attach(case, assembler, trajectory_case_id)
+        if product_rag_messages
+        else None
+    )
+    messages, evidence = _assemble_messages(case, assembler, evidence)
     harness = _EvaluatorControllerHarness(
         registry=registry,
         publication=backend_publication,
     )
-    harness.begin_turn(case.user_input, prompt_publication)
+    harness.begin_turn(case.user_input, assembler.latest_tool_publication)
     attempts: list[ModelGenerationAttempt] = []
     while True:
         response = generate_response(messages)
@@ -1623,7 +1541,9 @@ def evaluate_case_trajectory(
         attempts.append(attempt)
         if attempt.recovery_action != StrictEnvelopeRecoveryAction.RETRY_FORMAT.value:
             break
-        messages = projection(retry=True)[0]
+        messages, evidence = _assemble_messages(
+            case, assembler, evidence, format_recovery=True
+        )
 
     admission, terminal = harness.observed_controller_outcome(
         recovery_action=attempt.recovery_action
@@ -1649,6 +1569,7 @@ def evaluate_case_trajectory(
         attempts=tuple(attempts),
         host_admission=admission,
         product_terminal=terminal,
+        rag_context=evidence,
     )
 
 
@@ -1905,9 +1826,7 @@ def _product_rag_protocol(*, dense_only: bool = False) -> dict[str, Any]:
 
 def _trajectory_payload(
     attempts: tuple[ModelGenerationAttempt, ...],
-    generation_recorder: GenerationTraceRecorder,
-    *,
-    case_id: str,
+    entries: list[GenerationTraceEntry],
 ) -> dict[str, Any]:
     """Keep policy classification distinct from actual model-call provenance."""
     return {
@@ -1919,9 +1838,7 @@ def _trajectory_payload(
         "policy_terminal_action": attempts[-1].recovery_action if attempts else None,
         "policy_terminal_taxonomy": attempts[-1].taxonomy if attempts else None,
         "actual_generation_call_indices": [
-            entry.global_call_index
-            for entry in generation_recorder.entries
-            if entry.case_id == case_id
+            entry.global_call_index for entry in entries
         ],
     }
 
@@ -2015,67 +1932,6 @@ def load_eval_profile(
         else:
             cases.append(_frozen_tool_case(row))
     return tuple(cases)
-
-
-def _build_report(
-    *,
-    model_id: str,
-    results: list[dict[str, Any]],
-    expected_case_ids: tuple[str, ...],
-    complete: bool,
-    generation_policy: dict[str, Any],
-    generation_trace: list[GenerationTraceEntry],
-    capture_integrity: dict[str, Any],
-    rag_protocol: dict[str, Any],
-    rag_retrievals: list[ProductRAGContextEvidence],
-) -> dict[str, Any]:
-    ids = [row["case"]["case_id"] for row in results]
-    complete = complete and ids == list(expected_case_ids) and len(ids) == len(set(ids))
-    fixed_ids = [case.case_id for case in load_single_turn_cases()]
-    fixed_complete = complete and ids == fixed_ids
-    raw_passed = sum(row["first_generation_score"]["passed"] for row in results)
-    post_passed = sum(row["post_recovery_score"]["passed"] for row in results)
-    semantic_ids = [
-        row["case"]["case_id"] for row in results if row.get("semantic_review_required")
-    ]
-    spec = local_model_spec(model_id)
-    return {
-        "schema_version": REPORT_SCHEMA,
-        "response_contract": "assistant_tool_response.v1",
-        "model": {
-            "id": model_id,
-            "revision": spec.revision if spec else None,
-            "backend": "local",
-            "deterministic": not generation_policy["do_sample"],
-        },
-        "generation_policy": generation_policy,
-        "manifest_sha256": SINGLE_TURN_CASES_SHA256,
-        "case_summaries": {
-            "total": {
-                "expected_case_count": len(expected_case_ids),
-                "case_count": len(results),
-                "complete": complete,
-                "first_generation_passed": raw_passed,
-                "post_recovery_passed": post_passed,
-            }
-        },
-        "candidate_gate": {
-            "passed": False,
-            "fixed_twenty_complete": fixed_complete,
-            "post_format_repair_twenty_passed": fixed_complete and post_passed == 20,
-            "capture_verified": capture_integrity.get("status") == "verified",
-            "semantic_review": {
-                "status": "required" if semantic_ids else "not_applicable",
-                "case_ids": semantic_ids,
-            },
-            "claim_boundary": "Structural model scores and observed Host outcomes are separate. Missing replies must identify missing values and request full restatement; information must answer the question. No semantic pass is inferred from any reply or Host rejection. This report does not execute tools or establish GUI acceptance.",
-        },
-        "results": results,
-        "generation_trace": [asdict(entry) for entry in generation_trace],
-        "capture_integrity": capture_integrity,
-        "rag_protocol": rag_protocol,
-        "rag_retrievals": [asdict(row) for row in rag_retrievals],
-    }
 
 
 def _valid_attempts(trajectory: object, first_index: int) -> int:
@@ -2223,11 +2079,11 @@ def _preview_inputs(
         rag = None
         if rag_mode != "off":
             lifecycle = ProcessRAGRetrieverLifecycle(dense_only=rag_mode == "dense")
-            rag = _ProductRAGCaseMessages(registry, lifecycle)
+            rag = _ProductRAGCaseMessages(lifecycle)
         for case in cases:
-            messages = (
-                rag.projection(case)[0] if rag else build_case_messages(case, registry)
-            )
+            assembler, _ = _case_assembler(case, registry)
+            evidence = rag.attach(case, assembler, case.case_id) if rag else None
+            messages, evidence = _assemble_messages(case, assembler, evidence)
             processed = backend._process_messages_for_template(messages)
             original, count = backend._render_chat_template_with_token_count(
                 tokenizer, processed
@@ -2252,7 +2108,7 @@ def _preview_inputs(
                     "sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                     "max_input_tokens": budget,
                     "final_prompt": prompt,
-                    "rag_context": asdict(rag.evidence_for(case)) if rag else None,
+                    "rag_context": asdict(evidence) if evidence else None,
                 }
             )
     finally:
@@ -2281,7 +2137,7 @@ def run_eval(
         if product_rag
         else None
     )
-    rag_messages = _ProductRAGCaseMessages(registry, lifecycle) if lifecycle else None
+    rag_messages = _ProductRAGCaseMessages(lifecycle) if lifecycle else None
     protocol = (
         _product_rag_protocol(dense_only=rag_mode == "dense")
         if product_rag
@@ -2292,8 +2148,9 @@ def run_eval(
     recorder = GenerationTraceRecorder()
     results: list[dict[str, Any]] = []
     selected_cases = [asdict(case) for case in cases]
+    expected_ids = tuple(case.case_id for case in cases)
     case_set_identity = {
-        "case_ids": [case.case_id for case in cases],
+        "case_ids": list(expected_ids),
         "case_count": len(cases),
         "cases_sha256": hashlib.sha256(
             json.dumps(selected_cases, sort_keys=True, separators=(",", ":")).encode(
@@ -2303,25 +2160,67 @@ def run_eval(
         "hash_scope": "Ordered case DTOs including inputs, stages, and scoring expectations.",
     }
 
+    spec = local_model_spec(model_id)
+    trace_rows: list[dict[str, Any]] = []
+    retrievals: dict[int, dict[str, Any]] = {}
+    semantic_ids: list[str] = []
+    raw_passed = post_passed = 0
+
     def snapshot(complete: bool) -> dict[str, Any]:
-        report = _build_report(
+        # Partial reports can never pass. Check the actual ordered inventory
+        # and re-read the frozen manifest at the final admission boundary.
+        fixed_complete = False
+        if complete:
+            ids = tuple(row["case"]["case_id"] for row in results)
+            complete = ids == expected_ids and len(ids) == len(set(ids))
+            fixed_complete = complete and ids == tuple(
+                case.case_id for case in load_single_turn_cases()
+            )
+        capture_integrity = _capture_integrity_report(
+            capture_request,
+            recorder.entries,
             model_id=model_id,
-            results=results,
-            expected_case_ids=tuple(case.case_id for case in cases),
-            complete=complete,
             generation_policy=policy,
-            generation_trace=recorder.entries,
-            capture_integrity=_capture_integrity_report(
-                capture_request,
-                recorder.entries,
-                model_id=model_id,
-                generation_policy=policy,
-            ),
-            rag_protocol=protocol,
-            rag_retrievals=rag_messages.all_evidence() if rag_messages else [],
         )
-        report["case_set_identity"] = case_set_identity
-        return report
+        return {
+            "schema_version": REPORT_SCHEMA,
+            "response_contract": "assistant_tool_response.v1",
+            "model": {
+                "id": model_id,
+                "revision": spec.revision if spec else None,
+                "backend": "local",
+                "deterministic": not policy["do_sample"],
+            },
+            "generation_policy": policy,
+            "manifest_sha256": SINGLE_TURN_CASES_SHA256,
+            "case_summaries": {
+                "total": {
+                    "expected_case_count": len(cases),
+                    "case_count": len(results),
+                    "complete": complete,
+                    "first_generation_passed": raw_passed,
+                    "post_recovery_passed": post_passed,
+                }
+            },
+            "candidate_gate": {
+                "passed": False,
+                "fixed_twenty_complete": fixed_complete,
+                "post_format_repair_twenty_passed": fixed_complete
+                and post_passed == 20,
+                "capture_verified": capture_integrity.get("status") == "verified",
+                "semantic_review": {
+                    "status": "required" if semantic_ids else "not_applicable",
+                    "case_ids": semantic_ids.copy(),
+                },
+                "claim_boundary": "Structural model scores and observed Host outcomes are separate. Missing replies must identify missing values and request full restatement; information must answer the question. No semantic pass is inferred from any reply or Host rejection. This report does not execute tools or establish GUI acceptance.",
+            },
+            "results": results.copy(),
+            "generation_trace": trace_rows.copy(),
+            "capture_integrity": capture_integrity,
+            "rag_protocol": protocol,
+            "rag_retrievals": list(retrievals.values()),
+            "case_set_identity": case_set_identity,
+        }
 
     def generate(messages: list[dict[str, str]]) -> str:
         return "".join(
@@ -2335,7 +2234,7 @@ def run_eval(
     try:
         engine.load_model()
         model_load_seconds = perf_counter() - started
-        for case in cases:
+        for case, case_payload in zip(cases, selected_cases, strict=True):
             print(f"Single-turn Assistant: {case.case_id}", file=sys.stderr, flush=True)
             started = perf_counter()
             trajectory = evaluate_case_trajectory(
@@ -2345,10 +2244,21 @@ def run_eval(
                 generation_recorder=recorder,
                 product_rag_messages=rag_messages,
             )
+            entries = recorder.entries[len(trace_rows) :]
+            trace_rows.extend(asdict(entry) for entry in entries)
+            raw_passed += trajectory.raw_score.passed
+            post_passed += trajectory.post_recovery_score.passed
+            if isinstance(case, PrecisionCase):
+                semantic_ids.append(case.case_id)
+            if trajectory.rag_context:
+                context = asdict(trajectory.rag_context)
+                retrievals[trajectory.rag_context.sequence] = context
+            else:
+                context = {"protocol": protocol["name"], "status": "not_requested"}
             results.append(
                 {
                     "suite": "single_turn",
-                    "case": asdict(case),
+                    "case": case_payload,
                     "first_generation_score": asdict(trajectory.raw_score),
                     "post_recovery_score": asdict(trajectory.post_recovery_score),
                     "score_scope": (
@@ -2358,16 +2268,12 @@ def run_eval(
                     ),
                     "score": asdict(trajectory.final_score),
                     "raw_response": trajectory.final_response,
-                    "trajectory": _trajectory_payload(
-                        trajectory.attempts, recorder, case_id=case.case_id
-                    ),
+                    "trajectory": _trajectory_payload(trajectory.attempts, entries),
                     "host_admission": trajectory.host_admission,
                     "product_terminal": trajectory.product_terminal,
                     "semantic_review_required": isinstance(case, PrecisionCase),
                     "decision_seconds": perf_counter() - started,
-                    "rag_context": asdict(rag_messages.evidence_for(case))
-                    if rag_messages
-                    else {"protocol": protocol["name"], "status": "not_requested"},
+                    "rag_context": context,
                 }
             )
             if checkpoint_path is not None:
