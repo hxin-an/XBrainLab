@@ -1,10 +1,9 @@
-import sys
 from copy import deepcopy
 from dataclasses import replace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
-from PyQt6.QtWidgets import QApplication
 
 from XBrainLab.backend.application import (
     ApplicationStateSnapshot,
@@ -20,14 +19,22 @@ from XBrainLab.backend.training.state import (
     TrainingTerminalOutcome,
 )
 from XBrainLab.backend.utils.observer import Observable
-from XBrainLab.ui.application_capabilities import TRAINING_PROGRESS_UPDATED_EVENT
+from XBrainLab.ui.application_capabilities import (
+    TRAINING_PROGRESS_UPDATED_EVENT,
+    TrainingQueryPort,
+)
 from XBrainLab.ui.panels.training.panel import TrainingPanel
 
-app = QApplication.instance() or QApplication(sys.argv)
+
+class _TrainingPorts(Observable):
+    get_view_publication: MagicMock
+    query_training_history: MagicMock
+    query_training_state: MagicMock
+    execute: MagicMock
 
 
-def _typed_training_ports(history_query=None):
-    ports = Observable()
+def _panel(qtbot, history_query=None):
+    ports = _TrainingPorts()
     ports.get_view_publication = MagicMock(
         return_value=ApplicationViewPublication(
             generation=1,
@@ -49,16 +56,47 @@ def _typed_training_ports(history_query=None):
     ports.query_training_history = history_query or MagicMock()
     ports.query_training_state = MagicMock(return_value=None)
     ports.execute = MagicMock(return_value=None)
-    return ports
-
-
-def _panel(ports):
-    return TrainingPanel(
-        query_port=ports,
+    panel = TrainingPanel(
+        query_port=cast(TrainingQueryPort, ports),
         publication_port=ports,
         action_port=ports,
         transient_port=ports,
     )
+
+    qtbot.addWidget(panel)
+    return panel, ports
+
+
+def _terminal(publication, history, outcome, detail=None):
+    training = replace(
+        publication.state.training,
+        is_running=False,
+        terminal_outcome=TrainingTerminalOutcome(outcome, detail=detail),
+    )
+    return replace(
+        publication,
+        generation=2,
+        revision=2,
+        state=replace(publication.state, training=training),
+        training_history=history,
+    )
+
+
+def _fail_without_history(panel, ports, previous, detail):
+    ports.get_view_publication.return_value = previous
+    panel.update_loop()
+    ports.get_view_publication.return_value = _terminal(
+        previous, None, TrainingOutcomeState.FAILED, detail
+    )
+    ports.query_training_history.return_value = CommandResult.failure_result(
+        "history",
+        "busy",
+        None,
+        ChangedState(),
+        ErrorType.PRECONDITION,
+        True,
+    )
+    panel.update_panel()
 
 
 def _history_row(*, status="Running", epochs=(0.7,), run_index=0):
@@ -93,9 +131,7 @@ def test_training_history_requires_a_publication(qtbot):
 
 
 def test_history_button_tracks_its_own_decision_and_publication_loss(qtbot):
-    ports = _typed_training_ports()
-    panel = _panel(ports)
-    qtbot.addWidget(panel)
+    panel, ports = _panel(qtbot)
     initial = ports.get_view_publication()
     clear = CommandName.CLEAR_TRAINING_HISTORY.value
     for revision, (included, verified, expected) in enumerate(
@@ -124,9 +160,7 @@ def test_history_button_tracks_its_own_decision_and_publication_loss(qtbot):
 
 
 def test_training_panel_acknowledges_unrelated_publication_without_redraw(qtbot):
-    ports = _typed_training_ports()
-    panel = _panel(ports)
-    qtbot.addWidget(panel)
+    panel, ports = _panel(qtbot)
     initial = ports.get_view_publication()
 
     with patch.object(panel, "update_panel") as update_panel:
@@ -153,9 +187,7 @@ def test_training_panel_acknowledges_unrelated_publication_without_redraw(qtbot)
 
 def test_training_panel_reads_history_from_matching_publication(qtbot):
     query_history = MagicMock(side_effect=AssertionError("must not read mutable state"))
-    ports = _typed_training_ports(query_history)
-    panel = _panel(ports)
-    qtbot.addWidget(panel)
+    panel, ports = _panel(qtbot, query_history)
     publication = replace(
         ports.get_view_publication(),
         training_history=(
@@ -184,7 +216,8 @@ def test_training_panel_reads_history_from_matching_publication(qtbot):
 
 
 def test_training_panel_queries_history_at_matching_generation(qtbot):
-    ports = _typed_training_ports(
+    panel, ports = _panel(
+        qtbot,
         MagicMock(
             return_value=CommandResult.success_result(
                 "history",
@@ -193,10 +226,8 @@ def test_training_panel_queries_history_at_matching_generation(qtbot):
                 changed_state=ChangedState(),
                 diagnostics={"payload_type": "training_history", "rows": []},
             )
-        )
+        ),
     )
-    panel = _panel(ports)
-    qtbot.addWidget(panel)
 
     assert panel._history_for_render() == []
     ports.query_training_history.assert_called_once_with(
@@ -205,9 +236,7 @@ def test_training_panel_queries_history_at_matching_generation(qtbot):
 
 
 def test_training_panel_progress_event_refreshes_without_controller(qtbot):
-    ports = _typed_training_ports()
-    panel = _panel(ports)
-    qtbot.addWidget(panel)
+    panel, ports = _panel(qtbot)
     ports.get_view_publication.return_value = replace(
         ports.get_view_publication(),
         training_history=(_history_row(epochs=(0.7, 0.8)),),
@@ -220,9 +249,7 @@ def test_training_panel_progress_event_refreshes_without_controller(qtbot):
 
 
 def test_training_panel_renders_running_and_terminal_publication(qtbot):
-    ports = _typed_training_ports()
-    panel = _panel(ports)
-    qtbot.addWidget(panel)
+    panel, ports = _panel(qtbot)
     initial = ports.get_view_publication()
     started = replace(
         initial,
@@ -253,9 +280,7 @@ def test_training_panel_renders_running_and_terminal_publication(qtbot):
 def test_training_panel_preserves_rendered_history_plots_and_logs_until_query_recovers(
     qtbot,
 ):
-    ports = _typed_training_ports()
-    panel = _panel(ports)
-    qtbot.addWidget(panel)
+    panel, ports = _panel(qtbot)
     initial = ports.get_view_publication()
     row = _history_row(epochs=(0.7, 0.8))
     published = replace(initial, training_history=(deepcopy(row),))
@@ -298,9 +323,7 @@ def test_training_panel_preserves_rendered_history_plots_and_logs_until_query_re
 
 
 def test_training_panel_clears_render_only_for_a_verified_empty_history(qtbot):
-    ports = _typed_training_ports()
-    panel = _panel(ports)
-    qtbot.addWidget(panel)
+    panel, ports = _panel(qtbot)
     publication = replace(
         ports.get_view_publication(), training_history=(deepcopy(_history_row()),)
     )
@@ -321,9 +344,7 @@ def test_training_panel_clears_render_only_for_a_verified_empty_history(qtbot):
 def test_training_panel_preserves_manual_history_selection_across_publication_updates(
     qtbot,
 ):
-    ports = _typed_training_ports()
-    panel = _panel(ports)
-    qtbot.addWidget(panel)
+    panel, ports = _panel(qtbot)
     initial = ports.get_view_publication()
     old = {
         "identity": {"plan_index": 0, "run_index": 0},
@@ -369,11 +390,11 @@ def test_training_panel_preserves_manual_history_selection_across_publication_up
 
 
 def test_training_panel_close_releases_metric_canvases(qtbot):
-    ports = _typed_training_ports()
-    panel = _panel(ports)
-    qtbot.addWidget(panel)
+    panel, _ports = _panel(qtbot)
     panel.show()
-    canvases = [panel.tab_acc.canvas, panel.tab_loss.canvas]
+    accuracy, loss = panel.tab_acc.canvas, panel.tab_loss.canvas
+    assert accuracy is not None and loss is not None
+    canvases = (accuracy, loss)
     for canvas in canvases:
         canvas._draw_pending = True
 
@@ -386,26 +407,11 @@ def test_training_panel_close_releases_metric_canvases(qtbot):
 
 
 def test_training_panel_delayed_transient_tick_keeps_terminal_render_idempotent(qtbot):
-    ports = _typed_training_ports()
-    panel = _panel(ports)
-    qtbot.addWidget(panel)
+    panel, ports = _panel(qtbot)
     initial = ports.get_view_publication()
     completed_row = _history_row(status="Completed", epochs=(0.7,))
-    terminal = replace(
-        initial,
-        generation=2,
-        revision=2,
-        state=replace(
-            initial.state,
-            training=replace(
-                initial.state.training,
-                is_running=False,
-                terminal_outcome=TrainingTerminalOutcome(
-                    TrainingOutcomeState.COMPLETED
-                ),
-            ),
-        ),
-        training_history=(deepcopy(completed_row),),
+    terminal = _terminal(
+        initial, (deepcopy(completed_row),), TrainingOutcomeState.COMPLETED
     )
     ports.get_view_publication.return_value = terminal
     panel._application_view_publication = terminal
@@ -423,37 +429,9 @@ def test_training_panel_delayed_transient_tick_keeps_terminal_render_idempotent(
 def test_training_panel_terminal_fallback_only_applies_while_history_is_unavailable(
     qtbot,
 ):
-    ports = _typed_training_ports()
-    panel = _panel(ports)
-    qtbot.addWidget(panel)
+    panel, ports = _panel(qtbot)
     running = replace(ports.get_view_publication(), training_history=(_history_row(),))
-    ports.get_view_publication.return_value = running
-    panel.update_loop()
-    terminal = replace(
-        running,
-        generation=2,
-        revision=2,
-        state=replace(
-            running.state,
-            training=replace(
-                running.state.training,
-                terminal_outcome=TrainingTerminalOutcome(
-                    TrainingOutcomeState.FAILED, detail="Final artifact export failed"
-                ),
-            ),
-        ),
-        training_history=None,
-    )
-    ports.get_view_publication.return_value = terminal
-    ports.query_training_history.return_value = CommandResult.failure_result(
-        "history",
-        "busy",
-        None,
-        ChangedState(),
-        ErrorType.PRECONDITION,
-        True,
-    )
-    panel.update_panel()
+    _fail_without_history(panel, ports, running, "Final artifact export failed")
 
     assert panel.history_table.item(0, 3).text() == "Failed"
     assert "Final artifact export failed" in panel.log_text.toPlainText()
@@ -465,40 +443,12 @@ def test_training_panel_terminal_fallback_only_applies_while_history_is_unavaila
 def test_training_panel_terminal_fallback_does_not_guess_a_noncurrent_row(
     qtbot, previous_status
 ):
-    ports = _typed_training_ports()
-    panel = _panel(ports)
-    qtbot.addWidget(panel)
+    panel, ports = _panel(qtbot)
     previous = replace(
         ports.get_view_publication(),
         training_history=(_history_row(status=previous_status),),
     )
-    ports.get_view_publication.return_value = previous
-    panel.update_loop()
-    terminal = replace(
-        previous,
-        generation=2,
-        revision=2,
-        state=replace(
-            previous.state,
-            training=replace(
-                previous.state.training,
-                terminal_outcome=TrainingTerminalOutcome(
-                    TrainingOutcomeState.FAILED, detail="New attempt failed"
-                ),
-            ),
-        ),
-        training_history=None,
-    )
-    ports.get_view_publication.return_value = terminal
-    ports.query_training_history.return_value = CommandResult.failure_result(
-        "history",
-        "busy",
-        None,
-        ChangedState(),
-        ErrorType.PRECONDITION,
-        True,
-    )
-    panel.update_panel()
+    _fail_without_history(panel, ports, previous, "New attempt failed")
 
     assert panel.history_table.item(0, 3).text() == previous_status
     assert panel._last_verified_history_rows[0]["status"] == previous_status
@@ -517,9 +467,7 @@ def test_zero_epoch_terminal_log_preserves_row_truth_and_historical_selection(
     qtbot, selection, outcome, message
 ):
     pinned_history = selection == "historical"
-    ports = _typed_training_ports()
-    panel = _panel(ports)
-    qtbot.addWidget(panel)
+    panel, ports = _panel(qtbot)
     old = _history_row(status="Completed early", epochs=(0.6,), run_index=0)
     old["status_detail"] = "Earlier run stopped early at epoch 1."
     active = _history_row(status="Running", epochs=(), run_index=1)
@@ -538,24 +486,11 @@ def test_zero_epoch_terminal_log_preserves_row_truth_and_historical_selection(
             old["identity"] if pinned_history else active["identity"]
         )
     pending = _history_row(status="Pending", epochs=(), run_index=1)
-    terminal = replace(
+    terminal = _terminal(
         running,
-        generation=2,
-        revision=2,
-        state=replace(
-            running.state,
-            training=replace(
-                running.state.training,
-                is_running=False,
-                terminal_outcome=TrainingTerminalOutcome(
-                    outcome,
-                    detail="Failed before epoch one"
-                    if outcome is TrainingOutcomeState.FAILED
-                    else None,
-                ),
-            ),
-        ),
-        training_history=(old, pending),
+        (old, pending),
+        outcome,
+        "Failed before epoch one" if outcome is TrainingOutcomeState.FAILED else None,
     )
     ports.get_view_publication.return_value = terminal
     panel.update_panel()

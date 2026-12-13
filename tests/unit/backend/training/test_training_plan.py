@@ -4,14 +4,13 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
 
-import mne
 import numpy as np
 import pytest
 import torch
 
+from tests.unit.backend.training import plan_fixtures
+from tests.unit.backend.training.plan_fixtures import BS, CLASS_NUM, REPEAT, FakeModel
 from XBrainLab.backend.application.training_history import project_training_history_rows
-from XBrainLab.backend.dataset.epochs import Epochs
-from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.exceptions import (
     SaliencyCancellationTimeoutError,
     StaleSaliencyUpdateError,
@@ -24,7 +23,6 @@ from XBrainLab.backend.splitting.options import (
     SplitByType,
     SplitUnit,
     TrainingType,
-    ValSplitByType,
 )
 from XBrainLab.backend.training.evaluator import Evaluator
 from XBrainLab.backend.training.manager import (
@@ -49,18 +47,17 @@ from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import (
     FinalEvaluationUnavailableError,
     ModelHolder,
-    TrainingOption,
+    SharedMemoryDataset,
     TrainingPlanHolder,
     TrainRecord,
 )
 from XBrainLab.backend.utils import set_seed
 
-CLASS_NUM = 4
-ERROR_NUM = 3
-SAMPLE_NUM = CLASS_NUM
-REPEAT = 5
-TOTAL_NUM = SAMPLE_NUM * REPEAT
-BS = 2
+epoch_template = plan_fixtures.epoch_template
+epochs = plan_fixtures.epochs
+dataset = plan_fixtures.dataset
+model_holder = plan_fixtures.model_holder
+training_option = plan_fixtures.training_option
 
 
 def _prepared_saliency_record() -> Mock:
@@ -89,17 +86,6 @@ def _mark_process_local_evaluation_pause(record) -> None:
     record.end_timestamp = 2.0
 
 
-class FakeModel(torch.nn.Module):
-    def __init__(self, **kwargs):
-        super().__init__()
-        self.fc = torch.nn.Linear(CLASS_NUM, CLASS_NUM)
-
-    def forward(self, x):
-        x = self.fc(x)
-        x = x.squeeze(1)
-        return x
-
-
 class _FakeCudaTensor(torch.Tensor):
     """CPU-backed optimizer tensor that records a logical CUDA-to-CPU move."""
 
@@ -120,91 +106,6 @@ class _FakeCudaTensor(torch.Tensor):
         if device is not None and torch.device(device).type == "cpu":
             return self.as_subclass(torch.Tensor)
         return super().to(*args, **kwargs)
-
-
-@pytest.fixture
-def y():
-    return np.arange(SAMPLE_NUM).repeat(REPEAT)
-
-
-def _create_raw(y, subject, session):
-    """
-    X = [[[1, 0, 0, 0]],
-         [[1, 0, 0, 0]],
-         [[1, 0, 0, 0]],
-          ...
-         [[0, 0, 0, 1]]]
-    y = [0, 0, 0, 0, 0, 1, ...]
-    """
-    events = np.zeros((TOTAL_NUM, 3), dtype=int)
-    events[:, 0] = np.arange(CLASS_NUM * REPEAT)
-    events[:, 2] = y.copy()
-
-    ch_types = "eeg"
-    ch_names = ["C1"]
-    event_id = {"C1": 0, "C2": 1, "C3": 2, "C4": 3}
-    fs = 1
-    info = mne.create_info(ch_names=ch_names, sfreq=fs, ch_types=ch_types)
-    data = np.zeros((len(events), len(ch_names), CLASS_NUM))
-    for idx, gt in enumerate(y):
-        data[idx, 0, gt] = gt
-
-    epochs = mne.EpochsArray(data, info, events=events, tmin=0, event_id=event_id)
-    raw = Raw(f"test/sub-{subject}_ses-{session}.fif", epochs)
-    raw.set_subject_name(subject)
-    raw.set_session_name(session)
-    return raw
-
-
-@pytest.fixture
-def preprocessed_data_list(y):
-    return [
-        _create_raw(y, "01", "01"),
-        _create_raw(y, "02", "01"),
-        _create_raw(y, "03", "01"),
-    ]
-
-
-@pytest.fixture
-def epochs(preprocessed_data_list):
-    return Epochs(preprocessed_data_list)
-
-
-@pytest.fixture
-def dataset(epochs):
-    test_split_list = [DataSplitter(SplitByType.SUBJECT, "1", SplitUnit.NUMBER, True)]
-    val_split_list = [DataSplitter(ValSplitByType.SUBJECT, "1", SplitUnit.NUMBER, True)]
-    config = DataSplittingConfig(
-        TrainingType.FULL, False, val_split_list, test_split_list
-    )
-    generator = DatasetGenerator(epochs, config)
-    dataset = generator.generate()[0]
-    return dataset
-
-
-@pytest.fixture
-def model_holder():
-    args = {}
-    path = None
-    return ModelHolder(FakeModel, args, path)
-
-
-@pytest.fixture
-def training_option(tmp_path):
-    args = {
-        "output_dir": str(tmp_path / "training-output"),
-        "optim": torch.optim.Adam,
-        "optim_params": {},
-        "use_cpu": True,
-        "gpu_idx": None,
-        "epoch": 10,
-        "bs": BS,
-        "lr": 0.01,
-        "checkpoint_epoch": 2,
-        "evaluation_option": TrainingEvaluation.VAL_LOSS,
-        "repeat_num": 5,
-    }
-    return TrainingOption(**args)
 
 
 def _gradient_training_manager(base_holder):
@@ -312,7 +213,9 @@ def test_balanced_weighting_is_fold_local_and_does_not_mutate_shared_option(
     assert record.class_weighting_resolution["weights"] == pytest.approx(
         expected_weights
     )
-    assert record.class_weighting["requested"]["mode"] == "balanced"
+    requested = record.class_weighting["requested"]
+    assert isinstance(requested, dict)
+    assert requested["mode"] == "balanced"
     assert record.criterion is not training_option.criterion
     assert training_option.criterion.weight is None
 
@@ -512,6 +415,8 @@ def test_explicit_repeat_seed_owns_each_data_loader_rng(
             assert loader.generator is not None
             assert loader.generator.initial_seed() == expected_seed
 
+        assert train_loader is not None
+        assert isinstance(train_loader.dataset, SharedMemoryDataset)
         expected_order = torch.randperm(
             len(train_loader.dataset),
             generator=torch.Generator().manual_seed(expected_seed),
@@ -699,18 +604,13 @@ def test_training_plan_holder_get_loader(base_holder):
     torch.testing.assert_close(test_data[0], val_data[0])
     torch.testing.assert_close(test_data[1], val_data[1])
 
-    np.testing.assert_array_equal(
-        trainHolder.dataset.indices,
-        np.where(base_holder.dataset.train_mask)[0],
-    )
-    np.testing.assert_array_equal(
-        valHolder.dataset.indices,
-        np.where(base_holder.dataset.val_mask)[0],
-    )
-    np.testing.assert_array_equal(
-        testHolder.dataset.indices,
-        np.where(base_holder.dataset.test_mask)[0],
-    )
+    for loader, mask in (
+        (trainHolder, base_holder.dataset.train_mask),
+        (valHolder, base_holder.dataset.val_mask),
+        (testHolder, base_holder.dataset.test_mask),
+    ):
+        assert isinstance(loader.dataset, SharedMemoryDataset)
+        np.testing.assert_array_equal(loader.dataset.indices, np.where(mask)[0])
     assert isinstance(trainHolder.sampler, torch.utils.data.RandomSampler)
     assert isinstance(valHolder.sampler, torch.utils.data.SequentialSampler)
     assert isinstance(testHolder.sampler, torch.utils.data.SequentialSampler)
@@ -1054,8 +954,11 @@ def test_training_plan_ids_do_not_collide_within_one_second(
         second = TrainingPlanHolder(model_holder, dataset, training_option, {})
 
     assert first.plan_id != second.plan_id
-    first_path = Path(first.get_plans()[0].target_path)
-    second_path = Path(second.get_plans()[0].target_path)
+    first_target = first.get_plans()[0].target_path
+    second_target = second.get_plans()[0].target_path
+    assert first_target is not None and second_target is not None
+    first_path = Path(first_target)
+    second_path = Path(second_target)
     assert first_path.is_dir()
     assert second_path.is_dir()
     assert first_path != second_path
@@ -1084,7 +987,7 @@ def test_training_plan_holder_one_epoch(base_holder, interrupt):
             assert record.get_epoch() == 0
             assert all(not values for values in record.train.values())
             assert all(not values for values in record.val.values())
-            assert torch.equal(model.fc.weight, initial)
+            assert initial.equal(model.fc.weight)
             export.assert_not_called()
             return
 
@@ -1092,7 +995,7 @@ def test_training_plan_holder_one_epoch(base_holder, interrupt):
         train_epoch()
         elapsed = time.monotonic() - start
         assert record.get_epoch() == 1
-        assert not torch.equal(model.fc.weight, initial)
+        assert not initial.equal(model.fc.weight)
         assert record.train["lr"] == [0.01]
         assert 0 <= record.train["time"][0] <= elapsed + 0.1
         assert record.train[RecordKey.LOSS][0] > 0
@@ -1328,11 +1231,13 @@ def test_stop_does_not_start_or_export_later_repeats(
     assert first.epoch == 1
     assert first.start_timestamp is not None
     assert first.end_timestamp is not None
+    assert first.target_path is not None
     assert (Path(first.target_path) / "record").is_file()
     for record in pending:
         assert record.epoch == 0
         assert record.start_timestamp is None
         assert record.end_timestamp is None
+        assert record.target_path is not None
         assert list(Path(record.target_path).iterdir()) == []
 
 
@@ -1351,43 +1256,20 @@ def test_training_plan_holder_train_error(base_holder):
 
 
 def test_test_model_metrics():
-    criterion = torch.nn.CrossEntropyLoss()
-
-    # Create dummy data
-    # 2 batches, batch size 2
-    # Batch 1:
-    #   Input: random
-    #   Labels: [0, 1]
-    #   Preds: [[10, 0, 0, 0], [0, 10, 0, 0]] -> Argmax: [0, 1] (Correct)
-    # Batch 2:
-    #   Input: random
-    #   Labels: [2, 3]
-    #   Preds: [[0, 0, 10, 0], [0, 10, 0, 0]] -> Argmax: [2, 1] (1 Correct, 1 Wrong)
-
-    # Total: 4 samples, 3 correct -> Acc = 75%
-
-    # Batch 1 outputs (indices 0, 1) -> Labels 0, 1
-    out1 = torch.tensor([[10.0, 0.0, 0.0, 0.0], [0.0, 10.0, 0.0, 0.0]])
-    # Batch 2 outputs (indices 2, 3) -> Labels 2, 3
-    out2 = torch.tensor(
-        [[0.0, 0.0, 10.0, 0.0], [0.0, 10.0, 0.0, 0.0]]
-    )  # Last one wrong (pred 1, label 3)
-
-    mock_model = Mock()
-    mock_model.eval.return_value = None
-    mock_model.side_effect = [out1, out2]
-
-    # DataLoader
-    # We need a dataloader that yields 2 batches
-    # Inputs don't matter as we mock model output
-    inputs = torch.randn(2, 4)
-    labels1 = torch.tensor([0, 1])
-    labels2 = torch.tensor([2, 3])
-
-    loader = [(inputs, labels1), (inputs, labels2)]
-
-    # Run
-    result = Evaluator.evaluate_metrics(mock_model, loader, criterion)
+    # Across two batches only the last sample is misclassified (1 instead of 3).
+    logits = torch.tensor(
+        [
+            [10.0, 0.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0, 0.0],
+            [0.0, 0.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0, 0.0],
+        ]
+    )
+    dataset = torch.utils.data.TensorDataset(logits, torch.tensor([0, 1, 2, 3]))
+    loader = torch.utils.data.DataLoader(dataset, batch_size=2)
+    result = Evaluator.evaluate_metrics(
+        torch.nn.Identity(), loader, torch.nn.CrossEntropyLoss()
+    )
 
     assert result[RecordKey.ACC] == 75.0
     assert RecordKey.AUC in result

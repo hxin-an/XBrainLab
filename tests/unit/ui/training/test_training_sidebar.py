@@ -51,6 +51,7 @@ from XBrainLab.backend.application.training_resource_preview_coordinator import 
     TrainingResourcePreviewCoordinator,
 )
 from XBrainLab.backend.application.training_submission import (
+    _HostConfigureTrainingCommand,
     model_configuration,
     training_configuration,
     training_submission_resource_preview_receipt,
@@ -387,6 +388,7 @@ def test_configure_training_command_preserves_auto_and_exact_edited_fields(
 
     assert command.device == "auto"
     assert command.optimizer_params == {"weight_decay": 0.01}
+    assert isinstance(command, _HostConfigureTrainingCommand)
     assert command.edited_recommendation_fields == frozenset(
         {
             TrainingRecommendationField.EPOCHS,
@@ -422,14 +424,14 @@ def test_training_settings_snapshot_uses_the_current_reviewed_class_map(sidebar)
     )
 
 
-def test_training_settings_use_saved_preview_before_split_materializes(sidebar):
+def _split_preview_settings(sidebar, *, saved, active_count):
     publication = SimpleNamespace(
         state=SimpleNamespace(
             dataset=SimpleNamespace(
-                split_spec_saved=True,
+                split_spec_saved=saved,
                 split_materialized=False,
                 split_preview_summary={"validation_count": 3},
-                active_split_summary={"val_count": 0},
+                active_split_summary={"val_count": active_count},
             ),
             epoch=SimpleNamespace(event_ids={}),
         )
@@ -441,33 +443,17 @@ def test_training_settings_use_saved_preview_before_split_materializes(sidebar):
             return_value=publication,
         ),
     ):
-        initial = sidebar._training_setting_initial_option(None)
+        return sidebar._training_setting_initial_option(None)
 
+
+def test_training_settings_use_saved_preview_before_split_materializes(sidebar):
+    initial = _split_preview_settings(sidebar, saved=True, active_count=0)
     assert initial["validation_samples_available"] is True
     assert initial["validation_sample_count"] == 3
 
 
 def test_training_settings_fail_closed_for_an_unsaved_split_preview(sidebar):
-    publication = SimpleNamespace(
-        state=SimpleNamespace(
-            dataset=SimpleNamespace(
-                split_spec_saved=False,
-                split_materialized=False,
-                split_preview_summary={"validation_count": 3},
-                active_split_summary={"val_count": 3},
-            ),
-            epoch=SimpleNamespace(event_ids={}),
-        )
-    )
-    with (
-        patch.object(sidebar, "_training_option_snapshot", return_value={}),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-            return_value=publication,
-        ),
-    ):
-        initial = sidebar._training_setting_initial_option(None)
-
+    initial = _split_preview_settings(sidebar, saved=False, active_count=3)
     assert initial["validation_samples_available"] is False
     assert initial["validation_sample_count"] == 0
 
@@ -597,16 +583,25 @@ def _training_result(
     )
 
 
-def _async_dispatch_recorder():
-    calls: list[tuple[Any, Any]] = []
-    callbacks: list[tuple[Any, Any]] = []
+@pytest.fixture
+def train_dispatch(sidebar):
+    with (
+        patch.object(
+            sidebar, "_command_review_context", return_value=_enabled_training_review()
+        ),
+        patch(
+            "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
+            autospec=True,
+            return_value=True,
+        ) as dispatch,
+    ):
+        yield dispatch.call_args_list
+        for attempt in dispatch.call_args_list:
+            assert callable(attempt.kwargs.get("on_error"))
 
-    def dispatch(context, command, *, on_result, on_error, **_kwargs):
-        calls.append((context, command))
-        callbacks.append((on_result, on_error))
-        return True
 
-    return dispatch, calls, callbacks
+def _deliver_training_result(call, result):
+    call.kwargs["on_result"](result)
 
 
 def _deliver_start_ack(sidebar):
@@ -625,24 +620,18 @@ def _enabled_training_review(generation: int = 1) -> CommandReviewContext:
     )
 
 
-def test_train_result_before_publication_leaves_state_controls_unchanged(sidebar):
-    dispatch, calls, callbacks = _async_dispatch_recorder()
-    with (
-        patch.object(
-            sidebar, "_command_review_context", return_value=_enabled_training_review()
-        ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-            side_effect=dispatch,
-        ),
-    ):
-        sidebar.start_training_ui_action()
+def test_train_result_before_publication_leaves_state_controls_unchanged(
+    sidebar, train_dispatch
+):
+    sidebar.start_training_ui_action()
 
-    assert len(calls) == 1
-    assert calls[0][1].resource_preflight_confirmed is False
+    assert len(train_dispatch) == 1
+    assert train_dispatch[0].args[1].resource_preflight_confirmed is False
 
     sidebar.btn_stop.setEnabled(False)
-    callbacks[0][0](_training_result(preflight=_training_preflight()))
+    _deliver_training_result(
+        train_dispatch[0], _training_result(preflight=_training_preflight())
+    )
     assert sidebar.btn_stop.isEnabled() is False
 
     sidebar.on_training_started(refresh_ready=False)
@@ -650,27 +639,14 @@ def test_train_result_before_publication_leaves_state_controls_unchanged(sidebar
     assert sidebar.btn_stop.isEnabled() is True
 
 
-def test_start_training_busy_scope_does_not_disable_entire_panel(sidebar):
-    dispatched: list[dict[str, Any]] = []
-
-    def dispatch(_context, _command, **kwargs):
-        dispatched.append(kwargs)
-        return True
-
-    with (
-        patch.object(
-            sidebar, "_command_review_context", return_value=_enabled_training_review()
-        ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-            side_effect=dispatch,
-        ),
-    ):
-        sidebar.start_training_ui_action()
-
-    assert len(dispatched) == 1
-    assert dispatched[0]["busy_target"] is sidebar
-    assert dispatched[0]["busy_target"] is not sidebar.panel
+def test_start_training_busy_scope_does_not_disable_entire_panel(
+    sidebar, train_dispatch
+):
+    sidebar.start_training_ui_action()
+    assert len(train_dispatch) == 1
+    target = train_dispatch[0].kwargs["busy_target"]
+    assert target is sidebar
+    assert target is not sidebar.panel
 
 
 def test_training_start_publishes_preparing_data_split_before_dispatch(sidebar):
@@ -738,8 +714,9 @@ def test_train_ack_only_reports_started_for_nonterminal_publication(
     check_ready.assert_not_called()
 
 
-def test_start_training_warning_is_confirmed_on_gui_then_redispatched(sidebar):
-    dispatch, calls, callbacks = _async_dispatch_recorder()
+def test_start_training_warning_is_confirmed_on_gui_then_redispatched(
+    sidebar, train_dispatch
+):
     receipt = "training-receipt-1"
     warning = _training_preflight(
         vram_risk=RISK_WARNING,
@@ -755,29 +732,23 @@ def test_start_training_warning_is_confirmed_on_gui_then_redispatched(sidebar):
         },
     )
     with (
-        patch.object(
-            sidebar, "_command_review_context", return_value=_enabled_training_review()
-        ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-            side_effect=dispatch,
-        ),
         patch(
             "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
             return_value=True,
         ) as question,
     ):
         sidebar.start_training_ui_action()
-        callbacks[0][0](
+        _deliver_training_result(
+            train_dispatch[0],
             _training_result(
                 preflight=warning,
                 error_type=ErrorType.CONFIRMATION_REQUIRED,
-            )
+            ),
         )
 
-    assert len(calls) == 2
-    assert calls[1][1].resource_preflight_confirmed is True
-    assert calls[1][1].resource_preflight_token == receipt
+    assert len(train_dispatch) == 2
+    assert train_dispatch[1].args[1].resource_preflight_confirmed is True
+    assert train_dispatch[1].args[1].resource_preflight_token == receipt
     message = question.call_args.kwargs["message"]
     assert "Model: EEGNet" in message
     assert "Batch size: 256" in message
@@ -1226,7 +1197,7 @@ def test_training_dialog_queries_keep_one_model_and_publication_draft(
         )
         outcome = open_dialog(suggested_values={"batch_size": "11"})
 
-    context = {"expected_publication_generation": 73}
+    context: dict[str, object] = {"expected_publication_generation": 73}
     if combined:
         context.update(
             prospective_model_name=expected_name,
@@ -1241,42 +1212,29 @@ def test_training_dialog_queries_keep_one_model_and_publication_draft(
     apply_configuration.assert_not_called()
 
 
-def test_start_training_blocking_result_opens_adjust_settings_without_retry(sidebar):
-    dispatch, calls, callbacks = _async_dispatch_recorder()
+def test_start_training_blocking_result_opens_adjust_settings_without_retry(
+    sidebar, train_dispatch
+):
     blocking_result = _training_preflight(ram_risk=RISK_BLOCKING)
     with (
-        patch.object(
-            sidebar, "_command_review_context", return_value=_enabled_training_review()
-        ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-            side_effect=dispatch,
-        ),
         patch.object(sidebar, "_show_training_resource_blocking_dialog") as blocking,
     ):
         sidebar.start_training_ui_action()
-        callbacks[0][0](
+        _deliver_training_result(
+            train_dispatch[0],
             _training_result(
                 preflight=blocking_result,
                 error_type=ErrorType.PRECONDITION,
-            )
+            ),
         )
 
-    assert len(calls) == 1
+    assert len(train_dispatch) == 1
     blocking.assert_called_once()
 
 
-def test_start_training_warning_without_receipt_fails_closed(sidebar):
-    dispatch, calls, callbacks = _async_dispatch_recorder()
+def test_start_training_warning_without_receipt_fails_closed(sidebar, train_dispatch):
     warning = _training_preflight(vram_risk=RISK_WARNING)
     with (
-        patch.object(
-            sidebar, "_command_review_context", return_value=_enabled_training_review()
-        ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-            side_effect=dispatch,
-        ),
         patch(
             "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
             return_value=True,
@@ -1284,29 +1242,22 @@ def test_start_training_warning_without_receipt_fails_closed(sidebar):
         patch("XBrainLab.ui.panels.training.sidebar.show_error") as critical,
     ):
         sidebar.start_training_ui_action()
-        callbacks[0][0](
+        _deliver_training_result(
+            train_dispatch[0],
             _training_result(
                 preflight=warning,
                 error_type=ErrorType.CONFIRMATION_REQUIRED,
-            )
+            ),
         )
 
-    assert len(calls) == 1
+    assert len(train_dispatch) == 1
     critical.assert_called_once()
     assert "could not verify" in critical.call_args.args[2]
 
 
-def test_start_training_unknown_retries_once_before_prompt(sidebar):
-    dispatch, calls, callbacks = _async_dispatch_recorder()
+def test_start_training_unknown_retries_once_before_prompt(sidebar, train_dispatch):
     unknown = _training_preflight(vram_risk=RISK_UNKNOWN)
     with (
-        patch.object(
-            sidebar, "_command_review_context", return_value=_enabled_training_review()
-        ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-            side_effect=dispatch,
-        ),
         patch(
             "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
             return_value=False,
@@ -1317,30 +1268,26 @@ def test_start_training_unknown_retries_once_before_prompt(sidebar):
             preflight=unknown,
             error_type=ErrorType.CONFIRMATION_REQUIRED,
         )
-        callbacks[0][0](first_unknown)
-        callbacks[1][0](first_unknown)
+        _deliver_training_result(train_dispatch[0], first_unknown)
+        _deliver_training_result(train_dispatch[1], first_unknown)
 
-    assert len(calls) == 2
-    assert all(not command.resource_preflight_confirmed for _, command in calls)
+    assert len(train_dispatch) == 2
+    assert all(not item.args[1].resource_preflight_confirmed for item in train_dispatch)
     question.assert_called_once()
 
 
-def test_start_training_async_failure_uses_existing_error_surface(sidebar):
-    dispatch, calls, callbacks = _async_dispatch_recorder()
+def test_start_training_async_failure_uses_existing_error_surface(
+    sidebar, train_dispatch
+):
     with (
-        patch.object(
-            sidebar, "_command_review_context", return_value=_enabled_training_review()
-        ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-            side_effect=dispatch,
-        ),
         patch("XBrainLab.ui.panels.training.sidebar.show_error") as critical,
     ):
         sidebar.start_training_ui_action()
-        callbacks[0][0](_training_result(error_type=ErrorType.TRAINING))
+        _deliver_training_result(
+            train_dispatch[0], _training_result(error_type=ErrorType.TRAINING)
+        )
 
-    assert len(calls) == 1
+    assert len(train_dispatch) == 1
     critical.assert_called_once()
 
 

@@ -469,16 +469,22 @@ def test_get_training_recommendation_does_not_touch_payload_or_resource_queries(
     model_lookup.assert_not_called()
 
 
-def test_train_capability_blocks_short_epoch_for_selected_model():
-    state = ApplicationService(Study()).get_state()
+def _train_capability(*, n_times, sfreq, **dataset):
+    service = ApplicationService(Study())
+    try:
+        state = service.get_state()
+    finally:
+        service.close()
     ready_for_train = replace(
         state,
-        epoch=replace(state.epoch, available=True, exists=True, n_times=100, sfreq=250),
+        epoch=replace(
+            state.epoch, available=True, exists=True, n_times=n_times, sfreq=sfreq
+        ),
         dataset=replace(
             state.dataset,
             available=True,
             count=1,
-            active_split_summary={"audit": {"issues": []}},
+            **dataset,
         ),
         training=replace(
             state.training,
@@ -501,57 +507,34 @@ def test_train_capability_blocks_short_epoch_for_selected_model():
         ),
     )
 
-    train = build_capability_policy(ready_for_train).get(CommandName.TRAIN)
+    return build_capability_policy(ready_for_train).get(CommandName.TRAIN)
 
+
+def test_train_capability_blocks_short_epoch_for_selected_model():
+    train = _train_capability(
+        n_times=100, sfreq=250, active_split_summary={"audit": {"issues": []}}
+    )
     assert train.available is False
     assert any("EEGNet needs at least" in reason for reason in train.reasons)
 
 
 def test_train_capability_blocks_split_audit_errors():
-    state = ApplicationService(Study()).get_state()
-    ready_for_train = replace(
-        state,
-        epoch=replace(state.epoch, available=True, exists=True, n_times=512, sfreq=128),
-        dataset=replace(
-            state.dataset,
-            available=True,
-            count=1,
-            split_spec_saved=True,
-            last_split_attempt={
-                "status": "failed",
-                "audit": {
-                    "issues": [
-                        {
-                            "severity": "error",
-                            "message": "train split is missing class label(s) 1.",
-                        }
-                    ]
-                },
+    train = _train_capability(
+        n_times=512,
+        sfreq=128,
+        split_spec_saved=True,
+        last_split_attempt={
+            "status": "failed",
+            "audit": {
+                "issues": [
+                    {
+                        "severity": "error",
+                        "message": "train split is missing class label(s) 1.",
+                    }
+                ]
             },
-        ),
-        training=replace(
-            state.training,
-            has_model=True,
-            model_name="EEGNet",
-            model_params={},
-            has_training_option=True,
-        ),
-        active_dataset=replace(
-            state.active_dataset,
-            has_raw_data=True,
-            has_epoch_data=True,
-            has_datasets=True,
-            has_saved_split=True,
-        ),
-        active_training=replace(
-            state.active_training,
-            has_model=True,
-            has_training_option=True,
-        ),
+        },
     )
-
-    train = build_capability_policy(ready_for_train).get(CommandName.TRAIN)
-
     assert train.available is False
     assert (
         "Resolve dataset split audit before training: train split is missing "

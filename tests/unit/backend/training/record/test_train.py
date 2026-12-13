@@ -8,16 +8,8 @@ import numpy as np
 import pytest
 import torch
 
-from tests.unit.backend.training.test_training_plan import (
-    CLASS_NUM,
-    FakeModel,
-    dataset,  # noqa: F401
-    epochs,  # noqa: F401
-    model_holder,  # noqa: F401
-    preprocessed_data_list,  # noqa: F401
-    training_option,  # noqa: F401
-    y,  # noqa: F401
-)
+from tests.unit.backend.training import plan_fixtures
+from tests.unit.backend.training.plan_fixtures import CLASS_NUM, FakeModel
 from XBrainLab.backend.training.record import (
     EvalRecord,
     RecordKey,
@@ -29,11 +21,17 @@ from XBrainLab.backend.training.state_tracker import TrainingStateTracker
 from XBrainLab.backend.utils import set_seed
 from XBrainLab.backend.utils.filesystem_identity import filesystem_safe_identity
 
+epoch_template = plan_fixtures.epoch_template
+epochs = plan_fixtures.epochs
+dataset = plan_fixtures.dataset
+model_holder = plan_fixtures.model_holder
+training_option = plan_fixtures.training_option
+
 
 def test_cpu_record_can_pause_and_resume_without_opening_cuda(
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    dataset,
+    training_option,
+    model_holder,
     monkeypatch,
 ):
     model = model_holder.get_model({})
@@ -42,17 +40,18 @@ def test_cpu_record_can_pause_and_resume_without_opening_cuda(
         torch.cuda, "get_rng_state_all", lambda: pytest.fail("CPU run opened CUDA")
     )
     record = TrainRecord(0, dataset, model, training_option, seed=0)
+    assert record.target_path is not None
     assert Path(record.target_path).is_dir()
     record.pause()
     expected = torch.rand(3)
     record.resume()
-    assert torch.equal(torch.rand(3), expected)
+    assert expected.equal(torch.rand(3))
 
 
 def test_train_record_does_not_implicitly_load_existing_output(
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    dataset,
+    training_option,
+    model_holder,
 ):
     seed = set_seed(0)
     model = model_holder.get_model({})
@@ -61,6 +60,7 @@ def test_train_record_does_not_implicitly_load_existing_output(
             0, dataset, model, training_option, seed, plan_id="fresh-plan"
         )
         assert first.get_epoch() == 0
+        assert first.target_path is not None
         assert Path(first.target_path).is_dir()
         with pytest.raises(FileExistsError, match="implicit resume"):
             TrainRecord(0, dataset, model, training_option, seed, plan_id="fresh-plan")
@@ -70,9 +70,9 @@ def test_train_record_does_not_implicitly_load_existing_output(
 
 def test_train_record_getter(
     eval_record,
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    dataset,
+    training_option,
+    model_holder,
 ):
     repeat = 0
     seed = set_seed(0)
@@ -113,9 +113,9 @@ def test_resume_and_pause_preserve_training_interval_boundaries(train_record):
 
 
 def test_train_record_init_dir(
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    dataset,
+    training_option,
+    model_holder,
 ):
     repeat = 0
     seed = set_seed(0)
@@ -137,7 +137,7 @@ def test_train_record_init_dir(
 
 
 @pytest.fixture()
-def train_record(tmp_path, dataset, training_option, model_holder):  # noqa: F811
+def train_record(tmp_path, dataset, training_option, model_holder):
     repeat = 0
     seed = set_seed(0)
     model = model_holder.get_model({})
@@ -194,8 +194,8 @@ def test_train_record_update_validation(train_record):
 
     assert train_record.val[RecordKey.LOSS] == [0.4, 0.5]
     assert train_record.val[RecordKey.ACC] == [70.0, 80.0]
-    assert torch.equal(train_record.best_val_loss_model["fc.weight"], original)
-    assert torch.equal(train_record.best_val_accuracy_model["fc.weight"], original + 1)
+    assert original.equal(train_record.best_val_loss_model["fc.weight"])
+    assert (original + 1).equal(train_record.best_val_accuracy_model["fc.weight"])
 
 
 def test_train_record_has_no_writable_per_epoch_test_api(train_record):
@@ -306,9 +306,9 @@ def eval_for(split: str, label: int = 0, *, gradient=None) -> EvalRecord:
 
 @pytest.mark.parametrize("primary", ["test", "validation"])
 def test_split_prediction_records_round_trip_with_primary_split(
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    dataset,
+    training_option,
+    model_holder,
     primary,
 ):
     record = TrainRecord(

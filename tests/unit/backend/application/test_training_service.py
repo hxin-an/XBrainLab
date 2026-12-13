@@ -121,6 +121,12 @@ class _TrainingRuntime:
         if training_option is not None:
             self.training.training_option = training_option
 
+    def stop_training(self, *, wait_timeout=None, expected_run=None):
+        pytest.fail("Unexpected stop during training configuration or start")
+
+    def clear_configuration(self):
+        pytest.fail("Unexpected training configuration reset")
+
     def resource_context(self) -> TrainingRuntimeContext:
         context = self.training.resource_context or {}
         return TrainingRuntimeContext(
@@ -587,6 +593,7 @@ def test_configure_custom_weights_require_the_current_reviewed_class_names() -> 
 
     service.handle_configure_training(command)
 
+    assert training.training_option is not None
     assert training.training_option.class_weight_mode is ClassWeightMode.CUSTOM
     assert training.training_option.custom_class_weights == {
         "left": 1.0,
@@ -764,6 +771,7 @@ def test_training_service_resolves_braindecode_catalog_model() -> None:
     )
 
     assert message == "Model configured: braindecode.eegnet."
+    assert training.model_holder is not None
     assert training.model_holder.model_id == "braindecode.eegnet"
     assert training.model_holder.display_name == "EEGNet (Braindecode)"
     assert training.model_holder.provider == "braindecode"
@@ -889,40 +897,32 @@ def test_training_service_propagates_explicit_seed_and_repeat_snapshot() -> None
     ]
 
 
-def test_incomplete_training_configuration_does_not_mutate_model() -> None:
+def _assert_config_rejected(error, message, **options):
     service, training = _service()
     existing_model = object()
     existing_option = object()
     training.model_holder = existing_model
     training.training_option = existing_option
-
-    with pytest.raises(PreconditionError, match="Training epochs, batch size"):
-        service.handle_configure_training(
-            ConfigureTrainingCommand(
-                model_name="EEGNet",
-                epoch=3,
-                batch_size=8,
-            ),
-        )
-
+    with pytest.raises(error, match=message):
+        service.handle_configure_training(ConfigureTrainingCommand(**options))
     assert training.model_holder is existing_model
     assert training.training_option is existing_option
+
+
+def test_incomplete_training_configuration_does_not_mutate_model() -> None:
+    _assert_config_rejected(
+        PreconditionError,
+        "Training epochs, batch size",
+        model_name="EEGNet",
+        epoch=3,
+        batch_size=8,
+    )
 
 
 def test_seed_without_complete_training_option_is_not_silently_ignored() -> None:
-    service, training = _service()
-    existing_model = object()
-    existing_option = object()
-    training.model_holder = existing_model
-    training.training_option = existing_option
-
-    with pytest.raises(PreconditionError, match="Training epochs, batch size"):
-        service.handle_configure_training(
-            ConfigureTrainingCommand(model_name="EEGNet", seed=1729),
-        )
-
-    assert training.model_holder is existing_model
-    assert training.training_option is existing_option
+    _assert_config_rejected(
+        PreconditionError, "Training epochs, batch size", model_name="EEGNet", seed=1729
+    )
 
 
 @pytest.mark.parametrize(
@@ -942,19 +942,7 @@ def test_model_only_configuration_rejects_invalid_option_without_mutation(
     overrides: dict[str, Any],
     message: str,
 ) -> None:
-    service, training = _service()
-    existing_model = object()
-    existing_option = object()
-    training.model_holder = existing_model
-    training.training_option = existing_option
-
-    with pytest.raises(ValueError, match=message):
-        service.handle_configure_training(
-            ConfigureTrainingCommand(model_name="EEGNet", **overrides),
-        )
-
-    assert training.model_holder is existing_model
-    assert training.training_option is existing_option
+    _assert_config_rejected(ValueError, message, model_name="EEGNet", **overrides)
 
 
 @pytest.mark.parametrize(
@@ -986,11 +974,6 @@ def test_invalid_training_configuration_is_rejected_without_mutation(
     overrides: dict[str, Any],
     message: str,
 ) -> None:
-    service, training = _service()
-    existing_model = object()
-    existing_option = object()
-    training.model_holder = existing_model
-    training.training_option = existing_option
     params: dict[str, Any] = {
         "model_name": "EEGNet",
         "epoch": 3,
@@ -1000,11 +983,7 @@ def test_invalid_training_configuration_is_rejected_without_mutation(
     }
     params.update(overrides)
 
-    with pytest.raises((PreconditionError, ValueError), match=message):
-        service.handle_configure_training(ConfigureTrainingCommand(**params))
-
-    assert training.model_holder is existing_model
-    assert training.training_option is existing_option
+    _assert_config_rejected((PreconditionError, ValueError), message, **params)
 
 
 def test_training_service_maps_adamw_optimizer_without_facade() -> None:
@@ -1452,9 +1431,7 @@ def test_training_service_returns_warning_before_start_and_requires_confirmation
     assert payload["resource_preflight"]["risk_level"] == "warning"
 
 
-def test_training_warning_issues_one_shot_backend_receipt(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _warning_service(monkeypatch):
     service, training = _service()
     training.resource_context = _receipt_training_context()
     monkeypatch.setattr(
@@ -1462,11 +1439,29 @@ def test_training_warning_issues_one_shot_backend_receipt(
         "check_training_resource_preflight",
         _warning_training_preflight,
     )
+    return service, training
 
+
+def _issue_receipt(service):
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as raised:
         service.handle_train(TrainCommand(confirmed=True))
+    return raised.value.diagnostics["resource_preflight"]
 
-    receipt = raised.value.diagnostics["resource_preflight"]
+
+def _confirmed_training(token):
+    return TrainCommand(
+        confirmed=True,
+        resource_preflight_confirmed=True,
+        resource_preflight_token=token,
+    )
+
+
+def test_training_warning_issues_one_shot_backend_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, training = _warning_service(monkeypatch)
+
+    receipt = _issue_receipt(service)
     token = receipt["confirmation_token"]
     assert receipt["confirmation_command"] == "start_training"
     assert len(receipt["configuration_fingerprint"]) == 64
@@ -1476,26 +1471,14 @@ def test_training_warning_issues_one_shot_backend_receipt(
     assert training.start_count == 0
 
     _message, payload = _expect_payload(
-        service.handle_train(
-            TrainCommand(
-                confirmed=True,
-                resource_preflight_confirmed=True,
-                resource_preflight_token=token,
-            )
-        )
+        service.handle_train(_confirmed_training(token))
     )
 
     assert training.start_count == 1
     assert payload["resource_preflight"]["confirmation_receipt_reused"] is True
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as replayed:
-        service.handle_train(
-            TrainCommand(
-                confirmed=True,
-                resource_preflight_confirmed=True,
-                resource_preflight_token=token,
-            )
-        )
+        service.handle_train(_confirmed_training(token))
 
     assert training.start_count == 1
     assert (
@@ -1506,16 +1489,8 @@ def test_training_warning_issues_one_shot_backend_receipt(
 def test_training_receipt_is_consumed_once_under_concurrent_replay(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service, training = _service()
-    training.resource_context = _receipt_training_context()
-    monkeypatch.setattr(
-        training_service_module,
-        "check_training_resource_preflight",
-        _warning_training_preflight,
-    )
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as raised:
-        service.handle_train(TrainCommand(confirmed=True))
-    token = raised.value.diagnostics["resource_preflight"]["confirmation_token"]
+    service, training = _warning_service(monkeypatch)
+    token = _issue_receipt(service)["confirmation_token"]
 
     worker_count = 8
     ready = Barrier(worker_count)
@@ -1523,13 +1498,7 @@ def test_training_receipt_is_consumed_once_under_concurrent_replay(
     def replay() -> bool:
         ready.wait(timeout=10)
         try:
-            service.handle_train(
-                TrainCommand(
-                    confirmed=True,
-                    resource_preflight_confirmed=True,
-                    resource_preflight_token=token,
-                )
-            )
+            service.handle_train(_confirmed_training(token))
         except resource_guard.ResourceConfirmationRequiredError:
             return False
         return True
@@ -1575,28 +1544,13 @@ def test_training_receipt_scope_change_requires_fresh_confirmation(
     monkeypatch: pytest.MonkeyPatch,
     mutate_scope,
 ) -> None:
-    service, training = _service()
-    context = _receipt_training_context()
-    training.resource_context = context
-    monkeypatch.setattr(
-        training_service_module,
-        "check_training_resource_preflight",
-        _warning_training_preflight,
-    )
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as raised:
-        service.handle_train(TrainCommand(confirmed=True))
-    old_receipt = raised.value.diagnostics["resource_preflight"]
+    service, training = _warning_service(monkeypatch)
+    old_receipt = _issue_receipt(service)
 
-    mutate_scope(context)
+    mutate_scope(training.resource_context)
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as refreshed:
-        service.handle_train(
-            TrainCommand(
-                confirmed=True,
-                resource_preflight_confirmed=True,
-                resource_preflight_token=old_receipt["confirmation_token"],
-            )
-        )
+        service.handle_train(_confirmed_training(old_receipt["confirmation_token"]))
 
     new_receipt = refreshed.value.diagnostics["resource_preflight"]
     assert new_receipt["confirmation_token"] != old_receipt["confirmation_token"]
@@ -1607,32 +1561,18 @@ def test_training_receipt_scope_change_requires_fresh_confirmation(
 def test_training_receipt_expiry_requires_fresh_confirmation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service, training = _service()
-    training.resource_context = _receipt_training_context()
-    monkeypatch.setattr(
-        training_service_module,
-        "check_training_resource_preflight",
-        _warning_training_preflight,
-    )
+    service, training = _warning_service(monkeypatch)
     monotonic_now = 100.0
     monkeypatch.setattr(
         training_receipt_module.time,
         "monotonic",
         lambda: monotonic_now,
     )
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as raised:
-        service.handle_train(TrainCommand(confirmed=True))
-    old_token = raised.value.diagnostics["resource_preflight"]["confirmation_token"]
+    old_token = _issue_receipt(service)["confirmation_token"]
     monotonic_now += training_receipt_module.TRAINING_PREFLIGHT_RECEIPT_TTL_SECONDS
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as refreshed:
-        service.handle_train(
-            TrainCommand(
-                confirmed=True,
-                resource_preflight_confirmed=True,
-                resource_preflight_token=old_token,
-            )
-        )
+        service.handle_train(_confirmed_training(old_token))
 
     assert (
         refreshed.value.diagnostics["resource_preflight"]["confirmation_token"]
@@ -1644,16 +1584,8 @@ def test_training_receipt_expiry_requires_fresh_confirmation(
 def test_training_blocking_preflight_cannot_use_warning_receipt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service, training = _service()
-    training.resource_context = _receipt_training_context()
-    monkeypatch.setattr(
-        training_service_module,
-        "check_training_resource_preflight",
-        _warning_training_preflight,
-    )
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as raised:
-        service.handle_train(TrainCommand(confirmed=True))
-    token = raised.value.diagnostics["resource_preflight"]["confirmation_token"]
+    service, training = _warning_service(monkeypatch)
+    token = _issue_receipt(service)["confirmation_token"]
 
     monkeypatch.setattr(
         training_service_module,
@@ -1666,13 +1598,7 @@ def test_training_blocking_preflight_cannot_use_warning_receipt(
     )
 
     with pytest.raises(ApplicationError, match="exceeds available GPU memory"):
-        service.handle_train(
-            TrainCommand(
-                confirmed=True,
-                resource_preflight_confirmed=True,
-                resource_preflight_token=token,
-            )
-        )
+        service.handle_train(_confirmed_training(token))
 
     assert training.start_count == 0
 
@@ -1697,10 +1623,7 @@ def test_training_service_keeps_unavailable_cuda_memory_explicit(
         staticmethod(lambda _idx=None: {"available_bytes": None, "gpu_name": None}),
     )
 
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as raised:
-        service.handle_train(TrainCommand(confirmed=True))
-
-    diagnostics = raised.value.diagnostics["resource_preflight"]
+    diagnostics = _issue_receipt(service)
     assert diagnostics["risk_level"] == "unknown"
     assert diagnostics["requires_confirmation"] is True
     assert "Unable to estimate GPU memory" in diagnostics["message"]

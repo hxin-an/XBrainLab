@@ -15,11 +15,7 @@ from tests.unit.backend.dataset.test_epochs import (  # noqa: F401
     epochs,
     preprocessed_data_list,
 )
-from tests.unit.backend.training.test_training_plan import (  # noqa: F401
-    dataset,
-    model_holder,
-    training_option,
-)
+from tests.unit.backend.training import plan_fixtures
 from XBrainLab.backend.splitting.allocation import DatasetGenerator
 from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
 from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
@@ -31,6 +27,11 @@ from XBrainLab.backend.utils.filesystem_identity import (
     create_contained_output_directory,
     filesystem_safe_identity,
 )
+
+# The path tests use their own multi-session epochs for the same dataset split.
+dataset = plan_fixtures.dataset
+model_holder = plan_fixtures.model_holder
+training_option = plan_fixtures.training_option
 
 
 class _DisplayDataset:
@@ -406,9 +407,9 @@ def test_authorized_output_root_symlink_is_rejected(tmp_path: Path) -> None:
 @pytest.mark.skipif(os.name != "posix", reason="POSIX dir-fd security contract")
 def test_artifact_writes_remain_bound_to_open_directory_after_symlink_swap(
     tmp_path: Path,
-    dataset,  # noqa: F811
-    model_holder,  # noqa: F811
-    training_option,  # noqa: F811
+    dataset,
+    model_holder,
+    training_option,
 ) -> None:
     authorized_root = tmp_path / "authorized"
     training_option.output_dir = str(authorized_root)

@@ -13,14 +13,7 @@ import numpy as np
 import pytest
 import torch
 
-from tests.unit.backend.training.test_training_plan import (
-    dataset,  # noqa: F401
-    epochs,  # noqa: F401
-    model_holder,  # noqa: F401
-    preprocessed_data_list,  # noqa: F401
-    training_option,  # noqa: F401
-    y,  # noqa: F401
-)
+from tests.unit.backend.training import plan_fixtures
 from XBrainLab.backend.training.option import (
     class_map_fingerprint,
     resolve_class_weighting,
@@ -39,6 +32,13 @@ from XBrainLab.backend.utils.filesystem_identity import (
     FilesystemIdentityError,
     StableDirectoryIdentity,
 )
+
+epoch_template = plan_fixtures.epoch_template
+epochs = plan_fixtures.epochs
+dataset = plan_fixtures.dataset
+model_holder = plan_fixtures.model_holder
+training_option = plan_fixtures.training_option
+
 
 MODEL_IDENTITY = {
     "model_id": "braindecode.eegnet",
@@ -593,7 +593,7 @@ def test_legacy_eval_artifact_is_rejected_without_deserialization(
 
 
 @pytest.fixture()
-def make_record(tmp_path, dataset, training_option, model_holder):  # noqa: F811
+def make_record(tmp_path, dataset, training_option, model_holder):
     """Bind fresh writers and readers to the same existing artifact directory."""
 
     def create(seed=0, *, directory=tmp_path, **kwargs):
@@ -682,7 +682,7 @@ def _export_weighted_record(make_record, epoch_dataset, mode):
 @pytest.mark.parametrize("mode", ["off", "balanced", "custom"])
 def test_training_record_v3_weighting_round_trip_is_lossless(
     tmp_path: Path,
-    dataset,  # noqa: F811
+    dataset,
     make_record,
     mode: str,
 ) -> None:
@@ -718,9 +718,9 @@ def test_training_record_v3_weighting_round_trip_is_lossless(
 @pytest.mark.parametrize("patience,min_delta", [(7, 0.25), (1, 0.0)])
 def test_disabled_early_stopping_retains_custom_settings_through_artifact_reload(
     make_record,
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    dataset,
+    training_option,
+    model_holder,
     patience,
     min_delta,
 ):
@@ -759,9 +759,9 @@ def test_disabled_early_stopping_retains_custom_settings_through_artifact_reload
 )
 def test_disabled_early_stopping_rejects_invalid_settings_and_active_state(
     make_record,
-    dataset,  # noqa: F811
-    training_option,  # noqa: F811
-    model_holder,  # noqa: F811
+    dataset,
+    training_option,
+    model_holder,
     field,
     value,
 ):
@@ -829,7 +829,7 @@ def test_training_record_v2_migrates_early_stopping_to_disabled(
 def test_training_record_rejects_weighting_mutations_without_partial_load(
     version,
     tmp_path: Path,
-    dataset,  # noqa: F811
+    dataset,
     make_record,
     mutate,
 ) -> None:
@@ -865,7 +865,7 @@ def test_training_record_rejects_weighting_mutations_without_partial_load(
 def test_training_record_v1_requires_absent_class_weighting(
     downgrade,
     tmp_path: Path,
-    dataset,  # noqa: F811
+    dataset,
     make_record,
 ) -> None:
     _export_weighted_record(make_record, dataset, "custom")

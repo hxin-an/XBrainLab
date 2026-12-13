@@ -1,11 +1,8 @@
-import sys
 from types import SimpleNamespace
-from typing import Any, cast
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import pytest
 from PyQt6.QtWidgets import (
-    QApplication,
     QGroupBox,
     QMainWindow,
     QPushButton,
@@ -23,28 +20,42 @@ from XBrainLab.backend.application.capabilities import CommandCapability
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.application_capabilities import CommandReviewContext
 from XBrainLab.ui.interaction_outcome import InteractionStatus
+from XBrainLab.ui.panels.visualization import control_sidebar
 from XBrainLab.ui.panels.visualization.control_sidebar import ControlSidebar
 
-# Ensure QApplication exists
-app = QApplication.instance() or QApplication(sys.argv)
+
+@pytest.fixture
+def mock_panel(qtbot):
+    window = QMainWindow()
+    qtbot.addWidget(window)
+    return SimpleNamespace(
+        main_window=window,
+        pending_saliency_params=None,
+        saliency_combo=Mock(),
+        saliency_settings_generation=Mock(return_value=None),
+        stage_saliency_params=Mock(return_value=True),
+        on_update=Mock(),
+        update_info=Mock(),
+        mark_refresh_dirty=Mock(),
+    )
 
 
 @pytest.fixture
-def mock_main_window():
-    return QMainWindow()
+def sidebar(qtbot, mock_panel):
+    widget = ControlSidebar(mock_panel)
+    qtbot.addWidget(widget)
+    return widget
 
 
 @pytest.fixture
-def mock_panel(mock_main_window):
-    panel = MagicMock()
-    panel.main_window = mock_main_window
-    return panel
+def study_sidebar(mock_panel, qtbot, monkeypatch):
+    monkeypatch.setattr(mock_panel.main_window, "study", Study(), raising=False)
+    widget = ControlSidebar(mock_panel)
+    qtbot.addWidget(widget)
+    return widget
 
 
-def test_sidebar_init(mock_panel, qtbot):
-    sidebar = ControlSidebar(mock_panel)
-    qtbot.addWidget(sidebar)
-
+def test_sidebar_init(sidebar):
     assert isinstance(sidebar.btn_saliency, QPushButton)
     assert sidebar.btn_saliency.text() == "Saliency Settings"
     assert "Electrode Layout" not in {
@@ -148,49 +159,77 @@ def test_sidebar_set_saliency_uses_query_configuration_readiness(
         service.close()
 
 
-def test_sidebar_set_saliency_dialog_rejection_returns_cancelled(mock_panel, qtbot):
-    sidebar = ControlSidebar(mock_panel)
-    qtbot.addWidget(sidebar)
-    query_result = CommandResult.success_result(
+def _summary(params):
+    return CommandResult.success_result(
         command_name="saliency",
         message="Ready",
         state={},
         changed_state=ChangedState(),
-        diagnostics={"payload_type": "saliency_summary", "params": {}},
+        diagnostics={"payload_type": "saliency_summary", "params": params},
     )
 
-    with (
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar."
-            "get_command_review_context",
-            return_value=None,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.get_command_capability",
-            return_value=MagicMock(enabled=True),
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar."
-            "execute_application_command",
-            return_value=query_result,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.SaliencySettingDialog"
-        ) as dialog,
-    ):
-        dialog.return_value.exec.return_value = False
-        outcome = sidebar.set_saliency()
 
-    assert outcome.status is InteractionStatus.CANCELLED
+@pytest.fixture
+def settings_io(monkeypatch):
+    dialog = Mock()
+    dialog.return_value.exec.return_value = True
+    dialog.return_value.get_result.return_value = {"SmoothGrad": {"nt_samples": 5}}
+    execute = Mock(return_value=_summary({"SmoothGrad": {"nt_samples": 4}}))
+    warning = Mock()
+    monkeypatch.setattr(control_sidebar, "SaliencySettingDialog", dialog)
+    monkeypatch.setattr(control_sidebar, "execute_application_command", execute)
+    monkeypatch.setattr(control_sidebar, "show_warning", warning)
+    return SimpleNamespace(dialog=dialog, execute=execute, warning=warning)
+
+
+def _review(monkeypatch, context, *, fallback=True):
+    capability = (
+        CommandCapability(command_name="saliency", enabled=True) if fallback else None
+    )
+    monkeypatch.setattr(
+        control_sidebar, "get_command_review_context", Mock(return_value=context)
+    )
+    monkeypatch.setattr(
+        control_sidebar, "get_command_capability", Mock(return_value=capability)
+    )
+
+
+def _review_generation(monkeypatch, panel, generation):
+    panel.saliency_settings_generation.return_value = generation
+    _review(
+        monkeypatch,
+        CommandReviewContext(
+            capability=CommandCapability(command_name="saliency", enabled=True),
+            publication_generation=generation,
+        ),
+        fallback=False,
+    )
+
+
+def _assert_query_only(execute):
+    assert execute.call_count == 1
+    command = execute.call_args.args[1]
+    assert isinstance(command, SaliencyCommand)
+    assert command.params is None
+
+
+def test_sidebar_set_saliency_dialog_rejection_returns_cancelled(
+    sidebar, settings_io, monkeypatch
+):
+    _review(monkeypatch, None)
+    settings_io.execute.return_value = _summary({})
+    settings_io.dialog.return_value.exec.return_value = False
+
+    assert sidebar.set_saliency().status is InteractionStatus.CANCELLED
+    settings_io.dialog.assert_called_once_with(sidebar, {})
+    sidebar.panel.stage_saliency_params.assert_not_called()
 
 
 def test_sidebar_set_saliency_nonrecoverable_query_failure_returns_failed(
-    mock_panel,
-    qtbot,
+    sidebar, settings_io, monkeypatch
 ):
-    sidebar = ControlSidebar(mock_panel)
-    qtbot.addWidget(sidebar)
-    query_result = CommandResult.failure_result(
+    _review(monkeypatch, None)
+    settings_io.execute.return_value = CommandResult.failure_result(
         command_name="saliency",
         message="saliency query failed",
         state={},
@@ -199,364 +238,123 @@ def test_sidebar_set_saliency_nonrecoverable_query_failure_returns_failed(
         recoverable=False,
     )
 
-    with (
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.get_command_capability",
-            return_value=MagicMock(enabled=True),
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar."
-            "execute_application_command",
-            return_value=query_result,
-        ),
-        patch("XBrainLab.ui.panels.visualization.control_sidebar.show_warning"),
-    ):
-        outcome = sidebar.set_saliency()
-
-    assert outcome.status is InteractionStatus.FAILED
+    assert sidebar.set_saliency().status is InteractionStatus.FAILED
+    settings_io.dialog.assert_not_called()
+    settings_io.warning.assert_called_once()
 
 
-def test_sidebar_set_saliency_refuses_missing_product_review(qtbot):
-    main_window = QMainWindow()
-    cast(Any, main_window).study = Study()
-    panel = MagicMock()
-    panel.main_window = main_window
-    sidebar = ControlSidebar(panel)
-    qtbot.addWidget(sidebar)
+def test_sidebar_set_saliency_refuses_missing_product_review(
+    study_sidebar, settings_io, monkeypatch
+):
+    sidebar = study_sidebar
+    _review(monkeypatch, None, fallback=False)
+    settings_io.execute.return_value = None
+    settings_io.dialog.return_value.get_result.return_value = {
+        "SmoothGrad": {"nt_samples": 1}
+    }
 
-    with (
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar."
-            "get_command_review_context",
-            return_value=None,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.get_command_capability",
-            return_value=None,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.SaliencySettingDialog"
-        ) as mock_dialog,
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.execute_application_command",
-            return_value=None,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.show_warning"
-        ) as mock_warning,
-    ):
-        mock_dialog.return_value.exec.return_value = True
-        mock_dialog.return_value.get_result.return_value = {
-            "SmoothGrad": {"nt_samples": 1}
-        }
-        sidebar.set_saliency()
-
-    mock_dialog.assert_not_called()
-    mock_warning.assert_called_once()
-    assert "could not safely complete" in mock_warning.call_args.args[2]
+    assert sidebar.set_saliency().status is InteractionStatus.BLOCKED
+    settings_io.execute.assert_not_called()
+    settings_io.dialog.assert_not_called()
+    settings_io.warning.assert_called_once()
+    assert "could not safely complete" in settings_io.warning.call_args.args[2]
 
 
-def test_sidebar_set_saliency_stages_for_real_study(qtbot):
-    main_window = QMainWindow()
-    cast(Any, main_window).study = Study()
-    panel = MagicMock()
-    panel.main_window = main_window
-    sidebar = ControlSidebar(panel)
-    qtbot.addWidget(sidebar)
-    query_result = CommandResult.success_result(
-        command_name="saliency",
-        message="Ready",
-        state={},
-        changed_state=ChangedState(),
-        diagnostics={
-            "payload_type": "saliency_summary",
-            "params": {"SmoothGrad": {"nt_samples": 4}},
-        },
-    )
-    capability = CommandCapability(command_name="saliency", enabled=True)
-    review_context = CommandReviewContext(
-        capability=capability,
-        publication_generation=29,
-    )
-    panel.saliency_settings_generation.return_value = 29
-    panel.stage_saliency_params.return_value = True
+def test_sidebar_set_saliency_stages_for_real_study(
+    study_sidebar, settings_io, monkeypatch
+):
+    sidebar = study_sidebar
+    _review_generation(monkeypatch, sidebar.panel, 29)
 
-    with (
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.get_command_capability",
-            return_value=None,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar."
-            "get_command_review_context",
-            return_value=review_context,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.SaliencySettingDialog"
-        ) as mock_dialog,
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.execute_application_command",
-            return_value=query_result,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.show_warning"
-        ) as mock_warning,
-    ):
-        mock_dialog.return_value.exec.return_value = True
-        mock_dialog.return_value.get_result.return_value = {
-            "SmoothGrad": {"nt_samples": 5},
-        }
-        outcome = sidebar.set_saliency()
-
-    assert outcome.status is InteractionStatus.ACCEPTED
-    panel.stage_saliency_params.assert_called_once_with(
+    assert sidebar.set_saliency().status is InteractionStatus.ACCEPTED
+    sidebar.panel.stage_saliency_params.assert_called_once_with(
         {"SmoothGrad": {"nt_samples": 5}},
         reviewed_generation=29,
     )
-    mock_warning.assert_not_called()
+    settings_io.warning.assert_not_called()
 
 
 def test_sidebar_set_saliency_stages_params_without_starting_compute(
-    mock_panel,
-    qtbot,
+    sidebar, settings_io
 ):
-    sidebar = ControlSidebar(mock_panel)
-    qtbot.addWidget(sidebar)
+    settings_io.execute.return_value = _summary(None)
+    settings_io.dialog.return_value.get_result.return_value = {"method": "gradient"}
 
-    with (
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.SaliencySettingDialog"
-        ) as mock_dialog,
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.execute_application_command",
-            return_value=CommandResult.success_result(
-                command_name="saliency",
-                message="Ready",
-                state={},
-                changed_state=ChangedState(),
-                diagnostics={"payload_type": "saliency_summary", "params": None},
-            ),
-        ) as mock_execute,
-    ):
-        mock_dialog.return_value.exec.return_value = True
-        mock_dialog.return_value.get_result.return_value = {"method": "gradient"}
-        outcome = sidebar.set_saliency()
-
-    assert outcome.status is InteractionStatus.ACCEPTED
-    command = mock_execute.call_args.args[1]
-    assert isinstance(command, SaliencyCommand)
-    assert command.params is None
-    assert mock_execute.call_count == 1
-    mock_panel.stage_saliency_params.assert_called_once_with(
+    assert sidebar.set_saliency().status is InteractionStatus.ACCEPTED
+    _assert_query_only(settings_io.execute)
+    sidebar.panel.stage_saliency_params.assert_called_once_with(
         {"method": "gradient"}, reviewed_generation=None
     )
-    mock_panel.on_update.assert_not_called()
-    mock_panel.mark_refresh_dirty.assert_not_called()
-    mock_panel.update_info.assert_not_called()
+    sidebar.panel.on_update.assert_not_called()
+    sidebar.panel.update_info.assert_not_called()
+    sidebar.panel.mark_refresh_dirty.assert_not_called()
 
 
-def test_sidebar_set_saliency_uses_query_defaults(
-    mock_panel,
-    qtbot,
-):
-    sidebar = ControlSidebar(mock_panel)
-    qtbot.addWidget(sidebar)
-    query_result = CommandResult.success_result(
-        command_name="saliency",
-        message="Ready",
-        state={},
-        changed_state=ChangedState(),
-        diagnostics={
-            "payload_type": "saliency_summary",
-            "params": {"SmoothGrad": {"nt_samples": 4}},
-        },
+def test_sidebar_set_saliency_uses_query_defaults(sidebar, settings_io):
+    assert sidebar.set_saliency().status is InteractionStatus.ACCEPTED
+    settings_io.dialog.assert_called_once_with(
+        sidebar, {"SmoothGrad": {"nt_samples": 4}}
     )
-    with (
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.SaliencySettingDialog"
-        ) as mock_dialog,
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.execute_application_command",
-            return_value=query_result,
-        ) as mock_execute,
-    ):
-        mock_dialog.return_value.exec.return_value = True
-        mock_dialog.return_value.get_result.return_value = {
-            "SmoothGrad": {"nt_samples": 5},
-        }
-
-        sidebar.set_saliency()
-
-    mock_dialog.assert_called_once_with(
-        sidebar,
-        {"SmoothGrad": {"nt_samples": 4}},
-    )
-    first_command = mock_execute.call_args.args[1]
-    assert isinstance(first_command, SaliencyCommand)
-    assert first_command.params is None
-    assert mock_execute.call_count == 1
-    mock_panel.stage_saliency_params.assert_called_once_with(
+    _assert_query_only(settings_io.execute)
+    sidebar.panel.stage_saliency_params.assert_called_once_with(
         {"SmoothGrad": {"nt_samples": 5}}, reviewed_generation=None
     )
 
 
 @pytest.mark.parametrize("query_available", [True, False])
 def test_sidebar_preserves_pending_settings_before_query_defaults(
-    mock_panel, qtbot, query_available
+    sidebar, settings_io, query_available
 ):
-    sidebar = ControlSidebar(mock_panel)
-    qtbot.addWidget(sidebar)
     pending = {"SmoothGrad": {"nt_samples": 8}}
-    mock_panel.pending_saliency_params = pending
-    query = CommandResult.success_result(
-        command_name="saliency",
-        message="Ready",
-        state={},
-        changed_state=ChangedState(),
-        diagnostics={"payload_type": "saliency_summary", "params": {}},
-    )
-    with (
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.execute_application_command",
-            return_value=query if query_available else None,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.SaliencySettingDialog"
-        ) as dialog,
-    ):
-        dialog.return_value.exec.return_value = False
-        outcome = sidebar.set_saliency()
-    dialog.assert_called_once_with(sidebar, pending)
-    assert outcome.status is InteractionStatus.CANCELLED
-    mock_panel.stage_saliency_params.assert_not_called()
+    sidebar.panel.pending_saliency_params = pending
+    settings_io.execute.return_value = _summary({}) if query_available else None
+    settings_io.dialog.return_value.exec.return_value = False
+
+    assert sidebar.set_saliency().status is InteractionStatus.CANCELLED
+    settings_io.dialog.assert_called_once_with(sidebar, pending)
+    sidebar.panel.stage_saliency_params.assert_not_called()
 
 
-def test_sidebar_missing_query_and_pending_settings_fails_closed(mock_panel, qtbot):
-    sidebar = ControlSidebar(mock_panel)
-    qtbot.addWidget(sidebar)
-    mock_panel.pending_saliency_params = None
-    with (
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.execute_application_command",
-            return_value=None,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.SaliencySettingDialog"
-        ) as dialog,
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.show_warning"
-        ) as warning,
-    ):
-        outcome = sidebar.set_saliency()
+def test_sidebar_missing_query_and_pending_settings_fails_closed(sidebar, settings_io):
+    settings_io.execute.return_value = None
+
+    outcome = sidebar.set_saliency()
     assert outcome.status is InteractionStatus.BLOCKED
-    dialog.assert_not_called()
-    mock_panel.stage_saliency_params.assert_not_called()
-    warning.assert_called_once_with(sidebar, "Saliency blocked", outcome.message)
+    settings_io.dialog.assert_not_called()
+    sidebar.panel.stage_saliency_params.assert_not_called()
+    settings_io.warning.assert_called_once_with(
+        sidebar, "Saliency blocked", outcome.message
+    )
 
 
 def test_sidebar_set_saliency_binds_reviewed_generation_and_selected_run(
-    mock_panel,
-    qtbot,
+    sidebar, settings_io, monkeypatch
 ):
-    sidebar = ControlSidebar(mock_panel)
-    qtbot.addWidget(sidebar)
-    capability = CommandCapability(command_name="saliency", enabled=True)
-    query_result = CommandResult.success_result(
-        command_name="saliency",
-        message="Ready",
-        state={},
-        changed_state=ChangedState(),
-        diagnostics={
-            "payload_type": "saliency_summary",
-            "params": {"SmoothGrad": {"nt_samples": 4}},
-        },
-    )
-    reviewed_context = CommandReviewContext(
-        capability=capability,
-        publication_generation=41,
-    )
-    mock_panel.saliency_settings_generation.return_value = 41
-    mock_panel.stage_saliency_params.return_value = True
+    _review_generation(monkeypatch, sidebar.panel, 41)
 
-    with (
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar."
-            "get_command_review_context",
-            return_value=reviewed_context,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.SaliencySettingDialog"
-        ) as mock_dialog,
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar."
-            "execute_application_command",
-            return_value=query_result,
-        ) as mock_execute,
-    ):
-        mock_dialog.return_value.exec.return_value = True
-        mock_dialog.return_value.get_result.return_value = {
-            "SmoothGrad": {"nt_samples": 5},
-        }
-
-        outcome = sidebar.set_saliency()
-
-    assert outcome.status is InteractionStatus.ACCEPTED
-    assert mock_execute.call_args.kwargs["expected_publication_generation"] == 41
-    mock_panel.stage_saliency_params.assert_called_once_with(
+    assert sidebar.set_saliency().status is InteractionStatus.ACCEPTED
+    _assert_query_only(settings_io.execute)
+    assert settings_io.execute.call_args.kwargs["expected_publication_generation"] == 41
+    sidebar.panel.stage_saliency_params.assert_called_once_with(
         {"SmoothGrad": {"nt_samples": 5}},
         reviewed_generation=41,
     )
 
 
 def test_sidebar_set_saliency_surfaces_selection_change_while_dialog_is_open(
-    mock_panel,
-    qtbot,
+    sidebar, settings_io, monkeypatch
 ):
-    sidebar = ControlSidebar(mock_panel)
-    qtbot.addWidget(sidebar)
-    capability = CommandCapability(command_name="saliency", enabled=True)
-    review_context = CommandReviewContext(
-        capability=capability,
-        publication_generation=17,
+    _review_generation(monkeypatch, sidebar.panel, 17)
+    sidebar.panel.stage_saliency_params.return_value = False
+    settings_io.execute.return_value = _summary({})
+
+    assert sidebar.set_saliency().status is InteractionStatus.BLOCKED
+    sidebar.panel.stage_saliency_params.assert_called_once_with(
+        {"SmoothGrad": {"nt_samples": 5}},
+        reviewed_generation=17,
     )
-    mock_panel.saliency_settings_generation.return_value = 17
-    mock_panel.stage_saliency_params.return_value = False
-    query_result = CommandResult.success_result(
-        command_name="saliency",
-        message="Ready",
-        state={},
-        changed_state=ChangedState(),
-        diagnostics={"payload_type": "saliency_summary", "params": {}},
-    )
-
-    with (
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar."
-            "get_command_review_context",
-            return_value=review_context,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.SaliencySettingDialog"
-        ) as mock_dialog,
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar."
-            "execute_application_command",
-            return_value=query_result,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.show_warning"
-        ) as mock_warning,
-    ):
-        mock_dialog.return_value.exec.return_value = True
-        mock_dialog.return_value.get_result.return_value = {
-            "SmoothGrad": {"nt_samples": 5},
-        }
-
-        outcome = sidebar.set_saliency()
-
-    assert outcome.status is InteractionStatus.BLOCKED
-    assert mock_warning.call_args.args[1] == "Review Saliency Settings Again"
-    assert "selected run changed" in mock_warning.call_args.args[2]
+    assert settings_io.warning.call_args.args[1] == "Review Saliency Settings Again"
+    assert "selected run changed" in settings_io.warning.call_args.args[2]
 
 
 @pytest.mark.parametrize(
@@ -570,42 +368,12 @@ def test_sidebar_set_saliency_surfaces_selection_change_while_dialog_is_open(
     ],
 )
 def test_visualization_actions_fail_before_command_or_dialog_without_product_review(
-    qtbot,
-    review_context,
+    study_sidebar, settings_io, monkeypatch, review_context
 ):
-    main_window = QMainWindow()
-    cast(Any, main_window).study = Study()
-    qtbot.addWidget(main_window)
-    panel = MagicMock()
-    panel.main_window = main_window
-    sidebar = ControlSidebar(panel)
-    qtbot.addWidget(sidebar)
-    enabled = CommandCapability(command_name="saliency", enabled=True)
+    sidebar = study_sidebar
+    _review(monkeypatch, review_context)
 
-    with (
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar."
-            "get_command_review_context",
-            return_value=review_context,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.get_command_capability",
-            return_value=enabled,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar."
-            "execute_application_command",
-        ) as execute,
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.SaliencySettingDialog",
-        ) as saliency_dialog,
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.show_warning",
-        ) as warning,
-    ):
-        outcome = sidebar.set_saliency()
-
-    assert outcome.status is InteractionStatus.BLOCKED
-    execute.assert_not_called()
-    saliency_dialog.assert_not_called()
-    warning.assert_called_once()
+    assert sidebar.set_saliency().status is InteractionStatus.BLOCKED
+    settings_io.execute.assert_not_called()
+    settings_io.dialog.assert_not_called()
+    settings_io.warning.assert_called_once()

@@ -163,7 +163,8 @@ def test_post_training_saliency_is_idle_before_any_job() -> None:
     assert status.methods == ()
 
 
-def test_post_training_saliency_reports_pending_running_and_succeeded() -> None:
+@pytest.fixture
+def blocked_job():
     compute_started = Event()
     release_compute = Event()
 
@@ -173,6 +174,17 @@ def test_post_training_saliency_reports_pending_running_and_succeeded() -> None:
         return object()
 
     manager, run = _manager_with_compute(compute)
+    try:
+        yield manager, run, compute_started, release_compute
+    finally:
+        release_compute.set()
+        assert manager.wait_for_saliency_job(timeout=2.0)
+
+
+def test_post_training_saliency_reports_pending_running_and_succeeded(
+    blocked_job,
+) -> None:
+    manager, run, compute_started, release_compute = blocked_job
     with post_training_saliency_target(_target(run)):
         schedule = manager.set_saliency_params(_BASELINE_PARAMS)
         assert isinstance(schedule, PostTrainingSaliencyScheduleOutcome)
@@ -274,6 +286,7 @@ def test_post_training_saliency_reports_expected_class_coverage_unavailability_w
     previous = record.eval_record
     with post_training_saliency_target(_target(run)):
         schedule = manager.set_saliency_params(_BASELINE_PARAMS)
+    assert schedule is not None
     assert schedule.disposition is PostTrainingSaliencyScheduleDisposition.SCHEDULED
     assert manager.wait_for_saliency_job(timeout=2.0)
 
@@ -341,6 +354,7 @@ def test_all_finished_failure_keeps_both_folds_and_params_unchanged(failure):
 
 def test_duplicate_source_record_cannot_complete_a_two_record_request():
     manager, run = _manager_with_compute(lambda *_: object())
+    assert isinstance(manager.trainer, _Trainer)
     holder = manager.trainer.holder
     previous = holder.records[0].eval_record
     holder.records *= 2
@@ -832,16 +846,10 @@ def test_post_training_saliency_cuda_oom_releases_cache_and_fails_safely() -> No
     assert manager.saliency_params is None
 
 
-def test_post_training_saliency_cancel_is_terminal_and_never_publishes() -> None:
-    compute_started = Event()
-    release_compute = Event()
-
-    def compute(_plan, _should_cancel):
-        compute_started.set()
-        assert release_compute.wait(timeout=2.0)
-        return object()
-
-    manager, run = _manager_with_compute(compute)
+def test_post_training_saliency_cancel_is_terminal_and_never_publishes(
+    blocked_job,
+) -> None:
+    manager, run, compute_started, release_compute = blocked_job
     record = cast(_Trainer, manager.trainer).holder.records[0]
     previous = record.eval_record
     with post_training_saliency_target(_target(run)):
@@ -857,16 +865,10 @@ def test_post_training_saliency_cancel_is_terminal_and_never_publishes() -> None
     assert manager.saliency_params is None
 
 
-def test_stale_request_cannot_cancel_or_replace_newer_running_generation() -> None:
-    compute_started = Event()
-    release_compute = Event()
-
-    def compute(_plan, _should_cancel):
-        compute_started.set()
-        assert release_compute.wait(timeout=2.0)
-        return object()
-
-    manager, initial_run = _manager_with_compute(compute)
+def test_stale_request_cannot_cancel_or_replace_newer_running_generation(
+    blocked_job,
+) -> None:
+    manager, initial_run, compute_started, release_compute = blocked_job
     newer_run = TrainingRunIdentity(
         trainer_id=initial_run.trainer_id,
         run_id=initial_run.run_id + 1,
@@ -1039,6 +1041,17 @@ def test_newer_training_run_supersedes_terminal_saliency_owner() -> None:
     assert compute_calls == [(first_run, 1), (second_run, 2)]
 
 
+def _accumulated_params():
+    return {
+        "_methods": ["Gradient", "VarGrad"],
+        "VarGrad": {
+            "nt_samples": 7,
+            "nt_samples_batch_size": 2,
+            "stdevs": 0.25,
+        },
+    }
+
+
 def test_explicit_same_lineage_recompute_supersedes_terminal_owner() -> None:
     compute_calls: list[tuple[str, ...]] = []
 
@@ -1052,14 +1065,7 @@ def test_explicit_same_lineage_recompute_supersedes_terminal_owner() -> None:
         run=run,
         finished_runs_after=1,
     )
-    accumulated_params = {
-        "_methods": ["Gradient", "VarGrad"],
-        "VarGrad": {
-            "nt_samples": 7,
-            "nt_samples_batch_size": 2,
-            "stdevs": 0.25,
-        },
-    }
+    accumulated_params = _accumulated_params()
 
     with post_training_saliency_target(_target(run)):
         first_schedule = manager.set_saliency_params(_BASELINE_PARAMS)
@@ -1101,14 +1107,7 @@ def test_explicit_same_lineage_failure_preserves_previous_committed_params() -> 
         run=run,
         finished_runs_after=1,
     )
-    accumulated_params = {
-        "_methods": ["Gradient", "VarGrad"],
-        "VarGrad": {
-            "nt_samples": 7,
-            "nt_samples_batch_size": 2,
-            "stdevs": 0.25,
-        },
-    }
+    accumulated_params = _accumulated_params()
 
     with post_training_saliency_target(_target(run)):
         manager.set_saliency_params(_BASELINE_PARAMS)
@@ -1127,16 +1126,10 @@ def test_explicit_same_lineage_failure_preserves_previous_committed_params() -> 
     assert manager.saliency_params == _BASELINE_PARAMS
 
 
-def test_explicit_same_lineage_recompute_does_not_supersede_active_owner() -> None:
-    compute_started = Event()
-    release_compute = Event()
-
-    def compute(_plan, _should_cancel):
-        compute_started.set()
-        assert release_compute.wait(timeout=2.0)
-        return object()
-
-    manager, run = _manager_with_compute(compute)
+def test_explicit_same_lineage_recompute_does_not_supersede_active_owner(
+    blocked_job,
+) -> None:
+    manager, run, compute_started, release_compute = blocked_job
     explicit_target = PostTrainingSaliencyTarget(
         run=run,
         finished_runs_after=1,

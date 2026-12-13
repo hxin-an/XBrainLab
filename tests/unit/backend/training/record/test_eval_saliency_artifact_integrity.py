@@ -127,6 +127,12 @@ class _SavedArtifact:
             encoding="utf-8",
         )
 
+    def write_and_reload(self) -> EvalRecord:
+        self.write()
+        loaded = EvalRecord.load(str(self.path.parent))
+        assert loaded is not None
+        return loaded
+
     def saliency_array_name(self, store: str, class_index: int) -> str:
         stores = cast(dict[str, list[dict[str, Any]]], self.payload["saliency_stores"])
         for entry in stores[store]:
@@ -227,11 +233,7 @@ def test_load_rejects_attribution_mutation_outside_old_sentinels(
     artifact = _saved_artifact(tmp_path)
     array_name = artifact.saliency_array_name("gradient", 0)
     artifact.arrays[array_name].flat[1] += 1.0
-    artifact.write()
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
+    loaded = artifact.write_and_reload()
     assert loaded.saliency_context_status == "incompatible"
     assert loaded.saliency_recompute_reason is not None
     assert "payload" in loaded.saliency_recompute_reason.lower()
@@ -251,11 +253,7 @@ def test_load_rejects_method_store_swap(tmp_path: Path) -> None:
             artifact.arrays[gradient_input_name],
             artifact.arrays[gradient_name],
         )
-    artifact.write()
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
+    loaded = artifact.write_and_reload()
     assert loaded.saliency_context_status == "incompatible"
     assert loaded.saliency_recompute_reason is not None
     assert "method" in loaded.saliency_recompute_reason.lower()
@@ -384,11 +382,7 @@ def test_load_reports_typed_manifest_mismatch(
 ) -> None:
     artifact = _saved_artifact(tmp_path)
     mutation(artifact.payload)
-    artifact.write()
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
+    loaded = artifact.write_and_reload()
     assert loaded.saliency_context_status == "incompatible"
     assert loaded.saliency_integrity_reason is reason
 
@@ -398,11 +392,7 @@ def test_load_rejects_missing_manifest_as_legacy_but_keeps_metrics(
 ) -> None:
     artifact = _saved_artifact(tmp_path)
     artifact.payload.pop("saliency_integrity_manifest")
-    artifact.write()
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
+    loaded = artifact.write_and_reload()
     assert loaded.saliency_integrity_reason is SaliencyIntegrityReason.MISSING_MANIFEST
     np.testing.assert_array_equal(loaded.output, _record().output)
 
@@ -410,11 +400,7 @@ def test_load_rejects_missing_manifest_as_legacy_but_keeps_metrics(
 def test_load_rejects_unsupported_manifest_schema(tmp_path: Path) -> None:
     artifact = _saved_artifact(tmp_path)
     artifact.payload["saliency_integrity_manifest"]["schema_version"] = 0
-    artifact.write()
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
+    loaded = artifact.write_and_reload()
     assert (
         loaded.saliency_integrity_reason is SaliencyIntegrityReason.UNSUPPORTED_SCHEMA
     )
@@ -428,11 +414,7 @@ def test_load_rejects_partial_class_store(tmp_path: Path) -> None:
     )
     removed = stores["gradient"].pop()
     artifact.arrays.pop(removed["array"])
-    artifact.write()
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
+    loaded = artifact.write_and_reload()
     assert loaded.saliency_integrity_reason is SaliencyIntegrityReason.PARTIAL_COVERAGE
 
 
@@ -553,10 +535,7 @@ def test_noncontiguous_numpy_and_torch_payloads_share_logical_identity() -> None
 
 
 def test_noise_manifest_covers_effective_parameters_seed_and_runtime_contract() -> None:
-    smoothgrad: dict[int, AttributionPayload] = {
-        0: np.ones((1, 2, 2), dtype=np.float32),
-        1: np.ones((1, 2, 2), dtype=np.float32) * 2,
-    }
+    smoothgrad = _noise_payload()
     record = _record(
         gradient={},
         gradient_input={},
@@ -586,11 +565,15 @@ def test_noise_manifest_covers_effective_parameters_seed_and_runtime_contract() 
     )
 
 
-def test_load_rejects_noise_seed_mismatch(tmp_path: Path) -> None:
-    smoothgrad: dict[int, AttributionPayload] = {
+def _noise_payload() -> dict[int, AttributionPayload]:
+    return {
         0: np.ones((1, 2, 2), dtype=np.float32),
         1: np.ones((1, 2, 2), dtype=np.float32) * 2,
     }
+
+
+def test_load_rejects_noise_seed_mismatch(tmp_path: Path) -> None:
+    smoothgrad = _noise_payload()
     record = _record(
         gradient={},
         gradient_input={},
@@ -601,21 +584,14 @@ def test_load_rejects_noise_seed_mismatch(tmp_path: Path) -> None:
     record.export(str(tmp_path))
     artifact = _read_artifact(tmp_path)
     artifact.payload["saliency_noise_seeds"]["SmoothGrad"] = 5678
-    artifact.write()
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
+    loaded = artifact.write_and_reload()
     assert (
         loaded.saliency_integrity_reason is SaliencyIntegrityReason.NOISE_SEED_MISMATCH
     )
 
 
 def test_noise_payload_without_seed_fails_closed_before_publication() -> None:
-    smoothgrad: dict[int, AttributionPayload] = {
-        0: np.ones((1, 2, 2), dtype=np.float32),
-        1: np.ones((1, 2, 2), dtype=np.float32) * 2,
-    }
+    smoothgrad = _noise_payload()
 
     with pytest.raises(SaliencyArtifactIntegrityError) as error:
         _record(
@@ -635,11 +611,7 @@ def test_json_parameter_tampering_keeps_metrics_but_closes_saliency(
     artifact.payload["saliency_method_parameters"]["Gradient"] = {
         "value": "not-supported"
     }
-    artifact.write()
-
-    loaded = EvalRecord.load(str(tmp_path))
-
-    assert loaded is not None
+    loaded = artifact.write_and_reload()
     np.testing.assert_array_equal(loaded.label, np.array([0, 1]))
     assert (
         loaded.saliency_integrity_reason is SaliencyIntegrityReason.PARAMETER_MISMATCH
