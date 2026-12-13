@@ -539,8 +539,9 @@ def test_strict_snapshot_rejects_duplicate_result_ids(monkeypatch):
     assert summary["all_required_passed"] is False
 
 
-def test_json_output_keeps_runner_noise_off_stdout(monkeypatch, capsys):
+def test_json_output_keeps_runner_noise_off_stdout(monkeypatch, capfd):
     def fake_build_snapshot():
+        os.write(1, b"native progress\n")
         print("mne progress that should not corrupt json")
         return {
             "repo_root": "/tmp/xbrainlab",
@@ -561,7 +562,8 @@ def test_json_output_keeps_runner_noise_off_stdout(monkeypatch, capsys):
     )
 
     assert smoke_script.main() == 0
-    captured = capsys.readouterr()
+    captured = capfd.readouterr()
+    assert "native progress" in captured.err
 
     assert json.loads(captured.out)["summary"]["message"] == "ok"
     assert "mne progress" not in captured.out

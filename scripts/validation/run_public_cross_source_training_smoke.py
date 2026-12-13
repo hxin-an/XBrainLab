@@ -11,6 +11,7 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import Mapping
+from contextlib import redirect_stdout
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -554,28 +555,15 @@ def render_markdown(snapshot: dict[str, Any]) -> str:
 
 def build_snapshot_for_json_output() -> dict[str, Any]:
     """Run the smoke while keeping noisy library stdout out of JSON stdout."""
-    original_stdout = sys.stdout
-    saved_stdout_fd = os.dup(1)
-    try:
-        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as runner_stdout:
-            original_stdout.flush()
-            os.dup2(runner_stdout.fileno(), 1)
-            sys.stdout = runner_stdout
-            try:
-                snapshot = build_snapshot()
-                runner_stdout.flush()
-            finally:
-                os.dup2(saved_stdout_fd, 1)
-                sys.stdout = original_stdout
-            runner_stdout.seek(0)
-            captured = runner_stdout.read()
-    finally:
-        os.close(saved_stdout_fd)
-        sys.stdout = original_stdout
-
-    if captured:
-        print(captured, end="", file=sys.stderr)
-    return snapshot
+    sys.stdout.flush()
+    with os.fdopen(os.dup(1), "wb") as output:
+        try:
+            # Native libraries also write to file descriptor 1 directly.
+            os.dup2(2, 1)
+            with redirect_stdout(sys.stderr):
+                return build_snapshot()
+        finally:
+            os.dup2(output.fileno(), 1)
 
 
 def main() -> int:
