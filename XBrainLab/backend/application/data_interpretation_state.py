@@ -76,16 +76,20 @@ class InterpretationSessionCheckpoint:
     scans: dict[str, ScanResult] = field(default_factory=dict)
     recipe_paths_by_scan: dict[str, str] = field(default_factory=dict)
     candidates: dict[str, InterpretationCandidate] = field(default_factory=dict)
-    previews: dict[str, InterpretationPreview] = field(default_factory=dict)
+    # Earlier candidates can still be applied by ID. Only the current preview
+    # can be reopened, so detached preparations need no preview archive.
+    preview: InterpretationPreview | None = None
     validation_decisions: dict[str, ValidationDecision] = field(default_factory=dict)
     applied: AppliedInterpretation | None = None
     recipe: ImportRecipe | None = None
     latest_scan_id: str | None = None
-    latest_candidate_id: str | None = None
-    latest_preview_id: str | None = None
     latest_recipe_path: str | None = None
     interpretation_counter: int = 0
     edited_import: ImportReplaySource | None = None
+
+    @property
+    def latest_candidate_id(self) -> str | None:
+        return self.preview.candidate_id if self.preview else None
 
     def has_review(self) -> bool:
         """Whether there is workflow state to invalidate besides retained replay."""
@@ -93,14 +97,9 @@ class InterpretationSessionCheckpoint:
             (
                 self.scans,
                 self.candidates,
-                self.previews,
                 self.validation_decisions,
                 self.applied,
                 self.recipe,
-                self.latest_scan_id,
-                self.latest_candidate_id,
-                self.latest_preview_id,
-                self.latest_recipe_path,
             )
         )
 
@@ -208,8 +207,7 @@ class DataInterpretationSessionState:
         self._session = replace(
             self._session,
             latest_scan_id=scan.scan_id,
-            latest_candidate_id=None,
-            latest_preview_id=None,
+            preview=None,
             session_revision=self._session.session_revision + 1,
         )
 
@@ -220,11 +218,10 @@ class DataInterpretationSessionState:
     ) -> None:
         """Store a candidate/preview pair and make it the latest review state."""
         self._session.candidates[candidate.candidate_id] = candidate
-        self._session.previews[preview.preview_id] = preview
         self._session = replace(
             self._session,
-            latest_candidate_id=candidate.candidate_id,
-            latest_preview_id=preview.preview_id,
+            latest_scan_id=candidate.scan_id,
+            preview=preview,
             session_revision=self._session.session_revision + 1,
         )
 
@@ -277,14 +274,12 @@ class DataInterpretationSessionState:
         self._session.scans[scan.scan_id] = scan
         self._session.recipe_paths_by_scan[scan.scan_id] = recipe_path
         self._session.candidates[candidate.candidate_id] = candidate
-        self._session.previews[preview.preview_id] = preview
         self._session.validation_decisions[candidate.candidate_id] = decision
         self._session = replace(
             self._session,
             recipe=recipe,
             latest_scan_id=scan.scan_id,
-            latest_candidate_id=candidate.candidate_id,
-            latest_preview_id=preview.preview_id,
+            preview=preview,
             latest_recipe_path=recipe_path,
             session_revision=self._session.session_revision + 1,
         )
@@ -329,7 +324,7 @@ class DataInterpretationSessionState:
         """Return a detached payload for reopening the exact pending review."""
         scan = self._latest_scan()
         candidate = self._latest_candidate()
-        preview = self._latest_preview()
+        preview = self._session.preview
         if scan is None or candidate is None or preview is None:
             raise PreconditionError("No Data Import review is ready to open.")
         decision = self._session.validation_decisions.get(candidate.candidate_id)
@@ -355,36 +350,28 @@ class DataInterpretationSessionState:
         """Return the current Data Interpretation state snapshot."""
         scan = self._latest_scan()
         candidate = self._latest_candidate()
-        preview = self._latest_preview()
+        preview = self._session.preview
         decision = (
             self._session.validation_decisions.get(self._session.latest_candidate_id)
             if self._session.latest_candidate_id
             else None
         )
         applied = self._session.applied
-        applied_review = self._applied_for_current_review(
-            applied=applied,
-            scan=scan,
-            candidate=candidate,
-            preview=preview,
-        )
-        candidate_review = None if applied_review is not None else candidate
-        preview_review = None if applied_review is not None else preview
-        # A scan alone has no class decisions. Use whole sources here so that
-        # an explicitly empty mapping never falls back to a previous import.
+        # A new scan has no decisions. Never fall back to the previous
+        # import's class map while the next review is pending.
+        applied_review = applied
+        if candidate is not None:
+            if applied and candidate.candidate_id != applied.candidate_id:
+                applied_review = None
+        elif scan is not None:
+            applied_review = None
+        candidate_review = None if applied_review else candidate
         source = candidate or scan
         labels = applied_review or source or applied
         decisions = candidate_review or applied_review
-        review = decisions or preview_review
-        formats = candidate_review or preview_review or scan or applied_review
-        bids_source = review or scan or applied
-        label_carrier_plan = (
-            decisions.label_carrier_plan
-            if decisions
-            else preview_review.label_carrier_preview
-            if preview_review
-            else []
-        )
+        formats = candidate_review or scan or applied_review
+        bids_source = decisions or scan or applied
+        label_carrier_plan = decisions.label_carrier_plan if decisions else []
         # Epoching operates on the data already loaded into the active pipeline.
         # A newly opened scan/recipe review is pending state and must not replace
         # the applied interpretation until the user explicitly applies it.
@@ -399,7 +386,7 @@ class DataInterpretationSessionState:
             has_recipe=self._session.recipe is not None,
             latest_scan_id=self._session.latest_scan_id,
             latest_candidate_id=self._session.latest_candidate_id,
-            latest_preview_id=self._session.latest_preview_id,
+            latest_preview_id=preview.preview_id if preview else None,
             latest_interpretation_id=applied.interpretation_id if applied else None,
             latest_recipe_id=self._session.recipe.recipe_id
             if self._session.recipe is not None
@@ -424,8 +411,8 @@ class DataInterpretationSessionState:
             format_capabilities=[dict(item) for item in formats.format_capabilities]
             if formats
             else [],
-            event_roles=dict(review.event_roles) if review else {},
-            class_map=dict(review.class_map) if review else {},
+            event_roles=dict(decisions.event_roles) if decisions else {},
+            class_map=dict(decisions.class_map) if decisions else {},
             run_event_mappings=copy_run_event_mappings(decisions),
             epoch_handoff=epoch_handoff,
             label_import_count=len(applied.label_imports) if applied else 0,
@@ -643,24 +630,21 @@ class DataInterpretationSessionState:
             ),
             confirmations=list(applied.confirmations),
         )
-        preview = (
-            self._preview_for_candidate(updated_candidate.candidate_id)
-            if updated_candidate is not None
-            else None
-        )
-        # A loaded recipe is an immutable input. Interpretation IDs are local
-        # to one session and can repeat when another session replays the file.
-        updated_preview = (
-            build_interpretation_preview(
+        # Importing labels for the loaded data must not replace a pending
+        # review of another candidate. A loaded recipe is immutable input.
+        preview = self._session.preview
+        if (
+            preview is not None
+            and updated_candidate is not None
+            and preview.candidate_id == updated_candidate.candidate_id
+        ):
+            preview = build_interpretation_preview(
                 preview_id=preview.preview_id,
                 candidate=updated_candidate,
                 scan=scan,
                 recipe=self._session.recipe,
                 resource_preflight=preview.resource_preflight,
             )
-            if preview is not None and updated_candidate is not None
-            else None
-        )
 
         # Stage the changed dictionaries privately. No partial review becomes visible
         # when a later projection or allocation fails.
@@ -668,7 +652,7 @@ class DataInterpretationSessionState:
         updated_session = replace(
             session,
             candidates=session.candidates.copy(),
-            previews=session.previews.copy(),
+            preview=preview,
             validation_decisions=session.validation_decisions.copy(),
             applied=updated,
             session_revision=session.session_revision + 1,
@@ -677,23 +661,12 @@ class DataInterpretationSessionState:
             updated_session.candidates[updated_candidate.candidate_id] = (
                 updated_candidate
             )
-        if updated_preview is not None:
-            updated_session.previews[updated_preview.preview_id] = updated_preview
         if updated_decision is not None:
             updated_session.validation_decisions[updated_decision.candidate_id] = (
                 updated_decision
             )
         self._session = updated_session
         return record
-
-    def _preview_for_candidate(
-        self,
-        candidate_id: str,
-    ) -> InterpretationPreview | None:
-        for preview in reversed(list(self._session.previews.values())):
-            if preview.candidate_id == candidate_id:
-                return preview
-        return None
 
     def _latest_scan(self) -> ScanResult | None:
         if not self._session.latest_scan_id:
@@ -704,29 +677,6 @@ class DataInterpretationSessionState:
         if not self._session.latest_candidate_id:
             return None
         return self._session.candidates.get(self._session.latest_candidate_id)
-
-    def _latest_preview(self) -> InterpretationPreview | None:
-        if not self._session.latest_preview_id:
-            return None
-        return self._session.previews.get(self._session.latest_preview_id)
-
-    @staticmethod
-    def _applied_for_current_review(
-        *,
-        applied: AppliedInterpretation | None,
-        scan: ScanResult | None,
-        candidate: InterpretationCandidate | None,
-        preview: InterpretationPreview | None,
-    ) -> AppliedInterpretation | None:
-        if applied is None:
-            return None
-        if candidate is not None:
-            return applied if candidate.candidate_id == applied.candidate_id else None
-        if preview is not None:
-            return applied if preview.candidate_id == applied.candidate_id else None
-        if scan is not None:
-            return None
-        return applied
 
     @staticmethod
     def _warnings(

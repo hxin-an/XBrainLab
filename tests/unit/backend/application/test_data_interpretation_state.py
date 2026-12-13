@@ -291,7 +291,10 @@ def test_checkpoint_isolates_prepare_input_before_staged_publish() -> None:
     scan, candidate = _scanned_candidate(source)
     preview = _preview(candidate, source.next_id("preview"))
     source.record_scan(scan)
+    other = replace(_scan(source.next_id("scan")), source_path="/tmp/other")
+    source.record_scan(other)
     source.record_preview(candidate, preview)
+    source.record_validation(candidate.candidate_id, _decision(candidate))
     checkpoint = source.checkpoint_session_state()
     preview.metadata_preview.append({"file": "later-source-state.fif"})
     candidate.class_map["later"] = "Later source class"
@@ -301,6 +304,11 @@ def test_checkpoint_isolates_prepare_input_before_staged_publish() -> None:
     )
 
     assert published.snapshot().metadata_preview == [{"file": "sub-01_raw.fif"}]
+    review = published.current_review()
+    assert review["source_path"] == scan.source_path
+    assert review["scan_result"]["scan_id"] == review["candidate"]["scan_id"]
+    assert published.snapshot().latest_scan_id == scan.scan_id
+    assert published.resolve_scan(other.scan_id) == other
     assert published.resolve_candidate(None) is not candidate
     assert published.snapshot().class_map == {"left": "left hand"}
 
@@ -369,9 +377,10 @@ def test_snapshot_uses_latest_review_state_before_previous_applied_truth() -> No
     state = _state()
     old_scan, old_candidate = _scanned_candidate(state)
     state.record_scan(old_scan)
-    state.record_preview(
-        old_candidate, _preview(old_candidate, state.next_id("preview"))
-    )
+    preview = _preview(old_candidate, state.next_id("preview"))
+    previous = weakref.ref(preview)
+    state.record_preview(old_candidate, preview)
+    del preview
     state.record_validation(old_candidate.candidate_id, _decision(old_candidate))
     state.record_applied(_applied(state, old_candidate))
     new_scan = ScanResult(
@@ -385,6 +394,10 @@ def test_snapshot_uses_latest_review_state_before_previous_applied_truth() -> No
     )
 
     state.record_scan(new_scan)
+    gc.collect()
+    assert previous() is None
+    assert state.resolve_candidate(old_candidate.candidate_id) == old_candidate
+    assert state.import_replay_source().candidate == old_candidate
     snapshot = state.snapshot()
 
     assert snapshot.has_applied_interpretation is True
@@ -845,8 +858,7 @@ def test_partial_label_import_count_cannot_update_recipe_truth() -> None:
     assert state.checkpoint_session_state().recipe.label_imports == []
 
 
-def test_internal_event_epoch_handoff_keeps_raw_event_codes_with_aliases() -> None:
-    state = _state()
+def _apply_embedded_events(state, classes, codes):
     scan = ScanResult(
         scan_id=state.next_id("scan"),
         source_path="/tmp/xbrainlab/source",
@@ -861,18 +873,10 @@ def test_internal_event_epoch_handoff_keeps_raw_event_codes_with_aliases() -> No
         source_kind=scan.source_kind,
         selected_eeg_files=list(scan.eeg_files),
         event_roles={"internal_events": "event role candidates"},
-        class_map={
-            "769": "Left hand",
-            "770": "Right hand",
-            "771": "Feet",
-        },
+        class_map=classes,
         internal_event_selection={
-            "label_event_codes": ["770", "769", "771"],
-            "class_map": {
-                "769": "Left hand",
-                "770": "Right hand",
-                "771": "Feet",
-            },
+            "label_event_codes": codes,
+            "class_map": dict(classes),
         },
         choices={"label_carrier": "embedded_events"},
     )
@@ -902,6 +906,16 @@ def test_internal_event_epoch_handoff_keeps_raw_event_codes_with_aliases() -> No
         ),
     )
     state.record_applied(applied)
+    return applied
+
+
+def test_internal_event_epoch_handoff_keeps_raw_event_codes_with_aliases() -> None:
+    state = _state()
+    _apply_embedded_events(
+        state,
+        {"769": "Left hand", "770": "Right hand", "771": "Feet"},
+        ["770", "769", "771"],
+    )
     handoff = state.snapshot().epoch_handoff
 
     assert handoff["label_source"] == "internal_events"
@@ -921,56 +935,11 @@ def test_internal_event_epoch_handoff_keeps_raw_event_codes_with_aliases() -> No
 def test_pending_recipe_review_does_not_replace_active_epoch_handoff() -> None:
     """A pending review must not rewrite truth for already-loaded EEG data."""
     state = _state()
-    active_scan = ScanResult(
-        scan_id=state.next_id("scan"),
-        source_path="/tmp/xbrainlab/active",
-        source_kind="file",
-        eeg_files=["/tmp/xbrainlab/active/A01T.gdf"],
+    active_applied = _apply_embedded_events(
+        state, {"769": "Left hand", "770": "Right hand"}, ["769", "770"]
     )
-    active_candidate = InterpretationCandidate(
-        candidate_id=state.next_id("candidate"),
-        scan_id=active_scan.scan_id,
-        source_path=active_scan.source_path,
-        source_kind=active_scan.source_kind,
-        selected_eeg_files=list(active_scan.eeg_files),
-        class_map={"769": "Left hand", "770": "Right hand"},
-        internal_event_selection={
-            "label_event_codes": ["769", "770"],
-            "class_map": {"769": "Left hand", "770": "Right hand"},
-        },
-        choices={"label_carrier": "embedded_events"},
-    )
-    active_preview = InterpretationPreview(
-        preview_id=state.next_id("preview"),
-        candidate_id=active_candidate.candidate_id,
-        summary="Active import",
-        file_count=1,
-        label_carrier_count=0,
-        class_map=dict(active_candidate.class_map),
-    )
-    active_applied = AppliedInterpretation(
-        interpretation_id=state.next_id("interpretation"),
-        candidate_id=active_candidate.candidate_id,
-        source_path=active_candidate.source_path,
-        source_kind=active_candidate.source_kind,
-        loaded_files=list(active_candidate.selected_eeg_files),
-        validation_decision="safe",
-        class_map=dict(active_candidate.class_map),
-        internal_event_selection=dict(active_candidate.internal_event_selection),
-    )
-    state.record_scan(active_scan)
-    state.record_preview(active_candidate, active_preview)
-    state.record_applied(active_applied)
-
-    pending_scan = _scan(state.next_id("scan"))
-    pending_candidate = _candidate(
-        pending_scan,
-        state.next_id("candidate"),
-    )
-    pending_preview = _preview(
-        pending_candidate,
-        state.next_id("preview"),
-    )
+    pending_scan, pending_candidate = _scanned_candidate(state)
+    pending_preview = _preview(pending_candidate, state.next_id("preview"))
     pending_recipe = _recipe(state, active_applied)
     before = state.session_identity()
     state.record_recipe_reload(
