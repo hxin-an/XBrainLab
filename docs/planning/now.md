@@ -39,7 +39,7 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 | 6 | Training、Model、結果保存重構 | 0 | XBrainLab/backend/training/trainer.py:255 每次啟動只分配一次身分，等待與停止綁定原工作。共用模型目錄與設定欄位，重開前先驗證整組評估與統計 | tests/unit/backend/training/test_trainer.py:898 重現啟動中停止、重跑錯等、損壞分割混入。修正後 Windows 保存 217 通過、9 略過，側欄 266、跨入口 123、覆核 202 通過，型別零診斷 | root | 通過 phase6_review |
 | 7 | Evaluation、Saliency、Visualization 重構 | 0 | XBrainLab/backend/training/saliency_update.py:154 訓練紀錄決定選用權重，歸因計畫比對來源與完整性，顯示沿用已核對的跨折樣本與類別，不重讀另一份預測 | tests/unit/backend/training/test_training_plan.py:1496 實算驗證集連續兩方法，確認主指標不變。重現同世代替換、重複與漏寫、標籤及同名 Fold 選取錯誤。Windows 最終獨立覆核 493 項通過，型別零診斷 | root | 通過 phase7_review |
 | 8 | Assistant、RAG、Tool Call、Python Script 重構 | 0 | XBrainLab/llm/agent/controller.py:1205 以一次終結取代重覆發布，工具批准綁定原研究版本，設定保存成功才採用。共用檢索與提示呈現、腳本回放參數與訓練輪次 | tests/unit/ui/dialogs/test_model_settings.py:1370 實測停用時重開、161 筆檢索與 322 組輸入比對、兩輪腳本重播。Windows 設定 347、工具 434、下載 56、獨立覆核 543 通過，含交集 | root | 通過 phase8_review |
-| 9 | UI 共用元件、資源管理、非同步及生命週期重構 | ? | 移除 MainWindow._assistant_owned_subprocess_count 對 worker.engine 的穿透讀取並驗證動態存取，查暫時進度、工作與視窗釋放 | | | |
+| 9 | UI 共用元件、資源管理、非同步及生命週期重構 | 0 | XBrainLab/ui/main_window.py:288 單一面板載入工作在通知前釋放，取消關閉後恢復等待。Assistant 持有程序計數，移除重複 UI 狀態、共用服務與測試建立方式 | tests/unit/ui/test_main_window_sync.py:1172 四個取消時點、失敗立即重試、同名訊息換角色。Windows 覆核 917、249 通過，含原生繪圖子程序。修正位置測試後重驗 206 通過，型別零診斷，批次重疊 | root | 通過 p9review |
 | 10 | 跨模組整合、全域重複設計審查、最終驗證 | ? | | | | |
 
 ## 跨階段驗收範圍
