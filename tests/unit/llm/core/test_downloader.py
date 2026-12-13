@@ -428,7 +428,8 @@ class TestModelDownloader:
     def test_shutdown_requests_cancel_without_blocking_gui_thread(self):
         """Shutdown must leave terminal ownership intact for a later retry."""
         downloader = ModelDownloader()
-        downloader.worker = MagicMock()
+        worker = MagicMock()
+        downloader.worker = worker
         thread = MagicMock()
         thread.isRunning.return_value = True
         downloader._thread = thread
@@ -438,7 +439,7 @@ class TestModelDownloader:
         elapsed = time.monotonic() - started_at
 
         assert elapsed < 0.05
-        downloader.worker.cancel.assert_called_once()
+        worker.cancel.assert_called_once()
         thread.quit.assert_not_called()
         thread.wait.assert_not_called()
         assert downloader._thread is thread
@@ -971,7 +972,9 @@ class TestDownloadWorker:
     ):
         worker = DownloadWorker("repo/id", "/cache")
         events = stdlib_queue.Queue()
-        worker._queue = events
+        channel = MagicMock()
+        channel.get_nowait.side_effect = events.get_nowait
+        worker._queue = channel
         progress = []
         terminals = []
         worker.progress_update.connect(lambda pct, text: progress.append((pct, text)))
@@ -993,6 +996,8 @@ class TestDownloadWorker:
         worker.retry_cleanup()
         worker.retry_cleanup()
         assert terminals == expected
+        channel.close.assert_called_once()
+        channel.join_thread.assert_called_once()
 
     def test_check_queue_none(self):
         worker = DownloadWorker("repo/id", "/cache")
@@ -1044,7 +1049,13 @@ class TestDownloadWorker:
         process.join.assert_called_once_with(PROCESS_JOIN_TIMEOUT_SEC)
         assert worker._process is None
 
-    def test_close_failure_retains_reaped_handle_until_retry_terminal(self):
+    @pytest.mark.parametrize(
+        "started,diagnostic",
+        [(True, "close reaped handle"), (False, "close unstarted handle")],
+    )
+    def test_close_failure_retains_handle_until_retry_terminal(
+        self, started, diagnostic
+    ):
         """A refused close cannot manufacture terminal ownership release."""
         worker = DownloadWorker("repo/id", "/cache")
         process = MagicMock()
@@ -1053,7 +1064,7 @@ class TestDownloadWorker:
             "cannot close while child may still be alive"
         )
         worker._process = process
-        worker._child_start_confirmed = True
+        worker._child_start_confirmed = started
         worker._record_pending_failure("start failed")
         failures: list[str] = []
         cleanup = []
@@ -1064,6 +1075,9 @@ class TestDownloadWorker:
         assert failures == []
         assert worker._process is process
         assert cleanup[-1].phase is ProcessCleanupPhase.RECOVERY_REQUIRED
+
+        assert diagnostic in cleanup[-1].diagnostic_message
+        assert process.join.called is started
 
         process.close.side_effect = None
         worker.retry_cleanup()

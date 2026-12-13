@@ -608,3 +608,66 @@ def test_model_status_inspection_runs_outside_gui_thread(
     assert outcomes == [result]
     assert inspection_thread_name == "ModelStatusProbe"
     assert lifecycle.is_idle() is True
+
+
+@pytest.mark.parametrize("shutdown", [True, False])
+def test_inspection_delivery_coalesces_reentrant_requests(
+    qtbot, tmp_path, monkeypatch, shutdown
+):
+    lifecycle = ModelDownloadLifecycle()
+    first, queued, latest = (
+        ModelStatusInspectionRequest(i, PRIMARY_MODEL_ID, str(tmp_path), "cpu", False)
+        for i in range(3)
+    )
+    started = []
+    delivered = []
+    idle_during_delivery = []
+
+    def inspect(request):
+        started.append(request)
+        return ModelStatusInspectionResult.unavailable(request, "Offline")
+
+    def handle(result):
+        delivered.append(result.request)
+        if result.request == first:
+            idle_during_delivery.append(lifecycle.is_idle())
+            lifecycle.request_model_inspection(latest)
+            if shutdown:
+                lifecycle.request_shutdown()
+
+    monkeypatch.setattr(lifecycle_module, "inspect_model_status", inspect)
+    lifecycle.inspection_finished.connect(handle)
+    assert lifecycle.request_model_inspection(first)
+    assert lifecycle.request_model_inspection(queued)
+    qtbot.waitUntil(lifecycle.is_idle, timeout=3000)
+    assert idle_during_delivery == [False]
+    assert started == delivered == ([first] if shutdown else [first, latest])
+
+
+def test_cleanup_failure_releases_target_before_reentrant_removal(qtbot, tmp_path):
+    lifecycle = ModelDownloadLifecycle()
+    first = ModelDownloadTarget.create("repo/first", str(tmp_path))
+    second = ModelDownloadTarget.create("repo/second", str(tmp_path))
+    Path(first.cache_candidates[0]).mkdir()
+    deliveries = []
+    terminals = []
+
+    def remove(target):
+        return lifecycle.request_cache_removal(
+            target.repo_id, target.cache_dir, reason=ModelCacheCleanupReason.USER_DELETE
+        )
+
+    def on_cleanup(result):
+        deliveries.append((result.target, lifecycle.active_target))
+        if result.target == first:
+            remove(second)
+
+    lifecycle.cache_cleanup_finished.connect(on_cleanup)
+    lifecycle.terminal.connect(
+        lambda ok, _message: terminals.append((ok, lifecycle.active_target))
+    )
+    with patch.object(lifecycle_module.shutil, "rmtree", side_effect=PermissionError):
+        assert remove(first)
+        qtbot.waitUntil(lifecycle.is_idle, timeout=3000)
+    assert deliveries == [(first, None), (second, None)]
+    assert terminals == [(False, second), (True, None)]
