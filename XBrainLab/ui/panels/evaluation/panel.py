@@ -26,12 +26,12 @@ from XBrainLab.backend.application import (
     EvaluateCommand,
     EvaluationCrossFoldIdentity,
     EvaluationPlanIdentity,
-    EvaluationRenderPublication,
     EvaluationRenderRequest,
     EvaluationRunIdentity,
     EvaluationSummaryIdentity,
 )
 from XBrainLab.backend.application.errors import ApplicationError, PreconditionError
+from XBrainLab.backend.application.evaluation_render import EvaluationRenderPublication
 from XBrainLab.backend.application.owned_work import OwnedOperationCancelledError
 from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.application.serialization import serialize_json_value
@@ -51,13 +51,12 @@ from XBrainLab.ui.application_capabilities import (
     ApplicationPublicationSubscriptionPort,
     EvaluationQueryPort,
     application_ui_runtime,
-    begin_evaluation_render_operation,
+    begin_render_operation,
     cancel_application_operation,
     execute_application_command,
     execute_application_command_async,
     fail_application_operation,
     get_application_view_publication,
-    run_evaluation_render_operation,
 )
 from XBrainLab.ui.application_publication_renderer import (
     ApplicationPublicationRenderLedger,
@@ -133,6 +132,17 @@ class _EvaluationPublicationSignature:
     evaluation_state: EvaluationStateSnapshot
 
 
+@dataclass(slots=True)
+class _EvaluationRenderJob:
+    """One owned worker, retained through delivery of its final Qt signal."""
+
+    worker: PythonThreadWorker
+    request: EvaluationRenderRequest
+    operation_id: str
+    pending: EvaluationRenderRequest | None = None
+    result_seen: bool = False
+
+
 class EvaluationPanel(BasePanel):
     """Panel for analysing trained-model performance.
 
@@ -184,11 +194,7 @@ class EvaluationPanel(BasePanel):
         self._model_summary_status: str | None = None
         self._active_model_summary_request: object | None = None
         self._application_summary_dirty = True
-        self._evaluation_render_worker: PythonThreadWorker | None = None
-        self._evaluation_render_active_request: EvaluationRenderRequest | None = None
-        self._evaluation_render_active_operation_id: str | None = None
-        self._evaluation_render_pending_request: EvaluationRenderRequest | None = None
-        self._evaluation_render_result_seen = False
+        self._render_job: _EvaluationRenderJob | None = None
         self._evaluation_render_shutdown_requested = False
         self._evaluation_render_cleaned_up = False
         self._info_in_chart_tabs = False
@@ -329,7 +335,8 @@ class EvaluationPanel(BasePanel):
         """Invalidate the cached ApplicationService evaluation summary."""
         self._application_summary_dirty = True
         self._evaluation_render = None
-        self._evaluation_render_pending_request = None
+        if self._render_job is not None:
+            self._render_job.pending = None
         self._model_summary_identity = None
         self._model_summary_text = ""
         self._model_summary_status = None
@@ -735,25 +742,19 @@ class EvaluationPanel(BasePanel):
         """Serialize expensive cross-fold publication reads outside the GUI thread."""
         if self._evaluation_render_shutdown_requested:
             return False
-        if self._evaluation_render_worker is not None:
-            if request.same_target(self._evaluation_render_active_request):
-                self._evaluation_render_pending_request = (
-                    request if self._evaluation_render_result_seen else None
-                )
-            else:
-                self._evaluation_render_pending_request = request
+        if (job := self._render_job) is not None:
+            job.pending = (
+                request
+                if job.result_seen or not request.same_target(job.request)
+                else None
+            )
             return True
         runtime = self._query_port
         if runtime is None:
             return False
-        operation = begin_evaluation_render_operation(
-            self,
-            request,
-            runtime=runtime,
-        )
-        if operation is None:
+        operation_id = begin_render_operation(runtime.begin_evaluation_render, request)
+        if operation_id is None:
             return False
-        operation_id = operation.operation_id
         worker = PythonThreadWorker(
             self._load_evaluation_render,
             runtime,
@@ -761,26 +762,16 @@ class EvaluationPanel(BasePanel):
             request,
             name=f"xbrainlab-evaluation-render-{operation_id[:8]}",
         )
+        self._render_job = job = _EvaluationRenderJob(worker, request, operation_id)
         worker.signals.result.connect(
-            lambda result, owned=worker, oid=operation_id: (
-                self._on_evaluation_render_ready(owned, oid, result)
-            )
+            lambda result: self._on_evaluation_render_ready(job, result)
         )
         worker.signals.error.connect(
-            lambda error, owned=worker, oid=operation_id: (
-                self._on_evaluation_render_error(owned, oid, error)
-            )
+            lambda error: self._on_evaluation_render_error(job, error)
         )
         worker.signals.finished.connect(
-            lambda owned=worker, oid=operation_id: (
-                self._on_evaluation_render_finished(owned, oid)
-            )
+            lambda: self._on_evaluation_render_finished(job)
         )
-        self._evaluation_render_worker = worker
-        self._evaluation_render_active_request = request
-        self._evaluation_render_active_operation_id = operation_id
-        self._evaluation_render_pending_request = None
-        self._evaluation_render_result_seen = False
         try:
             worker.start()
         except Exception:
@@ -790,9 +781,7 @@ class EvaluationPanel(BasePanel):
                 message="The Evaluation worker could not be scheduled.",
                 runtime=runtime,
             )
-            self._evaluation_render_worker = None
-            self._evaluation_render_active_request = None
-            self._evaluation_render_active_operation_id = None
+            self._render_job = None
             logger.error(
                 "Evaluation render publication worker could not start.",
                 exc_info=True,
@@ -802,78 +791,51 @@ class EvaluationPanel(BasePanel):
 
     @staticmethod
     def _load_evaluation_render(
-        runtime,
+        runtime: EvaluationQueryPort,
         operation_id: str,
         request: EvaluationRenderRequest,
-    ) -> tuple[EvaluationRenderRequest, object]:
+    ) -> EvaluationRenderPublication | ApplicationError:
         try:
-            publication = run_evaluation_render_operation(
-                None,
-                operation_id,
-                request,
-                runtime=runtime,
-            )
+            publication = runtime.run_evaluation_render(operation_id, request)
         except ApplicationError as error:
             if (
                 error.diagnostics.get("evaluation_render_stale") is True
                 and error.diagnostics.get("retryable") is True
             ):
                 # Expected unavailability belongs to the panel, not the worker log.
-                return request, error
+                return error
             raise
-        if publication is None:
-            raise RuntimeError("Evaluation render publication is unavailable")
-        return request, publication
+        if not isinstance(publication, EvaluationRenderPublication):
+            raise TypeError("Application runtime returned an invalid Evaluation render")
+        return publication
 
-    def _accept_render_callback(
-        self, worker: PythonThreadWorker, operation_id: str
-    ) -> EvaluationRenderRequest | None:
-        """Remember even discarded results so a reselected target can be retried."""
-        request = self._evaluation_render_active_request
-        if (
-            worker is not self._evaluation_render_worker
-            or operation_id != self._evaluation_render_active_operation_id
-            or self._evaluation_render_shutdown_requested
-            or request is None
-        ):
-            return None
-        self._evaluation_render_result_seen = True
-        return (
-            request
-            if request.same_target(self._current_evaluation_render_request())
-            else None
-        )
+    def _accept_render_callback(self, job: _EvaluationRenderJob) -> bool:
+        """Remember discarded results so a reselected target can be retried."""
+        if job is not self._render_job or self._evaluation_render_shutdown_requested:
+            return False
+        job.result_seen = True
+        return job.request.same_target(self._current_evaluation_render_request())
 
     def _on_evaluation_render_ready(
-        self,
-        worker: PythonThreadWorker,
-        operation_id: str,
-        result: object,
+        self, job: _EvaluationRenderJob, result: object
     ) -> None:
-        request = self._accept_render_callback(worker, operation_id)
-        if request is None:
+        if not self._accept_render_callback(job):
             return
-        if isinstance(result, tuple) and len(result) == 2 and result[0] == request:
-            value = result[1]
-            if isinstance(value, ApplicationError):
-                self._show_render_error(value)
-                return
-            if (
-                isinstance(value, EvaluationRenderPublication)
-                and value.request == request
-            ):
-                self._evaluation_render = value
-                self.update_views()
-                return
-        self._show_evaluation_render_unavailable(EVALUATION_LOAD_FAILED_TEXT)
+        if isinstance(result, ApplicationError):
+            self._show_render_error(result)
+        elif (
+            isinstance(result, EvaluationRenderPublication)
+            and result.request == job.request
+        ):
+            self._evaluation_render = result
+            self.update_views()
+        else:
+            self._show_evaluation_render_unavailable(EVALUATION_LOAD_FAILED_TEXT)
 
     def _on_evaluation_render_error(
-        self,
-        worker: PythonThreadWorker,
-        operation_id: str,
-        error: tuple,
+        self, job: _EvaluationRenderJob, error: tuple
     ) -> None:
-        if self._accept_render_callback(worker, operation_id) is None:
+        if not self._accept_render_callback(job):
             return
         value: object = (
             error[1]
@@ -903,22 +865,11 @@ class EvaluationPanel(BasePanel):
         self.mark_refresh_dirty()
         self._show_evaluation_render_unavailable(EVALUATION_LOAD_FAILED_TEXT)
 
-    def _on_evaluation_render_finished(
-        self,
-        worker: PythonThreadWorker,
-        operation_id: str,
-    ) -> None:
-        if (
-            worker is not self._evaluation_render_worker
-            or operation_id != self._evaluation_render_active_operation_id
-        ):
+    def _on_evaluation_render_finished(self, job: _EvaluationRenderJob) -> None:
+        if job is not self._render_job:
             return
-        self._evaluation_render_worker = None
-        self._evaluation_render_active_request = None
-        self._evaluation_render_active_operation_id = None
-        self._evaluation_render_result_seen = False
-        pending = self._evaluation_render_pending_request
-        self._evaluation_render_pending_request = None
+        self._render_job = None
+        pending = job.pending
         if (
             not self._evaluation_render_shutdown_requested
             and pending is not None
@@ -1000,7 +951,8 @@ class EvaluationPanel(BasePanel):
     def begin_evaluation_render_shutdown(self) -> None:
         """Reject new renders and request cancellation without blocking Qt."""
         self._evaluation_render_shutdown_requested = True
-        self._evaluation_render_pending_request = None
+        if self._render_job is not None:
+            self._render_job.pending = None
         self.cancel_evaluation_render()
 
     def cancel_evaluation_render_shutdown(self) -> None:
@@ -1014,36 +966,30 @@ class EvaluationPanel(BasePanel):
         request = self._current_evaluation_render_request()
         if request is None:
             return
-        if self._evaluation_render_worker is not None:
-            self._evaluation_render_pending_request = request
+        if self._render_job is not None:
+            self._render_job.pending = request
             return
         QTimer.singleShot(0, self.update_views)
 
     def cancel_evaluation_render(self) -> bool:
         """Request active Evaluation cancellation without the command lock."""
-        operation_id = self._evaluation_render_active_operation_id
-        if operation_id is None:
-            return False
-        return cancel_application_operation(
-            self,
-            operation_id,
-            runtime=self._query_port,
+        return self._render_job is not None and cancel_application_operation(
+            self, self._render_job.operation_id, runtime=self._query_port
         )
 
     def evaluation_background_work_snapshot(self) -> dict[str, int | bool | str]:
         """Expose exact, non-blocking worker ownership for close diagnostics."""
-        worker = self._evaluation_render_worker
-        alive = bool(worker is not None and worker.is_alive())
+        job = self._render_job
         return {
-            "idle": worker is None,
-            "remaining_workers": int(worker is not None),
-            "alive_workers": int(alive),
-            "operation_id": self._evaluation_render_active_operation_id or "",
+            "idle": job is None,
+            "remaining_workers": int(job is not None),
+            "alive_workers": int(job is not None and job.worker.is_alive()),
+            "operation_id": job.operation_id if job else "",
         }
 
     def evaluation_background_work_idle(self) -> bool:
-        """Return true only after the worker's terminal Qt callback releases it."""
-        return self._evaluation_render_worker is None
+        """Wait for Qt to release the worker, even after the OS thread exited."""
+        return self._render_job is None
 
     def closeEvent(self, event):  # noqa: N802
         """Release the application publication subscription on panel close."""

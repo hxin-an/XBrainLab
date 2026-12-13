@@ -738,131 +738,16 @@ def get_training_model_signal_context(
     return dict(value) if isinstance(value, dict) else None
 
 
-def begin_saliency_render_operation(
-    context: Any,
-    request: SaliencyRenderRequest,
-    *,
-    runtime: VisualizationQueryPort | None = None,
-) -> OwnedOperationSnapshot | None:
-    """Allocate a backend RENDER operation before scheduling publication work."""
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
-    if application_runtime is None:
-        return None
-    try:
-        snapshot = application_runtime.begin_saliency_render(request)
-    except PreconditionError:
-        return None
-    operation_id = getattr(snapshot, "operation_id", None)
-    if not isinstance(operation_id, str) or not operation_id:
-        raise TypeError("Application runtime returned invalid saliency ownership")
-    return snapshot
-
-
-def prepare_saliency_render_variants_operation(
-    context: Any,
-    operation_id: str,
-    request: SaliencyRenderRequest,
-    *,
-    include_normalized: bool,
-    runtime: VisualizationQueryPort | None = None,
-) -> tuple[SaliencyRenderPublication, SaliencyRenderPublication | None] | None:
-    """Prepare raw/normalized saliency DTOs inside one owned lifecycle."""
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
-    if application_runtime is None:
-        return None
-    return application_runtime.prepare_saliency_render_variants(
-        operation_id,
-        request,
-        include_normalized=include_normalized,
-    )
-
-
-def finish_saliency_render_operation(
-    context: Any,
-    operation_id: str,
-    phase: str,
-    *,
-    message: str = "",
-    runtime: VisualizationQueryPort | None = None,
-) -> bool:
-    """Commit the native renderer's exact terminal outcome."""
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
-    if application_runtime is None:
-        return False
-    application_runtime.finish_saliency_render(
-        operation_id,
-        phase,
-        message=message,
-    )
-    return True
-
-
-def enter_saliency_render_commit_operation(
-    context: Any,
-    operation_id: str,
-    *,
-    runtime: VisualizationQueryPort | None = None,
-) -> bool:
-    """Atomically admit one native canvas replacement."""
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
-    if application_runtime is None:
-        return False
-    return bool(application_runtime.enter_saliency_render_commit(operation_id))
-
-
-def begin_evaluation_render_operation(
-    context: Any,
-    request: EvaluationRenderRequest,
-    *,
-    runtime: EvaluationQueryPort | None = None,
-) -> OwnedOperationSnapshot | None:
-    """Allocate unified backend ownership before scheduling Evaluation work."""
-    from XBrainLab.backend.application.evaluation_render import (  # noqa: PLC0415
-        EvaluationRenderRequest,
-    )
-
-    if not isinstance(request, EvaluationRenderRequest):
-        raise TypeError("request must be an EvaluationRenderRequest")
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
-    begin = getattr(application_runtime, "begin_evaluation_render", None)
-    if not callable(begin):
-        return None
+def begin_render_operation(
+    begin: Callable[[_R], OwnedOperationSnapshot],
+    request: _R,
+) -> str | None:
+    """Require backend ownership before starting either panel's background work."""
     try:
         snapshot = begin(request)
     except PreconditionError:
         return None
-    operation_id = getattr(snapshot, "operation_id", None)
-    if not isinstance(operation_id, str) or not operation_id:
-        raise TypeError("Application runtime returned invalid Evaluation ownership")
-    return cast("OwnedOperationSnapshot", snapshot)
-
-
-def run_evaluation_render_operation(
-    context: Any,
-    operation_id: str,
-    request: EvaluationRenderRequest,
-    *,
-    runtime: EvaluationQueryPort | None = None,
-) -> EvaluationRenderPublication | None:
-    """Execute one Evaluation request inside its backend-owned lifecycle."""
-    from XBrainLab.backend.application.evaluation_render import (  # noqa: PLC0415
-        EvaluationRenderPublication,
-        EvaluationRenderRequest,
-    )
-
-    if not isinstance(request, EvaluationRenderRequest):
-        raise TypeError("request must be an EvaluationRenderRequest")
-    normalized_operation_id = str(operation_id or "").strip()
-    if not normalized_operation_id:
-        raise ValueError("operation_id must be non-empty")
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
-    runner = getattr(application_runtime, "run_evaluation_render", None)
-    if not callable(runner):
-        return None
-    publication = runner(normalized_operation_id, request)
-    if not isinstance(publication, EvaluationRenderPublication):
-        raise TypeError("Application runtime returned an invalid Evaluation render")
-    return publication
+    return _operation_id(snapshot)
 
 
 def get_preprocess_render_publication(
@@ -1048,7 +933,10 @@ def _begin_runtime_operation(
     begin = getattr(runtime, "begin_owned_operation", None)
     if not callable(begin):
         return None
-    snapshot = begin(command)
+    return _operation_id(begin(command))
+
+
+def _operation_id(snapshot: object) -> str:
     operation_id = getattr(snapshot, "operation_id", None)
     if not isinstance(operation_id, str) or not operation_id:
         raise TypeError("Application runtime returned invalid operation identity")

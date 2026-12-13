@@ -44,6 +44,7 @@ from XBrainLab.ui.panels.evaluation.metrics_table import MetricsTableWidget
 from XBrainLab.ui.panels.evaluation.panel import (
     INFO_SIDEBAR_WIDTH,
     EvaluationPanel,
+    _EvaluationRenderJob,
 )
 from XBrainLab.ui.styles.theme import Theme
 
@@ -1033,7 +1034,7 @@ def _show_blocked_fold(qtbot, monkeypatch, *, host=None, visible=True):
     panel.update_panel()
     panel.model_combo.setCurrentIndex(panel.model_combo.findText("All Folds"))
     qtbot.waitUntil(started.is_set, timeout=1_000)
-    operation_id = panel._evaluation_render_active_operation_id
+    operation_id = panel.evaluation_background_work_snapshot()["operation_id"]
     assert operation_id
     return panel, runtime, release, operation_id
 
@@ -1099,13 +1100,13 @@ def test_evaluation_close_cancels_but_retains_worker_until_terminal_cleanup(
 
     panel.close()
 
-    assert panel._evaluation_render_worker is not None
+    assert not panel.evaluation_background_work_idle()
     assert runtime.get_owned_operation(operation_id).cancel_requested is True
     release.set()
     qtbot.waitUntil(panel.evaluation_background_work_idle, timeout=1_000)
 
     assert runtime.owned_work.active_snapshots() == ()
-    assert panel._evaluation_render_worker is None
+    assert panel.evaluation_background_work_idle()
 
 
 def test_cancelled_desktop_close_retries_real_evaluation_panel_render(
@@ -1122,7 +1123,7 @@ def test_cancelled_desktop_close_retries_real_evaluation_panel_render(
     assert panel.evaluation_background_work_idle() is False
 
     panel.cancel_evaluation_render_shutdown()
-    assert panel._evaluation_render_pending_request is not None
+    assert panel._render_job.pending is not None
     release.set()
     qtbot.waitUntil(
         lambda: panel._evaluation_render is not None
@@ -1139,7 +1140,7 @@ def test_all_folds_worker_requeues_active_request_after_discarded_result(
     qtbot,
     monkeypatch,
 ):
-    panel, request, worker = _active_evaluation_render(
+    panel, request, job = _active_evaluation_render(
         qtbot,
         monkeypatch,
         selection=EvaluationCrossFoldIdentity(
@@ -1154,16 +1155,14 @@ def test_all_folds_worker_requeues_active_request_after_discarded_result(
             "_current_evaluation_render_request",
             lambda: different_request,
         )
-        panel._on_evaluation_render_ready(
-            worker, "active-render", (request, _detached_render(request))
-        )
+        panel._on_evaluation_render_ready(job, _detached_render(request))
 
-    assert panel._evaluation_render_result_seen is True
+    assert panel._render_job.result_seen is True
     assert panel._evaluation_render is None
 
     panel._request_evaluation_render(request)
 
-    assert panel._evaluation_render_pending_request == request
+    assert panel._render_job.pending == request
 
     request_render = MagicMock()
     monkeypatch.setattr(panel, "_request_evaluation_render", request_render)
@@ -1172,9 +1171,27 @@ def test_all_folds_worker_requeues_active_request_after_discarded_result(
         "_current_evaluation_render_request",
         lambda: request,
     )
-    panel._on_evaluation_render_finished(worker, "active-render")
+    panel._on_evaluation_render_finished(job)
 
     request_render.assert_called_once_with(request)
+
+
+def test_previous_evaluation_worker_cannot_publish_or_release_replacement(
+    qtbot, monkeypatch
+):
+    panel, request, old = _active_evaluation_render(qtbot, monkeypatch)
+    monkeypatch.setattr(panel, "_current_evaluation_render_request", lambda: request)
+    panel._render_job = current = replace(
+        old, worker=object(), operation_id="replacement"
+    )
+    panel._on_evaluation_render_ready(old, _detached_render(request))
+    panel._on_evaluation_render_error(old, (RuntimeError, RuntimeError("stale"), ""))
+    panel._on_evaluation_render_finished(old)
+    assert not current.result_seen
+    assert panel._evaluation_render is None
+    assert panel._render_job is current
+    panel._on_evaluation_render_finished(current)
+    assert panel.evaluation_background_work_idle()
 
 
 def _active_evaluation_render(qtbot, monkeypatch, *, selection=None):
@@ -1188,11 +1205,8 @@ def _active_evaluation_render(qtbot, monkeypatch, *, selection=None):
         split_specification_fingerprint="split-specification-sha256",
         split_epoch_revision=12,
     )
-    worker = object()
-    panel._evaluation_render_worker = worker
-    panel._evaluation_render_active_request = request
-    panel._evaluation_render_active_operation_id = "active-render"
-    return panel, request, worker
+    panel._render_job = _EvaluationRenderJob(object(), request, "active-render")
+    return panel, request, panel._render_job
 
 
 @pytest.mark.parametrize(
@@ -1214,17 +1228,17 @@ def _active_evaluation_render(qtbot, monkeypatch, *, selection=None):
 def test_evaluation_render_accepts_only_current_semantic_target(
     qtbot, monkeypatch, changes, accepted
 ):
-    panel, request, worker = _active_evaluation_render(qtbot, monkeypatch)
+    panel, request, job = _active_evaluation_render(qtbot, monkeypatch)
     current = replace(request, **changes)
     monkeypatch.setattr(panel, "_current_evaluation_render_request", lambda: current)
     render = _detached_render(request)
     # A later redraw could clear a wrongly admitted result.
     with patch.object(panel, "update_views") as redraw:
-        panel._on_evaluation_render_ready(worker, "active-render", (request, render))
+        panel._on_evaluation_render_ready(job, render)
         assert panel._evaluation_render is (render if accepted else None)
         assert redraw.call_count == int(accepted)
-    panel._on_evaluation_render_finished(worker, "active-render")
-    assert panel._evaluation_render_worker is None
+    panel._on_evaluation_render_finished(job)
+    assert panel.evaluation_background_work_idle()
     assert panel._evaluation_render is (render if accepted else None)
 
 

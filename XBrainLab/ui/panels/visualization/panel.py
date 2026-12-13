@@ -70,15 +70,12 @@ from XBrainLab.ui.application_capabilities import (
     ApplicationViewPublicationPort,
     VisualizationQueryPort,
     application_ui_runtime,
-    begin_saliency_render_operation,
+    begin_render_operation,
     cancel_application_operation,
-    enter_saliency_render_commit_operation,
     execute_application_command_async,
     fail_application_operation,
-    finish_saliency_render_operation,
     get_application_operation,
     is_stale_publication_result,
-    prepare_saliency_render_variants_operation,
 )
 from XBrainLab.ui.application_publication_renderer import (
     ApplicationPublicationRenderLedger,
@@ -1270,31 +1267,27 @@ class VisualizationPanel(BasePanel):
             self._set_saliency_render_status(self._current_saliency_view(), "failed")
             self._show_current_render_error()
             return
-        operation = begin_saliency_render_operation(
-            self,
-            replace(request, normalize=False),
-            runtime=runtime,
+        operation_id = begin_render_operation(
+            runtime.begin_saliency_render, replace(request, normalize=False)
         )
-        if operation is None:
+        if operation_id is None:
             self._set_saliency_render_status(self._current_saliency_view(), "failed")
             return
         worker = PythonThreadWorker(
             self._load_saliency_render,
             runtime,
             request,
-            operation.operation_id,
+            operation_id,
             name="xbrainlab-saliency-publication",
         )
-        self._saliency_render_job = _SaliencyRenderJob(
-            worker, request, operation.operation_id
-        )
+        self._saliency_render_job = _SaliencyRenderJob(worker, request, operation_id)
         self._set_saliency_render_status(
             self._current_saliency_view(),
             "running",
-            operation_id=operation.operation_id,
+            operation_id=operation_id,
         )
         self._saliency_operation_presenter.bind(
-            operation.operation_id,
+            operation_id,
             stage="Queued saliency render",
         )
         worker.signals.result.connect(
@@ -1313,7 +1306,7 @@ class VisualizationPanel(BasePanel):
             failure_message = "Saliency render worker could not start."
             try:
                 terminalized = self._finish_render_operation(
-                    operation.operation_id,
+                    operation_id,
                     "failed",
                     failure_message,
                 )
@@ -1326,7 +1319,7 @@ class VisualizationPanel(BasePanel):
             if not terminalized:
                 fail_application_operation(
                     self,
-                    operation.operation_id,
+                    operation_id,
                     message=failure_message,
                     runtime=runtime,
                 )
@@ -1335,7 +1328,7 @@ class VisualizationPanel(BasePanel):
             self._set_saliency_render_status(
                 self._current_saliency_view(),
                 "failed",
-                operation_id=operation.operation_id,
+                operation_id=operation_id,
             )
             self._show_current_render_error()
 
@@ -1347,12 +1340,8 @@ class VisualizationPanel(BasePanel):
     ):
         raw_request = replace(request, normalize=False)
         try:
-            variants = prepare_saliency_render_variants_operation(
-                None,
-                operation_id,
-                raw_request,
-                include_normalized=request.normalize,
-                runtime=runtime,
+            variants = runtime.prepare_saliency_render_variants(
+                operation_id, raw_request, include_normalized=request.normalize
             )
         except PreconditionError as error:
             if error.diagnostics.get("saliency_render_stale") is not True:
@@ -1975,10 +1964,8 @@ class VisualizationPanel(BasePanel):
         binding = self._native_render_bindings.get(widget)
         if binding is None or not binding.matches(generation, publication_generation):
             return False
-        return enter_saliency_render_commit_operation(
-            self,
-            binding.operation_id,
-            runtime=self._query_port,
+        return self._query_port is not None and bool(
+            self._query_port.enter_saliency_render_commit(binding.operation_id)
         )
 
     def _on_native_render_terminal(
@@ -2061,15 +2048,12 @@ class VisualizationPanel(BasePanel):
         message: str = "",
     ) -> bool:
         normalized_operation_id = str(operation_id or "").strip()
-        if not normalized_operation_id:
+        if not normalized_operation_id or self._query_port is None:
             return False
-        return finish_saliency_render_operation(
-            self,
-            normalized_operation_id,
-            phase,
-            message=message,
-            runtime=self._query_port,
+        self._query_port.finish_saliency_render(
+            normalized_operation_id, phase, message=message
         )
+        return True
 
     def _on_lazy_saliency_configured(
         self,

@@ -1612,8 +1612,8 @@ def test_unowned_saliency_render_terminalization_is_a_noop(
     panel = _make_panel(qtbot)
     finish = MagicMock(return_value=True)
     monkeypatch.setattr(
-        panel_module,
-        "finish_saliency_render_operation",
+        panel._query_port,
+        "finish_saliency_render",
         finish,
     )
 
@@ -2710,9 +2710,7 @@ def test_visualization_panel_refuses_real_study_query_none_domain_fallback(
 
 
 @pytest.mark.parametrize("expected_stale", [True, False])
-def test_saliency_render_loader_only_returns_expected_stale_errors(
-    monkeypatch, expected_stale
-):
+def test_saliency_render_loader_only_returns_expected_stale_errors(expected_stale):
     request = SaliencyRenderRequest(
         publication_generation=1,
         run=SaliencyRunIdentity(SaliencyPlanIdentity(0), 0),
@@ -2725,14 +2723,10 @@ def test_saliency_render_loader_only_returns_expected_stale_errors(
     def prepare(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(
-        panel_module,
-        "prepare_saliency_render_variants_operation",
-        prepare,
-    )
+    runtime = SimpleNamespace(prepare_saliency_render_variants=prepare)
     if expected_stale:
         assert VisualizationPanel._load_saliency_render(
-            object(), request, "render-owned"
+            runtime, request, "render-owned"
         ) == (
             request,
             error,
@@ -2740,7 +2734,7 @@ def test_saliency_render_loader_only_returns_expected_stale_errors(
         )
     else:
         with pytest.raises(PreconditionError) as failure:
-            VisualizationPanel._load_saliency_render(object(), request, "render-owned")
+            VisualizationPanel._load_saliency_render(runtime, request, "render-owned")
         assert failure.value is error
 
 

@@ -1163,7 +1163,7 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         timeout=10_000,
     )
     qtbot.waitUntil(
-        lambda: test_app.evaluation_panel._evaluation_render_worker is None,
+        test_app.evaluation_panel.evaluation_background_work_idle,
         timeout=10_000,
     )
     render = test_app.evaluation_panel._evaluation_render

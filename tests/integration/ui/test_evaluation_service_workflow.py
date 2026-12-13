@@ -282,7 +282,9 @@ def test_persisted_runs_splits_and_folds_render_then_reset_without_stale_results
             panel.model_combo.setCurrentIndex(0)
             panel.run_combo.setCurrentIndex(0)
             panel.split_combo.setCurrentIndex(panel.split_combo.findData("test"))
-            failed_operation = panel._evaluation_render_active_operation_id
+            failed_operation = panel.evaluation_background_work_snapshot()[
+                "operation_id"
+            ]
             assert failed_operation is not None
             qtbot.waitUntil(panel.evaluation_background_work_idle, timeout=5000)
             assert (

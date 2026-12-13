@@ -1541,9 +1541,7 @@ def _assert_placeholder(panel, expected):
     """Exercise the real view while refusing any attempt to dispatch a render."""
     view = _current_widget(panel)
     with (
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.begin_saliency_render_operation"
-        ) as begin,
+        patch.object(panel._query_port, "begin_saliency_render") as begin,
         patch.object(view, "update_plot") as plot,
         patch.object(view, "show_error", wraps=view.show_error) as error,
         patch.object(view, "show_message", wraps=view.show_message) as show,
@@ -1777,7 +1775,7 @@ class TestOnUpdate:
         panel = visualization_panel
         _publish_eegnet_run(panel)
 
-        def stale_render(_context, operation_id, request, **_kwargs):
+        def stale_render(operation_id, request, **_kwargs):
             if stale_field == "generation":
                 request = replace(
                     request, publication_generation=request.publication_generation + 1
@@ -1796,8 +1794,9 @@ class TestOnUpdate:
         current_widget.show_message.reset_mock()
         current_widget.update_plot.reset_mock()
 
-        with patch(
-            "XBrainLab.ui.panels.visualization.panel.prepare_saliency_render_variants_operation",
+        with patch.object(
+            panel._query_port,
+            "prepare_saliency_render_variants",
             side_effect=stale_render,
         ):
             panel.on_update()
