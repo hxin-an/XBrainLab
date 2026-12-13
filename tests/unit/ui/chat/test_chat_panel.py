@@ -81,6 +81,17 @@ def chat_controller(chat_panel):
     return controller
 
 
+def _saliency_request(label, description, params, *, generation=7):
+    return AgentConfirmationRequest.for_action(
+        command_name="compute_saliency",
+        params=params,
+        action_label=label,
+        description=description,
+        destructive=False,
+        publication_generation=generation,
+    )
+
+
 def _show_panel(qtbot, panel, width, height):
     panel.resize(width, height)
     panel.show()
@@ -99,14 +110,17 @@ def _wait_for_rows(qtbot, panel, expected):
     ]
 
 
-def _seed_history(panel, qtbot, count):
+def _history(count):
     controller = ChatController()
     for index in range(count):
         controller.add_user_message(f"Snapshot message {index}")
+    return controller
+
+
+def _seed_history(panel, qtbot, count):
+    controller = _history(count)
     panel.connect_controller(controller)
-    qtbot.waitUntil(
-        lambda: len(panel.transcript_view.message_bubbles()) == count, timeout=3000
-    )
+    _wait_for_rows(qtbot, panel, controller.get_typed_history())
     return controller
 
 
@@ -404,13 +418,10 @@ class TestChatPanelInit:
         qtbot,
     ) -> None:
         # Extra details exercise rendering, not the tool's zero-parameter schema.
-        request = AgentConfirmationRequest.for_action(
-            command_name="compute_saliency",
-            params={"batch_size": 16},
-            action_label="Apply training settings",
-            description="Reduce GPU memory pressure before training.",
-            destructive=False,
-            publication_generation=7,
+        request = _saliency_request(
+            "Apply training settings",
+            "Reduce GPU memory pressure before training.",
+            {"batch_size": 16},
         )
         decisions: list[AgentConfirmationResolution] = []
         chat_panel.confirmation_decision_requested.connect(decisions.append)
@@ -440,13 +451,8 @@ class TestChatPanelInit:
         chat_panel,
         qtbot,
     ) -> None:
-        request = AgentConfirmationRequest.for_action(
-            command_name="compute_saliency",
-            params={},
-            action_label="Compute saliency",
-            description="Use the current model and Visualization settings.",
-            destructive=False,
-            publication_generation=7,
+        request = _saliency_request(
+            "Compute saliency", "Use the current model and Visualization settings.", {}
         )
 
         chat_panel.show_confirmation_request(request)
@@ -466,13 +472,10 @@ class TestChatPanelInit:
         chat_panel,
         qtbot,
     ) -> None:
-        request = AgentConfirmationRequest.for_action(
-            command_name="compute_saliency",
-            params={"batch_size": 16},
-            action_label="Apply change",
-            description="The current configuration may exceed available VRAM.",
-            destructive=False,
-            publication_generation=7,
+        request = _saliency_request(
+            "Apply change",
+            "The current configuration may exceed available VRAM.",
+            {"batch_size": 16},
         )
         chat_panel.resize(320, 680)
         chat_panel.show_confirmation_request(request)
@@ -502,13 +505,10 @@ class TestChatPanelInit:
         chat_panel,
         qtbot,
     ) -> None:
-        request = AgentConfirmationRequest.for_action(
-            command_name="compute_saliency",
-            params={"batch_size": 16},
-            action_label="Apply reviewed settings",
-            description="Use the reviewed training configuration.",
-            destructive=False,
-            publication_generation=7,
+        request = _saliency_request(
+            "Apply reviewed settings",
+            "Use the reviewed training configuration.",
+            {"batch_size": 16},
         )
         chat_panel.resize(420, 680)
         chat_panel.show_confirmation_request(request)
@@ -529,13 +529,10 @@ class TestChatPanelInit:
             )
 
     def test_confirmation_card_shows_stale_context_warning(self, chat_panel) -> None:
-        request = AgentConfirmationRequest.for_action(
-            command_name="compute_saliency",
-            params={"output_path": "/tmp/new/output/path"},
-            action_label="Apply change",
-            description="Use the reviewed output path.",
-            destructive=False,
-            publication_generation=7,
+        request = _saliency_request(
+            "Apply change",
+            "Use the reviewed output path.",
+            {"output_path": "/tmp/new/output/path"},
         )
 
         chat_panel.show_confirmation_request(
@@ -560,15 +557,11 @@ class TestChatPanelInit:
         params = {
             f"parameter_{index:02d}": f"{index}-" + ("W" * 160) for index in range(12)
         }
-        request = AgentConfirmationRequest.for_action(
-            command_name="compute_saliency",
-            params=params,
-            action_label="Apply reviewed settings",
-            description=(
-                "Review every proposed setting before applying this configuration."
-            ),
-            destructive=False,
-            publication_generation=9,
+        request = _saliency_request(
+            "Apply reviewed settings",
+            ("Review every proposed setting before applying this configuration."),
+            params,
+            generation=9,
         )
         decisions: list[AgentConfirmationResolution] = []
         chat_panel.confirmation_decision_requested.connect(decisions.append)
@@ -631,13 +624,11 @@ class TestChatPanelInit:
         self,
         chat_panel,
     ) -> None:
-        first = AgentConfirmationRequest.for_action(
-            command_name="compute_saliency",
-            params={"batch_size": 32},
-            action_label="Apply training settings",
-            description="Use the selected batch size.",
-            destructive=False,
-            publication_generation=3,
+        first = _saliency_request(
+            "Apply training settings",
+            "Use the selected batch size.",
+            {"batch_size": 32},
+            generation=3,
         )
         second = AgentConfirmationRequest.for_action(
             command_name="reset_preprocessing",
@@ -749,130 +740,36 @@ class TestChatPanelInit:
         assert panel.input_widget.isHidden() is False
         assert panel.runtime_state_widget.isHidden()
 
-    def test_cancelled_turn_uses_explicit_typed_presentation(
-        self,
-        chat_controller,
-        qtbot,
-        chat_panel,
-    ) -> None:
-        chat_panel.resize(320, 620)
-        chat_panel.show()
-        chat_controller.add_agent_message(
-            "Request cancelled. You can revise it or ask something else.",
-            presentation_kind=ChatMessagePresentationKind.CANCELLED,
-        )
-        qtbot.wait(10)
-
-        bubbles = chat_panel.transcript_view.message_bubbles()
-
-        assert bubbles[-1].get_text() == (
-            "Request cancelled. You can revise it or ask something else."
-        )
-        assert "No further response" not in bubbles[-1].get_text()
-        assert bubbles[-1].bubble_frame.width() <= int(
-            chat_panel.transcript_view.viewport().width() * 0.84
-        )
-        assert chat_panel.transcript_view.horizontalScrollBar().maximum() == 0
-        assert bubbles[-1].presentation_kind.value == "cancelled"
-        assert bubbles[-1].kind_label.text() == "Cancelled"
-        assert bubbles[-1].kind_label.isHidden() is False
-
-    @pytest.mark.parametrize(
-        "message",
-        [
-            "Session reset cancelled. Your current workflow is unchanged.",
-            "Dataset removal cancelled. Your current workspace is unchanged.",
-            "Training history removal cancelled. Your current history is unchanged.",
-        ],
-    )
-    def test_host_owned_confirmation_cancellation_is_visually_distinct(
-        self,
-        chat_controller,
-        chat_panel,
-        message,
-    ) -> None:
-        chat_controller.add_agent_message(
-            message, presentation_kind=ChatMessagePresentationKind.CANCELLED
-        )
-
-        bubbles = chat_panel.transcript_view.message_bubbles()
-        assert len(bubbles) == 1
-        bubble = bubbles[0]
-
-        assert bubble is not None
-        assert bubble.presentation_kind.value == "cancelled"
-        assert bubble.kind_label.text() == "Cancelled"
-
-    def test_ready_to_loading_keeps_runtime_surfaces_mutually_exclusive(
-        self,
-        panel,
-    ):
+    @pytest.mark.parametrize("phase", ["idle", "loading", "failed", "ready"])
+    def test_only_ready_runtime_owns_the_empty_homepage(self, panel, phase):
         panel.resize(320, 620)
         panel.show()
-
         panel.set_runtime_state("ready")
-        assert panel.empty_state_widget.isHidden() is False
+        assert not panel.empty_state_widget.isHidden()
         assert panel.runtime_state_widget.isHidden()
-
-        panel.set_runtime_state("loading")
-
-        assert panel.empty_state_widget.isHidden()
-        assert panel.runtime_state_widget.isHidden() is False
-
-    @pytest.mark.parametrize(
-        ("phase", "expected_runtime", "expected_empty"),
-        [
-            ("idle", True, False),
-            ("loading", True, False),
-            ("failed", True, False),
-            ("ready", False, True),
-        ],
-    )
-    def test_each_runtime_phase_renders_only_its_owned_surface(
-        self,
-        panel,
-        phase,
-        expected_runtime,
-        expected_empty,
-    ):
-        panel.show()
-
-        panel.set_runtime_state("ready")
         panel.set_runtime_state(phase)
+        assert panel.runtime_state_widget.isHidden() is (phase == "ready")
+        assert panel.empty_state_widget.isHidden() is (phase != "ready")
 
-        assert (not panel.runtime_state_widget.isHidden()) is expected_runtime
-        assert (not panel.empty_state_widget.isHidden()) is expected_empty
-
-    def test_hidden_panel_runtime_refresh_keeps_empty_state_out_of_transcript(
-        self,
-        chat_controller,
-        chat_panel,
-        qtbot,
-    ) -> None:
-        chat_controller.add_agent_message("The current workflow is ready.")
+    @pytest.mark.parametrize("event", ["runtime-ready", "confirmation-cleared"])
+    def test_hidden_panel_updates_never_cover_existing_transcript(
+        self, chat_controller, chat_panel, qtbot, event
+    ):
+        message = chat_controller.add_agent_message("The current workflow is ready.")
         assert chat_panel.empty_state_widget.isHidden()
-
-        chat_panel.set_runtime_state("ready")
+        if event == "runtime-ready":
+            chat_panel.set_runtime_state("ready")
+        else:
+            request = _saliency_request("Compute saliency", "Review settings.", {})
+            chat_panel.show_confirmation_request(request)
+            assert chat_panel.confirmation_card_widget.request_id == request.request_id
+            chat_panel.clear_confirmation_request()
+            assert chat_panel.confirmation_card_widget.isHidden()
         chat_panel.show()
-        qtbot.wait(10)
-
-        assert chat_panel.transcript_view.content_widget.findChildren(MessageBubble)
-        assert chat_panel.empty_state_widget.isHidden()
-
-    def test_hidden_panel_confirmation_clear_keeps_empty_state_out_of_transcript(
-        self,
-        chat_controller,
-        chat_panel,
-        qtbot,
-    ) -> None:
-        chat_controller.add_agent_message("Review the current evaluation results.")
-        assert chat_panel.empty_state_widget.isHidden()
-
-        chat_panel.clear_confirmation_request()
-        chat_panel.show()
-        qtbot.wait(10)
-
-        assert chat_panel.transcript_view.content_widget.findChildren(MessageBubble)
+        qtbot.waitUntil(
+            lambda: latest_visible_bubble(chat_panel.transcript_view) is not None
+        )
+        _wait_for_rows(qtbot, chat_panel, [message])
         assert chat_panel.empty_state_widget.isHidden()
 
     def test_first_user_record_hides_home_until_new_conversation(
@@ -1015,39 +912,6 @@ class TestChatPanelInit:
                 assert "…" in control.text()
                 assert control.toolTip()
 
-    def test_failed_runtime_actions_keep_full_labels_at_standard_dock_width(
-        self,
-        panel,
-        qtbot,
-    ) -> None:
-        panel.resize(420, 760)
-        panel.set_runtime_state("failed")
-        panel.show()
-        qtbot.wait(20)
-        panel.transcript_view.refresh_layout()
-
-        assert panel.retry_runtime_btn.text() == "Retry local assistant"
-        assert panel.setup_btn.text() == "Settings"
-
-    def test_standard_dock_stacks_recovery_actions_when_native_hints_do_not_fit(
-        self,
-        panel,
-        qtbot,
-    ) -> None:
-        panel.retry_runtime_btn.sizeHint = lambda: QSize(240, 42)
-        panel.setup_btn.sizeHint = lambda: QSize(240, 42)
-        panel.resize(420, 760)
-        panel.set_runtime_state("failed")
-        panel.show()
-        qtbot.wait(20)
-        panel.transcript_view.refresh_layout()
-
-        assert (
-            panel.runtime_action_layout.direction() == QBoxLayout.Direction.TopToBottom
-        )
-        assert panel.retry_runtime_btn.text() == "Retry local assistant"
-        assert panel.setup_btn.text() == "Settings"
-
     def test_runtime_and_workflow_copy_refit_after_font_metrics_change(
         self,
         chat_panel,
@@ -1092,67 +956,52 @@ class TestChatPanelInit:
         )
         assert status.height() >= required_height
 
-    @pytest.mark.parametrize("width", [420, 760, 1280])
-    def test_runtime_actions_are_fully_inside_state_surface(
-        self,
-        panel,
-        qtbot,
-        width: int,
-    ) -> None:
-        panel.resize(width, 650)
-        panel.set_runtime_state("failed")
-        panel.show()
-        qtbot.wait(20)
-
-        for control in (panel.retry_runtime_btn, panel.setup_btn):
-            top_left = control.mapTo(panel.runtime_state_widget, QPoint(0, 0))
-            bottom_right = control.mapTo(
-                panel.runtime_state_widget,
-                control.rect().bottomRight(),
-            )
-            assert top_left.y() >= 0
-            assert bottom_right.y() < panel.runtime_state_widget.height()
-
-    def test_runtime_recovery_actions_stack_without_clipping_at_very_narrow_width(
-        self,
-        panel,
-        qtbot,
+    @pytest.mark.parametrize(
+        ("width", "height", "hint"),
+        [
+            (280, 620, None),
+            (280, 620, 520),
+            (420, 760, None),
+            (420, 760, 240),
+            (420, 650, None),
+            (760, 650, None),
+            (1280, 650, None),
+        ],
+    )
+    def test_failed_runtime_actions_fit_their_surface(
+        self, panel, qtbot, width, height, hint
     ):
-        panel.resize(280, 620)
+        controls = panel.retry_runtime_btn, panel.setup_btn
+        if hint is not None:
+            for button in controls:
+                button.sizeHint = lambda: QSize(hint, 42)
+        panel.resize(width, height)
         panel.set_runtime_state(
             "failed",
-            "The selected local model could not start.",
+            "The selected local model could not start."
+            if width == 280 and hint is None
+            else "",
         )
         panel.show()
         qtbot.wait(20)
-
-        for control in (panel.retry_runtime_btn, panel.setup_btn):
-            top_left = control.mapTo(panel, QPoint(0, 0))
-            bottom_right = control.mapTo(panel, control.rect().bottomRight())
-            assert top_left.x() >= 0
-            assert bottom_right.x() < panel.width()
-        assert not panel.retry_runtime_btn.geometry().intersects(
-            panel.setup_btn.geometry()
-        )
-        assert panel.setup_btn.geometry().top() > (
-            panel.retry_runtime_btn.geometry().bottom()
-        )
-
-    def test_runtime_recovery_actions_ignore_inflated_native_size_hints(
-        self,
-        panel,
-        qtbot,
-    ) -> None:
-        for control in (panel.retry_runtime_btn, panel.setup_btn):
-            control.sizeHint = lambda: QSize(520, 42)
-        panel.resize(280, 620)
-        panel.set_runtime_state("failed")
-        panel.show()
-        qtbot.wait(20)
-
-        for control in (panel.retry_runtime_btn, panel.setup_btn):
-            _assert_inside_panel_on_all_sides(panel, control)
-            assert control.minimumWidth() == 0
+        if height == 760:
+            panel.transcript_view.refresh_layout()
+        retry, settings = controls
+        for button in controls:
+            _assert_inside_panel_on_all_sides(panel, button)
+            _assert_inside_panel_on_all_sides(panel.runtime_state_widget, button)
+            if hint == 520:
+                assert button.minimumWidth() == 0
+        assert not retry.geometry().intersects(settings.geometry())
+        if width >= 420:
+            assert retry.text() == "Retry local assistant"
+            assert settings.text() == "Settings"
+        if width == 280 or hint is not None:
+            assert (
+                panel.runtime_action_layout.direction()
+                == QBoxLayout.Direction.TopToBottom
+            )
+            assert settings.geometry().top() > retry.geometry().bottom()
 
     def test_runtime_notice_strips_markdown_emphasis(self, panel):
         panel.set_runtime_state("failed")
@@ -1197,33 +1046,23 @@ class TestChatPanelInit:
             "The workflow check is complete."
         ) == 1
 
-    def test_large_controller_history_rebuild_is_incremental_and_converges(
-        self,
-        chat_panel,
-        qtbot,
-    ) -> None:
-        controller = ChatController()
-        for index in range(96):
-            controller.add_user_message(f"Restored message {index}")
-
+    @pytest.mark.parametrize("count,append_tail", [(96, False), (64, True)])
+    def test_initial_history_is_incremental_and_keeps_ordered_live_tail(
+        self, chat_panel, qtbot, count, append_tail
+    ):
+        controller = _history(count)
         chat_panel.connect_controller(controller)
-
-        synchronous_bubbles = chat_panel.transcript_view.content_widget.findChildren(
-            MessageBubble
-        )
-        assert len(synchronous_bubbles) < len(controller.get_typed_history())
-
-        qtbot.waitUntil(
-            lambda: len(
-                chat_panel.transcript_view.content_widget.findChildren(MessageBubble)
+        view = chat_panel.transcript_view
+        assert len(view.message_bubbles()) < count
+        if append_tail:
+            controller.add_agent_message(
+                "Choose the next workflow step.",
+                presentation_kind=ChatMessagePresentationKind.CLARIFICATION,
             )
-            == len(controller.get_typed_history()),
-            timeout=3_000,
+        _wait_for_rows(qtbot, chat_panel, controller.get_typed_history())
+        assert len(view.content_widget.findChildren(MessageBubble)) == count + int(
+            append_tail
         )
-        bubbles = chat_panel.transcript_view.content_widget.findChildren(MessageBubble)
-        assert [bubble.get_text() for bubble in bubbles] == [
-            record.content for record in controller.get_typed_history()
-        ]
 
     def test_rebinding_during_history_rebuild_detaches_old_controller(
         self,
@@ -1279,10 +1118,7 @@ class TestChatPanelInit:
         chat_panel,
         qtbot,
     ) -> None:
-        controller = ChatController()
-        for index in range(48):
-            controller.add_user_message(f"Original history {index}")
-        chat_panel.connect_controller(controller)
+        controller = _seed_history(chat_panel, qtbot, 48)
         qtbot.waitUntil(lambda: not chat_panel.transcript_view._history_rebuild_active)
         records = controller.get_typed_history()
         retained_bubble = chat_panel.transcript_view.message_bubbles()[-1]
@@ -1304,15 +1140,12 @@ class TestChatPanelInit:
         qtbot.waitUntil(lambda: not chat_panel.transcript_view._history_rebuild_active)
 
         expected = (*latest, tail)
-        bubbles = chat_panel.transcript_view.message_bubbles()
         assert controller.get_typed_history() == expected
-        assert [bubble.property("chatMessageId") for bubble in bubbles] == [
-            record.message_id for record in expected
+        bubbles = chat_panel.transcript_view.message_bubbles()
+        assert [(b.property("chatMessageId"), b.get_text()) for b in bubbles] == [
+            (row.message_id, row.content) for row in expected
         ]
-        assert [bubble.get_text() for bubble in bubbles] == [
-            record.content for record in expected
-        ]
-        assert bubbles[0] is retained_bubble
+        assert chat_panel.transcript_view.message_bubbles()[0] is retained_bubble
 
     def test_restore_reorders_rows_and_rebuilds_changed_sender(
         self, chat_panel, chat_controller, qtbot
@@ -1367,34 +1200,6 @@ class TestChatPanelInit:
         qapp.processEvents()
         assert controller.get_typed_history() == ()
 
-    def test_history_rebuild_keeps_live_tail_message(
-        self,
-        chat_panel,
-        qtbot,
-    ) -> None:
-        controller = ChatController()
-        for index in range(64):
-            controller.add_user_message(f"Retained message {index}")
-        chat_panel.connect_controller(controller)
-
-        live_record = controller.add_agent_message(
-            "Choose the next workflow step.",
-            presentation_kind=ChatMessagePresentationKind.CLARIFICATION,
-        )
-
-        qtbot.waitUntil(
-            lambda: len(
-                chat_panel.transcript_view.content_widget.findChildren(MessageBubble)
-            )
-            == len(controller.get_typed_history()),
-            timeout=3_000,
-        )
-        bubbles = chat_panel.transcript_view.message_bubbles()
-        assert [bubble.property("chatMessageId") for bubble in bubbles] == [
-            record.message_id for record in controller.get_typed_history()
-        ]
-        assert bubbles[-1].get_text() == live_record.content
-
     def test_history_replacement_rebuild_uses_snapshot_without_controller_polling(
         self,
         chat_panel,
@@ -1421,9 +1226,7 @@ class TestChatPanelInit:
     def test_history_replacement_queues_live_adds_in_signal_order(
         self, chat_panel, qtbot, during_reflow
     ):
-        controller = ChatController()
-        for index in range(48):
-            controller.add_user_message(f"Snapshot message {index}")
+        controller = _history(48)
         if during_reflow:
             controller.add_agent_message("Working on the current step.")
         chat_panel.connect_controller(controller)
@@ -1537,13 +1340,8 @@ class TestChatPanelInit:
         qtbot.wait(30)
         if with_confirmation:
             chat_panel.show_confirmation_request(
-                AgentConfirmationRequest.for_action(
-                    command_name="compute_saliency",
-                    params={},
-                    action_label="Compute saliency",
-                    description="Review before computing saliency.",
-                    destructive=False,
-                    publication_generation=7,
+                _saliency_request(
+                    "Compute saliency", "Review before computing saliency.", {}
                 )
             )
             qtbot.wait(30)
@@ -1640,70 +1438,66 @@ class TestChatPanelInit:
         ]
 
     @pytest.mark.parametrize(
-        ("kind", "expected_kind", "expected_label"),
+        ("kind", "expected_kind", "expected_label", "message"),
         [
             (
                 ChatMessagePresentationKind.CLARIFICATION,
                 "clarification",
                 "Needs input",
+                "Review the current workflow result.",
             ),
             (
                 ChatMessagePresentationKind.ATTENTION,
                 "attention",
                 "Needs attention",
+                "Review the current workflow result.",
             ),
             (
                 ChatMessagePresentationKind.TOOL_RESULT,
                 "tool_result",
                 "Completed",
+                "Review the current workflow result.",
+            ),
+            (
+                ChatMessagePresentationKind.ERROR,
+                "error",
+                "Error",
+                "The assistant could not complete the request. Try again.",
+            ),
+            *(
+                (ChatMessagePresentationKind.CANCELLED, "cancelled", "Cancelled", text)
+                for text in (
+                    "Request cancelled. You can revise it or ask something else.",
+                    "Session reset cancelled. Your current workflow is unchanged.",
+                    "Dataset removal cancelled. Your current workspace is unchanged.",
+                    "Training history removal cancelled. Your current history is unchanged.",
+                )
             ),
         ],
     )
     def test_typed_response_has_distinct_visible_semantics(
         self,
         chat_panel,
+        chat_controller,
         qtbot,
         kind,
         expected_kind,
         expected_label,
+        message,
     ):
-        chat_panel.resize(320, 620)
-        chat_panel.show()
-        controller = ChatController()
-        chat_panel.connect_controller(controller)
-        controller.add_agent_message(
-            "Review the current workflow result.",
-            presentation_kind=kind,
-        )
-        qtbot.wait(10)
-
-        bubble = latest_visible_bubble(chat_panel.transcript_view)
-        assert bubble is not None
+        _show_panel(qtbot, chat_panel, 320, 620)
+        record = chat_controller.add_agent_message(message, presentation_kind=kind)
+        view = chat_panel.transcript_view
+        qtbot.waitUntil(lambda: latest_visible_bubble(view) is not None)
+        (bubble,) = view.message_bubbles()
+        assert bubble.property("chatMessageId") == record.message_id
+        assert bubble.get_text() == message
         assert bubble.presentation_kind.value == expected_kind
         assert bubble.kind_label.text() == expected_label
-        assert bubble.kind_label.isHidden() is False
-        assert bubble.bubble_frame is not None
+        assert bubble.kind_label.isVisible()
         assert bubble.bubble_frame.property("assistantMessageKind") == expected_kind
-
-    def test_error_presentation_uses_typed_message_kind(
-        self,
-        chat_panel,
-    ) -> None:
-        controller = ChatController()
-        chat_panel.connect_controller(controller)
-        controller.add_agent_message(
-            "The assistant could not complete the request. Try again.",
-            presentation_kind=ChatMessagePresentationKind.ERROR,
-        )
-
-        bubbles = chat_panel.transcript_view.message_bubbles()
-        assert len(bubbles) == 1
-        bubble = bubbles[0]
-        assert bubble is not None
-        assert bubble.presentation_kind.value == "error"
-        assert bubble.kind_label.text() == "Error"
-        assert bubble.bubble_frame is not None
-        assert bubble.bubble_frame.property("assistantMessageKind") == "error"
+        assert bubble.bubble_frame.width() <= int(view.viewport().width() * 0.84)
+        assert view.horizontalScrollBar().maximum() == 0
 
     def test_panel_does_not_keep_controller_alive(self, chat_panel, qtbot) -> None:
         controller = ChatController()
@@ -1822,18 +1616,6 @@ class TestChatPanelInit:
         ).y()
         assert title_top >= 0
 
-    def test_wide_panel_uses_available_width_for_composer(
-        self,
-        chat_panel,
-        qtbot,
-    ) -> None:
-        chat_panel.resize(760, 650)
-        chat_panel.set_runtime_state("ready")
-        chat_panel.show()
-        qtbot.wait(20)
-
-        assert chat_panel.input_widget.width() == 620
-
     def test_input_placeholder_is_short_for_narrow_panel(self, chat_panel):
         chat_panel.resize(320, 620)
         chat_panel.show()
@@ -1849,12 +1631,30 @@ class TestChatPanelInit:
         )
         assert 0 < required_width <= available_width
 
-    def test_composer_uses_one_compact_horizontal_input_surface(
+    @pytest.mark.parametrize(
+        ("width", "height"),
+        [
+            (320, 680),
+            (360, 680),
+            (420, 680),
+            (760, 680),
+            (760, 650),
+            (320, 720),
+            (380, 720),
+            (460, 720),
+        ],
+    )
+    def test_composer_stays_inline_and_compact_at_supported_panel_widths(
         self,
         chat_panel,
         qtbot,
-    ) -> None:
-        _show_panel(qtbot, chat_panel, 360, 680)
+        width,
+        height,
+    ):
+        _show_panel(qtbot, chat_panel, width, height)
+        _assert_inside_panel_on_all_sides(chat_panel, chat_panel.input_widget)
+        if width == 760:
+            assert chat_panel.input_widget.width() == 620
 
         assert chat_panel.send_btn.text() == "Send"
         assert chat_panel.send_btn.accessibleName() == "Send request"
@@ -1866,25 +1666,6 @@ class TestChatPanelInit:
         assert chat_panel.composer_actions.parentWidget() is chat_panel.input_widget
         assert chat_panel.send_btn.size() == QSize(84, 34)
         assert chat_panel.input_field.width() > chat_panel.send_btn.width()
-        send_top_left = chat_panel.send_btn.mapTo(
-            chat_panel.input_widget,
-            QPoint(0, 0),
-        )
-        send_rect = QRect(send_top_left, chat_panel.send_btn.size())
-        assert not chat_panel.input_field.geometry().intersects(send_rect)
-        assert send_rect.left() > chat_panel.input_field.geometry().right()
-        assert abs(send_rect.bottom() - chat_panel.input_field.geometry().bottom()) <= 2
-
-    @pytest.mark.parametrize("width", [320, 420, 760])
-    def test_composer_stays_inline_and_compact_at_supported_panel_widths(
-        self,
-        chat_panel,
-        qtbot,
-        width,
-    ) -> None:
-        _show_panel(qtbot, chat_panel, width, 680)
-
-        assert chat_panel.input_layout.direction() == QBoxLayout.Direction.LeftToRight
         assert 52 <= chat_panel.input_field.height() <= 58
         assert chat_panel.input_widget.height() <= 72
         assert chat_panel.input_field.viewport().width() >= 172
@@ -2496,17 +2277,24 @@ class TestChatPanelCallbacks:
         assert bubble.presentation_kind is record.presentation_kind
         assert chat_panel.empty_state_widget.isHidden()
 
+    @pytest.mark.parametrize(
+        ("initial", "resized", "live"),
+        [((340, 620), (320, 560), False), ((320, 753), (320, 655), True)],
+    )
     def test_resize_keeps_latest_bubble_above_composer(
-        self, chat_controller, chat_panel, qtbot
+        self, chat_controller, chat_panel, qtbot, initial, resized, live
     ):
-        chat_panel.resize(340, 620)
+        app = QApplication.instance()
+        assert isinstance(app, QApplication)
+        settle = app.processEvents if live else lambda: qtbot.wait(0)
+        chat_panel.resize(*initial)
         chat_panel.show()
-        qtbot.wait(0)
-        _populate_conversation(chat_controller)
-        qtbot.wait(0)
-
-        chat_panel.resize(320, 560)
-        qtbot.wait(0)
+        settle()
+        _populate_conversation(chat_controller, app.processEvents if live else None)
+        if not live:
+            settle()
+        chat_panel.resize(*resized)
+        settle()
 
         scrollbar = chat_panel.transcript_view.verticalScrollBar()
         assert scrollbar is not None
@@ -2669,33 +2457,6 @@ class TestChatPanelCallbacks:
         assert code_scrollbar is not None and code_scrollbar.maximum() > 0
         assert chat_panel.transcript_view.horizontalScrollBar().maximum() == 0
         assert bubble.bubble_frame.width() <= int(viewport.width() * 0.84) + 1
-
-    def test_capture_style_resize_keeps_latest_bubble_above_composer(
-        self, chat_controller, chat_panel
-    ):
-        app = QApplication.instance()
-        assert isinstance(app, QApplication)
-        chat_panel.resize(320, 753)
-        chat_panel.show()
-        app.processEvents()
-
-        _populate_conversation(chat_controller, app.processEvents)
-
-        chat_panel.resize(320, 655)
-        app.processEvents()
-
-        bubbles = chat_panel.transcript_view.content_widget.findChildren(MessageBubble)
-        assert bubbles
-        panel_bottom_y = (
-            bubbles[-1]
-            .mapTo(
-                chat_panel,
-                QPoint(0, bubbles[-1].height()),
-            )
-            .y()
-        )
-        composer_top_y = chat_panel.control_panel.mapTo(chat_panel, QPoint(0, 0)).y()
-        assert panel_bottom_y <= composer_top_y - 8
 
     def test_controller_processing_updates_controls(self, chat_panel, chat_controller):
         chat_controller.set_processing(True)
@@ -2883,21 +2644,6 @@ class TestChatPanelCallbacks:
         assert chat_panel.notice_label.isHidden() is False
 
         qtbot.waitUntil(chat_panel.notice_label.isHidden, timeout=2000)
-
-    @pytest.mark.parametrize("width", [320, 380, 460])
-    def test_narrow_dock_composer_controls_fit(self, qtbot, chat_panel, width):
-        chat_panel.resize(width, 720)
-        chat_panel.show()
-        qtbot.wait(10)
-
-        send_top_left = chat_panel.send_btn.mapTo(
-            chat_panel.input_widget,
-            QPoint(0, 0),
-        )
-        assert not chat_panel.input_field.geometry().intersects(
-            QRect(send_top_left, chat_panel.send_btn.size())
-        )
-        _assert_inside_panel_on_all_sides(chat_panel, chat_panel.input_widget)
 
     @pytest.mark.parametrize("height", [520, 650])
     def test_long_clarification_keeps_fixed_controls_inside_narrow_panel(

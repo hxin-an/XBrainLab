@@ -14,8 +14,6 @@ from weakref import ref
 import pytest
 from PyQt6 import sip
 from PyQt6.QtCore import (
-    Q_ARG,
-    QMetaObject,
     QObject,
     Qt,
     QThread,
@@ -23,7 +21,9 @@ from PyQt6.QtCore import (
     pyqtSignal,
     pyqtSlot,
 )
+from PyQt6.QtTest import QSignalSpy
 from PyQt6.QtWidgets import (
+    QAbstractButton,
     QDockWidget,
     QMainWindow,
 )
@@ -72,9 +72,9 @@ from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimeSnapshot,
 )
 from XBrainLab.llm.agent.turn import (
-    AssistantDebugToolRequest,
+    AssistantGenerationDispatchAcknowledgement,
+    AssistantGenerationDispatchPhase,
     AssistantTurnCorrelation,
-    AssistantTurnRequest,
     AssistantTurnTerminal,
 )
 from XBrainLab.llm.agent.ui_handoff import (
@@ -82,6 +82,7 @@ from XBrainLab.llm.agent.ui_handoff import (
     WorkflowUiHandoffResolution,
     WorkflowUiHandoffResolutionStatus,
 )
+from XBrainLab.llm.agent.worker import AgentWorker
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
     AssistantRuntimeSelectionFailure,
@@ -89,7 +90,6 @@ from XBrainLab.llm.core.runtime_selection import (
 )
 from XBrainLab.llm.tools.result_contract import ToolCommandResult
 from XBrainLab.ui.chat.controller import (
-    ChatController,
     ChatMessagePresentationKind,
 )
 from XBrainLab.ui.chat.message_bubble import MessageBubble
@@ -102,6 +102,7 @@ from XBrainLab.ui.chat.turn_state import AssistantUiTurnPhase
 from XBrainLab.ui.components.agent_manager import AgentManager
 from XBrainLab.ui.components.assistant_runtime_lifecycle import (
     AssistantRuntimeLifecycle,
+    AssistantRuntimeLifecycleState,
     RuntimeActivationResult,
     RuntimeActivationStatus,
     RuntimeCommandAdmissionResult,
@@ -166,131 +167,92 @@ def _publish_waiting_handoff_activity(
     return correlation
 
 
-class _ReadyTestRuntime(QObject):
-    """Deterministic lifecycle harness for real-panel product-flow tests."""
+@pytest.fixture
+def agent_mgr(qtbot) -> Any:
+    # main_window must be a real QWidget (parent in super().__init__)
+    main_window = cast(Any, QMainWindow())
+    main_window.ai_btn = MagicMock()
+    qtbot.addWidget(main_window)
 
-    controller_created = pyqtSignal(object)
-    runtime_snapshot_changed = pyqtSignal(object)
-    turn_finished = pyqtSignal(object)
-    deactivation_finished = pyqtSignal(bool, str)
-    restart_started = pyqtSignal()
-    restart_progress = pyqtSignal(str)
-    restart_finished = pyqtSignal(bool, str)
-
-    def __init__(self, controller: QObject):
-        super().__init__()
-        self.controller = controller
-        self.initialized = True
-        self.restart_in_progress = False
-        self.current = AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id="test-model",
+    study = Study()
+    runtime = MagicMock(spec=AssistantRuntimeLifecycle)
+    runtime.controller = MagicMock()
+    runtime.initialized = False
+    runtime.current = AssistantRuntimeSnapshot(
+        phase=AssistantRuntimePhase.READY,
+        initialized=True,
+        backend_mode="local",
+        model_id="test-model",
+    )
+    runtime.submit.return_value = RuntimeCommandAdmissionResult(
+        "submit", RuntimeCommandAdmissionStatus.ACCEPTED, turn_id=1, generation=1
+    )
+    runtime.debug.side_effect = (
+        lambda _tool_name, _params, *, generation: RuntimeCommandAdmissionResult(
+            "debug",
+            RuntimeCommandAdmissionStatus.ACCEPTED,
+            turn_id=1,
+            generation=generation,
         )
-        self._started = False
-        self._next_turn_id = 1
-        terminal_signal = getattr(controller, "turn_finished", None)
-        if terminal_signal is not None:
-            terminal_signal.connect(self.turn_finished)
-
-    def replay_runtime_snapshot(self) -> None:
-        self.runtime_snapshot_changed.emit(self.current)
-
-    def start(self) -> bool:
-        if not self._started:
-            self._started = True
-            self.controller_created.emit(self.controller)
-        self.runtime_snapshot_changed.emit(self.current)
-        return True
-
-    def submit(
-        self,
-        text: str,
-        *,
-        generation: int | None = None,
-    ) -> RuntimeCommandAdmissionResult:
-        correlation = AssistantTurnCorrelation(
-            generation=1 if generation is None else generation,
-            turn_id=self._next_turn_id,
-        )
-        self._next_turn_id += 1
-        request = AssistantTurnRequest(correlation=correlation, text=text)
-        QMetaObject.invokeMethod(
-            self.controller,
-            "handle_user_turn",
-            Qt.ConnectionType.QueuedConnection,
-            Q_ARG(object, request),
-        )
-        return RuntimeCommandAdmissionResult(
-            command_name="submit",
+    )
+    for method_name in ("reset_conversation", "confirm", "resolve_ui_handoff"):
+        getattr(runtime, method_name).return_value = RuntimeCommandAdmissionResult(
+            command_name=method_name,
             status=RuntimeCommandAdmissionStatus.ACCEPTED,
-            turn_id=correlation.turn_id,
-            generation=correlation.generation,
+        )
+    runtime.close.return_value = True
+    mgr: Any = AgentManager(main_window, study, runtime_lifecycle=runtime)
+
+    def accept_stop():
+        lease = mgr._assistant_turn_state.lease
+        return RuntimeCommandAdmissionResult(
+            command_name="stop_generation",
+            status=RuntimeCommandAdmissionStatus.ACCEPTED,
+            turn_id=lease.turn_id if lease is not None else None,
+            generation=lease.generation if lease is not None else None,
         )
 
-    def activate_persisted(self) -> RuntimeActivationResult:
-        return RuntimeActivationResult(RuntimeActivationStatus.ALREADY_READY)
-
-    def active_local_runtime_blocks_model_deletion(self) -> bool:
-        return False
-
-    def close(self) -> bool:
-        close = getattr(self.controller, "close", None)
-        if callable(close):
-            close()
-        return True
+    runtime.stop_generation.side_effect = accept_stop
+    try:
+        yield mgr
+    finally:
+        mgr.close()
+        mgr.application_service.close()
 
 
 @pytest.fixture
-def agent_mgr(qtbot) -> Any:
-    with patch("XBrainLab.ui.components.agent_manager.ChatController"):
-        # main_window must be a real QWidget (parent in super().__init__)
-        main_window = cast(Any, QMainWindow())
-        main_window.ai_btn = MagicMock()
-        qtbot.addWidget(main_window)
+def ready_panel(agent_mgr):
+    agent_mgr.init_ui()
+    panel = agent_mgr.chat_panel
+    panel.set_runtime_state("ready")
+    return panel
 
-        study = MagicMock()
-        runtime = MagicMock(spec=AssistantRuntimeLifecycle)
-        runtime.controller = MagicMock()
-        runtime.initialized = False
-        runtime.current = AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id="test-model",
-        )
-        runtime.submit.return_value = RuntimeCommandAdmissionResult(
-            "submit", RuntimeCommandAdmissionStatus.ACCEPTED, turn_id=1, generation=1
-        )
-        runtime.debug.side_effect = (
-            lambda _tool_name, _params, *, generation: RuntimeCommandAdmissionResult(
-                "debug",
-                RuntimeCommandAdmissionStatus.ACCEPTED,
-                turn_id=1,
-                generation=generation,
-            )
-        )
-        for method_name in ("reset_conversation", "confirm", "resolve_ui_handoff"):
-            getattr(runtime, method_name).return_value = RuntimeCommandAdmissionResult(
-                command_name=method_name,
-                status=RuntimeCommandAdmissionStatus.ACCEPTED,
-            )
-        runtime.close.return_value = True
-        mgr: Any = AgentManager(main_window, study, runtime_lifecycle=runtime)
 
-        def accept_stop():
-            lease = mgr._assistant_turn_state.lease
-            return RuntimeCommandAdmissionResult(
-                command_name="stop_generation",
-                status=RuntimeCommandAdmissionStatus.ACCEPTED,
-                turn_id=lease.turn_id if lease is not None else None,
-                generation=lease.generation if lease is not None else None,
-            )
+def _submit(manager, text, turn_id, generation):
+    manager._assistant_runtime.submit.return_value = RuntimeCommandAdmissionResult(
+        "submit",
+        RuntimeCommandAdmissionStatus.ACCEPTED,
+        turn_id=turn_id,
+        generation=generation,
+    )
+    admission = manager.handle_user_input(text)
+    assert admission.correlation == AssistantTurnCorrelation(
+        turn_id=turn_id, generation=generation
+    )
+    return admission.correlation
 
-        runtime.stop_generation.side_effect = accept_stop
-        mgr.chat_controller.is_processing = False
-        yield mgr
+
+def _activity(manager, turn, phase):
+    manager.on_assistant_activity_changed(
+        AssistantTurnActivity(
+            phase,
+            turn_id=turn.turn_id,
+            generation=turn.generation,
+            command_name="create_epoch"
+            if phase is AssistantTurnActivityPhase.RUNNING_COMMAND
+            else "",
+        )
+    )
 
 
 def _training_states(run: TrainingRunIdentity, terminal: TrainingTerminalOutcome):
@@ -343,10 +305,10 @@ def _training_start_result(running, generation):
     )
 
 
-def _status_publication(state):
+def _status_publication(state, *, generation=4, revision=8):
     return ApplicationViewPublication(
-        generation=4,
-        revision=8,
+        generation=generation,
+        revision=revision,
         state=state,
         capabilities=build_capability_policy(state),
     )
@@ -402,7 +364,7 @@ class TestAgentManagerInit:
         sender_queries = []
         monkeypatch.setattr(agent_mgr, "sender", lambda: sender_queries.append(True))
         runtime = agent_mgr._assistant_runtime
-        controller = _FakeAgentController()
+        controller = _ControllerSignals()
         runtime.controller = controller
         runtime.initialized = True
         runtime.restart_in_progress = False
@@ -463,7 +425,7 @@ class TestAgentManagerInit:
         assert not producer.is_alive()
         assert not received
         if state in {"retired", "retired_destroyed"}:
-            runtime.controller = _FakeAgentController()
+            runtime.controller = _ControllerSignals()
         if state in {"destroyed", "retired_destroyed"}:
             sip.delete(controller)
         runtime.initialized = state != "cleanup_failed"
@@ -478,7 +440,7 @@ class TestAgentManagerInit:
     def test_live_controller_releases_destroyed_manager(self, qtbot):
         window = QMainWindow()
         qtbot.addWidget(window)
-        controller = _FakeAgentController()
+        controller = _ControllerSignals()
         manager = AgentManager(window, Study())
         manager._wire_assistant_controller(controller)
         manager_ref = ref(manager)
@@ -822,9 +784,10 @@ class TestAgentManagerMethods:
     def test_stale_chat_processing_projection_cannot_reject_admitted_turn(
         self,
         agent_mgr,
+        ready_panel,
     ):
-        agent_mgr.chat_panel = MagicMock()
-        agent_mgr.chat_controller.is_processing = True
+        ready_panel.input_field.setText("runtime-owned admission")
+        agent_mgr.chat_controller.set_processing(True)
 
         agent_mgr.handle_user_input("runtime-owned admission")
 
@@ -832,12 +795,10 @@ class TestAgentManagerMethods:
             "runtime-owned admission",
             generation=1,
         )
-        agent_mgr.chat_controller.add_user_message.assert_called_once_with(
-            "runtime-owned admission"
-        )
-        agent_mgr.chat_panel.accept_composer_submission.assert_called_once_with(
-            "runtime-owned admission"
-        )
+        assert agent_mgr.chat_controller.messages == [
+            {"role": "user", "content": "runtime-owned admission"}
+        ]
+        assert ready_panel.input_field.text() == ""
 
     def test_controller_wiring_fails_fast_when_core_signals_are_missing(
         self,
@@ -852,7 +813,7 @@ class TestAgentManagerMethods:
         self,
         agent_mgr,
     ):
-        incomplete_controller = MagicMock(spec=_FakeAgentController)
+        incomplete_controller = MagicMock(spec=_ControllerSignals)
         incomplete_controller.workflow_ui_handoff_requested = None
         with (
             patch(
@@ -920,11 +881,10 @@ class TestAgentManagerMethods:
             phase=phase,
             initialized=phase is AssistantRuntimePhase.READY,
         )
-        controller = ChatController()
+        controller = agent_mgr.chat_controller
         for index in range(499):
             controller.add_user_message(f"History row {index}")
         controller.add_agent_message("Keep this visible response.")
-        agent_mgr.chat_controller = controller
         agent_mgr.chat_panel = MagicMock()
         agent_mgr._assistant_runtime.submit.return_value = admission
         serialized_before = json.dumps(
@@ -1000,7 +960,6 @@ class TestAgentManagerMethods:
     def test_response_persists_verbatim_with_its_typed_kind(
         self, agent_mgr, text, kind, expected_kind
     ) -> None:
-        agent_mgr.chat_controller = ChatController()
         presentation = AssistantResponsePresentation(
             text=text, correlation=_admit_ui_turn(agent_mgr), kind=kind
         )
@@ -1012,7 +971,6 @@ class TestAgentManagerMethods:
     def test_invalid_typed_response_payload_is_not_rendered_or_reclassified(
         self, agent_mgr
     ) -> None:
-        agent_mgr.chat_controller = ChatController()
         _admit_ui_turn(agent_mgr)
         agent_mgr._handle_response_presentation(
             {"text": "Request: do not infer this payload"}
@@ -1046,16 +1004,13 @@ class TestAgentManagerMethods:
             )
         )
 
-        assert (
-            agent_mgr.chat_controller.add_agent_message.call_args.kwargs[
-                "presentation_kind"
-            ]
-            is ChatMessagePresentationKind.ATTENTION
-        )
+        (record,) = agent_mgr.chat_controller.get_typed_history()
+        assert record.presentation_kind is ChatMessagePresentationKind.ATTENTION
 
     def test_error_response_does_not_invent_retry_action(
         self,
         agent_mgr,
+        ready_panel,
     ) -> None:
         correlation = _admit_ui_turn(agent_mgr)
         presentation = AssistantResponsePresentation(
@@ -1064,11 +1019,13 @@ class TestAgentManagerMethods:
             kind=AssistantResponseKind.ERROR,
         )
 
+        panel = ready_panel
         agent_mgr._handle_response_presentation(presentation)
-
-        kwargs = agent_mgr.chat_controller.add_agent_message.call_args.kwargs
-        assert "actions" not in kwargs
-        assert "presentation_id" not in kwargs
+        (record,) = agent_mgr.chat_controller.get_typed_history()
+        assert record.presentation_kind is ChatMessagePresentationKind.ERROR
+        (bubble,) = panel.transcript_view.message_bubbles()
+        assert bubble.get_text() == presentation.text
+        assert not bubble.findChildren(QAbstractButton)
 
     @pytest.mark.parametrize(
         ("ambient_phase", "response_kind", "expected_kind"),
@@ -1092,20 +1049,8 @@ class TestAgentManagerMethods:
         response_kind,
         expected_kind,
     ) -> None:
-        agent_mgr.chat_panel = MagicMock()
         correlation = _admit_ui_turn(agent_mgr, turn_id=901)
-        agent_mgr.on_assistant_activity_changed(
-            AssistantTurnActivity(
-                ambient_phase,
-                command_name=(
-                    "create_epoch"
-                    if ambient_phase is AssistantTurnActivityPhase.RUNNING_COMMAND
-                    else ""
-                ),
-                turn_id=correlation.turn_id,
-                generation=correlation.generation,
-            )
-        )
+        _activity(agent_mgr, correlation, ambient_phase)
 
         agent_mgr._handle_response_presentation(
             AssistantResponsePresentation(
@@ -1115,12 +1060,8 @@ class TestAgentManagerMethods:
             )
         )
 
-        assert (
-            agent_mgr.chat_controller.add_agent_message.call_args.kwargs[
-                "presentation_kind"
-            ]
-            is expected_kind
-        )
+        (record,) = agent_mgr.chat_controller.get_typed_history()
+        assert record.presentation_kind is expected_kind
 
     def test_panel_navigation_defers_sub_view_until_materialization(self, agent_mgr):
         callbacks = []
@@ -1163,10 +1104,9 @@ class TestAgentManagerMethods:
         agent_mgr,
         existing_rows: int,
     ) -> None:
-        controller = ChatController()
+        controller = agent_mgr.chat_controller
         for index in range(existing_rows):
             controller.add_user_message(f"History row {index}")
-        agent_mgr.chat_controller = controller
         agent_mgr.chat_panel = MagicMock()
         agent_mgr._assistant_runtime.submit.reset_mock()
         original_ids = [row.message_id for row in controller.get_typed_history()]
@@ -1243,247 +1183,118 @@ class TestAgentManagerMethods:
             not in agent_mgr.chat_panel.show_notice.call_args_list
         )
 
-    def test_excess_presentation_fails_closed_without_mutating_product_history(
-        self,
-        agent_mgr,
-    ) -> None:
-        controller = ChatController()
-        agent_mgr.chat_controller = controller
-        agent_mgr.chat_panel = MagicMock()
-
-        admission = agent_mgr.handle_user_input("Inspect the current workflow.")
-        assert admission.correlation is not None
-        for text in ("Intermediate workflow result.", "Terminal workflow result."):
-            agent_mgr._handle_response_presentation(
-                AssistantResponsePresentation(
-                    correlation=admission.correlation,
-                    text=text,
-                )
-            )
-        history_after_contract = controller.get_history()
-
-        agent_mgr._handle_response_presentation(
-            AssistantResponsePresentation(
-                correlation=admission.correlation,
-                text="Unexpected third presentation.",
-            )
-        )
-        agent_mgr._on_assistant_turn_finished(
-            AssistantTurnTerminal(correlation=admission.correlation)
-        )
-
-        assert controller.get_history() == history_after_contract
-        assert agent_mgr._assistant_turn_state.lease is None
-
     @pytest.mark.parametrize(
-        "outcome",
-        ("delivery_error", "delivery_rejected", "delivery_timeout"),
+        "diagnostic,outcome",
+        [
+            (True, None),
+            (False, None),
+            (False, "delivery_error"),
+            (False, "delivery_rejected"),
+            (False, "delivery_timeout"),
+        ],
     )
-    def test_delivery_terminal_overflow_never_escapes_or_adds_a_third_row(
-        self,
-        agent_mgr,
-        outcome: str,
-    ) -> None:
-        controller = ChatController()
-        agent_mgr.chat_controller = controller
-        agent_mgr.chat_panel = MagicMock()
-        admission = agent_mgr.handle_user_input("Inspect the current workflow.")
-        assert admission.correlation is not None
-        for text in ("Intermediate workflow result.", "Terminal workflow result."):
-            agent_mgr._handle_response_presentation(
-                AssistantResponsePresentation(
-                    correlation=admission.correlation,
-                    text=text,
-                )
-            )
-
-        agent_mgr._on_assistant_turn_finished(
-            AssistantTurnTerminal(
-                correlation=admission.correlation,
-                outcome=outcome,
-            )
-        )
-
-        assert [record.content for record in controller.get_typed_history()] == [
-            "Inspect the current workflow.",
-            "Intermediate workflow result.",
-            "Terminal workflow result.",
-        ]
-        assert agent_mgr._assistant_turn_state.lease is None
-
-    def test_debug_admission_establishes_the_same_two_row_presentation_budget(
-        self,
-        agent_mgr,
-    ) -> None:
-        controller = ChatController()
-        agent_mgr.chat_controller = controller
-        agent_mgr.chat_panel = MagicMock()
-
-        agent_mgr._handle_debug_tool_requested("list_files", {})
-
+    def test_admitted_turn_cannot_append_a_third_presentation(
+        self, agent_mgr, ready_panel, diagnostic, outcome
+    ):
+        panel = ready_panel
+        controller = agent_mgr.chat_controller
+        prompt = "Inspect the current workflow."
+        if diagnostic:
+            agent_mgr._handle_debug_tool_requested("list_files", {})
+        else:
+            assert agent_mgr.handle_user_input(prompt).accepted
         correlation = agent_mgr._assistant_turn_state.lease
         assert correlation is not None
-        for text in (
-            "First diagnostic result.",
-            "Second diagnostic result.",
-            "Unexpected third diagnostic result.",
-        ):
+        replies = ["Intermediate workflow result.", "Terminal workflow result."]
+        for text in replies:
+            agent_mgr._handle_response_presentation(
+                AssistantResponsePresentation(correlation=correlation, text=text)
+            )
+        expected = replies if diagnostic else [prompt, *replies]
+        committed = controller.get_typed_history()
+        assert [row.content for row in committed] == expected
+        if outcome is None:
             agent_mgr._handle_response_presentation(
                 AssistantResponsePresentation(
-                    correlation=correlation,
-                    text=text,
+                    correlation=correlation, text="Unexpected third presentation."
                 )
             )
-        agent_mgr._on_assistant_turn_finished(
-            AssistantTurnTerminal(correlation=correlation)
-        )
+            terminal = AssistantTurnTerminal(correlation=correlation)
+        else:
+            terminal = AssistantTurnTerminal(correlation=correlation, outcome=outcome)
+        agent_mgr._on_assistant_turn_finished(terminal)
+        assert controller.get_typed_history() == committed
+        assert [
+            bubble.get_text() for bubble in panel.transcript_view.message_bubbles()
+        ] == expected
+        assert agent_mgr._assistant_turn_state.lease is None
 
-        assert [record.content for record in controller.get_typed_history()] == [
-            "First diagnostic result.",
-            "Second diagnostic result.",
-        ]
-
-    def test_stop_generation(self, agent_mgr):
-        agent_mgr.chat_panel = MagicMock()
-        _admit_ui_turn(agent_mgr)
+    def test_double_stop_is_idempotent_at_manager_boundary(
+        self, agent_mgr, ready_panel
+    ):
+        _admit_ui_turn(agent_mgr, turn_id=72)
+        processing = QSignalSpy(agent_mgr.chat_controller.processing_state_changed)
         agent_mgr.stop_generation()
-        agent_mgr._assistant_runtime.stop_generation.assert_called_once()
-        agent_mgr.chat_controller.set_processing.assert_not_called()
-        presentation = agent_mgr.chat_panel.set_turn_activity.call_args.args[0]
-        assert presentation.phase is ChatTurnPresentationPhase.STOPPING
-        assert presentation.cancelability is ChatTurnCancelability.STOPPING
-
-    def test_stop_latch_ignores_late_activity_until_matching_terminal(
-        self,
-        agent_mgr,
-    ) -> None:
-        agent_mgr.chat_panel = MagicMock()
-        agent_mgr._assistant_runtime.submit.return_value = (
-            RuntimeCommandAdmissionResult(
-                command_name="submit",
-                status=RuntimeCommandAdmissionStatus.ACCEPTED,
-                turn_id=41,
-                generation=1,
-            )
-        )
-        agent_mgr.handle_user_input("inspect the current workflow")
-        agent_mgr.on_assistant_activity_changed(
-            AssistantTurnActivity(
-                AssistantTurnActivityPhase.THINKING,
-                turn_id=41,
-                generation=1,
-            )
-        )
-
         agent_mgr.stop_generation()
-        stopping = agent_mgr.chat_panel.set_turn_activity.call_args.args[0]
+        agent_mgr._assistant_runtime.stop_generation.assert_called_once_with()
+        assert len(processing) == 0
+        assert agent_mgr._assistant_turn_state.phase is AssistantUiTurnPhase.STOPPING
+        assert (
+            ready_panel._turn_presentation.phase is ChatTurnPresentationPhase.STOPPING
+        )
+        assert (
+            ready_panel._turn_presentation.cancelability
+            is ChatTurnCancelability.STOPPING
+        )
+
+    @pytest.mark.parametrize(
+        "finish_first", [True, False], ids=["after-terminal", "superseded"]
+    )
+    def test_stop_latch_matches_turn_and_generation(
+        self, agent_mgr, ready_panel, finish_first
+    ):
+        first = _submit(agent_mgr, "inspect the current workflow", 41, 1)
+        if finish_first:
+            _activity(agent_mgr, first, AssistantTurnActivityPhase.THINKING)
+        agent_mgr.stop_generation()
+        stopping = ready_panel._turn_presentation
         assert stopping.phase is ChatTurnPresentationPhase.STOPPING
-
+        assert stopping.cancelability is ChatTurnCancelability.STOPPING
+        assert not ready_panel.send_btn.isEnabled()
         for phase in (
             AssistantTurnActivityPhase.THINKING,
             AssistantTurnActivityPhase.RUNNING_COMMAND,
         ):
-            agent_mgr.on_assistant_activity_changed(
-                AssistantTurnActivity(
-                    phase,
-                    turn_id=41,
-                    generation=1,
-                    command_name=(
-                        "create_epoch" if phase.name == "RUNNING_COMMAND" else ""
-                    ),
-                )
-            )
-            still_stopping = agent_mgr.chat_panel.set_turn_activity.call_args.args[0]
-            assert still_stopping.phase is ChatTurnPresentationPhase.STOPPING
-            assert still_stopping.cancelability is ChatTurnCancelability.STOPPING
-
+            _activity(agent_mgr, first, phase)
+            assert ready_panel._turn_presentation == stopping
         agent_mgr._on_assistant_turn_finished(
-            AssistantTurnTerminal(
-                correlation=AssistantTurnCorrelation(generation=1, turn_id=40)
-            )
+            AssistantTurnTerminal(correlation=replace(first, turn_id=40))
         )
-        still_stopping = agent_mgr.chat_panel.set_turn_activity.call_args.args[0]
-        assert still_stopping.phase is ChatTurnPresentationPhase.STOPPING
-
-        agent_mgr._on_assistant_turn_finished(
-            AssistantTurnTerminal(
-                correlation=AssistantTurnCorrelation(generation=1, turn_id=41),
-                outcome="cancelled",
+        assert ready_panel._turn_presentation == stopping
+        if finish_first:
+            agent_mgr._on_assistant_turn_finished(
+                AssistantTurnTerminal(correlation=first, outcome="cancelled")
             )
-        )
-        terminal = agent_mgr.chat_panel.set_turn_activity.call_args.args[0]
-        assert terminal.phase is ChatTurnPresentationPhase.IDLE
-
-        agent_mgr._assistant_runtime.submit.return_value = (
-            RuntimeCommandAdmissionResult(
-                command_name="submit",
-                status=RuntimeCommandAdmissionStatus.ACCEPTED,
-                turn_id=42,
-                generation=2,
+            assert (
+                ready_panel._turn_presentation.phase is ChatTurnPresentationPhase.IDLE
             )
+            assert not agent_mgr.chat_controller.is_processing
+        current = _submit(agent_mgr, "replacement turn", 42, 2)
+        _activity(agent_mgr, current, AssistantTurnActivityPhase.THINKING)
+        _activity(agent_mgr, first, AssistantTurnActivityPhase.RUNNING_COMMAND)
+        assert ready_panel._turn_presentation.phase is ChatTurnPresentationPhase.WORKING
+        assert (
+            ready_panel._turn_presentation.cancelability
+            is ChatTurnCancelability.CANCELLABLE
         )
-        agent_mgr.handle_user_input("start a legitimate new turn")
-        agent_mgr.on_assistant_activity_changed(
-            AssistantTurnActivity(
-                AssistantTurnActivityPhase.THINKING,
-                turn_id=42,
-                generation=2,
-            )
-        )
-        new_turn = agent_mgr.chat_panel.set_turn_activity.call_args.args[0]
-        assert new_turn.phase is ChatTurnPresentationPhase.WORKING
-        assert new_turn.cancelability is ChatTurnCancelability.CANCELLABLE
-
-    def test_new_admitted_generation_supersedes_an_older_stop_latch(
-        self,
-        agent_mgr,
-    ) -> None:
-        agent_mgr.chat_panel = MagicMock()
-        agent_mgr._assistant_runtime.submit.return_value = (
-            RuntimeCommandAdmissionResult(
-                command_name="submit",
-                status=RuntimeCommandAdmissionStatus.ACCEPTED,
-                turn_id=60,
-                generation=1,
-            )
-        )
-        agent_mgr.handle_user_input("first turn")
-        agent_mgr.stop_generation()
-
-        agent_mgr._assistant_runtime.submit.return_value = (
-            RuntimeCommandAdmissionResult(
-                command_name="submit",
-                status=RuntimeCommandAdmissionStatus.ACCEPTED,
-                turn_id=61,
-                generation=2,
-            )
-        )
-        agent_mgr.handle_user_input("replacement turn")
-        agent_mgr.on_assistant_activity_changed(
-            AssistantTurnActivity(
-                AssistantTurnActivityPhase.THINKING,
-                turn_id=61,
-                generation=2,
-            )
-        )
-        agent_mgr.on_assistant_activity_changed(
-            AssistantTurnActivity(
-                AssistantTurnActivityPhase.RUNNING_COMMAND,
-                command_name="create_epoch",
-                turn_id=60,
-                generation=1,
-            )
-        )
-
-        presentation = agent_mgr.chat_panel.set_turn_activity.call_args.args[0]
-        assert presentation.phase is ChatTurnPresentationPhase.WORKING
-        assert presentation.cancelability is ChatTurnCancelability.CANCELLABLE
+        assert ready_panel.send_btn.isEnabled()
+        assert agent_mgr.chat_controller.is_processing
 
     def test_rejected_provisional_activity_cannot_clear_existing_stop(
         self,
         agent_mgr,
+        ready_panel,
     ) -> None:
-        agent_mgr.chat_panel = MagicMock()
         active = _admit_ui_turn(agent_mgr, turn_id=70)
         agent_mgr.stop_generation()
 
@@ -1506,7 +1317,7 @@ class TestAgentManagerMethods:
 
         assert agent_mgr._assistant_turn_state.phase is AssistantUiTurnPhase.STOPPING
         assert agent_mgr._assistant_turn_state.lease == active
-        visible = agent_mgr.chat_panel.set_turn_activity.call_args.args[0]
+        visible = ready_panel._turn_presentation
         assert visible.phase is ChatTurnPresentationPhase.STOPPING
 
     @pytest.mark.parametrize("diagnostic", [False, True])
@@ -1529,7 +1340,7 @@ class TestAgentManagerMethods:
             agent_mgr._assistant_runtime.submit.return_value = reply
             assert not agent_mgr.handle_user_input("hello").accepted
             agent_mgr.chat_panel.reject_composer_submission.assert_called_once()
-        agent_mgr.chat_controller.add_user_message.assert_not_called()
+        assert agent_mgr.chat_controller.get_typed_history() == ()
         assert agent_mgr._assistant_turn_state.lease is None
         assert agent_mgr._assistant_turn_state.submission is None
 
@@ -1556,27 +1367,17 @@ class TestAgentManagerMethods:
 
         assert agent_mgr._assistant_turn_state.submission == newer_submission
         assert agent_mgr._assistant_turn_state.lease is None
-        agent_mgr.chat_controller.add_user_message.assert_not_called()
+        assert agent_mgr.chat_controller.get_typed_history() == ()
         agent_mgr.chat_panel.reject_composer_submission.assert_called_once_with(
             "stale accepted admission",
             "The assistant could not correlate this request. Try again.",
         )
 
-    def test_double_stop_is_idempotent_at_manager_boundary(self, agent_mgr) -> None:
-        agent_mgr.chat_panel = MagicMock()
-        _admit_ui_turn(agent_mgr, turn_id=72)
-
-        agent_mgr.stop_generation()
-        agent_mgr.stop_generation()
-
-        agent_mgr._assistant_runtime.stop_generation.assert_called_once_with()
-        assert agent_mgr._assistant_turn_state.phase is AssistantUiTurnPhase.STOPPING
-
     def test_synchronous_stopping_activity_completes_stop_admission_once(
         self,
         agent_mgr,
+        ready_panel,
     ) -> None:
-        agent_mgr.chat_panel = MagicMock()
         correlation = _admit_ui_turn(agent_mgr, turn_id=75)
         agent_mgr._workflow_ui_handoff_host.abandon_active = MagicMock()
 
@@ -1603,7 +1404,7 @@ class TestAgentManagerMethods:
 
         assert agent_mgr._assistant_turn_state.phase is AssistantUiTurnPhase.STOPPING
         agent_mgr._workflow_ui_handoff_host.abandon_active.assert_called_once_with()
-        visible = agent_mgr.chat_panel.set_turn_activity.call_args.args[0]
+        visible = ready_panel._turn_presentation
         assert visible.phase is ChatTurnPresentationPhase.STOPPING
 
     def test_late_response_cannot_render_into_reused_runtime_turn_id(
@@ -1627,14 +1428,14 @@ class TestAgentManagerMethods:
             )
         )
 
-        agent_mgr.chat_controller.add_agent_message.assert_not_called()
+        assert agent_mgr.chat_controller.get_typed_history() == ()
         assert agent_mgr._assistant_turn_state.lease == second
 
     def test_stop_does_not_claim_to_cancel_an_active_application_command(
         self,
         agent_mgr,
+        ready_panel,
     ):
-        agent_mgr.chat_panel = MagicMock()
         agent_mgr._workflow_ui_handoff_host.abandon_active = MagicMock()
         agent_mgr._on_application_command_started()
 
@@ -1642,7 +1443,7 @@ class TestAgentManagerMethods:
 
         agent_mgr._assistant_runtime.stop_generation.assert_not_called()
         agent_mgr._workflow_ui_handoff_host.abandon_active.assert_not_called()
-        agent_mgr.chat_panel.show_notice.assert_called_once_with(
+        assert ready_panel.notice_label.text() == (
             "This action has already started and cannot be stopped safely. "
             "Wait for it to finish."
         )
@@ -1679,61 +1480,56 @@ class TestAgentManagerMethods:
             ),
         ),
     )
+    @pytest.mark.parametrize("terminal_first", [True, False])
     def test_agent_started_training_reports_each_current_terminal_once_after_turn(
         self,
         agent_mgr,
+        ready_panel,
+        terminal_first,
         outcome: TrainingOutcomeState,
         message: str,
         presentation_kind: ChatMessagePresentationKind,
     ) -> None:
-        agent_mgr.chat_panel = MagicMock()
         correlation = _admit_ui_turn(agent_mgr, turn_id=32)
         run = TrainingRunIdentity(trainer_id="trainer-1", run_id=2)
         running, terminal = _training_states(
             run, TrainingTerminalOutcome(state=outcome, run=run)
         )
-        agent_mgr._on_application_command_completed(_training_start_result(running, 8))
-        publication = ApplicationViewPublication(
-            generation=9,
-            revision=90,
-            state=terminal,
-            capabilities=build_capability_policy(terminal),
-        )
-
-        assert (
-            agent_mgr._application_publication_coordinator.deliver(publication) is True
-        )
+        result = _training_start_result(running, 8)
+        publication = _status_publication(terminal, generation=9, revision=90)
         coordinator_state = agent_mgr._application_publication_coordinator
+        if terminal_first:
+            agent_mgr.application_service.get_view_publication = MagicMock(
+                return_value=publication
+            )
+            assert coordinator_state.deliver(publication) is True
+            assert agent_mgr.chat_controller.get_typed_history() == ()
+            agent_mgr._on_application_command_completed(result)
+        else:
+            agent_mgr._on_application_command_completed(result)
+            assert coordinator_state.deliver(publication) is True
         assert coordinator_state._training_watch is None
         assert coordinator_state._pending_training_terminal is not None
-        agent_mgr.chat_controller.add_agent_message.assert_not_called()
+        assert agent_mgr.chat_controller.get_typed_history() == ()
         agent_mgr._on_assistant_turn_finished(
             AssistantTurnTerminal(correlation=correlation)
         )
 
-        terminal_call = agent_mgr.chat_controller.add_agent_message.call_args
-        assert terminal_call.args == (message,)
-        assert terminal_call.kwargs["presentation_kind"] is presentation_kind
-        assert "presentation_id" not in terminal_call.kwargs
-        assert "actions" not in terminal_call.kwargs
+        (record,) = agent_mgr.chat_controller.get_typed_history()
+        assert record.content == message
+        assert record.presentation_kind is presentation_kind
 
         newer = replace(publication, generation=10, revision=91)
         assert coordinator_state.deliver(newer) is True
-        assert agent_mgr.chat_controller.add_agent_message.call_count == 1
+        assert agent_mgr.chat_controller.get_typed_history() == (record,)
 
     @pytest.mark.parametrize(
         "outcome",
         (TrainingOutcomeState.FAILED, TrainingOutcomeState.CANCELLED),
     )
     @pytest.mark.parametrize(
-        ("published_run", "identity_case"),
-        (
-            (None, "missing"),
-            (
-                TrainingRunIdentity(trainer_id="trainer-1", run_id=3),
-                "stale",
-            ),
-        ),
+        "published_run",
+        [None, TrainingRunIdentity(trainer_id="trainer-1", run_id=3)],
         ids=("missing-identity", "stale-identity"),
     )
     def test_agent_started_training_rejects_non_success_terminal_without_current_identity(
@@ -1741,9 +1537,8 @@ class TestAgentManagerMethods:
         agent_mgr,
         outcome: TrainingOutcomeState,
         published_run: TrainingRunIdentity | None,
-        identity_case: str,
+        ready_panel,
     ) -> None:
-        agent_mgr.chat_panel = MagicMock()
         correlation = _admit_ui_turn(agent_mgr, turn_id=35)
         current_run = TrainingRunIdentity(trainer_id="trainer-1", run_id=4)
         running, terminal = _training_states(
@@ -1752,64 +1547,15 @@ class TestAgentManagerMethods:
         agent_mgr._on_application_command_completed(_training_start_result(running, 9))
         watch_before = agent_mgr._application_publication_coordinator._training_watch
         assert watch_before is not None
-        publication = ApplicationViewPublication(
-            generation=10,
-            revision=100,
-            state=terminal,
-            capabilities=build_capability_policy(terminal),
-        )
-
-        assert (
-            agent_mgr._application_publication_coordinator.deliver(publication) is True
-        )
-
+        publication = _status_publication(terminal, generation=10, revision=100)
         coordinator_state = agent_mgr._application_publication_coordinator
-        assert coordinator_state._training_watch == watch_before, identity_case
-        assert coordinator_state._pending_training_terminal is None, identity_case
+        assert coordinator_state.deliver(publication) is True
+        assert coordinator_state._training_watch == watch_before
+        assert coordinator_state._pending_training_terminal is None
         agent_mgr._on_assistant_turn_finished(
             AssistantTurnTerminal(correlation=correlation)
         )
-        agent_mgr.chat_controller.add_agent_message.assert_not_called()
-
-    def test_fast_training_terminal_is_reconciled_after_command_result(
-        self,
-        agent_mgr,
-    ) -> None:
-        agent_mgr.chat_panel = MagicMock()
-        correlation = _admit_ui_turn(agent_mgr, turn_id=33)
-        run = TrainingRunIdentity(trainer_id="trainer-fast", run_id=1)
-        running, completed = _training_states(
-            run, TrainingTerminalOutcome(state=TrainingOutcomeState.COMPLETED, run=run)
-        )
-        terminal_publication = ApplicationViewPublication(
-            generation=10,
-            revision=100,
-            state=completed,
-            capabilities=build_capability_policy(completed),
-        )
-        agent_mgr.application_service.get_view_publication = MagicMock(
-            return_value=terminal_publication
-        )
-
-        assert (
-            agent_mgr._application_publication_coordinator.deliver(terminal_publication)
-            is True
-        )
-        agent_mgr._on_application_command_completed(_training_start_result(running, 9))
-
-        coordinator_state = agent_mgr._application_publication_coordinator
-        assert coordinator_state._training_watch is None
-        assert coordinator_state._pending_training_terminal is not None
-        agent_mgr.chat_controller.add_agent_message.assert_not_called()
-
-        agent_mgr._on_assistant_turn_finished(
-            AssistantTurnTerminal(correlation=correlation)
-        )
-
-        assert agent_mgr.chat_controller.add_agent_message.call_count == 1
-        assert agent_mgr.chat_controller.add_agent_message.call_args.args == (
-            "Training completed. Results are ready in Evaluation.",
-        )
+        assert agent_mgr.chat_controller.get_typed_history() == ()
 
     def test_training_watch_requires_typed_handoff_identity(
         self,
@@ -1843,23 +1589,25 @@ class TestAgentManagerMethods:
             correlation=AssistantTurnCorrelation(generation=4, turn_id=8),
             kind=AssistantResponseKind.TOOL_RESULT,
         )
-        agent_mgr.chat_controller.add_agent_message.side_effect = [
-            ValueError("Chat history is full."),
-            None,
-        ]
-        agent_mgr.chat_controller.prepare_for_turn.return_value = [object()]
-
-        assert agent_mgr._try_render_visible_assistant_response(
-            presentation,
-            recover_capacity=True,
-        )
-
-        assert agent_mgr.chat_controller.add_agent_message.call_count == 2
-        agent_mgr.chat_controller.prepare_for_turn.assert_called_once_with()
+        controller = agent_mgr.chat_controller
+        for index in range(500):
+            controller.add_user_message(f"History row {index}")
+        retained = controller.get_typed_history()[-CHAT_HISTORY_LIVE_WINDOW_ROWS:]
+        prunes = QSignalSpy(controller.history_replaced)
+        with patch.object(
+            controller, "add_agent_message", wraps=controller.add_agent_message
+        ) as append:
+            assert agent_mgr._try_render_visible_assistant_response(
+                presentation, recover_capacity=True
+            )
+        assert append.call_count == 2
+        assert len(prunes) == 1
+        history = controller.get_typed_history()
+        assert history[:-1] == retained
+        assert history[-1].content == presentation.text
         assert (
             call(
-                "Older messages were removed from this view to keep the conversation "
-                "responsive."
+                "Older messages were removed from this view to keep the conversation responsive."
             )
             in agent_mgr.chat_panel.show_notice.call_args_list
         )
@@ -1867,34 +1615,16 @@ class TestAgentManagerMethods:
     def test_training_terminal_notice_retries_until_real_transcript_commit(
         self,
         qtbot,
+        product_manager,
         monkeypatch,
     ) -> None:
-        manager, _controller = _make_real_manager_with_fake_controller(qtbot)
+        manager = product_manager
         manager.handle_user_input("Start training.")
         correlation = manager._assistant_turn_state.lease
         assert correlation is not None
         run = TrainingRunIdentity(trainer_id="assistant-trainer", run_id=1)
-        running = replace(
-            ApplicationStateSnapshot.empty(),
-            training=TrainingStateSnapshot(
-                has_trainer=True,
-                is_running=True,
-                terminal_outcome=TrainingTerminalOutcome(
-                    state=TrainingOutcomeState.RUNNING,
-                    run=run,
-                ),
-            ),
-        )
-        completed = replace(
-            running,
-            training=replace(
-                running.training,
-                is_running=False,
-                terminal_outcome=TrainingTerminalOutcome(
-                    state=TrainingOutcomeState.COMPLETED,
-                    run=run,
-                ),
-            ),
+        running, completed = _training_states(
+            run, TrainingTerminalOutcome(state=TrainingOutcomeState.COMPLETED, run=run)
         )
         message = "Training completed. Results are ready in Evaluation."
         append = manager.chat_controller.add_agent_message
@@ -1912,16 +1642,7 @@ class TestAgentManagerMethods:
             "add_agent_message",
             append_after_one_failure,
         )
-        manager._on_application_command_completed(
-            ToolCommandResult(
-                ok=True,
-                tool_name="start_training",
-                command_name="train",
-                message="Training started.",
-                state=running.to_dict(),
-                diagnostics={"training_handoff_generation": 7},
-            ),
-        )
+        manager._on_application_command_completed(_training_start_result(running, 7))
         publication = ApplicationViewPublication(
             generation=8,
             revision=80,
@@ -1929,78 +1650,54 @@ class TestAgentManagerMethods:
             capabilities=build_capability_policy(completed),
         )
         coordinator = manager._application_publication_coordinator
-        try:
-            assert manager._application_publication_coordinator.deliver(publication)
-            assert attempts == []
-            assert coordinator._pending_training_terminal is not None
-            # The queued turn terminal permits rendering; the first append fails.
-            qtbot.waitUntil(lambda: len(attempts) == 1, timeout=1000)
-            assert coordinator._pending_training_terminal is not None
-            assert not any(
+        assert manager._application_publication_coordinator.deliver(publication)
+        assert attempts == []
+        assert coordinator._pending_training_terminal is not None
+        # The queued turn terminal permits rendering; the first append fails.
+        qtbot.waitUntil(lambda: len(attempts) == 1, timeout=1000)
+        assert coordinator._pending_training_terminal is not None
+        assert not any(
+            record["content"] == message for record in manager.chat_controller.messages
+        )
+        # Only the real retry timer, not a second test call, completes delivery.
+        qtbot.waitUntil(
+            lambda: coordinator._pending_training_terminal is None,
+            timeout=2000,
+        )
+        assert attempts == [message, message]
+        assert (
+            sum(
                 record["content"] == message
                 for record in manager.chat_controller.messages
             )
-            # Only the real retry timer, not a second test call, completes delivery.
-            qtbot.waitUntil(
-                lambda: coordinator._pending_training_terminal is None,
-                timeout=2000,
-            )
-            assert attempts == [message, message]
-            assert (
-                sum(
-                    record["content"] == message
-                    for record in manager.chat_controller.messages
-                )
-                == 1
-            )
-            assert manager._application_publication_coordinator.deliver(
-                replace(publication, revision=81)
-            )
-            qtbot.wait(600)
-            assert attempts == [message, message]
-        finally:
-            assert manager.close()
+            == 1
+        )
+        assert manager._application_publication_coordinator.deliver(
+            replace(publication, revision=81)
+        )
+        qtbot.wait(600)
+        assert attempts == [message, message]
 
     def test_manual_training_terminal_does_not_create_assistant_transcript_claim(
         self,
         agent_mgr,
+        ready_panel,
     ) -> None:
-        agent_mgr.chat_panel = MagicMock()
         run = TrainingRunIdentity(trainer_id="manual-trainer", run_id=1)
-        state = replace(
-            ApplicationStateSnapshot.empty(),
-            pipeline_stage="trained",
-            training=TrainingStateSnapshot(
-                has_trainer=True,
-                finished_run_count=1,
-                terminal_outcome=TrainingTerminalOutcome(
-                    state=TrainingOutcomeState.COMPLETED,
-                    run=run,
-                ),
-            ),
-            active_training=ActiveTrainingSnapshot(
-                has_trainer=True,
-                finished_run_count=1,
-            ),
+        _, state = _training_states(
+            run, TrainingTerminalOutcome(state=TrainingOutcomeState.COMPLETED, run=run)
         )
-        publication = ApplicationViewPublication(
-            generation=10,
-            revision=100,
-            state=state,
-            capabilities=build_capability_policy(state),
-        )
-
+        publication = _status_publication(state, generation=10, revision=100)
         assert (
             agent_mgr._application_publication_coordinator.deliver(publication) is True
         )
-
-        agent_mgr.chat_controller.add_agent_message.assert_not_called()
+        assert agent_mgr.chat_controller.get_typed_history() == ()
 
     def test_new_chat_does_not_clear_transcript_when_runtime_turn_is_busy(
         self,
         agent_mgr,
+        ready_panel,
     ):
-        agent_mgr.chat_panel = MagicMock()
         agent_mgr._assistant_runtime.reset_conversation.return_value = (
             RuntimeCommandAdmissionResult(
                 command_name="reset",
@@ -2009,10 +1706,12 @@ class TestAgentManagerMethods:
             )
         )
 
+        row = agent_mgr.chat_controller.add_user_message("Keep this request.")
+        replaced = QSignalSpy(agent_mgr.chat_controller.history_replaced)
         agent_mgr.start_new_conversation()
-
-        agent_mgr.chat_controller.clear_conversation.assert_not_called()
-        agent_mgr.chat_panel.show_notice.assert_called_once_with(
+        assert len(replaced) == 0
+        assert agent_mgr.chat_controller.get_typed_history() == (row,)
+        assert ready_panel.notice_label.text() == (
             "The assistant is still processing the previous request."
         )
 
@@ -2043,58 +1742,53 @@ class TestAgentManagerMethods:
         assert after.state == before.state
         runtime.reset_conversation.assert_called_once_with()
 
-    def test_start_new_conversation_restores_runtime_setup_blocker(self, agent_mgr):
-        agent_mgr.chat_panel = MagicMock()
+    @pytest.mark.parametrize(
+        "error",
+        [
+            "Local model is missing",
+            "Traceback (most recent call last): File /private/runtime.py RuntimeError: secret-token-123",
+        ],
+    )
+    def test_new_conversation_restores_only_a_safe_setup_blocker(
+        self, agent_mgr, ready_panel, error
+    ):
         agent_mgr._assistant_runtime.current = AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.FAILED,
-            initialized=False,
-            error="Local model is missing",
+            phase=AssistantRuntimePhase.FAILED, initialized=False, error=error
         )
-        agent_mgr.chat_controller.add_agent_message.reset_mock()
+        ready_panel.set_runtime_state("idle")
+        ready_panel.runtime_state_detail.clear()
 
         agent_mgr.start_new_conversation()
 
-        agent_mgr.chat_panel.show_runtime_notice.assert_called_once()
-        visible = agent_mgr.chat_panel.show_runtime_notice.call_args.args[0]
+        assert ready_panel.runtime_state_detail.isVisibleTo(ready_panel)
+        visible = ready_panel.runtime_state_detail.text()
         assert "Assistant unavailable" in visible
         assert "settings" in visible
-
-    def test_new_conversation_never_replays_raw_runtime_failure(self, agent_mgr):
-        agent_mgr.chat_panel = MagicMock()
-        raw = (
-            "Traceback (most recent call last): File /private/runtime.py "
-            "RuntimeError: secret-token-123"
-        )
-        agent_mgr._assistant_runtime.current = AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.FAILED,
-            initialized=False,
-            error=raw,
-        )
-        agent_mgr.chat_controller.add_agent_message.reset_mock()
-
-        agent_mgr.start_new_conversation()
-
-        visible = agent_mgr.chat_panel.show_runtime_notice.call_args.args[0]
-        assert "Assistant unavailable" in visible
         assert "Traceback" not in visible
         assert "RuntimeError" not in visible
         assert "/private/runtime.py" not in visible
         assert "secret-token-123" not in visible
 
-    def test_failed_runtime_snapshot_is_sanitized_before_status_render(self, agent_mgr):
-        agent_mgr.chat_panel = MagicMock()
+    def test_failed_runtime_snapshot_is_sanitized_before_status_render(
+        self, agent_mgr, ready_panel
+    ):
         raw = "ValueError: secret-token-123 at /private/cache/model.bin"
 
-        agent_mgr._render_assistant_runtime(
-            AssistantRuntimeSnapshot(
-                phase=AssistantRuntimePhase.FAILED,
-                initialized=False,
-                error=raw,
-            )
+        snapshot = AssistantRuntimeSnapshot(
+            phase=AssistantRuntimePhase.FAILED,
+            initialized=False,
+            error=raw,
         )
+        with patch.object(
+            ready_panel, "set_runtime_state", wraps=ready_panel.set_runtime_state
+        ) as render:
+            agent_mgr._render_assistant_runtime(snapshot)
 
-        phase, visible = agent_mgr.chat_panel.set_runtime_state.call_args.args
+        phase, visible = render.call_args.args
         assert phase == "failed"
+        assert ready_panel.runtime_state_detail.text() == visible
+        assert ready_panel.retry_runtime_btn.isVisibleTo(ready_panel)
+        assert not ready_panel.input_field.isEnabled()
         assert visible
         assert "ValueError" not in visible
         assert "secret-token-123" not in visible
@@ -2136,11 +1830,11 @@ class TestAgentManagerMethods:
     def test_typed_activity_controls_workflow_ui(
         self,
         agent_mgr,
+        ready_panel,
         activity,
         expected_phase,
         expected_cancelability,
     ):
-        agent_mgr.chat_panel = MagicMock()
         correlation = _admit_ui_turn(agent_mgr)
         activity = replace(
             activity,
@@ -2150,7 +1844,7 @@ class TestAgentManagerMethods:
 
         agent_mgr.on_assistant_activity_changed(activity)
 
-        presentation = agent_mgr.chat_panel.set_turn_activity.call_args.args[0]
+        presentation = ready_panel._turn_presentation
         assert presentation.phase is expected_phase
         assert presentation.cancelability is expected_cancelability
         assert presentation.primary_status
@@ -2309,139 +2003,79 @@ class TestAgentManagerMethods:
             "Assistant runtime closed before the dialog returned."
         )
 
-    def test_rejected_confirmation_resolution_is_visible_to_the_user(
-        self,
-        agent_mgr,
+    @pytest.mark.parametrize(
+        "approve", [True, False], ids=["approved", "cancel-rejected"]
+    )
+    def test_only_the_active_confirmation_card_dispatches_its_exact_decision(
+        self, agent_mgr, ready_panel, approve
     ):
-        agent_mgr.chat_panel = MagicMock()
         correlation = _admit_ui_turn(agent_mgr)
-        request = AgentConfirmationRequest.for_action(
-            command_name="reset_preprocess",
-            params={},
-            action_label="Clear dataset",
-            description="Clear the current dataset.",
-            destructive=True,
-            publication_generation=1,
-        )
-        agent_mgr.on_assistant_activity_changed(
-            AssistantTurnActivity(
-                AssistantTurnActivityPhase.WAITING_FOR_DECISION,
-                command_name=request.command_name,
-                request_id=request.request_id,
-                turn_id=correlation.turn_id,
-                generation=correlation.generation,
-                decision_owner=AssistantDecisionOwner.CONFIRMATION_CARD,
+        runtime = agent_mgr._assistant_runtime
+        rejection = "Assistant runtime closed before confirmation returned."
+        if approve:
+            request = AgentConfirmationRequest.for_action(
+                command_name="start_training",
+                params={"learning_rate": 0.001},
+                action_label="Start training",
+                description="Start the configured training run.",
+                destructive=False,
+                publication_generation=4,
             )
-        )
-        agent_mgr.chat_panel.show_notice.reset_mock()
-        agent_mgr._assistant_runtime.confirm.return_value = (
-            RuntimeCommandAdmissionResult(
-                command_name="confirm",
-                status=RuntimeCommandAdmissionStatus.REJECTED,
-                message="Assistant runtime closed before confirmation returned.",
+        else:
+            request = AgentConfirmationRequest.for_action(
+                command_name="reset_preprocess",
+                params={},
+                action_label="Clear dataset",
+                description="Clear the current dataset.",
+                destructive=True,
+                publication_generation=1,
             )
-        )
-
-        agent_mgr._show_action_confirmation(request)
-
-        agent_mgr.chat_panel.show_confirmation_request.assert_called_once()
-        agent_mgr._assistant_runtime.confirm.assert_not_called()
-
-        resolution = AgentConfirmationResolution.for_request(
-            request,
-            status=AgentConfirmationResolutionStatus.CANCELLED,
-        )
-        agent_mgr._resolve_action_confirmation(resolution)
-
-        sent_resolution = agent_mgr._assistant_runtime.confirm.call_args.args[0]
-        assert sent_resolution.status is AgentConfirmationResolutionStatus.CANCELLED
-        agent_mgr.chat_panel.set_confirmation_submitting.assert_called_once_with(
-            request.request_id,
-            False,
-        )
-        agent_mgr.chat_panel.show_notice.assert_called_once_with(
-            "Assistant runtime closed before confirmation returned."
-        )
-
-    def test_approved_confirmation_is_forwarded_and_cleared(self, agent_mgr):
-        agent_mgr.chat_panel = MagicMock()
-        correlation = _admit_ui_turn(agent_mgr)
-        request = AgentConfirmationRequest.for_action(
-            command_name="start_training",
-            params={"learning_rate": 0.001},
-            action_label="Start training",
-            description="Start the configured training run.",
-            destructive=False,
-            publication_generation=4,
-        )
-        agent_mgr.on_assistant_activity_changed(
-            AssistantTurnActivity(
-                AssistantTurnActivityPhase.WAITING_FOR_DECISION,
-                command_name=request.command_name,
-                request_id=request.request_id,
-                turn_id=correlation.turn_id,
-                generation=correlation.generation,
-                decision_owner=AssistantDecisionOwner.CONFIRMATION_CARD,
+            # The decision must work even if the dock reference has been detached.
+            agent_mgr.chat_dock = None
+            runtime.confirm.return_value = RuntimeCommandAdmissionResult(
+                "confirm", RuntimeCommandAdmissionStatus.REJECTED, message=rejection
             )
-        )
-        resolution = AgentConfirmationResolution.for_request(
-            request,
-            status=AgentConfirmationResolutionStatus.APPROVED,
-        )
 
-        agent_mgr._resolve_action_confirmation(resolution)
-
-        sent = agent_mgr._assistant_runtime.confirm.call_args.args[0]
-        assert sent is resolution
-        assert sent.matches(request)
-        assert sent.status is AgentConfirmationResolutionStatus.APPROVED
-        agent_mgr.chat_panel.clear_confirmation_request.assert_called_once_with(
-            request.request_id
-        )
-
-    def test_confirmation_card_requires_matching_active_turn_activity(
-        self,
-        agent_mgr,
-    ) -> None:
-        agent_mgr.chat_panel = MagicMock()
-        correlation = _admit_ui_turn(agent_mgr)
-        request = AgentConfirmationRequest.for_action(
-            command_name="start_training",
-            params={},
-            action_label="Start training",
-            description="Start the configured training run.",
-            destructive=False,
-            publication_generation=1,
-        )
-
-        agent_mgr._show_action_confirmation(request)
-        agent_mgr.chat_panel.show_confirmation_request.assert_not_called()
-
-        agent_mgr.on_assistant_activity_changed(
-            AssistantTurnActivity(
-                AssistantTurnActivityPhase.WAITING_FOR_DECISION,
-                command_name=request.command_name,
-                request_id="stale-request",
-                turn_id=correlation.turn_id,
-                generation=correlation.generation,
-                decision_owner=AssistantDecisionOwner.CONFIRMATION_CARD,
-            )
+        card = ready_panel.confirmation_card_widget
+        activity = AssistantTurnActivity(
+            AssistantTurnActivityPhase.WAITING_FOR_DECISION,
+            command_name=request.command_name,
+            request_id=request.request_id,
+            turn_id=correlation.turn_id,
+            generation=correlation.generation,
+            decision_owner=AssistantDecisionOwner.CONFIRMATION_CARD,
         )
         agent_mgr._show_action_confirmation(request)
-        agent_mgr.chat_panel.show_confirmation_request.assert_not_called()
-
-        agent_mgr.on_assistant_activity_changed(
-            AssistantTurnActivity(
-                AssistantTurnActivityPhase.WAITING_FOR_DECISION,
-                command_name=request.command_name,
-                request_id=request.request_id,
-                turn_id=correlation.turn_id,
-                generation=correlation.generation,
-                decision_owner=AssistantDecisionOwner.CONFIRMATION_CARD,
-            )
-        )
+        assert card.isHidden()
+        agent_mgr.on_assistant_activity_changed(replace(activity, request_id="stale"))
         agent_mgr._show_action_confirmation(request)
-        agent_mgr.chat_panel.show_confirmation_request.assert_called_once()
+        assert card.isHidden()
+
+        agent_mgr.on_assistant_activity_changed(activity)
+        agent_mgr._show_action_confirmation(request)
+        assert card.isVisibleTo(ready_panel)
+        assert card.request_id == request.request_id
+        runtime.confirm.assert_not_called()
+
+        decisions: list[AgentConfirmationResolution] = []
+        ready_panel.confirmation_decision_requested.connect(decisions.append)
+        button = card.primary_button if approve else card.secondary_button
+        button.click()
+        (decision,) = decisions
+        runtime.confirm.assert_called_once()
+        assert runtime.confirm.call_args.args[0] is decision
+        assert decision.matches(request)
+        if approve:
+            assert decision.status is AgentConfirmationResolutionStatus.APPROVED
+            assert card.isHidden()
+            assert card.request_id is None
+        else:
+            assert decision.status is AgentConfirmationResolutionStatus.CANCELLED
+            assert card.isVisibleTo(ready_panel)
+            assert card.primary_button.isEnabled()
+            assert card.secondary_button.isEnabled()
+            assert ready_panel.notice_label.isVisibleTo(ready_panel)
+            assert ready_panel.notice_label.text() == rejection
 
     def test_confirmation_context_requires_matching_reliable_publication(
         self,
@@ -2455,21 +2089,20 @@ class TestAgentManagerMethods:
             destructive=False,
             publication_generation=4,
         )
-        publication = SimpleNamespace(
-            usable=True,
-            generation=4,
-            state=SimpleNamespace(state_reliable=True),
+        state = ApplicationStateSnapshot.empty()
+        read = agent_mgr.application_service.get_view_publication = MagicMock(
+            side_effect=[
+                _status_publication(state, generation=4),
+                _status_publication(state, generation=5),
+                _status_publication(replace(state, state_reliable=False), generation=5),
+                RuntimeError("publication unavailable"),
+            ]
         )
-        agent_mgr.application_service.get_view_publication = MagicMock(
-            return_value=publication
-        )
-
-        changed = agent_mgr._confirmation_context_changed(request)
-        assert changed is False
-
-        publication.generation = 5
-        changed = agent_mgr._confirmation_context_changed(request)
-        assert changed is True
+        assert agent_mgr._confirmation_context_changed(request) is False
+        assert agent_mgr._confirmation_context_changed(request) is True
+        assert agent_mgr._confirmation_context_changed(request) is False
+        assert agent_mgr._confirmation_context_changed(request) is False
+        assert read.call_count == 4
 
     def test_invalid_typed_handoff_payload_is_not_guessed_or_routed(
         self,
@@ -2661,44 +2294,23 @@ class TestAgentManagerMethods:
             message if outcome in {"unavailable", "busy"} else None
         )
 
-    def test_runtime_publication_controls_the_visible_composer(self, agent_mgr):
-        agent_mgr.chat_panel = MagicMock()
+    @pytest.mark.parametrize("device", ["", "cpu"])
+    def test_runtime_publication_controls_the_visible_composer(
+        self, agent_mgr, ready_panel, device
+    ):
         state = ApplicationStateSnapshot.empty()
         assert agent_mgr._application_publication_coordinator.deliver(
-            ApplicationViewPublication(
-                generation=3,
-                revision=4,
-                state=state,
-                capabilities=build_capability_policy(state),
-            )
+            _status_publication(state, generation=3, revision=4)
         )
-
+        panel = ready_panel
         agent_mgr._render_assistant_runtime(
             AssistantRuntimeSnapshot(
-                phase=AssistantRuntimePhase.LOADING,
-                initialized=False,
+                phase=AssistantRuntimePhase.LOADING, initialized=False
             )
         )
-        agent_mgr.chat_panel.set_runtime_state.assert_called_with("loading", "")
-        assert (
-            agent_mgr.chat_panel.set_product_status.call_args.kwargs["model_status"]
-            == "Loading"
-        )
-
-        agent_mgr._render_assistant_runtime(
-            AssistantRuntimeSnapshot(
-                phase=AssistantRuntimePhase.READY,
-                initialized=True,
-            )
-        )
-        agent_mgr.chat_panel.set_runtime_state.assert_called_with("ready", "")
-        assert (
-            agent_mgr.chat_panel.set_product_status.call_args.kwargs["model_status"]
-            == "Ready"
-        )
-
-    def test_runtime_publication_exposes_cpu_execution_to_the_panel(self, agent_mgr):
-        agent_mgr.chat_panel = MagicMock()
+        assert "Setup: Loading" in panel.empty_state_widget.toolTip()
+        assert not panel.input_field.isEnabled()
+        assert not panel.runtime_progress.isHidden()
 
         agent_mgr._render_assistant_runtime(
             AssistantRuntimeSnapshot(
@@ -2706,16 +2318,15 @@ class TestAgentManagerMethods:
                 initialized=True,
                 backend_mode="local",
                 model_id="test-model",
-                execution_device="cpu",
-                device_fallback_reason="CUDA is not available",
+                execution_device=device,
+                device_fallback_reason="CUDA is not available" if device else "",
             )
         )
-
-        agent_mgr.chat_panel.set_runtime_state.assert_called_once_with(
-            "ready",
-            "",
-            execution_device="cpu",
-        )
+        assert "Setup: Ready" in panel.empty_state_widget.toolTip()
+        assert panel.input_field.isEnabled()
+        assert panel.runtime_progress.isHidden()
+        if device:
+            assert panel.header_status_text == "Local · CPU"
 
     @pytest.mark.parametrize(
         ("controller_present", "blocked"), [(False, False), (True, False), (True, True)]
@@ -3098,75 +2709,20 @@ class TestAgentManagerMethods:
 
         agent_mgr.handle_user_input("train")
 
-        agent_mgr.chat_controller.add_user_message.assert_not_called()
+        assert agent_mgr.chat_controller.get_typed_history() == ()
         agent_mgr.chat_panel.show_runtime_notice.assert_called_with(
             "**Assistant unavailable**: The selected local model is missing from "
             "the model cache. Open assistant settings to install or select a model."
         )
 
-    def test_debug_tool_flow_surfaces_backend_blocked_result(self, qtbot):
-        """UI -> agent -> backend command flow reports shared blocked reason."""
-        from tests.qt_lifecycle import close_controller_and_wait
-
-        main_window = cast(Any, QMainWindow())
-        main_window.ai_btn = MagicMock()
-        qtbot.addWidget(main_window)
-        study = Study()
-
-        with patch("XBrainLab.llm.agent.controller.LLMController.initialize"):
-            controller = LLMController(study)
-            worker = controller.worker
-            worker_thread = controller.worker_thread
-            assert worker is not None
-            manager_ready = False
-            try:
-                runtime = _ReadyTestRuntime(controller)
-                manager = cast(
-                    Any,
-                    AgentManager(
-                        main_window,
-                        study,
-                        runtime_lifecycle=cast(AssistantRuntimeLifecycle, runtime),
-                    ),
-                )
-                manager.init_ui()
-                manager_ready = True
-                assert manager.chat_panel is not None
-                assert runtime.start()
-                submission = manager._assistant_turn_state.begin_submission()
-                correlation = AssistantTurnCorrelation(
-                    generation=submission.generation,
-                    turn_id=1,
-                )
-                assert (
-                    manager._assistant_turn_state.complete_admission(
-                        submission,
-                        correlation,
-                    )
-                    is True
-                )
-                manager.agent_controller._turn_orchestrator.correlation = None
-                manager.agent_controller.execute_debug_tool(
-                    AssistantDebugToolRequest.from_params(
-                        correlation=correlation,
-                        tool_name="start_training",
-                        params={},
-                    )
-                )
-            finally:
-                if manager_ready:
-                    manager.close()
-                close_controller_and_wait(controller, qtbot)
-                qtbot.waitUntil(
-                    lambda: sip.isdeleted(worker),
-                    timeout=2_000,
-                )
-                qtbot.waitUntil(
-                    lambda: sip.isdeleted(worker_thread)
-                    or not worker_thread.isRunning(),
-                    timeout=2_000,
-                )
-
+    def test_debug_tool_flow_surfaces_backend_blocked_result(
+        self, qtbot, product_manager
+    ):
+        """Cross the real admission, dispatcher, controller and tool boundary."""
+        manager = product_manager
+        manager.chat_panel.debug_tool_requested.emit("start_training", {}, False, "")
+        assert manager._assistant_turn_state.lease is not None
+        qtbot.waitUntil(lambda: manager._assistant_turn_state.lease is None)
         messages = [message["content"] for message in manager.chat_controller.messages]
         visible = "\n".join(messages)
 
@@ -3181,7 +2737,9 @@ class TestAgentManagerMethods:
         )
 
 
-class _FakeAgentController(QObject):
+class _ControllerSignals(QObject):
+    """Signal source for retired and deleted Qt object tests only."""
+
     response_presentation_ready = pyqtSignal(object)
     processing_finished = pyqtSignal()
     turn_finished = pyqtSignal(object)
@@ -3195,149 +2753,97 @@ class _FakeAgentController(QObject):
     runtime_state_changed = pyqtSignal(object)
     activity_changed = pyqtSignal(object)
 
-    def __init__(self):
-        super().__init__()
-        self.is_processing = False
-        self.received_inputs: list[str] = []
-        self._active_correlation: AssistantTurnCorrelation | None = None
-
-    def initialize(self, launch_spec):
-        self.runtime_state_changed.emit(
-            AssistantRuntimeSnapshot(
-                phase=AssistantRuntimePhase.READY,
-                initialized=True,
-                backend_mode=launch_spec.backend_mode,
-                model_id=launch_spec.model_id,
-                requested_model_id=launch_spec.requested_model_id,
-                selection_outcome=launch_spec.outcome,
-                selection_detail=launch_spec.selection_detail,
-                activation_id=launch_spec.activation_id,
-            )
-        )
-        self.status_update.emit("Ready")
-
-    def runtime_snapshot(self):
-        return AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id="test-model",
-        )
-
-    def handle_user_input(self, text: str):
-        correlation = self._active_correlation
-        if correlation is None:
-            raise RuntimeError("Test controller requires an admitted host turn.")
-        self.received_inputs.append(text)
-        self.is_processing = True
-        self.activity_changed.emit(
-            AssistantTurnActivity(
-                AssistantTurnActivityPhase.PREPARING,
-                turn_id=correlation.turn_id,
-                generation=correlation.generation,
-            )
-        )
-        self.response_presentation_ready.emit(
-            AssistantResponsePresentation(
-                correlation=correlation,
-                text=(
-                    "Hello from XBrainLab. I can inspect state or guide the "
-                    "EEG workflow."
-                ),
-            )
-        )
-        self.is_processing = False
-        self.activity_changed.emit(
-            AssistantTurnActivity(
-                AssistantTurnActivityPhase.IDLE,
-                turn_id=correlation.turn_id,
-                generation=correlation.generation,
-            )
-        )
-        self.processing_finished.emit()
-
-    @pyqtSlot(object)
-    def handle_user_turn(self, request: AssistantTurnRequest):
-        self._active_correlation = request.correlation
-        try:
-            self.handle_user_input(request.text)
-            self.turn_finished.emit(
-                AssistantTurnTerminal(correlation=request.correlation)
-            )
-        finally:
-            self._active_correlation = None
-
-    def execute_debug_tool(self, _request: object):
-        return None
-
-    def set_model(self, _model: str):
-        return None
-
-    def on_user_confirmation_resolved(self, _resolution: object):
-        return None
-
-    def on_workflow_ui_handoff_resolved(self, _resolution: object):
-        return None
-
-    def on_panel_navigation_resolved(self, _request: object, _success: bool):
-        return None
-
-    def stop_generation(self):
-        correlation = self._active_correlation
-        if correlation is None:
-            return
-        self.is_processing = False
-        self.activity_changed.emit(
-            AssistantTurnActivity(
-                AssistantTurnActivityPhase.STOPPING,
-                turn_id=correlation.turn_id,
-                generation=correlation.generation,
-            )
-        )
-        self.processing_finished.emit()
-        self.turn_finished.emit(
-            AssistantTurnTerminal(
-                correlation=correlation,
-                outcome="cancelled",
-            )
-        )
-        self._active_correlation = None
-
-    def reset_conversation(self):
-        return None
-
     def close(self):
         return None
 
 
-def _make_real_manager_with_fake_controller(
-    qtbot,
-) -> tuple[Any, _FakeAgentController]:
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = MagicMock()
-    qtbot.addWidget(main_window)
+class _ReplyWorker(AgentWorker):
+    """Deterministic inference, with real controller, command and worker threads."""
+
+    @pyqtSlot(object)
+    def initialize_agent(self, launch):
+        self.runtime_snapshot_changed.emit(
+            AssistantRuntimeSnapshot(
+                phase=AssistantRuntimePhase.READY,
+                initialized=True,
+                backend_mode=launch.backend_mode,
+                model_id=launch.model_id,
+                activation_id=launch.activation_id,
+            )
+        )
+
+    @pyqtSlot(object)
+    def generate_from_messages(self, request):
+        generation = request.generation_id
+        for phase in (
+            AssistantGenerationDispatchPhase.ACCEPTED,
+            AssistantGenerationDispatchPhase.STARTED,
+        ):
+            self.generation_dispatch_acknowledged.emit(
+                AssistantGenerationDispatchAcknowledgement(
+                    generation_id=generation, phase=phase
+                )
+            )
+        self.generation_chunk_received.emit(
+            generation,
+            json.dumps(
+                {
+                    "tool_name": "respond_to_user",
+                    "parameters": {
+                        "message": "Hello from XBrainLab. I can inspect state or guide the EEG workflow."
+                    },
+                }
+            ),
+        )
+        self.generation_finished.emit(generation, [])
+
+
+@pytest.fixture
+def product_manager(qtbot):
+    from tests.integration.agent.runtime_workflow_support import local_test_launch_spec
+
+    window = QMainWindow()
+    # This owner must survive the event loop while command-thread cleanup drains.
     study = Study()
-    fake = _FakeAgentController()
-    runtime = _ReadyTestRuntime(fake)
-    manager = cast(
-        Any,
-        AgentManager(
-            main_window,
-            study,
-            runtime_lifecycle=cast(AssistantRuntimeLifecycle, runtime),
+    runtime = AssistantRuntimeLifecycle(
+        study,
+        controller_factory=lambda owner: LLMController(
+            owner, worker_factory=_ReplyWorker, rag_enabled=False
         ),
     )
+    manager = AgentManager(window, study, runtime_lifecycle=runtime)
     manager.init_ui()
-    assert runtime.start()
-    return manager, fake
+    try:
+        assert runtime.start(launch_spec=local_test_launch_spec())
+        controller = manager.agent_controller
+        assert controller is not None
+        worker, thread = controller.worker, controller.worker_thread
+        assert isinstance(worker, _ReplyWorker)
+        qtbot.waitUntil(lambda: runtime.current.phase is AssistantRuntimePhase.READY)
+        yield manager
+    finally:
+        if not manager.close():
+            qtbot.waitUntil(
+                lambda: runtime.state is AssistantRuntimeLifecycleState.CLOSED,
+                timeout=5000,
+            )
+        assert manager.close()
+        manager.application_service.close()
+        window.close()
+        window.deleteLater()
+    qtbot.waitUntil(lambda: sip.isdeleted(worker), timeout=2000)
+    qtbot.waitUntil(
+        lambda: sip.isdeleted(thread) or not thread.isRunning(), timeout=2000
+    )
 
 
 class TestAgentManagerProductChatFlow:
     def test_assistant_publication_projection_does_not_acknowledge_desktop_delivery(
         self,
         qtbot,
+        product_manager,
     ) -> None:
-        manager, _fake = _make_real_manager_with_fake_controller(qtbot)
+        manager = product_manager
         service = manager.application_service
         publication = service.get_view_publication()
         service.acknowledge_view_publication_delivery = MagicMock()
@@ -3354,18 +2860,18 @@ class TestAgentManagerProductChatFlow:
             manager.assistant_status_projection.publication_revision
             == publication.revision
         )
-        manager.close()
 
     def test_background_queued_render_failure_retries_and_delivers_terminal_once(
         self,
         qtbot,
+        product_manager,
     ):
         from XBrainLab.backend.training.trainer import Trainer
         from XBrainLab.ui.application_publication_renderer import (
             DesktopApplicationPublicationRenderer,
         )
 
-        manager, _fake = _make_real_manager_with_fake_controller(qtbot)
+        manager = product_manager
         service = manager.application_service
         render_projection = manager._render_assistant_status_projection
         assistant_render_results: list[bool] = []
@@ -3437,7 +2943,6 @@ class TestAgentManagerProductChatFlow:
             service.training_publications.training_delivery_state().delivered_count == 1
         )
         desktop_renderer.cleanup()
-        manager.close()
 
     def test_product_next_steps_use_data_interpretation_in_empty_state(self):
         from XBrainLab.backend.application import ApplicationService
@@ -3480,18 +2985,25 @@ class TestAgentManagerProductChatFlow:
         assert "Suggested next action: none" in projection.tooltip
         assert "Required choices:" not in projection.tooltip
 
-    def test_normal_chat_response_product_flow(self, qtbot):
-        manager, fake = _make_real_manager_with_fake_controller(qtbot)
+    def test_normal_chat_response_product_flow(self, qtbot, product_manager):
+        manager = product_manager
 
         manager.chat_panel.input_field.setText("hello")
         manager.chat_panel._on_send()
         assert manager._assistant_turn_state.lease is not None
-        assert fake.received_inputs == []
+        assert manager.chat_controller.messages == [
+            {"role": "user", "content": "hello"}
+        ]
         qtbot.waitUntil(lambda: manager._assistant_turn_state.lease is None)
 
         messages = manager.chat_controller.messages
         assert messages[0] == {"role": "user", "content": "hello"}
-        assert fake.received_inputs == ["hello"]
+        assert len(messages) == 2
+        assert [
+            m["content"]
+            for m in manager.agent_controller.history
+            if m["role"] == "user"
+        ] == ["hello"]
         bubbles = manager.chat_panel.findChildren(MessageBubble)
         assert bubbles
         bubble = bubbles[-1]
@@ -3502,8 +3014,9 @@ class TestAgentManagerProductChatFlow:
     def test_completed_chat_returns_focus_so_spaces_do_not_start_new_chat(
         self,
         qtbot,
+        product_manager,
     ) -> None:
-        manager, _fake = _make_real_manager_with_fake_controller(qtbot)
+        manager = product_manager
         manager.main_window.show()
         manager.chat_dock.show()
         composer = manager.chat_panel.input_field
@@ -3516,6 +3029,8 @@ class TestAgentManagerProductChatFlow:
         composer.setText("hello")
 
         qtbot.keyClick(composer, Qt.Key.Key_Return)
+        qtbot.waitUntil(lambda: manager._assistant_turn_state.lease is None)
+        assert len(manager.chat_controller.messages) == 2
         qtbot.waitUntil(composer.hasFocus)
         qtbot.keyClicks(composer, "   ")
 
