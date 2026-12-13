@@ -99,25 +99,22 @@ def validate_attestation_payload(
     """Validate an already-decoded completion payload against its invocation."""
     if not isinstance(raw, dict):
         return None, "Pytest completion attestation is malformed."
-    if raw.get("schema_version") != SCHEMA_VERSION:
+    version = raw.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
         return None, "Pytest completion attestation schema is unsupported."
     if raw.get("runner") != expected_runner:
         return None, "Pytest completion attestation runner does not match."
     if raw.get("completed") is not True:
         return None, "Pytest runner did not attest normal completion."
-    if raw.get("exit_code") != expected_exit_code:
+    exit_code = raw.get("exit_code")
+    if type(exit_code) is not int or exit_code != expected_exit_code:
         return None, "Pytest completion attestation exit code does not match."
     if raw.get("command_args") != [str(part) for part in expected_args]:
         return None, "Pytest completion attestation arguments do not match."
     counts = raw.get("counts")
     if not isinstance(counts, dict) or set(counts) != set(COUNT_NAMES):
         return None, "Pytest completion attestation counts are malformed."
-    if any(
-        isinstance(counts[name], bool)
-        or not isinstance(counts[name], int)
-        or counts[name] < 0
-        for name in COUNT_NAMES
-    ):
+    if any(type(n) is not int or n < 0 for n in counts.values()):
         return None, "Pytest completion attestation counts are invalid."
     terminal_total = sum(int(counts[name]) for name in OUTCOME_NAMES[:-1])
     if terminal_total != counts["executed"]:
