@@ -10,11 +10,8 @@ import pytest
 
 from tests.integration.data_interpretation_support import (
     execute_ok,
+    inherited_flash_dataset,
     preview_bids,
-)
-from tests.integration.io.test_bids_timestamp_label_field import (
-    _choices,
-    _write_brainvision_bids_with_generic_flash_codes,
 )
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -28,41 +25,11 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.epoch_context import EPOCH_HINT_KEY
 
 
-def _inherited_dataset(tmp_path: Path, *, multiple: bool = False):
-    root, eeg, events = _write_brainvision_bids_with_generic_flash_codes(tmp_path)
-    waveform = np.arange(2_000, dtype="<f4").reshape(1_000, 2) / 100
-    eeg.with_suffix(".eeg").write_bytes(waveform.tobytes())
-    recordings = [eeg]
-    if multiple:
-        second = eeg.with_name("sub-01_task-cvep_run-2_eeg.vhdr")
-        for suffix in (".vhdr", ".vmrk"):
-            second.with_suffix(suffix).write_text(
-                eeg.with_suffix(suffix)
-                .read_text(encoding="utf-8")
-                .replace(eeg.stem, second.stem),
-                encoding="utf-8",
-            )
-        second.with_suffix(".eeg").write_bytes(waveform.tobytes())
-        recordings.append(second)
-    inherited_events = root / "task-cvep_events.tsv"
-    events.rename(inherited_events)
-    events.with_suffix(".json").rename(inherited_events.with_suffix(".json"))
-    eeg.with_name("sub-01_task-cvep_channels.tsv").unlink()
-    channels = root / "task-cvep_channels.tsv"
-    channels.write_text(
-        "name\ttype\tunits\tstatus\nC3\tEEG\tuV\tgood\nC4\tEOG\tuV\tbad\n",
-        encoding="utf-8",
-    )
-    choices = _choices(eeg, inherited_events)
-    choices["selected_eeg_files"] = [str(path) for path in recordings]
-    return root, recordings, choices, waveform.T * 1e-6, channels
-
-
 @pytest.mark.parametrize("multiple", [False, True])
 def test_inherited_tsv_apply_and_fresh_recipe_preserve_signal_and_events(
     tmp_path: Path, multiple: bool
 ) -> None:
-    root, recordings, choices, waveform, _channels = _inherited_dataset(
+    root, recordings, choices, waveform, _channels = inherited_flash_dataset(
         tmp_path, multiple=multiple
     )
     recipe = tmp_path / "recipe.json"
@@ -113,7 +80,7 @@ def test_inherited_tsv_apply_and_fresh_recipe_preserve_signal_and_events(
 def test_inherited_channel_change_after_validation_cannot_publish(
     tmp_path: Path, change: str
 ) -> None:
-    root, recordings, choices, _waveform, channels = _inherited_dataset(tmp_path)
+    root, recordings, choices, _waveform, channels = inherited_flash_dataset(tmp_path)
     with closing(ApplicationService()) as service:
         preview_bids(service, root, choices)
         validated = service.execute(ValidateInterpretationCommand())
@@ -130,7 +97,7 @@ def test_inherited_channel_change_after_validation_cannot_publish(
 
 
 def test_ambiguous_channels_are_blocked_before_apply(tmp_path: Path) -> None:
-    root, _recordings, choices, _waveform, channels = _inherited_dataset(tmp_path)
+    root, _recordings, choices, _waveform, channels = inherited_flash_dataset(tmp_path)
     (root / "channels.tsv").write_bytes(channels.read_bytes())
     with closing(ApplicationService()) as service:
         execute_ok(

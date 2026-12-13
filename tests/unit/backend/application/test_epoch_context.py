@@ -278,6 +278,18 @@ def test_epoch_context_rejects_multi_run_with_partial_bids_semantics():
     assert availability.code is EpochContextAvailabilityCode.HINT_SEMANTICS_INVALID
 
 
+def _bids_interval_availability(data):
+    return validated_epoch_context_availability(
+        build_epoching_context(
+            [data],
+            epoch_handoff=_ready_handoff(
+                label_source="bids_events",
+                placement_modes=["interval"],
+            ),
+        )
+    )
+
+
 @pytest.mark.parametrize(
     "duration_stats",
     [
@@ -302,15 +314,7 @@ def test_epoch_context_rejects_inconsistent_bids_duration_evidence(duration_stat
         sfreq=250.0,
     )
 
-    availability = validated_epoch_context_availability(
-        build_epoching_context(
-            [data],
-            epoch_handoff=_ready_handoff(
-                label_source="bids_events",
-                placement_modes=["interval"],
-            ),
-        )
-    )
+    availability = _bids_interval_availability(data)
 
     assert availability.available is False
     assert availability.code is EpochContextAvailabilityCode.DURATION_UNAVAILABLE
@@ -360,15 +364,7 @@ def test_bids_event_locked_explanation_uses_reviewed_anchor_not_fixed_cause():
         sfreq=250.0,
     )
 
-    availability = validated_epoch_context_availability(
-        build_epoching_context(
-            [data],
-            epoch_handoff=_ready_handoff(
-                label_source="bids_events",
-                placement_modes=["interval"],
-            ),
-        )
-    )
+    availability = _bids_interval_availability(data)
 
     assert availability.available is True
     assert availability.window_mode is EpochWindowMode.EVENT_LOCKED

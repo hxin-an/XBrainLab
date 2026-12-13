@@ -262,19 +262,16 @@ def test_close_persists_collapsed_geometry_when_assistant_is_visible(qtbot):
         assert application_settings().value("main_window/geometry") == expected
 
 
+def _place_at_screen_origin(window):
+    geometry = window.window_geometry
+    available = geometry.available_screen_geometry()
+    window.setGeometry(QRect(available.topLeft(), geometry.policy.minimum_size))
+
+
 def test_close_event_discards_unusable_window_geometry(qtbot):
     settings = application_settings()
     window = _make_normal_lightweight_window(qtbot)
-    policy = window.window_geometry.policy
-    available = window.window_geometry.available_screen_geometry()
-    window.setGeometry(
-        QRect(
-            available.left(),
-            available.top(),
-            policy.minimum_size.width(),
-            policy.minimum_size.height(),
-        )
-    )
+    _place_at_screen_origin(window)
 
     settings.setValue("main_window/geometry", window.saveGeometry())
     assert window.close()
@@ -342,16 +339,7 @@ def test_delayed_recovery_recenters_late_top_edge_geometry(qtbot):
     window.showNormal()
     qtbot.wait(50)
 
-    policy = window.window_geometry.policy
-    available = window.window_geometry.available_screen_geometry()
-    window.setGeometry(
-        QRect(
-            available.left(),
-            available.top(),
-            policy.minimum_size.width(),
-            policy.minimum_size.height(),
-        )
-    )
+    _place_at_screen_origin(window)
 
     assert not window.window_geometry.is_current_geometry_usable()
 

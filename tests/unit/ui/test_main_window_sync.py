@@ -554,16 +554,25 @@ def test_training_status_retains_non_summary_priority(condition):
     ) == (MainWindow._application_publication_status_message(publication))
 
 
-def test_close_shutdown_requests_nonblocking_training_stop(main_window):
-    result = SimpleNamespace(failed=False, diagnostics={"stopped": True})
+@contextmanager
+def _initialized_application():
     with (
         patch(
-            "XBrainLab.ui.main_window.has_real_application_context", return_value=True
+            "XBrainLab.ui.main_window.has_real_application_context",
+            return_value=True,
         ),
         patch(
             "XBrainLab.ui.main_window.application_runtime_initialized",
             return_value=True,
         ),
+    ):
+        yield
+
+
+def test_close_shutdown_requests_nonblocking_training_stop(main_window):
+    result = SimpleNamespace(failed=False, diagnostics={"stopped": True})
+    with (
+        _initialized_application(),
         patch(
             "XBrainLab.ui.main_window.execute_application_command_async",
             return_value=True,
@@ -1326,14 +1335,7 @@ def test_training_close_ready_is_not_reused_outside_active_close_attempt(main_wi
     main_window._closing_in_progress = False
 
     with (
-        patch(
-            "XBrainLab.ui.main_window.has_real_application_context",
-            return_value=True,
-        ),
-        patch(
-            "XBrainLab.ui.main_window.application_runtime_initialized",
-            return_value=True,
-        ),
+        _initialized_application(),
         patch(
             "XBrainLab.ui.main_window.execute_application_command_async",
             return_value=True,
@@ -1359,14 +1361,7 @@ def test_failed_close_check_restores_window_interaction(main_window):
         return True
 
     with (
-        patch(
-            "XBrainLab.ui.main_window.has_real_application_context",
-            return_value=True,
-        ),
-        patch(
-            "XBrainLab.ui.main_window.application_runtime_initialized",
-            return_value=True,
-        ),
+        _initialized_application(),
         patch(
             "XBrainLab.ui.main_window.execute_application_command_async",
             side_effect=fake_async,

@@ -141,6 +141,20 @@ def test_strict_contract_detects_source_content_staleness(monkeypatch, tmp_path)
     assert "calibration source digest is stale" in failures
 
 
+def _source_failures(monkeypatch, tmp_path, report, current_identity):
+    monkeypatch.setattr(
+        contract,
+        "collect_calibration_source_identity",
+        lambda _repo_root, *, source_paths: current_identity,
+    )
+
+    return contract.strict_calibration_failure_reasons(
+        report,
+        repo_root=tmp_path,
+        validate_source=True,
+    )
+
+
 @pytest.mark.parametrize(
     ("field", "recorded_value", "expected_failure"),
     (
@@ -166,17 +180,7 @@ def test_exact_source_validation_rejects_recorded_identity_drift(
     current_identity = _source_identity(digest)
     report = _report(digest)
     report["source_identity"][field] = recorded_value
-    monkeypatch.setattr(
-        contract,
-        "collect_calibration_source_identity",
-        lambda _repo_root, *, source_paths: current_identity,
-    )
-
-    failures = contract.strict_calibration_failure_reasons(
-        report,
-        repo_root=tmp_path,
-        validate_source=True,
-    )
+    failures = _source_failures(monkeypatch, tmp_path, report, current_identity)
 
     assert f"calibration source {expected_failure}" in failures
 
@@ -194,17 +198,7 @@ def test_exact_source_validation_rejects_dirty_recorded_identity(
     )
     report = _report(digest)
     report["source_identity"] = dirty_identity
-    monkeypatch.setattr(
-        contract,
-        "collect_calibration_source_identity",
-        lambda _repo_root, *, source_paths: dirty_identity,
-    )
-
-    failures = contract.strict_calibration_failure_reasons(
-        report,
-        repo_root=tmp_path,
-        validate_source=True,
-    )
+    failures = _source_failures(monkeypatch, tmp_path, report, dirty_identity)
 
     assert "exact-source calibration was recorded from a dirty worktree" in failures
 
@@ -218,17 +212,7 @@ def test_exact_source_validation_rejects_current_dirty_tree(monkeypatch, tmp_pat
         dirty_count=1,
         relevant_dirty_paths=[],
     )
-    monkeypatch.setattr(
-        contract,
-        "collect_calibration_source_identity",
-        lambda _repo_root, *, source_paths: current_identity,
-    )
-
-    failures = contract.strict_calibration_failure_reasons(
-        report,
-        repo_root=tmp_path,
-        validate_source=True,
-    )
+    failures = _source_failures(monkeypatch, tmp_path, report, current_identity)
 
     assert "exact-source calibration is being checked from a dirty worktree" in failures
 
@@ -238,17 +222,7 @@ def test_exact_source_validation_requires_a_recorded_branch(monkeypatch, tmp_pat
     detached_identity = _source_identity(digest, branch="")
     report = _report(digest)
     report["source_identity"] = detached_identity
-    monkeypatch.setattr(
-        contract,
-        "collect_calibration_source_identity",
-        lambda _repo_root, *, source_paths: detached_identity,
-    )
-
-    failures = contract.strict_calibration_failure_reasons(
-        report,
-        repo_root=tmp_path,
-        validate_source=True,
-    )
+    failures = _source_failures(monkeypatch, tmp_path, report, detached_identity)
 
     assert "calibration source branch is missing" in failures
 

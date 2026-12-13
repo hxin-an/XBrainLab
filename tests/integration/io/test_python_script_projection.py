@@ -11,8 +11,8 @@ import numpy as np
 import pytest
 
 from tests.integration import script_study as scripts
-from tests.integration.backend.test_application_service_workflow import (
-    _write_synthetic_raw_fif,
+from tests.integration.backend.training_inputs import (
+    write_synthetic_raw_fif,
 )
 from tests.integration.io.test_bids_epoch_duration_handoff import (
     _apply_duration_review_bids_run,
@@ -176,7 +176,7 @@ def test_complete_script_replays_epochs_split_training_and_saliency(
     tmp_path, monkeypatch, saliency_before_append
 ):
     with scripts.analysis() as (session, service):
-        scripts.import_motor(session, _write_synthetic_raw_fif(tmp_path))
+        scripts.import_motor(session, write_synthetic_raw_fif(tmp_path))
         session.create_epochs(event_names=["left", "right"], start_s=0.0, end_s=1.3)
         # Preserve a desktop count-based split before replacing it with a ratio.
         assert service.execute(
@@ -475,7 +475,7 @@ def test_preprocess_history_replays_signals_events_and_deferred_normalization(
     tmp_path, standard
 ):
     with scripts.analysis() as (desktop, service):
-        scripts.import_motor(desktop, _write_synthetic_raw_fif(tmp_path))
+        scripts.import_motor(desktop, write_synthetic_raw_fif(tmp_path))
         if standard:
             commands = [
                 PreprocessCommand(

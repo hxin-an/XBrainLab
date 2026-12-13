@@ -25,8 +25,8 @@ from scripts.validation.training_evidence_fixture import (
     verify_real_training_artifacts,
     write_training_ready_raw_fif,
 )
-from tests.integration.pipeline.test_trainer_model_integration import (
-    _make_synthetic_dataset,
+from tests.integration.backend.training_inputs import (
+    make_synthetic_dataset,
 )
 from XBrainLab.backend.application import ApplicationService
 from XBrainLab.backend.model_base.EEGNet import EEGNet
@@ -193,7 +193,7 @@ def test_output_setup_failure_closes_real_imported_service(
 
 @pytest.fixture
 def persisted_training_artifacts(tmp_path, request):
-    dataset, *_ = _make_synthetic_dataset()
+    dataset, *_ = make_synthetic_dataset()
     option = TrainingOption(
         output_dir=str(tmp_path),
         optim=torch.optim.Adam,

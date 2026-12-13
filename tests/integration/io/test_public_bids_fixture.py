@@ -11,12 +11,18 @@ import mne
 import numpy as np
 import pytest
 
-from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
 from tests.integration.data_interpretation_support import (
+    MNE_BIDS_CHANNELS,
+    MNE_BIDS_EEG,
+    MNE_BIDS_EVENTS,
+    MNE_BIDS_ROOT,
+    PUBLIC_DATA_DIR,
     apply_reviewed,
     execute_ok,
+    mne_bids_choices,
     preview_bids,
 )
+from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -33,12 +39,6 @@ from XBrainLab.backend.application import (
     build_capability_policy,
 )
 
-PUBLIC_DATA_DIR = resolve_public_fixture_dir()
-MNE_BIDS_ROOT = PUBLIC_DATA_DIR / "mne-bids-tiny-eeg"
-MNE_BIDS_EEG_DIR = MNE_BIDS_ROOT / "sub-01" / "ses-eeg" / "eeg"
-MNE_BIDS_EEG = MNE_BIDS_EEG_DIR / "sub-01_ses-eeg_task-rest_eeg.vhdr"
-MNE_BIDS_EVENTS = MNE_BIDS_EEG_DIR / "sub-01_ses-eeg_task-rest_events.tsv"
-MNE_BIDS_CHANNELS = MNE_BIDS_EEG_DIR / "sub-01_ses-eeg_task-rest_channels.tsv"
 OPENNEURO_P300_ROOT = PUBLIC_DATA_DIR / "openneuro-ds003061-p300"
 OPENNEURO_P300_EEG_DIR = OPENNEURO_P300_ROOT / "sub-001" / "eeg"
 
@@ -263,20 +263,9 @@ def test_public_mne_bids_numeric_trial_type_applies_and_publishes(
                 "duration_field": "duration",
                 "time_model": "seconds",
                 "placement_method": "interval",
-                "value_decisions": {
-                    "0.0": {
-                        "role": "stimulus",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": "Rest",
-                    },
-                    "1.0": {
-                        "role": "stimulus",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": "Target",
-                    },
-                },
+                "value_decisions": class_value_decisions(
+                    {"0.0": "Rest", "1.0": "Target"}
+                ),
             }
         },
     }
@@ -329,34 +318,7 @@ def test_public_mne_bids_import_apply_recipe_and_epoch(
     )
     preview_result = execute_ok(
         service,
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(MNE_BIDS_EEG)],
-                "label_carrier_choices": {
-                    str(MNE_BIDS_EVENTS): {
-                        "label_field": "trial_type",
-                        "anchor": "onset",
-                        "duration_field": "duration",
-                        "time_model": "seconds",
-                        "placement_method": "interval",
-                        "value_decisions": {
-                            "show_stimulus": {
-                                "role": "stimulus",
-                                "keep_event": True,
-                                "use_as_class": True,
-                                "class_name": "show_stimulus",
-                            },
-                            "start_experiment": {
-                                "role": "system",
-                                "keep_event": True,
-                                "use_as_class": True,
-                                "class_name": "start_experiment",
-                            },
-                        },
-                    }
-                },
-            }
-        ),
+        PreviewInterpretationCommand(choices=mne_bids_choices()),
     )
     validation_result = execute_ok(service, ValidateInterpretationCommand())
     apply_result = execute_ok(service, ApplyInterpretationCommand(confirmed=True))

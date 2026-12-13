@@ -1,10 +1,12 @@
 import json
+from contextlib import contextmanager
 from unittest.mock import MagicMock
 
 import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication, QMainWindow, QToolButton, QWidget
 
+from XBrainLab.ui.chat.controller import ChatMessagePresentationKind
 from XBrainLab.ui.chat.panel import ChatPanel
 
 
@@ -185,22 +187,55 @@ def test_tool_debug_session_runs_backend_without_runtime_activation(qtbot, tmp_p
         app.setProperty("tool_debug_script", None)
 
 
-def test_reserved_response_profile_uses_real_chat_path_without_granite(
-    qtbot,
-    tmp_path,
-):
-    """A reserved response finishes visibly and leaves the next step dispatchable."""
+@contextmanager
+def _diagnostic_chat(qtbot, profile):
     from XBrainLab.backend.study import Study
     from XBrainLab.llm.agent.controller import LLMController
-    from XBrainLab.ui.chat.controller import (
-        ChatMessagePresentationKind,
-    )
     from XBrainLab.ui.components.agent_manager import AgentManager
     from XBrainLab.ui.components.assistant_runtime_lifecycle import (
         AssistantRuntimeLifecycle,
         AssistantRuntimeLifecycleState,
     )
 
+    app = QApplication.instance()
+    assert isinstance(app, QApplication)
+    previous = app.property("tool_debug_script")
+    app.setProperty("tool_debug_script", profile)
+    try:
+        window = _ImmediateNavigationWindow()
+        qtbot.addWidget(window)
+        study = Study()
+
+        def reject_config_load():
+            raise AssertionError("Diagnostic profile must not load Granite settings.")
+
+        runtime = AssistantRuntimeLifecycle(
+            study,
+            controller_factory=lambda current: LLMController(current),
+            config_loader=reject_config_load,
+        )
+        manager = AgentManager(window, study, runtime_lifecycle=runtime)
+        try:
+            manager.init_ui()
+            manager.toggle()
+            panel = manager.chat_panel
+            assert panel is not None
+            yield window, manager, panel, runtime
+        finally:
+            manager.close()
+            qtbot.waitUntil(
+                lambda: runtime.state is AssistantRuntimeLifecycleState.CLOSED,
+                timeout=10_000,
+            )
+    finally:
+        app.setProperty("tool_debug_script", previous)
+
+
+def test_reserved_response_profile_uses_real_chat_path_without_granite(
+    qtbot,
+    tmp_path,
+):
+    """A reserved response finishes visibly and leaves the next step dispatchable."""
     script_path = tmp_path / "response-presentation.json"
     script_path.write_text(
         json.dumps(
@@ -228,26 +263,8 @@ def test_reserved_response_profile_uses_real_chat_path_without_granite(
         ),
         encoding="utf-8",
     )
-    app = QApplication.instance()
-    assert isinstance(app, QApplication)
-    app.setProperty("tool_debug_script", str(script_path))
-    window = _ImmediateNavigationWindow()
-    qtbot.addWidget(window)
-    study = Study()
-    runtime = AssistantRuntimeLifecycle(
-        study,
-        controller_factory=lambda current: LLMController(current),
-        config_loader=lambda: (_ for _ in ()).throw(
-            AssertionError("Response diagnostics must not load Granite settings.")
-        ),
-    )
-    manager = AgentManager(window, study, runtime_lifecycle=runtime)
-    try:
-        manager.init_ui()
-        manager.toggle()
-        panel = manager.chat_panel
-        assert panel is not None and panel.debug_mode is not None
-
+    with _diagnostic_chat(qtbot, str(script_path)) as (window, manager, panel, runtime):
+        assert panel.debug_mode is not None
         qtbot.mouseClick(panel.send_btn, Qt.MouseButton.LeftButton)
         qtbot.waitUntil(lambda: panel.debug_mode.index == 1, timeout=10_000)
         response = manager.chat_controller.get_typed_history()[-1]
@@ -261,48 +278,13 @@ def test_reserved_response_profile_uses_real_chat_path_without_granite(
         assert window.opened_indices == [0]
         assert panel.debug_mode.is_complete
         assert runtime.current.backend_mode == "diagnostic"
-    finally:
-        manager.close()
-        qtbot.waitUntil(
-            lambda: runtime.state is AssistantRuntimeLifecycleState.CLOSED,
-            timeout=10_000,
-        )
-        app.setProperty("tool_debug_script", None)
 
 
 def test_contract_failure_profile_advances_only_on_real_terminals(qtbot):
     """The empty-state profile runs through the real no-model frontend boundary."""
-    from XBrainLab.backend.study import Study
-    from XBrainLab.llm.agent.controller import LLMController
-    from XBrainLab.ui.chat.controller import (
-        ChatMessagePresentationKind,
-    )
-    from XBrainLab.ui.components.agent_manager import AgentManager
-    from XBrainLab.ui.components.assistant_runtime_lifecycle import (
-        AssistantRuntimeLifecycle,
-        AssistantRuntimeLifecycleState,
-    )
-
     profile = "scripts/validation/agent_tool_walkthrough/contract-failures.json"
-    app = QApplication.instance()
-    assert isinstance(app, QApplication)
-    app.setProperty("tool_debug_script", profile)
-    window = _ImmediateNavigationWindow()
-    qtbot.addWidget(window)
-    study = Study()
-    runtime = AssistantRuntimeLifecycle(
-        study,
-        controller_factory=lambda current: LLMController(current),
-        config_loader=lambda: (_ for _ in ()).throw(
-            AssertionError("Diagnostic profile must not load Granite settings.")
-        ),
-    )
-    manager = AgentManager(window, study, runtime_lifecycle=runtime)
-    try:
-        manager.init_ui()
-        manager.toggle()
-        panel = manager.chat_panel
-        assert panel is not None and panel.debug_mode is not None
+    with _diagnostic_chat(qtbot, profile) as (window, manager, panel, runtime):
+        assert panel.debug_mode is not None
         total = len(panel.debug_mode.calls)
         for expected_index in range(1, total + 1):
             assert panel.send_btn.isEnabled()
@@ -323,10 +305,3 @@ def test_contract_failure_profile_advances_only_on_real_terminals(qtbot):
             dataset_terminal.presentation_kind
             is ChatMessagePresentationKind.TOOL_RESULT
         )
-    finally:
-        manager.close()
-        qtbot.waitUntil(
-            lambda: runtime.state is AssistantRuntimeLifecycleState.CLOSED,
-            timeout=10_000,
-        )
-        app.setProperty("tool_debug_script", None)

@@ -126,11 +126,7 @@ def test_visualization_query_failure_message_sanitizes_internal_backend_detail(
     assert "private visualization state tuple" in caplog.text
 
 
-def test_compute_failed_result_uses_retryable_product_copy_without_backend_message(
-    qtbot,
-    caplog,
-    capture_product_logs,
-) -> None:
+def _pending_saliency(qtbot):
     panel = VisualizationPanel()
     qtbot.addWidget(panel)
     current_widget = panel.tabs.currentWidget()
@@ -138,6 +134,15 @@ def test_compute_failed_result_uses_retryable_product_copy_without_backend_messa
     attempt_key = ("manual", "Fold 1", "Run 1", "Gradient", ())
     panel._saliency_compute_attempted.add(attempt_key)
     panel._saliency_compute_in_progress = True
+    return panel, current_widget, attempt_key
+
+
+def test_compute_failed_result_uses_retryable_product_copy_without_backend_message(
+    qtbot,
+    caplog,
+    capture_product_logs,
+) -> None:
+    panel, current_widget, attempt_key = _pending_saliency(qtbot)
     result = CommandResult.failure_result(
         command_name="saliency",
         message="RuntimeError: CUDA kernel tuple ('private', 0)",
@@ -169,13 +174,7 @@ def test_compute_worker_error_tuple_is_sanitized_and_logged(
     caplog,
     capture_product_logs,
 ) -> None:
-    panel = VisualizationPanel()
-    qtbot.addWidget(panel)
-    current_widget = panel.tabs.currentWidget()
-    assert isinstance(current_widget, BaseSaliencyView)
-    attempt_key = ("manual", "Fold 1", "Run 1", "Gradient", ())
-    panel._saliency_compute_attempted.add(attempt_key)
-    panel._saliency_compute_in_progress = True
+    panel, current_widget, attempt_key = _pending_saliency(qtbot)
     error = RuntimeError("private async tuple")
 
     with capture_product_logs(logging.ERROR):

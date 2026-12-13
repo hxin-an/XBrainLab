@@ -26,8 +26,8 @@ from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
     _write_reviewed_epoch_fixture,
 )
-from tests.unit.backend.application.test_resource_guard import (
-    _write_brainvision_fixture,
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    write_brainvision_fixture,
 )
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
@@ -986,7 +986,7 @@ def test_apply_keeps_source_parent_in_place_only_while_loading(
     other = tmp_path / "other"
     other.mkdir()
     if source == "brainvision_marker":
-        eeg, _, marker = _write_brainvision_fixture(tmp_path)
+        eeg, _, marker = write_brainvision_fixture(tmp_path)
         header = eeg.read_text(encoding="utf-8")
         eeg.write_text(
             header.replace(marker.name, f"active/{marker.name}"), encoding="utf-8"
@@ -1303,7 +1303,7 @@ def test_brainvision_apply_uses_only_reviewed_marker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alias: str
 ) -> None:
     root = tmp_path.resolve()
-    header, _, marker = _write_brainvision_fixture(root)
+    header, _, marker = write_brainvision_fixture(root)
     active = root / "active"
     reviewed = root / ("Active" if alias == "case" else "reviewed")
     other = root / "other"

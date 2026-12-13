@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 
 from tests.integration import script_study as scripts
-from tests.integration.backend.test_application_service_workflow import (
-    _write_synthetic_raw_fif,
+from tests.integration.backend.training_inputs import (
+    write_synthetic_raw_fif,
 )
 from XBrainLab.backend.application.commands import (
     ApplyMontageCommand,
@@ -17,7 +17,7 @@ from XBrainLab.backend.application.errors import ApplicationError
 
 @pytest.fixture
 def labeled_session(tmp_path):
-    path = _write_synthetic_raw_fif(tmp_path)
+    path = write_synthetic_raw_fif(tmp_path)
     with scripts.analysis() as (session, _):
         scripts.import_motor(session, path, select_events=True)
         yield session

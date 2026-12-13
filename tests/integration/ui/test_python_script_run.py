@@ -171,13 +171,13 @@ def test_stale_or_closing_destination_rejects_background_script(
 def test_opened_bids_script_applies_external_event_classes_to_empty_window(
     qtbot, tmp_path, monkeypatch
 ):
-    from tests.integration.io.test_bids_timestamp_label_field import (
-        _choices,
-        _class_event_samples,
-        _write_brainvision_bids_with_generic_flash_codes,
+    from tests.integration.data_interpretation_support import (
+        flash_class_event_samples,
+        flash_trial_choices,
+        write_flash_bids,
     )
 
-    root, eeg, events = _write_brainvision_bids_with_generic_flash_codes(tmp_path)
+    root, eeg, events = write_flash_bids(tmp_path)
     eeg.with_suffix(".json").write_text('{"RecordingType":"continuous"}')
     script = tmp_path / "reviewed.py"
     script.write_text(
@@ -185,7 +185,7 @@ def test_opened_bids_script_applies_external_event_classes_to_empty_window(
         "def build_session():\n"
         "    session = Session()\n"
         f"    session.import_data(Path(__file__).parent / {root.name!r}, "
-        f"source_hint='bids', choices={_choices(eeg, events)!r}, confirmed=True)\n"
+        f"source_hint='bids', choices={flash_trial_choices(eeg, events)!r}, confirmed=True)\n"
         "    return session\n"
         "if __name__ == '__main__':\n    raise AssertionError('opened another window')\n",
         encoding="utf-8",
@@ -197,7 +197,7 @@ def test_opened_bids_script_applies_external_event_classes_to_empty_window(
     _load_script(editor, monkeypatch, script)
     assert not session.study.loaded_data_list
     _run_script(qtbot, window, editor)
-    assert _class_event_samples(scripts.backend(session)) == {
+    assert flash_class_event_samples(scripts.backend(session)) == {
         "Target 0": [100],
         "Target 1": [300],
     }

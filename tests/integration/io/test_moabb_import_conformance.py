@@ -16,6 +16,10 @@ from scripts.validation.moabb_user_journeys.import_conformance import (
     run_import_case,
 )
 from scripts.validation.run_moabb_import_conformance import _run_one
+from tests.integration.data_interpretation_support import (
+    write_brainvision_header,
+)
+from tests.interpretation_choices import class_value_decisions
 
 
 def _sha256(path: Path) -> str:
@@ -36,17 +40,7 @@ def _write_case_fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
     eeg.with_suffix(".eeg").write_bytes(
         np.arange(2_000, dtype="<f4").reshape(1_000, 2).tobytes()
     )
-    eeg.write_text(
-        "Brain Vision Data Exchange Header File Version 1.0\n"
-        "[Common Infos]\nCodepage=UTF-8\n"
-        f"DataFile={eeg.with_suffix('.eeg').name}\n"
-        f"MarkerFile={eeg.with_suffix('.vmrk').name}\n"
-        "DataFormat=BINARY\nDataOrientation=MULTIPLEXED\n"
-        "NumberOfChannels=2\nSamplingInterval=10000\n"
-        "[Binary Infos]\nBinaryFormat=IEEE_FLOAT_32\n"
-        "[Channel Infos]\nCh1=C3,,1,µV\nCh2=C4,,1,µV\n",
-        encoding="utf-8",
-    )
+    write_brainvision_header(eeg)
     eeg.with_suffix(".vmrk").write_text(
         "Brain Vision Data Exchange Marker File, Version 1.0\n"
         "[Common Infos]\nCodepage=UTF-8\n"
@@ -93,20 +87,9 @@ def _write_case_fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
                     "duration_field": "duration",
                     "time_model": "seconds",
                     "placement_method": "interval",
-                    "value_decisions": {
-                        "left": {
-                            "role": "stimulus",
-                            "keep_event": True,
-                            "use_as_class": True,
-                            "class_name": "left",
-                        },
-                        "right": {
-                            "role": "stimulus",
-                            "keep_event": True,
-                            "use_as_class": True,
-                            "class_name": "right",
-                        },
-                    },
+                    "value_decisions": class_value_decisions(
+                        {"left": "left", "right": "right"}
+                    ),
                 }
             }
         },

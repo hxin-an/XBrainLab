@@ -14,6 +14,10 @@ import pytest
 import torch
 
 from tests.split_data import materialized_dataset
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    write_brainvision_fixture,
+    write_opaque_compressed_set,
+)
 from tests.unit.backend.resource_fixtures import ObservedReader, stub_system_ram
 from XBrainLab.backend.application import resource_guard
 from XBrainLab.backend.application.owned_work import (
@@ -177,34 +181,10 @@ def test_dataset_ram_check_blocks_large_file_size_fallback(
     assert "memory mapping" not in result.message.lower()
 
 
-def _write_brainvision_fixture(
-    tmp_path: Path,
-) -> tuple[Path, Path, Path]:
-    header = tmp_path / "subject.vhdr"
-    signal = tmp_path / "signal.eeg"
-    marker = tmp_path / "events.vmrk"
-    signal.write_bytes(b"\0" * (2 * 1_000 * 4))
-    marker.write_text(
-        "Brain Vision Data Exchange Marker File, Version 1.0\n"
-        "[Common Infos]\nDataFile=signal.eeg\n[Marker Infos]\n",
-        encoding="utf-8",
-    )
-    header.write_text(
-        "Brain Vision Data Exchange Header File Version 1.0\n"
-        "[Common Infos]\nDataFile=signal.eeg\nMarkerFile=events.vmrk\n"
-        "DataFormat=BINARY\nDataOrientation=MULTIPLEXED\n"
-        "NumberOfChannels=2\nSamplingInterval=1000\n"
-        "[Binary Infos]\nBinaryFormat=IEEE_FLOAT_32\n"
-        "[Channel Infos]\nCh1=C3,,1,µV\nCh2=C4,,1,µV\n",
-        encoding="utf-8",
-    )
-    return header, signal, marker
-
-
 def test_brainvision_dependencies_do_not_duplicate_waveform_memory(
     tmp_path: Path,
 ) -> None:
-    header, signal, marker = _write_brainvision_fixture(tmp_path)
+    header, signal, marker = write_brainvision_fixture(tmp_path)
     header_only = import_resource_estimation.estimate_dataset_ram([str(header)])
     full = import_resource_estimation.estimate_dataset_ram(
         [str(header), str(signal), str(marker)]
@@ -234,7 +214,7 @@ def test_brainvision_dependency_accounting_resolves_paths_linearly(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    header, signal, marker = _write_brainvision_fixture(tmp_path)
+    header, signal, marker = write_brainvision_fixture(tmp_path)
     paths = [str(signal), str(marker)]
     for index in range(16):
         copy = tmp_path / f"run-{index}.vhdr"
@@ -355,23 +335,7 @@ def test_compressed_eeglab_without_reachable_data_header_blocks_before_load(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Bounded preflight must not guess when compressed structure hides data."""
-    import numpy as np
-    from scipy.io import savemat
-
-    set_path = tmp_path / "opaque-compressed.set"
-    savemat(
-        set_path,
-        {
-            "EEG": {
-                "opaque": np.zeros(3_000_000, dtype=np.uint8),
-                "data": np.zeros((2, 100), dtype=np.float32),
-                "nbchan": 2.0,
-                "pnts": 100.0,
-                "trials": 1.0,
-            }
-        },
-        do_compression=True,
-    )
+    set_path = write_opaque_compressed_set(tmp_path)
     stub_system_ram(monkeypatch)
 
     preflight = resource_guard.check_import_resource_preflight([str(set_path)])
@@ -894,17 +858,17 @@ def test_safe_resource_preflight_proceeds_without_confirmation(
     resource_guard.enforce_resource_preflight(preflight, confirmed=False)
 
 
-def test_import_resource_preflight_publishes_truthful_per_resource_progress(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.fixture
+def blocked_headers(tmp_path, monkeypatch):
     paths = [tmp_path / "first.bdf", tmp_path / "second.edf"]
     for path in paths:
         path.write_bytes(b"header")
     started = [Event(), Event()]
     release = [Event(), Event()]
+    inspected = []
 
     def _blocked_header(path: str, **_kwargs: Any) -> dict[str, Any]:
+        inspected.append(path)
         index = paths.index(Path(path))
         started[index].set()
         assert release[index].wait(timeout=2.0)
@@ -920,6 +884,14 @@ def test_import_resource_preflight_publishes_truthful_per_resource_progress(
         "_estimate_eeg_file_from_header",
         _blocked_header,
     )
+    return paths, started, release, inspected
+
+
+def test_import_resource_preflight_publishes_truthful_per_resource_progress(
+    blocked_headers,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, started, release, inspected = blocked_headers
     stub_system_ram(monkeypatch, available=1_000_000, total=2_000_000)
     registry = OwnedWorkRegistry()
     operation = registry.begin(OwnedWorkKind.IMPORT_APPLY, cancellable=True)
@@ -967,35 +939,13 @@ def test_import_resource_preflight_publishes_truthful_per_resource_progress(
         2,
     )
     assert len(results) == 1
+    assert inspected == [str(path) for path in paths]
 
 
 def test_import_resource_preflight_cancellation_stops_before_next_resource(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    blocked_headers,
 ) -> None:
-    paths = [tmp_path / "first.bdf", tmp_path / "second.edf"]
-    for path in paths:
-        path.write_bytes(b"header")
-    first_started = Event()
-    release_first = Event()
-    inspected: list[str] = []
-
-    def _blocked_header(path: str, **_kwargs: Any) -> dict[str, Any]:
-        inspected.append(path)
-        first_started.set()
-        assert release_first.wait(timeout=2.0)
-        return {
-            "path": path,
-            "estimate_source": "test_header",
-            "file_bytes": 6,
-            "raw_bytes": 64,
-        }
-
-    monkeypatch.setattr(
-        import_resource_estimation,
-        "_estimate_eeg_file_from_header",
-        _blocked_header,
-    )
+    paths, started, release, inspected = blocked_headers
     registry = OwnedWorkRegistry()
     operation = registry.begin(OwnedWorkKind.IMPORT_APPLY, cancellable=True)
     failures: list[BaseException] = []
@@ -1013,10 +963,11 @@ def test_import_resource_preflight_cancellation_stops_before_next_resource(
     worker = Thread(target=_run)
     worker.start()
     try:
-        assert first_started.wait(timeout=1.0)
+        assert started[0].wait(timeout=1.0)
         assert registry.cancel(operation.operation_id) is True
     finally:
-        release_first.set()
+        for event in release:
+            event.set()
         worker.join(timeout=2.0)
 
     assert not worker.is_alive()

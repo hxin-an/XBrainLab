@@ -48,9 +48,9 @@ EXPECTED_EPOCH_COUNTS = {
     "A03T": 270,
 }
 EXPECTED_SPLIT_SUMMARIES = {
-    "A01T": {
+    stem: {
         "count": 1,
-        "train_count": 165,
+        "train_count": train_count,
         "val_count": 54,
         "test_count": 54,
         "audit": {
@@ -59,31 +59,8 @@ EXPECTED_SPLIT_SUMMARIES = {
             "issues": [],
             "truncated_issue_count": 0,
         },
-    },
-    "A02T": {
-        "count": 1,
-        "train_count": 162,
-        "val_count": 54,
-        "test_count": 54,
-        "audit": {
-            "ok": True,
-            "dataset_count": 1,
-            "issues": [],
-            "truncated_issue_count": 0,
-        },
-    },
-    "A03T": {
-        "count": 1,
-        "train_count": 162,
-        "val_count": 54,
-        "test_count": 54,
-        "audit": {
-            "ok": True,
-            "dataset_count": 1,
-            "issues": [],
-            "truncated_issue_count": 0,
-        },
-    },
+    }
+    for stem, train_count in (("A01T", 165), ("A02T", 162), ("A03T", 162))
 }
 
 

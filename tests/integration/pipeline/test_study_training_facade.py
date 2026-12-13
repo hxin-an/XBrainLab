@@ -8,81 +8,30 @@ construct facade state directly; they are not product-workflow evidence.
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import mne
-import numpy as np
 import pytest
-import torch
 
 from scripts.validation.training_evidence_fixture import verify_real_training_artifacts
-from XBrainLab.backend.dataset.dataset import Dataset
-from XBrainLab.backend.dataset.epochs import Epochs
-from XBrainLab.backend.dataset.recording import Raw
+from tests.integration.backend.training_inputs import (
+    make_synthetic_dataset,
+    tiny_training_option,
+)
 from XBrainLab.backend.model_base.EEGNet import EEGNet
 from XBrainLab.backend.model_base.SCCNet import SCCNet
-from XBrainLab.backend.splitting.config import DataSplittingConfig
-from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.model_holder import ModelHolder
-from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import TrainRecordKey
 from XBrainLab.backend.training.trainer import Trainer
 
 
-def _make_tiny_dataset():
-    n_trials, n_channels, n_samples, n_classes = 12, 4, 168, 2
-    rng = np.random.default_rng(0)
-    X = rng.standard_normal((n_trials, n_channels, n_samples)).astype(np.float32)
-    y = np.arange(n_trials, dtype=int) % n_classes
-    events = np.column_stack(
-        (np.arange(n_trials), np.zeros(n_trials, dtype=int), y),
-    )
-    info = mne.create_info(
-        [f"EEG-{index}" for index in range(n_channels)],
-        sfreq=128,
-        ch_types="eeg",
-    )
-    mne_epochs = mne.EpochsArray(
-        X,
-        info,
-        events=events,
-        event_id={f"class-{index}": index for index in range(n_classes)},
-        verbose=False,
-    )
-    epoch_data = Epochs([Raw("tiny-study-epo.fif", mne_epochs)])
-    config = DataSplittingConfig(TrainingType.FULL, False, [], [])
-    dataset = Dataset(epoch_data, config)
-    dataset.set_name("tiny-study")
-    dataset.train_mask[:8] = True
-    dataset.val_mask[8:10] = True
-    dataset.test_mask[10:] = True
-    dataset.remaining_mask[:] = False
-
-    masks = np.stack((dataset.train_mask, dataset.val_mask, dataset.test_mask))
-    np.testing.assert_array_equal(masks.sum(axis=0), np.ones(n_trials))
-    return dataset
-
-
-def _make_option(tmp_path, epoch=1, repeat=1):
-    return TrainingOption(
-        output_dir=str(tmp_path / "training-output"),
-        optim=torch.optim.Adam,
-        optim_params={},
-        use_cpu=True,
-        gpu_idx=None,
-        epoch=epoch,
-        bs=2,
-        lr=0.001,
-        checkpoint_epoch=1,
-        evaluation_option=TrainingEvaluation.VAL_ACC,
-        repeat_num=repeat,
-    )
-
-
 def _configured_study(tmp_path, model=EEGNet, *, folds=1, epoch=1, repeat=1):
     study = Study()
-    study.data_manager.datasets = [_make_tiny_dataset() for _ in range(folds)]
+    study.data_manager.datasets = [
+        make_synthetic_dataset("tiny-study")[0] for _ in range(folds)
+    ]
     study.training_manager.apply_configuration(
-        training_option=_make_option(tmp_path, epoch, repeat),
+        training_option=tiny_training_option(
+            tmp_path / "training-output", epoch=epoch, repeat=repeat
+        ),
         model_holder=ModelHolder(model, {}),
     )
     return study
@@ -94,12 +43,12 @@ class TestStudyGeneratePlan:
         self, tmp_path, force_update
     ):
         study = Study()
-        datasets = [_make_tiny_dataset() for _ in range(3)]
+        datasets = [make_synthetic_dataset("tiny-study")[0] for _ in range(3)]
         study.data_manager.datasets = list(datasets)
         previous = Trainer([])
         study.training_manager.trainer = previous
         holder = ModelHolder(EEGNet, {})
-        option = _make_option(tmp_path, epoch=2)
+        option = tiny_training_option(tmp_path / "training-output", epoch=2)
         study.training_manager.apply_configuration(
             training_option=option, model_holder=holder
         )
@@ -134,9 +83,9 @@ class TestStudyGeneratePlan:
     def test_missing_input(self, tmp_path, missing, message):
         study = Study()
         if missing != "dataset":
-            study.data_manager.datasets = [_make_tiny_dataset()]
+            study.data_manager.datasets = [make_synthetic_dataset("tiny-study")[0]]
         options = {
-            "training_option": _make_option(tmp_path),
+            "training_option": tiny_training_option(tmp_path / "training-output"),
             "model_holder": ModelHolder(EEGNet, {}),
         }
         options.pop(missing, None)

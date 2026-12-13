@@ -99,13 +99,13 @@ def test_channel_selection_and_manual_electrodes_replay_together(tmp_path):
 def test_replay_uses_ready_bids_positions_for_epoch_and_training_input(tmp_path):
     import mne
 
-    from tests.integration.backend.test_application_service_workflow import (
-        _write_synthetic_raw_fif,
+    from tests.integration.backend.training_inputs import (
+        write_synthetic_raw_fif,
     )
 
     root, path = scripts.bids_layout_files(tmp_path)
     eeg = mne.io.read_raw_fif(
-        _write_synthetic_raw_fif(tmp_path), preload=True, verbose=False
+        write_synthetic_raw_fif(tmp_path), preload=True, verbose=False
     )
     eeg.pick(["EEG0", "EEG1", "EEG2"]).rename_channels(
         {"EEG0": "C3", "EEG1": "Cz", "EEG2": "C4"}

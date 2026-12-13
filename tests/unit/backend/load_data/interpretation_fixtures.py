@@ -80,3 +80,66 @@ def admitted_reader(paths: list[str], monkeypatch=None) -> AdmittedResourceReade
     return AdmittedResourceReader.from_resource_preflight(
         paths, check_import_resource_preflight(paths)
     )
+
+
+def brainvision_integrity_fixture(
+    tmp_path: Path,
+    *,
+    dependency_suffix: str,
+) -> tuple[Path, Path]:
+    fixture_root = (
+        Path(__file__).resolve().parents[4]
+        / "tests"
+        / "fixtures"
+        / "data"
+        / "multiformat"
+    )
+    stem = "A01T-mini-real"
+    for suffix in (".vhdr", ".eeg", ".vmrk"):
+        source = fixture_root / f"{stem}{suffix}"
+        (tmp_path / source.name).write_bytes(source.read_bytes())
+    return tmp_path / f"{stem}.vhdr", tmp_path / f"{stem}{dependency_suffix}"
+
+
+def write_brainvision_fixture(
+    tmp_path: Path,
+) -> tuple[Path, Path, Path]:
+    header = tmp_path / "subject.vhdr"
+    signal = tmp_path / "signal.eeg"
+    marker = tmp_path / "events.vmrk"
+    signal.write_bytes(b"\0" * (2 * 1_000 * 4))
+    marker.write_text(
+        "Brain Vision Data Exchange Marker File, Version 1.0\n"
+        "[Common Infos]\nDataFile=signal.eeg\n[Marker Infos]\n",
+        encoding="utf-8",
+    )
+    header.write_text(
+        "Brain Vision Data Exchange Header File Version 1.0\n"
+        "[Common Infos]\nDataFile=signal.eeg\nMarkerFile=events.vmrk\n"
+        "DataFormat=BINARY\nDataOrientation=MULTIPLEXED\n"
+        "NumberOfChannels=2\nSamplingInterval=1000\n"
+        "[Binary Infos]\nBinaryFormat=IEEE_FLOAT_32\n"
+        "[Channel Infos]\nCh1=C3,,1,µV\nCh2=C4,,1,µV\n",
+        encoding="utf-8",
+    )
+    return header, signal, marker
+
+
+def write_opaque_compressed_set(tmp_path: Path) -> Path:
+    from scipy.io import savemat
+
+    set_path = tmp_path / "opaque-compressed.set"
+    savemat(
+        set_path,
+        {
+            "EEG": {
+                "opaque": np.zeros(3_000_000, dtype=np.uint8),
+                "data": np.zeros((2, 100), dtype=np.float32),
+                "nbchan": 2.0,
+                "pnts": 100.0,
+                "trials": 1.0,
+            }
+        },
+        do_compression=True,
+    )
+    return set_path

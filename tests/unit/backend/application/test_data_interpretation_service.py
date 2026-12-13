@@ -21,6 +21,10 @@ from tests.unit.backend.application.discovery_commands import (
 from tests.unit.backend.application.preprocess_test_support import (
     _write_reviewed_epoch_fixture,
 )
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    brainvision_integrity_fixture,
+    write_opaque_compressed_set,
+)
 from tests.unit.backend.path_assertions import assert_filesystem_path_lists_equal
 from XBrainLab.backend.application import ApplicationService, resource_guard
 from XBrainLab.backend.application import (
@@ -229,25 +233,6 @@ def test_apply_resource_preflight_publishes_scope_estimate_and_finalize_stages(
     ]
 
 
-def _brainvision_integrity_fixture(
-    tmp_path: Path,
-    *,
-    dependency_suffix: str,
-) -> tuple[Path, Path]:
-    fixture_root = (
-        Path(__file__).resolve().parents[4]
-        / "tests"
-        / "fixtures"
-        / "data"
-        / "multiformat"
-    )
-    stem = "A01T-mini-real"
-    for suffix in (".vhdr", ".eeg", ".vmrk"):
-        source = fixture_root / f"{stem}{suffix}"
-        (tmp_path / source.name).write_bytes(source.read_bytes())
-    return tmp_path / f"{stem}.vhdr", tmp_path / f"{stem}{dependency_suffix}"
-
-
 def _non_bids_interpretation_source(
     tmp_path: Path,
     source_format: str,
@@ -261,7 +246,7 @@ def _non_bids_interpretation_source(
         source.write_bytes(b"EDF header only")
         return tmp_path, "folder"
     if source_format == "brainvision":
-        source, _dependency = _brainvision_integrity_fixture(
+        source, _dependency = brainvision_integrity_fixture(
             tmp_path,
             dependency_suffix=".eeg",
         )
@@ -728,23 +713,7 @@ def test_preview_blocks_unbounded_compressed_set_before_internal_event_read(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import numpy as np
-    from scipy.io import savemat
-
-    set_path = tmp_path / "opaque-compressed.set"
-    savemat(
-        set_path,
-        {
-            "EEG": {
-                "opaque": np.zeros(3_000_000, dtype=np.uint8),
-                "data": np.zeros((2, 100), dtype=np.float32),
-                "nbchan": 2.0,
-                "pnts": 100.0,
-                "trials": 1.0,
-            }
-        },
-        do_compression=True,
-    )
+    set_path = write_opaque_compressed_set(tmp_path)
     service = _service()
     run_discovery(
         service, ScanSourceCommand(source_path=str(set_path), source_hint="file")

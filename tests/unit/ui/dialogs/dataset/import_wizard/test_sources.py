@@ -828,6 +828,21 @@ def test_skip_labels_only_rechecks_new_label_edits(
         assert dialog.get_result()["choices"]["skip_labels"] is False
 
 
+def _embedded_event_preview():
+    return {
+        "candidate_label_events": [
+            _event(
+                "769",
+                72,
+                use_as="Class label",
+                coverage="1/1 files",
+                evidence="Repeated count",
+            )
+        ],
+        "not_used_events": [],
+    }
+
+
 def test_match_labels_selecting_source_after_skip_clears_skip_choice(qtbot):
     dialog = _make_dialog(
         qtbot,
@@ -835,16 +850,7 @@ def test_match_labels_selecting_source_after_skip_clears_skip_choice(qtbot):
         preview={
             "internal_event_preview": {
                 "pattern_status": "Shared event pattern detected",
-                "candidate_label_events": [
-                    _event(
-                        "769",
-                        72,
-                        use_as="Class label",
-                        coverage="1/1 files",
-                        evidence="Repeated count",
-                    )
-                ],
-                "not_used_events": [],
+                **_embedded_event_preview(),
             },
         },
         decision="safe",
@@ -873,18 +879,7 @@ def test_dialog_rehydrates_skip_exclusions_and_embedded_source_choices(qtbot):
         scan_result=_gdf_scan(label_path),
         preview={
             "label_carrier_preview": [],
-            "internal_event_preview": {
-                "candidate_label_events": [
-                    _event(
-                        "769",
-                        72,
-                        use_as="Class label",
-                        coverage="1/1 files",
-                        evidence="Repeated count",
-                    )
-                ],
-                "not_used_events": [],
-            },
+            "internal_event_preview": _embedded_event_preview(),
         },
         decision="safe",
         choices={

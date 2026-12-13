@@ -125,6 +125,23 @@ def _build_controlled_oracle_split(epochs: Epochs) -> Dataset:
     return dataset
 
 
+def _oracle_training_option(output_dir: Path) -> TrainingOption:
+    return TrainingOption(
+        output_dir=str(output_dir),
+        optim=torch.optim.Adam,
+        optim_params={},
+        use_cpu=True,
+        gpu_idx=None,
+        epoch=1,
+        bs=4,
+        lr=0.001,
+        checkpoint_epoch=0,
+        evaluation_option=TrainingEvaluation.LAST_EPOCH,
+        repeat_num=1,
+        seed=1729,
+    )
+
+
 @pytest.mark.platform_contract
 def test_individual_subject_folds_finish_and_reload_from_nested_output(
     tmp_path: Path,
@@ -150,20 +167,7 @@ def test_individual_subject_folds_finish_and_reload_from_nested_output(
     assert len(datasets) == 15
     monkeypatch.chdir(tmp_path)
     output = tmp_path / ("o" * (145 - len(str(tmp_path)) - 1))
-    option = TrainingOption(
-        output_dir=str(output.relative_to(tmp_path)),
-        optim=torch.optim.Adam,
-        optim_params={},
-        use_cpu=True,
-        gpu_idx=None,
-        epoch=1,
-        bs=4,
-        lr=0.001,
-        checkpoint_epoch=0,
-        evaluation_option=TrainingEvaluation.LAST_EPOCH,
-        repeat_num=1,
-        seed=1729,
-    )
+    option = _oracle_training_option(output.relative_to(tmp_path))
     holders = [
         TrainingPlanHolder(
             ModelHolder(EEGNet, {"f1": 2, "f2": 4, "d": 1}), dataset, option, {}
@@ -228,20 +232,7 @@ def test_deterministic_oracle_preserves_semantics_and_held_out_outputs(
     assert set().union(*split_indices.values()) == set(range(len(EXPECTED_CLASSES)))
 
     output_root = tmp_path / "training-output"
-    option = TrainingOption(
-        output_dir=str(output_root),
-        optim=torch.optim.Adam,
-        optim_params={},
-        use_cpu=True,
-        gpu_idx=None,
-        epoch=1,
-        bs=4,
-        lr=0.001,
-        checkpoint_epoch=0,
-        evaluation_option=TrainingEvaluation.LAST_EPOCH,
-        repeat_num=1,
-        seed=1729,
-    )
+    option = _oracle_training_option(output_root)
     plan = TrainingPlanHolder(
         ModelHolder(EEGNet, {"f1": 2, "f2": 4, "d": 1}),
         dataset,

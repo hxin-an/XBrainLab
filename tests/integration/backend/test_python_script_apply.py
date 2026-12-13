@@ -3,10 +3,10 @@
 import pytest
 
 from tests.integration import script_study as scripts
-from tests.integration.backend.test_application_service_workflow import (
-    _write_synthetic_raw_fif,
+from tests.integration.backend.training_inputs import (
+    one_epoch,
+    write_synthetic_raw_fif,
 )
-from tests.integration.backend.training_inputs import one_epoch
 from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
     EvaluateCommand,
@@ -203,7 +203,7 @@ def test_script_preserves_and_allows_completion_of_pending_desktop_import(studie
 def test_completed_pipeline_rollback_retry_and_read_after_source_closes(
     tmp_path, monkeypatch
 ):
-    path = _write_synthetic_raw_fif(tmp_path)
+    path = write_synthetic_raw_fif(tmp_path)
     with (
         scripts.analysis() as (live_session, live),
         scripts.analysis() as (staged_session, staged),

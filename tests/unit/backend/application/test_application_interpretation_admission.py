@@ -24,6 +24,9 @@ from tests.unit.backend.application.discovery_commands import (
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
 )
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    brainvision_integrity_fixture,
+)
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -67,19 +70,8 @@ def _prepared_apply_integrity_fixture(
         selected.write_bytes(b"selected EEG content")
         return selected, selected
     if resource_kind in {"brainvision_data", "brainvision_markers"}:
-        fixture_root = (
-            Path(__file__).resolve().parents[4]
-            / "tests"
-            / "fixtures"
-            / "data"
-            / "multiformat"
-        )
-        stem = "A01T-mini-real"
-        for suffix in (".vhdr", ".eeg", ".vmrk"):
-            source = fixture_root / f"{stem}{suffix}"
-            (tmp_path / source.name).write_bytes(source.read_bytes())
         dependency = ".eeg" if resource_kind == "brainvision_data" else ".vmrk"
-        return tmp_path / f"{stem}.vhdr", tmp_path / f"{stem}{dependency}"
+        return brainvision_integrity_fixture(tmp_path, dependency_suffix=dependency)
     if resource_kind == "eeglab_fdt":
         from scipy.io import savemat
 

@@ -12,7 +12,11 @@ from PyQt6 import sip
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QWidget
 
-from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from tests.integration.data_interpretation_support import (
+    MNE_BIDS_EEG,
+    MNE_BIDS_ROOT,
+    mne_bids_choices,
+)
 from tests.integration.ui.modal_helpers import visible_modal_dialog
 from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
@@ -46,12 +50,6 @@ from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
 )
 from XBrainLab.ui.panels.dataset.panel import DatasetPanel
 
-PUBLIC_DATA_DIR = resolve_public_fixture_dir()
-MNE_BIDS_ROOT = PUBLIC_DATA_DIR / "mne-bids-tiny-eeg"
-MNE_BIDS_EEG_DIR = MNE_BIDS_ROOT / "sub-01" / "ses-eeg" / "eeg"
-MNE_BIDS_EEG = MNE_BIDS_EEG_DIR / "sub-01_ses-eeg_task-rest_eeg.vhdr"
-MNE_BIDS_EVENTS = MNE_BIDS_EEG_DIR / "sub-01_ses-eeg_task-rest_events.tsv"
-
 pytestmark = [
     pytest.mark.optional_public_fixture,
     pytest.mark.usefixtures("allow_real_modals"),
@@ -84,35 +82,6 @@ class _ImportRuntime:
     candidate_id: str
 
 
-def _bids_choices() -> dict[str, Any]:
-    return {
-        "selected_eeg_files": [str(MNE_BIDS_EEG)],
-        "label_carrier_choices": {
-            str(MNE_BIDS_EVENTS): {
-                "label_field": "trial_type",
-                "anchor": "onset",
-                "duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "interval",
-                "value_decisions": {
-                    "show_stimulus": {
-                        "role": "stimulus",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": "show_stimulus",
-                    },
-                    "start_experiment": {
-                        "role": "system",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": "start_experiment",
-                    },
-                },
-            }
-        },
-    }
-
-
 def _build_runtime(qtbot) -> _ImportRuntime:
     if not MNE_BIDS_EEG.exists():
         pytest.skip(
@@ -128,7 +97,7 @@ def _build_runtime(qtbot) -> _ImportRuntime:
         ReviewInterpretationCommand(
             source_path=str(MNE_BIDS_ROOT),
             source_hint="bids",
-            choices=_bids_choices(),
+            choices=mne_bids_choices(),
         )
     )
     assert review_result.ok, review_result.message

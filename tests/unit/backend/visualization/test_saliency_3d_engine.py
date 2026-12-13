@@ -141,6 +141,15 @@ def test_3d_assets_share_exact_geometry_and_reload_when_files_change(
     assert len(Saliency3DEngine._mesh_cache) == 1
 
 
+def _one_based_label_keys(saliency_store):
+    return tuple(
+        Saliency3DEngine._resolve_saliency_label_key(
+            saliency_store, _OneBasedEpochData(), label
+        )
+        for label in ("left", "right")
+    )
+
+
 def test_3d_saliency_key_resolution_does_not_confuse_one_based_event_codes_with_class_keys() -> (
     None
 ):
@@ -149,19 +158,7 @@ def test_3d_saliency_key_resolution_does_not_confuse_one_based_event_codes_with_
         1: np.ones((2, 4, 32)) * 2,
     }
 
-    left_key = Saliency3DEngine._resolve_saliency_label_key(
-        saliency_store,
-        _OneBasedEpochData(),
-        "left",
-    )
-    right_key = Saliency3DEngine._resolve_saliency_label_key(
-        saliency_store,
-        _OneBasedEpochData(),
-        "right",
-    )
-
-    assert left_key == 0
-    assert right_key == 1
+    assert _one_based_label_keys(saliency_store) == (0, 1)
 
 
 def test_3d_saliency_key_resolution_preserves_raw_event_code_keys() -> None:
@@ -170,19 +167,7 @@ def test_3d_saliency_key_resolution_preserves_raw_event_code_keys() -> None:
         2: np.ones((2, 4, 32)) * 2,
     }
 
-    left_key = Saliency3DEngine._resolve_saliency_label_key(
-        saliency_store,
-        _OneBasedEpochData(),
-        "left",
-    )
-    right_key = Saliency3DEngine._resolve_saliency_label_key(
-        saliency_store,
-        _OneBasedEpochData(),
-        "right",
-    )
-
-    assert left_key == 1
-    assert right_key == 2
+    assert _one_based_label_keys(saliency_store) == (1, 2)
 
 
 def test_3d_saliency_key_resolution_does_not_substitute_another_class() -> None:

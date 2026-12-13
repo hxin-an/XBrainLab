@@ -383,23 +383,21 @@ class TestPerUserSettingsBoundary:
         assert default_path == config_dir / "settings.json"
         assert default_path != Path(AppConfig.BASE_DIR) / "settings.json"
 
-    def test_first_run_writes_defaults_only_to_per_user_path(self, tmp_path):
+    @pytest.fixture
+    def settings_paths(self, tmp_path, monkeypatch):
         user_path = tmp_path / "user" / "settings.json"
-        missing_legacy_path = tmp_path / "repo" / "settings.json"
+        legacy_path = tmp_path / "repo" / "settings.json"
+        monkeypatch.setattr(
+            LLMConfig, "_default_settings_path", staticmethod(lambda: str(user_path))
+        )
+        monkeypatch.setattr(
+            LLMConfig, "_legacy_settings_path", staticmethod(lambda: str(legacy_path))
+        )
+        return user_path, legacy_path
 
-        with (
-            patch.object(
-                LLMConfig,
-                "_default_settings_path",
-                return_value=str(user_path),
-            ),
-            patch.object(
-                LLMConfig,
-                "_legacy_settings_path",
-                return_value=str(missing_legacy_path),
-            ),
-        ):
-            loaded = LLMConfig.load_from_file()
+    def test_first_run_writes_defaults_only_to_per_user_path(self, settings_paths):
+        user_path, missing_legacy_path = settings_paths
+        loaded = LLMConfig.load_from_file()
 
         assert loaded is not None
         assert loaded.model_name == LLMConfig.default_local_model_id()
@@ -409,29 +407,13 @@ class TestPerUserSettingsBoundary:
     def test_first_run_uses_model_cache_override_without_persisting_it(
         self,
         tmp_path,
+        settings_paths,
+        monkeypatch,
     ):
-        user_path = tmp_path / "user" / "settings.json"
-        missing_legacy_path = tmp_path / "repo" / "settings.json"
+        user_path, missing_legacy_path = settings_paths
         model_cache = tmp_path / "model-cache"
-
-        with (
-            patch.dict(
-                os.environ,
-                {"XBRAINLAB_MODEL_CACHE_DIR": str(model_cache)},
-                clear=False,
-            ),
-            patch.object(
-                LLMConfig,
-                "_default_settings_path",
-                return_value=str(user_path),
-            ),
-            patch.object(
-                LLMConfig,
-                "_legacy_settings_path",
-                return_value=str(missing_legacy_path),
-            ),
-        ):
-            loaded = LLMConfig.load_from_file()
+        monkeypatch.setenv("XBRAINLAB_MODEL_CACHE_DIR", str(model_cache))
+        loaded = LLMConfig.load_from_file()
 
         assert loaded is not None
         assert loaded.cache_dir == str(model_cache)
@@ -440,11 +422,10 @@ class TestPerUserSettingsBoundary:
 
     def test_retired_legacy_file_migrates_to_default_without_modifying_source(
         self,
-        tmp_path,
+        settings_paths,
         capture_product_logs,
     ):
-        user_path = tmp_path / "user" / "settings.json"
-        legacy_path = tmp_path / "repo" / "settings.json"
+        user_path, legacy_path = settings_paths
         legacy_path.parent.mkdir(parents=True)
         legacy_model = "microsoft/Phi-3.5-mini-instruct"
         legacy_path.write_text(
@@ -453,19 +434,7 @@ class TestPerUserSettingsBoundary:
         )
         original_legacy = legacy_path.read_bytes()
 
-        with (
-            capture_product_logs(logging.INFO) as captured,
-            patch.object(
-                LLMConfig,
-                "_default_settings_path",
-                return_value=str(user_path),
-            ),
-            patch.object(
-                LLMConfig,
-                "_legacy_settings_path",
-                return_value=str(legacy_path),
-            ),
-        ):
+        with capture_product_logs(logging.INFO) as captured:
             first = LLMConfig.load_from_file()
             assert legacy_path.read_bytes() == original_legacy
             legacy_path.write_text(
@@ -484,9 +453,10 @@ class TestPerUserSettingsBoundary:
         assert persisted["local"]["model_name"] == product_model
         assert "Migrated local LLM settings" in captured.text
 
-    def test_existing_malformed_user_file_never_falls_back_to_legacy(self, tmp_path):
-        user_path = tmp_path / "user" / "settings.json"
-        legacy_path = tmp_path / "repo" / "settings.json"
+    def test_existing_malformed_user_file_never_falls_back_to_legacy(
+        self, settings_paths
+    ):
+        user_path, legacy_path = settings_paths
         user_path.parent.mkdir(parents=True)
         legacy_path.parent.mkdir(parents=True)
         user_path.write_text("{not-json", encoding="utf-8")
@@ -495,30 +465,17 @@ class TestPerUserSettingsBoundary:
             encoding="utf-8",
         )
 
-        with (
-            patch.object(
-                LLMConfig,
-                "_default_settings_path",
-                return_value=str(user_path),
-            ),
-            patch.object(
-                LLMConfig,
-                "_legacy_settings_path",
-                return_value=str(legacy_path),
-            ),
-        ):
-            loaded = LLMConfig.load_from_file()
+        loaded = LLMConfig.load_from_file()
 
         assert loaded is None
         assert user_path.read_text(encoding="utf-8") == "{not-json"
 
     def test_failed_migration_write_does_not_use_legacy_as_runtime_config(
         self,
-        tmp_path,
+        settings_paths,
         capture_product_logs,
     ):
-        user_path = tmp_path / "user" / "settings.json"
-        legacy_path = tmp_path / "repo" / "settings.json"
+        _, legacy_path = settings_paths
         legacy_path.parent.mkdir(parents=True)
         legacy_path.write_text(
             json.dumps(_settings_payload("legacy/not-persisted")),
@@ -527,16 +484,6 @@ class TestPerUserSettingsBoundary:
 
         with (
             capture_product_logs(logging.INFO) as captured,
-            patch.object(
-                LLMConfig,
-                "_default_settings_path",
-                return_value=str(user_path),
-            ),
-            patch.object(
-                LLMConfig,
-                "_legacy_settings_path",
-                return_value=str(legacy_path),
-            ),
             patch.object(LLMConfig, "save_to_file", return_value=False),
         ):
             loaded = LLMConfig.load_from_file()

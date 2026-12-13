@@ -14,11 +14,9 @@ import pytest
 from tests.integration.data_interpretation_support import (
     apply_reviewed,
     execute_ok,
+    flash_trial_choices,
     preview_bids,
-)
-from tests.integration.io.test_bids_timestamp_label_field import (
-    _choices,
-    _write_brainvision_bids_with_generic_flash_codes,
+    write_flash_bids,
 )
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -34,9 +32,7 @@ from XBrainLab.backend.load_data.recipe import ImportRecipe
 
 
 def _fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
-    root, eeg, events = _write_brainvision_bids_with_generic_flash_codes(
-        tmp_path.resolve()
-    )
+    root, eeg, events = write_flash_bids(tmp_path.resolve())
     eeg.with_suffix(".eeg").write_bytes(
         np.arange(2_000, dtype="<f4").reshape(1_000, 2).tobytes()
     )
@@ -81,7 +77,7 @@ def test_bids_preview_uses_overriding_field_definition_for_level_suggestions(
         local_metadata["trial_id"] = local_field
     events.with_suffix(".json").write_text(json.dumps(local_metadata), encoding="utf-8")
     with closing(ApplicationService()) as service:
-        preview = preview_bids(service, root, _choices(eeg, events))
+        preview = preview_bids(service, root, flash_trial_choices(eeg, events))
         plan = preview.diagnostics["candidate"]["label_carrier_plan"][0]
         assert plan["selected_label_field_levels_available"] is bool(expected_names)
         for code in ("0", "1"):
@@ -139,7 +135,7 @@ def test_entity_subset_json_suggestions_preserve_explicit_classes_and_signal(
 ) -> None:
     root, eeg, events, _metadata, prefix = _entity_subset_fixture(tmp_path, variant)
     with closing(ApplicationService()) as service:
-        preview = preview_bids(service, root, _choices(eeg, events))
+        preview = preview_bids(service, root, flash_trial_choices(eeg, events))
         plan = preview.diagnostics["candidate"]["label_carrier_plan"][0]
         assert {
             code: plan["value_decisions"][code]["suggested_name"] for code in ("0", "1")
@@ -168,7 +164,7 @@ def test_applicable_json_change_after_validation_refuses_publication(
     if new_file:
         metadata.unlink()
     with closing(ApplicationService()) as service:
-        preview_bids(service, root, _choices(eeg, events))
+        preview_bids(service, root, flash_trial_choices(eeg, events))
         validated = execute_ok(service, ValidateInterpretationCommand())
         assert not validated.state.interpretation.blocked_reasons
         directory_mtime = metadata.parent.stat().st_mtime_ns
@@ -191,7 +187,7 @@ def test_same_level_applicable_json_ambiguity_cannot_publish(tmp_path: Path) -> 
         )
         scan = service.execute(ScanSourceCommand(str(root), source_hint="bids"))
         preview = service.execute(
-            PreviewInterpretationCommand(choices=_choices(eeg, events))
+            PreviewInterpretationCommand(choices=flash_trial_choices(eeg, events))
         )
         validated = service.execute(ValidateInterpretationCommand())
         assert (
@@ -235,7 +231,7 @@ def test_new_json_during_detached_prepare_cannot_publish(
         return prepared
 
     with closing(ApplicationService()) as service:
-        preview_bids(service, root, _choices(eeg, events))
+        preview_bids(service, root, flash_trial_choices(eeg, events))
         validated = service.execute(ValidateInterpretationCommand())
         assert validated.ok and not validated.state.interpretation.blocked_reasons
         monkeypatch.setattr(
@@ -276,7 +272,10 @@ def test_unselected_subject_json_ambiguity_does_not_block_selected_run(
             ),
         )
         assert scanned.diagnostics["scan_result"]["eeg_files"] == [str(eeg)]
-        execute_ok(service, PreviewInterpretationCommand(choices=_choices(eeg, events)))
+        execute_ok(
+            service,
+            PreviewInterpretationCommand(choices=flash_trial_choices(eeg, events)),
+        )
         _assert_applied_labels(service)
 
 
@@ -299,7 +298,7 @@ def test_unrelated_json_does_not_change_selected_review_or_block_apply(
     other.parent.mkdir(parents=True, exist_ok=True)
     other.write_text("invalid JSON must not be read", encoding="utf-8")
     with closing(ApplicationService()) as service:
-        preview = preview_bids(service, root, _choices(eeg, events))
+        preview = preview_bids(service, root, flash_trial_choices(eeg, events))
         plan = preview.diagnostics["candidate"]["label_carrier_plan"][0]
         assert {
             code: plan["value_decisions"][code]["suggested_name"] for code in ("0", "1")
@@ -333,7 +332,7 @@ def test_alias_carrier_choices_preserve_reviewed_classes_and_recipe(
     root, eeg, events = _fixture(tmp_path)
     (root / "alias-prefix").mkdir()
     alias = root / "alias-prefix" / ".." / events.relative_to(root)
-    choices = _choices(eeg, events)
+    choices = flash_trial_choices(eeg, events)
     carrier_choice = choices["label_carrier_choices"].pop(str(events))
     key = events.name if key_kind == "basename" else str(alias)
     choices["label_carrier_choices"][key] = carrier_choice
@@ -386,8 +385,8 @@ def test_invalid_carrier_choice_identity_is_rejected_before_publication_and_can_
     tmp_path: Path, invalid_kind: str
 ) -> None:
     root, eeg, events = _fixture(tmp_path)
-    choices = _choices(eeg, events)
-    valid_choices = _choices(eeg, events)
+    choices = flash_trial_choices(eeg, events)
+    valid_choices = flash_trial_choices(eeg, events)
     carrier_choice = choices["label_carrier_choices"].pop(str(events))
     if invalid_kind in {"outside_path", "outside_required"}:
         outside = tmp_path / "outside" / events.name
@@ -429,7 +428,7 @@ def test_single_recording_reads_its_reviewed_bids_table(
     events.write_text(
         "onset\tduration\ttrial_id\n1.0\t0\t0\n3.0\t0\t1\n", encoding="utf-8"
     )
-    choices = _choices(eeg, events)
+    choices = flash_trial_choices(eeg, events)
     choices["label_carrier_choices"][str(events)]["selected_target_file"] = str(eeg)
     with closing(ApplicationService()) as service:
         execute_ok(
@@ -531,7 +530,7 @@ def test_remap_cannot_overwrite_another_carriers_classes(
 ):
     _root, eeg, events = _fixture(tmp_path)
     missing = tmp_path / "missing" / events.name
-    choices = _choices(eeg, events)
+    choices = flash_trial_choices(eeg, events)
     plan = choices["label_carrier_choices"][str(events)]
     decisions = plan["value_decisions"]
     choices["required_label_carriers"] = [str(events), str(missing)][:required_count]
@@ -562,7 +561,7 @@ def test_generic_preview_checks_duration_for_retained_events(
         "onset\tDuration\ttrial_id\n1.0\t0\t0\n2.0\tn/a\tother\n3.0\t0\t1\n",
         encoding="utf-8",
     )
-    choices = _choices(eeg, events)
+    choices = flash_trial_choices(eeg, events)
     carrier = choices["label_carrier_choices"][str(events)]
     carrier["selected_target_file"] = str(eeg)
     carrier["value_decisions"]["other"] = {
@@ -600,7 +599,7 @@ def test_generic_onsets_without_duration_column(
 ) -> None:
     _root, eeg, events = _fixture(tmp_path)
     events.write_text("onset\ttrial_id\n1.0\t0\n3.0\t1\n", encoding="utf-8")
-    choices = _choices(eeg, events)
+    choices = flash_trial_choices(eeg, events)
     carrier = choices["label_carrier_choices"][str(events)]
     carrier["selected_target_file"] = str(eeg)
     if not request_duration:
@@ -633,7 +632,7 @@ def test_generic_placement_uses_the_paired_recording_bounds(
     tmp_path: Path, onset, duration, keep, blocked
 ) -> None:
     _root, eeg, events = _fixture(tmp_path)
-    choices = _choices(eeg, events)
+    choices = flash_trial_choices(eeg, events)
     carrier = choices["label_carrier_choices"][str(events)]
     carrier["value_decisions"]["other"] = {
         "role": "stimulus",

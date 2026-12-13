@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from tests.unit.backend.application.analysis_data import partial_saliency_record
 from XBrainLab.backend.application.saliency_coverage import (
     SaliencyCoverageProjector,
 )
@@ -62,25 +63,7 @@ def _eval_record(
 
 def test_projector_preserves_method_class_and_run_coverage_contract() -> None:
     projector = SaliencyCoverageProjector()
-    eval_record = SimpleNamespace(
-        saliency_context=SimpleNamespace(
-            class_map=((769, "Left hand"), (770, "Right hand")),
-            channel_names=("C3", "C4"),
-            epoch_sample_count=2,
-        ),
-        saliency_context_status="verified",
-        gradient={
-            0: np.ones((1, 2, 2), dtype=np.float32),
-            1: np.empty((0, 2, 2), dtype=np.float32),
-        },
-        gradient_input={
-            0: np.full((1, 2, 2), 0.5, dtype=np.float32),
-            1: np.full((1, 2, 2), 0.25, dtype=np.float32),
-        },
-        smoothgrad={},
-        smoothgrad_sq={},
-        vargrad={},
-    )
+    eval_record = partial_saliency_record()
 
     coverage = projector.project_run(
         eval_record,

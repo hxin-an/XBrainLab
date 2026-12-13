@@ -116,6 +116,31 @@ def _saliency_render_publication(
 # ====================================================================
 
 
+def _classify_source(handler, path, **classification):
+    commands = []
+
+    def fake_async(_panel, command, *, on_result, **_kwargs):
+        commands.append(command)
+        on_result(
+            _command_result(payload_type="source_classification", **classification)
+        )
+        return True
+
+    with patch(
+        "XBrainLab.ui.application_capabilities.execute_application_command_async",
+        side_effect=fake_async,
+    ):
+        outcome = handler._data_interpretation._start_source_classification_async(path)
+
+    assert outcome is not None
+    assert outcome.status is InteractionStatus.ACCEPTED
+    assert len(commands) == 1
+    assert isinstance(commands[0], ScanSourceCommand)
+    assert commands[0].source_path == path
+    assert commands[0].source_hint == "auto"
+    assert commands[0].catalog_only is True
+
+
 class TestDatasetActionHandler:
     @pytest.fixture
     def handler(self, qtbot, monkeypatch):
@@ -144,39 +169,13 @@ class TestDatasetActionHandler:
         self,
         handler,
     ):
-        commands = []
+        with patch.object(
+            handler._data_interpretation,
+            "_run_data_interpretation_import",
+            return_value=InteractionOutcome.accepted("review scheduled"),
+        ) as review:
+            _classify_source(handler, "/data/eeg", source_kind="folder")
 
-        def fake_async(_panel, command, *, on_result, **_kwargs):
-            commands.append(command)
-            on_result(
-                _command_result(
-                    payload_type="source_classification",
-                    source_kind="folder",
-                )
-            )
-            return True
-
-        with (
-            patch(
-                "XBrainLab.ui.application_capabilities.execute_application_command_async",
-                side_effect=fake_async,
-            ),
-            patch.object(
-                handler._data_interpretation,
-                "_run_data_interpretation_import",
-                return_value=InteractionOutcome.accepted("review scheduled"),
-            ) as review,
-        ):
-            outcome = handler._data_interpretation._start_source_classification_async(
-                "/data/eeg"
-            )
-
-        assert outcome is not None
-        assert outcome.status is InteractionStatus.ACCEPTED
-        assert len(commands) == 1
-        assert isinstance(commands[0], ScanSourceCommand)
-        assert commands[0].source_hint == "auto"
-        assert commands[0].catalog_only is True
         review.assert_called_once_with(["/data/eeg"], source_hint="folder")
 
     def test_typed_bids_classification_reuses_subject_selector(
@@ -188,33 +187,15 @@ class TestDatasetActionHandler:
             "subjects": [{"subject": "01", "eeg_file_count": 1}],
         }
 
-        def fake_async(_panel, _command, *, on_result, **_kwargs):
-            on_result(
-                _command_result(
-                    payload_type="source_classification",
-                    source_kind="bids",
-                    bids_subject_catalog=catalog,
-                )
-            )
-            return True
-
-        with (
-            patch(
-                "XBrainLab.ui.application_capabilities.execute_application_command_async",
-                side_effect=fake_async,
-            ),
-            patch.object(
-                handler._data_interpretation,
-                "_present_bids_subject_catalog",
-                return_value=InteractionOutcome.accepted("subjects scheduled"),
-            ) as subjects,
-        ):
-            outcome = handler._data_interpretation._start_source_classification_async(
-                "/data/bids"
+        with patch.object(
+            handler._data_interpretation,
+            "_present_bids_subject_catalog",
+            return_value=InteractionOutcome.accepted("subjects scheduled"),
+        ) as subjects:
+            _classify_source(
+                handler, "/data/bids", source_kind="bids", bids_subject_catalog=catalog
             )
 
-        assert outcome is not None
-        assert outcome.status is InteractionStatus.ACCEPTED
         subjects.assert_called_once_with("/data/bids", catalog)
 
     def test_dataset_picker_uses_existing_canonical_datasets_root(

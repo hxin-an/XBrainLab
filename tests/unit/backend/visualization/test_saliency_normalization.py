@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from time import monotonic, sleep
 from unittest.mock import patch
 
@@ -122,45 +123,38 @@ def test_spectrogram_shared_scale_log_uses_bounded_scalar_fields() -> None:
             plt.close(figure)
 
 
-def test_spectrogram_normalize_toggle_reuses_stft_and_preserves_dtype() -> None:
-    raw_data = _render_data()
-    preparation_cache = spectrogram_module.SaliencySpectrogramPreparationCache()
-    preparation_key = (7, "run-1", raw_data.method)
-    original_stft = spectrogram_module.signal.stft
-    stft_inputs: list[np.ndarray] = []
-
-    def recording_stft(values, *args, **kwargs):
-        stft_inputs.append(np.asarray(values))
-        return original_stft(values, *args, **kwargs)
-
+@contextmanager
+def _spectrogram_toggle(raw_data, modes):
+    cache = spectrogram_module.SaliencySpectrogramPreparationCache()
     figures = []
-    with patch(
-        "XBrainLab.backend.visualization.saliency_spectrogram_map.signal.stft",
-        side_effect=recording_stft,
-    ):
-        figures.extend(
-            [
+    try:
+        with patch.object(
+            spectrogram_module.signal, "stft", wraps=spectrogram_module.signal.stft
+        ) as stft:
+            figures.extend(
                 SaliencySpectrogramMapViz(raw_data).get_plt(
                     method=raw_data.method,
                     display_normalized=normalized,
-                    preparation_cache=preparation_cache,
-                    preparation_key=preparation_key,
+                    preparation_cache=cache,
+                    preparation_key=(7, "run-1", raw_data.method),
                 )
-                for normalized in (False, True, False)
-            ]
-        )
+                for normalized in modes
+            )
+        assert stft.call_count == len(raw_data.saliency_by_class)
+        yield [
+            [axis.images[0].get_array() for axis in figure.axes if axis.images]
+            for figure in figures
+        ]
+    finally:
+        for figure in figures:
+            plt.close(figure)
 
-    try:
-        assert len(stft_inputs) == len(raw_data.saliency_by_class)
-        raw_images = [
-            axis.images[0].get_array() for axis in figures[0].axes if axis.images
-        ]
-        normalized_images = [
-            axis.images[0].get_array() for axis in figures[1].axes if axis.images
-        ]
-        warm_raw_images = [
-            axis.images[0].get_array() for axis in figures[2].axes if axis.images
-        ]
+
+def test_spectrogram_normalize_toggle_reuses_stft_and_preserves_dtype() -> None:
+    raw_data = _render_data()
+    with _spectrogram_toggle(raw_data, (False, True, False)) as images:
+        raw_images, normalized_images, warm_raw_images = images
+        assert raw_images
         source_scale = max(
             float(np.max(np.abs(values), initial=0.0))
             for values in raw_data.saliency_by_class.values()
@@ -174,44 +168,14 @@ def test_spectrogram_normalize_toggle_reuses_stft_and_preserves_dtype() -> None:
             np.testing.assert_array_equal(raw, warm_raw)
             np.testing.assert_allclose(normalized, raw / source_scale, rtol=1e-6)
             assert raw.dtype == normalized.dtype == np.float32
-    finally:
-        for figure in figures:
-            plt.close(figure)
 
 
 def test_spectrogram_normalized_first_toggle_still_reuses_one_raw_stft() -> None:
-    raw_data = _render_data()
-    cache = spectrogram_module.SaliencySpectrogramPreparationCache()
-    original_stft = spectrogram_module.signal.stft
-    stft_calls = 0
-
-    def recording_stft(values, *args, **kwargs):
-        nonlocal stft_calls
-        stft_calls += 1
-        return original_stft(values, *args, **kwargs)
-
-    figures = []
-    with patch(
-        "XBrainLab.backend.visualization.saliency_spectrogram_map.signal.stft",
-        side_effect=recording_stft,
-    ):
-        figures.extend(
-            [
-                SaliencySpectrogramMapViz(raw_data).get_plt(
-                    method=raw_data.method,
-                    display_normalized=normalized,
-                    preparation_cache=cache,
-                    preparation_key=(7, "run-1", raw_data.method),
-                )
-                for normalized in (True, False, True)
-            ]
-        )
-
-    try:
-        assert stft_calls == len(raw_data.saliency_by_class)
-    finally:
-        for figure in figures:
-            plt.close(figure)
+    with _spectrogram_toggle(_render_data(), (True, False, True)) as images:
+        normalized, raw, warm_normalized = images
+        assert raw and normalized
+        for first, last in zip(normalized, warm_normalized, strict=True):
+            np.testing.assert_array_equal(first, last)
 
 
 def test_spectrogram_cache_clear_does_not_wait_for_active_preparation() -> None:

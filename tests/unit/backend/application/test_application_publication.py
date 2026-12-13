@@ -595,24 +595,21 @@ def test_training_terminal_publication_ledger_accepts_each_new_generation_once()
     assert delivery_state.latest_publication_generation == 22
 
 
+def _training_state(state, progress):
+    return replace(
+        state,
+        pipeline_stage="training",
+        training=replace(state.training, is_running=True, progress_message=progress),
+        active_training=replace(state.active_training, is_running=True),
+    )
+
+
 def test_training_updated_event_publishes_live_progress_and_policy(
     monkeypatch,
 ) -> None:
     service = ApplicationService(Study())
     before = service.get_view_publication()
-    updated_state = replace(
-        before.state,
-        pipeline_stage="training",
-        training=replace(
-            before.state.training,
-            is_running=True,
-            progress_message="Epoch 2/5",
-        ),
-        active_training=replace(
-            before.state.active_training,
-            is_running=True,
-        ),
-    )
+    updated_state = _training_state(before.state, "Epoch 2/5")
     build = MagicMock(return_value=updated_state)
     monkeypatch.setattr(service.state_snapshot, "build", build)
 
@@ -691,16 +688,7 @@ def test_training_updated_recovers_after_a_transient_unstable_snapshot(
 ) -> None:
     service = ApplicationService(Study())
     before = service.get_view_publication()
-    updated_state = replace(
-        before.state,
-        pipeline_stage="training",
-        training=replace(
-            before.state.training,
-            is_running=True,
-            progress_message="Epoch 3/5",
-        ),
-        active_training=replace(before.state.active_training, is_running=True),
-    )
+    updated_state = _training_state(before.state, "Epoch 3/5")
     unstable_state = replace(
         updated_state,
         pipeline_stage="unavailable",
@@ -729,19 +717,7 @@ def test_training_history_query_reuses_live_event_publication(
 ) -> None:
     service = ApplicationService(Study())
     before = service.get_view_publication()
-    updated_state = replace(
-        before.state,
-        pipeline_stage="training",
-        training=replace(
-            before.state.training,
-            is_running=True,
-            progress_message="Epoch 1/5",
-        ),
-        active_training=replace(
-            before.state.active_training,
-            is_running=True,
-        ),
-    )
+    updated_state = _training_state(before.state, "Epoch 1/5")
     build = MagicMock(return_value=updated_state)
     monkeypatch.setattr(service.state_snapshot, "build", build)
 

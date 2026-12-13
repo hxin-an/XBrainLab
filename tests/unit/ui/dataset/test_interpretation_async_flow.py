@@ -669,13 +669,13 @@ def _visible_apply_handler(qtbot):
 @pytest.fixture
 def reviewed_bids(tmp_path, review_service):
     """Review a small BrainVision recording with two distinct labeled samples."""
-    from tests.integration.io.test_bids_timestamp_label_field import (
-        _choices,
-        _write_brainvision_bids_with_generic_flash_codes,
+    from tests.integration.data_interpretation_support import (
+        flash_trial_choices,
+        write_flash_bids,
     )
 
-    root, eeg, events = _write_brainvision_bids_with_generic_flash_codes(tmp_path)
-    choices = _choices(eeg, events)
+    root, eeg, events = write_flash_bids(tmp_path)
+    choices = flash_trial_choices(eeg, events)
     initial = review_service.execute(
         ReviewInterpretationCommand(str(root), source_hint="bids", choices=choices)
     )

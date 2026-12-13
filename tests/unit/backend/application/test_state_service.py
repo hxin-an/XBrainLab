@@ -11,6 +11,9 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
+from tests.unit.backend.application.analysis_data import (
+    partial_saliency_record,
+)
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.commands import (
     CommandName,
@@ -1434,26 +1437,7 @@ def test_only_verified_saliency_output_is_available(compatible):
 
 
 def test_state_snapshot_reports_saliency_coverage_per_method_and_class() -> None:
-    eval_record = SimpleNamespace(
-        saliency_context=SimpleNamespace(
-            class_map=((769, "Left hand"), (770, "Right hand")),
-            channel_names=("C3", "C4"),
-            epoch_sample_count=2,
-        ),
-        saliency_context_status="verified",
-        gradient={
-            0: np.ones((1, 2, 2), dtype=np.float32),
-            1: np.empty((0, 2, 2), dtype=np.float32),
-        },
-        gradient_input={
-            0: np.full((1, 2, 2), 0.5, dtype=np.float32),
-            1: np.full((1, 2, 2), 0.25, dtype=np.float32),
-        },
-        smoothgrad={},
-        smoothgrad_sq={},
-        vargrad={},
-    )
-    state = _finished_snapshot(eval_record)
+    state = _finished_snapshot(partial_saliency_record())
     assert state.visualization.saliency_available is True
     assert len(state.visualization.saliency_coverage) == 1
     run_coverage = state.visualization.saliency_coverage[0]

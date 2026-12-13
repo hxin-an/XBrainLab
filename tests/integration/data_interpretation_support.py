@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
+from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -75,6 +80,18 @@ def apply_reviewed(service: ApplicationService) -> CommandResult:
     )
 
 
+def embedded_left_right_choices() -> dict[str, Any]:
+    """Select the two motor imagery events recorded in the FIF annotations."""
+    return {
+        "label_carrier": "embedded_events",
+        "class_map": {"left": "left", "right": "right"},
+        "internal_event_selection": {
+            "label_event_codes": ["left", "right"],
+            "class_map": {"left": "left", "right": "right"},
+        },
+    }
+
+
 def import_recording_through_interpretation(
     service: ApplicationService,
     path: str | Path,
@@ -101,3 +118,165 @@ def import_recording_through_interpretation(
         ApplyInterpretationCommand(confirmed=True),
     )
     return execute_ok(service, *commands)
+
+
+def write_brainvision_header(eeg: Path) -> None:
+    eeg.write_text(
+        "Brain Vision Data Exchange Header File Version 1.0\n"
+        "[Common Infos]\nCodepage=UTF-8\n"
+        f"DataFile={eeg.with_suffix('.eeg').name}\n"
+        f"MarkerFile={eeg.with_suffix('.vmrk').name}\n"
+        "DataFormat=BINARY\nDataOrientation=MULTIPLEXED\n"
+        "NumberOfChannels=2\nSamplingInterval=10000\n"
+        "[Binary Infos]\nBinaryFormat=IEEE_FLOAT_32\n"
+        "[Channel Infos]\nCh1=C3,,1,µV\nCh2=C4,,1,µV\n",
+        encoding="utf-8",
+    )
+
+
+def write_flash_bids(
+    tmp_path: Path,
+) -> tuple[Path, Path, Path]:
+    root = tmp_path / "bids"
+    eeg_dir = root / "sub-01" / "eeg"
+    eeg_dir.mkdir(parents=True)
+    (root / "dataset_description.json").write_text(
+        json.dumps(
+            {"Name": "timestamp label-field regression", "BIDSVersion": "1.10.0"}
+        ),
+        encoding="utf-8",
+    )
+    eeg = eeg_dir / "sub-01_task-cvep_eeg.vhdr"
+    # A real tiny recording without a dependency on the optional pybv exporter.
+    eeg.with_suffix(".eeg").write_bytes(np.zeros((1_000, 2), dtype="<f4").tobytes())
+    write_brainvision_header(eeg)
+    eeg.with_suffix(".vmrk").write_text(
+        "Brain Vision Data Exchange Marker File, Version 1.0\n"
+        "[Common Infos]\nCodepage=UTF-8\n"
+        f"DataFile={eeg.with_suffix('.eeg').name}\n"
+        "[Marker Infos]\n"
+        "Mk1=Comment,0.0,101,1,0\nMk2=Comment,1.0,201,1,0\n"
+        "Mk3=Comment,0.0,301,1,0\nMk4=Comment,1.0,401,1,0\n",
+        encoding="utf-8",
+    )
+    events = eeg_dir / "sub-01_task-cvep_events.tsv"
+    events.write_text(
+        "onset\tduration\ttrial_type\tvalue\ttrial_id\n"
+        "1.0\t0\t0.0\t1\t0\n"
+        "2.0\t0\t1.0\t2\tn/a\n"
+        "3.0\t0\t0.0\t1\t1\n"
+        "4.0\t0\t1.0\t2\tn/a\n",
+        encoding="utf-8",
+    )
+    events.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "trial_id": {
+                    "Description": "Source-owned target ID at a trial onset.",
+                    "Levels": {"0": "Target 0", "1": "Target 1"},
+                },
+                "value": {"Description": "Generic binary flash code, not a class."},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (eeg_dir / "sub-01_task-cvep_channels.tsv").write_text(
+        "name\ttype\tunits\tstatus\nC3\tEEG\tuV\tgood\nC4\tEEG\tuV\tgood\n",
+        encoding="utf-8",
+    )
+    return root, eeg, events
+
+
+def flash_trial_choices(eeg: Path, events: Path) -> dict[str, object]:
+    return {
+        "selected_eeg_files": [str(eeg)],
+        "label_carrier_choices": {
+            str(events): {
+                "label_field": "trial_id",
+                "anchor": "onset",
+                "duration_field": "duration",
+                "time_model": "seconds",
+                "placement_method": "time_field",
+                "granularity": "trial",
+                "value_decisions": class_value_decisions(
+                    {"0": "Target 0", "1": "Target 1"}
+                ),
+            }
+        },
+    }
+
+
+def inherited_flash_dataset(tmp_path: Path, *, multiple: bool = False):
+    root, eeg, events = write_flash_bids(tmp_path)
+    waveform = np.arange(2_000, dtype="<f4").reshape(1_000, 2) / 100
+    eeg.with_suffix(".eeg").write_bytes(waveform.tobytes())
+    recordings = [eeg]
+    if multiple:
+        second = eeg.with_name("sub-01_task-cvep_run-2_eeg.vhdr")
+        for suffix in (".vhdr", ".vmrk"):
+            second.with_suffix(suffix).write_text(
+                eeg.with_suffix(suffix)
+                .read_text(encoding="utf-8")
+                .replace(eeg.stem, second.stem),
+                encoding="utf-8",
+            )
+        second.with_suffix(".eeg").write_bytes(waveform.tobytes())
+        recordings.append(second)
+    inherited_events = root / "task-cvep_events.tsv"
+    events.rename(inherited_events)
+    events.with_suffix(".json").rename(inherited_events.with_suffix(".json"))
+    eeg.with_name("sub-01_task-cvep_channels.tsv").unlink()
+    channels = root / "task-cvep_channels.tsv"
+    channels.write_text(
+        "name\ttype\tunits\tstatus\nC3\tEEG\tuV\tgood\nC4\tEOG\tuV\tbad\n",
+        encoding="utf-8",
+    )
+    choices = flash_trial_choices(eeg, inherited_events)
+    choices["selected_eeg_files"] = [str(path) for path in recordings]
+    return root, recordings, choices, waveform.T * 1e-6, channels
+
+
+def flash_class_event_samples(service: ApplicationService) -> dict[str, list[int]]:
+    events, event_id = service.study.loaded_data_list[0].get_event_list()
+    return {
+        name: events[events[:, 2] == code, 0].tolist()
+        for name, code in event_id.items()
+        if name in {"Target 0", "Target 1"}
+    }
+
+
+PUBLIC_DATA_DIR = resolve_public_fixture_dir()
+MNE_BIDS_ROOT = PUBLIC_DATA_DIR / "mne-bids-tiny-eeg"
+MNE_BIDS_EEG_DIR = MNE_BIDS_ROOT / "sub-01" / "ses-eeg" / "eeg"
+MNE_BIDS_EEG = MNE_BIDS_EEG_DIR / "sub-01_ses-eeg_task-rest_eeg.vhdr"
+MNE_BIDS_EVENTS = MNE_BIDS_EEG_DIR / "sub-01_ses-eeg_task-rest_events.tsv"
+MNE_BIDS_CHANNELS = MNE_BIDS_EEG_DIR / "sub-01_ses-eeg_task-rest_channels.tsv"
+
+
+def mne_bids_choices() -> dict[str, Any]:
+    return {
+        "selected_eeg_files": [str(MNE_BIDS_EEG)],
+        "label_carrier_choices": {
+            str(MNE_BIDS_EVENTS): {
+                "label_field": "trial_type",
+                "anchor": "onset",
+                "duration_field": "duration",
+                "time_model": "seconds",
+                "placement_method": "interval",
+                "value_decisions": {
+                    "show_stimulus": {
+                        "role": "stimulus",
+                        "keep_event": True,
+                        "use_as_class": True,
+                        "class_name": "show_stimulus",
+                    },
+                    "start_experiment": {
+                        "role": "system",
+                        "keep_event": True,
+                        "use_as_class": True,
+                        "class_name": "start_experiment",
+                    },
+                },
+            }
+        },
+    }

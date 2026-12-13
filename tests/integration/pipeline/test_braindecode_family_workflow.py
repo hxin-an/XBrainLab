@@ -7,8 +7,10 @@ from pathlib import Path
 import mne
 import numpy as np
 import pytest
-import torch
 
+from tests.integration.backend.training_inputs import (
+    tiny_training_option,
+)
 from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.dataset.recording import Raw
@@ -20,7 +22,7 @@ from XBrainLab.backend.splitting.config import DataSplittingConfig
 from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.training.evaluator import Evaluator
 from XBrainLab.backend.training.model_holder import ModelHolder
-from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.option import TrainingEvaluation
 from XBrainLab.backend.training.record import EvalRecord, RecordKey
 from XBrainLab.backend.training.record.artifact_store import load_model_state_dict
 from XBrainLab.backend.training.saliency_update import publish_prepared_saliency_updates
@@ -128,23 +130,6 @@ def _model_holder(model_id: str, dataset: Dataset) -> ModelHolder:
     )
 
 
-def _training_option(output_dir: Path) -> TrainingOption:
-    return TrainingOption(
-        output_dir=str(output_dir),
-        optim=torch.optim.Adam,
-        optim_params={},
-        use_cpu=True,
-        gpu_idx=None,
-        epoch=1,
-        bs=2,
-        lr=0.001,
-        checkpoint_epoch=1,
-        evaluation_option=TrainingEvaluation.VAL_LOSS,
-        repeat_num=1,
-        seed=2407,
-    )
-
-
 @pytest.mark.parametrize(
     ("expected_family", "model_id"),
     _FAMILY_REPRESENTATIVES,
@@ -167,7 +152,9 @@ def test_braindecode_family_real_workflow(
     plan = TrainingPlanHolder(
         holder,
         dataset,
-        _training_option(tmp_path / model_id),
+        tiny_training_option(
+            tmp_path / model_id, evaluation=TrainingEvaluation.VAL_LOSS, seed=2407
+        ),
         {},
     )
     Trainer([plan]).job()
