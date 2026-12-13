@@ -1269,6 +1269,54 @@ def test_reload_skip_label_recipe_does_not_rescan_external_label_sources(tmp_pat
     assert "label_carrier" not in payload["candidate"]["choices"]
 
 
+def test_reload_reads_recipe_once_for_both_confirmation_and_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _skip_recipe(tmp_path)
+    original = Path.open
+    reads = []
+
+    def observe(path, mode="r", *args, **kwargs):
+        if path == source and "r" in mode:
+            reads.append(mode)
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", observe)
+    payload = _payload(_reload(_service(), source))
+    assert payload["recipe"]["recipe_id"] == "recipe-1"
+    assert reads == ["rb"]
+
+
+def test_new_scan_avoids_copying_history_but_keeps_old_candidate_addressable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _service()
+    _reload(service, _skip_recipe(tmp_path))
+    previous = service.state.resolve_candidate(None)
+    review = service.current_review()
+    run_discovery(
+        service, ScanSourceCommand(source_path=previous.source_path, catalog_only=True)
+    )
+    assert service.current_review() == review
+
+    def unexpected_copy(*_args):
+        pytest.fail("new scan copied a previous review")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            InterpretationCandidate, "__deepcopy__", unexpected_copy, raising=False
+        )
+        run_discovery(service, ScanSourceCommand(source_path=previous.source_path))
+
+    assert service.state.resolve_candidate(previous.candidate_id) == previous
+    run_discovery(
+        service, ValidateInterpretationCommand(candidate_id=previous.candidate_id)
+    )
+    assert service.state.resolve_validation_decision(previous.candidate_id) is not None
+    with pytest.raises(PreconditionError, match="No Data Import review"):
+        service.current_review()
+
+
 def test_reload_recipe_blocks_large_label_before_candidate_materialization(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1306,7 +1354,7 @@ def test_reload_rejects_oversized_recipe_before_json_loader(
     def _must_not_load_recipe(_path: str) -> Any:
         pytest.fail("oversized recipe reached the full JSON loader")
 
-    monkeypatch.setattr(service_module, "load_import_recipe", _must_not_load_recipe)
+    monkeypatch.setattr(service_module, "parse_import_recipe", _must_not_load_recipe)
 
     with pytest.raises(PreconditionError) as raised:
         _reload(service, recipe_path)
@@ -1331,7 +1379,7 @@ def test_reload_admits_recipe_before_json_loader(
     def _must_not_load_recipe(_path: str) -> Any:
         pytest.fail("recipe JSON loaded before its resource admission")
 
-    monkeypatch.setattr(service_module, "load_import_recipe", _must_not_load_recipe)
+    monkeypatch.setattr(service_module, "parse_import_recipe", _must_not_load_recipe)
 
     with pytest.raises(PreconditionError):
         _reload(service, recipe_path)
@@ -1462,18 +1510,18 @@ def test_reload_recipe_reader_blocks_same_size_rewrite_during_parse(
 ) -> None:
     recipe_path = _skip_recipe(tmp_path, recipe_id="recipe-a")
     service = _service()
-    original_loader = service_module.load_import_recipe
+    original_loader = service_module.parse_import_recipe
 
-    def _rewrite_then_load(path: str):
+    def _rewrite_then_load(encoded: bytes):
         original = recipe_path.read_text(encoding="utf-8")
         rewritten = original.replace("recipe-a", "recipe-b")
         assert len(rewritten.encode("utf-8")) == len(original.encode("utf-8"))
         replacement = recipe_path.with_suffix(".replacement.json")
         replacement.write_text(rewritten, encoding="utf-8")
         replacement.replace(recipe_path)
-        return original_loader(path)
+        return original_loader(encoded)
 
-    monkeypatch.setattr(service_module, "load_import_recipe", _rewrite_then_load)
+    monkeypatch.setattr(service_module, "parse_import_recipe", _rewrite_then_load)
 
     with pytest.raises(PreconditionError) as raised:
         _reload(service, recipe_path)
@@ -1518,15 +1566,15 @@ def test_bounded_recipe_fingerprint_requires_each_observation_to_be_stable(
         )
 
     monkeypatch.setattr(owner, method, observe)
-    fingerprint = DataInterpretationCommandService._bounded_recipe_content_fingerprint
+    read = DataInterpretationCommandService._read_stable_recipe
     if observation == "stable_skew":
         assert (
-            fingerprint(str(recipe_path))
+            hashlib.sha256(read(recipe_path)).hexdigest()
             == hashlib.sha256(recipe_path.read_bytes()).hexdigest()
         )
     else:
         with pytest.raises(PreconditionError) as raised:
-            fingerprint(str(recipe_path))
+            read(recipe_path)
         assert (
             raised.value.diagnostics["code"]
             == "interpretation_recipe_changed_during_fingerprint"

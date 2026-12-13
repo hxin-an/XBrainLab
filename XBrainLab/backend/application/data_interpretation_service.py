@@ -57,11 +57,11 @@ from XBrainLab.backend.load_data.recipe import (
     ImportRecipeTooLargeError,
     build_import_recipe,
     choices_from_import_recipe,
-    load_import_recipe,
+    parse_import_recipe,
+    read_import_recipe_bytes,
 )
 from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
 from XBrainLab.backend.load_data.review import (
-    InterpretationPreview,
     ValidationDecision,
     build_interpretation_preview,
     validate_interpretation_candidate,
@@ -244,9 +244,7 @@ class DataInterpretationCommandService:
             command=deepcopy(command),
             application=application_boundary,
             interpretation_identity=self.state.session_identity(),
-            staged_state=StagedInterpretationSessionState(
-                self.state.checkpoint_session_state()
-            ),
+            staged_state=self.state.stage_command(command),
             safe_preview_admissions=tuple(self._safe_preview_admissions.items()),
             bids_dataset_indexes=tuple(self._bids_dataset_indexes.items()),
         )
@@ -305,7 +303,7 @@ class DataInterpretationCommandService:
         bids_dataset_indexes = dict(prepared.bids_dataset_indexes)
         handler_result = prepared.handler_result()
         owned_work_commit_boundary("Publishing Data Import discovery")
-        self.state.publish_staged_session_state(prepared.take_staged_state())
+        self.state.publish_command(prepared.plan.command, prepared.take_staged_state())
         self._safe_preview_admissions = safe_preview_admissions
         self._bids_dataset_indexes = bids_dataset_indexes
         return handler_result
@@ -461,51 +459,6 @@ class DataInterpretationCommandService:
         owned_work_checkpoint("Preparing interpretation candidate")
         return self._finish_review(scan, admission, command.choices)
 
-    def _finish_review(
-        self,
-        scan: ScanResult,
-        admission: _PreviewResourceAdmission,
-        choices: dict[str, Any],
-        *,
-        recipe: ImportRecipe | None = None,
-        recipe_path: str = "",
-    ) -> tuple[str, dict[str, Any]]:
-        """Later Validate/Apply recheck the content just read by this review."""
-        candidate, preview = self._build_candidate_preview(
-            scan, choices, admission, recipe=recipe
-        )
-        decision = validate_interpretation_candidate(
-            candidate, recheck_content_identity=False
-        )
-        if recipe is None:
-            self.state.record_scan(scan)
-            self.state.record_preview(candidate, preview)
-            self.state.record_validation(candidate.candidate_id, decision)
-            message = f"Interpretation review: {decision.decision}."
-            payload: dict[str, Any] = {"payload_type": "interpretation_review"}
-        else:
-            self.state.record_recipe_reload(
-                recipe=recipe,
-                scan=scan,
-                candidate=candidate,
-                preview=preview,
-                decision=decision,
-                recipe_path=recipe_path,
-            )
-            message = "Interpretation recipe reloaded for review."
-            payload = {
-                "payload_type": "recipe_reload_preview",
-                "recipe": recipe.to_public_dict(),
-            }
-        return message, {
-            **payload,
-            "scan_result": scan.to_dict(),
-            "candidate": candidate.to_public_dict(),
-            "preview": preview.to_dict(),
-            "validation_decision": decision.to_dict(),
-            "resource_preflight": admission.to_diagnostics(),
-        }
-
     def _prepare_preview_interpretation(
         self,
         command: PreviewInterpretationCommand,
@@ -550,30 +503,26 @@ class DataInterpretationCommandService:
                 request=request,
                 scope=resolve_interpretation_resource_scope(scan, command.choices),
             )
-        candidate, preview = self._build_candidate_preview(
-            scan, command.choices, admission
-        )
-        if replace_scan:
-            self.state.record_scan(scan)
-        self.state.record_preview(candidate, preview)
-        return (
-            "Interpretation preview ready.",
-            {
-                "payload_type": "interpretation_preview",
-                "candidate": candidate.to_public_dict(),
-                "preview": preview.to_dict(),
-                "resource_preflight": admission.to_diagnostics(),
-            },
+        return self._finish_review(
+            scan,
+            admission,
+            command.choices,
+            preview_only=True,
+            replace_scan=replace_scan,
         )
 
-    def _build_candidate_preview(
+    def _finish_review(
         self,
         scan: ScanResult,
-        choices: dict[str, Any],
         admission: _PreviewResourceAdmission,
+        choices: dict[str, Any],
         *,
         recipe: ImportRecipe | None = None,
-    ) -> tuple[InterpretationCandidate, InterpretationPreview]:
+        recipe_path: str = "",
+        preview_only: bool = False,
+        replace_scan: bool = True,
+    ) -> tuple[str, dict[str, Any]]:
+        """Build one preview and project the same admitted data for every review."""
         candidate_id = self.state.next_id("candidate")
         preview_id = self.state.next_id("preview")
         candidate = build_interpretation_candidate(
@@ -602,7 +551,49 @@ class DataInterpretationCommandService:
             remap_scan=admission.scan_preflight_scope if recipe is not None else None,
             resource_preflight=admission.to_diagnostics(),
         )
-        return candidate, preview
+        payload = {
+            "candidate": candidate.to_public_dict(),
+            "preview": preview.to_dict(),
+            "resource_preflight": deepcopy(preview.resource_preflight),
+        }
+        if preview_only:
+            if replace_scan:
+                self.state.record_scan(scan)
+            self.state.record_preview(candidate, preview)
+            return "Interpretation preview ready.", {
+                "payload_type": "interpretation_preview",
+                **payload,
+            }
+
+        # Validate and Apply recheck the bytes just read by this review.
+        decision = validate_interpretation_candidate(
+            candidate, recheck_content_identity=False
+        )
+        payload.update(
+            scan_result=scan.to_dict(), validation_decision=decision.to_dict()
+        )
+        if recipe is None:
+            self.state.record_scan(scan)
+            self.state.record_preview(candidate, preview)
+            self.state.record_validation(candidate.candidate_id, decision)
+            return f"Interpretation review: {decision.decision}.", {
+                "payload_type": "interpretation_review",
+                **payload,
+            }
+
+        self.state.record_recipe_reload(
+            recipe=recipe,
+            scan=scan,
+            candidate=candidate,
+            preview=preview,
+            decision=decision,
+            recipe_path=recipe_path,
+        )
+        return "Interpretation recipe reloaded for review.", {
+            "payload_type": "recipe_reload_preview",
+            "recipe": recipe.to_public_dict(),
+            **payload,
+        }
 
     def _prepare_validate_interpretation(
         self,
@@ -664,9 +655,7 @@ class DataInterpretationCommandService:
             pipeline_snapshot=pipeline_snapshot,
             pipeline_identity=PipelineStateIdentity.from_snapshot(pipeline_snapshot),
             interpretation_identity=self.state.session_identity(),
-            staged_state=StagedInterpretationSessionState(
-                self.state.checkpoint_session_state()
-            ),
+            staged_state=self.state.stage_command(command),
         )
 
     def prepare_apply_interpretation(
@@ -842,8 +831,8 @@ class DataInterpretationCommandService:
         def publish() -> None:
             nonlocal rollback_state
             self.dataset.commit_prepared_import(prepared.dataset)
-            rollback_state = self.state.publish_staged_session_state(
-                prepared.take_staged_state()
+            rollback_state = self.state.publish_command(
+                plan.command, prepared.take_staged_state()
             )
 
         def restore_session() -> None:
@@ -1497,57 +1486,6 @@ class DataInterpretationCommandService:
             )
         return entries
 
-    @staticmethod
-    def _bounded_recipe_content_fingerprint(recipe_path: str) -> str:
-        """Hash one bounded recipe so a path alone never authorizes reload."""
-        path = Path(recipe_path)
-        digest = hashlib.sha256()
-        total = 0
-        try:
-            path_before = observation_key(path, path.stat())
-            with path.open("rb") as handle:
-                fd = handle.fileno()
-                opened = observation_key(path, os.fstat(fd), descriptor=fd)
-                while chunk := handle.read(65_536):
-                    total += len(chunk)
-                    if total > IMPORT_RECIPE_MAX_BYTES:
-                        raise DataInterpretationCommandService._oversized_recipe_error(
-                            path=path,
-                            file_bytes=total,
-                            file_bytes_is_lower_bound=True,
-                        )
-                    digest.update(chunk)
-                finished = observation_key(path, os.fstat(fd), descriptor=fd)
-            path_after = observation_key(path, path.stat())
-        except PreconditionError:
-            raise
-        except OSError as exc:
-            raise PreconditionError(
-                f"Import recipe is unavailable: {path}.",
-                diagnostics={
-                    "recipe_input": {
-                        "risk_level": "blocking",
-                        "path": str(path),
-                        "message": str(exc),
-                    },
-                },
-            ) from exc
-        # Keep each channel stable, then bind the opened file to the pathname.
-        # A provider can legitimately expose different ctimes on the two channels.
-        if (
-            opened != finished
-            or path_before != path_after
-            or opened[:-1] != path_before[:-1]
-        ):
-            raise PreconditionError(
-                f"Import recipe changed while it was being identified: {path}.",
-                diagnostics={
-                    "code": "interpretation_recipe_changed_during_fingerprint",
-                    "path": str(path),
-                },
-            )
-        return digest.hexdigest()
-
     def _ensure_candidate_can_apply(
         self,
         command: ApplyInterpretationCommand,
@@ -1688,9 +1626,6 @@ class DataInterpretationCommandService:
         if not command.recipe_path:
             raise PreconditionError("recipe_path is required.")
         recipe_path = self._validate_recipe_input(command.recipe_path)
-        recipe_content_fingerprint = self._bounded_recipe_content_fingerprint(
-            recipe_path,
-        )
         recipe_preflight = check_import_resource_preflight([recipe_path])
         # Recipe JSON is hard-capped at 1 MiB. Enforce a blocking result before
         # parsing, then include the recipe in the one authoritative combined
@@ -1706,7 +1641,8 @@ class DataInterpretationCommandService:
                 [recipe_path],
                 purpose="import recipe reload",
             ):
-                recipe = load_import_recipe(recipe_path)
+                encoded = self._read_stable_recipe(Path(recipe_path))
+                recipe = parse_import_recipe(encoded)
         except ImportRecipeTooLargeError as exc:
             raise self._oversized_recipe_error(
                 path=Path(recipe_path),
@@ -1725,7 +1661,7 @@ class DataInterpretationCommandService:
                 recipe_path=recipe_path,
                 recipe_scope={
                     "stage": "source_preview",
-                    "recipe_content_sha256": recipe_content_fingerprint,
+                    "recipe_content_sha256": hashlib.sha256(encoded).hexdigest(),
                     "recipe": recipe.to_dict(),
                 },
             ),
@@ -1735,21 +1671,45 @@ class DataInterpretationCommandService:
         )
 
     @staticmethod
+    def _read_stable_recipe(path: Path) -> bytes:
+        """Bind the bounded recipe to both the admitted path and open file."""
+        try:
+            path_before = observation_key(path, path.stat())
+            with path.open("rb") as handle:
+                fd = handle.fileno()
+                opened = observation_key(path, os.fstat(fd), descriptor=fd)
+                encoded = read_import_recipe_bytes(path, handle)
+                finished = observation_key(path, os.fstat(fd), descriptor=fd)
+            path_after = observation_key(path, path.stat())
+        except OSError as exc:
+            raise DataInterpretationCommandService._unavailable_recipe_error(
+                path, exc
+            ) from exc
+        # Keep each channel stable, then bind the opened file to the pathname.
+        # A provider can legitimately expose different ctimes on the two channels.
+        if (
+            opened != finished
+            or path_before != path_after
+            or opened[:-1] != path_before[:-1]
+        ):
+            raise PreconditionError(
+                f"Import recipe changed while it was being identified: {path}.",
+                diagnostics={
+                    "code": "interpretation_recipe_changed_during_fingerprint",
+                    "path": str(path),
+                },
+            )
+        return encoded
+
+    @staticmethod
     def _validate_recipe_input(recipe_path: str) -> str:
         """Resolve a recipe whose size is safe for the existing JSON loader."""
         path = Path(recipe_path).expanduser()
         try:
             stat = path.stat()
         except OSError as exc:
-            raise PreconditionError(
-                f"Import recipe is unavailable: {path}.",
-                diagnostics={
-                    "recipe_input": {
-                        "risk_level": "blocking",
-                        "path": str(path),
-                        "message": str(exc),
-                    },
-                },
+            raise DataInterpretationCommandService._unavailable_recipe_error(
+                path, exc
             ) from exc
         if not path.is_file():
             raise PreconditionError(
@@ -1770,6 +1730,19 @@ class DataInterpretationCommandService:
                 file_bytes=file_bytes,
             )
         return str(resolved)
+
+    @staticmethod
+    def _unavailable_recipe_error(path: Path, exc: OSError) -> PreconditionError:
+        return PreconditionError(
+            f"Import recipe is unavailable: {path}.",
+            diagnostics={
+                "recipe_input": {
+                    "risk_level": "blocking",
+                    "path": str(path),
+                    "message": str(exc),
+                }
+            },
+        )
 
     @staticmethod
     def _oversized_recipe_error(

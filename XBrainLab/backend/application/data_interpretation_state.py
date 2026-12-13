@@ -46,8 +46,12 @@ from XBrainLab.backend.load_data.review import (
 from XBrainLab.backend.load_data.scan import ScanResult
 
 from .commands import (
+    ApplyInterpretationCommand,
+    Command,
     LabelImportPlan,
+    PreviewInterpretationCommand,
     TableEdit,
+    ValidateInterpretationCommand,
 )
 from .epoch_handoff import build_epoch_handoff, copy_run_event_mappings
 from .errors import PreconditionError
@@ -152,6 +156,83 @@ class DataInterpretationSessionState:
     def checkpoint_session_state(self) -> InterpretationSessionCheckpoint:
         """Give detached preparation its own mutable review payloads."""
         return deepcopy(self._session)
+
+    def stage_command(self, command: Command) -> StagedInterpretationSessionState:
+        """Detach just the selected inputs. Archived reviews stay with the session."""
+        current = self._session
+        work = InterpretationSessionCheckpoint(
+            session_generation=current.session_generation,
+            session_revision=current.session_revision,
+            interpretation_counter=current.interpretation_counter,
+            latest_scan_id=current.latest_scan_id,
+        )
+        if isinstance(command, PreviewInterpretationCommand):
+            scan_id = command.scan_id or current.latest_scan_id
+            # Only the latest candidate of the same scan can supply cached identities.
+            candidate = self._latest_candidate()
+            if candidate and candidate.scan_id != scan_id:
+                candidate = None
+        elif isinstance(
+            command, (ApplyInterpretationCommand, ValidateInterpretationCommand)
+        ):
+            key = command.candidate_id or current.latest_candidate_id
+            candidate = current.candidates.get(key) if key else None
+            scan_id = None
+            if candidate and isinstance(command, ApplyInterpretationCommand):
+                key = candidate.candidate_id
+                scan_id = candidate.scan_id
+                if key in current.validation_decisions:
+                    work.validation_decisions[key] = current.validation_decisions[key]
+                work = replace(work, recipe=current.recipe)
+        else:
+            return StagedInterpretationSessionState(work)
+
+        if scan_id and scan_id in current.scans:
+            work.scans[scan_id] = current.scans[scan_id]
+        if candidate:
+            work.candidates[candidate.candidate_id] = candidate
+            explicit_validation = (
+                isinstance(command, ValidateInterpretationCommand)
+                and command.candidate_id
+            )
+            if (
+                not explicit_validation
+                and candidate.candidate_id == current.latest_candidate_id
+            ):
+                work = replace(work, preview=current.preview)
+        return StagedInterpretationSessionState(deepcopy(work))
+
+    def publish_command(
+        self, command: Command, staged: InterpretationSessionCheckpoint
+    ) -> InterpretationSessionCheckpoint:
+        """Merge only command outputs, preserving displaced maps for rollback."""
+        current = self._session
+        merged = replace(
+            current,
+            session_revision=staged.session_revision,
+            interpretation_counter=staged.interpretation_counter,
+            validation_decisions=current.validation_decisions
+            | staged.validation_decisions,
+        )
+        if isinstance(command, ApplyInterpretationCommand):
+            # Applying an older ID must not displace a newer pending preview.
+            merged = replace(
+                merged,
+                applied=staged.applied,
+                edited_import=None,
+                candidates=current.candidates | staged.candidates,
+                preview=staged.preview or current.preview,
+            )
+        elif staged.scans:
+            # Catalog-only discovery and validation publish no scan or preview.
+            merged = replace(
+                merged,
+                scans=current.scans | staged.scans,
+                candidates=current.candidates | staged.candidates,
+                latest_scan_id=staged.latest_scan_id,
+                preview=staged.preview,
+            )
+        return self.publish_staged_session_state(merged)
 
     def session_identity(self) -> InterpretationSessionIdentity:
         """Capture the current lifecycle identity without copying its payloads."""

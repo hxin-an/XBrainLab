@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, is_dataclass
+from copy import deepcopy
+from dataclasses import dataclass, fields, is_dataclass
 from dataclasses import field as dc_field
 from enum import Enum
-from typing import Any, cast
+from typing import Any
 
 from .metadata import FileMetadataResolution
 
@@ -54,10 +55,11 @@ def serialize_interpretation(value: Any) -> Any:
         return value.value
     if is_dataclass(value):
         return {
-            k: serialize_interpretation(v) for k, v in asdict(cast(Any, value)).items()
+            item.name: serialize_interpretation(getattr(value, item.name))
+            for item in fields(value)
         }
     if isinstance(value, dict):
         return {str(k): serialize_interpretation(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [serialize_interpretation(v) for v in value]
-    return value
+    return deepcopy(value)

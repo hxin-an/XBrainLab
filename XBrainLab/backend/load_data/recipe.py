@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass, replace
 from dataclasses import field as dc_field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from .applied import AppliedInterpretation, serialize_interpretation
 from .choices import CARRIER_CHOICE_FIELDS, nested_string_mapping, string_mapping
@@ -72,21 +72,18 @@ class ImportRecipe:
 
     def to_public_dict(self) -> dict[str, Any]:
         """Return a bounded representation for command diagnostics and clients."""
-        payload = self.to_dict()
-        payload["label_carrier_plan"] = project_label_carrier_plan(
-            self.label_carrier_plan,
-        )
-        payload["bids"] = _persisted_bids_review(self.bids)
-        return payload
+        return self._project(project_label_carrier_plan(self.label_carrier_plan))
+
+    def _project(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """Bound derived evidence before traversing the replay payload."""
+        return replace(
+            self, label_carrier_plan=rows, bids=_persisted_bids_review(self.bids)
+        ).to_dict()
 
     def write_json(self, path: str) -> None:
         """Persist replay inputs plus a bounded snapshot of derived review evidence."""
         target = Path(path).expanduser()
-        payload = self.to_dict()
-        payload["label_carrier_plan"] = _persisted_label_carrier_plan(
-            self.label_carrier_plan,
-        )
-        payload["bids"] = _persisted_bids_review(self.bids)
+        payload = self._project(_persisted_label_carrier_plan(self.label_carrier_plan))
         encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode(
             "utf-8",
         )
@@ -139,12 +136,23 @@ def load_import_recipe(path: str) -> ImportRecipe:
     """Load one recipe through a single bounded binary read."""
     target = Path(path).expanduser()
     with target.open("rb") as handle:
-        encoded = handle.read(IMPORT_RECIPE_MAX_BYTES + 1)
+        encoded = read_import_recipe_bytes(target, handle)
+    return parse_import_recipe(encoded)
+
+
+def read_import_recipe_bytes(target: Path, handle: BinaryIO) -> bytes:
+    """Read at most one byte beyond the limit from the already opened file."""
+    encoded = handle.read(IMPORT_RECIPE_MAX_BYTES + 1)
     if len(encoded) > IMPORT_RECIPE_MAX_BYTES:
         raise ImportRecipeTooLargeError(
             path=target,
             file_bytes_at_least=len(encoded),
         )
+    return encoded
+
+
+def parse_import_recipe(encoded: bytes) -> ImportRecipe:
+    """Parse the same bounded bytes used to identify the recipe."""
     payload = json.loads(encoded.decode("utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("Import recipe JSON must contain an object.")
