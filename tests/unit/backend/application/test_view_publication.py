@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from threading import Event, Thread
 from unittest.mock import MagicMock
@@ -566,6 +567,37 @@ def test_initial_unstable_training_does_not_read_live_history() -> None:
     assert initial.data_summary_rows is None
 
 
+def test_publication_detaches_rows_before_unlock_and_isolates_each_reader():
+    values = [1]
+
+    @contextmanager
+    def snapshot_read():
+        yield
+        values.clear()
+
+    coordinator = ApplicationViewCoordinator(
+        build_state=lambda _: ApplicationStateSnapshot.empty(),
+        capture_training_boundary=lambda: _boundary(),
+        training_snapshot_read=snapshot_read,
+        build_training_history=lambda: [{"epochs": values}],
+        build_data_summary_rows=lambda: [{"event": {"labels": values}}],
+    )
+    for epoch in (1, 2):
+        if epoch == 1:
+            publication = coordinator.committed()
+        else:
+            values.append(epoch)
+            publication = coordinator.refresh_opportunistic()
+        assert not values
+        assert publication.training_history == ({"epochs": [epoch]},)
+        assert publication.data_summary_rows == ({"event": {"labels": [epoch]}},)
+        publication.training_history[0]["epochs"].clear()
+        publication.data_summary_rows[0]["event"]["labels"].clear()
+        committed = coordinator.committed()
+        assert committed.training_history == ({"epochs": [epoch]},)
+        assert committed.data_summary_rows == ({"event": {"labels": [epoch]}},)
+
+
 def test_application_service_publication_captures_detached_data_summary_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -586,22 +618,16 @@ def test_application_service_publication_captures_detached_data_summary_rows(
             "lowpass": 40.0,
         }
     ]
-    monkeypatch.setattr(
-        service.dataset,
-        "get_loaded_data_rows",
-        MagicMock(return_value=raw_rows),
-    )
-    monkeypatch.setattr(
-        service.dataset,
-        "get_preprocessed_data_rows",
-        MagicMock(return_value=[]),
-    )
+    monkeypatch.setattr(service.dataset, "get_loaded_data_rows", lambda: raw_rows)
+    monkeypatch.setattr(service.dataset, "get_preprocessed_data_rows", list)
 
     try:
         service.get_state()
         publication = service.get_view_publication()
 
         assert publication.data_summary_rows == tuple(raw_rows)
+        raw_rows[0]["event"]["labels"].append("unexpected")
+        assert publication.data_summary_rows[0]["event"]["labels"] == ["left", "right"]
         assert publication.usable is True
     finally:
         service.close()

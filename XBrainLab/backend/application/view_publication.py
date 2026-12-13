@@ -228,7 +228,11 @@ class ApplicationViewPublication:
 
 
 class ApplicationViewStore:
-    """Own and copy the last atomically published application read model."""
+    """Own one atomic read model and isolate every reader.
+
+    The coordinator transfers rows already detached under the training read lock.
+    It retains no references to them. State and boundary remain borrowed inputs.
+    """
 
     def __init__(
         self,
@@ -236,8 +240,8 @@ class ApplicationViewStore:
         initial_training_boundary: TrainingReadBoundary,
         *,
         generations: Iterator[int] | None = None,
-        initial_training_history: tuple[dict[str, Any], ...] | None = None,
-        initial_data_summary_rows: tuple[dict[str, Any], ...] | None = None,
+        owned_training_history: tuple[dict[str, Any], ...] | None = None,
+        owned_data_summary_rows: tuple[dict[str, Any], ...] | None = None,
     ) -> None:
         self._lock = Lock()
         self._generations = count(1) if generations is None else generations
@@ -253,8 +257,8 @@ class ApplicationViewStore:
             capabilities=build_capability_policy(safe_state),
             revision=1,
             training_boundary=deepcopy(initial_training_boundary),
-            training_history=deepcopy(initial_training_history),
-            data_summary_rows=deepcopy(initial_data_summary_rows),
+            training_history=owned_training_history,
+            data_summary_rows=owned_data_summary_rows,
             verified=safe_state.state_reliable,
             stale=not safe_state.state_reliable,
             refresh_error=diagnostic_error,
@@ -275,8 +279,8 @@ class ApplicationViewStore:
         state: ApplicationStateSnapshot,
         training_boundary: TrainingReadBoundary,
         *,
-        training_history: tuple[dict[str, Any], ...] | None = None,
-        data_summary_rows: tuple[dict[str, Any], ...] | None = None,
+        owned_training_history: tuple[dict[str, Any], ...] | None = None,
+        owned_data_summary_rows: tuple[dict[str, Any], ...] | None = None,
     ) -> ApplicationViewPublication:
         """Atomically publish one verified state, policy, and health outcome."""
         safe_state = deepcopy(state)
@@ -288,8 +292,8 @@ class ApplicationViewStore:
             unchanged = (
                 current.state == safe_state
                 and current.training_boundary == training_boundary
-                and current.training_history == training_history
-                and current.data_summary_rows == data_summary_rows
+                and current.training_history == owned_training_history
+                and current.data_summary_rows == owned_data_summary_rows
             )
             if unchanged and current.usable and current.refresh_error is None:
                 return deepcopy(current)
@@ -299,8 +303,8 @@ class ApplicationViewStore:
                 capabilities=capabilities,
                 revision=current.revision + 1,
                 training_boundary=deepcopy(training_boundary),
-                training_history=deepcopy(training_history),
-                data_summary_rows=deepcopy(data_summary_rows),
+                training_history=owned_training_history,
+                data_summary_rows=owned_data_summary_rows,
                 verified=True,
                 stale=False,
                 refresh_error=None,
@@ -426,8 +430,8 @@ class ApplicationViewCoordinator:
             state,
             boundary,
             generations=generations,
-            initial_training_history=history,
-            initial_data_summary_rows=rows,
+            owned_training_history=history,
+            owned_data_summary_rows=rows,
         )
         if not stable:
             self._store.mark_stale(
@@ -455,7 +459,10 @@ class ApplicationViewCoordinator:
                 self._store.mark_stale(_unreliable_state_message(state))
             elif publish:
                 return self._store.publish(
-                    state, boundary, training_history=history, data_summary_rows=rows
+                    state,
+                    boundary,
+                    owned_training_history=history,
+                    owned_data_summary_rows=rows,
                 ).state
             return deepcopy(state)
         except Exception as exc:
@@ -469,7 +476,10 @@ class ApplicationViewCoordinator:
             if not state.state_reliable:
                 return self._store.mark_stale(_unreliable_state_message(state))
             return self._store.publish(
-                state, boundary, training_history=history, data_summary_rows=rows
+                state,
+                boundary,
+                owned_training_history=history,
+                owned_data_summary_rows=rows,
             )
         except Exception as exc:
             return self._store.mark_stale(exc)
