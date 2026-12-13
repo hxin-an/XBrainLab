@@ -203,14 +203,10 @@ def test_runtime_paths_isolate_manual_data_and_share_only_models(tmp_path):
     run = tmp_path / "manual run"
     cache = tmp_path / "shared models"
     environment = manual.runtime_environment(run, cache)
-    for resolver in (
-        platform_paths.user_config_dir,
-        platform_paths.user_data_dir,
-        platform_paths.user_cache_dir,
-        platform_paths.user_log_dir,
-    ):
-        assert resolver(environ=environment, system_name="Windows").is_relative_to(run)
-    assert platform_paths.user_model_cache_dir(environ=environment) == cache / "models"
+    paths = platform_paths.UserPaths(environ=environment, system_name="Windows")
+    for path in (paths.config, paths.data, paths.cache, paths.logs):
+        assert path.is_relative_to(run)
+    assert paths.models == cache / "models"
     assert environment["XBRAINLAB_RAG_CACHE_DIR"] == str(cache / "rag")
     assert environment["HF_HUB_OFFLINE"] == "1"
     assert not run.exists()  # Preflight path selection creates no dataset/settings.

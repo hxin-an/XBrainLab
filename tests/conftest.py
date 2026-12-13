@@ -49,7 +49,7 @@ import pytest
 from PyQt6.QtCore import QSettings
 from PyQt6.QtWidgets import QDialog, QMessageBox
 
-from XBrainLab.platform_paths import user_config_dir
+from XBrainLab.platform_paths import UserPaths
 
 
 @pytest.fixture(scope="session")
@@ -85,7 +85,7 @@ def isolate_product_qt_settings(request, monkeypatch):
         ):
             candidate = Path(args[0])
             if (
-                candidate.parent == user_config_dir() / "qt-settings"
+                candidate.parent == UserPaths().config / "qt-settings"
                 and candidate.name
                 in {"XBrainLab.ini", "MontagePicker.ini", "SmartParser.ini"}
                 and not candidate.is_relative_to(request.getfixturevalue("tmp_path"))

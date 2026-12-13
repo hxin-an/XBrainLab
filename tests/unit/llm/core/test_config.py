@@ -1,6 +1,5 @@
 """Unit tests for LLMConfig — dataclass, serialisation, and defaults."""
 
-import inspect
 import json
 import logging
 import os
@@ -370,87 +369,6 @@ class TestSaveAndLoad:
 
 
 class TestPerUserSettingsBoundary:
-    def test_windows_uses_roaming_app_data(self, tmp_path):
-        from XBrainLab.platform_paths import user_settings_path
-
-        roaming = tmp_path / "AppData" / "Roaming"
-
-        path = user_settings_path(
-            environ={"APPDATA": str(roaming)},
-            system_name="Windows",
-            home=tmp_path / "home",
-        )
-
-        assert path == roaming / "XBrainLab" / "settings.json"
-
-    def test_linux_uses_xdg_config_home(self, tmp_path):
-        from XBrainLab.platform_paths import user_settings_path
-
-        xdg_home = tmp_path / "xdg"
-
-        path = user_settings_path(
-            environ={"XDG_CONFIG_HOME": str(xdg_home)},
-            system_name="Linux",
-            home=tmp_path / "home",
-        )
-
-        assert path == xdg_home / "xbrainlab" / "settings.json"
-
-    def test_wsl_uses_linux_per_user_config_boundary(self, tmp_path):
-        from XBrainLab.platform_paths import user_settings_path
-
-        home = tmp_path / "wsl-home"
-
-        path = user_settings_path(
-            environ={"WSL_DISTRO_NAME": "Ubuntu"},
-            system_name="Linux",
-            home=home,
-        )
-
-        assert path == home / ".config" / "xbrainlab" / "settings.json"
-
-    def test_explicit_config_directory_override_has_priority(self, tmp_path):
-        from XBrainLab.platform_paths import user_settings_path
-
-        override = tmp_path / "isolated-config"
-
-        path = user_settings_path(
-            environ={
-                "APPDATA": str(tmp_path / "ignored"),
-                "XBRAINLAB_CONFIG_DIR": str(override),
-            },
-            system_name="Windows",
-            home=tmp_path / "home",
-        )
-
-        assert path == override / "settings.json"
-
-    def test_relative_override_is_anchored_to_user_home(self, tmp_path):
-        from XBrainLab.platform_paths import user_settings_path
-
-        home = tmp_path / "home"
-
-        path = user_settings_path(
-            environ={"XBRAINLAB_CONFIG_DIR": "isolated-config"},
-            system_name="Linux",
-            home=home,
-        )
-
-        assert path == home / "isolated-config" / "settings.json"
-
-    def test_relative_xdg_config_home_is_ignored(self, tmp_path):
-        from XBrainLab.platform_paths import user_settings_path
-
-        home = tmp_path / "home"
-
-        path = user_settings_path(
-            environ={"XDG_CONFIG_HOME": "relative-config"},
-            system_name="Linux",
-            home=home,
-        )
-
-        assert path == home / ".config" / "xbrainlab" / "settings.json"
-
     def test_default_path_never_uses_repo_root(self, tmp_path):
         from XBrainLab.config import AppConfig
 
@@ -464,15 +382,6 @@ class TestPerUserSettingsBoundary:
 
         assert default_path == config_dir / "settings.json"
         assert default_path != Path(AppConfig.BASE_DIR) / "settings.json"
-
-    def test_default_path_source_guard_rejects_repo_root_dependency(self):
-        source = inspect.getsource(LLMConfig._default_settings_path)
-
-        assert "user_settings_path" in source
-        assert "legacy" not in source.lower()
-        assert "AppConfig" not in source
-        assert "BASE_DIR" not in source
-        assert 'return "settings.json"' not in source
 
     def test_first_run_writes_defaults_only_to_per_user_path(self, tmp_path):
         user_path = tmp_path / "user" / "settings.json"

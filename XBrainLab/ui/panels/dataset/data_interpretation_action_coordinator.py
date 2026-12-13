@@ -32,7 +32,7 @@ from XBrainLab.backend.application.view_publication import (
     InterpretationReviewIdentity,
 )
 from XBrainLab.backend.utils.logger import logger
-from XBrainLab.platform_paths import dataset_storage_layout
+from XBrainLab.platform_paths import UserPaths
 from XBrainLab.ui import application_capabilities as capabilities
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
@@ -69,8 +69,8 @@ _DATA_INTERPRETATION_AVAILABILITY_UNAVAILABLE = (
 
 
 def _dataset_dialog_start_directory() -> str:
-    layout = dataset_storage_layout()
-    candidates = (layout.datasets_root, layout.data_root)
+    paths = UserPaths()
+    candidates = (paths.datasets, paths.data)
     return next((str(path) for path in candidates if path.is_dir()), "")
 
 

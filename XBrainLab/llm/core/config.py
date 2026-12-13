@@ -26,8 +26,7 @@ from XBrainLab.llm.core.model_catalog import (
 )
 from XBrainLab.platform_paths import (
     SETTINGS_FILENAME,
-    user_model_cache_dir,
-    user_settings_path,
+    UserPaths,
 )
 
 
@@ -81,7 +80,7 @@ class LLMConfig:
     load_in_4bit: bool = False
 
     # Paths
-    cache_dir: str = field(default_factory=lambda: str(user_model_cache_dir()))
+    cache_dir: str = field(default_factory=lambda: str(UserPaths().models))
 
     # Persisted mode fields also accept old settings at construction.
     inference_mode: str = "local"
@@ -239,7 +238,7 @@ class LLMConfig:
     @staticmethod
     def _default_settings_path() -> str:
         """Return the OS per-user path for mutable assistant settings."""
-        return str(user_settings_path())
+        return str(UserPaths().settings)
 
     @staticmethod
     def _legacy_settings_path() -> str:

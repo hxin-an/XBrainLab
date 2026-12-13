@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from XBrainLab.llm.core.model_catalog import RAG_EMBEDDING_SPEC
-from XBrainLab.platform_paths import RAG_CACHE_DIR_ENV, user_rag_cache_dir
+from XBrainLab.platform_paths import RAG_CACHE_DIR_ENV, UserPaths
 
 
 class RAGConfig:
@@ -63,7 +63,7 @@ class RAGConfig:
         home: str | Path | None = None,
     ) -> Path:
         """Return the per-user RAG cache root without creating it."""
-        return user_rag_cache_dir(environ=environ, system_name=system_name, home=home)
+        return UserPaths(environ=environ, system_name=system_name, home=home).rag
 
     @classmethod
     def get_embedding_cache_path(cls) -> str:

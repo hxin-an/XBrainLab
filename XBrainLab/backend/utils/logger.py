@@ -48,7 +48,7 @@ from XBrainLab.backend.utils.secure_log_storage import (
 from XBrainLab.backend.utils.secure_log_storage import (
     truncate_log_file_to_bytes as _truncate_log_file_to_bytes,
 )
-from XBrainLab.platform_paths import user_log_dir
+from XBrainLab.platform_paths import UserPaths
 
 LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_BACKUP_COUNT = 5
@@ -715,7 +715,7 @@ def setup_logger(
     diagnostic_filter = _register_protected_logger(name, disclosure)
 
     resolved_log_file = os.fspath(
-        user_log_dir() / "app.log" if log_file is None else log_file
+        UserPaths().logs / "app.log" if log_file is None else log_file
     )
     log_dir = os.path.dirname(os.path.abspath(resolved_log_file))
     file_sink_available = True

@@ -36,14 +36,7 @@ from XBrainLab.llm.core.model_catalog import (
     local_model_spec,
     plan_model_download,
 )
-from XBrainLab.platform_paths import (
-    user_cache_dir,
-    user_data_dir,
-    user_log_dir,
-    user_model_cache_dir,
-    user_rag_cache_dir,
-    user_settings_path,
-)
+from XBrainLab.platform_paths import UserPaths
 
 POETRY_VERSION = "2.3.4"
 POETRY_INSTALLER_COMMIT = (
@@ -549,7 +542,7 @@ def _build_plan(
     model_plan = plan_model_download(model_id, str(model_cache))
     if not model_plan.ok:
         raise SetupError(model_plan.message)
-    rag_cache = user_rag_cache_dir() / "models"
+    rag_cache = UserPaths().rag / "models"
     rag_plan = plan_model_download(RAG_EMBEDDING_SPEC.repo_id, str(rag_cache))
     if not rag_plan.ok:
         raise SetupError(rag_plan.message)
@@ -656,7 +649,7 @@ def _check_combined_cache_budget(
     model_cache: Path, *, pending_download_bytes: int = 0
 ) -> None:
     """Recheck actual usage after downloads; estimates never certify completion."""
-    roots = {model_cache.resolve(), (user_rag_cache_dir() / "models").resolve()}
+    roots = {model_cache.resolve(), (UserPaths().rag / "models").resolve()}
     # Count nested/shared roots once; different drives/roots still share one cap.
     distinct = [
         root for root in roots if not any(parent in roots for parent in root.parents)
@@ -747,7 +740,7 @@ def _setup_environment(
         stage="Prepare local Assistant model",
     )
     rag_plan = plan_model_download(
-        RAG_EMBEDDING_SPEC.repo_id, str(user_rag_cache_dir() / "models")
+        RAG_EMBEDDING_SPEC.repo_id, str(UserPaths().rag / "models")
     )
     if not rag_plan.ok:
         raise SetupError(rag_plan.message)
@@ -812,7 +805,7 @@ def _argument_parser() -> argparse.ArgumentParser:
 def prepare_rag() -> int:
     """Use the shared download owner, then require real offline RAG readiness."""
     result = run_model_download(
-        RAG_EMBEDDING_SPEC.repo_id, str(user_rag_cache_dir() / "models")
+        RAG_EMBEDDING_SPEC.repo_id, str(UserPaths().rag / "models")
     )
     if result:
         return result
@@ -895,11 +888,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             force_cpu=bool(args.cpu),
         )
         environment = _inspect_environment(REPO_ROOT / ".venv")
-        data_root = user_data_dir()
-        poetry_home = data_root / "tools" / f"poetry-{POETRY_VERSION}"
-        poetry_cache = user_cache_dir() / "poetry"
-        model_cache = user_model_cache_dir()
-        model_id = select_model_id(user_settings_path())
+        paths = UserPaths()
+        poetry_home = paths.data / "tools" / f"poetry-{POETRY_VERSION}"
+        poetry_cache = paths.cache / "poetry"
+        model_cache = paths.models
+        model_id = select_model_id(paths.settings)
         poetry = _resolve_poetry(poetry_home, REPO_ROOT)
         plan = _build_plan(
             repo_root=REPO_ROOT,
@@ -919,7 +912,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("Setup cancelled. No project environment changes were made.")
             return 10
 
-        log_path = _start_log(user_log_dir())
+        log_path = _start_log(paths.logs)
         print(f"Setup log: {log_path}")
         LOGGER.info("setup accepted")
         try:

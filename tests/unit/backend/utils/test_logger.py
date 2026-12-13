@@ -217,11 +217,7 @@ def test_setup_logger_default_uses_per_user_state_directory(
     monkeypatch,
 ) -> None:
     expected_directory = Path(temp_log_dir) / "user-state" / "logs"
-    monkeypatch.setattr(
-        logger_module,
-        "user_log_dir",
-        lambda: expected_directory,
-    )
+    monkeypatch.setenv("XBRAINLAB_LOG_DIR", str(expected_directory))
     configured = setup_logger(name=f"DefaultPathLogger_{uuid.uuid4()}")
 
     try:

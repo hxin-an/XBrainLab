@@ -36,9 +36,7 @@ def _write_settings(path: Path, repo_id: str) -> None:
 def cached_model(tmp_path, monkeypatch):
     cache_dir = tmp_path / "models"
     create_hf_cache(cache_dir, LLMConfig.default_local_model_id(), monkeypatch)
-    monkeypatch.setattr(
-        "XBrainLab.llm.core.config.user_model_cache_dir", lambda: cache_dir
-    )
+    monkeypatch.setenv("XBRAINLAB_MODEL_CACHE_DIR", str(cache_dir))
     return cache_dir
 
 

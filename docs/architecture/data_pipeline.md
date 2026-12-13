@@ -60,17 +60,12 @@ EEG file
 
 ## Local Dataset Storage
 
-`XBrainLab.platform_paths.dataset_storage_layout()` 是本機 dataset hierarchy 的唯一 resolver。
-`XBRAINLAB_DATA_DIR` 指向 durable application-data root；所有 EEG corpus 放在其 `datasets/`
-child，分為 `source/`、`bids/`、`public-fixtures/`、`manifests/` 與 `quarantine/`。Model cache、
-RAG、training output 與 logs 不是 dataset，不得放進這些目錄。
-
-Installed UI 只把這個 hierarchy 當 file dialog 起始位置，不能把它變成 import admission boundary。
-CI 未設定 `XBRAINLAB_DATA_DIR` 時，public fixture downloader 仍使用 repo-local ignored cache，保持
-clean clone 可重建；本機設定後則使用 central `public-fixtures/`。Migration 採 copy-first：formal
-BIDS 以 dataset-relative SHA-256 manifest 驗證，public fixtures 只接受 pinned manifest entries，
-staging 完整通過才 atomic publish。工具沒有 delete mode；舊 source 必須留到 product acceptance
-與另一次明確 cleanup 授權。
+`XBrainLab.platform_paths.UserPaths` 解析程式使用的路徑，不建立目錄或搬移資料。
+`XBRAINLAB_DATA_DIR` 指向應用資料根目錄。匯入對話框優先開啟其下的 `datasets/`，其次為根目錄，
+仍可匯入其他位置的資料。本機公開測試資料使用 `datasets/public-fixtures/`。
+未指定資料根目錄時，公開測試資料下載器沿用版本庫內受忽略的快取，確保 CI 可獨立執行。
+`source/`、`bids/`、`manifests/` 與 `quarantine/` 為既有資料整理慣例，不限制使用者的目錄結構。
+模型、RAG、訓練輸出與記錄有各自的儲存位置。
 
 目前 `main` 的 product foundation 有四個明確邊界：formal BIDS discovery 共用 immutable bounded
 index 與 content-identified parsed cache；import / preprocess / epoch heavy preparation 不長期持有

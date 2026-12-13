@@ -439,7 +439,7 @@ def test_existing_environment_no_launch_prepares_both_models(
     python = environment / "Scripts" / "python.exe"
     poetry = tmp_path / "poetry.exe"
     commands: list[list[str]] = []
-    monkeypatch.setattr(windows_setup, "user_rag_cache_dir", lambda: tmp_path / "rag")
+    monkeypatch.setenv("XBRAINLAB_RAG_CACHE_DIR", str(tmp_path / "rag"))
 
     monkeypatch.setattr(
         windows_setup,
@@ -488,7 +488,7 @@ def test_setup_plan_exposes_pinned_embedding_without_creating_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rag_root = tmp_path / "RAG 新機 cache"
-    monkeypatch.setattr(windows_setup, "user_rag_cache_dir", lambda: rag_root)
+    monkeypatch.setenv("XBRAINLAB_RAG_CACHE_DIR", str(rag_root))
     plan = windows_setup._build_plan(
         repo_root=tmp_path,
         compute=ComputePlan("cpu", True, None, None, "test"),
@@ -514,7 +514,7 @@ def test_combined_cache_budget_rechecks_actual_growth_across_roots(
 ) -> None:
     rag_root = tmp_path / "rag"
     model_root = tmp_path / "generation"
-    monkeypatch.setattr(windows_setup, "user_rag_cache_dir", lambda: rag_root)
+    monkeypatch.setenv("XBRAINLAB_RAG_CACHE_DIR", str(rag_root))
     sizes = {
         str(model_root.resolve()): 19_950_000_000,
         str((rag_root / "models").resolve()): 90_000_000,
@@ -535,7 +535,7 @@ def test_rag_setup_verifies_offline_after_successful_preparation(
 ) -> None:
     requests = []
     verification = []
-    monkeypatch.setattr(windows_setup, "user_rag_cache_dir", lambda: tmp_path / "RAG")
+    monkeypatch.setenv("XBRAINLAB_RAG_CACHE_DIR", str(tmp_path / "RAG"))
 
     def download(model_id, cache):
         requests.append((model_id, cache))

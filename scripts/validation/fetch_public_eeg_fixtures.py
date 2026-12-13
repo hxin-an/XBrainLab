@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(ROOT))
 
-from XBrainLab.platform_paths import DATA_DIR_ENV, dataset_storage_layout
+from XBrainLab.platform_paths import DATA_DIR_ENV, UserPaths
 
 REPO_PUBLIC_FIXTURE_DIR = Path("tests/fixtures/data/public")
 PUBLIC_DIR = ROOT / REPO_PUBLIC_FIXTURE_DIR
@@ -80,7 +80,7 @@ def resolve_public_fixture_dir(
         return repo_root / REPO_PUBLIC_FIXTURE_DIR
     env = os.environ if environ is None else environ
     if str(env.get(DATA_DIR_ENV, "")).strip():
-        return dataset_storage_layout(environ=env).public_fixtures_root
+        return UserPaths(environ=env).public_fixtures
     return PUBLIC_DIR
 
 

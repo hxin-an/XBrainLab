@@ -253,12 +253,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--timeout must be positive")
     assert_active_checkout_import(REPO_ROOT)
     from scripts.dev.native_process_safety import disable_core_dumps
-    from XBrainLab.platform_paths import dataset_storage_layout
+    from XBrainLab.platform_paths import UserPaths
 
     safety = disable_core_dumps()
     if safety.core_dump_limit_supported and not safety.core_dumps_disabled:
         raise RuntimeError("Import conformance requires disabled native core dumps")
-    args.data_root = (args.data_root or dataset_storage_layout().data_root).resolve()
+    args.data_root = (args.data_root or UserPaths().data).resolve()
     args.output = args.output.resolve()
     args.catalog = args.catalog.resolve()
     if args.case:
