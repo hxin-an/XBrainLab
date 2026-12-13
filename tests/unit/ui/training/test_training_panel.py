@@ -29,8 +29,6 @@ from XBrainLab.ui.panels.training.panel import TrainingPanel
 class _TrainingPorts(Observable):
     get_view_publication: MagicMock
     query_training_history: MagicMock
-    query_training_state: MagicMock
-    execute: MagicMock
 
 
 def _panel(qtbot, history_query=None):
@@ -54,12 +52,9 @@ def _panel(qtbot, history_query=None):
         )
     )
     ports.query_training_history = history_query or MagicMock()
-    ports.query_training_state = MagicMock(return_value=None)
-    ports.execute = MagicMock(return_value=None)
     panel = TrainingPanel(
         query_port=cast(TrainingQueryPort, ports),
         publication_port=ports,
-        action_port=ports,
         transient_port=ports,
     )
 

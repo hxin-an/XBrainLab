@@ -746,8 +746,11 @@ def test_subprocess_ownership_is_reported_only_by_assistant(main_window, count):
     "runtime_closed,geometry_saved", [(False, False), (True, False), (True, True)]
 )
 def test_close_verifies_and_releases_owners_in_order(
-    main_window, monkeypatch, runtime_closed, geometry_saved
+    main_window, qtbot, monkeypatch, runtime_closed, geometry_saved
 ):
+    if geometry_saved:
+        main_window.show()
+        qtbot.waitUntil(main_window.isVisible, timeout=1_000)
     steps = []
     emitted = []
 
@@ -813,19 +816,17 @@ def test_close_verifies_and_releases_owners_in_order(
     assert steps == expected
     assert event.isAccepted() is runtime_closed
     assert main_window._close_attempt_id
-    assert emitted == (
-        [
-            {
-                "close_attempt_id": main_window._close_attempt_id,
-                "pre_close_application_idle": True,
-                "pre_close_remaining_workers": 0,
-                "pre_close_remaining_subprocesses": 0,
-                "application_closed": True,
-            }
-        ]
-        if runtime_closed
-        else []
-    )
+    if not runtime_closed:
+        assert emitted == []
+        return
+    (terminal_snapshot,) = emitted
+    assert terminal_snapshot == {
+        "close_attempt_id": main_window._close_attempt_id,
+        "pre_close_application_idle": True,
+        "pre_close_remaining_workers": 0,
+        "pre_close_remaining_subprocesses": 0,
+        "application_closed": True,
+    }
 
 
 @pytest.mark.parametrize(

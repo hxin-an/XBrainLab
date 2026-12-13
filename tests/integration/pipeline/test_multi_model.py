@@ -11,8 +11,6 @@ def test_reselecting_current_model_in_settings_is_idempotent(test_app, qtbot):
     Mocks the owned local process to avoid real model initialization.
     """
     primary_model = LLMConfig.default_local_model_id()
-    selected_model = LLMConfig.default_local_model_id()
-    assert selected_model == primary_model
     config = LLMConfig()
     config.local_model_enabled = True
     config.local_runtime_notice_acknowledged = True
@@ -51,12 +49,12 @@ def test_reselecting_current_model_in_settings_is_idempotent(test_app, qtbot):
                 dialog.return_value.exec.return_value = True
                 agent_mgr.open_settings_dialog()
 
-            assert MockEngine.called
+            MockEngine.assert_called_once()
             mock_engine_instance.close.assert_not_called()
             assert (
                 agent_mgr.assistant_runtime.current.phase is AssistantRuntimePhase.READY
             )
-            assert agent_mgr.assistant_runtime.current.model_id == selected_model
+            assert agent_mgr.assistant_runtime.current.model_id == primary_model
         finally:
             if agent_mgr is not None:
                 agent_mgr.close()

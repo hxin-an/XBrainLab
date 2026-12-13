@@ -273,56 +273,6 @@ def test_geometry_persistence_ignores_deleted_qt_window(qtbot):
         window.close()
 
 
-def test_geometry_persistence_runs_after_every_shutdown_gate(qtbot):
-    window = _make_window(qtbot)
-    window._force_shutdown_requested = False
-    call_order: list[str] = []
-    event = QCloseEvent()
-
-    with (
-        patch.object(
-            window,
-            "_ensure_shutdown_fence_for_close",
-            side_effect=lambda: call_order.append("fence") or True,
-        ),
-        patch.object(
-            window,
-            "_stop_training_for_close",
-            side_effect=lambda: call_order.append("training") or True,
-        ),
-        patch.object(
-            window,
-            "_capture_pre_close_background_snapshot",
-            side_effect=lambda: call_order.append("owned-workers") or True,
-        ),
-        patch.object(
-            window,
-            "_close_assistant_for_shutdown",
-            side_effect=lambda: call_order.append("assistant") or True,
-        ),
-        patch.object(
-            window.window_geometry,
-            "persist_before_close",
-            side_effect=lambda: call_order.append("geometry") or True,
-        ),
-        patch.object(
-            window,
-            "_delegate_close_event_if_alive",
-            side_effect=lambda _event: call_order.append("qt-close") or True,
-        ),
-    ):
-        window.closeEvent(event)
-
-    assert call_order == [
-        "fence",
-        "training",
-        "assistant",
-        "owned-workers",
-        "geometry",
-        "qt-close",
-    ]
-
-
 def test_forced_close_releases_assistant_before_global_idle_gate(qtbot):
     window = _make_window(qtbot)
     call_order: list[str] = []

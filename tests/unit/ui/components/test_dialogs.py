@@ -1,5 +1,4 @@
-from unittest.mock import MagicMock, patch
-
+import numpy as np
 import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
@@ -12,8 +11,12 @@ from PyQt6.QtWidgets import (
     QRadioButton,
 )
 
+from tests.unit.backend.recording_fixtures import _generate_mne
 from tests.unit.ui.button_pixels import button_contains_color
-from XBrainLab.backend.application.epoch_context import build_epoching_context
+from XBrainLab.backend.application.epoch_context import (
+    EPOCH_HINT_KEY,
+    build_epoching_context,
+)
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.ui.dialogs.dataset import ChannelSelectionDialog
 from XBrainLab.ui.dialogs.dataset.smart_parser_dialog import SmartParserDialog
@@ -31,24 +34,15 @@ def test_channel_selection_dialog(qtbot):
     """Test ChannelSelectionDialog initialization and selection."""
     channels = ["C3", "C4", "Cz"]
 
-    # Mock Preprocessor
-    with patch("XBrainLab.backend.preprocessor.ChannelSelection"):
-        dialog = ChannelSelectionDialog(None, channels)
-        qtbot.addWidget(dialog)
-
-        # Check list items
-        assert dialog.list_widget.count() == 3
-        items = [dialog.list_widget.item(i).text() for i in range(3)]
-        assert items == ["C3", "C4", "Cz"]
-
-        # Test Accept
-        # Select all first
-        for i in range(3):
-            dialog.list_widget.item(i).setCheckState(Qt.CheckState.Checked)
-
-        dialog.accept()
-        # Should populate selected_channels
-        assert dialog.selected_channels == ["C3", "C4", "Cz"]
+    dialog = ChannelSelectionDialog(None, channels)
+    qtbot.addWidget(dialog)
+    assert dialog.list_widget.count() == len(channels)
+    for row, channel in enumerate(channels):
+        item = dialog.list_widget.item(row)
+        assert item.text() == channel
+        item.setCheckState(Qt.CheckState.Checked)
+    dialog.accept()
+    assert dialog.selected_channels == channels
 
 
 def test_smart_parser_dialog(qtbot):
@@ -57,97 +51,79 @@ def test_smart_parser_dialog(qtbot):
     dialog = SmartParserDialog(filepaths, None)
     qtbot.addWidget(dialog)
 
-    # Set regex pattern manually to ensure test stability
     dialog.radio_regex.setChecked(True)
     dialog.regex_preset_combo.setCurrentIndex(0)
-    # Pattern: sub-(\d+)_ses-(\d+)
     dialog.regex_input.setText(r"sub-(\d+)_ses-(\d+)")
     dialog.regex_sub_idx.setValue(1)
     dialog.regex_sess_idx.setValue(2)
 
-    # Trigger preview (usually connected to textChanged)
     dialog.update_preview()
 
     assert dialog.table.rowCount() == 2
 
-    # Row 0
     item_sub = dialog.table.item(0, 1)  # Subject
     item_ses = dialog.table.item(0, 2)  # Session
     assert item_sub.text() == "01"
     assert item_ses.text() == "01"
 
 
-def test_epoching_dialog_init(qtbot):
-    """
-    Test EpochingDialog initialization and basic flow.
-    """
-    # Mock Raw object with spec to pass validation
-    mock_data = MagicMock(spec=Raw)
-    mock_data.get_raw_event_list.return_value = (MagicMock(), {"Event1": 1})
-    mock_data.get_event_list.return_value = (MagicMock(), {"Event1": 1})
-    mock_data.get_runtime_detail.return_value = {
-        "source": "Labels inside EEG files",
-        "placement_method": "internal_events",
-        "class_map": {"Event1": "Event1", "Event2": "Event2"},
-    }
-    mock_data.is_raw.return_value = True
-
-    # Patch validate_list_type to bypass strict type checking if spec
-    # doesn't work perfectly
-    with patch("XBrainLab.backend.preprocessor.base.validate_list_type"):
-        dialog = EpochingDialog(
-            None,
-            epoch_context=build_epoching_context(
-                [mock_data],
-                epoch_handoff={
-                    "ready": True,
-                    "supervised_ready": True,
-                    "label_source": "internal_events",
-                    "placement_modes": ["internal_events"],
-                    "default_epoch_events": ["Event1", "Event2"],
-                    "selected_event_names": ["Event1", "Event2"],
-                },
-            ),
-        )
-        qtbot.addWidget(dialog)
-
-        # Check if event table is populated
-        assert dialog.event_list.rowCount() > 0
-        assert dialog.event_list.horizontalHeaderItem(0).text() == "Use"
-        assert dialog.event_list.item(0, 1).text() == "Event1"
-
-        # Verify new UI elements exist (added for epoch duration validation)
-        assert isinstance(dialog.duration_label, QLabel)
-        assert isinstance(dialog.warning_label, QLabel)
-        assert callable(dialog.update_duration_info)
-
-        # Select event
-        dialog.event_list.item(0, 0).setCheckState(Qt.CheckState.Checked)
-
-        # Accept
-        dialog.accept()
-
-        # Verify get_result
-        params = dialog.get_result()
-        # (baseline, selected_events, tmin, tmax)
-        # Default baseline check is False ? Let's Assume default config or
-        # check UI state
-        # But we just verified get_result returns what accepts sets.
-
-        assert params is not None
-        assert params[1] == ["Event1"]
-        assert isinstance(params[2], float)  # tmin
-        assert isinstance(params[3], float)  # tmax
+@pytest.fixture
+def recording():
+    raw = Raw("events.fif", _generate_mne(128, ["Cz"], ["eeg"], length=3))
+    raw.set_event(np.array([[128, 0, 1]]), {"Event1": 1})
+    return raw
 
 
-def test_epoching_dialog_baseline_and_primary_button_are_product_styled(qtbot):
-    mock_data = MagicMock(spec=Raw)
-    mock_data.get_event_list.return_value = (MagicMock(), {"Event1": 1})
-    mock_data.is_raw.return_value = True
-
+def test_epoching_dialog_init(qtbot, recording):
+    recording.set_runtime_detail(
+        EPOCH_HINT_KEY,
+        {
+            "source": "Labels inside EEG files",
+            "placement_method": "internal_events",
+            "class_map": {"Event1": "Event1", "Event2": "Event2"},
+        },
+    )
     dialog = EpochingDialog(
         None,
-        epoch_context=build_epoching_context([mock_data]),
+        epoch_context=build_epoching_context(
+            [recording],
+            epoch_handoff={
+                "ready": True,
+                "supervised_ready": True,
+                "label_source": "internal_events",
+                "placement_modes": ["internal_events"],
+                "default_epoch_events": ["Event1", "Event2"],
+                "selected_event_names": ["Event1", "Event2"],
+            },
+        ),
+    )
+    qtbot.addWidget(dialog)
+
+    assert dialog.event_list.rowCount() > 0
+    assert dialog.event_list.horizontalHeaderItem(0).text() == "Use"
+    assert dialog.event_list.item(0, 1).text() == "Event1"
+
+    assert isinstance(dialog.duration_label, QLabel)
+    assert isinstance(dialog.warning_label, QLabel)
+    assert callable(dialog.update_duration_info)
+
+    dialog.event_list.item(0, 0).setCheckState(Qt.CheckState.Checked)
+
+    dialog.accept()
+
+    params = dialog.get_result()
+    assert params is not None
+    assert params[1] == ["Event1"]
+    assert isinstance(params[2], float)  # tmin
+    assert isinstance(params[3], float)  # tmax
+
+
+def test_epoching_dialog_baseline_and_primary_button_are_product_styled(
+    qtbot, recording
+):
+    dialog = EpochingDialog(
+        None,
+        epoch_context=build_epoching_context([recording]),
     )
     qtbot.addWidget(dialog)
 
@@ -321,7 +297,6 @@ def test_normalize_dialog_init(qtbot):
     dialog = NormalizeDialog(None)
     qtbot.addWidget(dialog)
 
-    # Select Z-Score
     dialog.zscore_radio.setChecked(True)
     dialog.accept()
 
