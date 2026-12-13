@@ -12,6 +12,8 @@ import shutil
 import stat
 import sys
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1134,6 +1136,7 @@ def _verified_summary(
             and 0 < size <= MAX_PUBLISHED_FILE_BYTES
             and isinstance(kind, str)
             and kind in allowed
+            and isinstance(reference, str)
             and reference == prefix + artifact_name(kind, digest)
             and "latest" not in reference.casefold()
         ):
@@ -1305,204 +1308,106 @@ class _PublicationFileEntry:
     target: Path
     staged: Path
     backup: Path | None
-    existed: bool
 
 
-class _PublicationFileTransaction:
-    """Bounded multi-file replacement with rollback retained through validation."""
-
-    def __init__(
-        self,
-        *,
-        entries: list[_PublicationFileEntry],
-        docs_root: Path,
-        created_assets: list[Path],
-    ) -> None:
-        self._entries = entries
-        self._docs_root = docs_root
-        self._created_assets = created_assets
-        self._state = "prepared"
-
-    @classmethod
-    def prepare(
-        cls,
-        outputs: list[tuple[Path, str]],
-        *,
-        docs_root: Path,
-        created_assets: list[Path],
-    ) -> _PublicationFileTransaction:
-        root = docs_root.expanduser().resolve()
-        if not outputs or len(outputs) > MAX_PUBLICATION_RENDER_FILES:
-            raise EvidencePublicationError("publication render file count is invalid")
-        prepared: list[tuple[Path, bytes, int | None]] = []
-        seen: set[Path] = set()
-        total_bytes = 0
-        for raw_target, content in outputs:
-            target = raw_target.expanduser()
-            if not target.is_absolute():
-                target = root / target
-            if target in seen or target.is_symlink():
-                raise EvidencePublicationError(
-                    "publication render target is not unique"
-                )
-            seen.add(target)
-            parent = target.parent.resolve()
-            if not parent.is_relative_to(root):
-                raise EvidencePublicationError(
-                    "publication render target escapes user_docs"
-                )
-            if target.exists() and not target.is_file():
-                raise EvidencePublicationError(
-                    "publication render target is not a file"
-                )
-            encoded = content.encode("utf-8")
-            if not encoded or len(encoded) > MAX_PUBLICATION_RENDER_FILE_BYTES:
-                raise EvidencePublicationError(
-                    "publication render file size is invalid"
-                )
-            total_bytes += len(encoded)
-            mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
-            prepared.append((target, encoded, mode))
-        if total_bytes > MAX_PUBLICATION_RENDER_TOTAL_BYTES:
+def _prepare_pages(
+    outputs: list[tuple[Path, str]], root: Path
+) -> list[tuple[Path, bytes, int | None]]:
+    if not outputs or len(outputs) > MAX_PUBLICATION_RENDER_FILES:
+        raise EvidencePublicationError("publication render file count is invalid")
+    prepared: list[tuple[Path, bytes, int | None]] = []
+    seen: set[Path] = set()
+    total_bytes = 0
+    for raw_target, content in outputs:
+        target = raw_target.expanduser()
+        if not target.is_absolute():
+            target = root / target
+        if target.is_symlink() or ".." in target.parts:
+            raise EvidencePublicationError("publication render target is not canonical")
+        target = target.resolve()
+        if target in seen:
+            raise EvidencePublicationError("publication render target is not unique")
+        seen.add(target)
+        if not target.parent.is_relative_to(root):
             raise EvidencePublicationError(
-                "publication render output exceeds its budget"
+                "publication render target escapes user_docs"
             )
+        if target.exists() and not target.is_file():
+            raise EvidencePublicationError("publication render target is not a file")
+        encoded = content.encode("utf-8")
+        if not encoded or len(encoded) > MAX_PUBLICATION_RENDER_FILE_BYTES:
+            raise EvidencePublicationError("publication render file size is invalid")
+        total_bytes += len(encoded)
+        mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+        prepared.append((target, encoded, mode))
+    if total_bytes > MAX_PUBLICATION_RENDER_TOTAL_BYTES:
+        raise EvidencePublicationError("publication render output exceeds its budget")
 
-        assets = cls._preflight_created_assets(created_assets, docs_root=root)
-        token = uuid.uuid4().hex
-        entries: list[_PublicationFileEntry] = []
-        try:
-            for target, encoded, mode in prepared:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                staged = target.with_name(f".{target.name}.{token}.publication-part")
-                backup = (
-                    target.with_name(f".{target.name}.{token}.publication-backup")
-                    if target.exists()
-                    else None
-                )
-                entry = _PublicationFileEntry(
-                    target=target,
-                    staged=staged,
-                    backup=backup,
-                    existed=target.exists(),
-                )
-                entries.append(entry)
-                _write_bytes_durable(staged, encoded, mode=mode)
-                if backup is not None:
-                    with target.open("rb") as source, backup.open("xb") as copy:
-                        shutil.copyfileobj(source, copy)
-                        copy.flush()
-                        os.fsync(copy.fileno())
-                    shutil.copystat(target, backup)
-        except BaseException:
-            cls._cleanup_paths(
-                [entry.staged for entry in entries]
-                + [entry.backup for entry in entries if entry.backup is not None]
-            )
-            cls._remove_created_assets(assets, docs_root=root)
-            raise
-        return cls(entries=entries, docs_root=root, created_assets=assets)
+    return prepared
 
-    def commit(self) -> None:
-        if self._state != "prepared":
-            raise EvidencePublicationError("publication transaction is not prepared")
-        try:
-            for entry in self._entries:
-                os.replace(entry.staged, entry.target)
-            self._state = "committed"
-        except BaseException as exc:
-            try:
-                self._restore_committed()
-            except Exception as rollback_exc:
-                self._state = "rollback_failed"
-                raise EvidencePublicationError(
-                    f"publication replacement failed and rollback failed: {rollback_exc}"
-                ) from exc
-            self._state = "rolled_back"
-            self._remove_created_assets(
-                self._created_assets,
-                docs_root=self._docs_root,
-            )
-            self._cleanup_staging()
-            raise
 
-    def rollback(self) -> None:
-        if self._state == "rolled_back":
-            return
-        if self._state != "committed":
-            raise EvidencePublicationError("publication transaction cannot roll back")
-        self._restore_committed()
-        self._state = "rolled_back"
-        self._remove_created_assets(
-            self._created_assets,
-            docs_root=self._docs_root,
+def _stage_pages(
+    outputs: list[tuple[Path, str]], entries: list[_PublicationFileEntry]
+) -> None:
+    token = uuid.uuid4().hex
+    for target, encoded, mode in _prepare_pages(outputs, DOCS_DIR.resolve()):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staged = target.with_name(f".{target.name}.{token}.publication-part")
+        backup = (
+            target.with_name(f".{target.name}.{token}.publication-backup")
+            if mode is not None
+            else None
         )
-        self._cleanup_staging()
+        entries.append(_PublicationFileEntry(target, staged, backup))
+        _write_bytes_durable(staged, encoded, mode=mode)
+        if backup is not None:
+            with target.open("rb") as source, backup.open("xb") as copy:
+                shutil.copyfileobj(source, copy)
+                copy.flush()
+                os.fsync(copy.fileno())
+            shutil.copystat(target, backup)
 
-    def finish(self) -> None:
-        if self._state != "committed":
-            raise EvidencePublicationError("publication transaction cannot finish")
-        self._cleanup_staging()
-        self._state = "finished"
 
-    def _restore_committed(self) -> None:
-        for entry in reversed(self._entries):
-            # The rename moved this staging file even if interruption followed
-            # immediately, before Python regained control.
-            if entry.staged.exists():
-                continue
-            if entry.existed:
-                if entry.backup is None or not entry.backup.is_file():
-                    raise EvidencePublicationError(
-                        f"publication backup is missing for {entry.target.name}"
-                    )
-                os.replace(entry.backup, entry.target)
-            else:
-                entry.target.unlink(missing_ok=True)
+def _restore_pages(attempted: list[_PublicationFileEntry]) -> None:
+    for entry in reversed(attempted):
+        # A rename can complete just before Python receives an interrupt.
+        if entry.staged.exists():
+            continue
+        if entry.backup is None:
+            entry.target.unlink(missing_ok=True)
+        else:
+            os.replace(entry.backup, entry.target)
 
-    def _cleanup_staging(self) -> None:
-        self._cleanup_paths(
-            [entry.staged for entry in self._entries]
-            + [entry.backup for entry in self._entries if entry.backup is not None]
-        )
 
-    @staticmethod
-    def _preflight_created_assets(paths: list[Path], *, docs_root: Path) -> list[Path]:
-        docs_root = publication_io_path(docs_root).resolve()
-        assets: list[Path] = []
-        for supplied_path in paths:
-            raw_path = publication_io_path(supplied_path)
-            if raw_path.is_symlink():
-                raise EvidencePublicationError("created publication asset is a symlink")
-            path = raw_path.resolve()
-            if (
-                not path.is_relative_to(docs_root)
-                or not path.is_file()
-                or path in assets
-            ):
-                raise EvidencePublicationError("created publication asset is invalid")
-            assets.append(path)
-        return assets
+def _preflight_created_assets(paths: list[Path], *, docs_root: Path) -> list[Path]:
+    docs_root = publication_io_path(docs_root).resolve()
+    assets: list[Path] = []
+    for supplied_path in paths:
+        raw_path = publication_io_path(supplied_path)
+        if raw_path.is_symlink():
+            raise EvidencePublicationError("created publication asset is a symlink")
+        path = raw_path.resolve()
+        if not path.is_relative_to(docs_root) or not path.is_file() or path in assets:
+            raise EvidencePublicationError("created publication asset is invalid")
+        assets.append(path)
+    return assets
 
-    @staticmethod
-    def _cleanup_paths(paths: list[Path]) -> None:
-        for path in paths:
-            path.unlink(missing_ok=True)
 
-    @staticmethod
-    def _remove_created_assets(paths: list[Path], *, docs_root: Path) -> None:
-        docs_root = publication_io_path(docs_root).resolve()
-        for path in reversed(paths):
-            resolved = publication_io_path(path).resolve()
-            if resolved.is_relative_to(docs_root):
-                resolved.unlink(missing_ok=True)
-                parent = resolved.parent
-                while parent != docs_root:
-                    try:
-                        parent.rmdir()
-                    except OSError:
-                        break
-                    parent = parent.parent
+def _remove_created_assets(paths: list[Path], *, docs_root: Path) -> None:
+    docs_root = publication_io_path(docs_root).resolve()
+    for path in reversed(paths):
+        if path.is_symlink():
+            continue
+        resolved = publication_io_path(path).resolve()
+        if resolved.is_relative_to(docs_root):
+            resolved.unlink(missing_ok=True)
+            parent = resolved.parent
+            while parent != docs_root:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
 
 
 def _write_bytes_durable(path: Path, content: bytes, *, mode: int | None) -> None:
@@ -1529,76 +1434,104 @@ def _validate_existing_moabb_record(
         raise EvidencePublicationError("; ".join(failures))
 
 
-def _write_moabb_cases(
-    source: dict[str, Any], capture_manifest: Path | None
-) -> _PublicationFileTransaction:
-    """Stage all case documents before replacing any of the current site."""
+def _render_moabb_cases(
+    source: dict[str, Any], published: dict[str, Any] | None
+) -> list[tuple[Path, str]]:
     datasets = _moabb_dataset_map(source, [])
     outputs: list[tuple[Path, str]] = []
-    created_assets: list[Path] = []
-    published = None
     registry = MOABB_SOURCE.read_bytes()
     source_digest = hashlib.sha256(registry).hexdigest()
-    if capture_manifest is None:
+    if published is None:
         outputs.append((MOABB_SITE_COPY, registry.decode("utf-8")))
-    else:
-        publication = publish_capture_manifest(
-            capture_manifest_path=capture_manifest,
-            registry_path=MOABB_SOURCE,
-            docs_dir=DOCS_DIR,
-            case_map=MOABB_CASES,
+    for dataset_id, metadata in MOABB_CASES.items():
+        record_path = MANIFEST_DIR / f"{metadata['case_id']}.yml"
+        existing = None
+        if record_path.is_file():
+            loaded = yaml.safe_load(record_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        if (
+            published is None
+            and existing
+            and existing.get("publication_status") == "bounded"
+        ):
+            _validate_existing_moabb_record(
+                existing, record_path, dataset_id, source_digest
+            )
+        record = _new_moabb_record(
+            source,
+            datasets[dataset_id],
+            existing,
+            source_digest=source_digest,
+            published=published[dataset_id] if published is not None else None,
         )
-        created_assets = [Path(path) for path in publication["_created_asset_paths"]]
-        published = publication["datasets"]
+        outputs.append(
+            (
+                record_path,
+                yaml.safe_dump(record, sort_keys=False, allow_unicode=False),
+            )
+        )
+        outputs.append(
+            (
+                DOCS_DIR / metadata["page"],
+                _render_moabb_page(source, datasets[dataset_id], record),
+            )
+        )
+    return outputs
+
+
+class _SiteRejectedError(Exception):
+    """Rendered case documents failed the normal site checks."""
+
+
+@contextmanager
+def _write_moabb_cases(
+    source: dict[str, Any], capture_manifest: Path | None
+) -> Iterator[None]:
+    """Keep original pages and new assets until the site passes validation."""
+    entries: list[_PublicationFileEntry] = []
+    attempted: list[_PublicationFileEntry] = []
+    assets: list[Path] = []
+    published = None
+    preserve_backups = False
     try:
-        for dataset_id, metadata in MOABB_CASES.items():
-            record_path = MANIFEST_DIR / f"{metadata['case_id']}.yml"
-            existing = None
-            if record_path.is_file():
-                loaded = yaml.safe_load(record_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-            if (
-                published is None
-                and existing
-                and existing.get("publication_status") == "bounded"
-            ):
-                _validate_existing_moabb_record(
-                    existing, record_path, dataset_id, source_digest
-                )
-            record = _new_moabb_record(
-                source,
-                datasets[dataset_id],
-                existing,
-                source_digest=source_digest,
-                published=published[dataset_id] if published is not None else None,
+        if capture_manifest is not None:
+            publication = publish_capture_manifest(
+                capture_manifest_path=capture_manifest,
+                registry_path=MOABB_SOURCE,
+                docs_dir=DOCS_DIR,
+                case_map=MOABB_CASES,
             )
-            outputs.append(
-                (
-                    record_path,
-                    yaml.safe_dump(record, sort_keys=False, allow_unicode=False),
-                )
+            assets = _preflight_created_assets(
+                [Path(path) for path in publication["_created_asset_paths"]],
+                docs_root=DOCS_DIR,
             )
-            outputs.append(
-                (
-                    DOCS_DIR / metadata["page"],
-                    _render_moabb_page(source, datasets[dataset_id], record),
-                )
-            )
-        transaction = _PublicationFileTransaction.prepare(
-            outputs,
-            docs_root=DOCS_DIR,
-            created_assets=created_assets,
-        )
-        transaction.commit()
-    except BaseException:
-        _PublicationFileTransaction._remove_created_assets(
-            created_assets,
-            docs_root=DOCS_DIR.resolve(),
-        )
+            published = publication["datasets"]
+        _stage_pages(_render_moabb_cases(source, published), entries)
+        for entry in entries:
+            attempted.append(entry)
+            os.replace(entry.staged, entry.target)
+        yield
+    except BaseException as exc:
+        # Incomplete rollback can leave a page pointing at newly created assets.
+        preserve_backups = True
+        try:
+            _restore_pages(attempted)
+        except Exception as rollback_error:
+            if not isinstance(exc, Exception):
+                exc.add_note(f"Publication rollback failed: {rollback_error}")
+                raise exc from rollback_error
+            raise EvidencePublicationError(
+                f"{exc}; rollback failed: {rollback_error}"
+            ) from exc
+        preserve_backups = False
+        _remove_created_assets(assets, docs_root=DOCS_DIR)
         raise
-    else:
-        return transaction
+    finally:
+        for entry in entries:
+            entry.staged.unlink(missing_ok=True)
+            if entry.backup is not None and not preserve_backups:
+                entry.backup.unlink(missing_ok=True)
 
 
 def _run_site_checks(
@@ -1624,6 +1557,20 @@ def _print_failures(failures: list[str]) -> int:
     for failure in failures:
         print(f"- {failure}")
     return 1
+
+
+def _publish_and_check_site(
+    source: dict[str, Any],
+    capture_manifest: Path | None,
+    built_dir: Path | None,
+) -> list[str]:
+    if capture_manifest is not None:
+        if failures := _run_site_checks(source, built_dir=None):
+            return failures
+    with _write_moabb_cases(source, capture_manifest):
+        if failures := _run_site_checks(source, built_dir=built_dir):
+            raise _SiteRejectedError(*failures)
+    return []
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1656,35 +1603,20 @@ def main(argv: list[str] | None = None) -> int:
     if failures:
         return _print_failures(failures)
 
-    transaction = None
-    try:
-        if args.publish_run_manifest is not None:
-            preflight = _run_site_checks(source, built_dir=None)
-            if preflight:
-                return _print_failures(preflight)
-        if args.sync_moabb or args.publish_run_manifest is not None:
-            transaction = _write_moabb_cases(source, args.publish_run_manifest)
+    if args.sync_moabb or args.publish_run_manifest is not None:
+        try:
+            failures = _publish_and_check_site(
+                source, args.publish_run_manifest, args.built_dir
+            )
+        except _SiteRejectedError as exc:
+            failures = [*exc.args, "evidence publication was rolled back"]
+        except Exception as exc:
+            failures = [f"evidence publication rejected: {exc}"]
+    else:
         failures = _run_site_checks(source, built_dir=args.built_dir)
-        if failures:
-            if transaction is not None:
-                transaction.rollback()
-                failures.append("evidence publication was rolled back")
-            return _print_failures(failures)
-    except BaseException as exc:
-        detail = f"evidence publication rejected: {exc}"
-        if transaction is None and not (args.sync_moabb or args.publish_run_manifest):
-            raise
-        if transaction is not None:
-            try:
-                transaction.rollback()
-            except Exception as rollback_exc:
-                detail += f"; rollback failed: {rollback_exc}"
-        if not isinstance(exc, Exception):
-            raise
-        return _print_failures([detail])
+    if failures:
+        return _print_failures(failures)
 
-    if transaction is not None:
-        transaction.finish()
     print(
         "User site validation passed: IA, run instructions, fail-closed evidence "
         "receipts, bounded observations, user language, and local links are consistent."

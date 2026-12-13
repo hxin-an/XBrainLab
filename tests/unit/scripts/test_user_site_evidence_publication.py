@@ -678,117 +678,69 @@ def test_normal_site_validation_rehashes_published_receipts(
     assert any("artifact integrity failed" in failure for failure in validate(record))
 
 
-@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
-def test_publication_file_transaction_rolls_back_after_later_replace_failure(
-    failure,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    docs_dir = tmp_path / "user_docs"
-    targets = [docs_dir / "case-a.md", docs_dir / "case-b.md", docs_dir / "case-c.md"]
-    for index, target in enumerate(targets):
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(f"old-{index}\n", encoding="utf-8")
-    created_asset = docs_dir / "assets/evidence/moabb/new-run/screenshot.png"
-    created_asset.parent.mkdir(parents=True)
-    created_asset.write_bytes(b"new immutable asset")
-    transaction = user_site._PublicationFileTransaction.prepare(
-        [(target, f"new-{index}\n") for index, target in enumerate(targets)],
-        docs_root=docs_dir,
-        created_assets=[created_asset],
+def test_publication_reports_preflight_failure_without_writing(
+    monkeypatch, tmp_path, capsys
+):
+    def fail(*args, **kwargs):
+        raise OSError("preflight unavailable")
+
+    monkeypatch.setattr(user_site, "_run_site_checks", fail)
+    assert (
+        user_site.main(["--publish-run-manifest", str(tmp_path / "capture.json")]) == 1
     )
-    real_replace = os.replace
-    replace_calls = 0
-
-    def fail_second_replace(source: Path, target: Path) -> None:
-        nonlocal replace_calls
-        replace_calls += 1
-        if replace_calls == 2:
-            if failure is KeyboardInterrupt:
-                real_replace(source, target)
-            raise failure("injected later replacement failure")
-        real_replace(source, target)
-
-    monkeypatch.setattr(user_site.os, "replace", fail_second_replace)
-
-    with pytest.raises(failure, match="injected later replacement failure"):
-        transaction.commit()
-
-    assert [target.read_text(encoding="utf-8") for target in targets] == [
-        "old-0\n",
-        "old-1\n",
-        "old-2\n",
-    ]
-    assert not created_asset.exists()
-    assert not list(docs_dir.rglob("*.publication-part"))
-    assert not list(docs_dir.rglob("*.publication-backup"))
+    assert "preflight unavailable" in capsys.readouterr().out
+    assert not list(tmp_path.iterdir())
 
 
-def test_publication_file_transaction_rolls_back_after_post_write_rejection(
-    tmp_path: Path,
-) -> None:
-    docs_dir = tmp_path / "user_docs"
-    target = docs_dir / "case.md"
-    target.parent.mkdir(parents=True)
-    target.write_text("unverified\n", encoding="utf-8")
-    created_asset = docs_dir / "assets/evidence/moabb/new-run/metrics.json"
-    created_asset.parent.mkdir(parents=True)
-    created_asset.write_text('{"bounded": true}\n', encoding="utf-8")
-    transaction = user_site._PublicationFileTransaction.prepare(
-        [(target, "bounded\n")],
-        docs_root=docs_dir,
-        created_assets=[created_asset],
+@pytest.mark.parametrize("failure", ["validation", "replace", "restore", "interrupt"])
+def test_publication_cli_restores_pages_and_keeps_recovery_assets(
+    publication_fixture, monkeypatch, failure, capsys
+):
+    fixture = publication_fixture
+    docs = fixture["docs_dir"]
+    records = docs / "case-studies" / "manifests"
+    records.mkdir(parents=True)
+    first = next(iter(user_site.MOABB_CASES.values()))
+    record = records / f"{first['case_id']}.yml"
+    record.write_bytes(b"status: original\r\n")
+    page = docs / first["page"]
+    monkeypatch.setattr(user_site, "DOCS_DIR", docs)
+    monkeypatch.setattr(user_site, "MANIFEST_DIR", records)
+    monkeypatch.setattr(
+        user_site, "publish_capture_manifest", lambda **_: _publish(fixture)
     )
-
-    transaction.commit()
-    assert target.read_text(encoding="utf-8") == "bounded\n"
-    transaction.rollback()
-
-    assert target.read_text(encoding="utf-8") == "unverified\n"
-    assert not created_asset.exists()
-
-
-def test_publication_cli_rolls_back_when_post_write_site_validation_fails(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    docs_dir = tmp_path / "user_docs"
-    target = docs_dir / "case.md"
-    target.parent.mkdir(parents=True)
-    target.write_text("unverified\n", encoding="utf-8")
-    created_asset = docs_dir / "assets/evidence/moabb/new-run/metrics.json"
-    created_asset.parent.mkdir(parents=True)
-    created_asset.write_text('{"bounded": true}\n', encoding="utf-8")
     checks = iter(([], ["injected post-write validation failure"]))
+    monkeypatch.setattr(user_site, "_run_site_checks", lambda *a, **kw: next(checks))
+    replace = os.replace
 
-    def publish_then_return_transaction(
-        source: dict[str, Any], capture_manifest: Path
-    ) -> user_site._PublicationFileTransaction:
-        del source, capture_manifest
-        transaction = user_site._PublicationFileTransaction.prepare(
-            [(target, "bounded\n")],
-            docs_root=docs_dir,
-            created_assets=[created_asset],
-        )
-        transaction.commit()
-        return transaction
+    def inject(src, dst):
+        if dst == page and failure != "validation":
+            if failure == "interrupt":
+                replace(src, dst)
+                raise KeyboardInterrupt
+            raise OSError("replacement interrupted")
+        if failure == "restore" and str(src).endswith(".publication-backup"):
+            raise OSError("backup locked")
+        replace(src, dst)
 
-    monkeypatch.setattr(user_site, "_read_json", lambda path, failures: {})
-    monkeypatch.setattr(user_site, "_check_moabb_source", lambda source, failures: None)
-    monkeypatch.setattr(
-        user_site, "_run_site_checks", lambda source, built_dir: next(checks)
-    )
-    monkeypatch.setattr(
-        user_site, "_write_moabb_cases", publish_then_return_transaction
-    )
-
-    result = user_site.main(
-        ["--publish-run-manifest", str(tmp_path / "qt-capture-manifest.json")]
-    )
-
-    assert result == 1
-    assert target.read_text(encoding="utf-8") == "unverified\n"
-    assert not created_asset.exists()
+    monkeypatch.setattr(os, "replace", inject)
+    args = ["--publish-run-manifest", str(fixture["manifest_path"])]
+    if failure == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            user_site.main(args)
+    else:
+        assert user_site.main(args) == 1
+    assert not page.exists()
+    assets = list(publication_io_path(docs / "assets").rglob("*.png"))
+    backups = list(records.glob("*.publication-backup"))
+    if failure == "restore":
+        assert "rollback failed" in capsys.readouterr().out
+        assert backups and backups[0].read_bytes() == b"status: original\r\n"
+        assert assets, "A published page may still reference these assets"
+    else:
+        assert record.read_bytes() == b"status: original\r\n"
+        assert not backups and not assets
+    assert not list(docs.rglob("*.publication-part"))
 
 
 @pytest.mark.parametrize("interrupt", [False, True])
