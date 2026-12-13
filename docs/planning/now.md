@@ -16,6 +16,20 @@
 缺陷修理後回到尚未完成的替換。正確性與剩餘複雜度分開審查，兩者都包含未改路徑。
 工作從原始入口追到輸出、取消及釋放。以變動的資料、可觀察失敗和獨立消費者判斷保留理由。
 
+## 十行相同片段的逐組核對
+
+cd6a09c4 的十行 token 完全相同訊號涉及 12 對產品、111 對測試來源，含檔內比對與重疊。
+產品合併四組。診斷資料共用鍵值額度，訓練提交由管理者驗參數，Qt 表格共用角色值，
+Assistant 按鈕共用狀態樣式。保留繪製工作的電極檢查、快取及不同面板的訂閱身分。
+兩種公開層級的 2,730 組輸出與節點和位元組餘額相同。兩表格所有角色和按鈕規則比對一致。
+
+測試共用或簡化 74 組，部分共用 3 組，34 組保留不同的預期與前置條件。
+測試檔直接匯入其他測試檔的模組對由 27 減至 13，包含函式內匯入。補查延後匯入、
+訓練失敗不提交、唯一終態與背景工作是否確實等待放行。同入口 3,082 項測試結果不變，新增一項拒絕無效提交。
+本批擴充型別比對的 107 檔從 384 項降為 382 項，依路徑、規則及訊息沒有新增診斷。
+舊版外部聊天檢查器在視窗關閉後曾發生 Windows 存取違規。正式啟動會設定關閉時刪除視窗，
+並在 Qt 事件迴圈結束後清理延遲釋放。驗證沿用這兩步，另查實際程序退出碼。
+
 ## 僅在定義出現的名稱與測試觀察
 
 6cbcfc06 的同名靜態核對找出 29 處。另查 run.py、註冊、讀取協定、外部文件及測試。
@@ -174,7 +188,7 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 目前為 **checkpoint**。表列已覆核的變更與可重驗的反例。第 0 階段由非作者逐一核對 32 檔，修正三項問題。第 1–9 階段各留一項跨檔保留理由的完整性核對，
 不得把抽樣覆核或未改檔的靜態盤點視作全檔放行。第 10 階段另有數量及同版整合驗證兩項未決。
 
-覆核版本 161c918989d522e6dcaa3199514aa77d4eb6c8b2
+覆核版本 b4fa56ce86b61a0140306314cb9167eccd661b75
 
 | 階段 | 施工內容 | 未決數 | 方案與證據 | 測試與觀察 | 作者 | 非作者覆核 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -183,7 +197,7 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 | 2 | 腳本、CI、安裝 | 1 | scripts/dev/handoff_gate_spec.py:296 驗證與執行共用選取範圍 | tests/unit/scripts/test_handoff_evidence_recorder.py:807 拒收無關通過結果 | root | tests_design |
 | 3 | Study、Command、Query、發布 | 1 | XBrainLab/backend/application/view_publication.py:499 合併重試，保留不穩定時的拒絕 | tests/unit/backend/application/test_application_publication.py:275 狀態與能力同世代 | root | desktop_design |
 | 4 | Import、BIDS、Metadata、Labels、Recipe | 1 | XBrainLab/backend/load_data/bids.py:45 一次綁定事件檔，保留重名核對 | tests/unit/backend/load_data/test_atomic_label_import.py:263 交換失敗還原事件與來源 | core_design | root |
-| 5 | Preprocess、Epoch、Dataset、Split | 1 | XBrainLab/backend/application/dataset_generation_service.py:798 重用切分前核對候選與預覽內容 | tests/unit/backend/application/test_deferred_dataset_split.py:750 同摘要不同列須拒絕 | root | desktop_design |
+| 5 | Preprocess、Epoch、Dataset、Split | 1 | XBrainLab/backend/application/dataset_generation_service.py:798 重用切分前核對候選與預覽內容 | tests/unit/backend/application/test_deferred_dataset_split.py:732 同摘要不同列須拒絕 | root | desktop_design |
 | 6 | Training、Model、結果 | 1 | XBrainLab/backend/application/training_service.py:319 直接傳候選組態，保留一次性確認 | tests/unit/backend/application/test_training_resource_receipt.py:159 變更標籤及遮罩使舊確認失效 | root | desktop_design |
 | 7 | Evaluation、Saliency、Visualization | 1 | XBrainLab/backend/saliency/attribution.py:63 共用真實標籤梯度，批次結束後釋放計算圖 | tests/integration/backend/test_saliency_method_accumulation.py:85 重算失敗保留先前結果 | root | core_design |
 | 8 | Assistant、RAG、工具、Python | 1 | XBrainLab/llm/core/model_download_lifecycle.py:549 完成通知前釋放清除目標 | tests/unit/llm/core/test_model_download_lifecycle.py:647 失敗提示內重試可再啟動 | root | desktop_design |
@@ -238,25 +252,25 @@ python -m scripts.validation.run_public_cross_source_training_smoke --strict --f
 
 ## 尚未達成的目標
 
-以 161c9189 的 Git 內容核算。Python 共 472,314 行，產品 187,729、測試 237,409、腳本 47,176。
-相對 a5e88b57 共減 48,674 行（9.34%），分別減 12,678、28,067、7,929。20% 仍差 55,524 行。
+以 b4fa56ce 的 Git 內容核算。Python 共 471,170 行，產品 187,662、測試 236,332、腳本 47,176。
+相對 a5e88b57 共減 49,818 行（9.56%），分別減 12,745、29,144、7,929。20% 仍差 54,380 行。
 29,335 行固定上游模型計入產品分母。以下靜態候選計數排除該上游程式，C901 含 noqa。
 
-| 項目 | a5e88b57 | 5a933218 | 161c9189 |
+| 項目 | a5e88b57 | 5a933218 | b4fa56ce |
 | --- | ---: | ---: | ---: |
-| 超過千行的檔案 | 129 | 112 | 109 |
+| 超過千行的檔案 | 129 | 112 | 108 |
 | C901 大於 15 的函式 | 71 | 27 | 22 |
-| 超過 60 行的函式 | 1,194 | 941 | 873 |
-| 含四次以上模擬或替換呼叫的測試函式，含 setattr 與輔助函式 | 321 | 244 | 149 |
+| 超過 60 行的函式 | 1,194 | 941 | 859 |
+| 含四次以上模擬或替換呼叫的測試函式，含 setattr 與輔助函式 | 321 | 244 | 147 |
 
 對 5a933218 無新增或惡化的千行檔及 C901 大於 15 的函式。高模擬訊號含真實外部依賴隔離。
 獨立檢視 767827be 的 6,584 個測試函式，同檔無完全相同的本體。忽略常數且把重複頂層敘述
 理想化為單行呼叫，毛差 4,144 行，尚未扣共用實作。產品及腳本中只有單一呼叫的函式共 4,195 行，
-包含公開入口及必要轉換。這些結果不足以證明可再刪 55,524 行，也沒有證明現況已最簡。
+包含公開入口及必要轉換。這些結果不足以證明可再刪 54,380 行，也沒有證明現況已最簡。
 
 另以 tokenize 忽略空白、註解與文件字串，按各範圍檔名排序，取連續十個有 token 的來源行。
-扣除首次出現及重疊行後，同 token 的產品 169 行、測試 1,680 行、腳本 0 行。
-若另忽略識別字、字串與數字，三者合計 25,380 行。包含不同的設定、翻譯及預期值，
+扣除首次出現及重疊行後，同 token 的產品 116 行、測試 609 行、腳本 0 行。
+若另忽略識別字、字串與數字，三者合計 23,880 行。包含不同的設定、翻譯及預期值，
 無法直接刪除。此法找不到不連續的同義實作，也不能與前述跨檔估計相加。
 
 下一步查同版 CI、134 個必要匯入案例、原生桌面及真模型。跨檔審查須區分已核對的替代方案、
