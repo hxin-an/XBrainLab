@@ -35,10 +35,40 @@ def render_session(
 EMPTY_SESSION_SCRIPT = render_session([])
 
 
+FILE_LIST_FIELDS = (
+    "selected_eeg_files",
+    "eeg_files",
+    "label_sources",
+    "required_label_carriers",
+    "excluded_label_carriers",
+)
+FOLD_MIN_ITEMS = 3
+
+
 def _file_list_literal(paths: list[str]) -> str:
-    if len(paths) < 3:
+    if len(paths) < FOLD_MIN_ITEMS:
         return pformat(paths)
     return "[\n" + "".join(f"    {path!r},\n" for path in paths) + "]"
+
+
+def _choice_literal(key: str, value: Any) -> str:
+    if (
+        key in FILE_LIST_FIELDS
+        and isinstance(value, list)
+        and all(isinstance(item, str) for item in value)
+    ):
+        return _file_list_literal(value)
+    if (
+        key == "label_carrier_choices"
+        and isinstance(value, dict)
+        and len(value) >= FOLD_MIN_ITEMS
+    ):
+        entries = [
+            f"{path!r}: {pformat(settings, sort_dicts=False, width=72)},"
+            for path, settings in value.items()
+        ]
+        return "{\n" + indent("\n".join(entries), "    ") + "\n}"
+    return pformat(value, sort_dicts=False, width=72)
 
 
 def render_import_call(
@@ -72,34 +102,10 @@ def render_import_call(
         if simple_import:
             arguments.append(f"choices={choices!r}")
         else:
-            fields = []
-            for key, value in choices.items():
-                if (
-                    key == "label_carrier_choices"
-                    and isinstance(value, dict)
-                    and len(value) >= 3
-                ):
-                    entries = [
-                        f"{path!r}: {pformat(settings, sort_dicts=False, width=72)},"
-                        for path, settings in value.items()
-                    ]
-                    literal = "{\n" + indent("\n".join(entries), "    ") + "\n}"
-                elif (
-                    key
-                    in (
-                        "selected_eeg_files",
-                        "eeg_files",
-                        "label_sources",
-                        "required_label_carriers",
-                        "excluded_label_carriers",
-                    )
-                    and isinstance(value, list)
-                    and all(isinstance(item, str) for item in value)
-                ):
-                    literal = _file_list_literal(value)
-                else:
-                    literal = pformat(value, sort_dicts=False, width=72)
-                fields.append(f"{key!r}: {literal},")
+            fields = [
+                f"{key!r}: {_choice_literal(key, value)},"
+                for key, value in choices.items()
+            ]
             arguments.append("choices={\n" + indent("\n".join(fields), "    ") + "\n}")
     if confirmed:
         arguments.append("confirmed=True")

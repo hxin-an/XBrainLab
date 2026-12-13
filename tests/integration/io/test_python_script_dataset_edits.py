@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tests.integration.io.test_python_script_projection import _write_eeg
+from tests.integration import script_study as scripts
 from tests.interpretation_choices import class_value_decisions
 from XBrainLab import Session
 from XBrainLab.backend.application.commands import (
@@ -17,23 +17,20 @@ from XBrainLab.backend.application.commands import (
     UpdateMetadataCommand,
 )
 from XBrainLab.backend.application.errors import ApplicationError
-from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.scripting.execution import build_script_session
 
 
 def test_table_edits_and_removed_recordings_survive_python_replay(tmp_path):
     paths = [tmp_path / f"{number}-raw.fif" for number in range(4)]
     for path in paths:
-        _write_eeg(path)
-    with closing(Session()) as original:
+        scripts.write_eeg(path)
+    with scripts.analysis() as (original, service):
         original.import_data(tmp_path, choices={"skip_labels": True}, confirmed=True)
-        service = get_application_service(original.study)
         first = original.study.loaded_data_list[0].get_filepath()
         assert service.execute(ApplySmartParseCommand({first: ("Parsed", "-")})).ok
         assert service.execute(RemoveFilesCommand(indices=[1, 3, 1, -1, 99])).ok
-        assert [
-            Path(r.get_filepath()).resolve() for r in original.study.loaded_data_list
-        ] == [
+        expected = [r.get_filepath() for r in original.study.loaded_data_list]
+        assert [Path(p).resolve() for p in expected] == [
             paths[0].resolve(),
             paths[2].resolve(),
         ]
@@ -41,49 +38,39 @@ def test_table_edits_and_removed_recordings_survive_python_replay(tmp_path):
             UpdateMetadataCommand(index=1, subject="P.02", session="Visit B")
         ).ok
         assert service.wait_for_background_tasks(timeout=5)
-        source, reason = service.get_python_script_preview()
-        assert not reason, reason
-        with closing(build_script_session(source)) as replay:
+        source = scripts.export(service)
+        with (
+            scripts.analysis(source) as (replay, rebuilt),
+            scripts.analysis() as (desktop, target),
+        ):
             actual = replay.study.loaded_data_list
-            expected = original.study.loaded_data_list
-            assert [r.get_filepath() for r in actual] == [
-                r.get_filepath() for r in expected
-            ]
+            assert [r.get_filepath() for r in actual] == expected
             assert actual[0].get_subject_name() == "Parsed"
             assert actual[1].get_subject_name() == "P.02"
             assert actual[1].get_session_name() == "Visit B"
-            with closing(Session()) as desktop:
-                target = get_application_service(desktop.study)
-                assert get_application_service(replay.study).wait_for_background_tasks(
-                    timeout=10
-                )
-                target.apply_python_script_study(
-                    replay.study,
-                    expected_publication_generation=target.get_view_publication().generation,
-                    confirmed=True,
-                )
-                replay.close()
-                assert target.get_python_script_preview() == (source, "")
-                assert not target.get_state().interpretation.has_applied_interpretation
-                assert desktop.study.loaded_data_list[1].get_subject_name() == "P.02"
-                desktop.remove_recordings([0, 1])
-                assert target.interpretation.state.import_replay_source() is None
-                assert target.get_python_script_preview()[1]
-                desktop.import_data(
-                    paths[0], choices={"skip_labels": True}, confirmed=True
-                )
-                assert target.wait_for_background_tasks(timeout=5)
-                fresh, reason = target.get_python_script_preview()
-                assert not reason and "remove_recordings" not in fresh
-                assert "P.02" not in fresh and "Parsed" not in fresh
+            assert rebuilt.wait_for_background_tasks(timeout=10)
+            scripts.apply_script(
+                target, replay, target.get_view_publication().generation, confirmed=True
+            )
+            replay.close()
+            assert target.get_python_script_preview() == (source, "")
+            assert not target.get_state().interpretation.has_applied_interpretation
+            assert desktop.study.loaded_data_list[1].get_subject_name() == "P.02"
+            desktop.remove_recordings([0, 1])
+            assert target.interpretation.state.import_replay_source() is None
+            assert target.get_python_script_preview()[1]
+            desktop.import_data(paths[0], choices={"skip_labels": True}, confirmed=True)
+            assert target.wait_for_background_tasks(timeout=5)
+            fresh = scripts.export(target)
+            assert "remove_recordings" not in fresh
+            assert "P.02" not in fresh and "Parsed" not in fresh
 
 
 def test_channel_selection_and_manual_electrodes_replay_together(tmp_path):
     path = tmp_path / "sub-01-raw.fif"
-    _write_eeg(path)
-    with closing(Session()) as original:
+    scripts.write_eeg(path)
+    with scripts.analysis() as (original, service):
         original.import_data(path, choices={"skip_labels": True}, confirmed=True)
-        service = get_application_service(original.study)
         assert service.execute(
             PreprocessCommand("select_channels", channels=["C4", "Cz", "C3"])
         ).ok
@@ -97,25 +84,18 @@ def test_channel_selection_and_manual_electrodes_replay_together(tmp_path):
         ).ok
         original.resample(100)
         assert service.wait_for_background_tasks(timeout=5)
-        source, reason = service.get_python_script_preview()
-        assert not reason, reason
+        source = scripts.export(service)
         reference = service.bids_montage_preparation.effective_montage()
-        with closing(build_script_session(source)) as replay:
+        with scripts.analysis(source) as (replay, rebuilt):
             raw = replay.study.preprocessed_data_list[0].get_mne()
             np.testing.assert_array_equal(
                 raw.get_data(),
                 original.study.preprocessed_data_list[0].get_mne().get_data(),
             )
             assert raw.ch_names == ["C4", "Cz", "C3"]
-            assert (
-                get_application_service(
-                    replay.study
-                ).bids_montage_preparation.effective_montage()
-                == reference
-            )
-            replay_service = get_application_service(replay.study)
-            assert replay_service.wait_for_background_tasks(timeout=5)
-            assert replay_service.get_python_script_preview() == (source, "")
+            assert rebuilt.bids_montage_preparation.effective_montage() == reference
+            assert rebuilt.wait_for_background_tasks(timeout=5)
+            assert rebuilt.get_python_script_preview() == (source, "")
 
 
 def test_replay_uses_ready_bids_positions_for_epoch_and_training_input(tmp_path):
@@ -124,11 +104,8 @@ def test_replay_uses_ready_bids_positions_for_epoch_and_training_input(tmp_path)
     from tests.integration.backend.test_application_service_workflow import (
         _write_synthetic_raw_fif,
     )
-    from tests.integration.io.test_python_script_bids_layout_restore import (
-        _bids_layout_files,
-    )
 
-    root, path = _bids_layout_files(tmp_path)
+    root, path = scripts.bids_layout_files(tmp_path)
     eeg = mne.io.read_raw_fif(
         _write_synthetic_raw_fif(tmp_path), preload=True, verbose=False
     )
@@ -161,26 +138,16 @@ def test_replay_uses_ready_bids_positions_for_epoch_and_training_input(tmp_path)
             }
         },
     }
-    with closing(Session()) as original:
+    with scripts.analysis() as (original, service):
         original.import_data(root, choices=choices, source_hint="bids", confirmed=True)
-        service = get_application_service(original.study)
         assert service.wait_for_background_tasks(timeout=5)
         assert service.get_state().electrode_layout.source == "bids"
         original.create_epochs(start_s=0, end_s=1.3, event_names=["left", "right"])
         original.split_data(
             training_mode="full_data", test_by="trial", test_ratio=0.25, seed=123
         )
-        original.train(
-            model="EEGNet (XBrainLab)",
-            epochs=1,
-            batch_size=2,
-            device="cpu",
-            seed=7,
-            learning_rate=0.001,
-            output_dir=tmp_path / "training",
-        )
-        source, reason = service.get_python_script_preview()
-        assert not reason, reason
+        scripts.train_eegnet(original, tmp_path / "training", seed=7)
+        source = scripts.export(service)
         assert (
             source.index("wait_for_bids_layout()")
             < source.index("create_epochs(")
@@ -198,7 +165,7 @@ def test_replay_uses_ready_bids_positions_for_epoch_and_training_input(tmp_path)
 def test_channel_selection_undo_and_replacement_use_the_current_recording(tmp_path):
     paths = [tmp_path / f"sub-{number}-raw.fif" for number in ("01", "02")]
     for path in paths:
-        _write_eeg(path)
+        scripts.write_eeg(path)
     with closing(Session()) as session:
         session.import_data(paths[0], choices={"skip_labels": True}, confirmed=True)
         manager = session.study.data_manager

@@ -8,7 +8,7 @@ from PyQt6.QtGui import QTextCursor
 from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog
 
 
-def _preview(qtbot, source, blocker=""):
+def _preview(qtbot, source, blocker: str | None = ""):
     from XBrainLab.ui.dialogs.python_script_dialog import PythonScriptDialog
 
     dialog = PythonScriptDialog(source, blocker)
@@ -25,7 +25,6 @@ def test_preview_exports_exact_displayed_unicode_and_cancel_keeps_file(
     assert dialog.preview.toPlainText() == source
     assert not dialog.preview.isReadOnly()
     assert dialog.preview.extraSelections()
-    assert dialog.preview.toPlainText() == source
     qtbot.keyClick(dialog.preview, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
     assert dialog.preview.textCursor().hasSelection()
     dialog.preview.copy()
@@ -63,13 +62,7 @@ def test_file_dialog_accepted_without_selection_keeps_the_draft(qtbot, monkeypat
 def test_failed_export_can_retry_without_closing(qtbot, monkeypatch, tmp_path):
     dialog = _preview(qtbot, "data = []\n")
     target = tmp_path / "missing" / "study.py"
-
-    def choose(picker):
-        picker.selectFile(str(target))
-        return QDialog.DialogCode.Accepted
-
-    monkeypatch.setattr(QFileDialog, "exec", choose)
-    dialog.export_button.click()
+    _pick_file(dialog, monkeypatch, target, save=True)
     assert "could not" in dialog.status_label.text().lower()
     assert dialog.isVisible() and dialog.export_button.isEnabled()
     target.parent.mkdir()
@@ -84,21 +77,21 @@ def test_failed_export_can_retry_without_closing(qtbot, monkeypatch, tmp_path):
 def test_unavailable_or_partial_script_disables_export(qtbot, source, blocker):
     dialog = _preview(qtbot, source, blocker)
     assert not dialog.export_button.isEnabled()
-    assert dialog.status_label.isVisible() and dialog.status_label.text()
-    if blocker:
-        assert dialog.status_label.text() == blocker
-        assert dialog.preview.toPlainText() == source
+    assert dialog.status_label.isVisible() and dialog.status_label.text() == blocker
+    assert dialog.preview.toPlainText() == source
 
 
-def _choose_open_file(monkeypatch, target):
+def _pick_file(dialog, monkeypatch, target, *, save=False):
     def choose(picker):
-        assert picker.fileMode() == QFileDialog.FileMode.ExistingFile
+        if not save:
+            assert picker.fileMode() == QFileDialog.FileMode.ExistingFile
         if target is None:
             return QDialog.DialogCode.Rejected
         picker.selectFile(str(target))
         return QDialog.DialogCode.Accepted
 
     monkeypatch.setattr(QFileDialog, "exec", choose)
+    (dialog.export_button if save else dialog.open_button).click()
 
 
 @pytest.mark.parametrize(
@@ -115,8 +108,7 @@ def test_open_local_source_and_switch_back_without_running_it(
         f"open({str(marker)!a}, 'w').close()\n"
     )
     path.write_bytes(program.encode("latin-1"))
-    _choose_open_file(monkeypatch, path)
-    dialog.open_button.click()
+    _pick_file(dialog, monkeypatch, path)
     assert dialog.preview.isVisible() and not dialog.preview.isReadOnly()
     assert dialog.preview.toPlainText() == program
     assert dialog.preview.extraSelections()
@@ -135,8 +127,7 @@ def test_open_local_source_and_switch_back_without_running_it(
 
     newer = tmp_path / "new.py"
     newer.write_text("answer = '雪'\n", encoding="utf-8-sig")
-    _choose_open_file(monkeypatch, newer)
-    dialog.open_button.click()
+    _pick_file(dialog, monkeypatch, newer)
     assert dialog.source_tabs.count() == 2
     assert newer.name in dialog.windowTitle()
     assert dialog.preview.toPlainText() == "answer = '雪'\n"
@@ -154,8 +145,7 @@ def test_failed_open_preserves_selection_and_previous_file(
     dialog = _preview(qtbot, "study = 1\n")
     previous = tmp_path / "previous.py"
     previous.write_text("keep = 1\n", encoding="utf-8")
-    _choose_open_file(monkeypatch, previous)
-    dialog.open_button.click()
+    _pick_file(dialog, monkeypatch, previous)
 
     target = tmp_path / "invalid.py"
     if failure == "cancel":
@@ -176,8 +166,7 @@ def test_failed_open_preserves_selection_and_previous_file(
     codec_hook = codec_queries.append
     codecs.register(codec_hook)
     try:
-        _choose_open_file(monkeypatch, target)
-        dialog.open_button.click()
+        _pick_file(dialog, monkeypatch, target)
     finally:
         codecs.unregister(codec_hook)
     assert "custompreviewcodec" not in codec_queries
@@ -206,8 +195,7 @@ def test_sources_align_with_preview_and_open_shares_footer(
 
     path = tmp_path / "opened.py"
     path.write_text("value = 2\n", encoding="utf-8")
-    _choose_open_file(monkeypatch, path)
-    dialog.open_button.click()
+    _pick_file(dialog, monkeypatch, path)
     qtbot.waitUntil(dialog.source_tabs.isVisible)
     assert not dialog.study_heading.isVisible()
     assert dialog.source_tabs.geometry().left() == dialog.preview.geometry().left()
@@ -230,8 +218,7 @@ def test_independent_edit_buffers_save_and_emit_only_on_run(
 
     path = tmp_path / "外部.py"
     path.write_bytes(b"# coding: latin-1\ns = 'caf\xe9'\n")
-    _choose_open_file(monkeypatch, path)
-    dialog.open_button.click()
+    _pick_file(dialog, monkeypatch, path)
     dialog.preview.moveCursor(QTextCursor.MoveOperation.End)
     qtbot.keyClicks(dialog.preview, "n = 42")
     assert "*" in dialog.source_tabs.tabText(1)
@@ -255,13 +242,7 @@ def test_independent_edit_buffers_save_and_emit_only_on_run(
     assert calls[-1][0] == dialog.preview.toPlainText()
     assert Path(calls[-1][1]) == path
     output = tmp_path / "copie.py"
-
-    def save(picker):
-        picker.selectFile(str(output))
-        return QDialog.DialogCode.Accepted
-
-    monkeypatch.setattr(QFileDialog, "exec", save)
-    dialog.export_button.click()
+    _pick_file(dialog, monkeypatch, output, save=True)
     assert output.read_bytes() == path.read_bytes() + b"n = 42"
     assert "*" not in dialog.source_tabs.tabText(1)
     dialog.run_button.click()
@@ -312,8 +293,7 @@ def test_discard_request_preserves_both_drafts_when_cancelled(
     first.write_text("local = 1", encoding="utf-8")
     second = tmp_path / "second.py"
     second.write_text("local = 2", encoding="utf-8")
-    _choose_open_file(monkeypatch, first)
-    dialog.open_button.click()
+    _pick_file(dialog, monkeypatch, first)
     dialog.preview.moveCursor(QTextCursor.MoveOperation.End)
     qtbot.keyClicks(dialog.preview, "0")
     dialog.source_tabs.setCurrentIndex(0)
@@ -325,8 +305,7 @@ def test_discard_request_preserves_both_drafts_when_cancelled(
         "XBrainLab.ui.dialogs.python_script_dialog.ask_confirmation",
         lambda *args, **kwargs: answers.pop(0),
     )
-    _choose_open_file(monkeypatch, second)
-    dialog.open_button.click()
+    _pick_file(dialog, monkeypatch, second)
     assert dialog.source_tabs.currentIndex() == 0
     assert dialog.preview.toPlainText() == "study = 10"
     assert not dialog.close()
@@ -417,13 +396,7 @@ def test_study_file_folds_preserve_edits_execution_export_and_error_line(
     labels.click()
     assert not row.isVisible()
     destination = tmp_path / "folds.py"
-
-    def save(picker):
-        picker.selectFile(str(destination))
-        return QDialog.DialogCode.Accepted
-
-    monkeypatch.setattr(QFileDialog, "exec", save)
-    dialog.export_button.click()
+    _pick_file(dialog, monkeypatch, destination, save=True)
     assert destination.read_text(encoding="utf-8") == expected
     dialog.show_run_error("Missing label", line=5)
     assert row.isVisible() and "新.tsv" in editor.textCursor().selectedText()
@@ -445,10 +418,14 @@ def test_short_file_lists_stay_visible_and_unfinished_edit_keeps_long_list_folde
         "    'required_label_carriers': [\n"
         "        'a',\n        'b',\n        'c',\n"
         "    ],\n"
+        "    'label_carrier_choices': {\n"
+        "        ['editing']: {},\n"
+        "    },\n"
         "})\n"
     )
     dialog = _preview(qtbot, source)
     editor = dialog.preview
+    assert editor.toPlainText() == source
     (button,) = editor.findChildren(QToolButton)
     assert "3 files" in button.toolTip()
     editor.moveCursor(QTextCursor.MoveOperation.Start)

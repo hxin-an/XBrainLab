@@ -16,6 +16,8 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import QPlainTextEdit, QToolButton
 
+from XBrainLab.scripting.render import FOLD_MIN_ITEMS
+
 _FILE_FIELDS = {
     "label_sources": "External label files",
     "selected_eeg_files": "EEG files",
@@ -24,6 +26,18 @@ _FILE_FIELDS = {
     "excluded_label_carriers": "Excluded label files",
     "label_carrier_choices": "Per-file label settings",
 }
+
+
+def _fold_size(literal: str, closing: str) -> int:
+    try:
+        items = ast.literal_eval(literal)
+    except (SyntaxError, TypeError, ValueError, RecursionError, OverflowError):
+        return 0
+    if isinstance(items, dict if closing == "}" else list) and all(
+        isinstance(item, str) for item in items
+    ):
+        return len(items)
+    return 0
 
 
 def _file_lists(source: str) -> Iterator[tuple[str, int, int, int]]:
@@ -36,8 +50,6 @@ def _file_lists(source: str) -> Iterator[tuple[str, int, int, int]]:
                 continue
             line, column = token.start
             header = lines[line - 1]
-            if header[column:].rstrip() != token.string:
-                continue
             prefix = header[:column].strip()
             if prefix == "label_sources=":
                 key = "label_sources"
@@ -45,7 +57,7 @@ def _file_lists(source: str) -> Iterator[tuple[str, int, int, int]]:
                 key = prefix[:-1].strip("'\"")
             else:
                 continue
-            if key not in _FILE_FIELDS:
+            if key not in _FILE_FIELDS or header[column:].rstrip() != token.string:
                 continue
             closing = "}" if key == "label_carrier_choices" else "]"
             end = header[: len(header) - len(header.lstrip())] + closing
@@ -53,16 +65,9 @@ def _file_lists(source: str) -> Iterator[tuple[str, int, int, int]]:
                 if lines[last].rstrip() not in (end, end + ","):
                     continue
                 literal = "\n".join([token.string, *lines[line:last], closing])
-                try:
-                    items = ast.literal_eval(literal)
-                except (SyntaxError, ValueError, RecursionError):
-                    break
-                if (
-                    isinstance(items, dict if closing == "}" else list)
-                    and len(items) >= 3
-                    and all(isinstance(item, str) for item in items)
-                ):
-                    yield _FILE_FIELDS[key], line - 1, last, len(items)
+                count = _fold_size(literal, closing)
+                if count >= FOLD_MIN_ITEMS:
+                    yield _FILE_FIELDS[key], line - 1, last, count
                 break
     except (SyntaxError, tokenize.TokenError):
         # The local draft may end mid-expression while the user types.

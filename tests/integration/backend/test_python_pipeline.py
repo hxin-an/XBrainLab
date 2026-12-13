@@ -1,44 +1,26 @@
 """The public Python workflow uses reviewed labels and the verified split plan."""
 
-from contextlib import closing
-
 import numpy as np
 import pytest
 
+from tests.integration import script_study as scripts
 from tests.integration.backend.test_application_service_workflow import (
     _write_synthetic_raw_fif,
 )
-from XBrainLab import Session
 from XBrainLab.backend.application.commands import (
     ApplyMontageCommand,
     PreprocessCommand,
     PreprocessOperation,
 )
 from XBrainLab.backend.application.errors import ApplicationError
-from XBrainLab.backend.application.runtime import get_application_service
 
 
 @pytest.fixture
 def labeled_session(tmp_path):
     path = _write_synthetic_raw_fif(tmp_path)
-    session = Session()
-    try:
-        session.import_data(
-            path,
-            choices={
-                "internal_event_selection": {
-                    "label_event_codes": ["left", "right"],
-                    "class_map": {"left": "left", "right": "right"},
-                },
-                "label_carrier": "embedded_events",
-                "event_roles": {"internal_events": "class cue"},
-                "class_map": {"1": "left", "2": "right"},
-            },
-            confirmed=True,
-        )
+    with scripts.analysis() as (session, _):
+        scripts.import_motor(session, path, select_events=True)
         yield session
-    finally:
-        session.close()
 
 
 def test_training_preview_measures_the_model_with_the_recordings_channel_info(
@@ -50,7 +32,7 @@ def test_training_preview_measures_the_model_with_the_recordings_channel_info(
         TrainingResourcePreviewRequest,
     )
 
-    service = get_application_service(labeled_session.study)
+    service = scripts.backend(labeled_session)
     result = service.execute(
         ApplyMontageCommand(
             channels=["EEG0", "EEG1", "EEG2", "EEG3"],
@@ -71,10 +53,8 @@ def test_training_preview_measures_the_model_with_the_recordings_channel_info(
         model_name, {}, signal_context=inputs
     ).get_model(inputs)
     with torch.no_grad():
-        assert model(torch.zeros(2, inputs["channels"], inputs["samples"])).shape == (
-            2,
-            2,
-        )
+        sample = torch.Tensor(2, inputs["channels"], inputs["samples"]).zero_()
+        assert model(sample).shape == (2, 2)
 
     preview = service.get_training_resource_preview(
         TrainingResourcePreviewRequest(
@@ -93,7 +73,7 @@ def test_training_preview_measures_the_model_with_the_recordings_channel_info(
 
 def test_epoch_and_split_use_reviewed_names_and_backend_rules(labeled_session):
     session = labeled_session
-    service = get_application_service(session.study)
+    service = scripts.backend(session)
     with pytest.raises(ValueError, match="event_names"):
         session.create_epochs(event_names="left", start_s=0, end_s=1)
     with pytest.raises(ApplicationError, match="reviewed import labels"):
@@ -114,13 +94,7 @@ def test_epoch_and_split_use_reviewed_names_and_backend_rules(labeled_session):
             training_mode="individual", test_by="subject", test_ratio=0.2
         )
     assert not service.get_state().dataset.split_spec_saved
-    session.split_data(
-        training_mode="full_data",
-        test_by="trial",
-        test_ratio=0.25,
-        validation_by="trial",
-        validation_ratio=0.25,
-    )
+    scripts.split_trials(session)
     state = service.get_state().dataset
     assert state.split_spec_saved
     assert not state.split_materialized
@@ -135,13 +109,16 @@ def test_completed_script_updates_evaluation_and_saliency_in_the_same_window(
     from XBrainLab.ui.main_window import MainWindow
 
     session = labeled_session
-    service = get_application_service(session.study)
+    service = scripts.backend(session)
     window = MainWindow(session.study)
     qtbot.addWidget(window)
     window.show()
     window.script_btn.click()
-    qtbot.waitUntil(lambda: window._python_script_run.dialog is not None)
-    dialog = window._python_script_run.dialog
+    controller = window._python_script_run
+    assert controller is not None
+    qtbot.waitUntil(lambda: controller.dialog is not None)
+    dialog = controller.dialog
+    assert dialog is not None
     workflow = [
         'session.create_epochs(event_names=["left", "right"], start_s=0, end_s=1.5)',
         'session.split_data(training_mode="full_data", test_by="trial", test_ratio=0.25, '
@@ -162,7 +139,7 @@ def test_completed_script_updates_evaluation_and_saliency_in_the_same_window(
         timeout=90_000,
     )
     assert window._python_script_run is None, dialog.open_error.text()
-    assert get_application_service(window.study) is service
+    assert scripts.backend(window) is service
     assert session.evaluation_metrics()["macro_avg"]["support"] == 3
     visible = []
     window.switch_page(4, on_ready=visible.append)
@@ -179,8 +156,7 @@ def test_completed_script_updates_evaluation_and_saliency_in_the_same_window(
     }
 
     def verify_export_after_render():
-        replay, blocker = service.get_python_script_preview()
-        assert not blocker, blocker
+        replay = scripts.export(service)
         assert "session.create_epochs(" in replay
         assert "session.compute_saliency(" in replay
 
@@ -208,11 +184,10 @@ def test_desktop_split_script_recreates_verified_membership(
         DatasetSplitRule,
         DatasetSplitSpecification,
     )
-    from XBrainLab.scripting.execution import build_script_session
 
     session = labeled_session
     session.create_epochs(event_names=["left", "right"], start_s=0, end_s=1)
-    service = get_application_service(session.study)
+    service = scripts.backend(session)
     spec = DatasetSplitSpecification(
         train_type="Full Data",
         is_cross_validation=test_unit == "K Fold",
@@ -236,12 +211,9 @@ def test_desktop_split_script_recreates_verified_membership(
         )
     )
     assert result.success, result.message
-    source, blocker = service.get_python_script_preview()
-    assert not blocker, blocker
+    source = scripts.export(service)
     assert expected in source
-    replay = build_script_session(source)
-    try:
-        other = get_application_service(replay.study)
+    with scripts.analysis(source) as (_, other):
         restored = DatasetSplitSpecification.from_payload(
             other.get_state().dataset.split_specification
         )
@@ -250,16 +222,13 @@ def test_desktop_split_script_recreates_verified_membership(
             preview(other, restored).materialization_digest
             == original.materialization_digest
         )
-    finally:
-        replay.close()
 
 
 @pytest.mark.parametrize("operation", list(PreprocessOperation))
 def test_every_preprocess_operation_has_a_replay_path(labeled_session, operation):
     """Exercise each backend operation, including the desktop's montage approval path."""
-    from XBrainLab.scripting.execution import build_script_session
 
-    service = get_application_service(labeled_session.study)
+    service = scripts.backend(labeled_session)
     if operation is PreprocessOperation.SET_MONTAGE:
         # A montage name alone opens the desktop review. Only its accepted XYZs apply.
         command = ApplyMontageCommand(
@@ -284,12 +253,9 @@ def test_every_preprocess_operation_has_a_replay_path(labeled_session, operation
             PreprocessOperation.STANDARD: {"low_freq": 2, "high_freq": 40, "rate": 100},
         }
         command = PreprocessCommand(operation, **settings[operation])
-    result = service.execute(command)
-    assert result.ok, result.message
-    source, reason = service.get_python_script_preview()
-    assert not reason, reason
-    with closing(build_script_session(source)) as replay:
-        other = get_application_service(replay.study)
+    scripts.execute(service, command)
+    source = scripts.export(service)
+    with scripts.analysis(source) as (replay, other):
         assert other.get_python_script_preview() == (source, "")
         original = labeled_session.study.preprocessed_data_list[0]
         restored = replay.study.preprocessed_data_list[0]

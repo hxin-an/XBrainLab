@@ -11,9 +11,8 @@ from uuid import uuid4
 from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewRequest,
 )
-from XBrainLab.backend.saliency.policy import RECOMMENDED_SALIENCY_METHODS
 from XBrainLab.backend.splitting.config import DEFAULT_SPLIT_SEED
-from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
+from XBrainLab.backend.splitting.options import SplitByType
 from XBrainLab.backend.splitting.specification import (
     DatasetSplitRule,
     DatasetSplitSpecification,
@@ -53,6 +52,7 @@ from .backend.application.runtime import (
     get_initialized_application_service,
 )
 from .backend.study import Study
+from .scripting import SPLIT_AMOUNTS, TRAINING_MODES, default_saliency_profile
 
 # A desktop script run owns only the Sessions constructed in its execution context.
 _script_sessions: ContextVar[list[Session] | None] = ContextVar(
@@ -330,25 +330,18 @@ class Session:
         Specify one test amount. Omit validation_by and its amount to disable
         validation. Counts refer to the grouping selected by the *_by argument.
         """
-        modes = {
-            mode.value.lower().replace(" ", "_"): mode.value for mode in TrainingType
-        }
+        modes = {name: mode.value for mode, name in TRAINING_MODES.items()}
         if training_mode not in modes:
             raise ValueError("training_mode must be 'full_data' or 'individual'.")
 
-        def rule(
-            by: str, ratio: float | None, count: int | None, folds: int | None = None
-        ) -> DatasetSplitRule:
+        def rule(by: str, **amounts: float | int | None) -> DatasetSplitRule:
             strategies = {unit.name.lower(): unit.value for unit in SplitByType}
             if by not in strategies:
                 raise ValueError("Split by 'trial', 'session', or 'subject'.")
-            amounts = [
-                (SplitUnit.RATIO, ratio),
-                (SplitUnit.NUMBER, count),
-                (SplitUnit.KFOLD, folds),
-            ]
             selected = [
-                (unit, amount) for unit, amount in amounts if amount is not None
+                (unit, amounts[name])
+                for unit, name in SPLIT_AMOUNTS.items()
+                if amounts.get(name) is not None
             ]
             if len(selected) != 1:
                 raise ValueError("Supply exactly one split amount for each grouping.")
@@ -363,8 +356,12 @@ class Session:
         specification = DatasetSplitSpecification(
             train_type=modes[training_mode],
             is_cross_validation=test_folds is not None,
-            test_splitters=(rule(test_by, test_ratio, test_count, test_folds),),
-            val_splitters=(rule(validation_by, validation_ratio, validation_count),)
+            test_splitters=(
+                rule(test_by, ratio=test_ratio, count=test_count, folds=test_folds),
+            ),
+            val_splitters=(
+                rule(validation_by, ratio=validation_ratio, count=validation_count),
+            )
             if validation_by is not None
             else (),
             seed=seed,
@@ -550,11 +547,10 @@ class Session:
         if method_params and not set(method_params).issubset(methods):
             raise ValueError("Provide parameters only for selected saliency methods.")
         params: dict[str, Any] = {"methods": list(methods), **(method_params or {})}
-        if profile is None:
-            if tuple(methods) == RECOMMENDED_SALIENCY_METHODS:
-                params["profile"] = "recommended"
-        else:
+        if profile is not None:
             params["profile"] = profile
+        elif default_profile := default_saliency_profile(methods):
+            params["profile"] = default_profile
         return params
 
     def configure_saliency(

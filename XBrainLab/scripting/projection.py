@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, assert_never
 
@@ -28,13 +29,13 @@ from XBrainLab.backend.load_data.recipe import (
 )
 from XBrainLab.backend.saliency.policy import (
     DEFAULT_ADVANCED_SALIENCY_PARAMS,
-    RECOMMENDED_SALIENCY_METHODS,
     saliency_command_params_from_configured,
 )
 from XBrainLab.backend.splitting.config import DEFAULT_SPLIT_SEED
 from XBrainLab.backend.splitting.options import SplitUnit
 from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.backend.training.state import PostTrainingSaliencyPhase
+from XBrainLab.scripting import SPLIT_AMOUNTS, TRAINING_MODES, default_saliency_profile
 from XBrainLab.scripting.render import (
     render_import_call,
     render_session,
@@ -134,24 +135,11 @@ def project_python_script(
         retained, table_calls = _project_recording_table(origin)
     except (ValueError, TypeError, OverflowError):
         return "", "The recording-table edits cannot be represented in Python."
-    loaded_paths = [row.get_filepath() for row in loaded]
-    current_paths = [row.get_filepath() for row in processed]
-    if loaded_paths != retained or current_paths != loaded_paths:
-        return "", "The active recording list differs from the applied import review."
+    mismatch = _recording_mismatch(origin, retained, loaded, processed)
+    if mismatch:
+        return "", mismatch
 
-    expected_files = {
-        lexical_path_identity(item["path"]): item["sha256"]
-        for item in candidate.content_identity.get("files", [])
-        if item.get("role") == "selected_eeg"
-    }
-    for recording in (*loaded, *processed):
-        identity = recording.get_source_content_identity()
-        expected = expected_files.get(lexical_path_identity(recording.get_filepath()))
-        if not identity or identity["sha256"] != expected:
-            return "", "The active EEG does not match the reviewed source identity."
-
-    recipe_id = candidate.choices.get("recipe_id")
-    if recipe_id:
+    if candidate.choices.get("recipe_id"):
         # Recipe-derived choices alone cannot replay the saved-input checks.
         path = origin.recipe_path
         if not path:
@@ -172,16 +160,7 @@ def project_python_script(
             return "", "The applied review contains choices that cannot be serialized."
         assignment = source_assignment("EEG_SOURCE", candidate.source_path)
     steps = [import_call, *table_calls]
-    automatic_layout = state.electrode_layout.source == "bids"
-    retained_layout = state.electrode_layout.bids_restore_available
-    discovers_layout = origin.source_kind == "bids" or any(
-        isinstance(edit, RemoveFilesCommand) for edit in origin.table_edits
-    )
-    if (automatic_layout or retained_layout) and not discovers_layout:
-        # A reset can discover sidecars for an individually imported EEG file.
-        steps.append("session.reset_preprocess(confirmed=True)")
-    if automatic_layout:
-        steps.append("session.wait_for_bids_layout()")
+    imported_bids = _project_layout_preparation(origin, state, steps)
     try:
         blocker = _project_preprocessing(
             processed,
@@ -193,13 +172,55 @@ def project_python_script(
             training_runtime,
             steps,
             montage,
-            discovers_layout or retained_layout,
+            imported_bids,
         )
     except (TypeError, ValueError, OverflowError, RecursionError):
         blocker = (
             "Some settings in this study cannot be represented in a Python script."
         )
     return render_session(steps, assignment, import_details), blocker
+
+
+def _project_layout_preparation(
+    origin: ImportReplaySource, state: ApplicationStateSnapshot, steps: list[str]
+) -> bool:
+    """Replay automatic discovery before preprocessing and preserve manual fallback."""
+    automatic_layout = state.electrode_layout.source == "bids"
+    retained_layout = state.electrode_layout.bids_restore_available
+    discovers_layout = origin.source_kind == "bids" or any(
+        isinstance(edit, RemoveFilesCommand) for edit in origin.table_edits
+    )
+    if (automatic_layout or retained_layout) and not discovers_layout:
+        # A reset can discover sidecars for an individually imported EEG file.
+        steps.append("session.reset_preprocess(confirmed=True)")
+    if automatic_layout:
+        steps.append("session.wait_for_bids_layout()")
+    return discovers_layout or retained_layout
+
+
+def _recording_mismatch(
+    origin: ImportReplaySource,
+    retained: list[str],
+    loaded: Sequence[Raw],
+    processed: Sequence[Raw],
+) -> str:
+    loaded_paths = [row.get_filepath() for row in loaded]
+    current_paths = [row.get_filepath() for row in processed]
+    if loaded_paths != retained or current_paths != loaded_paths:
+        return "The active recording list differs from the applied import review."
+
+    expected_files = {
+        lexical_path_identity(item["path"]): item["sha256"]
+        for item in origin.candidate.content_identity.get("files", [])
+        if item.get("role") == "selected_eeg"
+    }
+    for recording in chain(loaded, processed):
+        identity = recording.get_source_content_identity()
+        expected = expected_files.get(lexical_path_identity(recording.get_filepath()))
+        if not identity or identity["sha256"] != expected:
+            return "The active EEG does not match the reviewed source identity."
+
+    return ""
 
 
 def _project_recording_table(origin: ImportReplaySource) -> tuple[list[str], list[str]]:
@@ -248,30 +269,7 @@ def _project_preprocessing(
                 calls.append(
                     "# Review BIDS event durations again when replaying this window."
                 )
-            events = command.event_ids
-            selection: dict[str, object]
-            # MNE can return NumPy string labels. Emit native Python literals.
-            if isinstance(events, dict):
-                selection = {
-                    "event_codes": {
-                        str(name): int(code) for name, code in events.items()
-                    }
-                }
-            else:
-                selection = {
-                    "event_names": None
-                    if events is None
-                    else [str(name) for name in events]
-                }
-            arguments: dict[str, Any] = {
-                **selection,
-                "start_s": command.t_min,
-                "end_s": command.t_max,
-            }
-            if command.baseline is not None:
-                # Preserve endpoint None values and expose a Python tuple.
-                arguments["baseline"] = tuple(command.baseline)
-            calls.append(session_call("create_epochs", arguments))
+            calls.append(session_call("create_epochs", _epoch_arguments(command)))
             continue
         call = _preprocess_call(command)
         if not call:
@@ -285,6 +283,20 @@ def _project_preprocessing(
     ):
         return "The epoch settings are unavailable for Python export."
     return ""
+
+
+def _epoch_arguments(command: CreateEpochCommand) -> dict[str, Any]:
+    # MNE can return NumPy string labels. Emit native Python literals.
+    events = command.event_ids
+    args: dict[str, Any] = {}
+    if isinstance(events, dict):
+        args["event_codes"] = {str(name): int(code) for name, code in events.items()}
+    else:
+        args["event_names"] = None if events is None else [str(name) for name in events]
+    args.update(start_s=command.t_min, end_s=command.t_max)
+    if command.baseline is not None:
+        args["baseline"] = tuple(command.baseline)
+    return args
 
 
 def _preprocess_call(command: PreprocessCommand) -> str:
@@ -406,8 +418,26 @@ def _project_training(
     ):
         return "The current settings cannot replay the completed training run."
 
-    round_calls = []
-    round_args = []
+    rounds: list[dict[str, Any]] = []
+    blocker = _training_rounds(plans, context.datasets, rounds)
+    if blocker:
+        return blocker
+
+    round_calls = [session_call("train", args) for args in rounds]
+    blocker = _project_saliency(state, plans, width, round_calls, rounds[0])
+    calls.extend(round_calls)
+    if not blocker and current != rounds[-1]:
+        calls.append(session_call("configure_training", current))
+    return blocker
+
+
+def _training_rounds(
+    plans: tuple[TrainingPlanHolder, ...],
+    datasets: tuple[Any, ...],
+    rounds: list[dict[str, Any]],
+) -> str:
+    """Verify every fold belongs to the same round, model and training options."""
+    width = len(datasets)
     round_ids = set()
     for start in range(0, len(plans), width):
         group = plans[start : start + width]
@@ -422,7 +452,7 @@ def _project_training(
                 or plan.model_holder is not first.model_holder
                 or plan.option is not first.option
                 or len(plan.get_plans()) != plan.option.repeat_num
-                for plan, dataset in zip(group, context.datasets, strict=True)
+                for plan, dataset in zip(group, datasets, strict=True)
             )
         ):
             return "The training rounds do not match the current dataset split."
@@ -432,13 +462,8 @@ def _project_training(
         )
         if args is None:
             return "The current settings cannot replay the completed training run."
-        round_args.append(args)
-        round_calls.append(session_call("train", args))
-    blocker = _project_saliency(state, plans, width, round_calls, round_args[0])
-    calls.extend(round_calls)
-    if not blocker and current != round_args[-1]:
-        calls.append(session_call("configure_training", current))
-    return blocker
+        rounds.append(args)
+    return ""
 
 
 def _saliency_arguments(configured: dict[str, Any]) -> dict[str, Any]:
@@ -446,11 +471,8 @@ def _saliency_arguments(configured: dict[str, Any]) -> dict[str, Any]:
     methods = params["methods"]
     arguments = {"methods": methods}
     # An explicitly empty profile preserves a manually selected recommended pair.
-    default_profile = (
-        "recommended" if tuple(methods) == RECOMMENDED_SALIENCY_METHODS else ""
-    )
     profile = params.get("profile", "")
-    if profile != default_profile:
+    if profile != default_saliency_profile(methods):
         arguments["profile"] = profile
     overrides = {
         method: {
@@ -467,18 +489,20 @@ def _saliency_arguments(configured: dict[str, Any]) -> dict[str, Any]:
     return arguments
 
 
+_Coverage = tuple[
+    dict[str, set[tuple[int, int]]],
+    dict[str, dict[str, Any]],
+    set[tuple[int, int]],
+]
+
+
 def _saliency_replay_coverage(
     state: ApplicationStateSnapshot, plans: tuple[TrainingPlanHolder, ...]
-) -> (
-    tuple[
-        dict[str, set[tuple[int, int]]],
-        dict[str, dict[str, Any]],
-        set[tuple[int, int]],
-    ]
-    | None
-):
+) -> _Coverage | None:
     """Collect covered runs and reject incomplete or conflicting stored settings."""
     view = state.visualization
+    if len(view.saliency_coverage) != state.training.run_count:
+        return None
     reached: dict[str, set[tuple[int, int]]] = {}
     parameters: dict[str, dict[str, Any]] = {}
     eligible = set()
@@ -507,6 +531,47 @@ def _saliency_replay_coverage(
     return reached, parameters, eligible
 
 
+def _saliency_boundaries(
+    state: ApplicationStateSnapshot,
+    plans: tuple[TrainingPlanHolder, ...],
+    width: int,
+    latest: dict[str, Any],
+    coverage: _Coverage,
+) -> dict[str, int] | None:
+    """Each method must cover every eligible run up through its last round."""
+    view = state.visualization
+    status = view.post_training_saliency
+    reached, parameters, eligible = coverage
+    selected = set(latest["methods"])
+    if not selected.issubset(reached) or any(
+        parameters[method] != view.saliency_params.get(method, {})
+        for method in selected
+    ):
+        return None
+    boundary: dict[str, int] = {}
+    for method, runs in reached.items():
+        rounds = max(index for index, _ in runs) // width + 1
+        if method in selected and status.phase == PostTrainingSaliencyPhase.SUCCEEDED:
+            rounds = len(plans) // width
+        if runs != {key for key in eligible if key[0] < rounds * width}:
+            return None
+        boundary[method] = rounds
+    last = max(boundary.values())
+    if any(boundary[method] != last for method in selected) or any(
+        plan.saliency_params != view.saliency_params for plan in plans[: last * width]
+    ):
+        return None
+    if status.phase == PostTrainingSaliencyPhase.SUCCEEDED and (
+        status.run != state.training.terminal_outcome.run
+        or status.methods != tuple(latest["methods"])
+    ):
+        return None
+    if status.phase == PostTrainingSaliencyPhase.IDLE and last == len(plans) // width:
+        return None
+
+    return boundary
+
+
 def _project_saliency(
     state: ApplicationStateSnapshot,
     plans: tuple[TrainingPlanHolder, ...],
@@ -524,16 +589,11 @@ def _project_saliency(
     if not view.saliency_configured and not view.saliency_available:
         return ""
     blocker = "The computed saliency settings cannot be replayed by this script."
-    if (
-        not view.saliency_params
-        or len(view.saliency_coverage) != state.training.run_count
-    ):
+    coverage = _saliency_replay_coverage(state, plans)
+    if coverage is None or not view.saliency_params:
         return blocker
     latest = _saliency_arguments(view.saliency_params)
-    coverage = _saliency_replay_coverage(state, plans)
-    if coverage is None:
-        return blocker
-    reached, parameters, eligible = coverage
+    reached, parameters, _ = coverage
     if not reached and status.phase == PostTrainingSaliencyPhase.IDLE:
         # A pre-training configuration has no saliency artifacts or completion event.
         if any(plan.saliency_params != view.saliency_params for plan in plans):
@@ -544,72 +604,42 @@ def _project_saliency(
             "session.start_training()",
         ]
         return ""
+    boundary = _saliency_boundaries(state, plans, width, latest, coverage)
+    if not boundary:
+        return blocker
     selected = set(latest["methods"])
-    if not selected.issubset(reached) or any(
-        parameters[method] != view.saliency_params.get(method, {})
-        for method in selected
-    ):
-        return blocker
-    boundary: dict[str, int] = {}
-    for method, runs in reached.items():
-        rounds = max(index for index, _ in runs) // width + 1
-        if method in selected and status.phase == PostTrainingSaliencyPhase.SUCCEEDED:
-            rounds = len(round_calls)
-        if runs != {key for key in eligible if key[0] < rounds * width}:
-            return blocker
-        boundary[method] = rounds
     last = max(boundary.values())
-    if any(boundary[method] != last for method in selected) or any(
-        plan.saliency_params != view.saliency_params for plan in plans[: last * width]
-    ):
-        return blocker
-    if status.phase == PostTrainingSaliencyPhase.SUCCEEDED and (
-        status.run != state.training.terminal_outcome.run
-        or status.methods != tuple(latest["methods"])
-    ):
-        return blocker
-    if status.phase == PostTrainingSaliencyPhase.IDLE and last == len(round_calls):
-        return blocker
 
-    # Recompute retained methods at the last training round for which their
-    # artifacts exist. The last explicit selection must remain the active one.
-    for rounds in sorted(set(boundary.values()), reverse=True):
-        retained = [m for m in reached if m not in selected and boundary[m] == rounds]
-        steps = []
-        if retained:
-            retained_params = {
-                "methods": retained,
-                **{m: parameters[m] for m in retained},
-            }
-            steps.append(
-                session_call("compute_saliency", _saliency_arguments(retained_params))
-            )
-        if rounds == last:
-            steps.append(session_call("compute_saliency", latest))
-        round_calls[rounds:rounds] = steps
+    # Append retained methods to the last training round that covers them.
+    # The most recent selection must remain active even when a round has both.
+    retained: dict[int, dict[str, Any]] = {}
+    for method, index in boundary.items():
+        if method not in selected:
+            retained.setdefault(index, {})[method] = parameters[method]
+    for index, params in retained.items():
+        args = _saliency_arguments({"methods": list(params), **params})
+        round_calls[index - 1] += "\n" + session_call("compute_saliency", args)
+    round_calls[last - 1] += "\n" + session_call("compute_saliency", latest)
     return ""
 
 
 def _split_arguments(spec: DatasetSplitSpecification) -> dict[str, Any]:
     # The same specification validator governs the desktop and script entry points.
     config = spec.to_config()
-    args: dict[str, Any] = {
-        "training_mode": config.train_type.value.lower().replace(" ", "_")
-    }
+    args: dict[str, Any] = {"training_mode": TRAINING_MODES[config.train_type]}
     for name, rules in (
         ("test", config.test_splitter_list),
         ("validation", config.val_splitter_list),
     ):
         for rule in rules:
             args[f"{name}_by"] = rule.split_type.name.lower()
-            if rule.split_unit is SplitUnit.RATIO:
-                args[f"{name}_ratio"] = float(str(rule.value_var))
-            elif rule.split_unit is SplitUnit.NUMBER:
-                args[f"{name}_count"] = int(str(rule.value_var))
-            elif rule.split_unit is SplitUnit.KFOLD:
-                args[f"{name}_folds"] = int(str(rule.value_var))
-            else:
+            unit = rule.split_unit
+            if unit is None:
                 raise ValueError("Unknown split unit.")
+            amount = str(rule.value_var)
+            args[f"{name}_{SPLIT_AMOUNTS[unit]}"] = (
+                float(amount) if unit is SplitUnit.RATIO else int(amount)
+            )
     if spec.seed != DEFAULT_SPLIT_SEED:
         args["seed"] = spec.seed
     return args
