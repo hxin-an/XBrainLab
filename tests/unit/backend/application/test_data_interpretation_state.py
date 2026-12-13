@@ -16,6 +16,7 @@ from XBrainLab.backend.application.data_interpretation_state import (
     DataInterpretationSessionState,
     StagedInterpretationSessionState,
 )
+from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.load_data.applied import AppliedInterpretation
 from XBrainLab.backend.load_data.candidate import (
     InterpretationCandidate,
@@ -339,7 +340,11 @@ def test_new_label_import_does_not_mutate_previous_recipe() -> None:
     saved = state.checkpoint_session_state()
     previous = weakref.ref(old_applied)
     del old_applied
-    _, new_candidate = _scanned_candidate(state)
+    scan, new_candidate = _scanned_candidate(state)
+    state.record_scan(scan)
+    state.record_preview(
+        new_candidate, _preview(new_candidate, state.next_id("preview"))
+    )
     current = _applied(state, new_candidate)
     state.record_applied(current)
     gc.collect()
@@ -351,6 +356,11 @@ def test_new_label_import_does_not_mutate_previous_recipe() -> None:
         restored.resolve_applied_interpretation().candidate_id
         == old_candidate.candidate_id
     )
+    pending_scan, pending = _scanned_candidate(state)
+    state.record_scan(pending_scan)
+    state.record_preview(pending, _preview(pending, state.next_id("preview")))
+    state.record_validation(pending.candidate_id, _decision(pending))
+    pending_review = state.current_review()
     target = _LoadedData(new_candidate.selected_eeg_files[0])
     carrier = new_candidate.label_carriers[0]
 
@@ -360,15 +370,15 @@ def test_new_label_import_does_not_mutate_previous_recipe() -> None:
             label_paths=[carrier],
             mapping={"left": "left hand"},
             file_mapping={target.filepath: carrier},
+            selected_event_names={"768"},
             mode="sequence",
         ),
-        mode="sequence",
         target_files=[target],
-        file_mapping={target.filepath: carrier},
-        selected_event_names={"768"},
         success_count=1,
     )
 
+    assert state.current_review() == pending_review
+    assert state.resolve_applied_interpretation().label_imports[0]["label_carriers"]
     assert state.checkpoint_session_state().recipe == old_recipe
     assert old_recipe.label_imports == []
 
@@ -434,19 +444,13 @@ def test_apply_does_not_overwrite_saved_recipe_with_matching_session_local_id(
             ),
         },
         mode="timestamp",
+        selected_event_names={"left"},
     )
 
     before = state.session_identity()
     record = state.record_label_import_for_recipe(
         plan=plan,
-        mode="timestamp",
         target_files=[_LoadedData("/tmp/xbrainlab/source/sub-01_raw.fif")],
-        file_mapping={
-            "/tmp/xbrainlab/source/sub-01_raw.fif": (
-                "/tmp/xbrainlab/source/events.tsv"
-            ),
-        },
-        selected_event_names={"left"},
         success_count=1,
     )
     assert not state.session_identity_is_current(before)
@@ -480,11 +484,13 @@ def test_skipping_labels_cannot_reintroduce_a_previous_external_selection():
     before = state.session_identity()
     assert (
         state.record_label_import_for_recipe(
-            plan=LabelImportPlan(label_paths=["external.tsv"]),
-            mode="sequence",
+            plan=LabelImportPlan(
+                label_paths=["external.tsv"],
+                file_mapping={"recording.fif": "external.tsv"},
+                mode="sequence",
+                selected_event_names={"769"},
+            ),
             target_files=[_LoadedData("recording.fif")],
-            file_mapping={"recording.fif": "external.tsv"},
-            selected_event_names={"769"},
             success_count=1,
         )
         is None
@@ -496,11 +502,18 @@ def test_skipping_labels_cannot_reintroduce_a_previous_external_selection():
 def test_post_load_state_keeps_unproven_placement_blocked_across_projections() -> None:
     state = _state()
     scan = _scan(state.next_id("scan"))
+    label_path = "/tmp/xbrainlab/source/external-labels.tsv"
     candidate = replace(
         _candidate(scan, state.next_id("candidate")),
         label_sources=[],
-        label_carriers=[],
-        label_carrier_plan=[],
+        label_carriers=[label_path],
+        label_carrier_plan=[
+            {
+                "path": label_path,
+                "selected_label_field": "trial_type",
+                "placement_method": "eeg_event",
+            }
+        ],
         class_map={},
         internal_event_preview={},
         confirmation_items=[],
@@ -522,7 +535,6 @@ def test_post_load_state_keeps_unproven_placement_blocked_across_projections() -
     )
     state.record_applied(applied)
     target_path = candidate.selected_eeg_files[0]
-    label_path = "/tmp/xbrainlab/source/external-labels.tsv"
 
     state.record_label_import_for_recipe(
         plan=LabelImportPlan(
@@ -534,10 +546,7 @@ def test_post_load_state_keeps_unproven_placement_blocked_across_projections() -
             selected_event_names=["769", "770"],
             mode="sequence",
         ),
-        mode="sequence",
         target_files=[_LoadedData(target_path)],
-        file_mapping={target_path: label_path},
-        selected_event_names={"769", "770"},
         success_count=1,
     )
 
@@ -615,10 +624,7 @@ def test_post_load_recipe_anchor_comes_from_the_recording_that_received_labels(
     )
     state.record_label_import_for_recipe(
         plan=plan,
-        mode="sequence",
         target_files=[recording],
-        file_mapping=plan.file_mapping,
-        selected_event_names=None,
         success_count=1,
     )
     recipe = _recipe(state, state.resolve_applied_interpretation())
@@ -637,43 +643,28 @@ def test_post_load_recipe_anchor_comes_from_the_recording_that_received_labels(
     assert carrier["selected_anchor"] == (own_code or "onset")
 
 
-def test_post_load_anchor_preserves_explicit_cue_onset_and_only_defaults_when_omitted() -> (
-    None
+@pytest.mark.parametrize(
+    ("anchor", "expected"), [("cue_onset", "cue_onset"), ("", "trial order")]
+)
+def test_applied_sequence_keeps_reviewed_anchor_or_defaults_if_missing(
+    anchor, expected
 ):
-    target_path = "/tmp/xbrainlab/source/sub-01_raw.fif"
-    label_path = "/tmp/xbrainlab/source/external-labels.mat"
-
-    explicit = DataInterpretationSessionState._label_import_carrier_plan(
-        label_carriers=[label_path],
-        label_configs={
-            label_path: {
-                "label_field": "classlabel",
-                "anchor": "cue_onset",
-            }
-        },
-        file_mapping={target_path: label_path},
-        class_map={"1": "left", "2": "right"},
-        mode="sequence",
-        selected_event_names=None,
-        target_files=[_LoadedData(target_path)],
+    state = _state()
+    scan, candidate = _scanned_candidate(state)
+    target, carrier = scan.eeg_files[0], scan.label_carriers[0]
+    candidate = replace(
+        candidate, label_carrier_plan=[{"path": carrier, "selected_anchor": anchor}]
     )
-    omitted = DataInterpretationSessionState._label_import_carrier_plan(
-        label_carriers=[label_path],
-        label_configs={label_path: {"label_field": "classlabel"}},
-        file_mapping={target_path: label_path},
-        class_map={"1": "left", "2": "right"},
-        mode="sequence",
-        selected_event_names=None,
-        target_files=[_LoadedData(target_path)],
+    state.record_scan(scan)
+    state.record_preview(candidate, _preview(candidate, state.next_id("preview")))
+    state.record_applied(_applied(state, candidate))
+    state.record_label_import_for_recipe(
+        plan=LabelImportPlan(file_mapping={target: carrier}, mode="sequence"),
+        target_files=[_LoadedData(target)],
+        success_count=1,
     )
-
-    assert explicit[0]["selected_anchor"] == "cue_onset"
-    assert omitted[0]["selected_anchor"] == "trial order"
-    merged = DataInterpretationSessionState._merge_label_carrier_plans(
-        [{"path": label_path, "selected_anchor": "cue_onset"}],
-        omitted,
-    )
-    assert merged[0]["selected_anchor"] == "cue_onset"
+    [row] = state.resolve_applied_interpretation().label_carrier_plan
+    assert row["selected_anchor"] == expected
 
 
 def test_label_import_carrier_plan_indexes_85_alias_aware_targets_once(
@@ -716,16 +707,21 @@ def test_label_import_carrier_plan_indexes_85_alias_aware_targets_once(
 
     monkeypatch.setattr(Path, "resolve", observed)
 
-    carrier_plan = DataInterpretationSessionState._label_import_carrier_plan(
+    candidate = replace(
+        _candidate(_scan("scan"), "candidate"),
+        label_carrier_plan=[
+            {"path": path, "selected_label_field": "trial_type"} for path in label_paths
+        ],
+        selected_eeg_files=target_paths,
         label_carriers=label_paths,
-        label_configs={path: {"label_field": "trial_type"} for path in label_paths},
-        file_mapping=file_mapping,
-        class_map={"left": "left"},
-        mode="timestamp",
-        selected_event_names=None,
-        target_files=[LabeledRecording(path) for path in target_paths],
     )
-
+    carrier_plan = DataInterpretationSessionState._applied_carriers(
+        candidate,
+        LabelImportPlan(file_mapping=file_mapping, mode="timestamp"),
+        [LabeledRecording(path) for path in target_paths],
+        {"left": "left"},
+        {},
+    )
     assert len(carrier_plan) == 85
     assert [row["selected_target_files"] for row in carrier_plan] == [
         [target_path] for target_path in target_paths
@@ -765,6 +761,8 @@ def test_external_label_recipe_round_trip_preserves_multi_target_pairing_and_eve
             }
         ],
     )
+    state.record_scan(scan)
+    state.record_preview(candidate, _preview(candidate, state.next_id("preview")))
     applied = _applied(state, candidate)
     state.record_applied(applied)
     file_mapping = dict.fromkeys(target_paths, shared_labels)
@@ -784,10 +782,7 @@ def test_external_label_recipe_round_trip_preserves_multi_target_pairing_and_eve
             selected_event_names=["769", "770"],
             mode="sequence",
         ),
-        mode="sequence",
         target_files=[_LoadedData(path) for path in target_paths],
-        file_mapping=file_mapping,
-        selected_event_names={"769", "770"},
         success_count=2,
     )
 
@@ -833,6 +828,27 @@ def test_external_label_recipe_round_trip_preserves_multi_target_pairing_and_eve
     assert audit_choices["target_event_codes"] == ["769", "770"]
 
 
+def test_unreviewed_carrier_cannot_extend_applied_or_pending_state():
+    state = _state()
+    scan, candidate = _scanned_candidate(state)
+    state.record_scan(scan)
+    state.record_preview(candidate, _preview(candidate, state.next_id("preview")))
+    state.record_validation(candidate.candidate_id, _decision(candidate))
+    applied = _applied(state, candidate)
+    state.record_applied(applied)
+    review = state.current_review()
+    target = candidate.selected_eeg_files[0]
+    with pytest.raises(PreconditionError, match="reviewed carriers"):
+        state.record_label_import_for_recipe(
+            plan=LabelImportPlan(file_mapping={target: "other.csv"}, mode="timestamp"),
+            target_files=[_LoadedData(target)],
+            success_count=1,
+        )
+    assert state.current_review() == review
+    assert state.resolve_applied_interpretation() is applied
+    assert not applied.label_imports
+
+
 def test_partial_label_import_count_cannot_update_recipe_truth() -> None:
     state = _state()
     _, candidate = _scanned_candidate(state)
@@ -849,14 +865,13 @@ def test_partial_label_import_count_cannot_update_recipe_truth() -> None:
         plan=LabelImportPlan(
             label_paths=["/tmp/xbrainlab/source/events.tsv"],
             mapping={"left": "left hand", "right": "right hand"},
+            file_mapping={
+                target.filepath: "/tmp/xbrainlab/source/events.tsv"
+                for target in targets
+            },
             mode="sequence",
         ),
-        mode="sequence",
         target_files=targets,
-        file_mapping={
-            target.filepath: "/tmp/xbrainlab/source/events.tsv" for target in targets
-        },
-        selected_event_names=None,
         success_count=1,
     )
 

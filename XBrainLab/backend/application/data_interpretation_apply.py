@@ -64,10 +64,7 @@ class LabelImportRecorder(Protocol):
         self,
         *,
         plan: LabelImportPlan,
-        mode: str,
         target_files: list[Any],
-        file_mapping: dict[str, str],
-        selected_event_names: set[str] | None,
         success_count: int,
     ) -> dict[str, Any] | None: ...
 
@@ -370,14 +367,10 @@ class DataInterpretationApplyService:
             mapping=dict(candidate.class_map),
             file_mapping=file_mapping,
             mode=mode,
+            selected_event_names=selected_event_names,
         )
         record = self._record_label_import(
-            plan=plan,
-            mode=mode,
-            target_files=target_files,
-            file_mapping=file_mapping,
-            selected_event_names=selected_event_names,
-            success_count=count,
+            plan=plan, target_files=target_files, success_count=count
         )
         self._record_epoch_hints(candidate, targets, mode)
         result = {

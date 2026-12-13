@@ -8,9 +8,13 @@ import pytest
 from XBrainLab.backend.application.data_interpretation_apply import (
     DataInterpretationApplyService,
 )
+from XBrainLab.backend.application.data_interpretation_state import (
+    DataInterpretationSessionState,
+)
 from XBrainLab.backend.application.label_resource_admission import admit_label_resources
 from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
 from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.load_data.applied import AppliedInterpretation
 from XBrainLab.backend.load_data.candidate import (
     InterpretationCandidate,
 )
@@ -23,6 +27,12 @@ from XBrainLab.backend.load_data.label_carriers import (
 )
 from XBrainLab.backend.load_data.label_resource_reader import LabelResourceSpec
 from XBrainLab.backend.load_data.metadata import metadata_for_file
+from XBrainLab.backend.load_data.recipe import (
+    build_import_recipe,
+    choices_from_import_recipe,
+    load_import_recipe,
+)
+from XBrainLab.backend.load_data.review import build_interpretation_preview
 
 
 @pytest.mark.parametrize(
@@ -116,25 +126,60 @@ def test_per_run_sequence_mapping_applies_as_one_batch(tmp_path, short_second):
         label_carrier_plan=plans,
         class_map=class_map,
     )
-    recorded = []
+    state = DataInterpretationSessionState(data_filepath=Raw.get_filepath)
+    state.record_preview(
+        candidate,
+        build_interpretation_preview(preview_id="preview", candidate=candidate),
+    )
+    state.record_applied(
+        AppliedInterpretation(
+            interpretation_id="applied",
+            candidate_id=candidate.candidate_id,
+            source_path=candidate.source_path,
+            source_kind=candidate.source_kind,
+            loaded_files=candidate.selected_eeg_files,
+            label_carriers=paths,
+            label_carrier_plan=plans,
+        )
+    )
     service = DataInterpretationApplyService(
         recordings,
-        data_filepath=lambda raw: raw.get_filepath(),
-        record_label_import=lambda **kwargs: recorded.append(kwargs["plan"]),
+        data_filepath=Raw.get_filepath,
+        record_label_import=state.record_label_import_for_recipe,
     )
     resources = admit_label_resources(specs, check_import_resource_preflight(paths))
     result = service.apply_label_carriers(candidate, resources)
+    applied = state.resolve_applied_interpretation()
     if short_second:
         assert result["status"] == "failed"
-        assert not recorded
+        assert not applied.label_imports
         for raw, name in zip(recordings, ("left", "right"), strict=True):
             assert not raw.is_labels_imported()
             assert raw.get_event_list()[1] == {name: 7}
     else:
         assert result["status"] == "applied"
-        assert recorded[0].label_configs == {
-            path: {"target_event_codes": [Path(path).parent.name]} for path in paths
+        codes = {path: [Path(path).parent.name] for path in paths}
+        assert applied.label_imports[0]["label_configs"] == {
+            path: {"target_event_codes": values} for path, values in codes.items()
         }
+        assert {
+            row["path"]: row["selected_target_event_codes"]
+            for row in applied.label_carrier_plan
+        } == codes
+        path = str(tmp_path / "recipe.json")
+        build_import_recipe(recipe_id="mixed", applied=applied, warnings=[]).write_json(
+            path
+        )
+        choices = choices_from_import_recipe(load_import_recipe(path))[
+            "label_carrier_choices"
+        ]
+        assert {
+            path: row["target_event_codes"] for path, row in choices.items()
+        } == codes
+        assert {
+            path: row["value_decisions"]["1"]["class_name"]
+            for path, row in choices.items()
+        } == {path: Path(path).parent.name for path in paths}
         for raw, name in zip(recordings, ("left", "right"), strict=True):
             other = "right" if name == "left" else "left"
             assert raw.get_event_list()[1] == {name: 1, other: 2}

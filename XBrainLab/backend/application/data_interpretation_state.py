@@ -21,7 +21,6 @@ from XBrainLab.backend.load_data.content_identity import build_review_content_id
 from XBrainLab.backend.load_data.event_values import (
     external_label_decisions,
 )
-from XBrainLab.backend.load_data.formats import label_carrier_format
 from XBrainLab.backend.load_data.path_identity import (
     deduplicate_resolved_paths,
     lexical_path_identity,
@@ -475,29 +474,18 @@ class DataInterpretationSessionState:
         self,
         *,
         plan: LabelImportPlan,
-        mode: str,
         target_files: list[Any],
-        file_mapping: dict[str, str],
-        selected_event_names: set[str] | None,
         success_count: int,
     ) -> dict[str, Any] | None:
-        """Record a complete reviewed label apply into recipe state atomically."""
-        if success_count <= 0 or success_count != len(target_files):
-            return None
+        """Publish a completed label application across session projections."""
         applied = self._session.applied
         if applied is None or applied.skip_labels:
             return None
+        if success_count <= 0 or success_count != len(target_files):
+            return None
 
         try:
-            return self._record_label_import_transaction(
-                plan=plan,
-                mode=mode,
-                target_files=target_files,
-                file_mapping=file_mapping,
-                selected_event_names=selected_event_names,
-                success_count=success_count,
-                applied=applied,
-            )
+            return self._record_label_import_transaction(applied, plan, target_files)
         except Exception:
             self._session = replace(
                 self._session, session_revision=self._session.session_revision + 1
@@ -505,169 +493,91 @@ class DataInterpretationSessionState:
             raise
 
     def _record_label_import_transaction(
-        self,
-        *,
-        plan: LabelImportPlan,
-        mode: str,
-        target_files: list[Any],
-        file_mapping: dict[str, str],
-        selected_event_names: set[str] | None,
-        success_count: int,
-        applied: AppliedInterpretation,
+        self, applied: AppliedInterpretation, plan: LabelImportPlan, targets: list[Any]
     ) -> dict[str, Any]:
-        """Stage every interpretation projection before committing any of them."""
-        label_carriers = self._label_path_values(
-            file_mapping.values() or plan.label_paths
-        )
-        label_carrier_identities = {
-            lexical_path_identity(path) for path in label_carriers
-        }
-        label_configs = self._label_configs_for_recipe(plan, label_carriers)
+        """Project measured targets and counts onto the exact candidate applied."""
+        session = self._session
+        candidate = self.resolve_candidate(applied.candidate_id)
+        carriers = self._label_path_values(plan.file_mapping.values())
+        carrier_ids = {lexical_path_identity(path) for path in carriers}
+        configs = self._label_configs_for_recipe(plan, carriers)
         class_map = self._label_mapping_for_recipe(plan.mapping)
-        imported_carrier_plan = self._label_import_carrier_plan(
-            label_carriers=label_carriers,
-            label_configs=label_configs,
-            file_mapping=file_mapping,
-            class_map=class_map,
-            mode=mode,
-            selected_event_names=selected_event_names,
-            target_files=target_files,
-        )
         record = {
-            "mode": mode,
-            "label_carriers": label_carriers,
-            "label_configs": label_configs,
-            "target_files": [self._data_filepath(item) for item in target_files],
-            "file_mapping": {
-                str(key): str(value) for key, value in file_mapping.items()
-            },
-            "selected_event_names": sorted(selected_event_names or []),
+            "mode": plan.mode,
+            "label_carriers": carriers,
+            "label_configs": configs,
+            "target_files": [self._data_filepath(item) for item in targets],
+            "file_mapping": dict(plan.file_mapping),
+            "selected_event_names": sorted(plan.selected_event_names or []),
             "class_map": class_map,
-            "success_count": int(success_count),
+            "success_count": len(targets),
         }
-        label_import_trace = f"label_import:{mode}:{success_count}"
-        candidate = self._session.candidates.get(applied.candidate_id)
-        scan = (
-            self._session.scans.get(candidate.scan_id)
-            if candidate is not None
-            else None
+        trace = f"label_import:{plan.mode}:{len(targets)}"
+        enriched = self._applied_carriers(candidate, plan, targets, class_map, configs)
+        placements = annotate_label_carrier_placements(
+            enriched, candidate.internal_event_preview, candidate.selected_eeg_files
         )
-        if candidate is not None:
-            imported_carrier_plan = self._bind_inferred_target_events(
-                imported_carrier_plan,
-                candidate.internal_event_preview,
-                candidate.selected_eeg_files,
-            )
-        updated_carrier_plan = self._merge_label_carrier_plans(
-            applied.label_carrier_plan, imported_carrier_plan
-        )
-        if candidate is not None:
-            updated_carrier_plan = annotate_label_carrier_placements(
-                updated_carrier_plan,
-                candidate.internal_event_preview,
-                candidate.selected_eeg_files,
-            )
-        updated_event_roles = self._post_load_event_roles(applied, candidate)
-        updated_class_map = class_map or dict(applied.class_map)
-        updated_draft = replace(
+        draft = replace(
             applied,
-            label_sources=self._label_path_values(
-                [*applied.label_sources, *label_carriers]
-            ),
+            label_sources=self._label_path_values([*applied.label_sources, *carriers]),
             label_carriers=self._label_path_values(
-                [*applied.label_carriers, *label_carriers]
+                [*applied.label_carriers, *carriers]
             ),
-            label_carrier_plan=updated_carrier_plan,
+            label_carrier_plan=placements,
             label_carrier="external_files",
             excluded_label_carriers=self._label_path_values(
                 path
                 for path in applied.excluded_label_carriers
-                if resolved_path_identity(path) not in label_carrier_identities
+                if resolved_path_identity(path) not in carrier_ids
             ),
-            event_roles=updated_event_roles,
-            class_map=updated_class_map,
+            event_roles=self._post_load_event_roles(applied, candidate),
+            class_map=class_map or dict(applied.class_map),
             label_imports=[*applied.label_imports, record],
-            recipe_trace=[*applied.recipe_trace, label_import_trace],
-        )
-        content_identity = self._post_load_content_identity(
-            candidate=candidate,
-            applied=updated_draft,
-        )
-        placement_confirmations = placement_confirmation_items(updated_carrier_plan)
-        placement_blockers = placement_blocked_reasons(updated_carrier_plan)
-        updated_candidate = (
-            replace(
-                candidate,
-                label_sources=list(updated_draft.label_sources),
-                label_carriers=list(updated_draft.label_carriers),
-                label_carrier_plan=[
-                    dict(item) for item in updated_draft.label_carrier_plan
-                ],
-                event_roles=dict(updated_draft.event_roles),
-                class_map=dict(updated_draft.class_map),
-                class_map_source="label_import",
-                confirmation_items=placement_confirmations,
-                blocked_reasons=placement_blockers,
-                choices=self._post_load_label_choices(
-                    candidate.choices,
-                    applied=updated_draft,
-                ),
-                content_identity=content_identity,
-                recipe_trace=[*candidate.recipe_trace, label_import_trace],
-            )
-            if candidate is not None
-            else None
-        )
-        updated_decision = (
-            validate_interpretation_candidate(updated_candidate)
-            if updated_candidate is not None
-            else None
+            recipe_trace=[*applied.recipe_trace, trace],
         )
         updated = replace(
-            updated_draft,
-            validation_decision=(
-                updated_decision.decision
-                if updated_decision is not None
-                else updated_draft.validation_decision
+            candidate,
+            label_sources=list(draft.label_sources),
+            label_carriers=list(draft.label_carriers),
+            label_carrier_plan=[dict(item) for item in placements],
+            event_roles=dict(draft.event_roles),
+            class_map=dict(draft.class_map),
+            class_map_source="label_import",
+            confirmation_items=placement_confirmation_items(placements),
+            blocked_reasons=placement_blocked_reasons(placements),
+            choices=self._post_load_label_choices(candidate.choices, applied=draft),
+            content_identity=self._post_load_content_identity(
+                candidate=candidate, applied=draft
             ),
-            confirmations=list(applied.confirmations),
+            recipe_trace=[*candidate.recipe_trace, trace],
         )
-        # Importing labels for the loaded data must not replace a pending
-        # review of another candidate. A loaded recipe is immutable input.
-        preview = self._session.preview
-        if (
-            preview is not None
-            and updated_candidate is not None
-            and preview.candidate_id == updated_candidate.candidate_id
-        ):
+        decision = validate_interpretation_candidate(updated)
+        # Applying an older candidate by ID must preserve a newer pending review.
+        preview = session.preview
+        if preview is not None and preview.candidate_id == updated.candidate_id:
             preview = build_interpretation_preview(
                 preview_id=preview.preview_id,
-                candidate=updated_candidate,
-                scan=scan,
-                recipe=self._session.recipe,
+                candidate=updated,
+                scan=session.scans.get(candidate.scan_id),
+                recipe=session.recipe,
                 resource_preflight=preview.resource_preflight,
             )
 
-        # Stage the changed dictionaries privately. No partial review becomes visible
-        # when a later projection or allocation fails.
-        session = self._session
-        updated_session = replace(
+        self._session = replace(
             session,
-            candidates=session.candidates.copy(),
+            candidates={**session.candidates, updated.candidate_id: updated},
+            validation_decisions={
+                **session.validation_decisions,
+                updated.candidate_id: decision,
+            },
             preview=preview,
-            validation_decisions=session.validation_decisions.copy(),
-            applied=updated,
+            applied=replace(
+                draft,
+                validation_decision=decision.decision,
+                confirmations=list(applied.confirmations),
+            ),
             session_revision=session.session_revision + 1,
         )
-        if updated_candidate is not None:
-            updated_session.candidates[updated_candidate.candidate_id] = (
-                updated_candidate
-            )
-        if updated_decision is not None:
-            updated_session.validation_decisions[updated_decision.candidate_id] = (
-                updated_decision
-            )
-        self._session = updated_session
         return record
 
     def _latest_scan(self) -> ScanResult | None:
@@ -748,138 +658,104 @@ class DataInterpretationSessionState:
         )
 
     @staticmethod
-    def _label_import_carrier_plan(
-        *,
-        label_carriers: list[str],
-        label_configs: dict[str, dict[str, Any]],
-        file_mapping: dict[str, str],
-        class_map: dict[str, str],
-        mode: str,
-        selected_event_names: set[str] | None,
+    def _applied_carriers(
+        candidate: InterpretationCandidate,
+        plan: LabelImportPlan,
         target_files: list[Any],
+        class_map: dict[str, str],
+        configs: dict[str, dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        result: list[dict[str, Any]] = []
-        # Resolve each alias once per plan. Never reuse paths across imports.
+        """Enrich reviewed run decisions with measured application facts."""
         path_key = cache(resolved_path_identity)
-        class_counts_by_target = DataInterpretationSessionState._class_counts_by_target(
+        counts = DataInterpretationSessionState._class_counts_by_target(
             target_files, path_key
         )
-        normalized_mode = str(mode or "").strip().lower()
-        shared_event_codes = sorted(
-            str(value).strip()
-            for value in (selected_event_names or set())
-            if str(value).strip()
-        )
         targets_by_carrier: dict[str, list[str]] = {}
-        for target, mapped_carrier in file_mapping.items():
-            carrier_key = path_key(str(mapped_carrier))
-            targets_by_carrier.setdefault(carrier_key, []).append(str(target))
-        for targets in targets_by_carrier.values():
-            targets.sort()
-        for carrier in label_carriers:
-            config = label_configs.get(carrier, {})
-            target_event_codes = config.get("target_event_codes", shared_event_codes)
-            targets = targets_by_carrier.get(path_key(carrier), [])
-            counts = {
-                target: class_counts_by_target.get(path_key(target))
-                for target in targets
-            }
-            # One class distribution describes the file only if every target agrees.
-            shared = counts[targets[0]] if targets else None
-            if not all(value == shared for value in counts.values()):
-                shared = None
-            carrier_value_decisions = external_label_decisions(class_map, counts=shared)
-            label_row_count = sum(shared.values()) if shared else None
-            applied_event_counts_by_target = {
-                target: sum(value.values())
-                for target, value in counts.items()
-                if value is not None
-            }
-            selected_anchor = str(config.get("anchor") or "")
-            if normalized_mode != "timestamp" and not selected_anchor:
-                selected_anchor = (
-                    target_event_codes[0] if target_event_codes else "trial order"
-                )
-            item: dict[str, Any] = {
-                "path": carrier,
-                "format": label_carrier_format(Path(carrier)),
-                "selected_target_file": targets[0] if len(targets) == 1 else "",
-                "selected_target_files": targets,
-                "selected_target_event_codes": target_event_codes,
-                "selected_label_field": str(config.get("label_field") or ""),
-                "selected_anchor": selected_anchor,
-                "selected_duration_field": str(config.get("duration_field") or ""),
-                "label_row_count": label_row_count,
-                "applied_event_counts_by_target": applied_event_counts_by_target,
-                "placement_method": (
-                    "time_field" if normalized_mode == "timestamp" else "eeg_event"
-                ),
-                "time_model": (
-                    "seconds" if normalized_mode == "timestamp" else "trial_order"
-                ),
-                "granularity": "trial",
-                "role": "external labels",
-                "value_decisions": carrier_value_decisions,
-                "run_class_map": dict(class_map),
-            }
+        for target, mapped in plan.file_mapping.items():
+            targets_by_carrier.setdefault(path_key(mapped), []).append(target)
+        codes_by_carrier = {
+            lexical_path_identity(path): config["target_event_codes"]
+            for path, config in configs.items()
+            if "target_event_codes" in config
+        }
+        shared_codes = sorted(plan.selected_event_names or [])
+        result = []
+        for reviewed in candidate.label_carrier_plan:
+            item = dict(reviewed)
             result.append(item)
+            key = path_key(reviewed["path"])
+            targets = sorted(targets_by_carrier.pop(key, []))
+            if not targets:
+                continue
+            distributions = {target: counts.get(path_key(target)) for target in targets}
+            shared = distributions[targets[0]]
+            if not all(value == shared for value in distributions.values()):
+                shared = None
+            codes = codes_by_carrier.get(key, shared_codes)
+            if codes and plan.mode == "sequence":
+                item["selected_anchor"] = codes[0]
+            elif not codes and shared:
+                codes = DataInterpretationSessionState._inferred_target_events(
+                    candidate, targets, sum(shared.values())
+                )
+                if codes:
+                    item["selected_anchor"] = codes[0]
+            item.update(
+                selected_target_file=targets[0] if len(targets) == 1 else "",
+                selected_target_files=targets,
+                selected_target_event_codes=list(codes),
+                applied_event_counts_by_target={
+                    target: sum(value.values())
+                    for target, value in distributions.items()
+                    if value is not None
+                },
+                value_decisions={
+                    **external_label_decisions(class_map, counts=shared),
+                    **reviewed.get("value_decisions", {}),
+                },
+                run_class_map={**class_map, **reviewed.get("run_class_map", {})},
+            )
+            if plan.mode != "timestamp" and not item.get("selected_anchor"):
+                item["selected_anchor"] = "trial order"
+            if shared and item.get("label_row_count") is None:
+                item["label_row_count"] = sum(shared.values())
+
+        if targets_by_carrier:
+            raise PreconditionError(
+                "Applied labels do not match the reviewed carriers."
+            )
         return result
 
     @staticmethod
-    def _bind_inferred_target_events(
-        carrier_plan: list[dict[str, Any]],
-        internal_event_preview: dict[str, Any],
-        selected_files: list[str] | None = None,
-    ) -> list[dict[str, Any]]:
-        rows = [
-            dict(item)
-            for item in internal_event_preview.get("candidate_label_events", [])
-            if isinstance(item, Mapping)
-            and str(item.get("event_code") or item.get("code") or "").strip()
-        ]
-        if not rows:
-            return [dict(item) for item in carrier_plan]
-
-        scanned_files = (
-            internal_event_preview.get("scanned_files") or selected_files or []
-        )
-        result: list[dict[str, Any]] = []
-        for plan in carrier_plan:
-            item = dict(plan)
-            if item.get("selected_target_event_codes"):
-                result.append(item)
+    def _inferred_target_events(
+        candidate: InterpretationCandidate, targets: list[str], label_rows: int
+    ) -> list[str]:
+        """Infer codes only if events cover every row on each recording."""
+        if label_rows <= 0:
+            return []
+        preview = candidate.internal_event_preview
+        scanned_files = preview.get("scanned_files") or candidate.selected_eeg_files
+        totals = dict.fromkeys(targets, 0)
+        codes = []
+        for row in preview.get("candidate_label_events", []):
+            if not isinstance(row, Mapping):
                 continue
-            label_rows = item.get("label_row_count")
-            targets = [
-                str(path)
-                for path in item.get("selected_target_files", [])
-                if str(path).strip()
-            ]
-            if not isinstance(label_rows, int) or label_rows <= 0 or not targets:
-                result.append(item)
+            code = str(row.get("event_code") or row.get("code") or "").strip()
+            if not code:
                 continue
-            totals = dict.fromkeys(targets, 0)
-            event_codes = []
-            for row in rows:
-                counts = event_counts_for_recordings(row, targets, scanned_files)
-                if (
-                    "file_counts" not in row
-                    and len(targets) == 1
-                    and (not scanned_files or scanned_files == targets)
-                    and isinstance(row.get("event_count"), int)
-                ):
-                    counts = {targets[0]: row["event_count"]}
-                if any(counts.values()):
-                    event_codes.append(
-                        str(row.get("event_code") or row["code"]).strip()
-                    )
-                    for target, count in counts.items():
-                        totals[target] += count
-            if event_codes and all(total == label_rows for total in totals.values()):
-                item["selected_target_event_codes"] = event_codes
-                item["selected_anchor"] = event_codes[0]
-            result.append(item)
-        return result
+            counts = event_counts_for_recordings(dict(row), targets, scanned_files)
+            if (
+                "file_counts" not in row
+                and len(targets) == 1
+                and (not scanned_files or scanned_files == targets)
+                and isinstance(row.get("event_count"), int)
+            ):
+                counts = {targets[0]: row["event_count"]}
+            if any(counts.values()):
+                codes.append(code)
+                for target, count in counts.items():
+                    totals[target] += count
+        return codes if all(value == label_rows for value in totals.values()) else []
 
     @staticmethod
     def _post_load_label_choices(
@@ -923,26 +799,22 @@ class DataInterpretationSessionState:
     def _post_load_content_identity(
         self,
         *,
-        candidate: InterpretationCandidate | None,
+        candidate: InterpretationCandidate,
         applied: AppliedInterpretation,
     ) -> dict[str, Any]:
-        if candidate is None or not candidate.content_identity:
+        if not candidate.content_identity:
             return {}
         previous_identity = candidate.content_identity
-        previous_files = [
-            dict(item)
-            for item in previous_identity.get("files", [])
-            if isinstance(item, Mapping)
-        ]
-        admitted_file_identities = {
-            str(item.get("path") or ""): {
-                "file_bytes": item.get("file_bytes"),
-                "sha256": item.get("sha256"),
-            }
-            for item in previous_files
-            if str(item.get("path") or "").strip()
-            and str(item.get("role") or "") != "label_carrier"
-        }
+        admitted_file_identities = {}
+        files_by_role: dict[str, list[str]] = {}
+        for item in previous_identity.get("files", []):
+            if not isinstance(item, Mapping):
+                continue
+            path = str(item.get("path") or "")
+            role = str(item.get("role") or "")
+            if path.strip() and role != "label_carrier":
+                admitted_file_identities[path] = item
+                files_by_role.setdefault(role, []).append(path)
         parser_dependencies = {
             str(item.get("path") or ""): [
                 str(path) for path in item.get("dependencies", []) if str(path).strip()
@@ -956,21 +828,9 @@ class DataInterpretationSessionState:
             label_carrier_plan=applied.label_carrier_plan,
             selected_eeg_files=candidate.selected_eeg_files,
             eeg_parser_dependencies=parser_dependencies,
-            bids_events_json_files=[
-                str(item.get("path") or "")
-                for item in previous_files
-                if item.get("role") == "bids_events_json"
-            ],
-            bids_eeg_json_files=[
-                str(item.get("path") or "")
-                for item in previous_files
-                if item.get("role") == "bids_eeg_json"
-            ],
-            bids_channels_files=[
-                str(item.get("path") or "")
-                for item in previous_files
-                if item.get("role") == "bids_channels"
-            ],
+            bids_events_json_files=files_by_role.get("bids_events_json", []),
+            bids_eeg_json_files=files_by_role.get("bids_eeg_json", []),
+            bids_channels_files=files_by_role.get("bids_channels", []),
             admitted_file_identities=admitted_file_identities,
             class_map=applied.class_map,
             event_roles=applied.event_roles,
@@ -980,12 +840,10 @@ class DataInterpretationSessionState:
     @staticmethod
     def _post_load_event_roles(
         applied: AppliedInterpretation,
-        candidate: InterpretationCandidate | None,
+        candidate: InterpretationCandidate,
     ) -> dict[str, str]:
         roles = dict(applied.event_roles)
         roles["label_carrier"] = "external label or event source"
-        if candidate is None:
-            return roles
         if candidate.bids.get("is_bids"):
             roles.update(
                 {
@@ -1034,48 +892,4 @@ class DataInterpretationSessionState:
                 str(class_name): int(event_counts.get(int(event_code), 0))
                 for class_name, event_code in event_id.items()
             }
-        return result
-
-    @staticmethod
-    def _merge_label_carrier_plans(
-        existing: list[dict[str, Any]],
-        imported: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        result = [dict(item) for item in existing]
-        by_path = {
-            resolved_path_identity(item.get("path")): index
-            for index, item in enumerate(result)
-            if str(item.get("path") or "")
-        }
-        for item in imported:
-            path = str(item.get("path") or "")
-            path_identity = resolved_path_identity(path)
-            index = by_path.get(path_identity)
-            if index is None:
-                by_path[path_identity] = len(result)
-                result.append(dict(item))
-                continue
-            merged = result[index]
-            for key, value in item.items():
-                previous = merged.get(key)
-                if key in {"value_decisions", "run_class_map"}:
-                    # Reviewed mappings take precedence over imported defaults.
-                    imported_map = value if isinstance(value, dict) else {}
-                    reviewed_map = previous if isinstance(previous, dict) else {}
-                    merged[key] = {**imported_map, **reviewed_map}
-                elif previous in (None, "") or key in {
-                    "selected_target_file",
-                    "selected_target_files",
-                    "selected_target_event_codes",
-                }:
-                    merged[key] = value
-                elif key in {
-                    "selected_label_field",
-                    "selected_anchor",
-                    "selected_duration_field",
-                }:
-                    if value not in (None, "") and not (
-                        key == "selected_anchor" and value == "trial order"
-                    ):
-                        merged[key] = value
         return result

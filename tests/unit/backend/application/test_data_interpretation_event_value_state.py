@@ -4,17 +4,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from XBrainLab.backend.application.commands import LabelImportPlan
-from XBrainLab.backend.application.data_interpretation_state import (
-    DataInterpretationSessionState,
-)
 from XBrainLab.backend.application.epoch_handoff import build_epoch_handoff
 from XBrainLab.backend.load_data.applied import AppliedInterpretation
-from XBrainLab.backend.load_data.recipe import (
-    build_import_recipe,
-    choices_from_import_recipe,
-    load_import_recipe,
-)
 
 
 def test_epoch_handoff_uses_only_class_targets_for_defaults() -> None:
@@ -214,47 +205,3 @@ def _decision(
     if use_as_class:
         value["class_name"] = class_name
     return value
-
-
-def test_sequence_recording_and_replay_keep_each_files_reviewed_event_codes(tmp_path):
-    pairs = {
-        str(tmp_path / f"{side}.fif"): str(tmp_path / f"{side}.csv")
-        for side in ("left", "right")
-    }
-    codes = {
-        path: [side]
-        for path, side in zip(pairs.values(), ("left", "right"), strict=True)
-    }
-    state = DataInterpretationSessionState(data_filepath=str)
-    state.record_applied(
-        replace(_applied([]), loaded_files=list(pairs), label_imports=[])
-    )
-    plan = LabelImportPlan(
-        mode="sequence",
-        label_paths=list(codes),
-        file_mapping=pairs,
-        label_configs={
-            path: {"target_event_codes": values} for path, values in codes.items()
-        },
-    )
-    state.record_label_import_for_recipe(
-        plan=plan,
-        mode=plan.mode,
-        target_files=list(pairs),
-        file_mapping=pairs,
-        selected_event_names={"left", "right"},
-        success_count=2,
-    )
-    applied = state.resolve_applied_interpretation()
-    assert {
-        row["path"]: row["selected_target_event_codes"]
-        for row in applied.label_carrier_plan
-    } == codes
-    path = str(tmp_path / "recipe.json")
-    build_import_recipe(recipe_id="mixed", applied=applied, warnings=[]).write_json(
-        path
-    )
-    choices = choices_from_import_recipe(load_import_recipe(path))[
-        "label_carrier_choices"
-    ]
-    assert {path: row["target_event_codes"] for path, row in choices.items()} == codes
