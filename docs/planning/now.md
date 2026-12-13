@@ -59,8 +59,10 @@ Windows 離屏走查保留 36 個階段、44 張圖、26 筆命令。單次 JSON
 逐階段核對重構前後的資料所有權、介面、讀寫方向與可刪除的舊路徑。有人呼叫不能證明中間層必要。重寫時連同舊入口與專屬測試一起核對，保留有差異的失敗案例。
 每步先跑可觀察基線，改後驗相同契約，遇到漏查類別重查同類。
 
-依下表順序施工。每階段先確認可觀察行為、資料與責任，再決定要重寫或刪除的部分。
-同階段可平行審查。驗證與非作者覆核通過才進下一階段。若覆核揭露漏查，先回到最早受影響階段。
+本輪 Goal 對應 PR #169。階段 0–10 記錄覆蓋範圍，按介面依賴安排工作，寫入範圍互斥即可跨階段並行。
+先獨立設計必要行為的最小實作，對照現況列刪除集合、替代成本與驗證方式，按互斥檔案估計全域淨減。
+再凍結可觀察基線，分批刪除或重寫。功能覆核比對前後結果，簡潔度覆核另查完整模組含未改處。
+漏查重開受影響範圍，缺陷修復後繼續原工作。下一步為工具鏈、產品與測試的全域估算及方案選擇。
 每步含測試及 fixtures。另查產品超過 500 行、測試 600 行、腳本 400 行、函式 60 行、
 C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的候選及未命中處。
 使用者要求本輪以 a5e88b57 的產品、測試與腳本 Python 實體行合計為基準，淨減至少 20%，挑戰 30%。
@@ -71,24 +73,24 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 
 ## 清理結案核對
 
-目前為 **checkpoint**。從第一個未結階段接續，本表是唯一進度來源。
+目前為 **checkpoint**。本表每個階段重開一項全域重構覆核。原有例證與署名僅供基線追溯，未決歸零前不得沿用舊結論。
 覆核版本 ca0a4cddc7edd7d04996557bdf2a03ad066e77fb
 每項填一個責任位置與一個對應測試（路徑:行號），具體說明比較方案及驗證結果。
 作者與非作者覆核者分列。未知保留問號。最終以排除本計畫的最後提交為覆核版本。
 
 | 階段 | 施工內容 | 未決數 | 方案與證據 | 測試與觀察 | 作者 | 非作者覆核 |
 | --- | --- | ---: | --- | --- | --- | --- |
-| 0 | 整理 Harness、Skills、Workflow，消除造成保守施工的規則衝突 | 0 | scripts/dev/audit_agent_guidance.py:312 以單一順序表取代七包整體勾選，允許整段替換，分別檢查實作與測試引用 | tests/unit/scripts/test_audit_agent_guidance.py:86 重現自審截字、自引及空行誤判，修正後含 CI 選路 53 項通過。證據語意由人員覆核 | root | 通過 phase0_counterreview |
-| 1 | 重新核對我們討論過的目標架構、資料所有權與模組介面 | 0 | docs/architecture/README.md:20 區分共用提交、版本發布與進度通知，保留領域純函式，列出逆向依賴及關閉耦合 | tests/unit/test_architecture_compliance.py:102 Session、動態讀寫三例先失敗，修正後連同現有產品掃描 31 項通過 | root | 通過 phase1_boundaries |
-| 2 | 開發腳本、CI、安裝、工具鏈重構 | 1 | scripts/validation/human_like_walkthrough/capture.py:771 改在最後一幀取樣並移除重複觀察與替身狀態。尚待核對其餘工具鏈。 | tests/unit/scripts/test_capture_human_like_product_walkthrough.py:589 最後一次擷取變更標題時拒絕先前結果。Windows 離屏 366 過、實際報告 80 過。補測過期及重複回覆後聚焦 3 過。 | root、chatwalk、viswalk、walkthrough_tests、cutscale | capture_review 僅通過本批，整階段未決 |
-| 3 | Study、ApplicationService、Command、Query、狀態發布重構 | 0 | XBrainLab/backend/study.py:54 版本序列由 Study 持有，服務仍決定何時發布。離開再載入後舊批准不再命中新資料。服務共用命令完成與回復、BIDS 失敗後重試 | tests/integration/backend/test_python_session.py:99 重現跨錄製重設，重建後版本 4→9，拒絕過期與重複回覆。前次 phase3_review 1478 項通過、2 檔案系統限制略過，本次 79、獨立 324 通過 | root | 通過 phase8_review |
-| 4 | Import、BIDS、Metadata、Labels、Recipe 重構 | 0 | XBrainLab/backend/application/epoch_handoff.py:39 分離分類投影，移除重複配對，逐檔保留代碼。再次標記時以已驗證副本替換 MNE 和附加事件 | tests/unit/backend/load_data/test_atomic_label_import.py:191 重現兩次標籤對調造成不一致。獨立覆核匯入 251、48、啟動 7、重開後 17 項通過，整合重驗 161 項通過 | root | 通過 p4review |
-| 5 | Preprocess、Epoch、Dataset、Data Split 重構 | 0 | XBrainLab/backend/preprocessor/epoch_validation.py:21 由前處理領域統一事件選取、取樣位置，估算與執行共用。重開切分依原設定顯示，捨棄重複矩陣與過期預覽 | tests/unit/backend/application/test_preprocess_command_boundary.py:232 真實 FIF 驗證多對一與名稱衝突。Windows 1333 項通過、略過 14，最後 272 項通過、略過 4，84 組圖示相同 | root | 通過 phase5_review |
-| 6 | Training、Model、結果保存重構 | 0 | XBrainLab/backend/training/trainer.py:297 每次啟動只分配一次身分，等待與停止綁定原工作。共用模型目錄與設定欄位，重開前先驗證整組評估與統計 | tests/unit/backend/training/test_trainer.py:898 重現啟動中停止、重跑錯等、損壞分割混入。修正後 Windows 保存 217 通過、9 略過，側欄 266、跨入口 123、覆核 202 通過，型別零診斷 | root | 通過 phase6_review |
-| 7 | Evaluation、Saliency、Visualization 重構 | 0 | XBrainLab/backend/training/saliency_update.py:154 訓練紀錄決定選用權重，歸因計畫比對來源與完整性，顯示沿用已核對的跨折樣本與類別，不重讀另一份預測 | tests/unit/backend/training/test_training_plan.py:1496 實算驗證集連續兩方法，確認主指標不變。重現同世代替換、重複與漏寫、標籤及同名 Fold 選取錯誤。Windows 最終獨立覆核 493 項通過，型別零診斷 | root | 通過 phase7_review |
-| 8 | Assistant、RAG、Tool Call、Python Script 重構 | 0 | XBrainLab/llm/agent/controller.py:608 以一次終結取代重覆發布，工具批准綁定原研究版本，設定保存成功才採用。共用檢索與提示呈現、腳本回放參數與訓練輪次 | tests/unit/ui/dialogs/test_model_settings.py:1370 實測停用時重開、161 筆檢索與 322 組輸入比對、兩輪腳本重播。Windows 設定 347、工具 434、下載 56、獨立覆核 543 通過，含交集 | root | 通過 phase8_review |
-| 9 | UI 共用元件、資源管理、非同步及生命週期重構 | 0 | XBrainLab/ui/main_window.py:288 單一面板載入工作在通知前釋放，取消關閉後恢復等待。Assistant 持有程序計數，移除重複 UI 狀態、共用服務與測試建立方式 | tests/unit/ui/test_main_window_sync.py:1063 四個取消時點、失敗立即重試、同名訊息換角色。Windows 覆核 917、249 通過，含原生繪圖子程序。修正位置測試後重驗 206 通過，型別零診斷，批次重疊 | root | 通過 p9review |
-| 10 | 跨模組整合、全域重複設計審查、最終驗證 | 1 | XBrainLab/ui/panels/visualization/panel.py:1137 繪圖問題已驗。未決為整體淨減與新版交付驗證。 | tests/unit/ui/test_visualization_panel_coverage.py:987 延遲回覆前切換先失敗，修正後切換、切回、連切及關閉全部通過。 | 主實作者 | intra_trainvis |
+| 0 | 整理 Harness、Skills、Workflow，消除造成保守施工的規則衝突 | 1 | scripts/dev/audit_agent_guidance.py:312 以單一順序表取代七包整體勾選，允許整段替換，分別檢查實作與測試引用 | tests/unit/scripts/test_audit_agent_guidance.py:86 重現自審截字、自引及空行誤判，修正後含 CI 選路 53 項通過。證據語意由人員覆核 | root | 通過 phase0_counterreview |
+| 1 | 重新核對我們討論過的目標架構、資料所有權與模組介面 | 1 | docs/architecture/README.md:20 區分共用提交、版本發布與進度通知，保留領域純函式，列出逆向依賴及關閉耦合 | tests/unit/test_architecture_compliance.py:102 Session、動態讀寫三例先失敗，修正後連同現有產品掃描 31 項通過 | root | 通過 phase1_boundaries |
+| 2 | 開發腳本、CI、安裝、工具鏈重構 | 2 | scripts/validation/human_like_walkthrough/capture.py:771 改在最後一幀取樣並移除重複觀察與替身狀態。尚待核對其餘工具鏈。 | tests/unit/scripts/test_capture_human_like_product_walkthrough.py:589 最後一次擷取變更標題時拒絕先前結果。Windows 離屏 366 過、實際報告 80 過。補測過期及重複回覆後聚焦 3 過。 | root、chatwalk、viswalk、walkthrough_tests、cutscale | capture_review 僅通過本批，整階段未決 |
+| 3 | Study、ApplicationService、Command、Query、狀態發布重構 | 1 | XBrainLab/backend/study.py:54 版本序列由 Study 持有，服務仍決定何時發布。離開再載入後舊批准不再命中新資料。服務共用命令完成與回復、BIDS 失敗後重試 | tests/integration/backend/test_python_session.py:99 重現跨錄製重設，重建後版本 4→9，拒絕過期與重複回覆。前次 phase3_review 1478 項通過、2 檔案系統限制略過，本次 79、獨立 324 通過 | root | 通過 phase8_review |
+| 4 | Import、BIDS、Metadata、Labels、Recipe 重構 | 1 | XBrainLab/backend/application/epoch_handoff.py:39 分離分類投影，移除重複配對，逐檔保留代碼。再次標記時以已驗證副本替換 MNE 和附加事件 | tests/unit/backend/load_data/test_atomic_label_import.py:191 重現兩次標籤對調造成不一致。獨立覆核匯入 251、48、啟動 7、重開後 17 項通過，整合重驗 161 項通過 | root | 通過 p4review |
+| 5 | Preprocess、Epoch、Dataset、Data Split 重構 | 1 | XBrainLab/backend/preprocessor/epoch_validation.py:21 由前處理領域統一事件選取、取樣位置，估算與執行共用。重開切分依原設定顯示，捨棄重複矩陣與過期預覽 | tests/unit/backend/application/test_preprocess_command_boundary.py:232 真實 FIF 驗證多對一與名稱衝突。Windows 1333 項通過、略過 14，最後 272 項通過、略過 4，84 組圖示相同 | root | 通過 phase5_review |
+| 6 | Training、Model、結果保存重構 | 1 | XBrainLab/backend/training/trainer.py:297 每次啟動只分配一次身分，等待與停止綁定原工作。共用模型目錄與設定欄位，重開前先驗證整組評估與統計 | tests/unit/backend/training/test_trainer.py:898 重現啟動中停止、重跑錯等、損壞分割混入。修正後 Windows 保存 217 通過、9 略過，側欄 266、跨入口 123、覆核 202 通過，型別零診斷 | root | 通過 phase6_review |
+| 7 | Evaluation、Saliency、Visualization 重構 | 1 | XBrainLab/backend/training/saliency_update.py:154 訓練紀錄決定選用權重，歸因計畫比對來源與完整性，顯示沿用已核對的跨折樣本與類別，不重讀另一份預測 | tests/unit/backend/training/test_training_plan.py:1496 實算驗證集連續兩方法，確認主指標不變。重現同世代替換、重複與漏寫、標籤及同名 Fold 選取錯誤。Windows 最終獨立覆核 493 項通過，型別零診斷 | root | 通過 phase7_review |
+| 8 | Assistant、RAG、Tool Call、Python Script 重構 | 1 | XBrainLab/llm/agent/controller.py:608 以一次終結取代重覆發布，工具批准綁定原研究版本，設定保存成功才採用。共用檢索與提示呈現、腳本回放參數與訓練輪次 | tests/unit/ui/dialogs/test_model_settings.py:1370 實測停用時重開、161 筆檢索與 322 組輸入比對、兩輪腳本重播。Windows 設定 347、工具 434、下載 56、獨立覆核 543 通過，含交集 | root | 通過 phase8_review |
+| 9 | UI 共用元件、資源管理、非同步及生命週期重構 | 1 | XBrainLab/ui/main_window.py:288 單一面板載入工作在通知前釋放，取消關閉後恢復等待。Assistant 持有程序計數，移除重複 UI 狀態、共用服務與測試建立方式 | tests/unit/ui/test_main_window_sync.py:1063 四個取消時點、失敗立即重試、同名訊息換角色。Windows 覆核 917、249 通過，含原生繪圖子程序。修正位置測試後重驗 206 通過，型別零診斷，批次重疊 | root | 通過 p9review |
+| 10 | 跨模組整合、全域重複設計審查、最終驗證 | 2 | XBrainLab/ui/panels/visualization/panel.py:1137 繪圖問題已驗。未決為整體淨減與新版交付驗證。 | tests/unit/ui/test_visualization_panel_coverage.py:987 延遲回覆前切換先失敗，修正後切換、切回、連切及關閉全部通過。 | 主實作者 | intra_trainvis |
 
 ## 跨階段驗收範圍
 

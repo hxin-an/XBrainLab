@@ -1,7 +1,10 @@
 # Workflow: Refactor Slice
 
-The active plan owns scope and sequence. Use the first unresolved phase after a restart.
-Parallelize independent work inside that phase. Keep acceptance until the whole scope is ready.
+Use the active plan for scope and dependencies. Resume outstanding outcomes across phases.
+Parallelize disjoint changes. For a project-wide cleanup, estimate deletions less replacement
+cost across the whole scope before implementation, counting shared work once. Separate behavior
+verification from the challenge to simplify the remaining implementation, including unchanged
+paths. Keep acceptance until the whole scope is ready.
 
 1. Describe the outcome, consumers, data invariants and credible failures. Use the
    [architecture criteria](../skills/architecture-reviewer/SKILL.md#cleanup-decisions) to compare
