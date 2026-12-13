@@ -559,103 +559,10 @@ def build_snapshot(
     }
 
 
-def render_markdown(snapshot: dict[str, object]) -> str:
-    """Render the dataset validation snapshot in Markdown."""
-    rows = cast(list[dict[str, object]], snapshot["rows"])
-    strict_validation = cast(dict[str, object], snapshot["strict_validation"])
-    requirements = cast(list[dict[str, object]], strict_validation["requirements"])
-    current_truth = cast(dict[str, object], snapshot["current_truth"])
-    workflow_snapshot = cast(
-        dict[str, object],
-        snapshot["data_interpretation_workflows"],
-    )
-    workflow_cases = cast(list[dict[str, object]], workflow_snapshot["cases"])
-    lines = [
-        "# Dataset Validation Matrix",
-        "",
-        "| Layer | Representative data | Reproducibility | Source families | Import / facade | Label attach | Dataset generation | Training smoke | Notes |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
-    ]
-    for row in rows:
-        lines.append(
-            "| {layer} | {representative_data} | {reproducibility_class} | "
-            "{source_families} | {import_facade} | {label_attach} | "
-            "{dataset_generation} | {training_smoke} | {notes} |".format(**row)
-        )
-    lines.extend(
-        [
-            "",
-            "## Required Multi-Dataset Gate",
-            "",
-            f"- overall: `{'pass' if strict_validation['ok'] else 'fail'}`",
-            "",
-            "| Requirement | Status | Observed | Required |",
-            "| --- | --- | --- | --- |",
-        ]
-    )
-    for requirement in requirements:
-        lines.append(
-            "| {label} | {status} | {observed} | {required} |".format(
-                label=requirement["label"],
-                status="pass" if requirement["ok"] else "fail",
-                observed=requirement["observed"],
-                required=requirement["required"],
-            )
-        )
-    lines.extend(
-        [
-            "",
-            "## Real Data Interpretation Lifecycle",
-            "",
-            "A non-empty file is not enough. Each passing row below completed "
-            "`scan -> preview -> validate -> apply` through `ApplicationService`.",
-            "",
-            "| Scope | Dataset source | Format | Status | Failed stage | Evidence |",
-            "| --- | --- | --- | --- | --- | --- |",
-        ]
-    )
-    for case in workflow_cases:
-        observations = cast(dict[str, object], case.get("observations", {}))
-        evidence = (
-            f"validation={observations.get('validation_decision', 'not run')}; "
-            f"labels={observations.get('label_apply_status', 'not run')}; "
-            "evidence_tier="
-            f"{observations.get('reviewed_evidence_tier', 'not_required')}; "
-            f"supervised_ready={observations.get('supervised_ready', False)}"
-        )
-        lines.append(
-            "| {scope} | {source} | {format_name} | {status} | {failed_stage} | "
-            "{evidence} |".format(
-                scope=case["evidence_scope"],
-                source=case["source_family"],
-                format_name=case["format"],
-                status=case["status"],
-                failed_stage=case.get("failed_stage") or "-",
-                evidence=evidence,
-            )
-        )
-    lines.extend(
-        [
-            "",
-            "## Current Truth",
-            "",
-            f"- {current_truth['checked_in_depth']}",
-            f"- {current_truth['cross_source_breadth']}",
-            f"- {current_truth['main_limit']}",
-        ]
-    )
-    return "\n".join(lines)
-
-
 def main() -> int:
     """CLI entry point."""
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--format",
-        choices=("json", "markdown"),
-        default="markdown",
-        help="Output format",
-    )
+    parser.add_argument("--format", choices=("json",), default="json")
     parser.add_argument(
         "--strict",
         action="store_true",
@@ -683,10 +590,7 @@ def main() -> int:
             encoding="utf-8",
         )
         interpretation_ok = interpretation["strict_validation"]["ok"]
-    if args.format == "json":
-        print(json.dumps(snapshot, indent=2, ensure_ascii=False))
-    else:
-        print(render_markdown(snapshot))
+    print(json.dumps(snapshot, indent=2, ensure_ascii=False))
     strict_validation = cast(dict[str, object], snapshot["strict_validation"])
     return (
         0 if not args.strict or (strict_validation["ok"] and interpretation_ok) else 1

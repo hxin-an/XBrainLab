@@ -12,7 +12,6 @@ from scripts.dev.sensitive_path_redaction import contains_sensitive_path
 from scripts.validation.inspect_local_assistant_runtime import (
     classify_runtime,
     main,
-    render_markdown,
     run_prompt_smoke,
     run_structured_output_smoke,
 )
@@ -64,20 +63,6 @@ def test_classify_runtime_reports_missing_cache(tmp_path: Path):
     assert result["has_local_cache"] is False
 
 
-def test_render_markdown_includes_classification(tmp_path: Path):
-    config = LLMConfig()
-    config.inference_mode = "gemini"
-    config.active_mode = "gemini"
-
-    result = classify_runtime(config)
-    rendered = render_markdown(result)
-
-    assert "classification" in rendered
-    assert "current backend mode" in rendered
-    assert "inspected backend mode" in rendered
-    assert "primary local model" in rendered
-
-
 def test_runtime_cli_outputs_redacted_cache_identity(
     tmp_path: Path,
     capsys,
@@ -86,11 +71,17 @@ def test_runtime_cli_outputs_redacted_cache_identity(
     config.cache_dir = str(tmp_path / "private-model-cache")
 
     with patch.object(LLMConfig, "load_from_file", return_value=config):
-        exit_code = main(["--format", "json"])
+        exit_code = main([])
 
     output = capsys.readouterr().out
     payload = json.loads(output)
     assert exit_code == 0
+    assert {
+        "classification",
+        "current_backend_mode",
+        "inspected_backend_mode",
+        "primary_local_model",
+    } <= payload.keys()
     assert config.cache_dir not in output
     assert "cache_dir" not in payload
     assert payload["cache_identity"]["redacted"] is True
@@ -143,16 +134,6 @@ def test_runtime_cli_redacts_cache_aliases_from_nested_diagnostics(
         is False
     )
     assert output.count("<redacted:model-cache>") >= 2
-
-
-def test_runtime_markdown_does_not_expose_cache_path(tmp_path: Path) -> None:
-    config = LLMConfig()
-    config.cache_dir = str(tmp_path / "private-model-cache")
-
-    rendered = render_markdown(classify_runtime(config))
-
-    assert config.cache_dir not in rendered
-    assert "cache identity" in rendered
 
 
 @pytest.mark.parametrize("run_smoke", [run_prompt_smoke, run_structured_output_smoke])

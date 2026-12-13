@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import json
-import sys
 from pathlib import Path
 
 import mne
@@ -22,7 +20,6 @@ from scripts.validation.report_data_interpretation_format_matrix import (
     build_format_capability_snapshot,
     build_real_workflow_snapshot,
     capture_public_fixture_facts,
-    render_markdown,
     run_real_workflow_case,
     summarize_real_workflow_results,
 )
@@ -119,48 +116,14 @@ def test_build_format_capability_snapshot_covers_import_boundary_formats(
     assert rows_by_label["XDF / LSL stream export"]["validation_decision"] == (
         "blocked"
     )
-    assert "stream selection" in rows_by_label["XDF / LSL stream export"]["message"]
-
-
-def test_render_markdown_lists_claim_boundary_and_blocked_xdf():
-    rendered = render_markdown(build_format_capability_snapshot())
-
-    assert "# Data Interpretation Format Capability Matrix" in rendered
     assert (
-        "| Coverage | Source fixture | Detected format | Role | Status | Validation | Boundary |"
-        in rendered
+        "stream selection is not available"
+        in rows_by_label["XDF / LSL stream export"]["message"]
     )
-    assert "XDF / LSL stream export" in rendered
-    assert "stream selection is not available" in rendered
-    assert "does not implement an XDF / LSL stream parser" in rendered
-
-
-@pytest.mark.parametrize(("strict_ok", "expected_exit_code"), [(True, 0), (False, 1)])
-def test_cli_strict_exit_code_tracks_full_validation(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    strict_ok: bool,
-    expected_exit_code: int,
-):
-    snapshot = {"strict_validation": {"ok": strict_ok}}
-    monkeypatch.setattr(
-        format_matrix,
-        "build_data_interpretation_validation_snapshot",
-        lambda: snapshot,
+    assert (
+        "does not implement an XDF / LSL stream parser"
+        in snapshot["claim_boundary"]["does_not_support"]
     )
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "report_data_interpretation_format_matrix.py",
-            "--format",
-            "json",
-            "--strict",
-        ],
-    )
-
-    assert format_matrix.main() == expected_exit_code
-    assert json.loads(capsys.readouterr().out) == snapshot
 
 
 def test_empty_synthetic_matrix_cannot_vacuously_pass(

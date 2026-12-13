@@ -1,9 +1,12 @@
-#!/usr/bin/env python3
 """Report Data Interpretation format boundaries from the live command path."""
 
 from __future__ import annotations
 
-import argparse
+if __name__ == "__main__":
+    raise SystemExit(
+        "Use report_dataset_validation_matrix.py --strict --interpretation-json PATH"
+    )
+
 import contextlib
 import gc
 import io
@@ -21,10 +24,7 @@ import mne
 import numpy as np
 from scipy.io import savemat
 
-if __package__:
-    from scripts.validation.active_checkout import assert_active_checkout_import
-else:
-    from active_checkout import assert_active_checkout_import
+from scripts.validation.active_checkout import assert_active_checkout_import
 
 ROOT = Path(__file__).resolve().parents[2]
 assert_active_checkout_import(ROOT)
@@ -1992,89 +1992,6 @@ def workflow_expectation_mismatches(
     return mismatches
 
 
-def render_markdown(snapshot: dict[str, Any]) -> str:
-    """Render the format matrix in Markdown."""
-    lines = [
-        "# Data Interpretation Format Capability Matrix",
-        "",
-        "Generated from the live ApplicationService command path:",
-        "",
-        "- `ScanSourceCommand`",
-        "- `PreviewInterpretationCommand`",
-        "- `ValidateInterpretationCommand`",
-        "",
-        "| Coverage | Source fixture | Detected format | Role | Status | Validation | Boundary |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
-    ]
-    columns = (
-        "coverage_label",
-        "source_fixture",
-        "format",
-        "role",
-        "status",
-        "validation_decision",
-        "message",
-    )
-    for row in snapshot["rows"]:
-        lines.append(
-            "| " + " | ".join(_escape_markdown(row[key]) for key in columns) + " |"
-        )
-
-    lines.extend(
-        [
-            "",
-            "## Summary",
-            "",
-            f"- Cases: `{snapshot['summary']['case_count']}`",
-            f"- Matrix rows: `{snapshot['summary']['row_count']}`",
-            "- Statuses: "
-            + ", ".join(f"`{item}`" for item in snapshot["summary"]["statuses"]),
-            "- Validation decisions: "
-            + ", ".join(
-                f"`{item}`" for item in snapshot["summary"]["validation_decisions"]
-            ),
-            "- All expected capabilities observed: "
-            f"`{snapshot['summary']['all_expected_capabilities_observed']}`",
-            "- All expected capabilities match: "
-            f"`{snapshot['summary']['all_expected_capabilities_match']}`",
-            "",
-            "## Claim Boundary",
-            "",
-            f"- Supports: {snapshot['claim_boundary']['supports']}",
-            f"- Does not support: {snapshot['claim_boundary']['does_not_support']}",
-        ]
-    )
-    real_workflows = snapshot.get("real_workflows")
-    if real_workflows:
-        lines.extend(
-            [
-                "",
-                "## Real workflows",
-                "",
-                "| Source | Format | Result |",
-                "| --- | --- | --- |",
-            ]
-        )
-        for case in real_workflows["cases"]:
-            result = case["status"]
-            if result != "passed":
-                result = f"{result} at {case['failed_stage']}: {case['reason']}"
-            cells = (case["case_id"], case["format"], result)
-            lines.append(
-                "| " + " | ".join(_escape_markdown(value) for value in cells) + " |"
-            )
-        lines.extend(
-            [
-                "",
-                real_workflows["claim_boundary"]["supports"],
-                real_workflows["claim_boundary"]["does_not_support"],
-                "",
-                "Use `--format json` for per-stage results, fixture hashes, label choices and observations.",
-            ]
-        )
-    return "\n".join(lines)
-
-
 def _run_case(case_dir: Path, case: FormatCase) -> dict[str, Any]:
     source_path = case_dir / case.source_entry
     with _report_service() as service:
@@ -2241,10 +2158,6 @@ def _names(paths: Any) -> list[str]:
     return [Path(str(item)).name for item in paths or []]
 
 
-def _escape_markdown(value: Any) -> str:
-    return str(value).replace("|", "\\|").replace("\n", " ")
-
-
 @contextlib.contextmanager
 def _suppress_application_info_logs():
     """Keep report stdout machine-readable; failures remain structured evidence."""
@@ -2264,34 +2177,3 @@ def _suppress_application_info_logs():
             strict=False,
         ):
             handler.setLevel(level)
-
-
-def main() -> int:
-    """CLI entry point."""
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--format",
-        choices=("json", "markdown"),
-        default="markdown",
-        help="Output format",
-    )
-    parser.add_argument(
-        "--strict",
-        action="store_true",
-        help=(
-            "Fail unless synthetic capability boundaries and all required real "
-            "scan/preview/validate/apply workflows pass."
-        ),
-    )
-    args = parser.parse_args()
-
-    snapshot = build_data_interpretation_validation_snapshot()
-    if args.format == "json":
-        print(json.dumps(snapshot, indent=2, ensure_ascii=False, sort_keys=True))
-    else:
-        print(render_markdown(snapshot))
-    return 0 if not args.strict or snapshot["strict_validation"]["ok"] else 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

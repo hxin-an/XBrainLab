@@ -135,7 +135,7 @@ training smoke；因此 required fixtures 缺失時不能顯示綠燈。
 
 ## Pinned source facts
 
-`report_data_interpretation_format_matrix.py --strict` 會經 product loader 重新量測下表。
+`report_dataset_validation_matrix.py --strict --interpretation-json data-interpretation-format-matrix.json` 會經 product loader 重新量測下表。
 `canonical units` 是 MNE channel metadata 的標準單位，`source units` 是 loader 保留的原始單位；
 events 是 raw 內嵌 event summary，不把 external carrier 混入分母。
 

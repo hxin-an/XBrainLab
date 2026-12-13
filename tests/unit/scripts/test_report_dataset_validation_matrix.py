@@ -23,7 +23,6 @@ from scripts.validation.report_dataset_validation_matrix import (
     _dataset_rows,
     _fixture_inventory,
     build_snapshot,
-    render_markdown,
 )
 from scripts.validation.run_public_cross_source_training_smoke import (
     PUBLIC_EPOCH_ONLY_FIXTURES as RUNNER_EPOCH_ONLY_FIXTURES,
@@ -131,26 +130,6 @@ def test_build_dataset_validation_rows_reports_checked_in_and_public_layers(
     assert rows[5].reproducibility_class == "local-only downloaded"
 
 
-def test_render_markdown_includes_current_truth(tmp_path: Path):
-    _touch(tmp_path / "tests" / "fixtures" / "data" / "A01T.gdf")
-    _touch(tmp_path / "tests" / "fixtures" / "data" / "label" / "A01T.mat")
-
-    snapshot = build_snapshot(tmp_path)
-    rendered = render_markdown(snapshot)
-
-    assert snapshot["tests_data_dir"] == str(tmp_path / "tests" / "fixtures" / "data")
-    assert "# Dataset Validation Matrix" in rendered
-    assert "checked-in core GDF + MAT" in rendered
-    assert "public local-only event-rich fixtures" in rendered
-    assert "public local-only import/preprocess boundary fixtures" in rendered
-    assert "public local-only BIDS EEG fixture" in rendered
-    assert "Required Multi-Dataset Gate" in rendered
-    assert "Real Data Interpretation Lifecycle" in rendered
-    assert "scan -> preview -> validate -> apply" in rendered
-    assert "public cases from" in rendered
-    assert "generated csv/tsv/txt cases prove parser" in rendered.lower()
-
-
 def test_dataset_validation_rows_ignore_empty_public_fixture(tmp_path: Path):
     public_dir = tmp_path / "tests" / "fixtures" / "data" / "public"
     public_dir.mkdir(parents=True)
@@ -196,6 +175,11 @@ def test_checked_in_matrix_requires_nonempty_recordings_and_paired_labels(
         else:
             path.mkdir()
     snapshot = build_snapshot(tmp_path, workflow_snapshot=_workflow_snapshot())
+    assert snapshot["tests_data_dir"] == str(data)
+    truth = snapshot["current_truth"]
+    assert isinstance(truth, dict)
+    assert "public cases from" in truth["cross_source_breadth"]
+    assert "generated CSV/TSV/TXT cases prove parser" in truth["main_limit"]
     assert isinstance(snapshot["rows"], list)
     assert isinstance(snapshot["strict_validation"], dict)
     assert snapshot["rows"][0]["representative_data"] == "missing"
@@ -332,31 +316,20 @@ def test_inventory_presence_cannot_override_failed_real_workflow(tmp_path: Path)
     assert by_key["real_data_interpretation_lifecycle"].ok is False
 
 
-def test_rendered_dataset_matrix_rows_match_the_declared_columns(tmp_path: Path):
-    snapshot = build_snapshot(tmp_path, workflow_snapshot=_workflow_snapshot())
-    rendered = render_markdown(snapshot)
-    header = next(line for line in rendered.splitlines() if line.startswith("| Layer"))
-    first_row = next(
-        line
-        for line in rendered.splitlines()
-        if line.startswith("| checked-in core GDF + MAT")
-    )
-
-    assert header.count("|") == 10
-    assert first_row.count("|") == header.count("|")
-
-
 @pytest.mark.parametrize(
     ("dataset_ok", "interpretation_ok", "exit_code"),
     [
+        (True, None, 0),
+        (False, None, 1),
         (True, True, 0),
         (False, True, 1),
         (True, False, 1),
     ],
 )
-def test_combined_matrix_uses_one_workflow_run_and_checks_both_reports(
-    tmp_path, monkeypatch, dataset_ok, interpretation_ok, exit_code
+def test_strict_matrix_checks_each_requested_report_in_one_workflow_run(
+    tmp_path, monkeypatch, capsys, dataset_ok, interpretation_ok, exit_code
 ):
+    combined = interpretation_ok is not None
     workflows = {"cases": [{"case_id": "fixture"}]}
     calls = []
 
@@ -367,8 +340,8 @@ def test_combined_matrix_uses_one_workflow_run_and_checks_both_reports(
             "real_workflows": workflows,
         }
 
-    def dataset(*, workflow_snapshot):
-        assert workflow_snapshot is workflows
+    def dataset(*, workflow_snapshot=None):
+        assert workflow_snapshot is (workflows if combined else None)
         calls.append("datasets")
         return {"strict_validation": {"ok": dataset_ok}}
 
@@ -379,18 +352,14 @@ def test_combined_matrix_uses_one_workflow_run_and_checks_both_reports(
         interpretation,
     )
     monkeypatch.setattr(validation_matrix, "build_snapshot", dataset)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "report",
-            "--strict",
-            "--format",
-            "json",
-            "--interpretation-json",
-            str(target),
-        ],
-    )
+    argv = ["report", "--strict"]
+    if combined:
+        argv.extend(["--format", "json", "--interpretation-json", str(target)])
+    monkeypatch.setattr(sys, "argv", argv)
     assert validation_matrix.main() == exit_code
-    assert calls == ["formats", "datasets"]
-    assert json.loads(target.read_text(encoding="utf-8"))["real_workflows"] == workflows
+    assert json.loads(capsys.readouterr().out)["strict_validation"]["ok"] is dataset_ok
+    assert calls == (["formats", "datasets"] if combined else ["datasets"])
+    if combined:
+        report = json.loads(target.read_text(encoding="utf-8"))
+        assert report["strict_validation"]["ok"] is interpretation_ok
+        assert report["real_workflows"] == workflows

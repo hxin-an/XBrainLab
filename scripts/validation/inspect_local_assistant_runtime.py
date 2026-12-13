@@ -50,31 +50,6 @@ _STRUCTURED_SMOKE_PROPOSAL = {
 
 def classify_runtime(config: LLMConfig) -> dict[str, Any]:
     """Return a structured classification of current local-assistant readiness."""
-    result: dict[str, Any] = {
-        "current_backend_mode": config.inference_mode,
-        "current_model_id": config.model_name,
-        "current_ui_active_mode": config.active_mode,
-        "inspected_backend_mode": "local",
-        "inspected_model_id": config.model_name,
-        "classification": "",
-        "message": "",
-        "missing_packages": [],
-        "cache_candidates": [],
-        "has_local_cache": False,
-        "gpu_fallback_reason": None,
-        "load_in_4bit": bool(config.load_in_4bit),
-        "effective_load_in_4bit": bool(config.load_in_4bit),
-        "policy_error": None,
-        "allowed_local_models": allowed_local_model_ids(),
-        "primary_local_model": default_local_model_id(),
-        "cache_dir": config.cache_dir,
-        "cache_usage_bytes": 0,
-        "cache_usage": "0.00 GB",
-        "max_total_cache_gb": MAX_TOTAL_MODEL_CACHE_GB,
-        "disallowed_cache_candidates": [],
-        "model_estimates": {},
-    }
-
     policy_error = local_model_policy_error(config.model_name)
     missing_packages = config.missing_local_runtime_packages()
     cache_candidates = config.local_cache_candidates(config.model_name)
@@ -88,19 +63,41 @@ def classify_runtime(config: LLMConfig) -> dict[str, Any]:
     cache_bytes = cache_usage_bytes(config.cache_dir)
     spec = local_model_spec(config.model_name)
 
-    result["policy_error"] = policy_error
-    result["missing_packages"] = missing_packages
-    result["cache_candidates"] = cache_candidates
-    result["has_local_cache"] = has_local_cache
-    result["gpu_fallback_reason"] = fallback_reason
-    result["message"] = status.message
-    result["cache_usage_bytes"] = cache_bytes
-    result["cache_usage"] = format_bytes(cache_bytes)
-    result["disallowed_cache_candidates"] = disallowed_cache_candidates(
-        config.cache_dir
-    )
-    result["model_estimates"] = (
-        {
+    if policy_error is not None:
+        classification = "policy-blocked"
+    elif missing_packages:
+        classification = "missing-packages"
+    elif not has_local_cache:
+        classification = "missing-cache"
+    elif fallback_reason is not None:
+        classification = "cpu-fallback"
+    else:
+        classification = "gpu-ready"
+
+    return {
+        "current_backend_mode": config.inference_mode,
+        "current_model_id": config.model_name,
+        "current_ui_active_mode": config.active_mode,
+        "inspected_backend_mode": "local",
+        "inspected_model_id": config.model_name,
+        "classification": classification,
+        "message": status.message,
+        "missing_packages": missing_packages,
+        "cache_candidates": cache_candidates,
+        "has_local_cache": has_local_cache,
+        "gpu_fallback_reason": fallback_reason,
+        "load_in_4bit": bool(config.load_in_4bit),
+        "effective_load_in_4bit": classification == "gpu-ready"
+        and bool(config.load_in_4bit),
+        "policy_error": policy_error,
+        "allowed_local_models": allowed_local_model_ids(),
+        "primary_local_model": default_local_model_id(),
+        "cache_dir": config.cache_dir,
+        "cache_usage_bytes": cache_bytes,
+        "cache_usage": format_bytes(cache_bytes),
+        "max_total_cache_gb": MAX_TOTAL_MODEL_CACHE_GB,
+        "disallowed_cache_candidates": disallowed_cache_candidates(config.cache_dir),
+        "model_estimates": {
             "estimated_download_gb": spec.estimated_download_gb,
             "estimated_vram_gb": spec.estimated_vram_gb,
             "quantization": spec.quantization,
@@ -108,31 +105,8 @@ def classify_runtime(config: LLMConfig) -> dict[str, Any]:
             "license": spec.license,
         }
         if spec
-        else {}
-    )
-
-    if policy_error is not None:
-        result["classification"] = "policy-blocked"
-        result["effective_load_in_4bit"] = False
-        return result
-
-    if missing_packages:
-        result["classification"] = "missing-packages"
-        result["effective_load_in_4bit"] = False
-        return result
-
-    if not has_local_cache:
-        result["classification"] = "missing-cache"
-        result["effective_load_in_4bit"] = False
-        return result
-
-    if fallback_reason is not None:
-        result["classification"] = "cpu-fallback"
-        result["effective_load_in_4bit"] = False
-        return result
-
-    result["classification"] = "gpu-ready"
-    return result
+        else {},
+    }
 
 
 def _cache_identity(cache_dir: str) -> dict[str, object]:
@@ -167,66 +141,6 @@ def _public_runtime_result(result: dict[str, Any]) -> dict[str, Any]:
             {cache_dir: "<redacted:model-cache>"},
         )
     return projected
-
-
-def render_markdown(result: dict[str, Any]) -> str:
-    """Render a human-readable host-runtime summary."""
-    result = _public_runtime_result(result)
-    cache_identity = result.get("cache_identity", {})
-    if not isinstance(cache_identity, dict):
-        cache_identity = {}
-    cache_identity_summary = (
-        f"{cache_identity.get('mount', 'local')} / "
-        f"{str(cache_identity.get('path_sha256', 'unknown'))[:12]}"
-    )
-    lines = [
-        "# Local Assistant Runtime Inspection",
-        "",
-        f"- classification: `{result['classification']}`",
-        f"- current backend mode: `{result['current_backend_mode']}`",
-        f"- current model id: `{result['current_model_id']}`",
-        f"- current ui active mode: `{result['current_ui_active_mode']}`",
-        f"- inspected backend mode: `{result['inspected_backend_mode']}`",
-        f"- inspected model id: `{result['inspected_model_id']}`",
-        f"- primary local model: `{result['primary_local_model']}`",
-        f"- cache identity: `{cache_identity_summary}`",
-        f"- cache usage: `{result['cache_usage']}`",
-        f"- max total cache: `{result['max_total_cache_gb']} GB`",
-        f"- has local cache: `{result['has_local_cache']}`",
-        f"- load_in_4bit requested: `{result['load_in_4bit']}`",
-        f"- effective 4-bit policy: `{result['effective_load_in_4bit']}`",
-    ]
-
-    if result["policy_error"]:
-        lines.append(f"- policy error: {result['policy_error']}")
-    if result["missing_packages"]:
-        lines.append(f"- missing packages: `{', '.join(result['missing_packages'])}`")
-    if result["gpu_fallback_reason"]:
-        lines.append(f"- gpu fallback reason: `{result['gpu_fallback_reason']}`")
-    if result["model_estimates"]:
-        estimates = result["model_estimates"]
-        lines.append(
-            "- model estimate: "
-            f"{estimates['estimated_download_gb']} GB download, "
-            f"{estimates['estimated_vram_gb']} GB VRAM, "
-            f"{estimates['quantization']}"
-        )
-    if result["disallowed_cache_candidate_count"]:
-        lines.append(
-            "- disallowed cache candidates: "
-            f"`{result['disallowed_cache_candidate_count']}`"
-        )
-    lines.append(f"- message: {result['message']}")
-    for key, label in (
-        ("prompt_smoke", "prompt"),
-        ("structured_output_smoke", "structured-output"),
-    ):
-        smoke = result.get(key)
-        if isinstance(smoke, dict):
-            lines.append(f"- {label} smoke: `{smoke.get('status')}`")
-            if smoke.get("message"):
-                lines.append(f"  - {smoke['message']}")
-    return "\n".join(lines)
 
 
 def _local_smoke_response(
@@ -366,12 +280,7 @@ def run_structured_output_smoke(config: LLMConfig) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point."""
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--format",
-        choices=("json", "markdown"),
-        default="markdown",
-        help="Output format",
-    )
+    parser.add_argument("--format", choices=("json",), default="json")
     parser.add_argument(
         "--prompt-smoke",
         action="store_true",
@@ -395,8 +304,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     previous_logging_disable = logging.root.manager.disable
-    if args.format == "json":
-        logging.disable(logging.INFO)
+    logging.disable(logging.INFO)
     try:
         config = LLMConfig.load_from_file() or LLMConfig()
         if args.model:
@@ -409,10 +317,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         logging.disable(previous_logging_disable)
 
-    if args.format == "json":
-        print(json.dumps(_public_runtime_result(result), indent=2, ensure_ascii=False))
-    else:
-        print(render_markdown(result))
+    print(json.dumps(_public_runtime_result(result), indent=2, ensure_ascii=False))
     requested_smokes = [
         result.get(key)
         for requested, key in (

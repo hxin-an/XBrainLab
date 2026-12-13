@@ -82,7 +82,7 @@ def test_active_checkout_guard_rejects_mixed_loaded_modules(
 
 
 @pytest.mark.parametrize("script_name", REQUIRED_CHECKOUT_GUARDED_SCRIPTS)
-def test_standalone_script_guards_checkout_before_product_import(
+def test_validation_module_guards_checkout_before_product_import(
     script_name: str,
 ) -> None:
     repo_root = Path(__file__).resolve().parents[3]
@@ -116,15 +116,19 @@ def test_standalone_script_guards_checkout_before_product_import(
 
 
 @pytest.mark.parametrize(
-    "script",
+    ("script", "option", "expected_exit", "expected_message"),
     [
-        "report_data_interpretation_format_matrix.py",
-        "report_dataset_validation_matrix.py",
+        ("report_dataset_validation_matrix.py", "--help", 0, "usage:"),
+        (
+            "report_data_interpretation_format_matrix.py",
+            "--strict",
+            1,
+            "report_dataset_validation_matrix.py",
+        ),
     ],
 )
-def test_representative_standalone_script_bootstraps_from_unrelated_cwd(
-    script: str,
-    tmp_path: Path,
+def test_dataset_validation_entry_points_from_unrelated_cwd(
+    script, option, expected_exit, expected_message, tmp_path: Path
 ) -> None:
     repo_root = Path(__file__).resolve().parents[3]
     env = os.environ.copy()
@@ -134,7 +138,7 @@ def test_representative_standalone_script_bootstraps_from_unrelated_cwd(
         [
             sys.executable,
             str(repo_root / "scripts" / "validation" / script),
-            "--help",
+            option,
         ],
         cwd=tmp_path,
         env=env,
@@ -144,5 +148,5 @@ def test_representative_standalone_script_bootstraps_from_unrelated_cwd(
         check=False,
     )
 
-    assert result.returncode == 0, result.stderr
-    assert "usage:" in result.stdout.lower()
+    assert result.returncode == expected_exit, result.stderr
+    assert expected_message in (result.stdout + result.stderr).lower()
