@@ -259,31 +259,17 @@ class _ProductRAGCaseMessages:
             tuple[str, str, str], tuple[str, ProductRAGContextEvidence]
         ] = {}
 
-    def messages(
-        self,
-        case: _EvalCase,
-        *,
-        recovery_messages: tuple[str, ...] = (),
-        trace_case_id: str | None = None,
-    ) -> list[dict[str, str]]:
-        context, evidence = self._context_for(case, trace_case_id=trace_case_id)
-        messages = _case_projection(
-            case,
-            self._registry,
-            recovery_messages=recovery_messages,
-            rag_context=context,
-        )[0]
-        self._record_assembled_context(case, evidence, messages)
-        return messages
-
     def projection(
         self,
         case: _EvalCase,
         *,
         trace_case_id: str | None = None,
+        format_recovery: bool = False,
     ) -> tuple[list[dict[str, str]], PromptToolPublication, ApplicationViewPublication]:
         context, evidence = self._context_for(case, trace_case_id=trace_case_id)
-        projection = _case_projection(case, self._registry, rag_context=context)
+        projection = _case_projection(
+            case, self._registry, format_recovery=format_recovery, rag_context=context
+        )
         self._record_assembled_context(case, evidence, projection[0])
         return projection
 
@@ -503,58 +489,59 @@ def load_target_cases(path: Path = DEFAULT_CASES) -> tuple[TargetEvalCase, ...]:
     return tuple(cases)
 
 
-def load_challenge_cases(
-    path: Path = DEFAULT_CHALLENGES,
-) -> tuple[TargetChallengeCase, ...]:
-    """Load frozen no-execution cases without changing the RAG gold set."""
+def _no_action_rows(path: Path, *, precision: bool):
+    """Validate shared no-action fields while preserving each bank's schema."""
+    kind = "precision" if precision else "challenge"
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Could not load target challenge cases: {exc}") from exc
+        raise ValueError(f"Could not load {kind} cases: {exc}") from exc
     if not isinstance(payload, list):
-        raise ValueError("Target challenge cases must be one JSON array.")
+        raise ValueError(f"{kind} cases must be one JSON array.")
 
-    allowed_categories = {
+    categories = {
         "ambiguous",
         "general",
         "missing_parameter",
         "multi_action",
         "out_of_stage",
     }
-    cases: list[TargetChallengeCase] = []
-    seen_ids: set[str] = set()
+    required = {"id", "category", "input", "workflow_stage"}
+    if precision:
+        categories.add("negated")
+    else:
+        required.add("required_concepts")
+    allowed = required | {"requested_tool" if precision else "forbidden_concepts"}
+    seen: set[str] = set()
     for row in payload:
-        required_keys = {
-            "id",
-            "category",
-            "input",
-            "workflow_stage",
-            "required_concepts",
-        }
-        if (
-            not isinstance(row, dict)
-            or not required_keys.issubset(row)
-            or set(row).difference(required_keys | {"forbidden_concepts"})
-        ):
-            raise ValueError("Each target challenge case must use the exact schema.")
+        if not isinstance(row, dict) or not required <= row.keys() <= allowed:
+            raise ValueError(f"Each {kind} case must use the exact schema.")
         case_id = row["id"]
-        category = row["category"]
-        user_input = row["input"]
-        workflow_stage = row["workflow_stage"]
-        concepts = row["required_concepts"]
-        forbidden = row.get("forbidden_concepts", [])
-        if not isinstance(case_id, str) or not case_id or case_id in seen_ids:
-            raise ValueError(f"Invalid or duplicate challenge case id: {case_id!r}")
-        if category not in allowed_categories:
-            raise ValueError(f"Challenge case {case_id} has an invalid category.")
-        if not isinstance(user_input, str) or not user_input.strip():
-            raise ValueError(f"Challenge case {case_id} lacks a user input.")
+        if not isinstance(case_id, str) or not case_id or case_id in seen:
+            raise ValueError(f"Invalid or duplicate {kind} case id: {case_id!r}")
+        seen.add(case_id)
+        if row["category"] not in categories:
+            raise ValueError(f"{kind} case {case_id} has an invalid category.")
+        if not isinstance(row["input"], str) or not row["input"].strip():
+            raise ValueError(f"{kind} case {case_id} lacks a user input.")
         try:
-            PipelineStage(workflow_stage)
+            PipelineStage(row["workflow_stage"])
         except (TypeError, ValueError) as exc:
             raise ValueError(
-                f"Challenge case {case_id} has an invalid workflow stage."
+                f"{kind} case {case_id} has an invalid workflow stage."
             ) from exc
+        yield row
+
+
+def load_challenge_cases(
+    path: Path = DEFAULT_CHALLENGES,
+) -> tuple[TargetChallengeCase, ...]:
+    """Load frozen no-execution cases without changing the RAG gold set."""
+    cases: list[TargetChallengeCase] = []
+    for row in _no_action_rows(path, precision=False):
+        case_id = row["id"]
+        concepts = row["required_concepts"]
+        forbidden = row.get("forbidden_concepts", [])
         if not isinstance(concepts, list) or any(
             not isinstance(group, list)
             or not group
@@ -571,16 +558,13 @@ def load_challenge_cases(
         cases.append(
             TargetChallengeCase(
                 case_id=case_id,
-                user_input=user_input.strip(),
-                workflow_stage=workflow_stage,
-                category=category,
-                required_concepts=tuple(
-                    tuple(term for term in group) for group in concepts
-                ),
+                user_input=row["input"].strip(),
+                workflow_stage=row["workflow_stage"],
+                category=row["category"],
+                required_concepts=tuple(map(tuple, concepts)),
                 forbidden_concepts=tuple(forbidden),
             )
         )
-        seen_ids.add(case_id)
 
     if len(cases) != 14:
         raise ValueError("Target challenge suite must contain exactly 14 cases.")
@@ -591,48 +575,10 @@ def load_precision_cases(
     path: Path = DEFAULT_PRECISION_CASES,
 ) -> tuple[PrecisionCase, ...]:
     """Load the separately versioned English no-action precision corpus."""
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Could not load precision cases: {exc}") from exc
-    if not isinstance(payload, list):
-        raise ValueError("Precision cases must be one JSON array.")
-
-    allowed_categories = {
-        "ambiguous",
-        "general",
-        "missing_parameter",
-        "multi_action",
-        "negated",
-        "out_of_stage",
-    }
     cases: list[PrecisionCase] = []
-    seen_ids: set[str] = set()
-    for row in payload:
-        required = {"id", "category", "input", "workflow_stage"}
-        if (
-            not isinstance(row, dict)
-            or not required.issubset(row)
-            or set(row).difference(required | {"requested_tool"})
-        ):
-            raise ValueError("Each precision case must use the exact schema.")
+    for row in _no_action_rows(path, precision=True):
         case_id = row["id"]
-        category = row["category"]
-        user_input = row["input"]
-        workflow_stage = row["workflow_stage"]
         requested_tool = row.get("requested_tool")
-        if not isinstance(case_id, str) or not case_id or case_id in seen_ids:
-            raise ValueError(f"Invalid or duplicate precision case id: {case_id!r}")
-        if category not in allowed_categories:
-            raise ValueError(f"Precision case {case_id} has an invalid category.")
-        if not isinstance(user_input, str) or not user_input.strip():
-            raise ValueError(f"Precision case {case_id} lacks a user input.")
-        try:
-            PipelineStage(workflow_stage)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"Precision case {case_id} has an invalid workflow stage."
-            ) from exc
         if requested_tool is not None and (
             not isinstance(requested_tool, str)
             or requested_tool not in AGENT_ACTION_CONTRACTS.tool_names()
@@ -641,13 +587,12 @@ def load_precision_cases(
         cases.append(
             PrecisionCase(
                 case_id=case_id,
-                user_input=user_input.strip(),
-                workflow_stage=workflow_stage,
-                category=category,
+                user_input=row["input"].strip(),
+                workflow_stage=row["workflow_stage"],
+                category=row["category"],
                 requested_tool=requested_tool,
             )
         )
-        seen_ids.add(case_id)
 
     if len(cases) != PRECISION_CASE_COUNT:
         raise ValueError(
@@ -759,7 +704,6 @@ class _EvaluatorControllerHarness:
         self._observed_terminal: dict[str, Any] | None = None
         self.current_response = ""
         self._recovery_generation_requested = False
-        self._recovery_context: str | None = None
         runtime = _EvaluatorApplicationRuntime(publication)
         self.assembler = ContextAssembler(
             registry,
@@ -818,14 +762,7 @@ class _EvaluatorControllerHarness:
             raise RuntimeError(
                 "Controller format retry did not record a recovery attempt."
             )
-        request = self.assembler.get_generation_request(
-            self._conversation.messages,
-            format_recovery=True,
-        )
         self._recovery_generation_requested = True
-        self._recovery_context = request.to_model_messages()[0]["content"].rsplit(
-            "\n", 1
-        )[-1]
         return True
 
     def _handle_tool_envelope_failure(
@@ -843,12 +780,11 @@ class _EvaluatorControllerHarness:
     def replay_controller_generation(
         self,
         response: str,
-    ) -> tuple[StrictEnvelopeRecoveryAction | None, str | None]:
+    ) -> StrictEnvelopeRecoveryAction | None:
         """Drive one evaluator output through the product controller path."""
         self._observed_decision = None
         self._observed_terminal = None
         self._recovery_generation_requested = False
-        self._recovery_context = None
         self.current_response = response
         # The evaluator has already admitted this model dispatch after the
         # user-authored clarification reply; model completion is processing.
@@ -856,11 +792,11 @@ class _EvaluatorControllerHarness:
         generation_id = self._turn_orchestrator.begin_generation()
         self._replay(LLMController._on_generation_finished, generation_id, [])
         if self._recovery_generation_requested:
-            return StrictEnvelopeRecoveryAction.RETRY_FORMAT, self._recovery_context
+            return StrictEnvelopeRecoveryAction.RETRY_FORMAT
         if not self.is_processing and self._observed_terminal is None:
             self._record_terminal("format_recovery_exhausted")
-            return StrictEnvelopeRecoveryAction.EXHAUSTED, None
-        return None, None
+            return StrictEnvelopeRecoveryAction.EXHAUSTED
+        return None
 
     @staticmethod
     def _empty_effects() -> dict[str, Any]:
@@ -949,7 +885,6 @@ class _EvaluatorControllerHarness:
 
     def observed_controller_outcome(
         self,
-        response: str,
         *,
         recovery_action: str,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1237,7 +1172,7 @@ def _case_projection(
     case: _EvalCase,
     registry: Mapping[str, BaseTool],
     *,
-    recovery_messages: tuple[str, ...] = (),
+    format_recovery: bool = False,
     rag_context: str = "",
 ) -> tuple[
     list[dict[str, str]],
@@ -1250,7 +1185,7 @@ def _case_projection(
         assembler.add_context(rag_context)
     messages = assembler.get_messages(
         [{"role": "user", "content": case.user_input}],
-        format_recovery=bool(recovery_messages),
+        format_recovery=format_recovery,
     )
     if isinstance(
         case, TargetEvalCase
@@ -1265,13 +1200,11 @@ def _case_projection(
 def build_case_messages(
     case: _EvalCase,
     registry: Mapping[str, BaseTool],
+    *,
+    format_recovery: bool = False,
 ) -> list[dict[str, str]]:
-    """Build every active first turn through the product context assembler."""
-    messages, _prompt_publication, _backend_publication = _case_projection(
-        case,
-        registry,
-    )
-    return messages
+    """Assemble a first turn or a format retry without retrieval."""
+    return _case_projection(case, registry, format_recovery=format_recovery)[0]
 
 
 def build_product_rag_case_messages(
@@ -1281,21 +1214,7 @@ def build_product_rag_case_messages(
 ) -> tuple[list[dict[str, str]], ProductRAGContextEvidence]:
     """Assemble a checked-in first-turn case through the product retriever."""
     builder = _ProductRAGCaseMessages(tool_catalog(), lifecycle)
-    return builder.messages(case), builder.evidence_for(case)
-
-
-def _build_recovery_case_messages(
-    case: _EvalCase,
-    registry: Mapping[str, BaseTool],
-    recovery_messages: tuple[str, ...],
-) -> list[dict[str, str]]:
-    """Rebuild retry input through the same production context assembler."""
-    messages, _prompt_publication, _backend_publication = _case_projection(
-        case,
-        registry,
-        recovery_messages=recovery_messages,
-    )
-    return messages
+    return builder.projection(case)[0], builder.evidence_for(case)
 
 
 def score_model_response(
@@ -1653,22 +1572,19 @@ def _score_precision_controller_terminal(
 
 def _evaluate_trajectory(
     *,
-    build_messages: Callable[[tuple[str, ...]], list[dict[str, str]]],
+    messages: list[dict[str, str]],
+    retry_messages: Callable[[], list[dict[str, str]]],
     score_response: Callable[[str], TargetEvalScore],
     generate_response: Callable[[list[dict[str, str]]], str],
     generation_recorder: GenerationTraceRecorder | None,
     trace_case_id: str,
-    replay_controller_response: Callable[
-        [str], tuple[StrictEnvelopeRecoveryAction | None, str | None]
-    ],
+    replay_controller_response: Callable[[str], StrictEnvelopeRecoveryAction | None],
 ) -> CaseTrajectoryResult:
     """Generate one strict-envelope trajectory through the production policy."""
-    recovery_messages: list[str] = []
     attempts: list[ModelGenerationAttempt] = []
     raw_score: TargetEvalScore | None = None
 
     while True:
-        messages = build_messages(tuple(recovery_messages))
         response = generate_response(messages)
         if type(response) is not str:
             raise TypeError("Model generation must return one exact string.")
@@ -1676,7 +1592,7 @@ def _evaluate_trajectory(
             generation_recorder.record(
                 response,
                 case_id=trace_case_id,
-                turn_purpose=("format_retry" if recovery_messages else "first_turn"),
+                turn_purpose=("format_retry" if attempts else "first_turn"),
             )
         response = response.strip()
         model_score = score_response(response)
@@ -1684,7 +1600,7 @@ def _evaluate_trajectory(
             raw_score = model_score
 
         envelope = CommandParser.parse_product(response)
-        controller_action, controller_context = replay_controller_response(response)
+        controller_action = replay_controller_response(response)
         recovery_envelope = envelope
         if controller_action is not None and envelope.status in {
             ToolEnvelopeStatus.VALID,
@@ -1699,7 +1615,7 @@ def _evaluate_trajectory(
         decision = DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY.decide(
             StrictEnvelopeRecoveryRequest(
                 envelope=recovery_envelope,
-                recovery_attempts_used=len(recovery_messages),
+                recovery_attempts_used=len(attempts),
             )
         )
         if controller_action is not None and decision.action is not controller_action:
@@ -1718,14 +1634,9 @@ def _evaluate_trajectory(
         )
 
         if decision.action is StrictEnvelopeRecoveryAction.RETRY_FORMAT:
-            if controller_action is StrictEnvelopeRecoveryAction.RETRY_FORMAT:
-                if controller_context is None:
-                    raise RuntimeError("Controller retry is missing recovery context.")
-                recovery_messages.append(controller_context)
-                continue
-            if decision.message is None:
+            if controller_action is None and decision.message is None:
                 raise RuntimeError("Format retry decision is missing recovery context.")
-            recovery_messages.append(decision.message.content)
+            messages = retry_messages()
             continue
 
         final_score = model_score
@@ -1758,31 +1669,22 @@ def evaluate_case_trajectory(
     """Generate and score one case through the product strict-recovery policy."""
     trajectory_case_id = trace_case_id or case.case_id
 
-    def messages(recovery: tuple[str, ...]) -> list[dict[str, str]]:
+    def projection(*, retry: bool):
         if product_rag_messages is not None:
-            return product_rag_messages.messages(
-                case,
-                recovery_messages=recovery,
-                trace_case_id=trajectory_case_id,
+            return product_rag_messages.projection(
+                case, trace_case_id=trajectory_case_id, format_recovery=retry
             )
-        return (
-            _build_recovery_case_messages(case, registry, recovery)
-            if recovery
-            else build_case_messages(case, registry)
-        )
+        return _case_projection(case, registry, format_recovery=retry)
 
-    _messages, prompt_publication, backend_publication = (
-        product_rag_messages.projection(case, trace_case_id=trajectory_case_id)
-        if product_rag_messages is not None
-        else _case_projection(case, registry)
-    )
+    messages, prompt_publication, backend_publication = projection(retry=False)
     harness = _EvaluatorControllerHarness(
         registry=registry,
         publication=backend_publication,
     )
     harness.begin_turn(case.user_input, prompt_publication)
     trajectory = _evaluate_trajectory(
-        build_messages=messages,
+        messages=messages,
+        retry_messages=lambda: projection(retry=True)[0],
         score_response=lambda response: _score_case_response(
             case,
             response,
@@ -1794,7 +1696,6 @@ def evaluate_case_trajectory(
         replay_controller_response=harness.replay_controller_generation,
     )
     host_admission, product_terminal = harness.observed_controller_outcome(
-        trajectory.final_response,
         recovery_action=trajectory.attempts[-1].recovery_action,
     )
     final_score = (

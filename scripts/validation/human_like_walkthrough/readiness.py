@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat
+from PIL.ImageFile import ImageFile
 
 
 def _frame_is_nonblank(image: Image.Image) -> bool:
@@ -29,8 +30,23 @@ def png_frame_is_nonblank(image: Image.Image) -> bool:
     return _frame_is_nonblank(image)
 
 
+def _capture_region(
+    screenshot: Path | ImageFile, bounds: tuple[int, int, int, int]
+) -> tuple[Image.Image, tuple[int, int, int, int], str]:
+    """Reuse the same decoded frame across all control probes in a capture."""
+    if isinstance(screenshot, Path):
+        with Image.open(screenshot) as frame:
+            return _capture_region(frame, bounds)
+    clipped = _clamped_bounds(screenshot.size, bounds)
+    return (
+        screenshot.crop(clipped).convert("RGB"),
+        clipped,
+        Path(str(screenshot.filename)).name,
+    )
+
+
 def assert_region_has_no_unpainted_block(
-    screenshot: Path,
+    screenshot: Path | ImageFile,
     bounds: tuple[int, int, int, int],
     *,
     surface_name: str,
@@ -38,14 +54,9 @@ def assert_region_has_no_unpainted_block(
     max_black_ratio: float = 0.14,
 ) -> None:
     """Reject pure-black backing-store gaps inside a required product region."""
-    with Image.open(screenshot) as captured:
-        image = captured.convert("RGB")
-        left, top, right, bottom = _clamped_bounds(image.size, bounds)
-        region = image.crop((left, top, right, bottom))
+    region, _, filename = _capture_region(screenshot, bounds)
     if region.width <= 0 or region.height <= 0:
-        raise RuntimeError(
-            f"{surface_name} required region is outside {screenshot.name}."
-        )
+        raise RuntimeError(f"{surface_name} required region is outside {filename}.")
 
     dark = _brightest_channel(region).point(
         lambda level: 255 if level <= black_threshold else 0
@@ -54,7 +65,7 @@ def assert_region_has_no_unpainted_block(
     black_ratio = black_pixels / (region.width * region.height)
     if black_ratio > max_black_ratio or _contains_black_tile(dark):
         raise RuntimeError(
-            f"{surface_name} contains an unpainted block in {screenshot.name} "
+            f"{surface_name} contains an unpainted block in {filename} "
             f"({black_ratio:.1%} pure black)."
         )
 
@@ -75,11 +86,8 @@ def assert_consecutive_complete_frames(
                 "Capture consecutive complete frames changed dimensions."
             )
         difference = ImageChops.difference(first_image, second_image)
-        changed = sum(
-            count
-            for level, count in enumerate(_brightest_channel(difference).histogram())
-            if level > difference_threshold
-        )
+        histogram = _brightest_channel(difference).histogram()
+        changed = sum(histogram[max(0, difference_threshold + 1) :])
         pixel_count = max(first_image.width * first_image.height, 1)
     changed_ratio = changed / pixel_count
     if changed_ratio > max_changed_pixel_ratio:
@@ -91,7 +99,7 @@ def assert_consecutive_complete_frames(
 
 
 def assert_region_matches_reference(
-    screenshot: Path,
+    screenshot: Path | ImageFile,
     bounds: tuple[int, int, int, int],
     reference: Path | Image.Image,
     *,
@@ -108,15 +116,10 @@ def assert_region_matches_reference(
     local detail tiles, and broad pixel drift, so a theme-colored rectangle
     cannot replace labels, buttons, tables, or activity content.
     """
-    with Image.open(screenshot) as captured:
-        image = captured.convert("RGB")
-        left, top, right, bottom = _clamped_bounds(image.size, bounds)
-        observed = image.crop((left, top, right, bottom))
+    observed, clipped, filename = _capture_region(screenshot, bounds)
     expected = _reference_image(reference)
     if observed.width <= 0 or observed.height <= 0:
-        raise RuntimeError(
-            f"{surface_name} reference region is outside {screenshot.name}."
-        )
+        raise RuntimeError(f"{surface_name} reference region is outside {filename}.")
     if expected.width <= 0 or expected.height <= 0:
         raise RuntimeError(f"{surface_name} live reference render is empty.")
     if expected.size != observed.size:
@@ -156,13 +159,13 @@ def assert_region_matches_reference(
     ):
         raise RuntimeError(
             f"{surface_name} does not match its settled live reference render in "
-            f"{screenshot.name} (edge recall {metrics['edge_recall']:.1%}, "
+            f"{filename} (edge recall {metrics['edge_recall']:.1%}, "
             f"missing detail tiles {metrics['missing_detail_tile_ratio']:.1%}, "
             f"changed pixels {metrics['changed_pixel_ratio']:.1%})."
         )
     return {
         "surface_name": surface_name,
-        "bounds": [left, top, right, bottom],
+        "bounds": list(clipped),
         "minimum_required_edge_recall": float(minimum_edge_recall),
         "maximum_allowed_changed_pixel_ratio": float(maximum_changed_pixel_ratio),
         "maximum_allowed_missing_detail_tile_ratio": 0.35,

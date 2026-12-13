@@ -1053,12 +1053,12 @@ def _assert_text_controls_rendered(
             )
             region = rgb.crop(bounds)
             _assert_region_has_no_unpainted_block(
-                screenshot,
+                captured,
                 bounds,
                 surface_name=f"{surface_name}: {_control_name(control)}",
             )
             _assert_region_matches_reference(
-                screenshot,
+                captured,
                 bounds,
                 qt_reference_image(control.grab()),
                 surface_name=f"{surface_name}: {_control_name(control)}",
@@ -1138,23 +1138,23 @@ def _assert_required_capture_regions(widget: QWidget, screenshot: Path) -> None:
     required["Wizard primary action"] = primary
     for index, label in enumerate(widget.step_labels, start=1):
         required[f"Wizard step {index}"] = label
-    for surface_name, control in required.items():
-        rect = _widget_bounds(widget, control)
-        _assert_region_has_no_unpainted_block(
-            screenshot,
-            (rect.left(), rect.top(), rect.right() + 1, rect.bottom() + 1),
-            surface_name=surface_name,
-        )
-        _assert_region_matches_reference(
-            screenshot,
-            (rect.left(), rect.top(), rect.right() + 1, rect.bottom() + 1),
-            qt_reference_image(control.grab()),
-            surface_name=surface_name,
-            minimum_edge_recall=0.42 if control is widget.scroll_area else 0.70,
-            maximum_changed_pixel_ratio=(
-                0.55 if control is widget.scroll_area else 1.0
-            ),
-        )
+    with Image.open(screenshot) as captured:
+        for surface_name, control in required.items():
+            rect = _widget_bounds(widget, control)
+            bounds = (rect.left(), rect.top(), rect.right() + 1, rect.bottom() + 1)
+            _assert_region_has_no_unpainted_block(
+                captured, bounds, surface_name=surface_name
+            )
+            _assert_region_matches_reference(
+                captured,
+                bounds,
+                qt_reference_image(control.grab()),
+                surface_name=surface_name,
+                minimum_edge_recall=0.42 if control is widget.scroll_area else 0.70,
+                maximum_changed_pixel_ratio=0.55
+                if control is widget.scroll_area
+                else 1.0,
+            )
 
 
 def _widget_bounds(root: QWidget, control: QWidget):

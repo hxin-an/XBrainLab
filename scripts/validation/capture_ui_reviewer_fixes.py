@@ -1467,31 +1467,31 @@ def _assert_reviewer_surface_pixels(
     with Image.open(screenshot) as captured:
         scale_x = captured.width / max(widget.width(), 1)
         scale_y = captured.height / max(widget.height(), 1)
-    for surface_name, control in required.items():
-        top_left = control.mapTo(widget, QPoint(0, 0))
-        bottom_right = control.mapTo(widget, control.rect().bottomRight())
-        if not widget.rect().contains(top_left) or not widget.rect().contains(
-            bottom_right
-        ):
-            raise RuntimeError(
-                f"{surface_name} is clipped outside the captured widget."
+        for surface_name, control in required.items():
+            top_left = control.mapTo(widget, QPoint(0, 0))
+            bottom_right = control.mapTo(widget, control.rect().bottomRight())
+            if not widget.rect().contains(top_left) or not widget.rect().contains(
+                bottom_right
+            ):
+                raise RuntimeError(
+                    f"{surface_name} is clipped outside the captured widget."
+                )
+            bounds = qt_control_bounds(top_left, control, scale_x, scale_y)
+            assert_region_has_no_unpainted_block(
+                captured,
+                bounds,
+                surface_name=surface_name,
+                max_black_ratio=0.20,
             )
-        bounds = qt_control_bounds(top_left, control, scale_x, scale_y)
-        assert_region_has_no_unpainted_block(
-            screenshot,
-            bounds,
-            surface_name=surface_name,
-            max_black_ratio=0.20,
-        )
-        is_text = isinstance(control, (QLabel, QAbstractButton, QComboBox))
-        assert_region_matches_reference(
-            screenshot,
-            bounds,
-            qt_reference_image(control.grab()),
-            surface_name=surface_name,
-            minimum_edge_recall=0.70 if is_text else 0.42,
-            maximum_changed_pixel_ratio=1.0 if is_text else 0.55,
-        )
+            is_text = isinstance(control, (QLabel, QAbstractButton, QComboBox))
+            assert_region_matches_reference(
+                captured,
+                bounds,
+                qt_reference_image(control.grab()),
+                surface_name=surface_name,
+                minimum_edge_recall=0.70 if is_text else 0.42,
+                maximum_changed_pixel_ratio=1.0 if is_text else 0.55,
+            )
 
 
 if __name__ == "__main__":

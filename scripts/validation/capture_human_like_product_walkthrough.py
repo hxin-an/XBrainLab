@@ -35,6 +35,7 @@ from scripts.validation.active_checkout import assert_active_checkout_import
 
 assert_active_checkout_import(ROOT)
 
+import numpy as np
 from PIL import Image
 from PyQt6.QtCore import (
     QEventLoop,
@@ -57,6 +58,7 @@ from PyQt6.QtWidgets import (
     QToolButton,
     QWidget,
 )
+from scipy import ndimage
 
 from scripts.validation.app_polish_capture_contract import (
     build_source_bound_capture_session,
@@ -1541,26 +1543,7 @@ def _grab_widget_to_path(widget: QWidget, output_path: Path) -> None:
     """Write one widget frame without weakening the post-capture checks."""
     pixmap = _grab_docked_widget_from_composed_window(widget)
     if pixmap is None:
-        screen = widget.screen() or QApplication.primaryScreen()
-        platform_name = QApplication.platformName()
-        if _use_native_window_capture(
-            is_window=widget.isWindow(),
-            platform_name=platform_name,
-            screen_available=screen is not None,
-        ):
-            if screen is None:
-                raise RuntimeError(
-                    "Native widget capture requires an available screen."
-                )
-            pixmap = screen.grabWindow(
-                widget.winId(),
-                0,
-                0,
-                widget.width(),
-                widget.height(),
-            )
-        else:
-            pixmap = widget.grab()
+        pixmap = _grab_capture_surface(widget)
     if pixmap.isNull():
         raise RuntimeError(f"Could not grab screenshot for {output_path.name}.")
     if not pixmap.save(str(output_path)):
@@ -1653,10 +1636,7 @@ def _crop_composed_pixmap(
     # plugins that return a backing store with a backend-specific pixel size.
     scale_x = pixmap.width() / surface.width()
     scale_y = pixmap.height() / surface.height()
-    left = round(logical_rect.left() * scale_x)
-    top = round(logical_rect.top() * scale_y)
-    right = round((logical_rect.left() + logical_rect.width()) * scale_x)
-    bottom = round((logical_rect.top() + logical_rect.height()) * scale_y)
+    left, top, right, bottom = qt_control_bounds(top_left, target, scale_x, scale_y)
     physical_rect = QRect(left, top, right - left, bottom - top)
     if (
         physical_rect.width() <= 0
@@ -1806,7 +1786,7 @@ def _assert_main_navigation_rendered(widget: QWidget, screenshot: Path) -> None:
             raise RuntimeError(
                 "Main navigation mixes incomplete full and compact controls."
             )
-        _assert_button_text_rendered(
+        _assert_text_controls_rendered(
             widget,
             screenshot,
             visible_buttons,
@@ -1830,30 +1810,17 @@ def _assert_main_navigation_rendered(widget: QWidget, screenshot: Path) -> None:
     )
 
 
-def _assert_button_text_rendered(
-    root: QWidget,
-    screenshot: Path,
-    controls: Sequence[QWidget],
-    *,
-    surface_name: str,
-) -> None:
-    """Reject captures where a button painted only part of its visible text."""
-    _assert_text_controls_rendered(
-        root,
-        screenshot,
-        controls,
-        surface_name=surface_name,
+def _foreground_mask(region: Image.Image) -> Image.Image:
+    """Select pixels at least 18 levels from the modal gray background."""
+    histogram = region.histogram()
+    background = max(range(256), key=histogram.__getitem__)
+    return region.point(
+        [255 if abs(value - background) >= 18 else 0 for value in range(256)]
     )
 
 
 def _painted_text_span(region: Image.Image) -> int:
-    """Measure the width of glyphs at least 18 levels from the modal background."""
-    histogram = region.histogram()
-    background = max(range(256), key=histogram.__getitem__)
-    mask = region.point(
-        [255 if abs(value - background) >= 18 else 0 for value in range(256)]
-    )
-    bounds = mask.getbbox()
+    bounds = _foreground_mask(region).getbbox()
     return bounds[2] - bounds[0] if bounds else 0
 
 
@@ -1940,7 +1907,7 @@ def _assert_text_controls_rendered(
                 top_left, control, grayscale, scale_x, scale_y
             )
             _assert_region_has_no_unpainted_block(
-                screenshot,
+                captured,
                 control_bounds,
                 surface_name=surface_name,
             )
@@ -2198,18 +2165,10 @@ def _assert_assistant_dock_rendered(
         top_left = panel.mapTo(widget, QPoint(0, 0))
         scale_x = captured.width / max(widget.width(), 1)
         scale_y = captured.height / max(widget.height(), 1)
-        panel_bounds = (
-            max(round(top_left.x() * scale_x), 0),
-            max(round(top_left.y() * scale_y), 0),
-            min(round((top_left.x() + panel.width()) * scale_x), captured.width),
-            min(round((top_left.y() + panel.height()) * scale_y), captured.height),
+        panel_bounds = _clipped_control_bounds(
+            top_left, panel, captured, scale_x, scale_y
         )
     _assert_region_foreground_content(
-        screenshot,
-        panel_bounds,
-        surface_name="Assistant content",
-    )
-    _assert_region_has_no_unpainted_block(
         screenshot,
         panel_bounds,
         surface_name="Assistant content",
@@ -2432,7 +2391,7 @@ def _assert_widget_regions_painted(
                 top_left, control, grayscale, scale_x, scale_y
             )
             _assert_region_has_no_unpainted_block(
-                screenshot,
+                captured,
                 bounds,
                 surface_name=surface_name,
             )
@@ -2457,95 +2416,48 @@ def _assert_region_foreground_content(
     minimum_component_count: int = 3,
 ) -> None:
     """Reject sparse line noise that does not resemble painted UI content."""
-    _assert_region_has_no_unpainted_block(
-        screenshot,
-        bounds,
-        surface_name=surface_name,
-    )
     with Image.open(screenshot) as captured:
-        grayscale = captured.convert("L")
+        _assert_region_has_no_unpainted_block(
+            captured, bounds, surface_name=surface_name
+        )
         left, top, right, bottom = bounds
-        left = max(left, 0)
-        top = max(top, 0)
-        right = min(right, grayscale.width)
-        bottom = min(bottom, grayscale.height)
-        if right <= left or bottom <= top:
-            raise RuntimeError(f"{surface_name} region is outside the capture.")
-        region = grayscale.crop((left, top, right, bottom))
+        region = captured.crop(
+            (
+                max(left, 0),
+                max(top, 0),
+                min(right, captured.width),
+                min(bottom, captured.height),
+            )
+        ).convert("L")
 
-    histogram = region.histogram()
-    background = max(range(256), key=histogram.__getitem__)
-    width, height = region.size
-    foreground = bytearray(width * height)
-    foreground_count = 0
-    occupied_rows: set[int] = set()
-    occupied_columns: set[int] = set()
-    for y in range(height):
-        for x in range(width):
-            pixel = cast(int, region.getpixel((x, y)))
-            if abs(pixel - background) < 18:
-                continue
-            index = y * width + x
-            foreground[index] = 1
-            foreground_count += 1
-            occupied_rows.add(y)
-            occupied_columns.add(x)
-
-    pixel_count = max(width * height, 1)
-    foreground_ratio = foreground_count / pixel_count
+    foreground = np.asarray(_foreground_mask(region))
+    foreground_ratio = np.count_nonzero(foreground) / foreground.size
     if foreground_ratio < minimum_foreground_ratio:
         raise RuntimeError(
             f"{surface_name} foreground coverage is too sparse in "
             f"{screenshot.name}: {foreground_ratio:.2%}."
         )
-    row_ratio = len(occupied_rows) / max(height, 1)
-    column_ratio = len(occupied_columns) / max(width, 1)
+    row_ratio = foreground.any(axis=1).mean()
+    column_ratio = foreground.any(axis=0).mean()
     if row_ratio < 0.08 or column_ratio < 0.12:
         raise RuntimeError(
             f"{surface_name} glyph paint span is incomplete in {screenshot.name}: "
             f"rows={row_ratio:.1%}, columns={column_ratio:.1%}."
         )
 
-    visited = bytearray(width * height)
-    meaningful_components = 0
-    meaningful_pixels = 0
-    for start in range(width * height):
-        if not foreground[start] or visited[start]:
-            continue
-        stack = [start]
-        visited[start] = 1
-        area = 0
-        min_x = width
-        max_x = 0
-        min_y = height
-        max_y = 0
-        while stack:
-            index = stack.pop()
-            y, x = divmod(index, width)
-            area += 1
-            min_x = min(min_x, x)
-            max_x = max(max_x, x)
-            min_y = min(min_y, y)
-            max_y = max(max_y, y)
-            for next_x, next_y in (
-                (x - 1, y),
-                (x + 1, y),
-                (x, y - 1),
-                (x, y + 1),
-            ):
-                if not (0 <= next_x < width and 0 <= next_y < height):
-                    continue
-                next_index = next_y * width + next_x
-                if foreground[next_index] and not visited[next_index]:
-                    visited[next_index] = 1
-                    stack.append(next_index)
-        component_width = max_x - min_x + 1
-        component_height = max_y - min_y + 1
-        if area >= 4 and component_width >= 2 and component_height >= 2:
-            meaningful_components += 1
-            meaningful_pixels += area
-
-    component_ratio = meaningful_pixels / pixel_count
+    # The default 2D structure connects edge neighbours only. Diagonally
+    # touching glyphs must remain separate components.
+    labels, count = ndimage.label(foreground)
+    areas = np.bincount(labels.ravel())
+    meaningful = [
+        areas[index]
+        for index, (rows, columns) in enumerate(ndimage.find_objects(labels, count), 1)
+        if areas[index] >= 4
+        and rows.stop - rows.start >= 2
+        and columns.stop - columns.start >= 2
+    ]
+    meaningful_components = len(meaningful)
+    component_ratio = sum(meaningful) / foreground.size
     if meaningful_components < minimum_component_count or component_ratio < 0.004:
         raise RuntimeError(
             f"{surface_name} component paint is incomplete in {screenshot.name}: "
@@ -3168,14 +3080,10 @@ def build_table_geometry_review(phases: list[dict[str, Any]]) -> dict[str, Any]:
 def _phase_tables(phase: dict[str, Any]) -> dict[str, Any]:
     """Include every table the named capture step must measure, even if absent."""
     name = phase.get("phase")
-    if name in {
-        "data_source_selection",
-        "data_interpretation_scan_result",
-        "data_interpretation_preview",
-        "data_interpretation_confirm_metadata_labels",
-        "data_interpretation_review_and_import",
-        "data_interpretation_reload_recipe",
-    }:
+    if (
+        name in DATA_IMPORT_PHASE_SCREENSHOTS
+        or name == "data_interpretation_reload_recipe"
+    ):
         expected: tuple[str, ...] = ("metadata", "file_pairing", "events")
     elif name in {
         "main_window_initial_state",

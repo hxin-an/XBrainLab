@@ -23,7 +23,6 @@ from scripts.validation.capture_artifacts import (
 )
 from scripts.validation.capture_ui_polish_surfaces import (
     BIDS_EPOCH_SCREENSHOT,
-    DEFAULT_OUTPUT_DIR,
     INTERNAL_EPOCH_SCREENSHOT,
     _apply_capture_application_theme,
     _assert_capture_geometry,
@@ -56,6 +55,7 @@ from scripts.validation.human_like_walkthrough.evidence import (
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_consecutive_complete_frames,
     assert_region_matches_reference,
+    frame_readiness_payload,
 )
 from scripts.validation.training_evidence_fixture import (
     data_split_capture_dialog,
@@ -642,116 +642,109 @@ def test_reference_crop_scales_logical_widget_bounds_to_capture_pixels(qtbot) ->
     assert cropped.size == (40, 20)
 
 
-def test_training_history_pixel_gate_rejects_erased_chrome_and_row_cells(
-    qtbot,
-    tmp_path,
-) -> None:
+@pytest.mark.usefixtures("capture_application_theme")
+@pytest.mark.parametrize("surface", ["plots", "history", "tab", "cell"])
+def test_training_history_pixel_gate_rejects_each_erased_surface(
+    qtbot, tmp_path, surface
+):
     panel = _training_history_many_rows()
     qtbot.addWidget(panel)
     panel.show()
     qtbot.wait(20)
     screenshot = tmp_path / "training-history-many-rows-erased.png"
-    canonical = DEFAULT_OUTPUT_DIR / "training-history-many-rows.png"
-    assert screenshot.resolve().is_relative_to(tmp_path.resolve())
-    assert screenshot.resolve() != canonical.resolve()
     assert panel.grab().save(str(screenshot))
-
+    _assert_training_history_reference_pixels(panel, screenshot)
     with Image.open(screenshot) as captured:
         damaged = captured.convert("RGB")
-    draw = ImageDraw.Draw(damaged)
-    for title_surface in (panel.plots_group, panel.history_title):
-        top_left = title_surface.mapTo(panel, QPoint(0, 0))
-        draw.rectangle(
-            (
-                top_left.x(),
-                top_left.y(),
-                top_left.x() + title_surface.width() - 1,
-                top_left.y() + title_surface.height() - 1,
-            ),
-            fill="#f0f0f0",
-        )
-    assert panel.tabs is not None
-    tab_bar = panel.tabs.tabBar()
-    assert tab_bar is not None
-    top_left = tab_bar.mapTo(panel, QPoint(0, 0))
-    draw.rectangle(
+
+    if surface == "cell":
+        table = panel.history_table
+        owner = table.viewport()
+        rect = table.visualRect(table.model().index(0, 0))
+        expected = "cell row 1:"
+    elif surface == "tab":
+        owner = panel.tabs.tabBar()
+        rect = owner.tabRect(0)
+        expected = "chrome tab:"
+    else:
+        owner = panel.plots_group if surface == "plots" else panel.history_title
+        rect = owner.rect()
+        expected = "chrome title:"
+    top_left = owner.mapTo(panel, rect.topLeft())
+    scale_x = damaged.width / panel.width()
+    scale_y = damaged.height / panel.height()
+    damaged.paste(
+        "#1e1e1e",
         (
-            top_left.x(),
-            top_left.y(),
-            top_left.x() + tab_bar.width() - 1,
-            top_left.y() + tab_bar.height() - 1,
+            round(top_left.x() * scale_x),
+            round(top_left.y() * scale_y),
+            round((top_left.x() + rect.width()) * scale_x),
+            round((top_left.y() + rect.height()) * scale_y),
         ),
-        fill="#f0f0f0",
     )
-    assert panel.history_table is not None
-    viewport = panel.history_table.viewport()
-    assert viewport is not None
-    model = panel.history_table.model()
-    assert model is not None
-    for row in (4, 5):
-        for column in range(7):
-            index = model.index(row, column)
-            rect = panel.history_table.visualRect(index)
-            top_left = viewport.mapTo(panel, rect.topLeft())
-            draw.rectangle(
-                (
-                    top_left.x(),
-                    top_left.y(),
-                    top_left.x() + rect.width() - 1,
-                    top_left.y() + rect.height() - 1,
-                ),
-                fill="#1e1e1e",
-            )
     damaged.save(screenshot)
     second_screenshot = tmp_path / "training-history-many-rows-erased-2.png"
     damaged.save(second_screenshot)
 
     assert assert_consecutive_complete_frames(screenshot, second_screenshot) == 0.0
-    with pytest.raises(RuntimeError, match=r"Training History (chrome|cell)"):
+    with pytest.raises(RuntimeError, match=f"Training History {expected}"):
         _assert_training_history_reference_pixels(panel, screenshot)
 
 
-@pytest.mark.usefixtures("capture_application_theme")
-def test_app_polish_validator_requires_many_row_cell_pixel_evidence(
-    qtbot,
-    tmp_path,
-) -> None:
-    filename = "training-history-many-rows.png"
-    panel = _training_history_many_rows()
+def _history_evidence(qtbot, tmp_path, panel, filename):
     qtbot.addWidget(panel)
     panel.show()
     qtbot.wait(20)
-    frame_readiness = _capture(panel, tmp_path / filename)
+    frame = _capture(panel, tmp_path / filename)
     with Image.open(tmp_path / filename) as captured:
         assert captured.mode == "RGB"
         assert "dpi" not in captured.info
     identity = collect_source_identity()
-    generated_at = datetime.now(UTC)
+    now = datetime.now(UTC)
     payload = build_app_polish_evidence(
         tmp_path,
         expected_surfaces=[filename],
         selected_surfaces=[filename],
         surface_contracts={
-            filename: _surface_contract(
-                filename,
-                panel,
-                frame_readiness=frame_readiness,
-            )
+            filename: _surface_contract(filename, panel, frame_readiness=frame)
         },
-        generated_at=generated_at,
+        generated_at=now,
         source_identity=identity,
         qt_platform="offscreen",
     )
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=generated_at,
-        expected_surfaces=(filename,),
-    )
-    assert ok is True, reason
 
-    contract = payload["surface_contracts"][filename]
+    def validate():
+        return _validate_test_evidence(
+            payload, tmp_path, identity, now=now, expected_surfaces=(filename,)
+        )
+
+    ok, reason = validate()
+    assert ok, reason
+    return payload["surface_contracts"][filename], validate
+
+
+def _remove_matching_regions(contract, remove):
+    frame = contract["frame_readiness"]
+    frame.update(
+        frame_readiness_payload(
+            changed_pixel_ratio=frame["max_changed_pixel_ratio"],
+            required_regions=[
+                name for name in frame["required_regions"] if not remove(name)
+            ],
+            reference_matches=[
+                item
+                for item in frame["reference_regions"]
+                if not remove(item["surface_name"])
+            ],
+        )
+    )
+
+
+@pytest.mark.usefixtures("capture_application_theme")
+def test_app_polish_validator_requires_many_row_cell_pixel_evidence(qtbot, tmp_path):
+    contract, validate = _history_evidence(
+        qtbot, tmp_path, _training_history_many_rows(), "training-history-many-rows.png"
+    )
     for field, invalid, expected in (
         ("row_count", 9.9, "row count"),
         ("visible_row_capacity", 1.5, "capacity"),
@@ -766,109 +759,34 @@ def test_app_polish_validator_requires_many_row_cell_pixel_evidence(
     ):
         original = contract[field]
         contract[field] = invalid
-        ok, reason = _validate_test_evidence(
-            payload, tmp_path, identity, now=generated_at, expected_surfaces=(filename,)
-        )
+        ok, reason = validate()
         assert not ok and expected in reason
         contract[field] = original
 
-    frame = contract["frame_readiness"]
-    removed_prefixes = (
-        "Training History cell row 1:",
-        "Training History cell row 2:",
+    _remove_matching_regions(
+        contract,
+        lambda name: name.startswith(
+            ("Training History cell row 1:", "Training History cell row 2:")
+        ),
     )
-    frame["required_regions"] = [
-        name
-        for name in frame["required_regions"]
-        if not name.startswith(removed_prefixes)
-    ]
-    frame["reference_regions"] = [
-        region
-        for region in frame["reference_regions"]
-        if not region["surface_name"].startswith(removed_prefixes)
-    ]
-    frame["reference_comparison_count"] = len(frame["reference_regions"])
-    frame["minimum_reference_edge_recall"] = round(
-        min(region["edge_recall"] for region in frame["reference_regions"]),
-        6,
-    )
-    frame["maximum_reference_changed_pixel_ratio"] = round(
-        max(region["changed_pixel_ratio"] for region in frame["reference_regions"]),
-        6,
-    )
-
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=generated_at,
-        expected_surfaces=(filename,),
-    )
-    assert ok is False
+    ok, reason = validate()
+    assert not ok
     assert "cell evidence is incomplete" in reason
 
 
 @pytest.mark.usefixtures("capture_application_theme")
 def test_app_polish_validator_accepts_cells_hidden_by_horizontal_scroll(
-    qtbot,
-    tmp_path,
-) -> None:
-    filename = "training-history-few-rows.png"
-    panel = _training_history_few_rows()
-    qtbot.addWidget(panel)
-    panel.show()
-    qtbot.wait(20)
-    frame_readiness = _capture(panel, tmp_path / filename)
-    identity = collect_source_identity()
-    generated_at = datetime.now(UTC)
-    payload = build_app_polish_evidence(
-        tmp_path,
-        expected_surfaces=[filename],
-        selected_surfaces=[filename],
-        surface_contracts={
-            filename: _surface_contract(
-                filename,
-                panel,
-                frame_readiness=frame_readiness,
-            )
-        },
-        generated_at=generated_at,
-        source_identity=identity,
-        qt_platform="offscreen",
+    qtbot, tmp_path
+):
+    contract, validate = _history_evidence(
+        qtbot, tmp_path, _training_history_few_rows(), "training-history-few-rows.png"
     )
-    contract = payload["surface_contracts"][filename]
     contract["horizontal_scroll_maximum"] = 120
     contract["horizontal_scroll_visible"] = True
     contract["all_columns_visible_without_scroll"] = False
-    frame = contract["frame_readiness"]
-    hidden_suffix = ": Test Acc"
-    frame["required_regions"] = [
-        name for name in frame["required_regions"] if not name.endswith(hidden_suffix)
-    ]
-    frame["reference_regions"] = [
-        region
-        for region in frame["reference_regions"]
-        if not region["surface_name"].endswith(hidden_suffix)
-    ]
-    frame["reference_comparison_count"] = len(frame["reference_regions"])
-    frame["minimum_reference_edge_recall"] = round(
-        min(region["edge_recall"] for region in frame["reference_regions"]),
-        6,
-    )
-    frame["maximum_reference_changed_pixel_ratio"] = round(
-        max(region["changed_pixel_ratio"] for region in frame["reference_regions"]),
-        6,
-    )
-
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=generated_at,
-        expected_surfaces=(filename,),
-    )
-
-    assert ok is True, reason
+    _remove_matching_regions(contract, lambda name: name.endswith(": Test Acc"))
+    ok, reason = validate()
+    assert ok, reason
 
 
 @pytest.mark.usefixtures("capture_application_theme")

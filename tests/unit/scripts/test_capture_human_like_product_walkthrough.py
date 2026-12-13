@@ -2800,6 +2800,28 @@ def test_region_content_gate_rejects_ninety_nine_percent_blank_two_line_frame(
         )
 
 
+@pytest.mark.parametrize("bounds", [(0, 0, 24, 24), (-10, -10, 36, 36)])
+@pytest.mark.parametrize("contrast", [17, 18, -18])
+def test_diagonal_glyphs_remain_distinct_at_foreground_threshold(
+    tmp_path, contrast, bounds
+):
+    path = tmp_path / "touching.png"
+    image = Image.new("L", (24, 24), 128)
+    draw = ImageDraw.Draw(image)
+    for offset in (2, 4, 6):
+        draw.rectangle((offset, offset, offset + 1, offset + 1), fill=128 + contrast)
+    image.save(path)
+    expectation = (
+        pytest.raises(RuntimeError, match="foreground coverage")
+        if contrast == 17
+        else nullcontext()
+    )
+    with expectation:
+        walkthrough_module._assert_region_foreground_content(
+            path, bounds, surface_name="Glyphs"
+        )
+
+
 def test_assistant_stage_copy_review_rejects_retired_stage_specific_copy() -> None:
     review = build_assistant_stage_copy_review(
         [
@@ -3662,97 +3684,47 @@ def test_build_ui_quality_review_does_not_treat_zero_phases_as_coverage() -> Non
     assert review["automated_checks_passed"] is False
 
 
-def test_build_ui_quality_review_flags_overflowing_table_geometry() -> None:
-    phases = [
-        {
-            "phase": "data_interpretation_preview",
-            "screenshot": "",
-            "visible_text": ["Interpretation Preview"],
-            "button_state": [],
-            "workflow_state": {},
-            "notes": {
-                "ui_geometry": {
-                    "metadata": {
-                        "header_length": 1200,
-                        "viewport_width": 900,
-                        "horizontal_scrollbar_max": 40,
-                        "headers": ["File", "Subject", "Session"],
-                    }
-                }
-            },
-        }
-    ]
+@pytest.mark.parametrize(
+    ("table", "damage", "failed_check"),
+    [
+        (
+            "metadata",
+            {"header_length": 1200, "horizontal_scrollbar_max": 40},
+            "fits_panel",
+        ),
+        (
+            "dataset_table",
+            {"right_boundary_x": 1120, "right_gap_to_boundary": 220},
+            "fills_content_boundary",
+        ),
+        ("metadata", {"partial_visible_rows": [5]}, "shows_only_complete_rows"),
+    ],
+)
+def test_table_geometry_rejects_each_damaged_measurement(table, damage, failed_check):
+    observed = {
+        "header_length": 900,
+        "viewport_width": 900,
+        "horizontal_scrollbar_max": 0,
+        "partial_visible_rows": [],
+        "table_right_x": 900,
+        "right_boundary_x": 900,
+        "right_gap_to_boundary": 0,
+    }
+    phase = {"phase": "dataset_loaded", "notes": {"ui_geometry": {table: observed}}}
 
-    review = build_ui_quality_review(phases, screenshots={}, frame_readiness={})
+    def review():
+        return build_ui_quality_review([phase], screenshots={}, frame_readiness={})[
+            "table_geometry_review"
+        ]
 
-    assert review["automated_checks_passed"] is False
-    assert review["table_geometry_review"]["passed"] is False
-    assert review["table_geometry_review"]["findings"][0]["phase"] == (
-        "data_interpretation_preview"
-    )
-
-
-def test_build_ui_quality_review_flags_table_gap_to_sidebar() -> None:
-    phases = [
-        {
-            "phase": "dataset_loaded",
-            "screenshot": "",
-            "visible_text": ["Dataset"],
-            "button_state": [],
-            "workflow_state": {},
-            "notes": {
-                "ui_geometry": {
-                    "dataset_table": {
-                        "header_length": 640,
-                        "viewport_width": 640,
-                        "horizontal_scrollbar_max": 0,
-                        "right_gap_to_boundary": 220,
-                        "headers": ["File", "Subject", "Events"],
-                    }
-                }
-            },
-        }
-    ]
-
-    review = build_ui_quality_review(phases, screenshots={}, frame_readiness={})
-
-    assert review["automated_checks_passed"] is False
-    finding = review["table_geometry_review"]["findings"][0]
-    assert finding["phase"] == "dataset_loaded"
-    assert finding["right_gap_to_boundary"] == 220
-    assert finding["fills_content_boundary"] is False
-
-
-def test_build_ui_quality_review_flags_clipped_table_rows() -> None:
-    phases = [
-        {
-            "phase": "data_interpretation_preview",
-            "screenshot": "",
-            "visible_text": ["Interpretation Preview"],
-            "button_state": [],
-            "workflow_state": {},
-            "notes": {
-                "ui_geometry": {
-                    "metadata": {
-                        "header_length": 900,
-                        "viewport_width": 900,
-                        "horizontal_scrollbar_max": 0,
-                        "vertical_scrollbar_max": 4,
-                        "partial_visible_rows": [5],
-                        "headers": ["File", "Subject", "Session"],
-                    }
-                }
-            },
-        }
-    ]
-
-    review = build_ui_quality_review(phases, screenshots={}, frame_readiness={})
-
-    assert review["automated_checks_passed"] is False
-    finding = review["table_geometry_review"]["findings"][0]
-    assert finding["phase"] == "data_interpretation_preview"
-    assert finding["partial_visible_rows"] == [5]
-    assert finding["shows_only_complete_rows"] is False
+    assert review()["passed"]
+    observed.update(damage)
+    result = review()
+    assert not result["passed"]
+    (finding,) = result["findings"]
+    assert finding["phase"] == phase["phase"]
+    assert finding[failed_check] is False
+    assert damage.items() <= finding.items()
 
 
 @pytest.mark.parametrize(

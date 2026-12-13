@@ -10,6 +10,7 @@ import sys
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -722,28 +723,6 @@ def _metrics_table() -> QWidget:
     return table
 
 
-def _training_history_few_rows() -> TrainingPanel:
-    panel = _training_history_panel()
-    panel.history_table.update_history(
-        _training_history_rows(2, running=False),
-    )
-    panel.sidebar.btn_start.setEnabled(True)
-    panel.sidebar.btn_stop.setEnabled(False)
-    _fit_training_history_capture(panel)
-    return panel
-
-
-def _training_history_many_rows() -> TrainingPanel:
-    panel = _training_history_panel()
-    panel.history_table.update_history(
-        _training_history_rows(9, running=True),
-    )
-    panel.sidebar.btn_start.setEnabled(False)
-    panel.sidebar.btn_stop.setEnabled(True)
-    _fit_training_history_capture(panel)
-    return panel
-
-
 def _fit_training_history_capture(panel: TrainingPanel) -> None:
     """Give the evidence viewport enough width to expose every table column."""
     panel.ensurePolished()
@@ -759,7 +738,7 @@ def _fit_training_history_capture(panel: TrainingPanel) -> None:
         panel.resize(QSize(panel.width() + missing_width + 24, panel.height()))
 
 
-def _training_history_panel() -> TrainingPanel:
+def _training_history_panel(count: int, *, running: bool) -> TrainingPanel:
     context = SimpleNamespace(study=Study())
     runtime = application_ui_runtime(context)
     transient_port = training_transient_ui_port(context)
@@ -796,7 +775,15 @@ def _training_history_panel() -> TrainingPanel:
         preprocessed_data_list=[dataset_row],
     )
     panel.resize(QSize(1280, 760))
+    panel.history_table.update_history(_training_history_rows(count, running=running))
+    panel.sidebar.btn_start.setEnabled(not running)
+    panel.sidebar.btn_stop.setEnabled(running)
+    _fit_training_history_capture(panel)
     return panel
+
+
+_training_history_few_rows = partial(_training_history_panel, 2, running=False)
+_training_history_many_rows = partial(_training_history_panel, 9, running=True)
 
 
 def _training_history_rows(
@@ -937,47 +924,33 @@ def _assert_surface_pixels(
     with Image.open(screenshot) as captured:
         scale_x = captured.width / max(widget.width(), 1)
         scale_y = captured.height / max(widget.height(), 1)
-    matches: list[dict[str, object]] = []
-    for surface_name, control in required.items():
-        if not control.isVisibleTo(widget):
-            raise RuntimeError(f"{surface_name} is hidden in {screenshot.name}.")
-        top_left = control.mapTo(widget, QPoint(0, 0))
-        bounds = qt_control_bounds(top_left, control, scale_x, scale_y)
-        assert_region_has_no_unpainted_block(
-            screenshot,
-            bounds,
-            surface_name=surface_name,
-        )
-        # The isolated editor grab omits the parent-composited fill; its edges and
-        # detail tiles still prove that the full-frame control was painted in place.
-        transparent_composer_input = bool(
-            isinstance(widget, ChatPanel) and control is widget.input_field
-        )
-        matches.append(
-            assert_region_matches_reference(
-                screenshot,
-                bounds,
-                qt_reference_image(control.grab()),
-                surface_name=surface_name,
-                minimum_edge_recall=(
-                    0.70
-                    if isinstance(control, (QLabel, QAbstractButton, QComboBox))
-                    else 0.42
-                ),
-                maximum_changed_pixel_ratio=(
-                    1.0
-                    if transparent_composer_input
-                    or isinstance(control, (QLabel, QAbstractButton, QComboBox))
-                    else 0.55
-                ),
-                content_inset=(
-                    1
-                    if transparent_composer_input
-                    or isinstance(control, (QLabel, QAbstractButton, QComboBox))
-                    else 3
-                ),
+        matches = []
+        for surface_name, control in required.items():
+            if not control.isVisibleTo(widget):
+                raise RuntimeError(f"{surface_name} is hidden in {screenshot.name}.")
+            top_left = control.mapTo(widget, QPoint(0, 0))
+            bounds = qt_control_bounds(top_left, control, scale_x, scale_y)
+            assert_region_has_no_unpainted_block(
+                captured, bounds, surface_name=surface_name
             )
-        )
+            is_text = isinstance(control, (QLabel, QAbstractButton, QComboBox))
+            # The isolated editor grab omits the parent-composited fill.
+            transparent_input = (
+                isinstance(widget, ChatPanel) and control is widget.input_field
+            )
+            matches.append(
+                assert_region_matches_reference(
+                    captured,
+                    bounds,
+                    qt_reference_image(control.grab()),
+                    surface_name=surface_name,
+                    minimum_edge_recall=0.70 if is_text else 0.42,
+                    maximum_changed_pixel_ratio=1.0
+                    if is_text or transparent_input
+                    else 0.55,
+                    content_inset=1 if is_text or transparent_input else 3,
+                )
+            )
     if isinstance(widget, TrainingPanel):
         training_matches = _assert_training_history_reference_pixels(
             widget,
@@ -1140,37 +1113,39 @@ def _assert_training_history_reference_pixels(
     with Image.open(screenshot) as captured:
         scale_x = captured.width / max(panel.width(), 1)
         scale_y = captured.height / max(panel.height(), 1)
-    fractional_scale = any(
-        abs(scale - round(scale)) > 0.01 for scale in (scale_x, scale_y)
-    )
-    minimum_edge_recall = 0.50 if fractional_scale else 0.55
-    matches: list[dict[str, object]] = []
-    for surface_name, logical_bounds, reference in _training_history_reference_regions(
-        panel
-    ):
-        left, top, right, bottom = logical_bounds
-        bounds = (
-            round(left * scale_x),
-            round(top * scale_y),
-            round(right * scale_x),
-            round(bottom * scale_y),
+        fractional_scale = any(
+            abs(scale - round(scale)) > 0.01 for scale in (scale_x, scale_y)
         )
-        assert_region_has_no_unpainted_block(
-            screenshot,
-            bounds,
-            surface_name=surface_name,
-        )
-        matches.append(
-            assert_region_matches_reference(
-                screenshot,
-                bounds,
-                reference,
-                surface_name=surface_name,
-                minimum_edge_recall=minimum_edge_recall,
-                maximum_changed_pixel_ratio=0.70,
-                content_inset=1,
+        minimum_edge_recall = 0.50 if fractional_scale else 0.55
+        matches: list[dict[str, object]] = []
+        for (
+            surface_name,
+            logical_bounds,
+            reference,
+        ) in _training_history_reference_regions(panel):
+            left, top, right, bottom = logical_bounds
+            bounds = (
+                round(left * scale_x),
+                round(top * scale_y),
+                round(right * scale_x),
+                round(bottom * scale_y),
             )
-        )
+            assert_region_has_no_unpainted_block(
+                captured,
+                bounds,
+                surface_name=surface_name,
+            )
+            matches.append(
+                assert_region_matches_reference(
+                    captured,
+                    bounds,
+                    reference,
+                    surface_name=surface_name,
+                    minimum_edge_recall=minimum_edge_recall,
+                    maximum_changed_pixel_ratio=0.70,
+                    content_inset=1,
+                )
+            )
     return matches
 
 
@@ -1178,84 +1153,59 @@ def _training_history_reference_regions(
     panel: TrainingPanel,
 ) -> list[tuple[str, tuple[int, int, int, int], Image.Image]]:
     references: list[tuple[str, tuple[int, int, int, int], Image.Image]] = []
-    for group in (panel.plots_group,):
-        width = min(
-            group.width(),
-            group.fontMetrics().horizontalAdvance(group.title()) + 24,
-        )
-        height = min(group.height(), group.fontMetrics().height() + 8)
-        top_left = group.mapTo(panel, QPoint(0, 0))
-        rendered = qt_reference_image(group.grab())
+
+    def chrome(name: str, owner: QWidget, rendered: Image.Image, rect: QRect) -> None:
+        origin = owner.mapTo(panel, rect.topLeft())
         references.append(
             (
-                f"Training History chrome title: {group.title()}",
+                f"Training History chrome {name}",
                 (
-                    top_left.x(),
-                    top_left.y(),
-                    top_left.x() + width,
-                    top_left.y() + height,
+                    origin.x(),
+                    origin.y(),
+                    origin.x() + rect.width(),
+                    origin.y() + rect.height(),
                 ),
-                _crop_logical_reference(rendered, group, (0, 0, width, height)),
+                _crop_logical_reference(
+                    rendered,
+                    owner,
+                    (rect.x(), rect.y(), rect.right() + 1, rect.bottom() + 1),
+                ),
             )
         )
 
-    history_title = panel.history_title
-    history_title_text = history_title.text()
-    width = min(
-        history_title.width(),
-        history_title.fontMetrics().horizontalAdvance(history_title_text) + 8,
+    plots = panel.plots_group
+    plots_size = QSize(
+        min(plots.width(), plots.fontMetrics().horizontalAdvance(plots.title()) + 24),
+        min(plots.height(), plots.fontMetrics().height() + 8),
     )
-    height = history_title.height()
-    top_left = history_title.mapTo(panel, QPoint(0, 0))
-    title_in_section = history_title.mapTo(panel.history_group, QPoint(0, 0))
-    rendered = qt_reference_image(panel.history_group.grab())
-    references.append(
-        (
-            f"Training History chrome title: {history_title_text}",
-            (
-                top_left.x(),
-                top_left.y(),
-                top_left.x() + width,
-                top_left.y() + height,
-            ),
-            _crop_logical_reference(
-                rendered,
-                panel.history_group,
-                (
-                    title_in_section.x(),
-                    title_in_section.y(),
-                    title_in_section.x() + width,
-                    title_in_section.y() + height,
-                ),
-            ),
-        )
+    chrome(
+        f"title: {plots.title()}",
+        plots,
+        qt_reference_image(plots.grab()),
+        QRect(QPoint(), plots_size),
+    )
+
+    title = panel.history_title
+    section = panel.history_group
+    title_size = QSize(
+        min(title.width(), title.fontMetrics().horizontalAdvance(title.text()) + 8),
+        title.height(),
+    )
+    chrome(
+        f"title: {title.text()}",
+        section,
+        qt_reference_image(section.grab()),
+        QRect(title.mapTo(section, QPoint()), title_size),
     )
 
     tab_bar = _require_qt_value(panel.tabs.tabBar(), "Training History tab bar")
     rendered_tabs = qt_reference_image(tab_bar.grab())
     for index in range(tab_bar.count()):
-        rect = tab_bar.tabRect(index)
-        top_left = tab_bar.mapTo(panel, rect.topLeft())
-        references.append(
-            (
-                f"Training History chrome tab: {tab_bar.tabText(index)}",
-                (
-                    top_left.x(),
-                    top_left.y(),
-                    top_left.x() + rect.width(),
-                    top_left.y() + rect.height(),
-                ),
-                _crop_logical_reference(
-                    rendered_tabs,
-                    tab_bar,
-                    (
-                        rect.x(),
-                        rect.y(),
-                        rect.x() + rect.width(),
-                        rect.y() + rect.height(),
-                    ),
-                ),
-            )
+        chrome(
+            f"tab: {tab_bar.tabText(index)}",
+            tab_bar,
+            rendered_tabs,
+            tab_bar.tabRect(index),
         )
 
     table = panel.history_table

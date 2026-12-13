@@ -568,16 +568,13 @@ def _capture_render_tab(
         screenshot_path,
         canvas_geometry=evidence["canvas_geometry"],
     )
-    screenshot_sha256 = ""
-    if capture_code == 0:
-        screenshot_path, screenshot_sha256 = _content_addressed_screenshot_path(
-            screenshot_path
-        )
+    screenshot_path, screenshot_sha256 = _content_addressed_screenshot_path(
+        screenshot_path, capture_code
+    )
     screenshot_region = _screenshot_region_evidence(
         screenshot_path,
         evidence["canvas_geometry"],
         window_size=evidence["window_size"],
-        require_chromatic_content=True,
     )
     render = {
         **evidence,
@@ -873,17 +870,14 @@ def _capture_blocked_tab(
         screenshot_path,
         capture_method="qt_widget_grab",
     )
-    screenshot_sha256 = ""
-    if capture_code == 0:
-        screenshot_path, screenshot_sha256 = _content_addressed_screenshot_path(
-            screenshot_path
-        )
+    screenshot_path, screenshot_sha256 = _content_addressed_screenshot_path(
+        screenshot_path, capture_code
+    )
     window_size = {"width": int(window.width()), "height": int(window.height())}
     screenshot_region = _screenshot_region_evidence(
         screenshot_path,
         message_geometry,
         window_size=window_size,
-        require_chromatic_content=True,
         allow_sparse_foreground=True,
     )
     ok = (
@@ -982,17 +976,14 @@ def _capture_interactive_tab(
             screenshot_path,
             capture_method=capture_method,
         )
-    screenshot_sha256 = ""
-    if capture_code == 0:
-        screenshot_path, screenshot_sha256 = _content_addressed_screenshot_path(
-            screenshot_path
-        )
+    screenshot_path, screenshot_sha256 = _content_addressed_screenshot_path(
+        screenshot_path, capture_code
+    )
     window_size = {"width": int(window.width()), "height": int(window.height())}
     screenshot_region = _screenshot_region_evidence(
         screenshot_path,
         plotter_geometry,
         window_size=window_size,
-        require_chromatic_content=True,
     )
     orientation_bindings = _capture_orientation_bindings(
         app, panel, widget, window, tab_index=tab_index
@@ -1408,24 +1399,15 @@ def _control_layout_evidence(panel: Any) -> dict[str, Any]:
         for right_name in names[left_index + 1 :]:
             if _rects_intersect(rects[left_name], rects[right_name]):
                 overlaps.append(f"{left_name}/{right_name}")
-    label_rects = _control_label_rects(panel)
-    pair_gaps, distant_pairs = _control_label_pair_gaps(
-        rects,
-        label_rects,
-        {
-            "plan": "Fold:",
-            "run": "Run:",
-            "method": "Method:",
-        },
-    )
+    labels = {"plan": "Fold:", "run": "Run:", "method": "Method:"}
+    label_rects = {
+        label.text().strip(): _global_widget_rect(label)
+        for label in panel.findChildren(QLabel)
+        if label.text().strip() in labels.values() and label.isVisible()
+    }
+    pair_gaps, distant_pairs = _control_label_pair_gaps(rects, label_rects, labels)
     missing_labels = [
-        f"{name}_label"
-        for name, label_text in {
-            "plan": "Fold:",
-            "run": "Run:",
-            "method": "Method:",
-        }.items()
-        if label_text not in label_rects
+        f"{name}_label" for name, text in labels.items() if text not in label_rects
     ]
     return {
         "ok": not hidden and not overlaps and not distant_pairs and not missing_labels,
@@ -1504,15 +1486,6 @@ def _rects_intersect(left: dict[str, int], right: dict[str, int]) -> bool:
         or left["y"] + left["height"] <= right["y"]
         or right["y"] + right["height"] <= left["y"]
     )
-
-
-def _control_label_rects(panel: Any) -> dict[str, dict[str, int]]:
-    labels = {}
-    for label in panel.findChildren(QLabel):
-        text = label.text().strip()
-        if text in {"Fold:", "Run:", "Method:"} and label.isVisible():
-            labels[text] = _global_widget_rect(label)
-    return labels
 
 
 def _control_label_pair_gaps(
@@ -1672,18 +1645,12 @@ def validate_visualization_render_payload(
     if expected_outcome == "blocked":
         if payload.get("interactive_renders"):
             return False, "Interactive 3D evidence was recorded in a blocked runtime."
-        ok, reason = _validate_blocked_3d_evidence(payload)
-        if not ok:
-            return False, reason
-    elif expected_outcome == "rendered":
+        return _validate_blocked_3d_evidence(payload)
+    if expected_outcome == "rendered":
         if payload.get("blocked_renders"):
             return False, "3D was treated as blocked in an interactive runtime."
-        ok, reason = _validate_interactive_3d_evidence(payload)
-        if not ok:
-            return False, reason
-    else:
-        return False, "3D runtime contract is missing or invalid."
-    return True, ""
+        return _validate_interactive_3d_evidence(payload)
+    return False, "3D runtime contract is missing or invalid."
 
 
 def _validate_exact_source_capture(payload: dict[str, Any]) -> tuple[bool, str]:
@@ -1887,9 +1854,12 @@ def _read_screenshot(path: Path, label: str) -> tuple[Image.Image | None, bytes,
     return image, content, ""
 
 
-def _validate_screenshot(path: Path, label: str) -> tuple[bool, str]:
-    image, _, reason = _read_screenshot(path, label)
-    return image is not None, reason
+def _screenshot_failure(path: Path) -> int:
+    image, _, reason = _read_screenshot(path, path.name)
+    if image is None:
+        print(reason, file=sys.stderr)
+        return 2
+    return 0
 
 
 def _verified_screenshot_digest(
@@ -1923,7 +1893,6 @@ def _verified_screenshot_digest(
             image,
             logical_rect,
             window_size=window_size,
-            require_chromatic_content=True,
             allow_sparse_foreground=geometry_key == "message_geometry",
         )
     except (KeyError, OverflowError, TypeError, ValueError):
@@ -1949,18 +1918,7 @@ def _capture_fully_rendered_window(
     QApplication.sendPostedEvents()
     QApplication.processEvents()
 
-    if capture_method in {"screen_grab", "xcb_screen_grab"}:
-        screen = window.screen() or QApplication.primaryScreen()
-        if screen is None:
-            print(
-                "No Qt screen is available for native-window capture.", file=sys.stderr
-            )
-            return 3
-        window.raise_()
-        window.activateWindow()
-        QApplication.processEvents()
-        pixmap = screen.grabWindow(window.winId())
-    elif capture_method == "qt_widget_grab":
+    if capture_method == "qt_widget_grab":
         pixmap = window.grab()
     else:
         ratio = max(float(window.devicePixelRatioF()), 1.0)
@@ -1977,15 +1935,14 @@ def _capture_fully_rendered_window(
         print("Failed to save the rendered main window pixmap.", file=sys.stderr)
         return 4
     try:
-        _normalize_png_artifact(output_path)
+        with Image.open(output_path) as source:
+            normalized = source.convert("RGB")
+        _write_rgb_png(normalized, output_path)
     except Exception as exc:
         print(f"Failed to normalize screenshot PNG: {exc}", file=sys.stderr)
         return 5
-    if validate_complete:
-        screenshot_ok, reason = _validate_screenshot(output_path, output_path.name)
-        if not screenshot_ok:
-            print(reason, file=sys.stderr)
-            return 2
+    if validate_complete and (failure := _screenshot_failure(output_path)):
+        return failure
     print(f"Saved screenshot to {output_path}")
     return 0
 
@@ -2087,16 +2044,10 @@ def _capture_matplotlib_window(
             region_geometry=canvas_geometry,
             window_size={"width": int(window.width()), "height": int(window.height())},
         )
-        _normalize_png_artifact(output_path)
     except Exception as exc:
         print(f"Failed to compose the Matplotlib framebuffer: {exc}", file=sys.stderr)
         return 3
-    if validate_complete:
-        screenshot_ok, reason = _validate_screenshot(output_path, output_path.name)
-        if not screenshot_ok:
-            print(reason, file=sys.stderr)
-            return 2
-    return 0
+    return _screenshot_failure(output_path) if validate_complete else 0
 
 
 def _capture_shell_without_canvas(
@@ -2208,15 +2159,10 @@ def _capture_interactive_3d_window(
             region_geometry=plotter_geometry,
             window_size={"width": int(window.width()), "height": int(window.height())},
         )
-        _normalize_png_artifact(output_path)
     except Exception as exc:
         print(f"Failed to capture the VTK framebuffer: {exc}", file=sys.stderr)
         return 3
-    screenshot_ok, reason = _validate_screenshot(output_path, output_path.name)
-    if not screenshot_ok:
-        print(reason, file=sys.stderr)
-        return 2
-    return 0
+    return _screenshot_failure(output_path)
 
 
 def _compose_native_framebuffer(
@@ -2256,40 +2202,22 @@ def _compose_native_framebuffer(
     vtk_image = Image.fromarray(array).convert("RGB")
     vtk_image = vtk_image.resize((width, height), Image.Resampling.LANCZOS)
     window_image.paste(vtk_image, (left, top))
-    window_image.save(output_path, format="PNG", optimize=False, compress_level=6)
+    # Both Matplotlib and VTK composites are already opaque RGB.
+    _write_rgb_png(window_image, output_path)
 
 
-def _normalize_png_artifact(path: Path) -> dict[str, Any]:
-    """Re-encode Qt PNG output as a portable opaque RGB artifact.
-
-    A full RGB re-encode removes encoder-specific ambiguity. The capture then
-    receives a content-addressed filename so artifact viewers cannot serve an
-    older frame from a path-only cache after a rerun.
-    """
-    from PIL import Image
-
+def _write_rgb_png(image: Image.Image, path: Path) -> None:
     temporary_path = path.with_name(f".{path.stem}.normalized.png")
-    with Image.open(path) as source:
-        source.load()
-        normalized = source.convert("RGB")
-        width, height = normalized.size
-        normalized.save(
-            temporary_path,
-            format="PNG",
-            optimize=False,
-            compress_level=6,
-        )
+    image.save(temporary_path, format="PNG", optimize=False, compress_level=6)
     temporary_path.replace(path)
-    return {
-        "format": "PNG",
-        "mode": "RGB",
-        "width": int(width),
-        "height": int(height),
-    }
 
 
-def _content_addressed_screenshot_path(path: Path) -> tuple[Path, str]:
-    """Rename a screenshot with a digest so changed evidence gets a new URL."""
+def _content_addressed_screenshot_path(
+    path: Path, capture_code: int
+) -> tuple[Path, str]:
+    """Only successful captures receive content-addressed filenames."""
+    if capture_code != 0:
+        return path, ""
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     destination = path.with_name(f"{path.stem}-{digest[:12]}{path.suffix}")
     path.replace(destination)
@@ -2319,7 +2247,6 @@ def _screenshot_region_evidence(
     logical_rect: dict[str, Any],
     *,
     window_size: dict[str, int],
-    require_chromatic_content: bool,
     allow_sparse_foreground: bool = False,
 ) -> dict[str, Any]:
     """Measure whether a widget's screenshot region contains visible content."""
@@ -2373,7 +2300,7 @@ def _screenshot_region_evidence(
         or (dominant_color_fraction >= 0.98 and not allow_sparse_foreground)
         or near_black_fraction >= 0.85
     )
-    missing_chromatic_content = require_chromatic_content and chromatic_fraction < 0.005
+    missing_chromatic_content = chromatic_fraction < 0.005
     unpainted_capture = sentinel_fraction > 0.001
     ok = not visually_empty and not missing_chromatic_content and not unpainted_capture
     if unpainted_capture:

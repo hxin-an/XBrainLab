@@ -16,7 +16,6 @@ from scripts.validation.run_stable_assistant_model_eval import (
     DEFAULT_PRECISION_CASES,
     GenerationTraceRecorder,
     ModelGenerationAttempt,
-    _build_recovery_case_messages,
     _capture_audit_request,
     _capture_integrity_report,
     _evaluation_generation_policy,
@@ -85,7 +84,7 @@ def test_product_rag_case_messages_use_assembler_tool_projection_and_context() -
     )
     builder = _ProductRAGCaseMessages(tool_catalog(), lifecycle)  # type: ignore[arg-type]
 
-    messages = builder.messages(case)
+    messages = builder.projection(case)[0]
     evidence = builder.evidence_for(case)
 
     assert lifecycle.requests == [
@@ -104,9 +103,9 @@ def test_product_rag_cache_reuses_only_the_same_case_turn_query() -> None:
     lifecycle = _ImmediateProductRAGLifecycle("")
     builder = _ProductRAGCaseMessages(tool_catalog(), lifecycle)  # type: ignore[arg-type]
 
-    builder.messages(case)
-    builder.messages(case)
-    builder.messages(follow_up)
+    builder.projection(case)
+    builder.projection(case)
+    builder.projection(follow_up)
 
     assert [(turn_id, query) for turn_id, query, _tools in lifecycle.requests] == [
         (1, case.user_input),
@@ -133,9 +132,9 @@ def test_product_rag_error_discards_context_but_healthy_empty_is_distinct() -> N
         _ImmediateProductRAGLifecycle(""),  # type: ignore[arg-type]
     )
 
-    failed_messages = failed.messages(case)
+    failed_messages = failed.projection(case)[0]
     failed_evidence = failed.evidence_for(case)
-    healthy_empty.messages(case)
+    healthy_empty.projection(case)
 
     assert failed_evidence.status == "degraded"
     assert failed_evidence.context_item_ids == ()
@@ -316,12 +315,8 @@ def test_target_case_loader_rejects_duplicate_normalized_inputs(tmp_path: Path) 
     cases_path = tmp_path / "duplicate-input.json"
     cases_path.write_text(json.dumps(payload), encoding="utf-8")
 
-    try:
+    with pytest.raises(ValueError, match="duplicates a normalized user input"):
         load_target_cases(cases_path)
-    except ValueError as exc:
-        assert "duplicates a normalized user input" in str(exc)
-    else:  # pragma: no cover - assertion branch documents the required rejection
-        raise AssertionError("Duplicate normalized inputs must be rejected.")
 
 
 def test_challenge_cases_extend_positive_matrix_to_exact_50_case_gate() -> None:
@@ -1253,10 +1248,10 @@ def test_format_recovery_keeps_production_state_and_runtime_context_boundary() -
         if item.case_id == "apply_bandpass_filter_01"
     )
 
-    messages = _build_recovery_case_messages(
+    messages = build_case_messages(
         case,
         registry,
-        ("Return one exact JSON decision envelope.",),
+        format_recovery=True,
     )
 
     assert [message["role"] for message in messages] == ["system", "user"]
@@ -1511,9 +1506,10 @@ def test_rag_disabled_prompt_equals_product_assembler_with_no_retrieved_context(
     registry = tool_catalog()
     for case in load_target_cases(DEFAULT_CASES):
         product = _ProductRAGCaseMessages(registry, _ImmediateProductRAGLifecycle(""))
-        assert build_case_messages(case, registry) == product.messages(case)
-        assert _build_recovery_case_messages(case, registry, ("Fix JSON.",)) == (
-            product.messages(case, recovery_messages=("Fix JSON.",))
+        assert build_case_messages(case, registry) == product.projection(case)[0]
+        assert (
+            build_case_messages(case, registry, format_recovery=True)
+            == (product.projection(case, format_recovery=True)[0])
         )
 
 

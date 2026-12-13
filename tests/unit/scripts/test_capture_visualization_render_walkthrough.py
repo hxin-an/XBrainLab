@@ -42,12 +42,11 @@ from scripts.validation.capture_visualization_render_walkthrough import (
     _control_label_pair_gaps,
     _explanation_context_from_panel,
     _matplotlib_layout_evidence,
-    _normalize_png_artifact,
     _prepare_tiny_trained_state,
     _provenance_context_matches,
+    _read_screenshot,
     _screenshot_region_evidence,
     _three_d_runtime_contract,
-    _validate_screenshot,
     _visible_label_text,
     _wait_for_3d_capture_terminal_state,
     _wait_for_saliency_render,
@@ -932,18 +931,16 @@ def _payload_with_screenshots(tmp_path):
     ):
         path = tmp_path / item["screenshot"]
         image = Image.new("RGB", (160, 120), (30, 30, 30))
-        for x in range(160):
-            image.putpixel((x, 4), (50 + index, 110, 165))
-            image.putpixel((x, 5), (50 + index, 110, 165))
+        image.paste((50 + index, 110, 165), (0, 4, 160, 6))
         for y in range(10, 110, 8):
-            for x in range(112, 154):
-                image.putpixel((x, y), (190, 198, 206))
+            image.paste((190, 198, 206), (112, y, 154, y + 1))
         pixels = {"x": 20, "y": 100, "width": 64, "height": 16}
         blocked = item["tab"] == "3D Plot"
-        for x in range(20, 84):
-            for y in range(100, 116):
-                if not blocked or y == 108:
-                    image.putpixel((x, y), (60 if blocked else 40 + x, 95, 155))
+        if blocked:
+            image.paste((60, 95, 155), (20, 108, 84, 109))
+        else:
+            for x in range(20, 84):
+                image.paste((40 + x, 95, 155), (x, 100, x + 1, 116))
         image.save(path)
         item["screenshot"] = str(path)
         item["screenshot_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -957,7 +954,6 @@ def _payload_with_screenshots(tmp_path):
             path,
             pixels,
             window_size=size,
-            require_chromatic_content=True,
             allow_sparse_foreground=blocked,
         )
     return payload
@@ -976,9 +972,7 @@ def _interactive_payload_with_screenshots(tmp_path):
     payload["blocked_renders"] = []
     screenshot = tmp_path / "3d-interactive.png"
     image = Image.new("RGB", (160, 120), (24, 28, 32))
-    for x in range(160):
-        image.putpixel((x, 4), (20, 112, 174))
-        image.putpixel((x, 5), (20, 112, 174))
+    image.paste((20, 112, 174), (0, 4, 160, 6))
     for y in range(16, 108):
         for x in range(18, 146):
             image.putpixel(
@@ -1023,7 +1017,6 @@ def _interactive_payload_with_screenshots(tmp_path):
                 screenshot,
                 pixels,
                 window_size={"width": 160, "height": 120},
-                require_chromatic_content=True,
             ),
             "capture_method": "vtk_framebuffer_composite",
         }
@@ -1547,7 +1540,7 @@ def test_interactive_capture_grabs_framebuffer_before_tab_transition(
     monkeypatch.setattr(
         capture_script,
         "_content_addressed_screenshot_path",
-        lambda path: (path, "a" * 64),
+        lambda path, code: (path, "a" * 64),
     )
     monkeypatch.setattr(
         capture_script,
@@ -1928,50 +1921,23 @@ def test_saved_render_rejects_corrupt_image_even_when_digest_matches(tmp_path):
     assert "could not read the PNG" in reason
 
 
-def test_validate_screenshot_rejects_partially_black_main_window_shell(tmp_path):
-    path = tmp_path / "partially-black.png"
+@pytest.mark.parametrize("shell", ["black", "uniform", "painted"])
+def test_screenshot_requires_the_whole_shell_to_repaint(tmp_path, shell):
+    path = tmp_path / "shell.png"
     image = Image.new("RGB", (800, 800), (30, 30, 30))
-    # Reproduce the offscreen tab-switch artifact: the full top shell and
-    # right sidebar were never repainted even though the plot itself rendered.
-    for x in range(800):
-        for y in range(60):
-            image.putpixel((x, y), (0, 0, 0))
-    for x in range(540, 800):
-        for y in range(60, 760):
-            image.putpixel((x, y), (0, 0, 0))
+    if shell == "black":
+        image.paste("black", (0, 0, 800, 60))
+        image.paste("black", (540, 60, 800, 760))
+    elif shell == "painted":
+        image.paste((15, 116, 176), (0, 18, 800, 20))
+        for y in range(80, 760, 20):
+            image.paste((184, 191, 199), (570, y, 760, y + 1))
     image.save(path)
-
-    ok, reason = _validate_screenshot(path, "Visualization screenshot")
-
-    assert ok is False
-    assert "main window shell" in reason
-
-
-def test_validate_screenshot_rejects_uniform_dark_theme_shell(tmp_path):
-    path = tmp_path / "complete-shell.png"
-    Image.new("RGB", (800, 800), (30, 30, 30)).save(path)
-
-    ok, reason = _validate_screenshot(path, "Visualization screenshot")
-
-    assert ok is False
-    assert "main window shell" in reason
-
-
-def test_validate_screenshot_accepts_painted_dark_theme_shell(tmp_path):
-    path = tmp_path / "painted-shell.png"
-    image = Image.new("RGB", (800, 800), (30, 30, 30))
-    for x in range(800):
-        image.putpixel((x, 18), (15, 116, 176))
-        image.putpixel((x, 19), (15, 116, 176))
-    for y in range(80, 760, 20):
-        for x in range(570, 760):
-            image.putpixel((x, y), (184, 191, 199))
-    image.save(path)
-
-    ok, reason = _validate_screenshot(path, "Visualization screenshot")
-
-    assert ok is True
-    assert reason == ""
+    observed, _, reason = _read_screenshot(path, "Visualization screenshot")
+    if shell == "painted":
+        assert observed is not None and reason == ""
+    else:
+        assert observed is None and "main window shell" in reason
 
 
 def test_screenshot_region_fractions_count_pixels_not_distinct_colors():
@@ -1983,7 +1949,6 @@ def test_screenshot_region_fractions_count_pixels_not_distinct_colors():
         image,
         {"ok": True, "x": 0, "y": 0, "width": 10, "height": 10},
         window_size={"width": 10, "height": 10},
-        require_chromatic_content=True,
     )
     assert evidence["near_black_fraction"] == 0.2
     assert evidence["sentinel_fraction"] == 0.3
@@ -2000,7 +1965,6 @@ def test_screenshot_region_evidence_rejects_flat_canvas(tmp_path):
         path,
         {"x": 40, "y": 30, "width": 300, "height": 220},
         window_size={"width": 400, "height": 300},
-        require_chromatic_content=True,
     )
 
     assert evidence["ok"] is False
@@ -2013,15 +1977,13 @@ def test_screenshot_region_evidence_accepts_rendered_canvas(tmp_path):
     image = Image.new("RGB", (400, 300), (45, 45, 45))
     for x in range(80, 320):
         color = (40 + (x % 180), 60 + (x % 120), 180 - (x % 100))
-        for y in range(70, 240):
-            image.putpixel((x, y), color)
+        image.paste(color, (x, 70, x + 1, 240))
     image.save(path)
 
     evidence = _screenshot_region_evidence(
         path,
         {"x": 40, "y": 30, "width": 300, "height": 220},
         window_size={"width": 400, "height": 300},
-        require_chromatic_content=True,
     )
 
     assert evidence["ok"] is True
@@ -2032,16 +1994,13 @@ def test_screenshot_region_evidence_accepts_rendered_canvas(tmp_path):
 def test_screenshot_region_evidence_accepts_sparse_blocked_message(tmp_path):
     path = tmp_path / "blocked-message.png"
     image = Image.new("RGB", (400, 300), (45, 45, 45))
-    for x in range(160, 240):
-        for y in range(145, 150):
-            image.putpixel((x, y), (255, 170, 0))
+    image.paste((255, 170, 0), (160, 145, 240, 150))
     image.save(path)
 
     evidence = _screenshot_region_evidence(
         path,
         {"x": 40, "y": 30, "width": 300, "height": 220},
         window_size={"width": 400, "height": 300},
-        require_chromatic_content=True,
         allow_sparse_foreground=True,
     )
 
@@ -2067,33 +2026,44 @@ def test_matplotlib_layout_evidence_detects_clipped_axis_label():
     assert fitted["clipped_axes"] == []
 
 
-def test_normalize_png_artifact_reencodes_as_opaque_rgb(tmp_path):
+def test_qt_window_capture_writes_opaque_rgb(qapp, tmp_path):
     path = tmp_path / "qt-capture.png"
-    Image.new("RGBA", (24, 16), (45, 45, 45, 127)).save(path)
-
-    evidence = _normalize_png_artifact(path)
-
+    pixmap = capture_script.QPixmap(24, 16)
+    pixmap.fill(capture_script.QColor(45, 45, 45, 127))
+    window = SimpleNamespace(
+        ensurePolished=lambda: None,
+        update=lambda: None,
+        repaint=lambda: None,
+        grab=lambda: pixmap,
+    )
+    assert not capture_script._capture_fully_rendered_window(
+        window, path, capture_method="qt_widget_grab", validate_complete=False
+    )
     with Image.open(path) as normalized:
         assert normalized.mode == "RGB"
         assert normalized.size == (24, 16)
-        assert normalized.getpixel((0, 0)) == (45, 45, 45)
-    assert evidence == {
-        "format": "PNG",
-        "mode": "RGB",
-        "width": 24,
-        "height": 16,
-    }
+        assert (
+            normalized.getpixel((0, 0))
+            == pixmap.toImage().pixelColor(0, 0).getRgb()[:3]
+        )
+
+
+def test_failed_capture_does_not_publish_an_older_screenshot(tmp_path):
+    path = tmp_path / "earlier.png"
+    path.write_bytes(b"previous frame")
+    assert _content_addressed_screenshot_path(path, 3) == (path, "")
+    assert path.read_bytes() == b"previous frame"
 
 
 def test_content_addressed_screenshot_path_changes_when_pixels_change(tmp_path):
     first = tmp_path / "visualization-render-spectrogram.png"
     Image.new("RGB", (8, 8), (45, 45, 45)).save(first)
 
-    first_path, first_digest = _content_addressed_screenshot_path(first)
+    first_path, first_digest = _content_addressed_screenshot_path(first, 0)
 
     second = tmp_path / "visualization-render-spectrogram.png"
     Image.new("RGB", (8, 8), (20, 80, 160)).save(second)
-    second_path, second_digest = _content_addressed_screenshot_path(second)
+    second_path, second_digest = _content_addressed_screenshot_path(second, 0)
 
     assert first_path.is_file()
     assert second_path.is_file()
