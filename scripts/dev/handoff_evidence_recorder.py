@@ -7,7 +7,6 @@ import json
 import os
 import shutil
 import subprocess
-import tempfile
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
@@ -15,6 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from scripts.dev import handoff_gate_spec as registry
+from scripts.dev.evidence_io import (
+    source_file_digests,
+    write_json_atomic,
+    write_text_atomic,
+)
 from scripts.dev.handoff_gate_spec import (
     DASHBOARD_LATEST_PATHS,
     MODEL_CACHE_DIR_TOKEN,
@@ -139,7 +143,7 @@ def record_handoff_command(
         logs = {}
         for stream, text in (("stdout", stdout), ("stderr", stderr)):
             path = _contained_output_path(output_root, _log_path(spec, stream))
-            _atomic_write_text(path, text)
+            write_text_atomic(path, text)
             logs[f"{stream}_log"] = _file_record(path, root=output_root)
             logs[f"{stream}_tail"] = text[-_LOG_TAIL_LENGTH:]
         if spec.stdout_artifact_path:
@@ -148,7 +152,7 @@ def record_handoff_command(
                 spec.stdout_artifact_path,
             )
             artifact_path.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_write_text(artifact_path, stdout)
+            write_text_atomic(artifact_path, stdout)
         _redact_registered_text_artifacts(
             output_root,
             spec=spec,
@@ -748,7 +752,7 @@ def _redact_registered_text_artifacts(
             ) from error
         redacted = _redact_sensitive_text(original, redactions)
         if redacted != original:
-            _atomic_write_text(path, redacted)
+            write_text_atomic(path, redacted)
 
 
 def _contained_output_path(root: Path, relative_path: str) -> Path:
@@ -888,11 +892,13 @@ def _file_record(
     path: Path, *, root: Path, content: bytes | None = None
 ) -> dict[str, Any]:
     if content is None:
-        content = path.read_bytes()
+        size, digest, _ = source_file_digests(path, "sha256")
+    else:
+        size, digest = len(content), hashlib.sha256(content).hexdigest()
     return {
         "relative_path": path.resolve().relative_to(root).as_posix(),
-        "sha256": hashlib.sha256(content).hexdigest(),
-        "byte_size": len(content),
+        "sha256": digest,
+        "byte_size": size,
     }
 
 
@@ -905,11 +911,13 @@ def _registered_artifact_record(
         raise HandoffEvidenceError("Registered artifact does not exist.")
     files = []
     for child in _registered_files(root, path):
-        content = child.read_bytes()
-        if redactions is not None and (
+        proof = child == path and relative == spec.pytest_attestation_path
+        inspect_text = redactions is not None and (
             child.suffix.casefold() in _TEXT_EVIDENCE_SUFFIXES
             or relative == spec.stdout_artifact_path
-        ):
+        )
+        content = child.read_bytes() if proof or inspect_text else None
+        if inspect_text and content is not None:
             try:
                 text = content.decode("utf-8")
             except UnicodeDecodeError as error:
@@ -922,8 +930,7 @@ def _registered_artifact_record(
                 )
         entry = _file_record(child, root=root, content=content)
         if child == path:
-            attestation = content if relative == spec.pytest_attestation_path else None
-            return {"kind": "file", **entry}, attestation
+            return {"kind": "file", **entry}, content if proof else None
         files.append(entry)
     if relative in (spec.stdout_artifact_path, spec.pytest_attestation_path):
         raise HandoffEvidenceError("Expected a registered file.")
@@ -1061,7 +1068,7 @@ def _dossier_before_gate(
     if retained_order != execution_order:
         # Invalidate superseded evidence before a command can fail or be interrupted.
         payload["generated_at"] = datetime.now(UTC).isoformat()
-        _atomic_write_json(dossier_path, payload)
+        write_json_atomic(dossier_path, payload, sync=True)
     return payload
 
 
@@ -1073,7 +1080,7 @@ def _append_dossier_records(
         payload["checks"][check_id] = record
         payload["execution_order"].append(check_id)
     payload["generated_at"] = datetime.now(UTC).isoformat()
-    _atomic_write_json(root / DOSSIER_NAME, payload)
+    write_json_atomic(root / DOSSIER_NAME, payload, sync=True)
 
 
 def withdraw_dashboard_latest(evidence_root: Path) -> None:
@@ -1086,34 +1093,6 @@ def withdraw_dashboard_latest(evidence_root: Path) -> None:
                 "Dashboard output directory must not be redirected."
             )
         (parent / path.name).unlink(missing_ok=True)
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    _atomic_write_text(path, encoded, newline=None)
-
-
-def _atomic_write_text(path: Path, encoded: str, *, newline: str | None = "") -> None:
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            newline=newline,
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            temporary = Path(handle.name)
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-        raise
 
 
 def _run_bounded_command(

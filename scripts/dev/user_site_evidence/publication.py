@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from scripts.dev.evidence_io import source_file_digests
 from scripts.validation.capture_artifacts import (
     SOURCE_IDENTITY_REQUIRED_FIELDS,
     publication_io_path,
@@ -24,10 +25,7 @@ from scripts.validation.moabb_ui_evidence.contract import (
     validate_capture_manifest,
 )
 from scripts.validation.moabb_user_journeys.evidence import has_training_curve
-from scripts.validation.moabb_user_journeys.storage import (
-    file_sha256,
-    source_file_digests,
-)
+from scripts.validation.moabb_user_journeys.storage import file_sha256
 
 CAPTURE_MANIFEST_NAME = "qt-capture-manifest.json"
 PUBLICATION_SCHEMA_VERSION = "1.0.0"

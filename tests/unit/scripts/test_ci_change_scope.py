@@ -92,6 +92,7 @@ def test_visual_inputs_individually_select_visual_regression() -> None:
         "XBrainLab/ui/main_window.py",
         "XBrainLab/resources/icons/settings.svg",
         "XBrainLab/config.py",
+        "scripts/dev/evidence_io.py",
         "scripts/validation/capture_artifacts.py",
         "scripts/validation/capture_manifest.py",
         "scripts/validation/capture_config.py",

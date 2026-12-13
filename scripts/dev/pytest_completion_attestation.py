@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+from scripts.dev.evidence_io import write_json_atomic
 
 SCHEMA_VERSION = 2
 REQUIRED_PYTEST_RUNNER_ID = "xbrainlab.required-pytest-gate"
@@ -49,22 +49,7 @@ def build_attestation(
 
 def write_attestation(path: Path, payload: Mapping[str, Any]) -> None:
     """Atomically publish evidence only after the runner has completed."""
-    target = path.expanduser().resolve()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    encoded = json.dumps(dict(payload), indent=2, sort_keys=True) + "\n"
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=target.parent,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        delete=False,
-    ) as handle:
-        temporary = Path(handle.name)
-        handle.write(encoded)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, target)
+    write_json_atomic(path.expanduser().resolve(), payload, sync=True)
 
 
 def validate_attestation(

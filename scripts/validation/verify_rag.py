@@ -7,7 +7,6 @@ import argparse
 import hashlib
 import json
 import logging
-import os
 import shutil
 import subprocess
 import sys
@@ -25,6 +24,7 @@ else:
 ROOT = Path(__file__).resolve().parents[2]
 assert_active_checkout_import(ROOT)
 
+from scripts.dev.evidence_io import write_json_atomic
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
 from XBrainLab.llm.agent.context_encoding import decode_untrusted_context
 from XBrainLab.llm.rag import RAGConfig, RAGRetriever
@@ -731,7 +731,7 @@ def main(argv: list[str] | None = None) -> int:
         logger.setLevel(original_level)
 
     if args.write_artifact:
-        _write_json(args.artifact_path, report)
+        write_json_atomic(args.artifact_path.expanduser().resolve(), report)
     if args.format == "json":
         sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
     else:
@@ -787,20 +787,6 @@ def _add_check(
     detail: str,
 ) -> None:
     checks.append({"name": name, "ok": bool(ok), "detail": detail})
-
-
-def _write_json(path: Path, report: dict[str, Any]) -> None:
-    target = path.expanduser().resolve(strict=False)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    try:
-        temporary.write_text(
-            json.dumps(report, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(temporary, target)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def _render_text(report: dict[str, Any]) -> str:

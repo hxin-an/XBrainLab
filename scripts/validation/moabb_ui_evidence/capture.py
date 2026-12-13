@@ -12,8 +12,10 @@ from typing import Any
 
 from PIL import Image, ImageStat
 
+from scripts.dev.evidence_io import write_json_atomic
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
+    inspect_screenshot_artifact,
 )
 from scripts.validation.moabb_user_journeys.evidence import artifact_record
 from scripts.validation.moabb_user_journeys.product import run_dataset_journey
@@ -22,7 +24,6 @@ from scripts.validation.moabb_user_journeys.registry import (
     materialize_dataset,
     registry_sha256,
 )
-from scripts.validation.moabb_user_journeys.storage import write_json_atomic
 
 from .contract import (
     build_capture_manifest,
@@ -251,7 +252,6 @@ def _capture_import_review(
         _assert_product_language(visible_text)
         screenshot_path = dataset_dir / "import-review.png"
         _capture_widget(dialog, screenshot_path, app=app)
-        screenshot_path = _content_address(screenshot_path)
         return {
             "status": "observed",
             "application_service_commands": commands,
@@ -260,8 +260,7 @@ def _capture_import_review(
             "visible_text": visible_text,
             "application_state": service.get_state().to_dict(),
             "screenshot": _screenshot_record(
-                screenshot_path,
-                output_root=output_root,
+                screenshot_path, output_root=output_root, import_review=True
             ),
         }
     finally:
@@ -445,11 +444,11 @@ def _capture_evaluation_panel(
     screenshot_path = dataset_dir / "evaluation.png"
     if _capture_qt_window(window, screenshot_path) != 0:
         raise RuntimeError("EvaluationPanel screenshot capture failed.")
-    image, _, reason = _read_screenshot(screenshot_path, screenshot_path.name)
+    screenshot_path.resolve(strict=True).relative_to(output_root.resolve())
+    image, content, reason = _read_screenshot(screenshot_path, screenshot_path.name)
     if image is None:
         print(reason, file=sys.stderr)
         raise RuntimeError("EvaluationPanel screenshot capture failed.")
-    screenshot_path = _content_address(screenshot_path)
     expected_labels = _expected_route_class_labels(dataset)
     observed_labels = [
         str(value) for _, value in sorted(render_data.class_labels.items())
@@ -467,9 +466,15 @@ def _capture_evaluation_panel(
         "expected_class_labels": expected_labels,
         "observed_class_labels": observed_labels,
         "route_semantics_match": set(observed_labels) == set(expected_labels),
-        "screenshot": _screenshot_record(
+        "screenshot": _name_capture(
             screenshot_path,
-            output_root=output_root,
+            output_root,
+            {
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "size_bytes": len(content),
+                "dimensions": list(image.size),
+                "format": "PNG",
+            },
         ),
     }
 
@@ -507,6 +512,9 @@ def _capture_saliency_panel(
             str(render.get("failure_reason") or "Saliency render failed.")
         )
     screenshot_path = _resolve_generated_screenshot(render.get("screenshot"))
+    screenshot = _screenshot_record(screenshot_path, output_root=output_root)
+    if screenshot["sha256"] != render.get("screenshot_sha256"):
+        raise RuntimeError("Saliency screenshot does not match the verified render.")
     expected_labels = _expected_route_class_labels(dataset)
     observed_labels = _held_out_class_labels(evidence)
     return {
@@ -525,10 +533,7 @@ def _capture_saliency_panel(
             "canvas_visible": bool(render.get("canvas_visible")),
             "explanation_context": str(render.get("explanation_context") or ""),
         },
-        "screenshot": _screenshot_record(
-            screenshot_path,
-            output_root=output_root,
-        ),
+        "screenshot": screenshot,
     }
 
 
@@ -578,41 +583,46 @@ def _capture_widget(widget: Any, path: Path, *, app: Any) -> None:
     pixmap = widget.grab()
     if pixmap.isNull() or not pixmap.save(str(path), "PNG"):
         raise RuntimeError(f"Qt could not capture {path.name}.")
-    _assert_useful_image(path)
 
 
-def _assert_useful_image(path: Path) -> None:
-    with Image.open(path) as image:
-        rgb = image.convert("RGB")
-        stats = ImageStat.Stat(rgb)
-        variance = sum(float(value) for value in stats.var)
-        if image.width < 320 or image.height < 240 or variance < 3.0:
-            raise RuntimeError(f"Screenshot is blank or too small: {path.name}.")
+def _useful_image(image: Image.Image) -> bool:
+    return (
+        image.width >= 320
+        and image.height >= 240
+        and sum(ImageStat.Stat(image.convert("RGB")).var) >= 3.0
+    )
 
 
-def _content_address(path: Path) -> Path:
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    destination = path.with_name(f"{path.stem}-{digest[:12]}{path.suffix}")
+def _name_capture(path: Path, root: Path, record: dict[str, Any]) -> dict[str, Any]:
+    destination = path.with_name(f"{path.stem}-{record['sha256'][:12]}{path.suffix}")
     path.replace(destination)
-    return destination
-
-
-def _screenshot_record(path: Path, *, output_root: Path) -> dict[str, Any]:
-    resolved = path.resolve(strict=True)
-    root = output_root.resolve()
-    relative = resolved.relative_to(root).as_posix()
-    content = resolved.read_bytes()
-    with Image.open(resolved) as image:
-        dimensions = [int(image.width), int(image.height)]
-        image_format = str(image.format or "")
-        image.verify()
     return {
-        "path": relative,
-        "sha256": hashlib.sha256(content).hexdigest(),
-        "size_bytes": len(content),
-        "dimensions": dimensions,
-        "format": image_format,
+        **record,
+        "path": destination.resolve().relative_to(root.resolve()).as_posix(),
     }
+
+
+def _screenshot_record(
+    path: Path, *, output_root: Path, import_review: bool = False
+) -> dict[str, Any]:
+    resolved = path.resolve(strict=True)
+    relative = resolved.relative_to(output_root.resolve()).as_posix()
+    info = inspect_screenshot_artifact(
+        resolved, measure_nonblank=_useful_image if import_review else None
+    )
+    if not info["readable"] or not info.get("nonblank", True):
+        raise RuntimeError(
+            f"Screenshot is unreadable, blank or too small: {path.name}."
+        )
+    record = {
+        "sha256": info["sha256"],
+        "size_bytes": info["byte_size"],
+        "dimensions": info["dimensions"],
+        "format": info["format"],
+    }
+    if import_review:
+        return _name_capture(path, output_root, record)
+    return {**record, "path": relative}
 
 
 def _visible_label_text(widget: Any) -> list[str]:

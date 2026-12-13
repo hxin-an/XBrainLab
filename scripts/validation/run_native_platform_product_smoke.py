@@ -12,6 +12,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from scripts.dev.evidence_io import write_json_atomic
+
 _RELATIVE_PATHS = {
     "TMPDIR": "temp",
     "TEMP": "temp",
@@ -29,10 +34,6 @@ PANEL_NAMES = ("dataset", "preprocess", "training", "evaluation", "visualization
 PANEL_TIMEOUT_MS = 20_000
 MAX_PANEL_TIMEOUT_MS = 60_000
 SHUTDOWN_TIMEOUT_MS = 20_000
-
-
-if __name__ == "__main__" and not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
 def _resolved_child(path: str | Path, root: Path) -> Path:
@@ -252,16 +253,6 @@ def run_native_product_smoke(
     }
 
 
-def write_smoke_artifact(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(f"{path.suffix}.tmp")
-    temporary.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(path)
-
-
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expected-platform", required=True)
@@ -292,7 +283,7 @@ def main() -> int:
             "error_type": type(error).__name__,
             "error": str(error),
         }
-    write_smoke_artifact(args.output, result)
+    write_json_atomic(args.output, result)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if result.get("passed") is True else 1
 

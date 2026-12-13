@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from scripts.dev.evidence_io import source_file_digests
+
 from .registry import (
     DEFAULT_REGISTRY_PATH,
     REPO_ROOT,
@@ -20,7 +22,6 @@ from .registry import (
 )
 
 RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-CHUNK_SIZE = 1024 * 1024
 
 
 def utc_now() -> str:
@@ -89,17 +90,6 @@ def build_plan(
         "validated": True,
     }
     return plan
-
-
-def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    """Write JSON without leaving a partially valid receipt."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f"{path.name}.part")
-    temporary.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(path)
 
 
 def load_validated_plan(
@@ -185,21 +175,6 @@ def validate_cached_file(item: dict[str, Any]) -> dict[str, Any]:
 def file_sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def source_file_digests(path: Path, source_algorithm: str) -> tuple[int, str, str]:
-    """Count the bytes shared by the evidence and source digests."""
-    sha256 = hashlib.sha256()
-    secondary = None if source_algorithm == "sha256" else hashlib.new(source_algorithm)
-    size = 0
-    with path.open("rb") as stream:
-        while chunk := stream.read(CHUNK_SIZE):
-            size += len(chunk)
-            sha256.update(chunk)
-            if secondary is not None:
-                secondary.update(chunk)
-    digest = sha256.hexdigest()
-    return size, digest, secondary.hexdigest() if secondary is not None else digest
 
 
 def _canonical_sha256(payload: dict[str, Any]) -> str:

@@ -7,7 +7,9 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from .storage import file_sha256, utc_now, write_json_atomic
+from scripts.dev.evidence_io import write_json_atomic
+
+from .storage import file_sha256, utc_now
 
 
 def empty_dataset_evidence(

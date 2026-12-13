@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.dev.evidence_io import write_json_atomic
 from scripts.validation.moabb_ui_evidence import cli as capture
 from scripts.validation.moabb_user_journeys import cli as journeys
 from scripts.validation.moabb_user_journeys.registry import load_registry
@@ -14,7 +15,6 @@ from scripts.validation.moabb_user_journeys.storage import (
     load_validated_plan,
     validate_cached_file,
     validate_plan_cache,
-    write_json_atomic,
 )
 
 

@@ -1,0 +1,69 @@
+"""Local evidence publication shared by standalone and CI runners."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+
+def write_text_atomic(
+    path: Path, encoded: str, *, newline: str | None = "", sync: bool = True
+) -> None:
+    """Replace a report with a private sibling file, cleaning up on failures."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            newline=newline,
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=".",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(encoded)
+            if sync:
+                handle.flush()
+                os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        raise
+
+
+def write_json_atomic(
+    path: Path,
+    payload: Mapping[str, Any],
+    *,
+    sync: bool = False,
+    ensure_ascii: bool = True,
+    sort_keys: bool = True,
+) -> None:
+    """Use platform newlines and retain each evidence format's JSON encoding."""
+    encoded = json.dumps(
+        dict(payload), indent=2, ensure_ascii=ensure_ascii, sort_keys=sort_keys
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(path, encoded + "\n", newline=None, sync=sync)
+
+
+def source_file_digests(path: Path, source_algorithm: str) -> tuple[int, str, str]:
+    """Count the bytes shared by the evidence and source digests."""
+    sha256 = hashlib.sha256()
+    secondary = None if source_algorithm == "sha256" else hashlib.new(source_algorithm)
+    size = 0
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            size += len(chunk)
+            sha256.update(chunk)
+            if secondary is not None:
+                secondary.update(chunk)
+    digest = sha256.hexdigest()
+    return size, digest, secondary.hexdigest() if secondary is not None else digest

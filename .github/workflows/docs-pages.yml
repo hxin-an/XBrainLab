@@ -17,6 +17,7 @@ on:
       - "scripts/dev/build_docs_portal.py"
       - "scripts/dev/validate_user_site.py"
       - "scripts/dev/user_site_evidence/**"
+      - "scripts/dev/evidence_io.py"
       - "scripts/validation/capture_artifacts.py"
       - "scripts/validation/moabb_ui_evidence/contract.py"
       - "scripts/validation/moabb_user_journeys/evidence.py"

@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from PIL import Image
 
+from scripts.dev.evidence_io import write_json_atomic
 from XBrainLab.backend.utils.filesystem_identity import _windows_extended_path
 
 if TYPE_CHECKING:
@@ -179,15 +180,7 @@ def publish_capture_files(
 
 def write_capture_manifest(destination: Path, payload: Mapping[str, Any]) -> None:
     """Publish complete capture metadata without exposing partial writes."""
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix=f".{destination.name}.", dir=destination.parent
-    ) as directory:
-        temporary = Path(directory) / destination.name
-        temporary.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
-        temporary.replace(destination)
+    write_json_atomic(destination, payload, ensure_ascii=False, sort_keys=False)
 
 
 def publication_io_path(path: Path) -> Path:

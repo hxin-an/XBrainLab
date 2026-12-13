@@ -16,11 +16,11 @@ from tempfile import TemporaryDirectory
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from scripts.dev.evidence_io import write_json_atomic
 from scripts.dev.owned_process_group import spawn_owned_process, terminate_and_collect
 from scripts.validation.run_native_platform_product_smoke import (
     build_isolated_environment,
     validate_isolated_environment,
-    write_smoke_artifact,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -132,7 +132,7 @@ def main() -> int:
         expected_isolated_root=args.root,
     )
     if args.output is not None:
-        write_smoke_artifact(args.output, result)
+        write_json_atomic(args.output, result)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if result["passed"] else 1
 

@@ -49,6 +49,7 @@ UI_VISUAL_EXACT_PATHS = frozenset(
         "scripts/validation/capture_ui_baseline.py",
         "scripts/validation/capture_ui_polish_surfaces.py",
         "scripts/validation/app_polish_capture_contract.py",
+        "scripts/dev/evidence_io.py",
         "scripts/validation/capture_artifacts.py",
         "scripts/validation/capture_manifest.py",
         "scripts/validation/capture_config.py",

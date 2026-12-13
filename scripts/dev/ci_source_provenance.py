@@ -9,10 +9,14 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from scripts.dev.evidence_io import write_json_atomic
 
 CI_SOURCE_PROVENANCE_SCHEMA = "xbrainlab.ci-source-provenance.v1"
 LINUX_PROVENANCE_PREFIX = "ci-source-provenance-"
@@ -113,24 +117,6 @@ def build_ci_source_provenance(
         "checked_out_head_sha": checked_head,
         "checked_out_tree_sha": checked_tree,
     }
-
-
-def write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
-    """Atomically write one canonical JSON evidence file."""
-    destination = path.expanduser().resolve()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=destination.parent,
-        prefix=f".{destination.name}.",
-        suffix=".tmp",
-        delete=False,
-    ) as handle:
-        temporary = Path(handle.name)
-        json.dump(dict(payload), handle, ensure_ascii=False, indent=2, sort_keys=True)
-        handle.write("\n")
-    temporary.replace(destination)
 
 
 def validate_ci_source_provenance(
@@ -291,7 +277,9 @@ def verify_linux_source_provenance(
         "source": {field: expected_payload[field] for field in _COMMON_IDENTITY_FIELDS},
         "members": payloads,
     }
-    write_json_atomic(aggregate_path, aggregate)
+    write_json_atomic(
+        aggregate_path.expanduser().resolve(), aggregate, ensure_ascii=False
+    )
     return aggregate, ()
 
 
@@ -316,7 +304,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         print(f"CI source provenance failed: {error}", file=sys.stderr)
         return 1
-    write_json_atomic(args.output, payload)
+    write_json_atomic(args.output.expanduser().resolve(), payload, ensure_ascii=False)
     return 0
 
 

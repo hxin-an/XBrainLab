@@ -159,6 +159,28 @@ def test_complete_exact_source_capture_is_bounded_and_valid(tmp_path: Path) -> N
     assert validate_capture_manifest(manifest, output_dir=tmp_path) == (True, "")
 
 
+def test_capture_metadata_must_describe_the_same_bytes_as_the_digest(
+    tmp_path, monkeypatch
+):
+    records = _records(tmp_path)
+    shot = records[0]["stages"]["evaluation"]["screenshot"]
+    path = (tmp_path / shot["path"]).resolve()
+    shot["dimensions"] = [16, 16]
+    manifest = _manifest(records)
+    read = Path.read_bytes
+
+    def replace_after_read(target):
+        content = read(target)
+        if target == path:
+            Image.new("RGB", (16, 16)).save(path)
+        return content
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+    ok, reason = validate_capture_manifest(manifest, output_dir=tmp_path)
+    assert not ok
+    assert "metadata" in reason
+
+
 def test_unverified_placeholder_can_never_qualify_site(tmp_path: Path) -> None:
     manifest = _manifest(_records(tmp_path))
     saliency = manifest["datasets"][0]["stages"]["saliency"]
@@ -328,9 +350,12 @@ def test_dirty_application_source_cannot_qualify_site(tmp_path: Path) -> None:
     assert validate_capture_manifest(manifest, output_dir=tmp_path) == (True, "")
 
 
-@pytest.mark.parametrize("close_failure", [None, "incomplete", "exception"])
+@pytest.mark.parametrize(
+    "close_failure,replace_image",
+    [(None, False), (None, True), ("incomplete", False), ("exception", False)],
+)
 def test_real_finished_journey_keeps_service_open_until_capture(
-    qapp, tmp_path_factory, monkeypatch, close_failure
+    qapp, tmp_path_factory, monkeypatch, close_failure, replace_image
 ):
     from scripts.validation.capture_config import isolated_capture_config
     from scripts.validation.moabb_ui_evidence import capture
@@ -341,6 +366,20 @@ def test_real_finished_journey_keeps_service_open_until_capture(
     dataset = synthetic_training_dataset(tmp_path, "ui-j")
     captured = []
     real_capture = capture._capture_final_panels
+    if replace_image:
+        from scripts.validation import (
+            capture_visualization_render_walkthrough as walkthrough,
+        )
+
+        render = walkthrough._capture_render_tab
+
+        def replace_after_render(*args, **kwargs):
+            result = render(*args, **kwargs)
+            path = capture._resolve_generated_screenshot(result["screenshot"])
+            Image.new("RGB", (320, 240)).save(path)
+            return result
+
+        monkeypatch.setattr(walkthrough, "_capture_render_tab", replace_after_render)
 
     def fail_close():
         if close_failure == "exception":
@@ -382,6 +421,10 @@ def test_real_finished_journey_keeps_service_open_until_capture(
         else:
             service, _ = captured[0]
             assert service.is_closed
+            if replace_image:
+                assert record["stages"]["saliency"]["status"] == "unverified"
+                assert "verified render" in str(record["limitations"])
+                return
             assert not record["limitations"]
             for stage_name in ("evaluation", "saliency"):
                 stage = record["stages"][stage_name]

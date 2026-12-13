@@ -115,16 +115,6 @@ def test_shutdown_snapshot_rejects_incomplete_or_leaked_state(change, value) -> 
     assert smoke.shutdown_snapshot_is_clean(snapshot) is False
 
 
-def test_native_smoke_artifact_is_atomic_json(tmp_path) -> None:
-    output = tmp_path / "artifact" / "native.json"
-    payload = {"schema_version": 1, "passed": True}
-
-    smoke.write_smoke_artifact(output, payload)
-
-    assert json.loads(output.read_text(encoding="utf-8")) == payload
-    assert not output.with_suffix(".json.tmp").exists()
-
-
 def test_panel_failure_closes_real_service_and_window(monkeypatch, tmp_path, qapp):
     from scripts.validation import ui_navigation
     from XBrainLab.backend.application.runtime import get_application_service
@@ -186,6 +176,8 @@ def test_native_product_smoke_rejects_unbounded_panel_timeout(
 
 def test_main_forwards_explicit_panel_timeout(monkeypatch, tmp_path) -> None:
     output = tmp_path / "native.json"
+    neighbor = tmp_path / "native.json.tmp"
+    neighbor.write_bytes(b"unrelated")
     root = tmp_path / "Native 測試"
     monkeypatch.setattr(
         "sys.argv",
@@ -211,4 +203,5 @@ def test_main_forwards_explicit_panel_timeout(monkeypatch, tmp_path) -> None:
 
     monkeypatch.setattr(smoke, "run_native_product_smoke", probe)
     assert smoke.main() == 0
+    assert neighbor.read_bytes() == b"unrelated"
     assert json.loads(output.read_text(encoding="utf-8"))["passed"] is True

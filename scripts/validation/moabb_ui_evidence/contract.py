@@ -7,11 +7,13 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from PIL import Image
 
+from scripts.dev.evidence_io import write_json_atomic
 from scripts.validation.moabb_user_journeys.registry import REPO_ROOT
 from scripts.validation.moabb_user_journeys.storage import file_sha256
 
@@ -140,14 +142,8 @@ def build_capture_manifest(
 def write_capture_manifest(output_dir: Path, payload: Mapping[str, Any]) -> Path:
     """Write the capture manifest atomically after referenced files exist."""
     root = require_build_output_path(output_dir)
-    root.mkdir(parents=True, exist_ok=True)
     destination = root / MANIFEST_NAME
-    temporary = root / f".{MANIFEST_NAME}.part"
-    temporary.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(destination)
+    write_json_atomic(destination, payload)
     return destination
 
 
@@ -420,11 +416,11 @@ def _validate_screenshot(
     ):
         return False, "screenshot hash does not match."
     try:
-        with Image.open(path) as image:
+        with Image.open(BytesIO(content)) as image:
             dimensions = [int(image.width), int(image.height)]
             image_format = str(image.format or "")
             image.verify()
-    except OSError:
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         return False, "screenshot is unreadable."
     if value.get("dimensions") != dimensions or value.get("format") != image_format:
         return False, "screenshot decode metadata does not match."

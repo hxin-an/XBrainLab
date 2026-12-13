@@ -291,13 +291,14 @@ def test_deferred_records_are_persisted_once_in_registry_order(
         return
 
     publications = []
-    publish = recorder_module._atomic_write_json
+    publish = recorder_module.write_json_atomic
 
-    def observe_publication(path, payload):
+    def observe_publication(path, payload, *, sync):
+        assert sync is True
         publications.append(tuple(payload["execution_order"]))
-        publish(path, payload)
+        publish(path, payload, sync=sync)
 
-    monkeypatch.setattr(recorder_module, "_atomic_write_json", observe_publication)
+    monkeypatch.setattr(recorder_module, "write_json_atomic", observe_publication)
     persist_handoff_records(
         **context, records=records, manifest_source_identity=source_identity
     )
@@ -811,7 +812,7 @@ def test_failed_evidence_replacement_leaves_no_temporary_file(tmp_path):
     target = tmp_path / "occupied"
     target.mkdir()
     with pytest.raises(OSError):
-        recorder_module._atomic_write_text(target, "report")
+        recorder_module.write_text_atomic(target, "report")
     assert list(tmp_path.iterdir()) == [target]
 
 
@@ -1175,7 +1176,9 @@ def test_registered_input_artifact_can_be_preserved_for_validation_gate(
     assert record["artifact_policy"]["preserved_input_paths"] == ["capture"]
 
 
+@pytest.mark.parametrize("filename", ["result.txt", "large.bin"])
 def test_verifier_recursively_hashes_registered_artifact_directories(
+    filename,
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1184,7 +1187,8 @@ def test_verifier_recursively_hashes_registered_artifact_directories(
     source = (
         "from pathlib import Path; import sys; "
         "path = Path(sys.argv[1]) / 'nested' / 'result.txt'; "
-        "path.parent.mkdir(parents=True); path.write_text('original\\n')"
+        "path.parent.mkdir(parents=True); "
+        "path.with_name('large.bin').write_bytes(b'x' * (2**20 + 9)); path.write_text('original\\n')"
     )
     spec = GateSpec(
         check_id="artifact-directory",
@@ -1194,9 +1198,16 @@ def test_verifier_recursively_hashes_registered_artifact_directories(
         required_artifact_paths=("bundle",),
     )
     _install_test_gates(monkeypatch, spec)
+    read_bytes = Path.read_bytes
+
+    def bounded_read(path):
+        assert path.name != "large.bin", "Binary evidence must be streamed"
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", bounded_read)
     record = _record_command(repo, evidence_root, spec, branch)
     assert record["passed"] is True
-    (evidence_root / "bundle" / "nested" / "result.txt").write_text(
+    (evidence_root / "bundle" / "nested" / filename).write_text(
         "mutated\n",
         encoding="utf-8",
     )

@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from scripts.dev.evidence_io import write_json_atomic
+
 from .product import review_dataset
 from .registry import (
     DEFAULT_REGISTRY_PATH,
@@ -20,7 +22,6 @@ from .storage import (
     default_plan_path,
     load_validated_plan,
     validate_plan_cache,
-    write_json_atomic,
 )
 
 
