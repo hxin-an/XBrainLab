@@ -45,6 +45,7 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.data_interpretation_apply import (
     DataInterpretationApplyService,
 )
+from XBrainLab.backend.application.errors import ApplicationError
 from XBrainLab.backend.application.owned_work import (
     OwnedWorkPhase,
 )
@@ -70,11 +71,23 @@ def _pause_discovery(monkeypatch: pytest.MonkeyPatch, target_name: str):
     return started, release
 
 
-def _prepare_review(tmp_path: Path, command_kind: str):
+@pytest.fixture(params=["scan", "review", "preview", "validate"])
+def discovery(request: pytest.FixtureRequest, tmp_path: Path):
     source = tmp_path / "source"
     source.mkdir()
     (source / "subject01_run1.fif").write_bytes(b"review fixture")
     service = ApplicationService(Study())
+    command_kind = request.param
+    if command_kind in {"scan", "review"}:
+        (source / "subject01_run2.fif").write_bytes(b"second recording")
+        command = (
+            ScanSourceCommand(source_path=str(source))
+            if command_kind == "scan"
+            else ReviewInterpretationCommand(
+                source_path=str(source), choices={"skip_labels": True}
+            )
+        )
+        return service, command, "scan_source_path"
     assert service.execute(ScanSourceCommand(source_path=str(source))).ok
     if command_kind == "preview":
         command = PreviewInterpretationCommand(choices={"skip_labels": True})
@@ -800,30 +813,13 @@ def test_detached_apply_failure_preserves_concurrent_publication_truth(
     )
 
 
-@pytest.mark.parametrize(
-    "command_factory",
-    [
-        lambda path: ScanSourceCommand(source_path=str(path)),
-        lambda path: ReviewInterpretationCommand(
-            source_path=str(path),
-            choices={"skip_labels": True},
-        ),
-    ],
-    ids=("scan", "review"),
-)
 def test_import_discovery_heavy_prepare_cancel_preserves_and_can_retry(
-    tmp_path: Path,
+    discovery,
     monkeypatch: pytest.MonkeyPatch,
-    command_factory,
 ) -> None:
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "subject01_run1.fif").write_bytes(b"scan fixture one")
-    (source / "subject01_run2.fif").write_bytes(b"scan fixture two")
-    service = ApplicationService(Study())
+    service, command, target = discovery
     before = service.get_view_publication()
-    scan_started, release_scan = _pause_discovery(monkeypatch, "scan_source_path")
-    command = command_factory(source)
+    scan_started, release_scan = _pause_discovery(monkeypatch, target)
     operation = service.begin_owned_operation(command)
     with _paused_command(
         service,
@@ -865,33 +861,19 @@ def test_import_discovery_heavy_prepare_cancel_preserves_and_can_retry(
         OwnedWorkPhase.COMPLETED
     )
     assert retried.state.interpretation.has_scan_result is True
-    if isinstance(command, ReviewInterpretationCommand):
+    if not isinstance(command, ScanSourceCommand):
         assert retried.state.interpretation.has_candidate is True
-        assert retried.state.interpretation.has_validation_decision is True
+        assert retried.state.interpretation.has_validation_decision is not isinstance(
+            command, PreviewInterpretationCommand
+        )
 
 
-@pytest.mark.parametrize(
-    "command_factory",
-    [
-        lambda path: ScanSourceCommand(source_path=str(path)),
-        lambda path: ReviewInterpretationCommand(
-            source_path=str(path),
-            choices={"skip_labels": True},
-        ),
-    ],
-    ids=("scan", "review"),
-)
 def test_import_discovery_rejects_prepare_staled_by_concurrent_session_reset(
-    tmp_path: Path,
+    discovery,
     monkeypatch: pytest.MonkeyPatch,
-    command_factory,
 ) -> None:
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "subject01_run1.fif").write_bytes(b"scan fixture")
-    service = ApplicationService(Study())
-    scan_started, release_scan = _pause_discovery(monkeypatch, "scan_source_path")
-    command = command_factory(source)
+    service, command, target = discovery
+    scan_started, release_scan = _pause_discovery(monkeypatch, target)
     operation = service.begin_owned_operation(command)
     with _paused_command(
         service,
@@ -957,103 +939,11 @@ def test_import_discovery_merges_unrelated_concurrent_metadata_publication(
     )
 
 
-@pytest.mark.parametrize("command_kind", ["preview", "validate"])
-def test_interpretation_review_heavy_prepare_cancel_preserves_and_can_retry(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    command_kind: str,
-) -> None:
-    service, command, target_name = _prepare_review(tmp_path, command_kind)
-    before = service.get_view_publication()
-    processing_started, release_processing = _pause_discovery(monkeypatch, target_name)
-    operation = service.begin_owned_operation(command)
-    with _paused_command(
-        service,
-        command,
-        operation,
-        started=processing_started,
-        release=release_processing,
-        name=f"interpretation-{command_kind}-cancel",
-    ) as results:
-        command_lock_available = service._command_lock.acquire(blocking=False)
-        if command_lock_available:
-            service._command_lock.release()
-        started_at = time.monotonic()
-        cancelled = service.cancel_owned_operation(operation.operation_id)
-        cancel_elapsed = time.monotonic() - started_at
-
-    assert command_lock_available is True
-    assert operation.cancellable is True
-    assert cancelled is True
-    assert cancel_elapsed < 0.1
-    assert len(results) == 1
-    cancelled_result = results[0]
-    assert cancelled_result.failed
-    assert cancelled_result.error_type is ErrorType.CANCELLED
-    assert cancelled_result.changed_state == ChangedState()
-    assert cancelled_result.state == before.state
-    assert cancelled_result.diagnostics["state_preserved"] is True
-    assert service._last_error is None
-    assert service.get_view_publication() == before
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.CANCELLED
-    )
-
-    retry = service.begin_owned_operation(command)
-    retried = service.execute(command, operation_id=retry.operation_id)
-
-    assert retried.ok
-    assert service.get_owned_operation(retry.operation_id).phase is (
-        OwnedWorkPhase.COMPLETED
-    )
-    assert retried.state.interpretation.has_candidate is True
-    assert retried.state.interpretation.has_validation_decision is (
-        command_kind == "validate"
-    )
-
-
-@pytest.mark.parametrize("command_kind", ["preview", "validate"])
-def test_interpretation_review_rejects_prepare_staled_by_concurrent_reset(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    command_kind: str,
-) -> None:
-    service, command, target_name = _prepare_review(tmp_path, command_kind)
-    processing_started, release_processing = _pause_discovery(monkeypatch, target_name)
-    operation = service.begin_owned_operation(command)
-    with _paused_command(
-        service,
-        command,
-        operation,
-        started=processing_started,
-        release=release_processing,
-        name=f"interpretation-{command_kind}-stale",
-    ) as results:
-        command_lock_available = service._command_lock.acquire(blocking=False)
-        if command_lock_available:
-            service._command_lock.release()
-        if not command_lock_available:
-            pytest.fail("review preparation retained the shared command lock")
-        concurrent = service.execute(NewSessionCommand(confirmed=True))
-        assert concurrent.ok
-
-    assert len(results) == 1
-    stale = results[0]
-    assert stale.failed
-    assert stale.error_type is ErrorType.PRECONDITION
-    assert stale.diagnostics["stale_prepared_interpretation_discovery"] is True
-    assert stale.changed_state == ChangedState()
-    assert stale.state == concurrent.state
-    assert stale.state.interpretation.has_scan_result is False
-    assert stale.state.interpretation.has_candidate is False
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.FAILED
-    )
-
-
+@pytest.mark.parametrize("cancelled", [False, True])
 def test_interpretation_review_failure_after_concurrent_reset_keeps_current_truth(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    cancelled: bool,
 ) -> None:
     source = tmp_path / "source"
     source.mkdir()
@@ -1069,6 +959,13 @@ def test_interpretation_review_failure_after_concurrent_reset_keeps_current_trut
         processing_started.set()
         assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
         original_scan(*args, **kwargs)
+        if cancelled:
+            # Leave exactly eight slots for the public failure and publication fields.
+            raise ApplicationError(
+                "Cancelled",
+                ErrorType.CANCELLED,
+                diagnostics={str(i): i for i in range(248)},
+            )
         raise RuntimeError("detached review failed")
 
     monkeypatch.setattr(
@@ -1096,7 +993,13 @@ def test_interpretation_review_failure_after_concurrent_reset_keeps_current_trut
     assert len(results) == 1
     failed = results[0]
     assert failed.failed
-    assert failed.error_type is ErrorType.INTERNAL
+    assert failed.error_type is (
+        ErrorType.CANCELLED if cancelled else ErrorType.INTERNAL
+    )
+    assert (
+        failed.to_public_dict()["diagnostics"]["publication_revision"]
+        == concurrent_publication.revision
+    )
     assert failed.state == concurrent.state
     assert failed.changed_state == ChangedState()
     assert failed.diagnostics["detached_prepare_failed_after_concurrent_change"]
@@ -1104,7 +1007,7 @@ def test_interpretation_review_failure_after_concurrent_reset_keeps_current_trut
     assert service.get_view_publication() == concurrent_publication
     assert service._last_error is None
     assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.FAILED
+        OwnedWorkPhase.CANCELLED if cancelled else OwnedWorkPhase.FAILED
     )
 
 

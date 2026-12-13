@@ -8,7 +8,7 @@ from dataclasses import replace
 from functools import cached_property
 from threading import Lock
 from time import monotonic
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard
 
 from XBrainLab.backend.application.saliency_state import (
     VisualizationProductPort,
@@ -1248,21 +1248,18 @@ class ApplicationService(Observable):
         terminal_reconciled = (
             self.publication_lifecycle.publish_training_terminal_state()
         )
-        if not self.training_publications.wait_for_training_delivery(
-            timeout=remaining()
+        if not (
+            self.training_publications.wait_for_training_delivery(timeout=remaining())
+            and self.training_runtime.wait_for_saliency_job(timeout=remaining())
         ):
             return False
-        if not self.training_runtime.wait_for_saliency_job(timeout=remaining()):
-            return False
         shutdown = self.shutdown_lifecycle.snapshot()
-        if shutdown.fenced or shutdown.closing or shutdown.closed:
-            return terminal_reconciled or (
-                self.publication_lifecycle.publish_training_terminal_state()
+        shutting_down = shutdown.fenced or shutdown.closing or shutdown.closed
+        if not shutting_down and not (
+            self.training_runtime.wait_for_saliency_delivery(timeout=remaining())
+            and self.training_publications.wait_for_saliency_delivery(
+                timeout=remaining()
             )
-        if not self.training_runtime.wait_for_saliency_delivery(timeout=remaining()):
-            return False
-        if not self.training_publications.wait_for_saliency_delivery(
-            timeout=remaining()
         ):
             return False
         return terminal_reconciled or (
@@ -1998,11 +1995,7 @@ class ApplicationService(Observable):
                     )
                 except Exception as exc:
                     return self._handler_failure_result(
-                        name,
-                        before,
-                        before_publication,
-                        exc,
-                        read_only=True,
+                        name, before, before_publication, exc, origin="query"
                     )
 
         summary: EvaluationModelSummary | None = None
@@ -2030,23 +2023,18 @@ class ApplicationService(Observable):
                     current_publication.state,
                     current_publication,
                     exc,
-                    read_only=True,
+                    origin="query",
                 )
+            prepared_result = None
             if (
-                not current_publication.usable
-                or current_boundary.trainer_identity
-                != training_boundary.trainer_identity
-                or not current_boundary.stable
+                current_publication.usable
+                and current_boundary.trainer_identity
+                == training_boundary.trainer_identity
+                and current_boundary.stable
             ):
-                return self._stale_evaluation_summary_result(
-                    before_publication=before_publication,
-                    current_publication=current_publication,
-                    before_boundary=training_boundary,
-                    current_boundary=current_boundary,
+                prepared_result = self.analysis.revalidate_prepared_evaluate(
+                    command, preparation
                 )
-            prepared_result = self.analysis.revalidate_prepared_evaluate(
-                command, preparation
-            )
             if prepared_result is None:
                 return self._stale_evaluation_summary_result(
                     before_publication=before_publication,
@@ -2054,21 +2042,17 @@ class ApplicationService(Observable):
                     before_boundary=training_boundary,
                     current_boundary=current_boundary,
                 )
-            if summary_error is not None:
+            if summary_error is not None or summary is None:
+                if summary_error is None:
+                    summary_error = RuntimeError(
+                        "Evaluation model summary result was unavailable"
+                    )
                 return self._handler_failure_result(
                     name,
                     current_publication.state,
                     current_publication,
                     summary_error,
-                    read_only=True,
-                )
-            if summary is None:
-                return self._handler_failure_result(
-                    name,
-                    current_publication.state,
-                    current_publication,
-                    RuntimeError("Evaluation model summary result was unavailable"),
-                    read_only=True,
+                    origin="query",
                 )
             message, diagnostics = self.analysis.complete_prepared_evaluate(
                 prepared_result,
@@ -2414,44 +2398,11 @@ class ApplicationService(Observable):
             except Exception as state_error:
                 return self._state_read_failure_result(name.value, state_error)
             publication = self._committed_view_publication()
-            if not self._preparation_is_current(plan, state, publication):
-                return self._detached_prepare_failure_result(
-                    command=command, error=error, publication=publication
-                )
-            return self._handler_failure_result(name, state, publication, error)
-
-    def _detached_prepare_failure_result(
-        self,
-        *,
-        command: Command,
-        error: Exception,
-        publication: ApplicationViewPublication,
-    ) -> CommandResult:
-        """Bind a detached prepare failure to current committed truth."""
-        app_error = map_exception(error)
-        message = str(app_error)
-        diagnostics = {
-            **app_error.diagnostics,
-            "exception_type": safe_exception_type_name(error),
-            "handler_error_type": app_error.error_type.value,
-            "handler_error_message": message,
-            "handler_error_recoverable": app_error.recoverable,
-            "detached_prepare_failed_after_concurrent_change": True,
-            "state_preserved": True,
-            "publication_generation": publication.generation,
-            "publication_revision": publication.revision,
-        }
-        if app_error.error_type is ErrorType.CANCELLED:
-            diagnostics["control_flow_outcome"] = True
-        return CommandResult.failure_result(
-            command_name=command_name(command).value,
-            message=message,
-            state=publication.state,
-            changed_state=ChangedState(),
-            error_type=app_error.error_type,
-            recoverable=app_error.recoverable,
-            diagnostics=diagnostics,
-        )
+            if self._preparation_is_current(plan, state, publication):
+                return self._handler_failure_result(name, state, publication, error)
+            return self._handler_failure_result(
+                name, publication.state, publication, error, origin="superseded"
+            )
 
     def _is_reviewed_montage_transition(
         self,
@@ -2727,7 +2678,11 @@ class ApplicationService(Observable):
                 )
             except Exception as exc:
                 return self._handler_failure_result(
-                    name, before, publication, exc, read_only=read_only
+                    name,
+                    before,
+                    publication,
+                    exc,
+                    origin="query" if read_only else "mutation",
                 )
 
     def _read_command(
@@ -2875,11 +2830,11 @@ class ApplicationService(Observable):
         before_publication: ApplicationViewPublication,
         exc: Exception,
         *,
-        read_only: bool = False,
+        origin: Literal["mutation", "query", "superseded"] = "mutation",
     ) -> CommandResult:
         """Map one handler failure and fail closed when post-state is uncertain."""
         app_error = map_exception(exc)
-        if app_error.error_type is ErrorType.INTERNAL:
+        if origin != "superseded" and app_error.error_type is ErrorType.INTERNAL:
             logger.error("%s command failed unexpectedly", name.value, exc_info=exc)
         public_message = str(app_error)
         failure_diagnostics = {
@@ -2889,22 +2844,37 @@ class ApplicationService(Observable):
             "handler_error_message": public_message,
             "handler_error_recoverable": app_error.recoverable,
         }
-        if read_only or name is CommandName.QUERY_STATE:
+
+        def preserved(
+            state: ApplicationStateSnapshot, **outcome: bool
+        ) -> CommandResult:
+            diagnostics = {
+                **failure_diagnostics,
+                **outcome,
+                "state_preserved": True,
+                "publication_generation": before_publication.generation,
+                "publication_revision": before_publication.revision,
+            }
+            # Place optional cancellation detail after the bounded public revision.
+            if origin == "superseded" and app_error.error_type is ErrorType.CANCELLED:
+                diagnostics["control_flow_outcome"] = True
             return CommandResult.failure_result(
                 command_name=name.value,
                 message=public_message,
-                state=before,
+                state=state,
                 changed_state=ChangedState(),
                 error_type=app_error.error_type,
                 recoverable=app_error.recoverable,
-                diagnostics={
-                    **failure_diagnostics,
-                    "read_only_query": True,
-                    "state_preserved": True,
-                    "publication_generation": before_publication.generation,
-                    "publication_revision": before_publication.revision,
-                },
+                diagnostics=diagnostics,
             )
+
+        if origin == "superseded":
+            return preserved(
+                before, detached_prepare_failed_after_concurrent_change=True
+            )
+        if origin == "query" or name is CommandName.QUERY_STATE:
+            return preserved(before, read_only_query=True)
+
         schedule = app_error.diagnostics.get("post_training_saliency_schedule")
         stale_saliency_control_flow = bool(
             name is CommandName.SALIENCY
@@ -2930,21 +2900,7 @@ class ApplicationService(Observable):
                     error=control_flow_refresh_error,
                 )
             if unchanged:
-                return CommandResult.failure_result(
-                    command_name=name.value,
-                    message=public_message,
-                    state=after,
-                    changed_state=ChangedState(),
-                    error_type=app_error.error_type,
-                    recoverable=app_error.recoverable,
-                    diagnostics={
-                        **failure_diagnostics,
-                        "control_flow_outcome": True,
-                        "state_preserved": True,
-                        "publication_generation": before_publication.generation,
-                        "publication_revision": before_publication.revision,
-                    },
-                )
+                return preserved(after, control_flow_outcome=True)
         self._last_error = ErrorSnapshot(
             error_type=app_error.error_type.value,
             message=public_message,
@@ -3244,9 +3200,10 @@ class ApplicationService(Observable):
         before: ApplicationStateSnapshot,
         exc: Exception,
     ) -> CommandResult:
+        message = public_exception_message(exc)
         self._last_error = ErrorSnapshot(
             error_type=ErrorType.UNSUPPORTED_COMMAND.value,
-            message=public_exception_message(exc),
+            message=message,
             recoverable=True,
         )
         after, refresh_error = self._state_after_command()
@@ -3262,12 +3219,11 @@ class ApplicationService(Observable):
             )
         return CommandResult.failure_result(
             command_name=ErrorType.UNSUPPORTED_COMMAND.value,
-            message=public_exception_message(exc),
+            message=message,
             state=after,
             changed_state=ChangedState.between(before, after),
             error_type=ErrorType.UNSUPPORTED_COMMAND,
             recoverable=True,
-            error_message=public_exception_message(exc),
             diagnostics=diagnostics,
         )
 

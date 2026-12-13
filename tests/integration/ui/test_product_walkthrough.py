@@ -43,7 +43,6 @@ from XBrainLab.backend.application.workflow_projection import (
     build_workflow_projection,
 )
 from XBrainLab.backend.model_base.EEGNet import EEGNet
-from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
 from XBrainLab.backend.splitting.options import (
     SplitByType,
     SplitUnit,
@@ -52,9 +51,6 @@ from XBrainLab.backend.splitting.options import (
 )
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingEvaluation
-from XBrainLab.backend.training.record import EvalRecord, RecordKey, TrainRecordKey
-from XBrainLab.backend.training.trainer import Trainer
-from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 from XBrainLab.llm.agent.controller import LLMController
 from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
 from XBrainLab.llm.agent.response_presentation import AssistantResponsePresentation
@@ -910,10 +906,29 @@ def test_import_command_success_refreshes_dataset_table_without_stale_controller
     assert ledger._attempts == 0
 
 
+def _accept_cpu_settings(qtbot, tmp_path, dialog):
+    dialog.device_combo.setCurrentIndex(dialog.device_combo.findData("cpu"))
+    for entry, value in (
+        (dialog.epoch_entry, "1"),
+        (dialog.bs_entry, "2"),
+        (dialog.lr_entry, "0.001"),
+        (dialog.repeat_entry, "1"),
+        (dialog.checkpoint_entry, "0"),
+    ):
+        entry.selectAll()
+        qtbot.keyClicks(entry, value)
+    dialog.evaluation_combo.setCurrentIndex(
+        dialog.evaluation_combo.findData(TrainingEvaluation.VAL_ACC)
+    )
+    dialog.output_dir = str(tmp_path / "training-output")
+    dialog.accept()
+    return dialog.result()
+
+
 def test_pipeline_product_walkthrough_uses_user_facing_actions(
     test_app, qtbot, tmp_path, monkeypatch
 ):
-    """Drive import -> preprocess -> epoch -> split -> configure -> dry-run train UI."""
+    """Drive import -> preprocess -> epoch -> split -> configure -> one CPU training epoch."""
     monkeypatch.setattr(
         QMessageBox,
         "information",
@@ -927,9 +942,9 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
     for kind in ("warning", "critical"):
         monkeypatch.setattr(QMessageBox, kind, record_blocker)
     fif_path = _write_synthetic_raw_fif(tmp_path)
-    fake_train_calls: list[TrainCommand] = []
+    train_calls: list[TrainCommand] = []
 
-    def fake_start_train_after_preflight(
+    def observe_start(
         _training_commands,
         command,
         *,
@@ -943,76 +958,22 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         assert receipt_reused is False
         assert command.interactive is True
         assert service.get_state().dataset.split_materialized is True
-        fake_train_calls.append(command)
-        eval_record = EvalRecord(
-            label=np.array([0, 1, 0, 1]),
-            output=np.array(
-                [
-                    [4.0, -4.0],
-                    [-4.0, 4.0],
-                    [4.0, -4.0],
-                    [-4.0, 4.0],
-                ]
-            ),
-            evaluation_split="test",
-            gradient={},
-            gradient_input={},
-            smoothgrad={},
-            smoothgrad_sq={},
-            vargrad={},
-        )
-        model_holder = ModelHolder(EEGNet, {}, None)
-        option = test_app.study.training_manager.training_option
-        assert option is not None
-        admitted_datasets = (
-            _training_commands.training_runtime.resource_context().datasets
-        )
-        assert len(admitted_datasets) == 1
-        completed_plan = TrainingPlanHolder(
-            model_holder,
-            admitted_datasets[0],
-            option,
-            None,
-        )
-        record = completed_plan.train_record_list[0]
-        record.update_train(
-            {
-                TrainRecordKey.LOSS: 0.25,
-                TrainRecordKey.ACC: 100.0,
-                TrainRecordKey.AUC: None,
-            }
-        )
-        record.update_statistic(
-            {
-                TrainRecordKey.LR: 0.001,
-                TrainRecordKey.TIME: 0.1,
-            }
-        )
-        record.update_validation(
-            {
-                RecordKey.LOSS: 0.2,
-                RecordKey.ACC: 100.0,
-                RecordKey.AUC: None,
-            }
-        )
-        record.step()
-        record.set_evaluation_records({"test": eval_record}, primary_split="test")
-        completed_plan.status = "Finished"
-        test_app.study.training_manager.trainer = Trainer([completed_plan])
-        return (
-            "Training started.",
-            {
-                "append": command.append,
-                "interactive": command.interactive,
-                "fake_training": True,
-            },
+        train_calls.append(command)
+        return start_train(
+            _training_commands,
+            command,
+            preflight=preflight,
+            receipt_reused=receipt_reused,
         )
 
+    start_train = (
+        training_service_module.TrainingCommandService._start_train_after_preflight
+    )
     original_service = get_application_service(test_app.study)
     monkeypatch.setattr(
         training_service_module.TrainingCommandService,
         "_start_train_after_preflight",
-        fake_start_train_after_preflight,
+        observe_start,
     )
     service = get_application_service(test_app.study)
     assert service is original_service
@@ -1106,24 +1067,6 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
     _click(qtbot, test_app.nav_btns[2])
     _wait_for_workflow_panel(qtbot, test_app, 2, "training_panel")
 
-    split_config = DataSplittingConfig(
-        train_type=TrainingType.IND,
-        is_cross_validation=False,
-        val_splitter_list=[
-            DataSplitter(
-                split_type=ValSplitByType.TRIAL,
-                value_var="0.25",
-                split_unit=SplitUnit.RATIO,
-            )
-        ],
-        test_splitter_list=[
-            DataSplitter(
-                split_type=SplitByType.TRIAL,
-                value_var="0.25",
-                split_unit=SplitUnit.RATIO,
-            )
-        ],
-    )
     split_service = get_application_service(test_app.study)
     split_context = split_service.get_dataset_split_context(
         DatasetSplitContextRequest(
@@ -1132,8 +1075,8 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
     )
     assert split_context.context.epoch_available is True
     split_payload = {
-        "train_type": split_config.train_type.value,
-        "is_cross_validation": split_config.is_cross_validation,
+        "train_type": TrainingType.IND.value,
+        "is_cross_validation": False,
         "val_splitters": [
             {
                 "split_type": ValSplitByType.TRIAL.value,
@@ -1195,24 +1138,6 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         def get_result(self):
             return ModelHolder(EEGNet, {}, None)
 
-    def accept_settings(dialog):
-        dialog.device_combo.setCurrentIndex(dialog.device_combo.findData("cpu"))
-        for entry, value in (
-            (dialog.epoch_entry, "1"),
-            (dialog.bs_entry, "2"),
-            (dialog.lr_entry, "0.001"),
-            (dialog.repeat_entry, "1"),
-            (dialog.checkpoint_entry, "0"),
-        ):
-            entry.selectAll()
-            qtbot.keyClicks(entry, value)
-        dialog.evaluation_combo.setCurrentIndex(
-            dialog.evaluation_combo.findData(TrainingEvaluation.VAL_ACC)
-        )
-        dialog.output_dir = str(tmp_path / "training-output")
-        dialog.accept()
-        return dialog.result()
-
     with patch(
         "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog", FakeSplitDialog
     ):
@@ -1249,7 +1174,7 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
 
     with patch(
         "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog.exec",
-        accept_settings,
+        lambda dialog: _accept_cpu_settings(qtbot, tmp_path, dialog),
     ):
         _click(qtbot, test_app.training_panel.sidebar.btn_setting)
     training_state = _application_state(test_app.study)["training"]
@@ -1264,9 +1189,9 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         return_value=QMessageBox.StandardButton.Yes,
     ):
         _click(qtbot, test_app.training_panel.sidebar.btn_start)
-        qtbot.waitUntil(lambda: len(fake_train_calls) == 1, timeout=5000)
+        qtbot.waitUntil(lambda: len(train_calls) == 1, timeout=5000)
 
-    assert len(fake_train_calls) == 1
+    assert len(train_calls) == 1
     _wait_for_dataset_count(qtbot, test_app.study, 1)
     dataset_state = _application_state(test_app.study)["dataset"]
     assert dataset_state["count"] == EXPECTED_PRODUCT_WALKTHROUGH_SPLIT_SUMMARY["count"]
@@ -1278,7 +1203,7 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
     qtbot.waitUntil(
         lambda: _application_state(test_app.study)["training"]["finished_run_count"]
         == 1,
-        timeout=5000,
+        timeout=30000,
     )
     training_state = _application_state(test_app.study)["training"]
     assert training_state["has_trainer"] is True
