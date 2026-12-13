@@ -573,13 +573,7 @@ def _validate_training_curves(
             label="training curve",
             required_kind="training_curves",
         )
-        try:
-            payload = json.loads(source.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise EvidencePublicationError(
-                f"{dataset_id}: training curve file is unreadable"
-            ) from exc
-        rows = payload.get("rows") if isinstance(payload, dict) else None
+        rows = _read_json(source.path, f"{dataset_id}: training curve file").get("rows")
         if not has_training_curve(rows):
             raise EvidencePublicationError(
                 f"{dataset_id}: training curve has no observed multi-point history"
@@ -731,6 +725,39 @@ def _limitations(
     return limitations
 
 
+CASE_STAGES = (
+    ("Source and dataset", "source_and_dataset"),
+    ("Import scope", "import_scope"),
+    ("Labels and metadata", "labels_and_metadata"),
+    ("Preprocess", "preprocess"),
+    ("Epoch", "epoch"),
+    ("Split", "split"),
+    ("Model and training", "model_and_training"),
+    ("Evaluation", "evaluation"),
+    ("Saliency", "saliency"),
+    ("Reproducibility and limitations", "reproducibility_and_limitations"),
+)
+
+ARTIFACT_STAGES = {
+    "training_curves": ("model_and_training", "evaluation"),
+    "import_review_screenshot": ("import_scope", "labels_and_metadata"),
+    "evaluation_screenshot": ("evaluation",),
+    "saliency_screenshot": ("saliency",),
+}
+
+
+def stage_evidence(
+    receipts: Sequence[Mapping[str, Any]], summary: str
+) -> dict[str, list[str]]:
+    """Keep the summary first, then the matching artifacts in receipt order."""
+    stages = {key: [summary] for _, key in CASE_STAGES}
+    for item in receipts:
+        if item["kind"] != "bounded_metrics":
+            for key in ARTIFACT_STAGES[item["kind"]]:
+                stages[key].append(item["reference"])
+    return stages
+
+
 def _publication_plans(
     verified: Mapping[str, Mapping[str, Any]],
     *,
@@ -746,51 +773,24 @@ def _publication_plans(
         if not RUN_ID.fullmatch(case_id):
             raise EvidencePublicationError(f"{dataset_id}: case id is invalid")
         prefix = (
-            Path("assets")
-            / "evidence"
-            / "moabb"
+            Path("assets/evidence/moabb")
             / case_id
             / f"{capture['run_id']}-{manifest_sha}"
         )
         receipts: list[dict[str, Any]] = []
-        stage_references: dict[str, list[str]] = {
-            "source_and_dataset": [],
-            "import_scope": [],
-            "labels_and_metadata": [],
-            "preprocess": [],
-            "epoch": [],
-            "split": [],
-            "model_and_training": [],
-            "evaluation": [],
-            "saliency": [],
-            "reproducibility_and_limitations": [],
-        }
-        for curve in evidence["curves"]:
-            plan = _copy_plan(curve, prefix=prefix, docs_root=docs_root)
+        for source in (*evidence["curves"], *evidence["screenshots"].values()):
+            plan = _copy_plan(source, prefix=prefix, docs_root=docs_root)
             plans.append(plan)
             receipts.append(_receipt(plan))
-            stage_references["model_and_training"].append(plan.reference)
-            stage_references["evaluation"].append(plan.reference)
-        for stage_name, screenshot in evidence["screenshots"].items():
-            plan = _copy_plan(screenshot, prefix=prefix, docs_root=docs_root)
-            plans.append(plan)
-            receipts.append(_receipt(plan))
-            if stage_name == "import_review":
-                stage_references["import_scope"].append(plan.reference)
-                stage_references["labels_and_metadata"].append(plan.reference)
-            else:
-                stage_references[stage_name].append(plan.reference)
 
-        summary = _bounded_summary(
-            capture=capture,
-            evidence=evidence,
-            manifest_sha=manifest_sha,
-        )
+        summary = _bounded_summary(capture, evidence, manifest_sha)
         summary_content = (
             json.dumps(summary, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
         ).encode("utf-8")
         summary_sha = hashlib.sha256(summary_content).hexdigest()
-        summary_ref = (prefix / f"bounded-metrics-{summary_sha}.json").as_posix()
+        summary_ref = (
+            prefix / artifact_name("bounded_metrics", summary_sha)
+        ).as_posix()
         summary_plan = _WritePlan(
             target=docs_root / summary_ref,
             reference=summary_ref,
@@ -801,8 +801,6 @@ def _publication_plans(
         )
         plans.append(summary_plan)
         receipts.append(_receipt(summary_plan))
-        for references in stage_references.values():
-            references.insert(0, summary_ref)
         evidence_files = [item["reference"] for item in receipts]
         published[dataset_id] = {
             "publication_status": PUBLICATION_STATUS,
@@ -816,9 +814,7 @@ def _publication_plans(
             "publication": {
                 "schema_version": PUBLICATION_SCHEMA_VERSION,
                 "input_manifest_sha256": manifest_sha,
-                "application_source_digest": capture["application_source"][
-                    "source_digest"
-                ],
+                "application_source_digest": summary["application"]["source_digest"],
                 "registry_sha256": capture["registry"]["sha256"],
                 "execution_sha256": evidence["execution_sha256"],
                 "published_artifacts": receipts,
@@ -827,7 +823,7 @@ def _publication_plans(
             "metrics": evidence["metrics"],
             "limitations": evidence["limitations"],
             "saliency_methods": evidence["saliency_methods"],
-            "stage_evidence": stage_references,
+            "stage_evidence": stage_evidence(receipts, summary_ref),
         }
     total = sum(plan.size_bytes for plan in plans)
     if total > MAX_PUBLISHED_TOTAL_BYTES:
@@ -838,7 +834,6 @@ def _publication_plans(
 
 
 def _bounded_summary(
-    *,
     capture: Mapping[str, Any],
     evidence: Mapping[str, Any],
     manifest_sha: str,
@@ -867,14 +862,17 @@ def _bounded_summary(
     }
 
 
+def artifact_name(kind: str, digest: str) -> str:
+    suffix = ".png" if kind.endswith("_screenshot") else ".json"
+    return f"{kind.replace('_', '-')}-{digest}{suffix}"
+
+
 def _copy_plan(source: _CopySource, *, prefix: Path, docs_root: Path) -> _WritePlan:
     if source.size_bytes > MAX_PUBLISHED_FILE_BYTES:
         raise EvidencePublicationError(
             f"verified {source.kind} exceeds the per-file publication budget"
         )
-    suffix = source.path.suffix.casefold()
-    kind = re.sub(r"[^a-z0-9]+", "-", source.kind.casefold()).strip("-")
-    reference = (prefix / f"{kind}-{source.sha256}{suffix}").as_posix()
+    reference = (prefix / artifact_name(source.kind, source.sha256)).as_posix()
     return _WritePlan(
         target=docs_root / reference,
         reference=reference,

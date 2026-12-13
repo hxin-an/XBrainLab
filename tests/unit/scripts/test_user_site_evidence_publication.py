@@ -531,59 +531,18 @@ def test_published_asset_conflict_fails_closed(
         _publish(fixture)
 
 
-def test_generated_case_renders_bounded_metrics_screenshots_and_limits() -> None:
+def test_generated_case_renders_bounded_metrics_screenshots_and_limits(
+    publication_fixture,
+) -> None:
     source = json.loads(user_site.MOABB_SOURCE.read_text(encoding="utf-8"))
     dataset = next(item for item in source["datasets"] if item["id"] == DATASET_IDS[0])
-    summary = "assets/evidence/moabb/case/run-" + "d" * 64 + "/metrics.json"
-    screenshot = "assets/evidence/moabb/case/run-" + "d" * 64 + "/saliency.png"
-    published = {
-        "publication_status": "bounded",
-        "identity": {
-            "manifest_id": f"sha256:{'d' * 64}",
-            "app_revision": "a" * 40,
-            "run_id": "capture-20260809",
-            "dataset_revision": "e" * 64,
-            "evidence_files": [summary, screenshot],
-        },
-        "publication": {
-            "schema_version": "1.0.0",
-            "input_manifest_sha256": "d" * 64,
-            "application_source_digest": "f" * 64,
-            "registry_sha256": "1" * 64,
-            "execution_sha256": "2" * 64,
-            "published_artifacts": [
-                {
-                    "reference": summary,
-                    "kind": "bounded_metrics",
-                    "sha256": "3" * 64,
-                    "size_bytes": 10,
-                },
-                {
-                    "reference": screenshot,
-                    "kind": "saliency_screenshot",
-                    "sha256": "4" * 64,
-                    "size_bytes": 20,
-                },
-            ],
-        },
-        "published_artifacts": [],
-        "metrics": [
-            {
-                "plan_index": 0,
-                "split": "test",
-                "sample_count": 20,
-                "class_labels": {"0": "left", "1": "right"},
-                "values": {"accuracy": 0.75, "balanced_accuracy": 0.74},
-                "acceptance_rules": [],
-            }
-        ],
-        "limitations": ["One run only.", "No <external> Windows acceptance."],
-        "saliency_methods": ["Gradient"],
-        "stage_evidence": {
-            key: [summary, screenshot] if key == "saliency" else [summary]
-            for _, key in user_site.CASE_STAGES
-        },
-    }
+    published = _publish(publication_fixture)["datasets"][dataset["id"]]
+    published["limitations"].append("No <external> Windows acceptance.")
+    screenshot = next(
+        item["reference"]
+        for item in published["published_artifacts"]
+        if item["kind"] == "saliency_screenshot"
+    )
 
     record = user_site._new_moabb_record(
         source,
@@ -598,7 +557,7 @@ def test_generated_case_renders_bounded_metrics_screenshots_and_limits() -> None
     assert "Observed held-out metrics" in page
     assert "| Test plan | Samples | Accuracy | Balanced accuracy |" in page
     assert "| 1 | 20 | 0.750 | 0.740 |" in page
-    assert f"![Saliency evidence] (../{screenshot})".replace("] (", "](") in page
+    assert f"![Saliency evidence](../{screenshot})" in page
     assert "No &lt;external&gt; Windows acceptance." in page
     assert "No measured value is published" not in page
 
@@ -643,53 +602,80 @@ def test_normal_site_validation_rehashes_published_receipts(
     dataset_id = DATASET_IDS[0]
     result = published["datasets"][dataset_id]
     case_id = fixture["case_ids"][dataset_id]["case_id"]
-    record = {
-        "case_id": case_id,
-        "publication_status": "bounded",
-        "identity": result["identity"],
-        "publication": result["publication"],
-        "observations": {
-            "metrics": result["metrics"],
-            "limitations": result["limitations"],
-            "saliency_methods": result["saliency_methods"],
-        },
-        "stages": {
-            key: {"status": "bounded", "evidence_files": references}
-            for key, references in result["stage_evidence"].items()
-        },
-    }
+    source = json.loads(user_site.MOABB_SOURCE.read_text(encoding="utf-8"))
+    dataset = next(item for item in source["datasets"] if item["id"] == dataset_id)
+    record = user_site._new_moabb_record(
+        source,
+        dataset,
+        existing=None,
+        source_digest=published["registry_sha256"],
+        published=result,
+    )
+    record["case_id"] = case_id
     monkeypatch.setattr(user_site, "ROOT", tmp_path)
     monkeypatch.setattr(user_site, "DOCS_DIR", fixture["docs_dir"])
     record_path = tmp_path / "record.yml"
     record_path.write_text("record: test\n", encoding="utf-8")
 
-    failures: list[str] = []
-    user_site._check_moabb_publication_record(
-        record,
-        record_path,
-        dataset_id=dataset_id,
-        source_digest=published["registry_sha256"],
-        failures=failures,
-    )
-    assert failures == []
+    def validate(candidate):
+        failures: list[str] = []
+        user_site._check_moabb_publication_record(
+            candidate,
+            record_path,
+            dataset_id=dataset_id,
+            source_digest=published["registry_sha256"],
+            failures=failures,
+        )
+        return failures
 
+    assert not validate(record)
+    stages = record["stages"]
+    wrong_stage = stages | {"saliency": stages["evaluation"]}
+    assert validate(record | {"stages": wrong_stage})
+    assert validate(record | {"stages": {}})
+    assert validate(
+        record | {"identity": result["identity"] | {"evidence_files": [{}]}}
+    )
+    assert validate(
+        record
+        | {"observations": record["observations"] | {"saliency_methods": ["invented"]}}
+    )
+
+    receipts = result["publication"]["published_artifacts"]
     metrics_receipt = next(
+        item for item in receipts if item["kind"] == "bounded_metrics"
+    )
+    by_kind = {item["kind"]: item["reference"] for item in receipts}
+    swapped = {
+        by_kind["saliency_screenshot"]: by_kind["evaluation_screenshot"],
+        by_kind["evaluation_screenshot"]: by_kind["saliency_screenshot"],
+    }
+    mislabeled = [
         item
-        for item in result["publication"]["published_artifacts"]
-        if item["kind"] == "bounded_metrics"
+        | {
+            "kind": "saliency_screenshot"
+            if item["kind"] == "evaluation_screenshot"
+            else "evaluation_screenshot"
+        }
+        if item["reference"] in swapped
+        else item
+        for item in receipts
+    ]
+    mismatched = {
+        key: stage
+        | {"evidence_files": [swapped.get(ref, ref) for ref in stage["evidence_files"]]}
+        for key, stage in stages.items()
+    }
+    assert validate(
+        record
+        | {
+            "publication": record["publication"] | {"published_artifacts": mislabeled},
+            "stages": mismatched,
+        }
     )
-    publication_io_path(fixture["docs_dir"] / metrics_receipt["reference"]).write_bytes(
-        b"changed"
-    )
-    user_site._check_moabb_publication_record(
-        record,
-        record_path,
-        dataset_id=dataset_id,
-        source_digest=published["registry_sha256"],
-        failures=failures,
-    )
-
-    assert any("artifact integrity failed" in failure for failure in failures)
+    summary = publication_io_path(fixture["docs_dir"] / metrics_receipt["reference"])
+    summary.write_bytes(b"changed")
+    assert any("artifact integrity failed" in failure for failure in validate(record))
 
 
 @pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
