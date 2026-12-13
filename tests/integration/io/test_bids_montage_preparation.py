@@ -55,7 +55,8 @@ def test_mne_bids_tiny_resolves_captrak_geometry_and_explicit_na_rows() -> None:
         BidsMontageRecordingRequest(str(recording), channel_names, channel_types),
     )
     receipt = admit_bids_montage_resources(requests)
-    resources = receipt.resources_for(recording)
+    ((source, resources),) = receipt.recording_resources
+    assert source == str(recording)
     snapshot = prepare_bids_montage(requests, generation=11, resource_receipt=receipt)
 
     assert len(resources) == 2

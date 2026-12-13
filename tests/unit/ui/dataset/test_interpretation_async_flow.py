@@ -1297,8 +1297,8 @@ def test_repreview_cancel_reopens_the_preserved_label_draft(
 
     outcome = coordinator._repreview_interpretation_async(
         source=_ReviewSource("/data", "bids", ("events.tsv",)),
-        choices=choices,
-        review_state=review_state,
+        choices=deepcopy(choices),
+        review_state=deepcopy(review_state),
         initial_step=step,
     )
 

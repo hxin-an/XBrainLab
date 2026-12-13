@@ -20,12 +20,6 @@ class _HostConfigureTrainingCommand(ConfigureTrainingCommand):
     edited_fields: frozenset[TrainingRecommendationField] = frozenset()
     resource_preview_receipt: TrainingResourcePreviewReceipt | None = None
 
-    @property
-    def edited_recommendation_fields(
-        self,
-    ) -> frozenset[TrainingRecommendationField]:
-        return self.edited_fields
-
 
 def attach_training_submission_provenance(
     command: ConfigureTrainingCommand,

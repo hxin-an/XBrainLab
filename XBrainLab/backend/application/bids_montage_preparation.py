@@ -142,16 +142,6 @@ class BidsMontageResourceReceipt:
     def recording_paths(self) -> tuple[str, ...]:
         return tuple(path for path, _resources in self.recording_resources)
 
-    def resources_for(self, recording_path: str | Path) -> tuple[str, ...]:
-        canonical = _canonical_or_lexical(recording_path)
-        for admitted_recording, resources in self.recording_resources:
-            if admitted_recording == canonical:
-                return resources
-        raise PreconditionError(
-            "BIDS montage preparation was denied because the recording is outside "
-            "the admitted resource receipt."
-        )
-
 
 @dataclass(frozen=True, slots=True)
 class MontageResourceProvenance:

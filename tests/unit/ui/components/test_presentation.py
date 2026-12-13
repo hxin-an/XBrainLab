@@ -1,4 +1,3 @@
-from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QLabel
 
 from XBrainLab.ui.components.presentation import ElidingComboBox, ResponsiveControlsBar
@@ -10,12 +9,13 @@ def test_eliding_combo_box_elides_display_without_losing_selection(qtbot):
     selection = "Fold 1: EEGNet with a deliberately long model label"
     payload = object()
     combo.addItem(selection, payload)
-    combo.resize(150, combo.sizeHint().height())
+    width = combo.fontMetrics().horizontalAdvance("Fold 1: EEGNet with a deliberately")
+    combo.resize(width, combo.sizeHint().height())
     combo.show()
     qtbot.wait(0)
 
-    assert combo.elideMode() == Qt.TextElideMode.ElideRight
-    assert combo.elided_current_text() != selection
+    visible = combo.elided_current_text()
+    assert visible.startswith("Fold") and visible.endswith(("…", "..."))
     assert combo.currentText() == selection
     assert combo.currentData() is payload
     assert combo.toolTip() == selection

@@ -50,6 +50,7 @@ from XBrainLab.backend.application.training_submission import (
     _HostConfigureTrainingCommand,
     model_configuration,
     training_configuration,
+    training_submission_edited_fields,
     training_submission_resource_preview_receipt,
 )
 from XBrainLab.backend.model_base.model_catalog import get_model_spec
@@ -392,7 +393,7 @@ def test_configure_training_command_preserves_auto_and_exact_edited_fields(
     assert command.device == "auto"
     assert command.optimizer_params == {"weight_decay": 0.01}
     assert isinstance(command, _HostConfigureTrainingCommand)
-    assert command.edited_recommendation_fields == frozenset(
+    assert training_submission_edited_fields(command) == frozenset(
         {
             TrainingRecommendationField.EPOCHS,
             TrainingRecommendationField.OPTIMIZER,
@@ -894,7 +895,7 @@ def test_training_setting_prefills_backend_recommendation_then_explicit_proposal
         ),
     }
     submitted = apply_configuration.call_args.args[0]
-    assert submitted.edited_recommendation_fields == frozenset(
+    assert training_submission_edited_fields(submitted) == frozenset(
         {
             TrainingRecommendationField.EPOCHS,
             TrainingRecommendationField.LEARNING_RATE,
@@ -1058,7 +1059,13 @@ def test_configure_training_previews_selected_model_recommendation_before_commit
     }
     submitted = apply_configuration.call_args.args[0]
     assert submitted.model_name == "braindecode.eegconformer"
-    assert submitted.edited_recommendation_fields == frozenset()
+    assert isinstance(submitted, _HostConfigureTrainingCommand)
+    assert (submitted.epoch, submitted.batch_size, submitted.learning_rate) == (
+        75,
+        16,
+        0.0003,
+    )
+    assert training_submission_edited_fields(submitted) == frozenset()
 
 
 @pytest.mark.parametrize("combined", [False, True])

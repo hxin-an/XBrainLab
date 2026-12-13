@@ -173,8 +173,9 @@ def test_montage_inheritance_consumes_current_index_without_rewalking_root(
     expected = tuple(str(path.resolve()) for path in inherited)
     indexed = admit_bids_montage_resources((request,), bids_index=index)
     automatic = admit_bids_montage_resources((request,))
-    assert indexed.resources_for(recording) == expected
-    assert automatic.resources_for(recording) == expected
+    expected_mapping = ((str(recording.resolve()), expected),)
+    assert indexed.recording_resources == expected_mapping
+    assert automatic.recording_resources == expected_mapping
 
 
 @pytest.mark.parametrize("consumer", ["explicit", "automatic", "admitted"])
@@ -276,12 +277,13 @@ def test_montage_registry_chooses_nested_exact_bids_root(tmp_path: Path) -> None
     parent_index = build_bids_dataset_index(parent)
 
     request = BidsMontageRecordingRequest(str(recording), ("Cz",))
-    resources = admit_bids_montage_resources((request,)).resources_for(recording)
+    receipt = admit_bids_montage_resources((request,))
 
     assert not any(
         item.file == str(recording.resolve()) for item in parent_index.recordings
     )
-    assert resources == tuple(str(path.resolve()) for path in inherited)
+    expected = tuple(str(path.resolve()) for path in inherited)
+    assert receipt.recording_resources == ((str(recording.resolve()), expected),)
 
 
 def test_admitted_receipt_rejects_same_size_sidecar_change_before_parser_entry(

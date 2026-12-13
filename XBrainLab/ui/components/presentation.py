@@ -104,12 +104,7 @@ class ElidingComboBox(QComboBox):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._elide_mode = Qt.TextElideMode.ElideRight
         self.currentTextChanged.connect(self._sync_selection_tooltip)
-
-    def elideMode(self) -> Qt.TextElideMode:  # noqa: N802
-        """Return the elision mode used for the closed combo selection."""
-        return self._elide_mode
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802
         """Honor an explicit compact width because the closed text is elided."""
@@ -134,7 +129,7 @@ class ElidingComboBox(QComboBox):
         )
         return self.fontMetrics().elidedText(
             self.currentText(),
-            self._elide_mode,
+            Qt.TextElideMode.ElideRight,
             max(text_rect.width() - 4, 0),
         )
 
