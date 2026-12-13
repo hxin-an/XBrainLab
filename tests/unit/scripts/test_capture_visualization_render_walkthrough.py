@@ -29,14 +29,11 @@ from scripts.validation.capture_artifacts import (
     source_identity_digest,
 )
 from scripts.validation.capture_visualization_render_walkthrough import (
-    RENDER_TAB_SPECS,
     ROOT,
-    THREE_D_TAB_SPECS,
     _artifact_metadata_for_runtime,
     _artifact_path,
     _capture_matplotlib_window,
     _claim_boundary_for_runtime,
-    _command_payload,
     _compose_native_framebuffer,
     _compute_saliency_for_capture,
     _control_label_pair_gaps,
@@ -393,7 +390,6 @@ def test_wait_for_saliency_render_waits_through_backend_loading_label(
 
 
 def test_wait_for_3d_capture_observes_runtime_probe_terminal_state(qapp) -> None:
-    expected_reason = THREE_D_TAB_SPECS[0]["expected_reason"]
     widget = cast(Any, QWidget())
     label = QLabel("Checking 3D runtime...", widget)
     label.show()
@@ -415,8 +411,6 @@ def test_wait_for_3d_capture_observes_runtime_probe_terminal_state(qapp) -> None
     terminal = _wait_for_3d_capture_terminal_state(
         qapp,
         widget,
-        expected_outcome="blocked",
-        expected_reason=expected_reason,
         timeout_ms=2000,
     )
 
@@ -482,9 +476,12 @@ class _FramebufferCanvas(QWidget):
         return frame
 
 
+@pytest.mark.parametrize("fallback", [False, True])
 def test_matplotlib_window_capture_composes_canvas_without_losing_shell(
     qapp,
     tmp_path,
+    fallback,
+    monkeypatch,
 ) -> None:
     window = QMainWindow()
     content = QWidget()
@@ -493,7 +490,15 @@ def test_matplotlib_window_capture_composes_canvas_without_losing_shell(
     header.setStyleSheet("background: rgb(40, 45, 50); color: white;")
     header.setFixedHeight(30)
     canvas = _FramebufferCanvas()
-    canvas.setStyleSheet("background: rgb(16, 18, 20);")
+    if fallback:
+
+        def released():
+            raise RuntimeError("renderer was released")
+
+        monkeypatch.setattr(canvas, "buffer_rgba", released)
+        canvas.setStyleSheet("background: rgb(160, 80, 55);")
+    else:
+        canvas.setStyleSheet("background: rgb(16, 18, 20);")
     canvas.setMinimumSize(160, 160)
     footer = QLabel("Application status")
     footer.setStyleSheet("background: rgb(35, 40, 45); color: white;")
@@ -518,49 +523,9 @@ def test_matplotlib_window_capture_composes_canvas_without_losing_shell(
     assert capture_code == 0
     assert canvas.isVisible()
     with Image.open(screenshot) as image:
-        assert image.getpixel((120, 120)) == (180, 70, 45)
-        assert image.getpixel((20, 15)) != (180, 70, 45)
-
-
-def test_matplotlib_window_capture_falls_back_to_visible_qt_canvas(
-    qapp,
-    tmp_path,
-) -> None:
-    class QtOnlyCanvas(QWidget):
-        def draw(self) -> None:
-            return None
-
-        def buffer_rgba(self) -> np.ndarray:
-            raise RuntimeError("renderer was released")
-
-    window = QMainWindow()
-    content = QWidget()
-    layout = QVBoxLayout(content)
-    canvas = QtOnlyCanvas()
-    canvas.setStyleSheet("background: rgb(180, 70, 45);")
-    canvas.setMinimumSize(160, 160)
-    layout.addWidget(canvas)
-    window.setCentralWidget(content)
-    window.resize(240, 240)
-    window.show()
-    qapp.processEvents()
-    geometry = capture_script._widget_geometry(canvas, window)
-    screenshot = tmp_path / "qt-canvas-fallback.png"
-
-    capture_code = _capture_matplotlib_window(
-        window,
-        canvas,
-        screenshot,
-        canvas_geometry=geometry,
-    )
-
-    assert capture_code == 0
-    assert canvas.isVisible()
-    with Image.open(screenshot) as image:
-        pixel = image.getpixel((120, 120))
-        assert isinstance(pixel, tuple) and len(pixel) == 3
-        red, green, blue = pixel
-        assert red > green > blue
+        expected = (160, 80, 55) if fallback else (180, 70, 45)
+        assert image.getpixel((120, 120)) == expected
+        assert image.getpixel((20, 15)) != expected
 
 
 @pytest.mark.parametrize("missing_scrollbar", [False, True])
@@ -705,8 +670,6 @@ def test_wait_for_3d_capture_does_not_accept_plotter_creation_before_render(
         qapp,
         widget,
         window=window,
-        expected_outcome="rendered",
-        expected_reason="unused",
         timeout_ms=1,
     )
     assert incomplete["settled"] is False
@@ -721,8 +684,6 @@ def test_wait_for_3d_capture_does_not_accept_plotter_creation_before_render(
         qapp,
         widget,
         window=window,
-        expected_outcome="rendered",
-        expected_reason="unused",
         timeout_ms=1000,
     )
 
@@ -746,84 +707,35 @@ def payload(rendered_report):
     return json.loads(rendered_report)
 
 
-def _interactive_payload_with_screenshots(payload, tmp_path):
-    # Offscreen cannot produce an interactive framebuffer. Keep just this seam synthetic.
-    payload["three_d_runtime"] = {
-        "qt_platform": "xcb",
-        "configured_qt_platform": "xcb",
-        "pyvista_off_screen": False,
-        "interactive_display": True,
-        "expected_outcome": "rendered",
-        "capture_method": "vtk_framebuffer_composite",
-    }
-    payload["blocked_renders"] = []
-    screenshot = tmp_path / "3d-interactive.png"
-    image = Image.new("RGB", (160, 120), (24, 28, 32))
-    image.paste((20, 112, 174), (0, 4, 160, 6))
-    for y in range(16, 108):
-        for x in range(18, 146):
-            image.putpixel(
-                (x, y),
-                (40 + (x % 160), 35 + (y % 120), 190 - (x % 90)),
-            )
-    image.save(screenshot)
-    pixels = {"x": 18, "y": 16, "width": 64, "height": 64}
-    payload["interactive_renders"] = [
-        {
-            "tab": "3D Plot",
-            "screenshot": str(screenshot),
-            "screenshot_sha256": hashlib.sha256(screenshot.read_bytes()).hexdigest(),
-            "ok": True,
-            "outcome": "rendered",
-            "terminal_settled": True,
-            "plotter_created": True,
-            "plotter_visible": True,
-            "plotter_geometry": {"ok": True, **pixels},
-            "window_size": {"width": 160, "height": 120},
-            "render_evidence": {
-                "ok": True,
-                "render_window_rendered": True,
-                "render_window_size": {"width": 640, "height": 480},
-                "actor_count": 4,
-                "last_render_seconds": 0.01,
-            },
-            "orientation_bindings": {
-                stage: {
-                    "ok": True,
-                    "reason": "",
-                    "parent_renderer_matches_plotter": True,
-                    "renderer_is_overlay": True,
-                    "renderer_viewport": [0.8, 0.8, 1.0, 1.0],
-                }
-                for stage in (
-                    "initial_render",
-                    "after_resize",
-                    "after_tab_return",
-                )
-            },
-            "screenshot_region": _screenshot_region_evidence(
-                screenshot,
-                pixels,
-                window_size={"width": 160, "height": 120},
-            ),
-            "capture_method": "vtk_framebuffer_composite",
-        }
-    ]
-    return payload
+@pytest.fixture
+def interactive_payload(payload, orientation_capture_with_delayed_layout):
+    def with_frame():
+        result, *_ = orientation_capture_with_delayed_layout(
+            layout_delay_ms=10, capture=True
+        )
+        payload["three_d_runtime"] = _three_d_runtime_contract(
+            platform_name="xcb", environment={}
+        )
+        payload["blocked_renders"] = []
+        payload["interactive_renders"] = [result]
+        return payload
+
+    return with_frame
 
 
-def test_render_tab_specs_cover_matplotlib_saliency_views():
-    assert [spec["tab"] for spec in RENDER_TAB_SPECS] == [
+def test_rendered_tabs_and_commands(payload):
+    assert [render["tab"] for render in payload["renders"]] == [
         "Saliency Map",
         "Spectrogram",
         "Topographic Map",
     ]
-
-
-def test_three_d_tab_specs_cover_blocked_and_interactive_artifacts():
-    assert [spec["tab"] for spec in THREE_D_TAB_SPECS] == ["3D Plot"]
-    assert THREE_D_TAB_SPECS[0]["screenshot"].endswith("3d-blocked.png")
-    assert THREE_D_TAB_SPECS[0]["interactive_screenshot"].endswith("3d-interactive.png")
+    (blocked,) = payload["blocked_renders"]
+    assert blocked["tab"] == "3D Plot"
+    assert Path(blocked["screenshot"]).name.startswith(
+        "visualization-render-3d-blocked-"
+    )
+    assert payload["application_visualize"]["command"] == "visualize"
+    assert payload["application_visualize"]["ok"] is True
 
 
 def test_capture_script_uses_product_qt_runtime_bootstrap() -> None:
@@ -896,10 +808,6 @@ def _rejection(payload):
     ok, reason = validate_visualization_render_payload(payload)
     assert ok is False
     return reason
-
-
-def test_validate_visualization_payload_accepts_rendered_tabs(payload):
-    assert validate_visualization_render_payload(payload) == (True, "")
 
 
 @pytest.mark.parametrize("state_kind", ["missing", "empty", "null"])
@@ -1128,10 +1036,10 @@ def test_validate_visualization_payload_rejects_invalid_tab_evidence(
 
 @pytest.mark.parametrize("group", ["renders", "interactive_renders", "blocked_renders"])
 def test_saved_screenshot_rejects_erased_render_with_valid_digest(
-    payload, tmp_path, group
+    payload, tmp_path, group, interactive_payload
 ):
     if group == "interactive_renders":
-        _interactive_payload_with_screenshots(payload, tmp_path)
+        interactive_payload()
     render = payload[group][0]
     path = Path(render["screenshot"])
     rect = render["screenshot_region"]["pixel_rect"]
@@ -1156,22 +1064,30 @@ def test_saved_screenshot_rejects_erased_render_with_valid_digest(
     ],
 )
 def test_saved_3d_rejects_painted_crop_outside_widget(
-    payload, tmp_path, group, geometry
+    payload, interactive_payload, group, geometry
 ):
     if group == "interactive_renders":
-        _interactive_payload_with_screenshots(payload, tmp_path)
+        interactive_payload()
     render = payload[group][0]
     # Leave the PNG and its correctly measured painted crop intact.
-    render[geometry] = {"ok": True, "x": 2, "y": 20, "width": 10, "height": 20}
+    render[geometry] = {
+        "ok": True,
+        "x": 1150 if group == "interactive_renders" else 2,
+        "y": 100 if group == "interactive_renders" else 20,
+        "width": 10,
+        "height": 20,
+    }
 
     reason = _rejection(payload)
     assert "visually empty" in reason, reason
 
 
 @pytest.mark.parametrize("group", ["renders", "interactive_renders", "blocked_renders"])
-def test_failed_render_cannot_be_hidden_by_a_later_copy(payload, tmp_path, group):
+def test_failed_render_cannot_be_hidden_by_a_later_copy(
+    payload, interactive_payload, group
+):
     if group == "interactive_renders":
-        _interactive_payload_with_screenshots(payload, tmp_path)
+        interactive_payload()
     records = payload[group]
     records.insert(0, {**records[0], "ok": False})
     assert "duplicate" in _rejection(payload).lower()
@@ -1198,25 +1114,10 @@ def test_validate_visualization_payload_requires_3d_blocked_reason(payload):
     assert "3D Plot" in _rejection(payload)
 
 
-def test_validate_visualization_payload_accepts_xcb_interactive_3d_render(
-    payload,
-    tmp_path,
-) -> None:
-    ok, reason = validate_visualization_render_payload(
-        _interactive_payload_with_screenshots(payload, tmp_path)
-    )
-
-    assert ok is True, reason
-    assert reason == ""
-
-
-def test_validate_visualization_payload_requires_orientation_binding_evidence(
-    payload,
-    tmp_path,
-) -> None:
-    _interactive_payload_with_screenshots(payload, tmp_path)
+def test_interactive_frame_requires_orientation_binding_evidence(interactive_payload):
+    payload = interactive_payload()
+    assert validate_visualization_render_payload(payload) == (True, "")
     del payload["interactive_renders"][0]["orientation_bindings"]
-
     assert "orientation" in _rejection(payload).lower()
 
 
@@ -1277,6 +1178,8 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
         tabs.addTab(QWidget(), "Other")
         tabs.addTab(widget, "3D Plot")
         window.setCentralWidget(tabs)
+        # Keep shell paint independent of the plot when the test erases it.
+        tabs.setStyleSheet("QTabWidget::pane { border: 8px solid #3f7585; }")
         window.resize(1200, 800)
         tabs.setCurrentIndex(1)
         qtbot.addWidget(window)
@@ -1288,7 +1191,7 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
 
         def create_plotter():
             plotter = cast(Any, QWidget(widget))
-            plotter.setGeometry(widget.rect())
+            plotter.setGeometry(widget.rect().adjusted(20, 20, -80, -20))
             render_window = SimpleNamespace(
                 GetActualSize=lambda: (plotter.width(), plotter.height()),
                 GetSize=lambda: (plotter.width(), plotter.height()),
@@ -1369,21 +1272,23 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
 
             def framebuffer(*, return_img):
                 frames.append((window.width(), widget.plotter_widget))
-                return np.random.default_rng(40).integers(
-                    0, 256, (80, 80, 3), dtype=np.uint8
-                )
+                pixels = np.full((80, 80, 3), (50, 100, 180), dtype=np.uint8)
+                pixels[:, :, 0] = np.arange(80)
+                return pixels
 
             plotters[0].screenshot = framebuffer
             result = capture_script._capture_3d_tab(
                 qapp,
                 window,
                 tmp_path,
-                capture_script.THREE_D_TAB_SPECS[0],
                 blocked=False,
             )
             assert result["ok"], result["failure_reason"]
+            assert Path(result["screenshot"]).name.startswith(
+                "visualization-render-3d-interactive-"
+            )
             assert frames == [(1200, plotters[0])]
-            evidence = result["orientation_bindings"]
+            evidence = result
         else:
             evidence = capture_script._capture_orientation_bindings(
                 qapp,
@@ -1406,6 +1311,7 @@ def test_orientation_capture_waits_for_delayed_layout_and_replacement_plotter(
             capture=True,
         )
     )
+    evidence = evidence["orientation_bindings"]
     assert all(
         evidence[stage]["ok"] for stage in capture_script._ORIENTATION_BINDING_STAGES
     )
@@ -1475,8 +1381,8 @@ def test_orientation_capture_ready_layout_does_not_accept_invalid_overlay(
         ),
     ],
 )
-def test_rejects_incomplete_xcb_frame(payload, tmp_path, field, damage, expected):
-    _interactive_payload_with_screenshots(payload, tmp_path)
+def test_rejects_incomplete_xcb_frame(interactive_payload, field, damage, expected):
+    payload = interactive_payload()
     payload["interactive_renders"][0][field] = damage
     reason = _rejection(payload)
     assert "3D Plot" in reason
@@ -1611,55 +1517,30 @@ def test_screenshot_region_fractions_count_pixels_not_distinct_colors():
     assert evidence["unique_color_count"] == 4
 
 
-def test_screenshot_region_evidence_rejects_flat_canvas(tmp_path):
-    path = tmp_path / "flat-canvas.png"
-    Image.new("RGB", (400, 300), (45, 45, 45)).save(path)
-
-    evidence = _screenshot_region_evidence(
-        path,
-        {"x": 40, "y": 30, "width": 300, "height": 220},
-        window_size={"width": 400, "height": 300},
-    )
-
-    assert evidence["ok"] is False
-    assert evidence["unique_color_count"] == 1
-    assert "visually empty" in evidence["reason"]
-
-
-def test_screenshot_region_evidence_accepts_rendered_canvas(tmp_path):
-    path = tmp_path / "rendered-canvas.png"
+@pytest.mark.parametrize("kind", ["flat", "rendered", "sparse"])
+def test_canvas_paint_thresholds(kind):
     image = Image.new("RGB", (400, 300), (45, 45, 45))
-    for x in range(80, 320):
-        color = (40 + (x % 180), 60 + (x % 120), 180 - (x % 100))
-        image.paste(color, (x, 70, x + 1, 240))
-    image.save(path)
-
+    if kind == "rendered":
+        for x in range(80, 320):
+            color = (40 + (x % 180), 60 + (x % 120), 180 - (x % 100))
+            image.paste(color, (x, 70, x + 1, 240))
+    elif kind == "sparse":
+        image.paste((255, 170, 0), (160, 145, 240, 150))
     evidence = _screenshot_region_evidence(
-        path,
+        image,
         {"x": 40, "y": 30, "width": 300, "height": 220},
         window_size={"width": 400, "height": 300},
+        allow_sparse_foreground=kind == "sparse",
     )
-
-    assert evidence["ok"] is True
-    assert evidence["unique_color_count"] > 32
-    assert evidence["chromatic_fraction"] > 0.01
-
-
-def test_screenshot_region_evidence_accepts_sparse_blocked_message(tmp_path):
-    path = tmp_path / "blocked-message.png"
-    image = Image.new("RGB", (400, 300), (45, 45, 45))
-    image.paste((255, 170, 0), (160, 145, 240, 150))
-    image.save(path)
-
-    evidence = _screenshot_region_evidence(
-        path,
-        {"x": 40, "y": 30, "width": 300, "height": 220},
-        window_size={"width": 400, "height": 300},
-        allow_sparse_foreground=True,
-    )
-
-    assert evidence["ok"] is True
-    assert evidence["dominant_color_fraction"] > 0.98
+    assert evidence["ok"] is (kind != "flat")
+    if kind == "flat":
+        assert evidence["unique_color_count"] == 1
+        assert "visually empty" in evidence["reason"]
+    elif kind == "rendered":
+        assert evidence["unique_color_count"] > 32
+        assert evidence["chromatic_fraction"] > 0.01
+    else:
+        assert evidence["dominant_color_fraction"] > 0.98
 
 
 def test_matplotlib_layout_evidence_detects_clipped_axis_label():
@@ -1761,22 +1642,6 @@ def test_render_markdown_records_render_claim_boundary(payload):
     assert "Saliency Map" in markdown
     assert "Topographic Map" in markdown
     assert "3D" in markdown
-
-
-def test_command_payload_uses_command_name_contract():
-    result = SimpleNamespace(
-        command_name="visualize",
-        ok=True,
-        failed=False,
-        message="Visualization summary ready.",
-        error_type=ErrorType.NONE,
-        diagnostics={"payload_type": "visualization_summary"},
-    )
-
-    payload = _command_payload(result)
-
-    assert payload["command"] == "visualize"
-    assert payload["ok"] is True
 
 
 def test_visualization_training_walkthrough_confirms_training_boundary():
