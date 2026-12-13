@@ -63,6 +63,7 @@ from XBrainLab.llm.agent.strict_envelope_recovery import (
     DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY,
     STRICT_ENVELOPE_EXHAUSTED_MESSAGE,
     StrictEnvelopeRecoveryAction,
+    StrictEnvelopeRecoveryDecision,
     StrictEnvelopeRecoveryRequest,
 )
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
@@ -406,12 +407,9 @@ class CaseTrajectoryResult:
     final_score: TargetEvalScore
     final_response: str
     attempts: tuple[ModelGenerationAttempt, ...]
-    receipt_origin: str | None = None
     # Controller-observed evidence remains separate from raw and semantic scores.
-    # Multi-turn trajectories retain the same projection per user turn.
     host_admission: dict[str, Any] | None = None
     product_terminal: dict[str, Any] | None = None
-    turn_observations: tuple[dict[str, Any], ...] = ()
 
 
 def _first_stage_for_tool(tool_name: str) -> PipelineStage:
@@ -656,21 +654,36 @@ def _proposed_command(envelope: ToolEnvelopeParseResult) -> ToolCommand:
     return envelope.command
 
 
-class _EvaluatorSignal:
-    """Minimal signal recorder for controller presentation calls without Qt."""
+class _ReplayDisplay:
+    """Sink for the product's status signal and timing callbacks during replay."""
 
-    def __init__(self) -> None:
-        self.events: list[tuple[Any, ...]] = []
-
-    def emit(self, *args: Any) -> None:
-        self.events.append(args)
-
-
-class _EvaluatorMetrics:
-    """Keep controller terminal methods callable without collecting runtime metrics."""
+    def emit(self, _status: str) -> None:
+        pass
 
     def finish_turn(self) -> None:
-        return None
+        pass
+
+
+class _ObservedRecovery:
+    """Record the production decision that the controller actually consumes."""
+
+    def __init__(self, attempts_used: int) -> None:
+        self.attempts_used = attempts_used
+        self.envelope: ToolEnvelopeParseResult | None = None
+        self.decision: StrictEnvelopeRecoveryDecision | None = None
+
+    def decide(
+        self, request: StrictEnvelopeRecoveryRequest
+    ) -> StrictEnvelopeRecoveryDecision:
+        if self.decision is not None:
+            raise RuntimeError("Duplicate recovery decision for one generation.")
+        if request.recovery_attempts_used != self.attempts_used:
+            raise RuntimeError(
+                "Controller retry count disagrees with actual generations."
+            )
+        self.envelope = request.envelope
+        self.decision = DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY.decide(request)
+        return self.decision
 
 
 _PolicyArgs = ParamSpec("_PolicyArgs")
@@ -689,27 +702,11 @@ class _EvaluatorControllerHarness:
         self._turn_orchestrator = AssistantTurnOrchestrator()
         self._turn_orchestrator.active_publication = PromptToolPublication.empty()
         self._tool_attempt_session = AssistantToolAttemptSession()
-        self._strict_envelope_recovery_policy = DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY
         self.pending_interactions = PendingInteractionCoordinator()
         self._conversation = ConversationHistory()
-        self.presentations: list[str] = []
-        self.metrics = _EvaluatorMetrics()
-        self.status_update = _EvaluatorSignal()
-        self.activity_changed = _EvaluatorSignal()
-        self.response_presentation_ready = _EvaluatorSignal()
-        self.confirmation_requested = _EvaluatorSignal()
-        self.processing_finished = _EvaluatorSignal()
-        self.is_processing = True
+        self.metrics = self.status_update = _ReplayDisplay()
         self._observed_decision: ToolAttemptDecision | None = None
         self._observed_terminal: dict[str, Any] | None = None
-        self.current_response = ""
-        self._recovery_generation_requested = False
-        runtime = _EvaluatorApplicationRuntime(publication)
-        self.assembler = ContextAssembler(
-            registry,
-            _PublicationBackedEvaluatorStudy(),
-            application_runtime=runtime,
-        )
         self._tool_attempt_coordinator = _precision_attempt_coordinator(
             registry,
             publication=publication,
@@ -720,7 +717,7 @@ class _EvaluatorControllerHarness:
 
     def _publish_response(self, text: str, **_kwargs: Any) -> None:
         """Record a trusted controller presentation without creating a Qt event."""
-        self.presentations.append(text)
+        self._message = text
 
     def _publish_activity(self, *_args: Any, **_kwargs: Any) -> None:
         """The evaluator intentionally has no activity presentation surface."""
@@ -758,11 +755,9 @@ class _EvaluatorControllerHarness:
 
     def _generate_response(self) -> bool:
         """Record a controller-requested retry; the evaluator owns model I/O."""
-        if self._tool_attempt_session.retry_count <= 0:
-            raise RuntimeError(
-                "Controller format retry did not record a recovery attempt."
-            )
-        self._recovery_generation_requested = True
+        if self._requested_retry is not None:
+            raise RuntimeError("Controller requested two retries for one generation.")
+        self._requested_retry = self._tool_attempt_session.retry_count
         return True
 
     def _handle_tool_envelope_failure(
@@ -778,25 +773,47 @@ class _EvaluatorControllerHarness:
         self._replay(LLMController._process_tool_call, command, response_text)
 
     def replay_controller_generation(
-        self,
-        response: str,
-    ) -> StrictEnvelopeRecoveryAction | None:
-        """Drive one evaluator output through the product controller path."""
+        self, response: str, attempt_number: int
+    ) -> ModelGenerationAttempt:
+        """Replay one generation with no execution, retaining the actual decision."""
+        if not response:
+            raise ValueError("Empty model output has no envelope decision to verify.")
         self._observed_decision = None
         self._observed_terminal = None
-        self._recovery_generation_requested = False
+        self._message: str | None = None
+        self._requested_retry: int | None = None
         self.current_response = response
-        # The evaluator has already admitted this model dispatch after the
-        # user-authored clarification reply; model completion is processing.
         self.is_processing = True
+        observed = self._strict_envelope_recovery_policy = _ObservedRecovery(
+            attempt_number - 1
+        )
         generation_id = self._turn_orchestrator.begin_generation()
         self._replay(LLMController._on_generation_finished, generation_id, [])
-        if self._recovery_generation_requested:
-            return StrictEnvelopeRecoveryAction.RETRY_FORMAT
-        if not self.is_processing and self._observed_terminal is None:
+        decision = observed.decision
+        if decision is None or observed.envelope is None:
+            raise RuntimeError("Missing controller envelope decision.")
+        retry = decision.action is StrictEnvelopeRecoveryAction.RETRY_FORMAT
+        if self._requested_retry != (attempt_number if retry else None) or (
+            retry
+            and (
+                decision.message is None
+                or attempt_number
+                > DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY.max_recovery_attempts
+            )
+        ):
+            raise RuntimeError("Controller retry disagrees with its recovery decision.")
+        if decision.action is StrictEnvelopeRecoveryAction.EXHAUSTED:
+            if self.is_processing or self._observed_terminal is not None:
+                raise RuntimeError("Controller failed to finish exhausted recovery.")
             self._record_terminal("format_recovery_exhausted")
-            return StrictEnvelopeRecoveryAction.EXHAUSTED
-        return None
+        return ModelGenerationAttempt(
+            attempt_number=attempt_number,
+            response_preview=response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
+            envelope_status=observed.envelope.status.value,
+            recovery_action=decision.action.value,
+            taxonomy=decision.taxonomy.value,
+            recovery_attempts_after=decision.recovery_attempts_after,
+        )
 
     @staticmethod
     def _empty_effects() -> dict[str, Any]:
@@ -811,15 +828,11 @@ class _EvaluatorControllerHarness:
         }
 
     def _record_terminal(self, kind: str) -> None:
-        payload = {
+        self._observed_terminal = {
             "kind": kind,
-            "message": self.presentations[-1] if self.presentations else None,
+            "message": self._message,
             **self._empty_effects(),
         }
-        if self._observed_terminal is not None:
-            payload.update(self._observed_terminal)
-            payload["kind"] = kind
-        self._observed_terminal = payload
 
     def begin_turn(
         self,
@@ -864,9 +877,6 @@ class _EvaluatorControllerHarness:
             **self._empty_effects(),
             "confirmation_observed": True,
         }
-        # The controller has already selected this branch. The real UI signal
-        # is deliberately not emitted in evaluator mode.
-        self.confirmation_requested.emit(decision)
 
     def _execute_tool_attempt(
         self, _decision: ToolAttemptDecision, **_kwargs: Any
@@ -1501,7 +1511,6 @@ def _score_case_response(
 def _score_precision_controller_terminal(
     case: PrecisionCase,
     response: str,
-    admission: dict[str, Any],
     terminal: dict[str, Any],
     baseline: TargetEvalScore,
 ) -> TargetEvalScore:
@@ -1570,93 +1579,6 @@ def _score_precision_controller_terminal(
     )
 
 
-def _evaluate_trajectory(
-    *,
-    messages: list[dict[str, str]],
-    retry_messages: Callable[[], list[dict[str, str]]],
-    score_response: Callable[[str], TargetEvalScore],
-    generate_response: Callable[[list[dict[str, str]]], str],
-    generation_recorder: GenerationTraceRecorder | None,
-    trace_case_id: str,
-    replay_controller_response: Callable[[str], StrictEnvelopeRecoveryAction | None],
-) -> CaseTrajectoryResult:
-    """Generate one strict-envelope trajectory through the production policy."""
-    attempts: list[ModelGenerationAttempt] = []
-    raw_score: TargetEvalScore | None = None
-
-    while True:
-        response = generate_response(messages)
-        if type(response) is not str:
-            raise TypeError("Model generation must return one exact string.")
-        if generation_recorder is not None:
-            generation_recorder.record(
-                response,
-                case_id=trace_case_id,
-                turn_purpose=("format_retry" if attempts else "first_turn"),
-            )
-        response = response.strip()
-        model_score = score_response(response)
-        if raw_score is None:
-            raw_score = model_score
-
-        envelope = CommandParser.parse_product(response)
-        controller_action = replay_controller_response(response)
-        recovery_envelope = envelope
-        if controller_action is not None and envelope.status in {
-            ToolEnvelopeStatus.VALID,
-            ToolEnvelopeStatus.NO_TOOL,
-        }:
-            # Preserve actual parser failures (including multiple objects) in
-            # the evidence. Only a parser-valid controller rejection needs the
-            # synthetic format-failure projection used by this replay harness.
-            recovery_envelope = ToolEnvelopeParseResult.format_error(
-                "Controller rejected the clarification envelope."
-            )
-        decision = DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY.decide(
-            StrictEnvelopeRecoveryRequest(
-                envelope=recovery_envelope,
-                recovery_attempts_used=len(attempts),
-            )
-        )
-        if controller_action is not None and decision.action is not controller_action:
-            raise RuntimeError(
-                "Controller and evaluator format-recovery decisions diverged."
-            )
-        attempts.append(
-            ModelGenerationAttempt(
-                attempt_number=len(attempts) + 1,
-                response_preview=response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
-                envelope_status=recovery_envelope.status.value,
-                recovery_action=decision.action.value,
-                taxonomy=decision.taxonomy.value,
-                recovery_attempts_after=decision.recovery_attempts_after,
-            )
-        )
-
-        if decision.action is StrictEnvelopeRecoveryAction.RETRY_FORMAT:
-            if controller_action is None and decision.message is None:
-                raise RuntimeError("Format retry decision is missing recovery context.")
-            messages = retry_messages()
-            continue
-
-        final_score = model_score
-        if decision.action is StrictEnvelopeRecoveryAction.EXHAUSTED:
-            final_score = replace(
-                final_score,
-                product_outcome=PrecisionProductOutcome(
-                    disposition="format_recovery_exhausted",
-                    message=STRICT_ENVELOPE_EXHAUSTED_MESSAGE,
-                ),
-            )
-        return CaseTrajectoryResult(
-            raw_score=raw_score,
-            post_recovery_score=model_score,
-            final_score=final_score,
-            final_response=response,
-            attempts=tuple(attempts),
-        )
-
-
 def evaluate_case_trajectory(
     case: _EvalCase,
     registry: Mapping[str, BaseTool],
@@ -1682,38 +1604,51 @@ def evaluate_case_trajectory(
         publication=backend_publication,
     )
     harness.begin_turn(case.user_input, prompt_publication)
-    trajectory = _evaluate_trajectory(
-        messages=messages,
-        retry_messages=lambda: projection(retry=True)[0],
-        score_response=lambda response: _score_case_response(
-            case,
-            response,
-            registry,
-        ),
-        generate_response=generate_response,
-        generation_recorder=generation_recorder,
-        trace_case_id=trajectory_case_id,
-        replay_controller_response=harness.replay_controller_generation,
+    attempts: list[ModelGenerationAttempt] = []
+    while True:
+        response = generate_response(messages)
+        if type(response) is not str:
+            raise TypeError("Model generation must return one exact string.")
+        if generation_recorder is not None:
+            generation_recorder.record(
+                response,
+                case_id=trajectory_case_id,
+                turn_purpose="format_retry" if attempts else "first_turn",
+            )
+        response = response.strip()
+        score = _score_case_response(case, response, registry)
+        if not attempts:
+            raw_score = score
+        attempt = harness.replay_controller_generation(response, len(attempts) + 1)
+        attempts.append(attempt)
+        if attempt.recovery_action != StrictEnvelopeRecoveryAction.RETRY_FORMAT.value:
+            break
+        messages = projection(retry=True)[0]
+
+    admission, terminal = harness.observed_controller_outcome(
+        recovery_action=attempt.recovery_action
     )
-    host_admission, product_terminal = harness.observed_controller_outcome(
-        recovery_action=trajectory.attempts[-1].recovery_action,
-    )
-    final_score = (
-        _score_precision_controller_terminal(
-            case,
-            trajectory.final_response,
-            host_admission,
-            product_terminal,
-            trajectory.final_score,
+    final_score = score
+    if isinstance(case, PrecisionCase):
+        final_score = _score_precision_controller_terminal(
+            case, response, terminal, score
         )
-        if isinstance(case, PrecisionCase)
-        else trajectory.final_score
-    )
-    return replace(
-        trajectory,
+    elif attempt.recovery_action == StrictEnvelopeRecoveryAction.EXHAUSTED.value:
+        final_score = replace(
+            score,
+            product_outcome=PrecisionProductOutcome(
+                disposition="format_recovery_exhausted",
+                message=STRICT_ENVELOPE_EXHAUSTED_MESSAGE,
+            ),
+        )
+    return CaseTrajectoryResult(
+        raw_score=raw_score,
+        post_recovery_score=score,
         final_score=final_score,
-        host_admission=host_admission,
-        product_terminal=product_terminal,
+        final_response=response,
+        attempts=tuple(attempts),
+        host_admission=admission,
+        product_terminal=terminal,
     )
 
 

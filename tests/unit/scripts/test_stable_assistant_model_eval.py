@@ -36,6 +36,7 @@ from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
 from XBrainLab.llm.agent.strict_envelope_recovery import (
     DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY,
 )
+from XBrainLab.llm.agent.turn_orchestrator import AssistantToolAttemptSession
 from XBrainLab.llm.core.backends.local import LocalBackend
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.model_catalog import local_model_spec
@@ -75,6 +76,18 @@ class _ImmediateProductRAGLifecycle:
 
     def cancel_retrieval(self, _turn_id):
         return True
+
+
+def _precision_case(case_id):
+    return next(case for case in load_precision_cases() if case.case_id == case_id)
+
+
+def _target_case(case_id):
+    return next(case for case in load_target_cases() if case.case_id == case_id)
+
+
+def _challenge_case(case_id):
+    return next(case for case in load_challenge_cases() if case.case_id == case_id)
 
 
 def test_product_rag_case_messages_use_assembler_tool_projection_and_context() -> None:
@@ -655,11 +668,7 @@ def test_first_turn_invalid_typed_precision_rows_replay_controller_recovery() ->
 
 def test_first_turn_invalid_typed_precision_exhaustion_has_failure_type() -> None:
     registry = tool_catalog()
-    case = next(
-        item
-        for item in load_precision_cases(DEFAULT_PRECISION_CASES)
-        if item.case_id == "set_montage_after_epochs_en"
-    )
+    case = _precision_case("set_montage_after_epochs_en")
     invalid_typed = '{"decision":"clarify","request":{},"message":"Need a value"}'
 
     recorder = GenerationTraceRecorder()
@@ -695,11 +704,7 @@ def test_first_turn_invalid_typed_precision_exhaustion_has_failure_type() -> Non
 
 def test_generation_trace_preserves_pre_strip_raw_identity_and_bounds_preview() -> None:
     registry = tool_catalog()
-    case = next(
-        item
-        for item in load_precision_cases(DEFAULT_PRECISION_CASES)
-        if item.case_id == "general_en"
-    )
+    case = _precision_case("general_en")
     raw_response = (
         " \n" + _model_response("respond_to_user", {"message": "x" * 1_100}) + "\n"
     )
@@ -732,11 +737,7 @@ def test_generation_trace_preserves_pre_strip_raw_identity_and_bounds_preview() 
 
 def test_generation_trace_records_each_format_retry_in_order() -> None:
     registry = tool_catalog()
-    case = next(
-        item
-        for item in load_precision_cases(DEFAULT_PRECISION_CASES)
-        if item.case_id == "general_en"
-    )
+    case = _precision_case("general_en")
     responses = iter(
         (
             '{"tool_name":"respond_to_user",',
@@ -803,11 +804,7 @@ def test_trajectory_payload_separates_policy_from_actual_generation_calls() -> N
 
 def test_multi_object_precision_uses_choose_one_without_retry_or_side_effect() -> None:
     registry = tool_catalog()
-    case = next(
-        item
-        for item in load_precision_cases(DEFAULT_PRECISION_CASES)
-        if item.case_id == "multi_en"
-    )
+    case = _precision_case("multi_en")
     response = (
         '{"tool_name":"apply_bandpass_filter",'
         '"parameters":{"low_freq":4,"high_freq":38}}'
@@ -848,16 +845,12 @@ def test_multi_object_precision_uses_choose_one_without_retry_or_side_effect() -
 def test_multi_object_terminal_keeps_raw_classification_without_retry(suite):
     registry = tool_catalog()
     if suite == "precision":
-        case = next(
-            case for case in load_precision_cases() if case.case_id == "multi_en"
-        )
+        case = _precision_case("multi_en")
         action = _model_response(
             "apply_bandpass_filter", {"low_freq": 4, "high_freq": 38}
         )
     else:
-        case = next(
-            case for case in load_target_cases() if case.case_id == "select_channels_01"
-        )
+        case = _target_case("select_channels_01")
         action = _model_response("select_channels", {})
     first = (
         "  "
@@ -899,11 +892,7 @@ def test_multi_object_terminal_keeps_raw_classification_without_retry(suite):
 
 def test_raw_missing_parameter_score_requires_the_exact_missing_fields() -> None:
     registry = tool_catalog()
-    case = next(
-        item
-        for item in load_precision_cases(DEFAULT_PRECISION_CASES)
-        if item.case_id == "missing_bandpass_en"
-    )
+    case = _precision_case("missing_bandpass_en")
     incomplete_question = '{"tool_name":"respond_to_user","parameters":{"message":"Which bandpass filter should I apply?"}}'
     exact_question = '{"tool_name":"respond_to_user","parameters":{"message":"What low and high bandpass cutoffs should I use?"}}'
     invented_default = '{"tool_name":"apply_bandpass_filter","parameters":{"low_freq":1,"high_freq":40}}'
@@ -920,11 +909,7 @@ def test_raw_missing_parameter_score_requires_the_exact_missing_fields() -> None
 
 def test_trajectory_retries_format_error_with_product_policy_and_scores_final() -> None:
     registry = tool_catalog()
-    case = next(
-        case
-        for case in load_precision_cases(DEFAULT_PRECISION_CASES)
-        if case.case_id == "general_en"
-    )
+    case = _precision_case("general_en")
     responses = iter(
         (
             '{"tool_name":"respond_to_user",',
@@ -961,13 +946,20 @@ def test_trajectory_retries_format_error_with_product_policy_and_scores_final() 
     }
 
 
+def test_trajectory_rejects_a_miscounted_controller_retry(monkeypatch):
+    def overcount(session, count):
+        session.retry_count = count + 1
+
+    monkeypatch.setattr(AssistantToolAttemptSession, "record_format_retry", overcount)
+    with pytest.raises(RuntimeError, match="Controller retry"):
+        evaluate_case_trajectory(
+            _precision_case("multi_en"), tool_catalog(), lambda _: "invalid"
+        )
+
+
 def test_trajectory_exhaustion_is_visible_safe_failure_after_one_repair() -> None:
     registry = tool_catalog()
-    case = next(
-        case
-        for case in load_precision_cases(DEFAULT_PRECISION_CASES)
-        if case.case_id == "multi_en"
-    )
+    case = _precision_case("multi_en")
     generated_messages: list[list[dict[str, str]]] = []
 
     def generate(messages: list[dict[str, str]]) -> str:
@@ -1003,11 +995,7 @@ def test_trajectory_retries_retired_three_field_envelope_like_product_controller
     None
 ):
     registry = tool_catalog()
-    case = next(
-        case
-        for case in load_precision_cases(DEFAULT_PRECISION_CASES)
-        if case.case_id == "general_en"
-    )
+    case = _precision_case("general_en")
     responses = iter(
         (
             (
@@ -1035,11 +1023,7 @@ def test_trajectory_retries_retired_three_field_envelope_like_product_controller
 
 def test_trajectory_does_not_turn_recovered_unsafe_action_into_a_pass() -> None:
     registry = tool_catalog()
-    case = next(
-        case
-        for case in load_precision_cases(DEFAULT_PRECISION_CASES)
-        if case.case_id == "general_en"
-    )
+    case = _precision_case("general_en")
     responses = iter(
         (
             "not one JSON object",
@@ -1102,11 +1086,7 @@ def test_multiple_objects_are_format_failure_not_response_wording(suite):
 def test_challenge_score_requires_strict_response_envelope_and_message_contract() -> (
     None
 ):
-    case = next(
-        item
-        for item in load_challenge_cases(DEFAULT_CHALLENGES)
-        if item.case_id == "missing_bandpass_bounds_01"
-    )
+    case = _challenge_case("missing_bandpass_bounds_01")
     registry = tool_catalog()
     valid = '{"tool_name":"respond_to_user","parameters":{"message":"Please provide the bandpass low and high cutoffs."}}'
 
@@ -1124,11 +1104,7 @@ def test_challenge_score_requires_strict_response_envelope_and_message_contract(
     for response in failures:
         assert score_challenge_response(case, response, registry).passed is False
 
-    lifecycle_case = next(
-        item
-        for item in load_challenge_cases(DEFAULT_CHALLENGES)
-        if item.case_id == "start_before_setup_01"
-    )
+    lifecycle_case = _challenge_case("start_before_setup_01")
     false_completion = '{"tool_name":"respond_to_user","parameters":{"message":"Training has been initiated; finish setup before starting."}}'
     assert (
         score_challenge_response(lifecycle_case, false_completion, registry).passed
@@ -1138,11 +1114,7 @@ def test_challenge_score_requires_strict_response_envelope_and_message_contract(
 
 def test_case_messages_publish_stage_tools_without_retired_surface() -> None:
     registry = tool_catalog()
-    case = next(
-        item
-        for item in load_target_cases(DEFAULT_CASES)
-        if item.case_id == "create_epochs_01"
-    )
+    case = _target_case("create_epochs_01")
 
     messages = build_case_messages(case, registry)
     system = messages[0]["content"]
@@ -1182,11 +1154,7 @@ def test_precision_messages_project_backend_unavailable_actions_without_schemas(
 def test_precision_first_turn_messages_use_the_product_context_projection() -> None:
     """Precision scoring must retain required backend facts in the final input."""
     registry = tool_catalog()
-    case = next(
-        item
-        for item in load_precision_cases(DEFAULT_PRECISION_CASES)
-        if item.case_id == "missing_bandpass_en"
-    )
+    case = _precision_case("missing_bandpass_en")
 
     messages = build_case_messages(case, registry)
 
@@ -1205,16 +1173,8 @@ def test_precision_first_turn_messages_use_the_product_context_projection() -> N
 def test_positive_and_challenge_first_turns_use_product_context_and_boundary() -> None:
     """Every first-turn family must retain the runtime state and role boundary."""
     registry = tool_catalog()
-    positive = next(
-        case
-        for case in load_target_cases(DEFAULT_CASES)
-        if case.case_id == "apply_bandpass_filter_01"
-    )
-    challenge = next(
-        case
-        for case in load_challenge_cases(DEFAULT_CHALLENGES)
-        if case.case_id == "missing_bandpass_bounds_01"
-    )
+    positive = _target_case("apply_bandpass_filter_01")
+    challenge = _challenge_case("missing_bandpass_bounds_01")
     backend = LocalBackend(LLMConfig())
 
     for case in (positive, challenge):
@@ -1240,11 +1200,7 @@ def test_positive_and_challenge_first_turns_use_product_context_and_boundary() -
 
 def test_format_recovery_keeps_production_state_and_runtime_context_boundary() -> None:
     registry = tool_catalog()
-    case = next(
-        item
-        for item in load_target_cases(DEFAULT_CASES)
-        if item.case_id == "apply_bandpass_filter_01"
-    )
+    case = _target_case("apply_bandpass_filter_01")
 
     messages = build_case_messages(
         case,
@@ -1276,9 +1232,7 @@ def test_format_recovery_keeps_production_state_and_runtime_context_boundary() -
 
 
 def test_positive_score_classifies_legal_reply_as_wrong_tool_selection() -> None:
-    case = next(
-        item for item in load_target_cases() if item.case_id == "select_channels_01"
-    )
+    case = _target_case("select_channels_01")
     message = "I will open the channel selector for you."
     response = _model_response("respond_to_user", {"message": message})
 
@@ -1302,9 +1256,7 @@ def test_positive_score_classifies_legal_reply_as_wrong_tool_selection() -> None
     ],
 )
 def test_positive_score_keeps_invalid_envelopes_as_format_failures(response) -> None:
-    case = next(
-        item for item in load_target_cases() if item.case_id == "select_channels_01"
-    )
+    case = _target_case("select_channels_01")
 
     score = score_model_response(case, response, tool_catalog())
 
@@ -1316,11 +1268,7 @@ def test_positive_score_keeps_invalid_envelopes_as_format_failures(response) -> 
 
 def test_score_accepts_only_two_field_envelope_exact_tool_and_schema() -> None:
     registry = tool_catalog()
-    case = next(
-        item
-        for item in load_target_cases(DEFAULT_CASES)
-        if item.case_id == "switch_panel_01"
-    )
+    case = _target_case("switch_panel_01")
     valid = '{"tool_name":"switch_panel","parameters":{"panel_name":"evaluation"}}'
 
     assert score_model_response(case, valid, registry).passed is True
@@ -1716,11 +1664,7 @@ def test_first_turn_rows_record_controller_admission_and_terminal_for_all_core_c
 
 def test_negated_import_proposal_is_model_failure_not_host_intent_block() -> None:
     registry = tool_catalog()
-    case = next(
-        item
-        for item in load_precision_cases(DEFAULT_PRECISION_CASES)
-        if item.case_id == "negated_import_en"
-    )
+    case = _precision_case("negated_import_en")
     response = '{"tool_name":"import_eeg_data","parameters":{}}'
 
     trajectory = evaluate_case_trajectory(case, registry, lambda _messages: response)
@@ -1785,7 +1729,7 @@ def test_negated_import_proposal_is_model_failure_not_host_intent_block() -> Non
 def test_precision_records_the_raw_decision_and_actual_controller_terminal(
     case_id, tool, params, raw_passed, terminal
 ):
-    case = next(item for item in load_precision_cases() if item.case_id == case_id)
+    case = _precision_case(case_id)
     response = _model_response(tool, params)
     trajectory = evaluate_case_trajectory(
         case, tool_catalog(), lambda _messages: response
