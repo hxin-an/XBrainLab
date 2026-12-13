@@ -188,6 +188,50 @@ class TestApplyLabelsBatchChecked:
         assert "mix timestamp and sequence" in str(raised.value.cause)
         _assert_unchanged(first, second)
 
+    def test_relabel_epochs_replaces_both_mne_and_attached_events(self, service):
+        info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
+        epochs = mne.EpochsArray(np.zeros((2, 1, 20)), info, verbose=False)
+        target = Raw("epochs.fif", epochs)
+        for labels in ([1, 2], [2, 1]):
+            service.apply_labels_batch_checked(
+                [(target, labels, {1: "A", 2: "B"}, None)]
+            )
+            for events, event_id in (
+                target.get_event_list(),
+                target.get_raw_event_list(),
+            ):
+                np.testing.assert_array_equal(events[:, -1], labels)
+                assert event_id == {"A": 1, "B": 2}
+
+    def test_failed_relabel_restores_epoch_events_in_both_views(
+        self, service, monkeypatch
+    ):
+        info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
+        targets = [
+            Raw(f"{i}.fif", mne.EpochsArray(np.zeros((2, 1, 20)), info, verbose=False))
+            for i in range(2)
+        ]
+        mapping = {1: "A", 2: "B"}
+        service.apply_labels_batch_checked(
+            [(raw, [1, 2], mapping, None) for raw in targets]
+        )
+        replace = service._replace_raw_label_state
+
+        def fail_on_second_update(target, source):
+            if target is targets[1] and source.get_event_list()[0][0, -1] == 2:
+                raise RuntimeError("Second commit failed")
+            replace(target, source)
+
+        monkeypatch.setattr(service, "_replace_raw_label_state", fail_on_second_update)
+        with pytest.raises(AtomicLabelApplyError):
+            service.apply_labels_batch_checked(
+                [(raw, [2, 1], mapping, None) for raw in targets]
+            )
+        for raw in targets:
+            for events, event_id in (raw.get_event_list(), raw.get_raw_event_list()):
+                np.testing.assert_array_equal(events[:, -1], [1, 2])
+                assert event_id == {"A": 1, "B": 2}
+
     def test_batch_success(self, service):
         first, second = _recording("first"), _recording("second")
         result = service.apply_labels_batch_checked(

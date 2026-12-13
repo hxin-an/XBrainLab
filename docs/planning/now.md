@@ -33,7 +33,7 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 | 1 | 重新核對我們討論過的目標架構、資料所有權與模組介面 | 0 | docs/architecture/README.md:20 區分共用提交、版本發布與進度通知，保留領域純函式，列出逆向依賴及關閉耦合 | tests/unit/test_architecture_compliance.py:102 Session、動態讀寫三例先失敗，修正後連同現有產品掃描 31 項通過 | root | 通過 phase1_boundaries |
 | 2 | 開發腳本、CI、安裝、工具鏈重構 | 0 | 共用來源修訂雜湊，消除大型測試重複。 scripts/dev/run_tests.py:459 統一分組指令並拒絕假綠，修復改名漏跑、逾時殘留、錯開工作樹，精簡擷取、來源報表與評測 | tests/unit/scripts/test_run_tests.py:646 核對八組實際分檔及九種錯誤。Windows 擷取 431 項、啟動 45 項通過，432 組新舊評測相同。實測 POSIX 巢狀回收 回查三檔 149 項通過，Windows 略過 2 項 POSIX。 | root | 通過 phase2_challenge |
 | 3 | Study、ApplicationService、Command、Query、狀態發布重構 | 0 | XBrainLab/backend/application/service.py:560 共用命令完成與回復邏輯，直接使用 Study 鎖，保留可替換領域處理器及版本發布，移除重複查詢捷徑 | tests/unit/backend/application/test_application_montage.py:136 重現投影失敗後經中途讀取和腳本等待漏重試。Windows 應用及腳本 1478 通過、兩項檔案系統限制略過，末次獨立覆核 118 通過，型別零診斷 | root | 通過 phase3_review |
-| 4 | Import、BIDS、Metadata、Labels、Recipe 重構 | 0 | XBrainLab/backend/application/epoch_handoff.py:39 將分類投影與工作階段分離，移除重複配對，寫入與重播按錄製檔保留代碼 | tests/unit/backend/application/test_data_interpretation_event_value_state.py:219 重現兩檔事件被合併，覆核 251 與 48 項通過。修正略過標籤與啟動載入，重驗 176 項及獨立 7 項通過 | root | 通過 p4review |
+| 4 | Import、BIDS、Metadata、Labels、Recipe 重構 | 0 | XBrainLab/backend/application/epoch_handoff.py:39 分離分類投影，移除重複配對，逐檔保留代碼。再次標記時以已驗證副本替換 MNE 和附加事件 | tests/unit/backend/load_data/test_atomic_label_import.py:191 重現兩次標籤對調造成不一致。獨立覆核匯入 251、48、啟動 7、重開後 17 項通過，整合重驗 161 項通過 | root | 通過 p4review |
 | 5 | Preprocess、Epoch、Dataset、Data Split 重構 | ? | 核對取消進入工作執行緒與 epoch 資源阻擋 | | | |
 | 6 | Training、Model、結果保存重構 | ? | 核對啟動時重新授權、結果重開與工作實際退出 | | | |
 | 7 | Evaluation、Saliency、Visualization 重構 | ? | 比較 Session 與面板建構結果身分及主結果回退 | | | |

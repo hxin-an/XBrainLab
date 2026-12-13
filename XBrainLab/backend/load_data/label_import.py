@@ -207,7 +207,9 @@ class LabelImportService:
 
     @staticmethod
     def _replace_raw_label_state(target: Any, source: Any) -> None:
-        target.set_mne(source.get_mne().copy())
+        # The staged MNE already contains the intended events. A normal set_mne
+        # would transfer the target's previous labels back into these epochs.
+        target.set_mne_and_wipe_events(source.get_mne().copy())
         target.raw_events = (
             source.raw_events.copy() if source.raw_events is not None else None
         )
