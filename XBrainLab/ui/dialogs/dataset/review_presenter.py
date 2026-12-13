@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -12,63 +13,52 @@ ReviewRow = tuple[str, str, str, str]
 
 
 def compact_review_rows(rows: list[ReviewRow]) -> list[ReviewRow]:
-    metadata_rows: list[ReviewRow] = []
     compacted: list[ReviewRow] = []
-    metadata_insert_index: int | None = None
+    metadata: list[ReviewRow] = []
+    needs_subject = False
+    insert_at = 0
     for row in rows:
-        if is_optional_metadata_review_row(row):
+        target, issue, _, action = row
+        if (
+            target != "Review Metadata"
+            and "metadata" not in " ".join((target, issue, action)).lower()
+        ):
+            compacted.append(row)
             continue
-        if is_metadata_review_row(row):
-            if metadata_insert_index is None:
-                metadata_insert_index = len(compacted)
-            metadata_rows.append(row)
+        fields = _metadata_fields(row)
+        if fields and "subject" not in fields:
             continue
-        compacted.append(row)
-    if not metadata_rows:
-        return compacted
-    insert_at = (
-        metadata_insert_index if metadata_insert_index is not None else len(compacted)
-    )
-    compacted.insert(insert_at, metadata_review_action_row(metadata_rows))
+        if not metadata:
+            insert_at = len(compacted)
+        metadata.append(row)
+        needs_subject |= "subject" in fields
+    if metadata:
+        impact = (
+            "Required fields need review: subject."
+            if needs_subject
+            else "Metadata choices need review."
+        )
+        if files := review_group_files(metadata):
+            impact += "\n" + review_grouped_impact_text(files, [])
+        compacted.insert(
+            insert_at,
+            (
+                "Review Metadata",
+                "Review metadata",
+                impact,
+                "Review the metadata table.",
+            ),
+        )
     return compacted
 
 
-def is_metadata_review_row(row: ReviewRow) -> bool:
-    target_step, issue, _impact, next_action = row
-    text = " ".join((target_step, issue, next_action)).lower()
-    return target_step == "Review Metadata" or "metadata" in text
+_METADATA_FIELD = re.compile(
+    r"\b(?:" + "|".join(map(re.escape, RECORDING_ENTITIES)) + r")\b"
+)
 
 
-def is_optional_metadata_review_row(row: ReviewRow) -> bool:
-    if not is_metadata_review_row(row):
-        return False
-    fields = metadata_fields_in_review_rows([row])
-    return bool(fields) and "subject" not in fields
-
-
-def metadata_review_action_row(rows: list[ReviewRow]) -> ReviewRow:
-    if "subject" in metadata_fields_in_review_rows(rows):
-        impact = "Required fields need review: subject."
-    else:
-        impact = "Metadata choices need review."
-    files = review_group_files(rows)
-    if files:
-        impact = f"{impact}\n{review_grouped_impact_text(files, [])}"
-    return (
-        "Review Metadata",
-        "Review metadata",
-        impact,
-        "Review the metadata table.",
-    )
-
-
-def metadata_fields_in_review_rows(rows: list[ReviewRow]) -> set[str]:
-    text = " ".join(" ".join(row) for row in rows).lower()
-    return {
-        field
-        for field in RECORDING_ENTITIES
-        if re.search(rf"\b{re.escape(field)}\b", text)
-    }
+def _metadata_fields(row: ReviewRow) -> set[str]:
+    return set(_METADATA_FIELD.findall(" ".join(row).lower()))
 
 
 def merge_review_rows(rows: list[ReviewRow]) -> list[ReviewRow]:
@@ -85,8 +75,7 @@ def merge_review_rows(rows: list[ReviewRow]) -> list[ReviewRow]:
 
     merged: list[ReviewRow] = []
     for group_rows in grouped.values():
-        files = review_group_files(group_rows)
-        if len(group_rows) <= 1 or len(files) <= 1:
+        if len(group_rows) == 1 or len(files := review_group_files(group_rows)) <= 1:
             merged.extend(group_rows)
             continue
         first_target_step, first_issue, _first_impact, first_next_action = group_rows[0]
@@ -104,46 +93,34 @@ def merge_review_rows(rows: list[ReviewRow]) -> list[ReviewRow]:
 
 
 def review_group_files(rows: list[ReviewRow]) -> list[str]:
-    files: list[str] = []
+    files: dict[str, None] = {}
     for row in rows:
         for value in row[1:]:
-            for file_name in review_file_refs(value):
-                if file_name not in files:
-                    files.append(file_name)
-    return files
+            for match in _FILE_REF.finditer(value):
+                if name := Path(match.group().replace("\\", "/")).name:
+                    files[name] = None
+    return list(files)
 
 
 def review_group_shared_details(rows: list[ReviewRow]) -> list[str]:
     details: list[str] = []
-    for _target_step, _issue, impact, _next_action in rows:
-        detail = review_group_detail_text(impact)
-        if detail and detail not in details:
+    for _, _, impact, _ in rows:
+        detail = impact.strip()
+        if not detail or _FILE_REF.search(impact):
+            continue
+        if detail.lower() in {"check", "confirm", "fix first", "no action needed."}:
+            continue
+        if detail not in details:
             details.append(detail)
-    return details[:2]
-
-
-def review_group_detail_text(text: str) -> str:
-    if not text or review_file_refs(text):
-        return ""
-    stripped = text.strip()
-    if stripped.lower() in {"check", "confirm", "fix first", "no action needed."}:
-        return ""
-    return stripped
+            if len(details) == 2:
+                break
+    return details
 
 
 def review_text_without_file_refs(text: str) -> str:
     normalized = _FILE_REF.sub("{file}", str(text).strip())
     normalized = re.sub(r"\s+", " ", normalized).strip()
     return normalized.lower()
-
-
-def review_file_refs(text: str) -> list[str]:
-    result: list[str] = []
-    for match in _FILE_REF.finditer(str(text)):
-        file_name = Path(match.group(0).replace("\\", "/")).name
-        if file_name and file_name not in result:
-            result.append(file_name)
-    return result
 
 
 _FILE_REF = re.compile(
@@ -208,26 +185,13 @@ def format_capability_notes(values: Any) -> list[tuple[str, str]]:
     return notes
 
 
-def recipe_reload_rows(value: Any) -> list[ReviewRow]:
-    if not isinstance(value, dict) or not value:
-        return []
-    rows: list[ReviewRow] = [
-        (
-            "Review and Import",
-            "Reloaded recipe",
-            str(
-                value.get("message")
-                or "Saved recipe choices were reapplied before validation."
-            ),
-            "Review any changed files before importing.",
-        )
-    ]
-    for diff_row in value.get("diff_rows", []) or []:
-        if not isinstance(diff_row, dict):
+def recipe_change_notes(value: Any) -> Iterator[tuple[str, str]]:
+    """Only changed recipe entries contribute to the review summary."""
+    if not isinstance(value, dict):
+        return
+    for row in value.get("diff_rows", []) or []:
+        if not isinstance(row, dict) or str(row.get("status")).casefold() != "changed":
             continue
-        item = str(diff_row.get("item") or "Recipe reload")
-        status = str(diff_row.get("status") or "Review")
-        detail = str(diff_row.get("detail") or "").strip()
-        if detail:
-            rows.append(("Review and Import", item, detail, status))
-    return rows
+        if detail := str(row.get("detail") or "").strip():
+            issue = str(row.get("item") or "Recipe reload")
+            yield f"{issue} changed", f"{issue}: {detail}"

@@ -9,7 +9,6 @@ from PyQt6.QtCore import QSignalBlocker, QSize, Qt, QTimer
 from PyQt6.QtGui import QColor, QPalette, QStandardItem, QStandardItemModel, QWheelEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -20,7 +19,6 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLayout,
     QPushButton,
-    QRadioButton,
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
@@ -123,70 +121,8 @@ class DataInterpretationPreviewDialog(
         self._initial_step = str(initial_step or "")
         self._resume_step_after_accept = ""
         self._working_step_height: int | None = None
-        self.step_labels: list[QLabel]
-        self.confirmation_label: QLabel
-        self.label_sources_label: QLabel
-        self.label_source_rows_widget: QWidget
-        self.label_source_rows_layout: QVBoxLayout
-        self.add_label_file_btn: QPushButton
-        self.add_label_folder_btn: QPushButton
-        self.skip_labels_btn: QPushButton
-        self.smart_parse_btn: QPushButton
-        self.label_source_mode_combo: QComboBox
-        self.internal_event_card: QFrame
-        self.internal_event_status_label: QLabel
-        self.pairing_card: QFrame
-        self.label_values_card: QFrame
-        self.label_values_card_title: QLabel | None
-        self.placement_card: QWidget
-        self.label_table_fallback_card: QFrame
-        self.label_table_fallback_reason_label: QLabel
-        self.go_to_load_labels_btn: QPushButton
-        self.view_label_table_format_btn: QPushButton
-        self.pairing_status_label: QLabel
-        self.label_pairing_rows_widget: QWidget
-        self.label_pairing_rows_layout: QVBoxLayout
-        self.rule_label_field_combo: QComboBox
-        self.rule_time_model_combo: QComboBox
-        self.rule_use_as_combo: QComboBox
-        self.label_values_status_label: QLabel
-        self.target_event_status_label: QLabel
-        self.time_field_check_label: QLabel
-        self.time_field_preview_empty_label: QLabel
-        self.time_field_preview_caption_label: QLabel
-        self.time_field_preview_row_labels: list[tuple[QLabel, QLabel]]
-        self.placement_status_label: QLabel
-        self.placement_detail_stack: QStackedWidget
-        self.placement_method_buttons: dict[str, QRadioButton]
-        self.target_event_buttons: dict[str, QCheckBox]
         self.event_value_editor: EventValueDecisionEditor | None = None
-        self.save_recipe_check: QPushButton
-        self.file_tree: RecordingMetadataTable
-        self.event_group: QGroupBox
-        self.event_tree: QTreeWidget
-        self.review_actions_panel: QWidget
-        self.review_actions_layout: QVBoxLayout
-        self.event_layout: QVBoxLayout
-        self.scroll_area: QScrollArea
-        self.step_stack: QStackedWidget
-        self.back_button: QPushButton
-        self.next_button: QPushButton
-        self.cancel_button: QPushButton
-        self.apply_button: QPushButton
-        self._step_titles = [
-            "Choose EEG Data",
-            "Load Labels",
-            "Review Metadata",
-            "Match Labels",
-            "Review and Import",
-        ]
-        self._compact_step_titles = [
-            "EEG",
-            "Labels",
-            "Details",
-            "Match",
-            "Review",
-        ]
+        self.label_values_card_title: QLabel | None
         self._carrier_plans: dict[str, CarrierPlacementDraft] = {}
         self._eeg_label_widgets: dict[str, QComboBox] = {}
         self._eeg_label_status_widgets: dict[str, QLabel] = {}
@@ -251,7 +187,16 @@ class DataInterpretationPreviewDialog(
         stepper_layout = QHBoxLayout()
         stepper_layout.setContentsMargins(0, 0, 0, 0)
         stepper_layout.setSpacing(8)
-        self.step_labels = []
+        steps = (
+            ("Choose EEG Data", "EEG", self._build_source_step),
+            ("Load Labels", "Labels", self._build_load_labels_step),
+            ("Review Metadata", "Details", self._build_metadata_step),
+            ("Match Labels", "Match", self._build_match_labels_step),
+            ("Review and Import", "Review", self._build_review_step),
+        )
+        self._step_titles = [title for title, _, _ in steps]
+        self._compact_step_titles = [compact for _, compact, _ in steps]
+        self.step_labels: list[QLabel] = []
         for index, title in enumerate(self._step_titles, start=1):
             step_label = QLabel(f"{index}. {title}")
             step_label.setObjectName("DataImportStepLabel")
@@ -263,286 +208,18 @@ class DataInterpretationPreviewDialog(
             self.step_labels.append(step_label)
         root_layout.addLayout(stepper_layout)
 
-        source_path = str(self.scan_result.get("source_path", ""))
         self.step_stack = _CurrentStepStackedWidget(self)
-        # Backend validation and resume targets are stable even when titles change.
-        self._review_target_indices: dict[str, int] = {}
         self.step_stack.setObjectName("DataImportWizardSteps")
-
-        source_panel, source_panel_layout = self._step_panel()
-        source_panel_layout.addWidget(
-            self._panel_header(
-                "Choose EEG Data",
-            )
-        )
-        source_overview_layout = QGridLayout()
-        source_overview_layout.setContentsMargins(0, 0, 0, 0)
-        source_overview_layout.setHorizontalSpacing(8)
-        source_overview_layout.setVerticalSpacing(6)
-        source_overview_layout.addWidget(
-            self._metric_card(
-                "Selected scope",
-                self._source_selection_text(),
-                self._source_file_preview_text(),
-            ),
-            0,
-            0,
-            1,
-            2,
-        )
-        source_overview_layout.addWidget(
-            self._metric_card("Scan location", source_path or "Unknown source"),
-            0,
-            2,
-            1,
-            2,
-        )
-        source_overview_layout.addWidget(
-            self._metric_card("EEG files", str(self._file_count())),
-            1,
-            0,
-        )
-        source_overview_layout.addWidget(
-            self._metric_card("Label carriers", str(self._label_carrier_count())),
-            1,
-            1,
-        )
-        source_overview_layout.addWidget(
-            self._metric_card("BIDS", self._bids_status()),
-            1,
-            2,
-            1,
-            2,
-        )
-        source_panel_layout.addLayout(source_overview_layout)
-        if self._is_bids_source():
-            bids_source_card, bids_source_layout = self._card("BIDS folder import")
-            self._build_bids_source_card(bids_source_layout)
-            source_panel_layout.addWidget(bids_source_card)
-        source_panel_layout.addStretch()
-        self._review_target_indices["Choose EEG Data"] = self.step_stack.addWidget(
-            source_panel
-        )
-
-        attach_panel, attach_panel_layout = self._step_panel()
-        self.skip_labels_btn = QPushButton()
-        self.skip_labels_btn.setObjectName("DataImportTertiaryButton")
-        self._sync_skip_labels_action()
-        self.skip_labels_btn.clicked.connect(self._toggle_skip_labels)
-        attach_panel_layout.addWidget(
-            self._panel_header("Load Labels", action=self.skip_labels_btn)
-        )
-        label_sources_card, label_sources_layout = self._card(
-            "BIDS events.tsv" if self._is_bids_source() else "Label files"
-        )
-        label_button_layout = QHBoxLayout()
-        label_button_layout.setContentsMargins(0, 0, 0, 0)
-        label_button_layout.setSpacing(8)
-        self.add_label_file_btn = QPushButton("Load label file")
-        self.add_label_file_btn.setObjectName("DataImportToolButton")
-        self.add_label_file_btn.setToolTip("Load a label file from another location.")
-        self.add_label_file_btn.clicked.connect(self._add_label_file)
-        self.add_label_folder_btn = QPushButton("Load label folder")
-        self.add_label_folder_btn.setObjectName("DataImportToolButton")
-        self.add_label_folder_btn.setToolTip(
-            "Load a folder of label files from another location.",
-        )
-        self.add_label_folder_btn.clicked.connect(self._add_label_folder)
-        label_button_layout.addWidget(self.add_label_file_btn)
-        label_button_layout.addWidget(self.add_label_folder_btn)
-        label_button_layout.addStretch()
-        label_sources_layout.addLayout(label_button_layout)
-        self.add_label_file_btn.setVisible(not self._is_bids_source())
-        self.add_label_folder_btn.setVisible(not self._is_bids_source())
-        self.label_detection_label = self._wrapped_label("")
-        label_sources_layout.addWidget(self.label_detection_label)
-        self._refresh_label_detection()
-        self.label_sources_label = QLabel(self._label_sources_status_text())
-        self.label_sources_label.setObjectName("DataImportStatusLabel")
-        self.label_sources_label.setWordWrap(True)
-        label_sources_layout.addWidget(self.label_sources_label)
-        self.label_sources_label.setVisible(bool(self.label_sources_label.text()))
-        self.label_source_rows_widget = QWidget()
-        self.label_source_rows_widget.setObjectName("DataImportSourceRows")
-        self.label_source_rows_layout = QVBoxLayout(self.label_source_rows_widget)
-        self.label_source_rows_layout.setContentsMargins(0, 0, 0, 0)
-        self.label_source_rows_layout.setSpacing(8)
-        label_sources_layout.addWidget(self.label_source_rows_widget)
-        self._refresh_label_source_rows()
-        attach_panel_layout.addWidget(label_sources_card)
-        attach_panel_layout.addStretch()
-        self._review_target_indices["Load Labels"] = self.step_stack.addWidget(
-            attach_panel
-        )
-
-        metadata_panel, metadata_panel_layout = self._step_panel()
-        metadata_panel_layout.addWidget(
-            self._panel_header(
-                "Review Metadata",
-            )
-        )
-        self.smart_parse_btn = QPushButton(
-            "Adjust parsing" if self._is_bids_source() else "Smart Parse metadata"
-        )
-        self.smart_parse_btn.setObjectName("DataImportToolButton")
-        self.smart_parse_btn.clicked.connect(self._run_smart_parse)
-        self.file_tree = RecordingMetadataTable(
-            self.preview.get("metadata_preview"),
-            self.preview.get("selected_eeg_files", self.scan_result.get("eeg_files"))
-            or [],
-            self._initial_choices.get("metadata_overrides"),
-        )
-        self._configure_tree(self.file_tree)
-        self._fit_compact_tree_height(self.file_tree, min_height=86)
-        metadata_table_card = QFrame()
-        metadata_table_card.setObjectName("DataImportCard")
-        metadata_table_card.setSizePolicy(
-            QSizePolicy.Policy.Preferred,
-            QSizePolicy.Policy.Maximum,
-        )
-        metadata_table_layout = QVBoxLayout(metadata_table_card)
-        metadata_table_layout.setContentsMargins(14, 12, 14, 12)
-        metadata_table_layout.setSpacing(8)
-        metadata_title_layout = QHBoxLayout()
-        metadata_title_layout.setContentsMargins(0, 0, 0, 0)
-        metadata_title_layout.setSpacing(10)
-        metadata_title = QLabel("Metadata")
-        metadata_title.setObjectName("DataImportCardTitle")
-        metadata_title_layout.addWidget(
-            metadata_title,
-            alignment=Qt.AlignmentFlag.AlignTop,
-        )
-        metadata_title_layout.addStretch()
-        metadata_tool_holder = QFrame()
-        metadata_tool_holder.setObjectName("DataImportMetadataToolHolder")
-        metadata_tool_layout = QVBoxLayout(metadata_tool_holder)
-        metadata_tool_layout.setContentsMargins(0, 3, 0, 0)
-        metadata_tool_layout.setSpacing(0)
-        metadata_tool_layout.addWidget(self.smart_parse_btn)
-        metadata_title_layout.addWidget(metadata_tool_holder)
-        metadata_table_layout.addLayout(metadata_title_layout)
-        metadata_summary = QLabel(self.file_tree.metadata_caption())
-        metadata_summary.setObjectName("DataImportSummaryValue")
-        metadata_summary.setWordWrap(False)
-        metadata_summary.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Fixed,
-        )
-        metadata_table_layout.addWidget(metadata_summary)
-        metadata_table_layout.addWidget(self.file_tree)
-        metadata_panel_layout.addWidget(metadata_table_card)
-        metadata_panel_layout.addStretch()
-        self._review_target_indices["Review Metadata"] = self.step_stack.addWidget(
-            metadata_panel
-        )
-
-        label_panel, label_panel_layout = self._step_panel()
-        self.match_advanced_toggle = QPushButton("Advanced details")
-        self.match_advanced_toggle.setObjectName("DataImportTertiaryButton")
-        self.match_advanced_toggle.setCheckable(True)
-        self.match_advanced_toggle.setChecked(False)
-        self.match_advanced_toggle.setToolTip("Show event roles and source evidence.")
-        self.match_advanced_toggle.toggled.connect(self._set_match_advanced_visible)
-        label_panel_layout.addWidget(
-            self._panel_header(
-                "Match Labels",
-                action=self.match_advanced_toggle,
-            )
-        )
-        self._index_target_events()
-        self._load_carrier_plans()
-
-        label_source_card, label_source_layout = self._card("Label source")
-        self._build_label_source_mode_card(label_source_layout)
-        label_panel_layout.addWidget(label_source_card)
-
-        self.internal_event_card, internal_event_layout = self._card(
-            "Events inside EEG files"
-        )
-        self._build_internal_event_card(internal_event_layout)
-        label_panel_layout.addWidget(self.internal_event_card)
-
-        self.pairing_card, pairing_layout = self._card("File pairing")
-        self._build_pairing_card(pairing_layout)
-        label_panel_layout.addWidget(self.pairing_card)
-
-        self.label_table_fallback_card = self._label_table_fallback_card()
-        label_panel_layout.addWidget(self.label_table_fallback_card)
-
-        self.label_values_card, label_values_layout = self._card(
-            "Label values and placement"
-        )
-        self.label_values_card_title = self.label_values_card.findChild(
-            QLabel,
-            "DataImportCardTitle",
-        )
-        self._build_label_values_card(label_values_layout)
-        self.event_value_editor = EventValueDecisionEditor(
-            self._event_value_carrier_plans(),
-            self.label_values_card,
-        )
-        self.event_value_editor.decisions_changed.connect(
-            self._handle_event_value_decisions_changed
-        )
-        label_values_layout.addWidget(self.event_value_editor)
-        self._build_placement_card(label_values_layout)
-        label_panel_layout.addWidget(self.label_values_card)
-
-        self.event_group = QGroupBox("Class names and event use")
-        self.event_group.setSizePolicy(
-            QSizePolicy.Policy.Preferred,
-            QSizePolicy.Policy.Preferred,
-        )
-        self.event_layout = QVBoxLayout(self.event_group)
-        self.event_layout.setContentsMargins(12, 10, 12, 12)
-        self.event_layout.setSpacing(6)
-        self.event_tree = QTreeWidget()
-        self.event_tree.setHeaderLabels(["Label or EEG event", "Use as", "Class name"])
-        self.event_tree.setEditTriggers(
-            QAbstractItemView.EditTrigger.DoubleClicked
-            | QAbstractItemView.EditTrigger.EditKeyPressed,
-        )
-        self.event_layout.addWidget(self.event_tree)
-        label_panel_layout.addWidget(self.event_group)
-        self._refresh_label_source_mode()
-        self._set_match_advanced_visible(False)
-        label_panel_layout.addStretch()
-        self._review_target_indices["Match Labels"] = self.step_stack.addWidget(
-            label_panel
-        )
-
-        self.confirmation_label = QLabel(self._confirmation_text())
-        self.confirmation_label.setObjectName("InterpretationConfirmation")
-        self.confirmation_label.setWordWrap(True)
-        self.save_recipe_check = QPushButton("Save recipe")
-        self.save_recipe_check.setObjectName("DataImportReviewAction")
-        self.save_recipe_check.setCheckable(True)
-        self.save_recipe_check.clicked.connect(self._remember_save_recipe_preference)
-        self.save_recipe_check.setToolTip(
-            "Save the selected EEG files, metadata, label source, and label mapping."
-        )
-
-        review_panel, review_panel_layout = self._step_panel()
-        review_panel_layout.addWidget(
-            self._panel_header(
-                "Review and Import",
-            )
-        )
-        review_panel_layout.addWidget(self.confirmation_label)
-        self.review_actions_panel = QWidget()
-        self.review_actions_panel.setObjectName("DataImportActionItemsPanel")
-        self.review_actions_layout = QVBoxLayout(self.review_actions_panel)
-        self.review_actions_layout.setContentsMargins(0, 0, 0, 0)
-        self.review_actions_layout.setSpacing(10)
-        review_panel_layout.addWidget(self.review_actions_panel)
-
-        self.import_review_card, import_review_layout = self._card("Import review")
-        self._build_review_import_summary(import_review_layout)
-        review_panel_layout.addWidget(self.import_review_card)
-        review_panel_layout.addStretch()
-        self._review_target_indices["Review and Import"] = self.step_stack.addWidget(
-            review_panel
-        )
+        self._review_target_indices: dict[str, int] = {}
+        for title, _, build in steps:
+            panel = QWidget()
+            panel.setObjectName("DataImportStepPanel")
+            layout = QVBoxLayout(panel)
+            layout.setContentsMargins(0, 2, 0, 0)
+            layout.setSpacing(14)
+            build(title, layout)
+            layout.addStretch()
+            self._review_target_indices[title] = self.step_stack.addWidget(panel)
 
         self.scroll_area = _StepScrollArea(self)
         self.scroll_area.setObjectName("DataImportStepScrollArea")
@@ -597,6 +274,248 @@ class DataInterpretationPreviewDialog(
         root_layout.addWidget(footer_frame)
         self._apply_initial_step()
         self._sync_step_state(initial=True)
+
+    def _build_source_step(self, title: str, layout: QVBoxLayout) -> None:
+        source_path = str(self.scan_result.get("source_path", ""))
+        layout.addWidget(self._panel_header(title))
+        source_overview_layout = QGridLayout()
+        source_overview_layout.setContentsMargins(0, 0, 0, 0)
+        source_overview_layout.setHorizontalSpacing(8)
+        source_overview_layout.setVerticalSpacing(6)
+        source_overview_layout.addWidget(
+            self._metric_card(
+                "Selected scope",
+                self._source_selection_text(),
+                self._source_file_preview_text(),
+            ),
+            0,
+            0,
+            1,
+            2,
+        )
+        source_overview_layout.addWidget(
+            self._metric_card("Scan location", source_path or "Unknown source"),
+            0,
+            2,
+            1,
+            2,
+        )
+        source_overview_layout.addWidget(
+            self._metric_card("EEG files", str(self._file_count())),
+            1,
+            0,
+        )
+        source_overview_layout.addWidget(
+            self._metric_card("Label carriers", str(self._label_carrier_count())),
+            1,
+            1,
+        )
+        source_overview_layout.addWidget(
+            self._metric_card("BIDS", self._bids_status()),
+            1,
+            2,
+            1,
+            2,
+        )
+        layout.addLayout(source_overview_layout)
+        if self._is_bids_source():
+            bids_source_card, bids_source_layout = self._card("BIDS folder import")
+            self._build_bids_source_card(bids_source_layout)
+            layout.addWidget(bids_source_card)
+
+    def _build_load_labels_step(self, title: str, layout: QVBoxLayout) -> None:
+        self.skip_labels_btn = QPushButton()
+        self.skip_labels_btn.setObjectName("DataImportTertiaryButton")
+        self._sync_skip_labels_action()
+        self.skip_labels_btn.clicked.connect(self._toggle_skip_labels)
+        layout.addWidget(self._panel_header(title, action=self.skip_labels_btn))
+        label_sources_card, label_sources_layout = self._card(
+            "BIDS events.tsv" if self._is_bids_source() else "Label files"
+        )
+        label_button_layout = QHBoxLayout()
+        label_button_layout.setContentsMargins(0, 0, 0, 0)
+        label_button_layout.setSpacing(8)
+        self.add_label_file_btn = QPushButton("Load label file")
+        self.add_label_file_btn.setObjectName("DataImportToolButton")
+        self.add_label_file_btn.setToolTip("Load a label file from another location.")
+        self.add_label_file_btn.clicked.connect(self._add_label_file)
+        self.add_label_folder_btn = QPushButton("Load label folder")
+        self.add_label_folder_btn.setObjectName("DataImportToolButton")
+        self.add_label_folder_btn.setToolTip(
+            "Load a folder of label files from another location.",
+        )
+        self.add_label_folder_btn.clicked.connect(self._add_label_folder)
+        label_button_layout.addWidget(self.add_label_file_btn)
+        label_button_layout.addWidget(self.add_label_folder_btn)
+        label_button_layout.addStretch()
+        label_sources_layout.addLayout(label_button_layout)
+        self.add_label_file_btn.setVisible(not self._is_bids_source())
+        self.add_label_folder_btn.setVisible(not self._is_bids_source())
+        self.label_detection_label = self._wrapped_label("")
+        label_sources_layout.addWidget(self.label_detection_label)
+        self._refresh_label_detection()
+        self.label_sources_label = QLabel(self._label_sources_status_text())
+        self.label_sources_label.setObjectName("DataImportStatusLabel")
+        self.label_sources_label.setWordWrap(True)
+        label_sources_layout.addWidget(self.label_sources_label)
+        self.label_sources_label.setVisible(bool(self.label_sources_label.text()))
+        self.label_source_rows_widget = QWidget()
+        self.label_source_rows_widget.setObjectName("DataImportSourceRows")
+        self.label_source_rows_layout = QVBoxLayout(self.label_source_rows_widget)
+        self.label_source_rows_layout.setContentsMargins(0, 0, 0, 0)
+        self.label_source_rows_layout.setSpacing(8)
+        label_sources_layout.addWidget(self.label_source_rows_widget)
+        self._refresh_label_source_rows()
+        layout.addWidget(label_sources_card)
+
+    def _build_metadata_step(self, title: str, layout: QVBoxLayout) -> None:
+        layout.addWidget(self._panel_header(title))
+        self.smart_parse_btn = QPushButton(
+            "Adjust parsing" if self._is_bids_source() else "Smart Parse metadata"
+        )
+        self.smart_parse_btn.setObjectName("DataImportToolButton")
+        self.smart_parse_btn.clicked.connect(self._run_smart_parse)
+        self.file_tree = RecordingMetadataTable(
+            self.preview.get("metadata_preview"),
+            self.preview.get("selected_eeg_files", self.scan_result.get("eeg_files"))
+            or [],
+            self._initial_choices.get("metadata_overrides"),
+        )
+        self._configure_tree(self.file_tree)
+        self._fit_compact_tree_height(self.file_tree, min_height=86)
+        metadata_table_card = QFrame()
+        metadata_table_card.setObjectName("DataImportCard")
+        metadata_table_card.setSizePolicy(
+            QSizePolicy.Policy.Preferred,
+            QSizePolicy.Policy.Maximum,
+        )
+        metadata_table_layout = QVBoxLayout(metadata_table_card)
+        metadata_table_layout.setContentsMargins(14, 12, 14, 12)
+        metadata_table_layout.setSpacing(8)
+        metadata_title_layout = QHBoxLayout()
+        metadata_title_layout.setContentsMargins(0, 0, 0, 0)
+        metadata_title_layout.setSpacing(10)
+        metadata_title = QLabel("Metadata")
+        metadata_title.setObjectName("DataImportCardTitle")
+        metadata_title_layout.addWidget(
+            metadata_title,
+            alignment=Qt.AlignmentFlag.AlignTop,
+        )
+        metadata_title_layout.addStretch()
+        metadata_tool_holder = QFrame()
+        metadata_tool_holder.setObjectName("DataImportMetadataToolHolder")
+        metadata_tool_layout = QVBoxLayout(metadata_tool_holder)
+        metadata_tool_layout.setContentsMargins(0, 3, 0, 0)
+        metadata_tool_layout.setSpacing(0)
+        metadata_tool_layout.addWidget(self.smart_parse_btn)
+        metadata_title_layout.addWidget(metadata_tool_holder)
+        metadata_table_layout.addLayout(metadata_title_layout)
+        metadata_summary = QLabel(self.file_tree.metadata_caption())
+        metadata_summary.setObjectName("DataImportSummaryValue")
+        metadata_summary.setWordWrap(False)
+        metadata_summary.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
+        metadata_table_layout.addWidget(metadata_summary)
+        metadata_table_layout.addWidget(self.file_tree)
+        layout.addWidget(metadata_table_card)
+
+    def _build_match_labels_step(self, title: str, layout: QVBoxLayout) -> None:
+        self.match_advanced_toggle = QPushButton("Advanced details")
+        self.match_advanced_toggle.setObjectName("DataImportTertiaryButton")
+        self.match_advanced_toggle.setCheckable(True)
+        self.match_advanced_toggle.setChecked(False)
+        self.match_advanced_toggle.setToolTip("Show event roles and source evidence.")
+        self.match_advanced_toggle.toggled.connect(self._set_match_advanced_visible)
+        layout.addWidget(
+            self._panel_header(
+                title,
+                action=self.match_advanced_toggle,
+            )
+        )
+        self._index_target_events()
+        self._load_carrier_plans()
+
+        label_source_card, label_source_layout = self._card("Label source")
+        self._build_label_source_mode_card(label_source_layout)
+        layout.addWidget(label_source_card)
+
+        self.internal_event_card, internal_event_layout = self._card(
+            "Events inside EEG files"
+        )
+        self._build_internal_event_card(internal_event_layout)
+        layout.addWidget(self.internal_event_card)
+
+        self.pairing_card, pairing_layout = self._card("File pairing")
+        self._build_pairing_card(pairing_layout)
+        layout.addWidget(self.pairing_card)
+
+        self.label_table_fallback_card = self._label_table_fallback_card()
+        layout.addWidget(self.label_table_fallback_card)
+
+        self.label_values_card, label_values_layout = self._card(
+            "Label values and placement"
+        )
+        self.label_values_card_title = self.label_values_card.findChild(
+            QLabel,
+            "DataImportCardTitle",
+        )
+        self._build_label_values_card(label_values_layout)
+        self.event_value_editor = EventValueDecisionEditor(
+            self._event_value_carrier_plans(),
+            self.label_values_card,
+        )
+        self.event_value_editor.decisions_changed.connect(
+            self._handle_event_value_decisions_changed
+        )
+        label_values_layout.addWidget(self.event_value_editor)
+        self._build_placement_card(label_values_layout)
+        layout.addWidget(self.label_values_card)
+
+        self.event_group = QGroupBox("Class names and event use")
+        self.event_group.setSizePolicy(
+            QSizePolicy.Policy.Preferred,
+            QSizePolicy.Policy.Preferred,
+        )
+        self.event_layout = QVBoxLayout(self.event_group)
+        self.event_layout.setContentsMargins(12, 10, 12, 12)
+        self.event_layout.setSpacing(6)
+        self.event_tree = QTreeWidget()
+        self.event_tree.setHeaderLabels(["Label or EEG event", "Use as", "Class name"])
+        self.event_tree.setEditTriggers(
+            QAbstractItemView.EditTrigger.DoubleClicked
+            | QAbstractItemView.EditTrigger.EditKeyPressed,
+        )
+        self.event_layout.addWidget(self.event_tree)
+        layout.addWidget(self.event_group)
+        self._refresh_label_source_mode()
+        self._set_match_advanced_visible(False)
+
+    def _build_review_step(self, title: str, layout: QVBoxLayout) -> None:
+        self.confirmation_label = QLabel(self._confirmation_text())
+        self.confirmation_label.setObjectName("InterpretationConfirmation")
+        self.confirmation_label.setWordWrap(True)
+        self.save_recipe_check = QPushButton("Save recipe")
+        self.save_recipe_check.setObjectName("DataImportReviewAction")
+        self.save_recipe_check.setCheckable(True)
+        self.save_recipe_check.clicked.connect(self._remember_save_recipe_preference)
+        self.save_recipe_check.setToolTip(
+            "Save the selected EEG files, metadata, label source, and label mapping."
+        )
+
+        layout.addWidget(self._panel_header(title))
+        layout.addWidget(self.confirmation_label)
+        self.review_actions_panel = QWidget()
+        self.review_actions_panel.setObjectName("DataImportActionItemsPanel")
+        self.review_actions_layout = QVBoxLayout(self.review_actions_panel)
+        self.review_actions_layout.setContentsMargins(0, 0, 0, 0)
+        self.review_actions_layout.setSpacing(10)
+        layout.addWidget(self.review_actions_panel)
+
+        self.import_review_card, import_review_layout = self._card("Import review")
+        self._build_review_import_summary(import_review_layout)
+        layout.addWidget(self.import_review_card)
 
     def _register_match_advanced_widget(self, widget: QWidget) -> None:
         widget.setProperty("advancedEvidence", True)
@@ -773,7 +692,9 @@ class DataInterpretationPreviewDialog(
 
         details = self._event_role_items or self._original_class_names
         self.internal_event_card.setVisible(
-            not external and not details and not any(self._internal_event_rows())
+            not external
+            and not details
+            and not any(self._internal_events(self._internal_event_preview_payload()))
         )
         self.event_group.setVisible(
             bool(details or self._event_detail_widgets)
@@ -1073,15 +994,6 @@ class DataInterpretationPreviewDialog(
             for draft in self._carrier_plans.values()
             if draft.target not in self._eeg_label_widgets
         ]
-
-    @staticmethod
-    def _step_panel() -> tuple[QWidget, QVBoxLayout]:
-        panel = QWidget()
-        panel.setObjectName("DataImportStepPanel")
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(0, 2, 0, 0)
-        layout.setSpacing(14)
-        return panel, layout
 
     @staticmethod
     def _primary_button_style() -> str:
@@ -1967,30 +1879,6 @@ class DataInterpretationPreviewDialog(
             choices["label_carrier_remap"] = label_carrier_remap
         return choices
 
-    def _current_internal_event_selection(self) -> dict[str, Any]:
-        """Serialize the complete, visible embedded-event decision.
-
-        The embedded-event table is a full decision surface, unlike the generic
-        event-role editor which only needs to send a delta.  Keeping this
-        projection here makes Review and backend validation receive the same
-        selected/not-selected partition that the user just saw.
-        """
-        training, other = self._internal_event_rows()
-        selected = dict.fromkeys(row["code"].strip() for row in training)
-        not_selected = dict.fromkeys(
-            row["code"].strip() for row in other if row["code"].strip() not in selected
-        )
-        class_names = {
-            code: name
-            for code, name in self._current_class_names().items()
-            if code in selected and name
-        }
-        return {
-            "label_event_codes": list(selected),
-            "not_label_event_codes": list(not_selected),
-            "class_map": class_names,
-        }
-
     def _has_embedded_event_evidence(self) -> bool:
         """Check for recording or role evidence without a selection table."""
         event_roles = self.preview.get("event_roles")
@@ -2166,12 +2054,7 @@ class DataInterpretationPreviewDialog(
 
     def _event_value_decisions_ready_for_recheck(self) -> bool:
         editor = self.event_value_editor
-        return bool(
-            editor is not None
-            and editor.has_rows()
-            and editor.is_complete()
-            and editor.changed_decisions_by_carrier()
-        )
+        return bool(editor is not None and editor.is_complete() and editor.has_edits())
 
     def _match_labels_need_fresh_review(self) -> bool:
         """Return whether visible edits cover every current actionable review item."""
@@ -2195,17 +2078,6 @@ class DataInterpretationPreviewDialog(
             self._sync_edited_review()
         else:
             self._sync_apply_state()
-
-    def _has_complete_remap_choices(self) -> bool:
-        option_count = len(self._recipe_remap_options("eeg_file")) + len(
-            self._recipe_remap_options("label_carrier")
-        )
-        if option_count == 0:
-            return False
-        choice_count = len(self._remap_choices(self._eeg_file_remap_widgets)) + len(
-            self._remap_choices(self._label_carrier_remap_widgets)
-        )
-        return choice_count == option_count
 
     def _sync_edited_review(self) -> None:
         self._sync_apply_state(refresh_review=True)

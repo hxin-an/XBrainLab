@@ -48,7 +48,7 @@ from XBrainLab.ui.dialogs.dataset.review_presenter import (
     compact_review_rows,
     format_capability_notes,
     merge_review_rows,
-    recipe_reload_rows,
+    recipe_change_notes,
 )
 from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost
 
@@ -60,7 +60,7 @@ class _ReviewRender:
     submission: SubmissionProjection
     placement_needs_review: bool
     pairing: LabelPairingResult | None
-    edited_targets: set[str]
+    resolved_targets: set[str]
 
 
 class ReviewImportStepMixin(WizardStepHost):
@@ -356,11 +356,9 @@ class ReviewImportStepMixin(WizardStepHost):
             notes[item].append((title, detail))
         for item, title, detail in self._format_review_notes():
             notes[item].append((title, detail))
-        for _step, issue, detail, status in recipe_reload_rows(
-            self.preview.get("recipe_reload_summary")
-        ):
-            if status.casefold() == "changed":
-                notes["Recipe"].append((f"{issue} changed", f"{issue}: {detail}"))
+        notes["Recipe"].extend(
+            recipe_change_notes(self.preview.get("recipe_reload_summary"))
+        )
         return notes
 
     def _format_review_notes(self) -> Iterator[tuple[str, str, str]]:
@@ -536,7 +534,9 @@ class ReviewImportStepMixin(WizardStepHost):
         return "Cancel save" if checked else "Save recipe"
 
     def _label_placement_needs_review(
-        self, pairing: LabelPairingResult | None = None
+        self,
+        pairing: LabelPairingResult | None = None,
+        selection: dict[str, Any] | None = None,
     ) -> bool:
         if self._label_sources.skip_labels:
             return False
@@ -544,15 +544,15 @@ class ReviewImportStepMixin(WizardStepHost):
         if mode == "internal_events":
             if not self._internal_event_preview_payload():
                 return not bool(self._original_class_names or self._event_role_items)
-            selection = self._current_internal_event_selection()
-            selected = set(selection["label_event_codes"])
-            not_selected = set(selection["not_label_event_codes"])
-            observed = selected | not_selected
-            class_map = selection["class_map"]
-            return (
-                not observed
-                or bool(selected & not_selected)
-                or not all(str(class_map.get(code) or "").strip() for code in selected)
+            current = (
+                selection
+                if selection is not None
+                else self._current_internal_event_selection()
+            )
+            # The selection builder has already removed overlaps.
+            selected = current["label_event_codes"]
+            return not (selected or current["not_label_event_codes"]) or not all(
+                str(current["class_map"].get(code) or "").strip() for code in selected
             )
         if mode == "loaded_label_files":
             if (
@@ -615,25 +615,56 @@ class ReviewImportStepMixin(WizardStepHost):
             and self._label_source_mode() == "loaded_label_files"
         ):
             pairing = self._loaded_label_pairing_result()
-        needs_review = self._label_placement_needs_review(pairing)
-        edited = (
-            self._edited_action_targets(choices)
-            if review.is_valid and review.decision == "blocked"
-            else set()
-        )
-        facts = self._submission_facts(needs_review, edited)
-        return _ReviewRender(project_submission(facts), needs_review, pairing, edited)
+        edited: set[str] = set()
+        if review.is_valid and review.decision == "blocked":
+            if choices is None:
+                choices = self._edited_choices()
+            edited = self._edited_action_targets(choices)
+        selection = choices.get("internal_event_selection") if choices else None
+        needs_review = self._label_placement_needs_review(pairing, selection)
+        complete, resolved = self._remap_progress()
+        facts = self._submission_facts(needs_review, edited, complete)
+        submission = project_submission(facts)
+        if submission.recheck_kind:
+            resolved.update(edited)
+        return _ReviewRender(submission, needs_review, pairing, resolved)
+
+    def _remap_progress(self) -> tuple[bool, set[str]]:
+        """Partial remaps suppress only their own review items."""
+        resolved: set[str] = set()
+        required = selected = 0
+        for kind, widgets, targets in (
+            ("eeg_file", self._eeg_file_remap_widgets, ("Choose EEG Data",)),
+            (
+                "label_carrier",
+                self._label_carrier_remap_widgets,
+                ("Load Labels", "Match Labels"),
+            ),
+        ):
+            count = len(self._recipe_remap_options(kind))
+            if count:
+                filled = len(self._remap_choices(widgets))
+                required += count
+                selected += filled
+                if filled == count:
+                    resolved.update(targets)
+        return required > 0 and selected == required, resolved
 
     def _submission_facts(
-        self, needs_review: bool | None = None, edited: set[str] | None = None
+        self,
+        needs_review: bool | None = None,
+        edited: set[str] | None = None,
+        complete_remap: bool | None = None,
     ) -> SubmissionFacts:
+        if complete_remap is None:
+            complete_remap, _ = self._remap_progress()
         return SubmissionFacts(
             validation=self._validation_review,
             resource_blocked=self._resource_check_blocks_import(),
             has_unresolved_required_decisions=self._has_unresolved_required_decisions(
                 needs_review
             ),
-            has_complete_remap_choices=self._has_complete_remap_choices(),
+            has_complete_remap_choices=complete_remap,
             event_values_ready_for_recheck=self._event_value_decisions_ready_for_recheck(),
             interpretation_choices_ready_for_recheck=self._edited_choices_can_resolve_blocker(
                 edited
@@ -688,9 +719,7 @@ class ReviewImportStepMixin(WizardStepHost):
 
     def can_submit_for_backend_review(self) -> bool:
         """Return whether current choices may be sent back to the backend."""
-        return project_submission(
-            self._submission_facts()
-        ).can_submit_for_backend_review
+        return self._review_render().submission.can_submit_for_backend_review
 
     def _refresh_review_import_summary(
         self, render: _ReviewRender | None = None
@@ -1162,25 +1191,10 @@ class ReviewImportStepMixin(WizardStepHost):
     def _unresolved_review_rows(
         self, render: _ReviewRender, rows: list[ReviewRow]
     ) -> list[ReviewRow]:
-        if not rows:
-            return []
-        resolved = (
-            render.edited_targets.copy() if render.submission.recheck_kind else set()
-        )
-        eeg_options = self._recipe_remap_options("eeg_file")
-        label_options = self._recipe_remap_options("label_carrier")
-        if eeg_options and len(
-            self._remap_choices(self._eeg_file_remap_widgets)
-        ) == len(eeg_options):
-            resolved.add("Choose EEG Data")
-        if label_options and len(
-            self._remap_choices(self._label_carrier_remap_widgets)
-        ) == len(label_options):
-            resolved.update({"Load Labels", "Match Labels"})
         return [
             self._current_review_row(row, render.pairing)
             for row in rows
-            if row[0] not in resolved
+            if row[0] not in render.resolved_targets
         ]
 
     def _confirmation_text(self) -> str:

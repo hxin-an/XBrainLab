@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from typing import Any, ClassVar, cast
 
@@ -656,34 +657,23 @@ class LabelPlacementStepMixin(WizardStepHost):
         self,
         selected_field: str,
     ) -> dict[str, Any]:
-        recommendations: list[dict[str, Any]] = []
+        first: dict[str, Any] = {}
         for draft in self._carrier_plans.values():
-            original = draft.original
-            raw = original.get("label_field_recommendation")
-            if not isinstance(raw, dict):
+            raw = draft.original.get("label_field_recommendation")
+            if (
+                not isinstance(raw, dict)
+                or str(raw.get("field") or "").strip() != selected_field
+            ):
                 continue
-            if str(raw.get("field") or "").strip() != selected_field:
-                continue
-            recommendations.append(raw)
-        if not recommendations:
-            return {}
-        first = recommendations[0]
-        identity = (
-            str(first.get("field") or ""),
-            str(first.get("source") or ""),
-            str(first.get("reason_code") or ""),
-        )
-        if all(
-            (
-                str(item.get("field") or ""),
-                str(item.get("source") or ""),
-                str(item.get("reason_code") or ""),
-            )
-            == identity
-            for item in recommendations
-        ):
-            return first
-        return {}
+            if first:
+                if any(
+                    str(raw.get(key) or "") != str(first.get(key) or "")
+                    for key in ("field", "source", "reason_code")
+                ):
+                    return {}
+            else:
+                first = raw
+        return first
 
     @staticmethod
     def _bids_label_field_recommendation_text(
@@ -815,15 +805,15 @@ class LabelPlacementStepMixin(WizardStepHost):
             return ""
         if len(reviews) == 1:
             return self._single_backend_placement_review_text(reviews[0])
-        ready = sum(1 for review in reviews if review.get("status") == "ready")
-        needs_review = sum(
-            1 for review in reviews if review.get("status") == "needs_review"
+        counts = Counter(
+            status
+            for review in reviews
+            if isinstance(status := review.get("status"), str)
         )
-        blocked = sum(1 for review in reviews if review.get("status") == "blocked")
-        parts = [f"Check: {ready}/{len(reviews)} label file(s) ready"]
-        if needs_review:
+        parts = [f"Check: {counts['ready']}/{len(reviews)} label file(s) ready"]
+        if needs_review := counts["needs_review"]:
             parts.append(f"{needs_review} need review")
-        if blocked:
+        if blocked := counts["blocked"]:
             parts.append(f"{blocked} blocked")
         return " · ".join(parts) + "."
 
@@ -889,16 +879,18 @@ class LabelPlacementStepMixin(WizardStepHost):
                 if str(review.get("time_field") or "").strip() == current:
                     return review
 
-        # Preserve unavailable counts as unknown, including for partial scans.
+        # Preserve unknown totals. Read only the columns shown on this page.
         combined: dict[str, Any] = {"method": method}
-        for key in (
-            "label_rows",
-            "numeric_rows",
-            "duration_numeric_rows",
-            "label_code_count",
-            "matched_code_count",
-            "missing_code_count",
-        ):
+        columns = {
+            "time_field": ("label_rows", "numeric_rows"),
+            "interval": ("label_rows", "numeric_rows", "duration_numeric_rows"),
+            "event_code": (
+                "label_code_count",
+                "matched_code_count",
+                "missing_code_count",
+            ),
+        }
+        for key in columns.get(method, ()):
             counts = [
                 count
                 for review in reviews
@@ -1346,12 +1338,10 @@ class LabelPlacementStepMixin(WizardStepHost):
             "event_code": "event_code_candidates",
         }.get(method, "anchor_candidates")
         choices = self._carrier_choice_values("selected_anchor", candidate_key)
-        if "trial order" not in {value for _display, value in choices}:
-            choices.append(("Trial order", "trial order"))
         if method in {"time_field", "interval", "event_code"}:
-            choices = [
-                (display, value) for display, value in choices if value != "trial order"
-            ]
+            choices = [choice for choice in choices if choice[1] != "trial order"]
+        elif not any(value == "trial order" for _, value in choices):
+            choices.append(("Trial order", "trial order"))
         return choices or [("Needs review", "")]
 
     def _select_placement_method(self, method: str) -> None:
@@ -1619,14 +1609,15 @@ class LabelPlacementStepMixin(WizardStepHost):
         label_rows = self._carrier_label_rows
         if label_rows is None:
             return []
+        ordered = sorted(self._target_rows, key=self._target_event_sort_key)
         candidate_rows = [
             row
-            for row in self._target_rows
+            for row in ordered
             if "class label" in str(row.get("use_as") or "").lower()
         ]
         candidate_codes = [
             code
-            for row in sorted(candidate_rows, key=self._target_event_sort_key)
+            for row in candidate_rows
             if (code := internal_event_code_from_row(row))
         ]
         candidate_total = sum(
@@ -1634,7 +1625,7 @@ class LabelPlacementStepMixin(WizardStepHost):
         )
         if candidate_codes and candidate_total == label_rows:
             return candidate_codes
-        for row in sorted(self._target_rows, key=self._target_event_sort_key):
+        for row in ordered:
             if self._event_row_is_excluded(row):
                 continue
             code = internal_event_code_from_row(row)

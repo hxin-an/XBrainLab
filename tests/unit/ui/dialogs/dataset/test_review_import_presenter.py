@@ -12,7 +12,7 @@ from XBrainLab.ui.dialogs.dataset.review_import_presenter import (
     recipe_note,
 )
 from XBrainLab.ui.dialogs.dataset.review_presenter import (
-    is_optional_metadata_review_row,
+    compact_review_rows,
 )
 
 
@@ -249,14 +249,24 @@ def test_eeg_data_summary_keeps_scope_and_preview_separate():
 
 
 def test_optional_metadata_review_row_is_suppressed():
-    assert is_optional_metadata_review_row(
+    optional = (
+        "Review Metadata",
+        "Task metadata is missing",
+        "Optional task metadata is unavailable.",
+        "Review metadata if needed.",
+    )
+    required = ("Review Metadata", "Subject missing", "a.gdf", "Edit metadata")
+    label = ("Match Labels", "Class missing", "a.gdf", "Check labels")
+    assert compact_review_rows([optional]) == []
+    assert compact_review_rows([optional, label, required, required]) == [
+        label,
         (
             "Review Metadata",
-            "Task metadata is missing",
-            "Optional task metadata is unavailable.",
-            "Review metadata if needed.",
-        )
-    )
+            "Review metadata",
+            "Required fields need review: subject.\n1 files affected: a.gdf",
+            "Review the metadata table.",
+        ),
+    ]
 
 
 def test_label_source_summary_distinguishes_internal_and_loaded_sources():

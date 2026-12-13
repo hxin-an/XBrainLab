@@ -409,37 +409,66 @@ class InternalEventStepMixin(WizardStepHost):
         return " · ".join(parts)
 
     def _internal_event_rows(self) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-        """Partition reviewed events once for both the table and the submitted draft."""
         payload = self._internal_event_preview_payload()
         training: list[dict[str, str]] = []
         other: list[dict[str, str]] = []
-        for candidate in (True, False):
-            for code, raw in self._preview_event_rows(payload, candidates=candidate):
-                role = self._internal_event_user_roles.get(code)
-                selected = role == "class label" if role else candidate
-                if selected != candidate:
-                    evidence = "Changed by user"
-                elif candidate:
-                    evidence = self._event_evidence_text(raw)
-                else:
-                    evidence = str(raw.get("reason") or raw.get("meaning") or "")
-                row = {
-                    "code": code,
-                    "coverage": self._event_coverage_text(raw),
-                    "evidence": evidence,
-                }
-                if selected:
-                    row["class_name"] = (
-                        self._internal_event_class_name(raw, payload)
-                        if candidate
-                        else ""
-                    )
-                    training.append(row)
-                else:
-                    other.append(row)
+        for code, raw, candidate, selected in self._internal_events(payload):
+            if selected != candidate:
+                evidence = "Changed by user"
+            elif candidate:
+                evidence = self._event_evidence_text(raw)
+            else:
+                evidence = str(raw.get("reason") or raw.get("meaning") or "")
+            row = {
+                "code": code,
+                "coverage": self._event_coverage_text(raw),
+                "evidence": evidence,
+            }
+            if selected:
+                row["class_name"] = (
+                    self._internal_event_class_name(raw, payload) if candidate else ""
+                )
+                training.append(row)
+            else:
+                other.append(row)
         for rows in (training, other):
             rows.sort(key=lambda row: event_code_sort_key(row["code"]))
         return training, other
+
+    def _internal_events(
+        self, payload: dict[str, Any]
+    ) -> Iterable[tuple[str, dict[str, Any], bool, bool]]:
+        """Share the role decision without formatting table cells during submission."""
+        for candidate in (True, False):
+            for code, raw in self._preview_event_rows(payload, candidates=candidate):
+                role = self._internal_event_user_roles.get(code)
+                yield code, raw, candidate, role == "class label" if role else candidate
+
+    def _current_internal_event_selection(self) -> dict[str, Any]:
+        """Keep the table's sort order, giving training labels priority on overlap."""
+        training: list[str] = []
+        other: list[str] = []
+        for code, _, _, selected in self._internal_events(
+            self._internal_event_preview_payload()
+        ):
+            (training if selected else other).append(code)
+        selected_codes = dict.fromkeys(
+            code.strip() for code in sorted(training, key=event_code_sort_key)
+        )
+        excluded = dict.fromkeys(
+            code.strip()
+            for code in sorted(other, key=event_code_sort_key)
+            if code.strip() not in selected_codes
+        )
+        return {
+            "label_event_codes": list(selected_codes),
+            "not_label_event_codes": list(excluded),
+            "class_map": {
+                code: name
+                for code, name in self._current_class_names().items()
+                if code in selected_codes and name
+            },
+        }
 
     def _preview_event_rows(
         self, payload: dict[str, Any], *, candidates: bool
@@ -470,7 +499,7 @@ class InternalEventStepMixin(WizardStepHost):
         payload = self.preview.get("internal_event_preview") or self.preview.get(
             "inside_eeg_events"
         )
-        return dict(payload) if isinstance(payload, dict) else {}
+        return payload if isinstance(payload, dict) else {}
 
     def _event_coverage_text(self, row: dict[str, Any]) -> str:
         coverage = str(row.get("coverage") or "").strip()
