@@ -284,13 +284,21 @@ def _capture_finished_journey(
     record: dict[str, Any],
 ) -> None:
     from XBrainLab.backend.application import get_application_service
-    from XBrainLab.backend.study import Study
 
-    study = Study()
-    service = get_application_service(study)
+    service = get_application_service()
     journey_root = dataset_dir / "application-service"
     evidence_path = dataset_dir / "journey-evidence.json"
     evidence: dict[str, Any] | None = None
+
+    def record_execution(result: dict[str, Any]) -> None:
+        write_json_atomic(evidence_path, result)
+        record["execution"] = _execution_record(
+            result,
+            evidence_path=evidence_path,
+            output_root=output_root,
+            profile=execution_profile,
+        )
+
     try:
         evidence = run_dataset_journey(
             dataset,
@@ -298,17 +306,10 @@ def _capture_finished_journey(
             source_artifacts=source_artifacts,
             execution_profile=execution_profile,
             confirm_resource_plan=confirm_resource_plan,
-            service_factory=lambda: service,
-            close_service=False,
+            service=service,
         )
         if evidence.get("failures"):
-            write_json_atomic(evidence_path, evidence)
-            record["execution"] = _execution_record(
-                evidence,
-                evidence_path=evidence_path,
-                output_root=output_root,
-                profile=execution_profile,
-            )
+            record_execution(evidence)
             messages = [
                 str(item.get("message") or "Journey execution failed.")
                 for item in evidence["failures"]
@@ -319,7 +320,7 @@ def _capture_finished_journey(
 
         evaluation, saliency, capture_limitations = _capture_final_panels(
             app,
-            study=study,
+            study=service.study,
             dataset=dataset,
             evidence=evidence,
             dataset_dir=dataset_dir,
@@ -340,13 +341,7 @@ def _capture_finished_journey(
             )
             if stage.get("status") in {"observed", "bounded"}
         ]
-        write_json_atomic(evidence_path, evidence)
-        record["execution"] = _execution_record(
-            evidence,
-            evidence_path=evidence_path,
-            output_root=output_root,
-            profile=execution_profile,
-        )
+        record_execution(evidence)
     finally:
         try:
             service.close()
@@ -362,13 +357,7 @@ def _capture_finished_journey(
                 evidence["failures"].append(failure)
                 if execution_profile == "showcase":
                     evidence["quality_evidence_status"] = "failed"
-                write_json_atomic(evidence_path, evidence)
-                record["execution"] = _execution_record(
-                    evidence,
-                    evidence_path=evidence_path,
-                    output_root=output_root,
-                    profile=execution_profile,
-                )
+                record_execution(evidence)
         _process_events(app, 100)
 
 

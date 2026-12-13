@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -20,233 +20,28 @@ from scripts.validation.moabb_user_journeys.product import (
     run_dataset_journey,
 )
 from tests.unit.scripts.moabb_inputs import first_dataset, synthetic_training_dataset
+from XBrainLab.backend.application import ApplicationService
 from XBrainLab.backend.training.state import PostTrainingSaliencyPhase
 
 
-class _Result:
-    def __init__(
-        self,
-        command: Any,
-        *,
-        diagnostics: dict[str, Any] | None = None,
-    ):
-        self.command_name = command.name.value
-        self.ok = True
-        self.status = SimpleNamespace(value="success")
-        self.message = "ok"
-        self.error_type = SimpleNamespace(value="none")
-        self.error_message = None
-        self.recoverable = False
-        self.diagnostics = diagnostics or {}
-        self._state = {
-            "interpretation": {"has_applied_interpretation": True},
-            "preprocessed": {"file_count": 1},
-            "epoch": {"epoch_count": 12},
-            "dataset": {"has_datasets": True},
-            "training": {
-                "has_training_option": True,
-                "training_option": {"device": "cpu"},
-            },
-        }
-
-    def to_internal_dict(self) -> dict[str, Any]:
-        return {"state": self._state}
-
-
-def test_journey_output_setup_failure_does_not_allocate_service(tmp_path):
-    from XBrainLab.backend.application import ApplicationService
-
-    services = []
-
-    def create_service():
-        service = ApplicationService()
-        services.append(service)
-        return service
-
-    dataset = first_dataset()
-    (tmp_path / dataset["id"]).write_text("not a directory", encoding="utf-8")
+@pytest.fixture
+def service():
+    instance = ApplicationService()
+    close = instance.close
     try:
-        with pytest.raises(FileExistsError):
-            run_dataset_journey(
-                dataset,
-                run_root=tmp_path,
-                source_artifacts=[],
-                execution_profile="smoke",
-                confirm_resource_plan=False,
-                service_factory=create_service,
-            )
-        assert services == []
+        yield instance
     finally:
-        for service in services:
-            service.close()
+        close()
 
 
-class _RecordingService:
-    def __init__(self):
-        self.commands: list[str] = []
-        self.closed = False
-        self.wait_timeouts: list[float] = []
-        self.configured_seed: int | None = None
-        self.configured_repeat = 0
-        self.training_output: Path | None = None
-        self.evaluation_requests: list[Any] = []
-
-    def execute(self, command: Any) -> _Result:
-        name = command.name.value
-        self.commands.append(name)
-        if name == "save_interpretation_recipe":
-            Path(command.recipe_path).write_text('{"recipe": true}\n', encoding="utf-8")
-        if name == "configure_training":
-            self.configured_seed = command.seed
-            self.configured_repeat = command.repeat
-            self.training_output = Path(command.output_dir)
-            result = _Result(command)
-            result._state["training"]["training_option"].update(
-                {
-                    "seed": command.seed,
-                    "repeat_seeds": [
-                        command.seed + index for index in range(command.repeat)
-                    ],
-                }
-            )
-            return result
-        if name == "train":
-            self._persist_training_records()
-        if name == "validate_interpretation":
-            return _Result(
-                command, diagnostics={"validation_decision": {"decision": "safe"}}
-            )
-        if name == "query_state":
-            return _Result(
-                command,
-                diagnostics={
-                    "payload_type": "training_history",
-                    "row_count": 1,
-                    "rows": [
-                        {
-                            "model_name": "EEGNet",
-                            "train_loss": [0.9, 0.5],
-                            "validation_accuracy": [0.55, 0.7],
-                            "test_accuracy": [0.65],
-                        }
-                    ],
-                },
-            )
-        if name == "evaluate":
-            return _Result(
-                command,
-                diagnostics={
-                    "evaluation_splits": ["test"],
-                    "plans": [
-                        {
-                            "identity": {"plan_index": 0},
-                            "finished_run_count": 1,
-                        }
-                    ],
-                },
-            )
-        return _Result(command)
-
-    def _persist_training_records(self) -> None:
-        from XBrainLab.backend.training.record.artifact_store import (
-            TRAINING_RECORD_ARTIFACT_TYPE,
-            write_json_npz_artifact,
-        )
-
-        assert self.configured_seed is not None
-        assert self.training_output is not None
-        for repeat in range(self.configured_repeat):
-            output_dir = (
-                self.training_output / "dataset" / "model-plan" / f"Repeat-{repeat}"
-            )
-            output_dir.mkdir(parents=True, exist_ok=True)
-            write_json_npz_artifact(
-                output_dir / "record",
-                artifact_type=TRAINING_RECORD_ARTIFACT_TYPE,
-                payload={
-                    "record_schema_version": 1,
-                    "seed": self.configured_seed + repeat,
-                },
-                arrays={},
-            )
-
-    def get_view_publication(self) -> SimpleNamespace:
-        methods = [
-            SimpleNamespace(method="Gradient", complete=True),
-            SimpleNamespace(method="Gradient * Input", complete=True),
-        ]
-        coverage = [SimpleNamespace(plan_index=0, run_index=0, methods=methods)]
-        return SimpleNamespace(
-            generation=1,
-            training_boundary=SimpleNamespace(trainer_identity="moabb-journey-trainer"),
-            state=SimpleNamespace(
-                dataset=SimpleNamespace(
-                    split_specification_fingerprint="moabb-journey-split-sha256",
-                    split_epoch_revision=1,
-                ),
-                visualization=SimpleNamespace(
-                    saliency_coverage=coverage,
-                    post_training_saliency=SimpleNamespace(
-                        phase=PostTrainingSaliencyPhase.SUCCEEDED
-                    ),
-                ),
-            ),
-        )
-
-    def get_evaluation_render(self, request: Any) -> SimpleNamespace:
-        import numpy as np
-
-        self.evaluation_requests.append(request)
-        labels = np.arange(7)
-        outputs = np.eye(7) * 4.0
-        return SimpleNamespace(
-            request=request,
-            data=SimpleNamespace(
-                labels=labels,
-                outputs=outputs,
-                evaluation_split="test",
-                metrics={
-                    index: {
-                        "precision": 1.0,
-                        "recall": 1.0,
-                        "f1-score": 1.0,
-                        "support": 1,
-                    }
-                    for index in range(7)
-                },
-                class_labels={index: f"class-{index}" for index in range(7)},
-            ),
-        )
-
-    def get_saliency_render(self, request: Any) -> SimpleNamespace:
-        import numpy as np
-
-        return SimpleNamespace(
-            request=request,
-            data=SimpleNamespace(
-                saliency_by_class={
-                    index: np.ones((1, 2, 3), dtype=np.float32) for index in range(7)
-                },
-                source_split="test",
-            ),
-        )
-
-    def wait_for_background_tasks(self, timeout: float) -> bool:
-        self.wait_timeouts.append(timeout)
-        return True
-
-    def close(self) -> None:
-        self.closed = True
+@pytest.fixture
+def journey_root(tmp_path_factory):
+    return tmp_path_factory.mktemp("journey")
 
 
-class _UnverifiableConfiguredSeedService(_RecordingService):
-    def execute(self, command: Any) -> _Result:
-        result = super().execute(command)
-        if command.name.value == "configure_training":
-            training_option = result._state["training"]["training_option"]
-            training_option.pop("seed", None)
-            training_option.pop("repeat_seeds", None)
-        return result
+@pytest.fixture
+def dataset(journey_root):
+    return synthetic_training_dataset(journey_root, "cpu")
 
 
 def test_showcase_requires_actual_device_curve_and_held_out_metric(
@@ -378,22 +173,33 @@ def test_fixed_quality_floor_is_not_derived_from_held_out_baselines() -> None:
     assert result["passed"] is False
 
 
-def test_review_uses_read_only_application_service_import_commands() -> None:
-    service = _RecordingService()
-
-    result = review_dataset(
-        first_dataset(),
-        confirm_resource_plan=False,
-        service_factory=lambda: service,
-    )
-
-    assert result["status"] == "validated"
-    assert service.commands == [
+def test_review_uses_read_only_application_service_import_commands(service, dataset):
+    with patch.object(service, "execute", wraps=service.execute) as commands:
+        report = review_dataset(
+            dataset, confirm_resource_plan=False, service_factory=lambda: service
+        )
+    assert report["status"] == "validated"
+    assert [call.args[0].name.value for call in commands.call_args_list] == [
         "scan_source",
         "preview_interpretation",
         "validate_interpretation",
     ]
-    assert service.closed is True
+    assert service.is_closed
+
+
+def _review_with_decision(service, dataset, decision):
+    execute = service.execute
+
+    def override(command):
+        result = execute(command)
+        if command.name.value == "validate_interpretation":
+            result.diagnostics["validation_decision"] = decision
+        return result
+
+    with patch.object(service, "execute", override):
+        return review_dataset(
+            dataset, confirm_resource_plan=False, service_factory=lambda: service
+        )
 
 
 @pytest.mark.parametrize(
@@ -406,18 +212,9 @@ def test_review_uses_read_only_application_service_import_commands() -> None:
     ],
 )
 def test_review_reports_product_decision_even_when_command_succeeded(
-    decision, expected_status
+    service, dataset, decision, expected_status
 ) -> None:
-    class ReviewService(_RecordingService):
-        def execute(self, command):
-            result = super().execute(command)
-            if command.name.value == "validate_interpretation":
-                result.diagnostics["validation_decision"] = decision
-            return result
-
-    report = review_dataset(
-        first_dataset(), confirm_resource_plan=False, service_factory=ReviewService
-    )
+    report = _review_with_decision(service, dataset, decision)
     assert report["status"] == expected_status
     assert report["validation_decision"] == decision
     assert [failure["stage"] for failure in report["failures"]] == (
@@ -425,39 +222,84 @@ def test_review_reports_product_decision_even_when_command_succeeded(
     )
 
 
-def _run_recording_service(
-    tmp_path: Path, service: _RecordingService, profile: str
-) -> dict[str, Any]:
-    return run_dataset_journey(
-        first_dataset(),
-        run_root=tmp_path,
+def _journey(dataset, service, root, profile):
+    result = run_dataset_journey(
+        dataset,
+        run_root=root,
         source_artifacts=[],
         execution_profile=profile,
         confirm_resource_plan=False,
-        service_factory=lambda: service,
+        service=service,
     )
+    assert not service.is_closed
+    return result
+
+
+def test_journey_setup_failure_leaves_the_borrowed_service_untouched(
+    journey_root, dataset, service
+):
+    (journey_root / dataset["id"]).write_text("not a directory")
+    with (
+        patch.object(service, "execute", wraps=service.execute) as commands,
+        pytest.raises(FileExistsError),
+    ):
+        _journey(dataset, service, journey_root, "smoke")
+    commands.assert_not_called()
+    assert not service.is_closed
 
 
 def test_showcase_journey_records_actual_product_sequence_and_quality_inputs(
-    tmp_path: Path,
-) -> None:
-    service = _RecordingService()
+    journey_root, dataset, service
+):
+    import numpy as np
 
-    evidence = _run_recording_service(tmp_path, service, "showcase")
+    workflow = dataset["workflow"]
+    workflow["preprocessing"] = first_dataset()["workflow"]["preprocessing"]
+    workflow["preprocessing"][0]["channels"] = ["C3", "C4", "Cz", "Pz"]
+    workflow["training_profiles"]["showcase"]["batch_size"] = 2
+    render = service.get_evaluation_render
 
+    def positive_control(request):
+        # The tiny FIF contains noise. Keep the real held-out labels and identity,
+        # controlling only the scores to exercise successful qualification.
+        publication = render(request)
+        data = publication.data
+        scores = np.eye(data.outputs.shape[1])[data.labels]
+        return replace(publication, data=replace(data, outputs=scores))
+
+    with (
+        patch.object(
+            service, "get_evaluation_render", side_effect=positive_control
+        ) as renders,
+        patch.object(service, "execute", wraps=service.execute) as commands,
+        patch.object(
+            service,
+            "wait_for_background_tasks",
+            wraps=service.wait_for_background_tasks,
+        ) as waits,
+    ):
+        evidence = _journey(dataset, service, journey_root, "showcase")
     assert evidence["failures"] == []
-    assert service.evaluation_requests[0].trainer_identity == "moabb-journey-trainer"
-    assert service.evaluation_requests[0].split_specification_fingerprint == (
-        "moabb-journey-split-sha256"
+    renders.assert_called_once()
+    request = renders.call_args.args[0]
+    publication = service.get_view_publication()
+    assert request.trainer_identity == publication.training_boundary.trainer_identity
+    assert request.trainer_identity
+    assert (
+        request.split_specification_fingerprint
+        == publication.state.dataset.split_specification_fingerprint
     )
-    assert service.evaluation_requests[0].split_epoch_revision == 1
+    assert request.split_specification_fingerprint
+    assert (
+        request.split_epoch_revision == publication.state.dataset.split_epoch_revision
+    )
+    assert request.split_epoch_revision == 1
     assert evidence["model"]["epochs"] == 30
     assert evidence["model"]["actual_device"] == "cpu"
-    assert evidence["model"]["resolved_training_state"]["training_option"] == {
-        "device": "cpu",
-        "seed": evidence["seed"],
-        "repeat_seeds": [evidence["seed"]],
-    }
+    option = evidence["model"]["resolved_training_state"]["training_option"]
+    assert option["device"] == "cpu"
+    assert option["seed"] == evidence["seed"]
+    assert option["repeat_seeds"] == [evidence["seed"]]
     assert evidence["model"]["reproducibility"] == {
         "base_seed": evidence["seed"],
         "derivation": "base_seed + zero_based_repeat_index",
@@ -465,7 +307,9 @@ def test_showcase_journey_records_actual_product_sequence_and_quality_inputs(
         "persisted_train_records_verified": True,
         "repeat_seeds": [evidence["seed"]],
     }
-    assert service.configured_seed == evidence["seed"]
+    submitted = [call.args[0] for call in commands.call_args_list]
+    (configured,) = [cmd for cmd in submitted if cmd.name.value == "configure_training"]
+    assert configured.seed == evidence["seed"]
     assert evidence["quality_evidence_status"] == "complete"
     assert evidence["training_curves"][0]["size_bytes"] > 0
     assert evidence["quality_acceptance"]["passed"] is True
@@ -473,8 +317,12 @@ def test_showcase_journey_records_actual_product_sequence_and_quality_inputs(
         "Gradient",
         "Gradient * Input",
     }
-    assert service.wait_timeouts == [1800.0, 1800.0, 30.0]
-    assert service.commands == [
+    assert [
+        call.kwargs["timeout"]
+        for call in waits.call_args_list
+        if "training_handoff_generation" not in call.kwargs
+    ] == [1800.0, 1800.0, 30.0]
+    assert [command.name.value for command in submitted] == [
         "scan_source",
         "preview_interpretation",
         "validate_interpretation",
@@ -496,110 +344,123 @@ def test_showcase_journey_records_actual_product_sequence_and_quality_inputs(
     ]
 
 
+def _failed_capture(qapp, service, dataset, root, profile):
+    from scripts.validation.moabb_ui_evidence import capture
+    from XBrainLab.backend import application
+
+    record = {"stages": {}, "limitations": []}
+    with (
+        patch.object(application, "get_application_service", return_value=service),
+        patch.object(capture, "_capture_final_panels") as capture_panels,
+    ):
+        capture._capture_finished_journey(
+            qapp,
+            dataset,
+            dataset_dir=root,
+            output_root=root,
+            source_artifacts=[],
+            execution_profile=profile,
+            confirm_resource_plan=False,
+            record=record,
+        )
+    capture_panels.assert_not_called()
+    assert service.is_closed
+    assert record["execution"]["status"] == "failed"
+    evidence = json.loads((root / "journey-evidence.json").read_text())
+    assert evidence["saliency"]["artifacts"] == []
+    assert "evaluate" not in [item["command"] for item in evidence["command_trace"]]
+    return evidence
+
+
 @pytest.mark.parametrize(
     "phase", [PostTrainingSaliencyPhase.FAILED, PostTrainingSaliencyPhase.CANCELLED]
 )
 def test_journey_stops_before_export_when_saliency_does_not_succeed(
-    tmp_path: Path, phase: PostTrainingSaliencyPhase
-) -> None:
-    class FailedSaliencyService(_RecordingService):
-        def get_view_publication(self) -> SimpleNamespace:
-            publication = super().get_view_publication()
-            publication.state.visualization.post_training_saliency.phase = phase
-            return publication
+    qapp, journey_root, dataset, service, phase
+):
+    dataset["workflow"]["training_profiles"]["showcase"].update(epochs=1, batch_size=2)
+    read = service.get_view_publication
 
-    service = FailedSaliencyService()
-    evidence = _run_recording_service(tmp_path, service, "showcase")
+    def with_failed_saliency():
+        publication = read()
+        view = publication.state.visualization
+        status = replace(view.post_training_saliency, phase=phase)
+        state = replace(
+            publication.state,
+            visualization=replace(view, post_training_saliency=status),
+        )
+        return replace(publication, state=state)
+
+    with patch.object(service, "get_view_publication", with_failed_saliency):
+        evidence = _failed_capture(qapp, service, dataset, journey_root, "showcase")
     assert evidence["failures"][0]["stage"] == "saliency"
     assert phase.value in evidence["failures"][0]["message"]
     assert evidence["quality_evidence_status"] == "failed"
-    assert evidence["saliency"]["artifacts"] == []
-    assert "evaluate" not in service.commands
-    assert service.closed
 
 
 def test_journey_saliency_timeout_fails_closed_and_closes_service(
-    tmp_path: Path,
-) -> None:
-    class TimeoutSaliencyService(_RecordingService):
-        def wait_for_background_tasks(self, timeout: float) -> bool:
-            super().wait_for_background_tasks(timeout)
-            return len(self.wait_timeouts) < 2
+    qapp, journey_root, dataset, service
+):
+    wait = service.wait_for_background_tasks
+    waits = []
 
-    service = TimeoutSaliencyService()
-    evidence = _run_recording_service(tmp_path, service, "smoke")
-    assert evidence["failures"][0]["stage"] == "saliency"
-    assert evidence["failures"][0]["type"] == "TimeoutError"
-    assert evidence["failures"][1]["stage"] == "cleanup"
-    assert evidence["failures"][1]["type"] == "TimeoutError"
-    assert evidence["saliency"]["artifacts"] == []
-    assert "evaluate" not in service.commands
-    assert service.closed
+    def time_out_after_training(**kwargs):
+        settled = wait(**kwargs)
+        if "training_handoff_generation" in kwargs:
+            return settled
+        waits.append(kwargs["timeout"])
+        return settled and len(waits) < 2
+
+    with patch.object(service, "wait_for_background_tasks", time_out_after_training):
+        evidence = _failed_capture(qapp, service, dataset, journey_root, "smoke")
+    assert waits == [1800.0, 1800.0, 30.0]
+    assert [(item["stage"], item["type"]) for item in evidence["failures"]] == [
+        ("saliency", "TimeoutError"),
+        ("cleanup", "TimeoutError"),
+    ]
 
 
 @pytest.mark.parametrize("close_raises", [False, True])
 def test_review_cleanup_failure_is_reported_without_losing_validation(
-    close_raises: bool,
-) -> None:
-    class FailedCleanupService(_RecordingService):
-        @property
-        def is_closed(self) -> bool:
-            return False
-
-        def close(self) -> None:
-            super().close()
-            if close_raises:
-                raise OSError("cleanup failed")
-
-    service = FailedCleanupService()
-    report = review_dataset(
-        first_dataset(), confirm_resource_plan=False, service_factory=lambda: service
-    )
+    service, dataset, close_raises
+):
+    with patch.object(
+        service,
+        "close",
+        side_effect=OSError("cleanup failed") if close_raises else None,
+    ) as close:
+        report = _review_with_decision(service, dataset, {"decision": "safe"})
+    close.assert_called_once_with()
     assert report["status"] == "failed"
     assert report["validation_decision"] == {"decision": "safe"}
     assert report["failures"][0]["stage"] == "cleanup"
     assert report["failures"][0]["type"] == (
         "OSError" if close_raises else "TimeoutError"
     )
-    assert service.closed
 
 
 def test_real_review_failure_closes_service_despite_persistent_background_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from XBrainLab.backend.application import ApplicationService
-
-    service = ApplicationService()
+    tmp_path, service, monkeypatch
+):
     dataset = first_dataset()
     dataset["import"]["source_path"] = str(tmp_path / "missing.fif")
     monkeypatch.setattr(service, "wait_for_background_tasks", lambda **_: False)
-    try:
-        report = review_dataset(
-            dataset, confirm_resource_plan=False, service_factory=lambda: service
-        )
-        assert report["status"] == "failed"
-        assert report["failures"][0]["stage"] == "scan"
-        assert report["failures"][1]["stage"] == "cleanup"
-        assert report["failures"][1]["type"] == "TimeoutError"
-        assert service.is_closed
-    finally:
-        service.close()
+    report = review_dataset(
+        dataset, confirm_resource_plan=False, service_factory=lambda: service
+    )
+    assert report["status"] == "failed"
+    assert report["failures"][0]["stage"] == "scan"
+    assert report["failures"][1]["stage"] == "cleanup"
+    assert report["failures"][1]["type"] == "TimeoutError"
+    assert service.is_closed
 
 
 def test_real_journey_computes_configured_saliency_after_training(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> None:
+    journey_root, dataset, service
+):
     import numpy as np
 
-    tmp_path = tmp_path_factory.mktemp("journey")
-    dataset = synthetic_training_dataset(tmp_path, "synthetic-training-saliency")
-    evidence = run_dataset_journey(
-        dataset,
-        run_root=tmp_path / "journey",
-        source_artifacts=[],
-        execution_profile="smoke",
-        confirm_resource_plan=False,
-    )
+    evidence = _journey(dataset, service, journey_root, "smoke")
     assert evidence["failures"] == []
     assert evidence["model"]["epochs"] == 1
     assert evidence["quality_evidence_status"] == "pending"
@@ -618,12 +479,20 @@ def test_real_journey_computes_configured_saliency_after_training(
 
 
 def test_showcase_journey_fails_closed_when_configured_seed_is_unverifiable(
-    tmp_path: Path,
-) -> None:
-    service = _UnverifiableConfiguredSeedService()
+    journey_root, dataset, service
+):
+    execute = service.execute
 
-    evidence = _run_recording_service(tmp_path, service, "showcase")
+    def without_seed(command):
+        result = execute(command)
+        if command.name.value == "configure_training":
+            option = result.state.training.training_option
+            option.pop("seed", None)
+            option.pop("repeat_seeds", None)
+        return result
 
+    with patch.object(service, "execute", without_seed):
+        evidence = _journey(dataset, service, journey_root, "showcase")
     assert evidence["quality_evidence_status"] == "failed"
     assert evidence["failures"] == [
         {
@@ -636,7 +505,7 @@ def test_showcase_journey_fails_closed_when_configured_seed_is_unverifiable(
             "recoverable": True,
         }
     ]
-    assert "train" not in service.commands
+    assert "train" not in [row["command"] for row in evidence["command_trace"]]
 
 
 def test_persisted_training_seed_verification_fails_closed_on_mismatch(

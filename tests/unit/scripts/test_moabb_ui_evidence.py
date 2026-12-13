@@ -407,7 +407,7 @@ def test_finished_journey_setup_exception_closes_real_service(
 
     service = application.ApplicationService()
     real_close = service.close
-    monkeypatch.setattr(application, "get_application_service", lambda _study: service)
+    monkeypatch.setattr(application, "get_application_service", lambda: service)
 
     if close_raises:
 
@@ -416,16 +416,15 @@ def test_finished_journey_setup_exception_closes_real_service(
 
         monkeypatch.setattr(service, "close", fail_close)
 
-    def fail_setup(*_args, **_kwargs):
-        raise OSError("journey output unavailable")
-
-    monkeypatch.setattr(capture, "run_dataset_journey", fail_setup)
+    # Force the real output setup failure before any application command executes.
+    (tmp_path / "application-service").mkdir()
+    (tmp_path / "application-service" / "busy").write_text("not a directory")
     record = {"stages": {}, "limitations": []}
     try:
-        with pytest.raises(OSError, match="journey output unavailable"):
+        with pytest.raises(FileExistsError):
             capture._capture_finished_journey(
                 qapp,
-                {},
+                {"id": "busy"},
                 dataset_dir=tmp_path,
                 output_root=tmp_path,
                 source_artifacts=[],

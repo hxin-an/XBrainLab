@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .evidence import (
     artifact_record,
@@ -18,6 +18,9 @@ from .evidence import (
     persist_training_curves,
     showcase_quality_complete,
 )
+
+if TYPE_CHECKING:
+    from XBrainLab.backend.application import ApplicationService
 
 
 class ProductCommandError(RuntimeError):
@@ -90,7 +93,7 @@ def review_dataset(
     except Exception as exc:
         report["failures"].append(_failure_from_exception("review", exc))
     finally:
-        _settle_service(service, report["failures"])
+        _finish_review(service, report["failures"])
         report["duration_seconds"] = time.perf_counter() - started
     report["status"] = "failed" if report["failures"] else "validated"
     return report
@@ -103,16 +106,14 @@ def run_dataset_journey(
     source_artifacts: list[dict[str, Any]],
     execution_profile: str,
     confirm_resource_plan: bool,
-    service_factory: Callable[[], Any] | None = None,
-    close_service: bool = True,
+    service: ApplicationService,
 ) -> dict[str, Any]:
-    """Replay the command spine; callers retaining publications own final close."""
+    """Replay the command spine on the live service owned by the capture."""
     if execution_profile not in {"smoke", "showcase"}:
         raise ValueError("execution_profile must be smoke or showcase")
     from XBrainLab.backend import application as app
     from XBrainLab.backend.training.state import PostTrainingSaliencyPhase
 
-    factory = service_factory or app.ApplicationService
     dataset_dir = run_root / dataset["id"]
     dataset_dir.mkdir(parents=True, exist_ok=True)
     evidence = empty_dataset_evidence(
@@ -123,7 +124,6 @@ def run_dataset_journey(
     trace = evidence["command_trace"]
     total_started = time.perf_counter()
     current_stage = "initialize"
-    service = factory()
     execute = partial(
         _execute, service, trace=trace, confirm_resource_plan=confirm_resource_plan
     )
@@ -290,7 +290,7 @@ def run_dataset_journey(
     except Exception as exc:
         evidence["failures"].append(_failure_from_exception(current_stage, exc))
     finally:
-        _settle_service(service, evidence["failures"], close_service=close_service)
+        _settle_service(service, evidence["failures"])
         evidence["timings"]["total"] = time.perf_counter() - total_started
         if evidence["failures"] and execution_profile == "showcase":
             evidence["quality_evidence_status"] = "failed"
@@ -668,27 +668,31 @@ def _persist_saliency_artifacts(
     }
 
 
-def _wait_for_background_tasks(service: Any, *, timeout: float) -> None:
-    waiter = getattr(service, "wait_for_background_tasks", None)
-    if callable(waiter) and waiter(timeout=timeout) is False:
+def _wait_for_background_tasks(service: ApplicationService, *, timeout: float) -> None:
+    if service.wait_for_background_tasks(timeout=timeout) is False:
         raise TimeoutError("ApplicationService background work did not become idle")
 
 
 def _settle_service(
-    service: Any, failures: list[dict[str, Any]], *, close_service: bool = True
+    service: ApplicationService, failures: list[dict[str, Any]]
 ) -> None:
-    """Retain wait failures, then invoke shutdown unless the caller owns it."""
+    """Record the final idle check before returning control to the service owner."""
     try:
         _wait_for_background_tasks(service, timeout=30.0)
     except Exception as exc:
         failures.append(_failure_from_exception("cleanup", exc))
+
+
+def _finish_review(service: ApplicationService, failures: list[dict[str, Any]]) -> None:
+    """A standalone review owns shutdown even if the idle check fails."""
+    try:
+        _settle_service(service, failures)
     finally:
-        if close_service:
-            try:
-                service.close()
-                if getattr(service, "is_closed", True) is False:
-                    raise TimeoutError(  # noqa: TRY301 - retained with earlier failures
-                        "ApplicationService close did not complete"
-                    )
-            except Exception as exc:
-                failures.append(_failure_from_exception("cleanup", exc))
+        try:
+            service.close()
+            if service.is_closed is False:
+                raise TimeoutError(  # noqa: TRY301 - preserve earlier failures
+                    "ApplicationService close did not complete"
+                )
+        except Exception as exc:
+            failures.append(_failure_from_exception("cleanup", exc))
