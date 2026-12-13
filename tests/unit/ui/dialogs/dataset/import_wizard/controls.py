@@ -1,5 +1,7 @@
 """Shared Qt wizard fixtures and observable control queries."""
 
+from pathlib import Path
+
 from PyQt6.QtWidgets import (
     QComboBox,
     QGroupBox,
@@ -48,23 +50,77 @@ def _metadata(file, *, subject, session="", task="", run=""):
     }
 
 
+def _unconfirmed_metadata(file, *, subject):
+    pending = ("", "needs_confirmation")
+    return _metadata(file, subject=subject, session=pending, task=pending, run=pending)
+
+
 def _show_wizard(qtbot, dialog, width=1040, height=760):
     dialog.resize(width, height)
     dialog.show()
     qtbot.wait(0)
 
 
-def _make_dialog(qtbot, **options):
+def _make_dialog(qtbot, *, decision=None, **options):
+    if decision is not None:
+        options["validation_decision"] = {"decision": decision}
     dialog = DataInterpretationPreviewDialog(**options)
     qtbot.addWidget(dialog)
     return dialog
 
 
-def _gdf_scan(label_path=None):
-    scan = {"source_path": "/tmp/source", "eeg_files": ["/tmp/source/A01T.gdf"]}
-    if label_path is not None:
-        scan["label_carriers"] = [label_path]
+def _source_scan(eeg_files, labels=None, *, source="/tmp/source"):
+    scan = {"source_path": source, "eeg_files": eeg_files}
+    if labels is not None:
+        scan["label_carriers"] = labels
     return scan
+
+
+def _bids_scan(eeg_files, events, **metadata):
+    return {
+        "source_path": "/tmp/source",
+        "source_kind": "bids",
+        "eeg_files": eeg_files,
+        "label_carriers": events,
+        "bids": {"is_bids": True, **metadata, "events_files": events},
+    }
+
+
+def _bids_events(path, **fields):
+    """A trial table with onset times. Interval and role choices are explicit."""
+    return {
+        "path": path,
+        "name": Path(path).name,
+        "format": "BIDS events",
+        "selected_label_field": "trial_type",
+        "selected_anchor": "onset",
+        "time_model": "seconds",
+        "granularity": "trial",
+        **fields,
+    }
+
+
+def _mat_trials(path, **fields):
+    return {
+        "path": path,
+        "name": Path(path).name,
+        "format": "MAT",
+        "selected_label_field": "classlabel",
+        "selected_anchor": "trial order",
+        "time_model": "trial_order",
+        "granularity": "trial",
+        **fields,
+    }
+
+
+def _event(event_code, count, **fields):
+    return {"event_code": event_code, "event_count": count, **fields}
+
+
+def _gdf_scan(label_path=None):
+    return _source_scan(
+        ["/tmp/source/A01T.gdf"], [label_path] if label_path is not None else None
+    )
 
 
 def _review_action(
@@ -93,6 +149,13 @@ def _validation_decision(
         decision=decision,
         action_items=action_items or [],
     ).to_dict()
+
+
+def _single_issue(decision, step, issue, *, severity=None, **details):
+    action = _review_action(
+        target_step=step, issue=issue, severity=severity or decision, **details
+    )
+    return _validation_decision(decision, [action])
 
 
 def _group_text(dialog, title: str) -> str:
@@ -157,9 +220,11 @@ def _visible_group_titles(dialog) -> list[str]:
     return [*panel_titles, *group_titles]
 
 
-def _show_step(dialog, title: str) -> None:
+def _show_step(dialog, title: str, qtbot=None) -> None:
     index = dialog._step_titles.index(title)
     dialog._go_to_step(index)
+    if qtbot is not None:
+        qtbot.wait(0)
 
 
 def _widget_left(widget, dialog) -> int:

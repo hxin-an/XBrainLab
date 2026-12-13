@@ -15,10 +15,14 @@ from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
 )
 
 from .controls import (
+    _bids_events,
     _click_button,
+    _event,
     _gdf_scan,
     _make_dialog,
+    _mat_trials,
     _show_step,
+    _source_scan,
     _visible_step_text,
 )
 
@@ -31,25 +35,18 @@ def test_match_labels_advanced_details_fit_at_752_and_explain_evidence(qtbot):
             "summary": "Found 1 EEG file(s).",
             "internal_event_preview": {
                 "candidate_label_events": [
-                    {
-                        "event_code": "769",
-                        "event_count": 48,
-                    },
+                    _event("769", 48),
                 ],
                 "not_used_events": [
-                    {
-                        "event_code": "768",
-                        "event_count": 48,
-                    },
+                    _event("768", 48),
                 ],
             },
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     dialog.resize(752, 720)
     dialog.show()
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
 
     first_layer_text = _visible_step_text(dialog, "Match Labels")
     assert "Use as" in first_layer_text
@@ -129,32 +126,23 @@ def test_match_labels_preserves_placement_and_duration_for_epoch_handoff(qtbot):
     events_path = "/tmp/labels/sub-01_task-mi_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
-            "label_carriers": [events_path],
-        },
+        scan_result=_source_scan(["/tmp/source/sub-01_task-mi_raw.fif"], [events_path]),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
-                {
-                    "path": events_path,
-                    "name": "sub-01_task-mi_events.tsv",
-                    "format": "BIDS events",
-                    "label_candidates": ["trial_type", "value"],
-                    "anchor_candidates": ["onset"],
-                    "duration_candidates": ["duration", "end"],
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "selected_duration_field": "duration",
-                    "time_model": "seconds",
-                    "granularity": "event",
-                    "placement_method": "interval",
-                    "role": "external labels",
-                },
+                _bids_events(
+                    events_path,
+                    label_candidates=["trial_type", "value"],
+                    anchor_candidates=["onset"],
+                    duration_candidates=["duration", "end"],
+                    selected_duration_field="duration",
+                    granularity="event",
+                    placement_method="interval",
+                    role="external labels",
+                ),
             ],
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     _show_step(dialog, "Match Labels")
 
@@ -190,26 +178,19 @@ def test_match_labels_loaded_label_files_use_discussed_rule_wording(qtbot):
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
-                {
-                    "path": label_path,
-                    "name": "A01T.mat",
-                    "format": "MAT",
-                    "target_file": "A01T.gdf",
-                    "label_candidates": ["classlabel"],
-                    "anchor_candidates": ["trial order"],
-                    "selected_label_field": "classlabel",
-                    "selected_anchor": "trial order",
-                    "time_model": "trial_order",
-                    "granularity": "trial",
-                    "role": "external labels",
-                },
+                _mat_trials(
+                    label_path,
+                    target_file="A01T.gdf",
+                    label_candidates=["classlabel"],
+                    anchor_candidates=["trial order"],
+                    role="external labels",
+                ),
             ],
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     dialog.show()
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
 
     visible_text = _visible_step_text(dialog, "Match Labels")
 
@@ -235,51 +216,34 @@ def test_match_labels_eeg_event_order_shows_target_event_check(qtbot):
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
-                {
-                    "path": label_path,
-                    "name": "A01T.mat",
-                    "format": "MAT",
-                    "target_file": "A01T.gdf",
-                    "label_candidates": ["classlabel"],
-                    "anchor_candidates": ["trial order"],
-                    "selected_label_field": "classlabel",
-                    "selected_anchor": "trial order",
-                    "label_row_count": 282,
-                    "label_value_counts": {"1": 72, "2": 70, "3": 70, "4": 70},
-                    "time_model": "trial_order",
-                    "granularity": "trial",
-                    "placement_method": "eeg_event",
-                    "role": "external labels",
-                },
+                _mat_trials(
+                    label_path,
+                    target_file="A01T.gdf",
+                    label_candidates=["classlabel"],
+                    anchor_candidates=["trial order"],
+                    label_row_count=282,
+                    label_value_counts={"1": 72, "2": 70, "3": 70, "4": 70},
+                    placement_method="eeg_event",
+                    role="external labels",
+                ),
             ],
             "internal_event_preview": {
-                "candidate_label_events": [
-                    {
-                        "event_code": "769",
-                        "use_as": "Class label",
-                        "event_count": 72,
-                    }
-                ],
+                "candidate_label_events": [_event("769", 72, use_as="Class label")],
                 "not_used_events": [
-                    {
-                        "event_code": "768",
-                        "use_as": "Trial timing",
-                        "event_count": 288,
-                        "reason": "Count matches candidate label group",
-                    },
-                    {
-                        "event_code": "1023",
-                        "use_as": "Artifact",
-                        "event_count": 6,
-                    },
+                    _event(
+                        "768",
+                        288,
+                        use_as="Trial timing",
+                        reason="Count matches candidate label group",
+                    ),
+                    _event("1023", 6, use_as="Artifact"),
                 ],
             },
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     dialog.show()
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
 
     assert dialog.placement_method_buttons["eeg_event"].isChecked()
     target_checks = {
@@ -329,53 +293,42 @@ def test_match_labels_eeg_event_order_allows_multiple_target_events(qtbot):
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
-                {
-                    "path": label_path,
-                    "name": "A01T.mat",
-                    "format": "MAT",
-                    "target_file": "A01T.gdf",
-                    "label_candidates": ["classlabel"],
-                    "anchor_candidates": ["trial order"],
-                    "selected_label_field": "classlabel",
-                    "selected_anchor": "trial order",
-                    "selected_target_event_codes": [],
-                    "label_row_count": 4,
-                    "label_value_counts": {"1": 2, "2": 2},
-                    "time_model": "trial_order",
-                    "granularity": "trial",
-                    "placement_method": "eeg_event",
-                    "role": "external labels",
-                },
+                _mat_trials(
+                    label_path,
+                    target_file="A01T.gdf",
+                    label_candidates=["classlabel"],
+                    anchor_candidates=["trial order"],
+                    selected_target_event_codes=[],
+                    label_row_count=4,
+                    label_value_counts={"1": 2, "2": 2},
+                    placement_method="eeg_event",
+                    role="external labels",
+                ),
             ],
             "internal_event_preview": {
                 "candidate_label_events": [
-                    {
-                        "event_code": "769",
-                        "use_as": "Class label",
-                        "event_count": 2,
-                        "evidence": "Balanced candidate label event",
-                    },
-                    {
-                        "event_code": "770",
-                        "use_as": "Class label",
-                        "event_count": 2,
-                        "evidence": "Balanced candidate label event",
-                    },
+                    _event(
+                        "769",
+                        2,
+                        use_as="Class label",
+                        evidence="Balanced candidate label event",
+                    ),
+                    _event(
+                        "770",
+                        2,
+                        use_as="Class label",
+                        evidence="Balanced candidate label event",
+                    ),
                 ],
                 "not_used_events": [
-                    {
-                        "event_code": "768",
-                        "use_as": "Trial timing",
-                        "event_count": 4,
-                    },
+                    _event("768", 4, use_as="Trial timing"),
                 ],
             },
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     dialog.show()
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
 
     target_checks = {
         check.property("event_code"): check
@@ -403,11 +356,7 @@ def test_match_labels_placement_methods_use_mode_specific_panels(qtbot):
     label_path = "/tmp/labels/sub-01_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
-            "label_carriers": [label_path],
-        },
+        scan_result=_source_scan(["/tmp/source/sub-01_task-mi_raw.fif"], [label_path]),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
@@ -482,11 +431,7 @@ def test_match_labels_placement_methods_use_mode_specific_panels(qtbot):
                                 },
                             ],
                             "unlabeled_eeg_events": [
-                                {
-                                    "event_code": "768",
-                                    "use_as": "Trial timing",
-                                    "event_count": 12,
-                                }
+                                _event("768", 12, use_as="Trial timing")
                             ],
                             "summary": "1/2 label event codes were found in EEG events.",
                         },
@@ -495,19 +440,14 @@ def test_match_labels_placement_methods_use_mode_specific_panels(qtbot):
             ],
             "internal_event_preview": {
                 "not_used_events": [
-                    {
-                        "event_code": "768",
-                        "use_as": "Trial timing",
-                        "event_count": 12,
-                    },
+                    _event("768", 12, use_as="Trial timing"),
                 ],
             },
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     dialog.show()
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
 
     expectations = {
         "eeg_event": ("Target EEG events", "Time column"),
@@ -588,11 +528,7 @@ def test_match_labels_label_time_records_time_base_choice(qtbot):
     label_path = "/tmp/labels/sub-01_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
-            "label_carriers": [label_path],
-        },
+        scan_result=_source_scan(["/tmp/source/sub-01_task-mi_raw.fif"], [label_path]),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
@@ -627,11 +563,10 @@ def test_match_labels_label_time_records_time_base_choice(qtbot):
                 },
             ],
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     dialog.show()
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
 
     assert dialog.rule_time_model_combo.currentData() == "seconds"
     dialog.rule_time_model_combo.setCurrentIndex(
@@ -675,11 +610,10 @@ def test_match_labels_shows_conversion_fallback_when_label_field_is_missing(
                 }
             ],
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     dialog.show()
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
 
     visible_text = _visible_step_text(dialog, "Match Labels")
     assert "label format needs conversion" in visible_text
@@ -730,26 +664,20 @@ def test_match_labels_keeps_controls_visible_when_target_events_need_selection(
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
-                {
-                    "path": label_path,
-                    "name": "A01T.mat",
-                    "format": "MAT",
-                    "label_candidates": ["classlabel"],
-                    "anchor_candidates": ["trial order"],
-                    "selected_label_field": "classlabel",
-                    "selected_anchor": "trial order",
-                    "selected_target_event_codes": [],
-                    "label_row_count": 4,
-                    "label_value_counts": {"1": 2, "2": 2},
-                    "value_decisions": {
+                _mat_trials(
+                    label_path,
+                    label_candidates=["classlabel"],
+                    anchor_candidates=["trial order"],
+                    selected_target_event_codes=[],
+                    label_row_count=4,
+                    label_value_counts={"1": 2, "2": 2},
+                    value_decisions={
                         "1": {"role": "", "use_as": "", "class_name": ""},
                         "2": {"role": "", "use_as": "", "class_name": ""},
                     },
-                    "placement_method": "eeg_event",
-                    "time_model": "trial_order",
-                    "granularity": "trial",
-                    "role": "external labels",
-                    "placement_reviews": {
+                    placement_method="eeg_event",
+                    role="external labels",
+                    placement_reviews={
                         "eeg_event": {
                             "method": "eeg_event",
                             "status": "blocked",
@@ -757,34 +685,25 @@ def test_match_labels_keeps_controls_visible_when_target_events_need_selection(
                             "summary": "Select one or more target EEG events.",
                         }
                     },
-                    "placement_review": {
+                    placement_review={
                         "method": "eeg_event",
                         "status": "blocked",
                         "decision_code": "sequence_target_events_required",
                         "summary": "Select one or more target EEG events.",
                     },
-                }
+                )
             ],
             "internal_event_preview": {
                 "candidate_label_events": [
-                    {
-                        "event_code": "769",
-                        "use_as": "Class label",
-                        "event_count": 2,
-                    },
-                    {
-                        "event_code": "770",
-                        "use_as": "Class label",
-                        "event_count": 2,
-                    },
+                    _event("769", 2, use_as="Class label"),
+                    _event("770", 2, use_as="Class label"),
                 ]
             },
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     dialog.show()
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
 
     current = dialog.step_stack.currentWidget()
     assert current is not None
@@ -804,34 +723,26 @@ def test_eeg_event_targets_remain_per_recording_until_checkbox_edit(qtbot, saved
     paths = {name: f"/tmp/source/{name}.mat" for name in codes}
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": [f"/tmp/source/{name}.gdf" for name in codes],
-            "label_carriers": list(paths.values()),
-        },
+        scan_result=_source_scan(
+            [f"/tmp/source/{name}.gdf" for name in codes], list(paths.values())
+        ),
         preview={
             "label_carrier_preview": [
-                {
-                    "path": paths[name],
-                    "name": f"{name}.mat",
-                    "format": "MAT",
-                    "target_file": f"{name}.gdf",
-                    "label_candidates": ["classlabel", "category"],
-                    "selected_label_field": "classlabel",
-                    "selected_anchor": "trial order" if saved else code,
-                    "selected_target_event_codes": [] if saved else [code],
-                    "label_row_count": 2,
-                    "time_model": "trial_order",
-                    "granularity": "trial",
-                    "placement_method": "eeg_event",
-                    "role": "external labels",
-                }
+                _mat_trials(
+                    paths[name],
+                    target_file=f"{name}.gdf",
+                    label_candidates=["classlabel", "category"],
+                    selected_anchor="trial order" if saved else code,
+                    selected_target_event_codes=[] if saved else [code],
+                    label_row_count=2,
+                    placement_method="eeg_event",
+                    role="external labels",
+                )
                 for name, code in codes.items()
             ],
             "internal_event_preview": {
                 "candidate_label_events": [
-                    {"event_code": code, "use_as": "Class label", "event_count": 2}
-                    for code in codes.values()
+                    _event(code, 2, use_as="Class label") for code in codes.values()
                 ],
             },
         },
@@ -843,7 +754,7 @@ def test_eeg_event_targets_remain_per_recording_until_checkbox_edit(qtbot, saved
         }
         if saved
         else {},
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     choices = dialog.get_result()["choices"].get("label_carrier_choices", {})
     for name, code in codes.items():
@@ -887,7 +798,7 @@ def test_repeated_event_code_keeps_first_evidence_before_display_sort(qtbot):
             "internal_event_preview": {
                 "not_used_events": [{"code": "769", "event_count": 3}],
                 "candidate_label_events": [
-                    {"event_code": "769", "use_as": "Class label", "event_count": 55},
+                    _event("769", 55, use_as="Class label"),
                     {"event_code": "770", "use_as": "Class label"},
                 ],
             },
@@ -907,11 +818,9 @@ def test_removing_carrier_updates_inferred_targets_and_label_row_count(qtbot):
     paths = ["/tmp/source/A01T.mat", "/tmp/source/A02T.mat"]
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "label_carriers": paths,
-            "eeg_files": [path.replace(".mat", ".gdf") for path in paths],
-        },
+        scan_result=_source_scan(
+            [path.replace(".mat", ".gdf") for path in paths], paths
+        ),
         preview={
             "label_carrier_preview": [
                 {

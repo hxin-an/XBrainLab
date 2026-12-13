@@ -17,17 +17,69 @@ from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
 )
 
 from .controls import (
+    _bids_events,
+    _bids_scan,
     _click_button,
+    _event,
     _gdf_scan,
     _make_dialog,
+    _mat_trials,
     _metadata,
     _review_action,
     _show_step,
     _show_wizard,
+    _single_issue,
+    _source_scan,
     _validation_decision,
     _visible_class_editors,
     _visible_step_text,
 )
+
+
+def _unresolved_value(name):
+    return {
+        "role": "unknown",
+        "keep_event": None,
+        "use_as_class": None,
+        "suggested_name": name,
+        "decision": "unresolved",
+        "count": 3,
+    }
+
+
+def _bids_value_dialog(qtbot, events_path, values, *, task=None, **options):
+    recording = "/tmp/source/sub-01_task-mi_eeg.vhdr"
+    preview = {}
+    if task is not None:
+        preview["metadata_preview"] = [
+            _metadata(
+                Path(recording).name,
+                subject=("01", "resolved"),
+                session=("", "optional"),
+                task=task,
+                run=("", "optional"),
+            )
+        ]
+    preview["label_carrier_preview"] = [
+        _bids_events(
+            events_path,
+            selected_target_file=recording,
+            selected_duration_field="duration",
+            placement_method="interval",
+            granularity="event",
+            role="external labels",
+            value_decisions=values,
+        )
+    ]
+    return _make_dialog(
+        qtbot,
+        scan_result=_bids_scan([recording], [events_path]),
+        preview=preview,
+        validation_decision=_single_issue(
+            "blocked", "Match Labels", "Event values are unresolved."
+        ),
+        **options,
+    )
 
 
 def test_match_labels_internal_source_hides_loaded_label_setup(qtbot):
@@ -39,11 +91,10 @@ def test_match_labels_internal_source_hides_loaded_label_setup(qtbot):
             "event_roles": {"internal_events": "class cue"},
             "class_map": {"769": "left", "770": "right"},
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     _show_wizard(qtbot, dialog)
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
 
     assert dialog.label_source_mode_combo.currentData() == "internal_events"
     assert dialog.label_source_mode_combo.width() == 225
@@ -77,23 +128,17 @@ def test_match_labels_internal_source_does_not_return_label_file_choices(qtbot):
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
-                {
-                    "path": label_path,
-                    "name": "A01T.mat",
-                    "format": "MAT",
-                    "label_candidates": ["classlabel"],
-                    "anchor_candidates": ["trial order"],
-                    "selected_label_field": "classlabel",
-                    "selected_anchor": "trial order",
-                    "time_model": "trial_order",
-                    "granularity": "trial",
-                    "placement_method": "eeg_event",
-                    "role": "class cue labels",
-                },
+                _mat_trials(
+                    label_path,
+                    label_candidates=["classlabel"],
+                    anchor_candidates=["trial order"],
+                    placement_method="eeg_event",
+                    role="class cue labels",
+                ),
             ],
             "event_roles": {"internal_events": "event role candidates"},
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     _show_step(dialog, "Match Labels")
 
@@ -138,7 +183,7 @@ def test_internal_source_refresh_distinguishes_unread_from_empty_events(
                 else {}
             ),
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     dialog.show()
     _show_step(dialog, "Match Labels")
@@ -185,7 +230,7 @@ def test_match_labels_internal_source_hides_label_file_class_map(qtbot):
             "class_map_source": "label_carriers",
             "event_roles": {"internal_events": "event role candidates"},
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     _show_step(dialog, "Match Labels")
 
@@ -222,11 +267,10 @@ def test_match_labels_can_toggle_source_after_class_map_widget_rebuild(qtbot):
             "class_map_source": "label_carriers",
             "event_roles": {"internal_events": "event role candidates"},
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     dialog.show()
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
 
     dialog.label_source_mode_combo.setCurrentIndex(
         dialog.label_source_mode_combo.findData("internal_events")
@@ -248,36 +292,31 @@ def test_match_labels_can_toggle_source_after_class_map_widget_rebuild(qtbot):
 def test_match_labels_internal_source_uses_task_panel_for_suggested_events(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": [
-                "/tmp/source/A01T.gdf",
-                "/tmp/source/A02T.gdf",
-                "/tmp/source/A03T.gdf",
-            ],
-        },
+        scan_result=_source_scan(
+            ["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf", "/tmp/source/A03T.gdf"]
+        ),
         preview={
             "summary": "Found 3 EEG file(s).",
             "internal_event_preview": {
                 "pattern_status": "Shared event pattern detected",
                 "names_reliable": False,
                 "candidate_label_events": [
-                    {
-                        "code": "1",
-                        "event_code": "769",
-                        "use_as": "Class label",
-                        "coverage": "3/3 files",
-                        "event_count": 288,
-                        "evidence": "Repeats once per trial",
-                    },
-                    {
-                        "code": "2",
-                        "event_code": "770",
-                        "use_as": "Class label",
-                        "coverage": "3/3 files",
-                        "event_count": 288,
-                        "evidence": "Repeats once per trial",
-                    },
+                    _event(
+                        "769",
+                        288,
+                        code="1",
+                        use_as="Class label",
+                        coverage="3/3 files",
+                        evidence="Repeats once per trial",
+                    ),
+                    _event(
+                        "770",
+                        288,
+                        code="2",
+                        use_as="Class label",
+                        coverage="3/3 files",
+                        evidence="Repeats once per trial",
+                    ),
                 ],
                 "not_used_events": [
                     {
@@ -295,11 +334,10 @@ def test_match_labels_internal_source_uses_task_panel_for_suggested_events(qtbot
                 ],
             },
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     dialog.show()
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
 
     visible_text = _visible_step_text(dialog, "Match Labels")
     assert "Suggested training labels" in visible_text
@@ -357,10 +395,10 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
             ],
             "internal_event_preview": {
                 "candidate_label_events": [
-                    {"event_code": "769", "event_count": 72},
-                    {"event_code": "770", "event_count": 72},
+                    _event("769", 72),
+                    _event("770", 72),
                 ],
-                "not_used_events": [{"event_code": "768", "event_count": 72}],
+                "not_used_events": [_event("768", 72)],
             },
         },
         validation_decision=_validation_decision(
@@ -380,8 +418,7 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
         ),
     )
     dialog.show()
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
 
     assert dialog._label_placement_needs_review() is True
     assert dialog.can_submit_for_backend_review() is False
@@ -416,21 +453,16 @@ def _embedded_event_dialog(qtbot, *, mapped=True):
             "metadata_preview": [_metadata("A01T.gdf", subject="01")],
             "internal_event_preview": {
                 "candidate_label_events": [
-                    {"event_code": "769", "event_count": 72},
-                    {"event_code": "770", "event_count": 72},
+                    _event("769", 72),
+                    _event("770", 72),
                 ],
-                "not_used_events": [{"event_code": "768", "event_count": 72}],
+                "not_used_events": [_event("768", 72)],
             },
         },
-        validation_decision=_validation_decision(
+        validation_decision=_single_issue(
             "needs_confirmation",
-            [
-                _review_action(
-                    target_step="Match Labels",
-                    issue="Confirm which EEG events become training labels.",
-                    severity="needs_confirmation",
-                )
-            ],
+            "Match Labels",
+            "Confirm which EEG events become training labels.",
         ),
         choices={
             "label_carrier": "embedded_events",
@@ -448,8 +480,7 @@ def _embedded_event_dialog(qtbot, *, mapped=True):
         },
     )
     dialog.show()
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
 
     assert dialog.next_button.isEnabled()
     return dialog
@@ -504,7 +535,7 @@ def test_exclusions_from_map_only_preview_reach_review(qtbot):
         scan_result=_gdf_scan(),
         preview={"class_map": {"769": "left", "770": "right"}},
         choices={"label_carrier": "embedded_events"},
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     dialog.show()
     _show_step(dialog, "Match Labels")
@@ -588,10 +619,7 @@ def test_cancelled_physionet_revalidation_restores_staged_event_draft(qtbot):
     }
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": source,
-            "eeg_files": [source],
-        },
+        scan_result=_source_scan([source], source=source),
         preview={
             "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
@@ -607,21 +635,14 @@ def test_cancelled_physionet_revalidation_restores_staged_event_draft(qtbot):
                 "names_reliable": False,
                 "candidate_label_events": [],
                 "not_used_events": [
-                    {"event_code": "T0", "event_count": 15},
-                    {"event_code": "T1", "event_count": 7},
-                    {"event_code": "T2", "event_count": 8},
+                    _event("T0", 15),
+                    _event("T1", 7),
+                    _event("T2", 8),
                 ],
             },
         },
-        validation_decision=_validation_decision(
-            "blocked",
-            [
-                _review_action(
-                    target_step="Match Labels",
-                    issue="Confirm run-dependent T1/T2 event mapping.",
-                    severity="blocked",
-                )
-            ],
+        validation_decision=_single_issue(
+            "blocked", "Match Labels", "Confirm run-dependent T1/T2 event mapping."
         ),
         initial_step="Review and Import",
         choices=staged_choices,
@@ -673,11 +694,7 @@ def test_same_named_recordings_and_labels_restore_only_their_own_edits(qtbot):
     }
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/data",
-            "eeg_files": eeg,
-            "label_carriers": labels,
-        },
+        scan_result=_source_scan(eeg, labels, source="/data"),
         preview={
             "selected_eeg_files": eeg,
             "metadata_preview": [{"file": path} for path in eeg],
@@ -696,7 +713,7 @@ def test_same_named_recordings_and_labels_restore_only_their_own_edits(qtbot):
                 }
             },
         },
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
     assert [dialog.file_tree.topLevelItem(i).text(0) for i in range(2)] == [
         "test_raw.fif"
@@ -726,10 +743,7 @@ def test_class_name_suggestions_do_not_mix_in_non_class_event_uses() -> None:
 def test_match_labels_internal_source_moves_events_between_sections(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf"],
-        },
+        scan_result=_source_scan(["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf"]),
         preview={
             "summary": "Found 2 EEG file(s).",
             "internal_event_preview": {
@@ -748,11 +762,10 @@ def test_match_labels_internal_source_moves_events_between_sections(qtbot):
                 ],
             },
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     dialog.show()
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
 
     assert list(_visible_class_editors(dialog)) == ["769", "770"]
 
@@ -789,7 +802,7 @@ def test_match_labels_class_names_are_sorted_by_code(qtbot):
             "summary": "Found 1 EEG file(s).",
             "class_map": {"770": "right", "769": "left", "771": "feet"},
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
 
     assert list(_visible_class_editors(dialog)) == ["769", "770", "771"]
@@ -799,82 +812,51 @@ def test_match_labels_step_keeps_bids_decisions_without_duplicate_event_card(qtb
     events_path = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "source_kind": "bids",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_run-01_raw.fif"],
-            "label_carriers": [events_path],
-            "bids": {
-                "is_bids": True,
-                "subjects": ["01"],
-                "sessions": [],
-                "tasks": ["mi"],
-                "runs": ["01"],
-                "events_files": [events_path],
-            },
-        },
+        scan_result=_bids_scan(
+            ["/tmp/source/sub-01_task-mi_run-01_raw.fif"],
+            [events_path],
+            subjects=["01"],
+            sessions=[],
+            tasks=["mi"],
+            runs=["01"],
+        ),
         preview={
             "class_map": {"left": "Left hand", "right": "Right hand"},
             "class_map_source": "label_carriers",
             "label_carrier_preview": [
-                {
-                    "path": events_path,
-                    "name": "sub-01_task-mi_run-01_events.tsv",
-                    "format": "BIDS events",
-                    "bids_event_columns": ["onset", "duration", "trial_type"],
-                    "label_candidates": ["trial_type"],
-                    "anchor_candidates": ["onset"],
-                    "time_field_candidates": ["onset"],
-                    "duration_candidates": ["duration"],
-                    "selected_label_field": "trial_type",
-                    "label_field_recommendation": {
+                _bids_events(
+                    events_path,
+                    bids_event_columns=["onset", "duration", "trial_type"],
+                    label_candidates=["trial_type"],
+                    anchor_candidates=["onset"],
+                    time_field_candidates=["onset"],
+                    duration_candidates=["duration"],
+                    label_field_recommendation={
                         "field": "trial_type",
                         "source": "bids_multi_run_evidence",
                         "reason_code": "trial_type_has_task_labels",
                         "facts": {"selected_run_count": 1},
-                        "reason": (
-                            "trial_type uses a generic event-role taxonomy and the "
-                            "semantic-refinement evaluator kept untouched runs."
-                        ),
+                        "reason": "trial_type uses a generic event-role taxonomy and the semantic-refinement evaluator kept untouched runs.",
                     },
-                    "selected_anchor": "onset",
-                    "selected_duration_field": "duration",
-                    "label_value_counts": {"left": 3, "right": 3},
-                    "value_decisions": {
-                        "left": {
-                            "role": "unknown",
-                            "keep_event": None,
-                            "use_as_class": None,
-                            "suggested_name": "Left hand",
-                            "decision": "unresolved",
-                            "count": 3,
-                        },
-                        "right": {
-                            "role": "unknown",
-                            "keep_event": None,
-                            "use_as_class": None,
-                            "suggested_name": "Right hand",
-                            "decision": "unresolved",
-                            "count": 3,
-                        },
+                    selected_duration_field="duration",
+                    label_value_counts={"left": 3, "right": 3},
+                    value_decisions={
+                        "left": _unresolved_value("Left hand"),
+                        "right": _unresolved_value("Right hand"),
                     },
-                    "time_model": "seconds",
-                    "placement_method": "time_field",
-                    "granularity": "trial",
-                    "events_json_sidecar_present": True,
-                    "warnings": [
-                        "sub-01_task-mi_run-01_events.tsv events.json sidecar is "
-                        "missing; class names and event semantics need confirmation."
+                    placement_method="time_field",
+                    events_json_sidecar_present=True,
+                    warnings=[
+                        "sub-01_task-mi_run-01_events.tsv events.json sidecar is missing; class names and event semantics need confirmation."
                     ],
-                },
+                ),
             ],
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     _show_wizard(qtbot, dialog, 1040, 820)
 
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
     text = _visible_step_text(dialog, "Match Labels")
 
     assert not hasattr(dialog, "bids_event_review_card")
@@ -957,15 +939,9 @@ def test_bids_mixed_explicit_label_fields_require_common_field_review(qtbot):
 
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "source_kind": "bids",
-            "eeg_files": eeg_files,
-            "label_carriers": events_files,
-            "bids": {"is_bids": True, "events_files": events_files},
-        },
+        scan_result=_bids_scan(eeg_files, events_files),
         preview={"label_carrier_preview": carriers},
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
 
     _show_step(dialog, "Match Labels")
@@ -982,13 +958,7 @@ def test_bids_present_sidecar_without_selected_field_levels_requests_class_revie
     events = "/tmp/source/sub-01_task-mi_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "source_kind": "bids",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_eeg.vhdr"],
-            "label_carriers": [events],
-            "bids": {"is_bids": True, "events_files": [events]},
-        },
+        scan_result=_bids_scan(["/tmp/source/sub-01_task-mi_eeg.vhdr"], [events]),
         preview={
             "label_carrier_preview": [
                 {
@@ -1015,7 +985,7 @@ def test_bids_present_sidecar_without_selected_field_levels_requests_class_revie
                 }
             ]
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
 
     _show_step(dialog, "Match Labels")
@@ -1028,76 +998,20 @@ def test_bids_present_sidecar_without_selected_field_levels_requests_class_revie
 
 def test_bids_value_decisions_are_returned_to_backend_choices(qtbot):
     events_path = "/tmp/source/sub-01_task-mi_events.tsv"
-    dialog = _make_dialog(
+    dialog = _bids_value_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "source_kind": "bids",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_eeg.vhdr"],
-            "label_carriers": [events_path],
-            "bids": {"is_bids": True, "events_files": [events_path]},
+        events_path,
+        {
+            "left": _unresolved_value("Left hand"),
+            "button_press": _unresolved_value("Button press"),
         },
-        preview={
-            "metadata_preview": [
-                _metadata(
-                    "sub-01_task-mi_eeg.vhdr",
-                    subject=("01", "resolved"),
-                    session=("", "optional"),
-                    task=("mi", "resolved"),
-                    run=("", "optional"),
-                )
-            ],
-            "label_carrier_preview": [
-                {
-                    "path": events_path,
-                    "name": "sub-01_task-mi_events.tsv",
-                    "format": "BIDS events",
-                    "selected_target_file": "/tmp/source/sub-01_task-mi_eeg.vhdr",
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "selected_duration_field": "duration",
-                    "time_model": "seconds",
-                    "placement_method": "interval",
-                    "granularity": "event",
-                    "role": "external labels",
-                    "value_decisions": {
-                        "left": {
-                            "role": "unknown",
-                            "keep_event": None,
-                            "use_as_class": None,
-                            "suggested_name": "Left hand",
-                            "decision": "unresolved",
-                            "count": 3,
-                        },
-                        "button_press": {
-                            "role": "unknown",
-                            "keep_event": None,
-                            "use_as_class": None,
-                            "suggested_name": "Button press",
-                            "decision": "unresolved",
-                            "count": 3,
-                        },
-                    },
-                }
-            ],
-        },
-        validation_decision=_validation_decision(
-            "blocked",
-            [
-                _review_action(
-                    target_step="Match Labels",
-                    issue="Event values are unresolved.",
-                    severity="blocked",
-                )
-            ],
-        ),
+        task=("mi", "resolved"),
     )
     _show_wizard(qtbot, dialog, 752, 752)
 
     assert dialog.rule_use_as_combo.currentData() == "external labels"
     for step_title in ("Review Metadata", "Match Labels", "Review and Import"):
-        _show_step(dialog, step_title)
-        qtbot.wait(0)
+        _show_step(dialog, step_title, qtbot)
         assert not dialog.rule_use_as_combo.isVisibleTo(dialog)
 
     assert dialog.event_value_editor is not None
@@ -1129,8 +1043,7 @@ def test_bids_value_decisions_are_returned_to_backend_choices(qtbot):
     assert dialog.can_submit_for_backend_review() is True
     assert result["confirmed"] is True
 
-    _show_step(dialog, "Review and Import")
-    qtbot.wait(0)
+    _show_step(dialog, "Review and Import", qtbot)
     review_rows = {row["item"]: row for row in dialog._review_import_status_rows()}
     assert review_rows["Label placement"]["status"] == "Ready"
     assert review_rows["Label placement"]["action"] == ""
@@ -1142,55 +1055,22 @@ def test_bids_value_decisions_are_returned_to_backend_choices(qtbot):
 def test_bids_staged_value_decisions_keep_baseline_evidence_and_recheck(qtbot):
     """A reopened BIDS review retains facts but returns its saved semantics."""
     events_path = "/tmp/source/sub-01_task-mi_events.tsv"
-    dialog = _make_dialog(
+    dialog = _bids_value_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "source_kind": "bids",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_eeg.vhdr"],
-            "label_carriers": [events_path],
-            "bids": {"is_bids": True, "events_files": [events_path]},
+        events_path,
+        {
+            "left": {
+                "role": "stimulus",
+                "keep_event": True,
+                "use_as_class": True,
+                "class_name": "Suggested left",
+                "suggested_name": "Left hand",
+                "decision": "resolved",
+                "decision_source": "dataset_evidence",
+                "count": 7,
+                "provenance": "BIDS trial_type",
+            }
         },
-        preview={
-            "label_carrier_preview": [
-                {
-                    "path": events_path,
-                    "name": "sub-01_task-mi_events.tsv",
-                    "format": "BIDS events",
-                    "selected_target_file": "/tmp/source/sub-01_task-mi_eeg.vhdr",
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "selected_duration_field": "duration",
-                    "time_model": "seconds",
-                    "placement_method": "interval",
-                    "granularity": "event",
-                    "role": "external labels",
-                    "value_decisions": {
-                        "left": {
-                            "role": "stimulus",
-                            "keep_event": True,
-                            "use_as_class": True,
-                            "class_name": "Suggested left",
-                            "suggested_name": "Left hand",
-                            "decision": "resolved",
-                            "decision_source": "dataset_evidence",
-                            "count": 7,
-                            "provenance": "BIDS trial_type",
-                        },
-                    },
-                }
-            ],
-        },
-        validation_decision=_validation_decision(
-            "blocked",
-            [
-                _review_action(
-                    target_step="Match Labels",
-                    issue="Event values are unresolved.",
-                    severity="blocked",
-                )
-            ],
-        ),
         choices={
             "label_carrier_choices": {
                 events_path: {
@@ -1235,61 +1115,11 @@ def test_bids_staged_value_decisions_keep_baseline_evidence_and_recheck(qtbot):
 
 def test_completed_event_values_can_recheck_with_only_optional_metadata_missing(qtbot):
     events_path = "/tmp/source/sub-01_task-mi_events.tsv"
-    dialog = _make_dialog(
+    dialog = _bids_value_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "source_kind": "bids",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_eeg.vhdr"],
-            "label_carriers": [events_path],
-            "bids": {"is_bids": True, "events_files": [events_path]},
-        },
-        preview={
-            "metadata_preview": [
-                _metadata(
-                    "sub-01_task-mi_eeg.vhdr",
-                    subject=("01", "resolved"),
-                    session=("", "optional"),
-                    task=("", "blocked"),
-                    run=("", "optional"),
-                )
-            ],
-            "label_carrier_preview": [
-                {
-                    "path": events_path,
-                    "name": "sub-01_task-mi_events.tsv",
-                    "format": "BIDS events",
-                    "selected_target_file": "/tmp/source/sub-01_task-mi_eeg.vhdr",
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "selected_duration_field": "duration",
-                    "time_model": "seconds",
-                    "placement_method": "interval",
-                    "granularity": "event",
-                    "role": "external labels",
-                    "value_decisions": {
-                        "left": {
-                            "role": "unknown",
-                            "keep_event": None,
-                            "use_as_class": None,
-                            "suggested_name": "Left hand",
-                            "decision": "unresolved",
-                            "count": 3,
-                        },
-                    },
-                }
-            ],
-        },
-        validation_decision=_validation_decision(
-            "blocked",
-            [
-                _review_action(
-                    target_step="Match Labels",
-                    issue="Event values are unresolved.",
-                    severity="blocked",
-                )
-            ],
-        ),
+        events_path,
+        {"left": _unresolved_value("Left hand")},
+        task=("", "blocked"),
     )
 
     _show_step(dialog, "Match Labels")
@@ -1333,18 +1163,12 @@ def test_regular_folder_events_tsv_uses_general_label_flow(qtbot):
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
-                {
-                    "path": events_path,
-                    "name": "events.tsv",
-                    "format": "BIDS events",
-                    "bids_event_columns": ["onset", "duration", "trial_type"],
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "selected_duration_field": "duration",
-                    "time_model": "seconds",
-                    "placement_method": "interval",
-                    "granularity": "trial",
-                },
+                _bids_events(
+                    events_path,
+                    bids_event_columns=["onset", "duration", "trial_type"],
+                    selected_duration_field="duration",
+                    placement_method="interval",
+                ),
             ],
         },
         validation_decision=_validation_decision("safe"),
@@ -1363,8 +1187,7 @@ def test_regular_folder_events_tsv_uses_general_label_flow(qtbot):
     assert dialog.add_label_folder_btn.isVisibleTo(dialog)
     assert dialog.skip_labels_btn.isVisibleTo(dialog)
 
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
     assert not hasattr(dialog, "bids_event_review_card")
     assert dialog.pairing_card.isVisibleTo(dialog)
     assert dialog.placement_card.isVisibleTo(dialog)
@@ -1375,20 +1198,14 @@ def test_bids_preset_uses_compact_actionable_first_layer(qtbot):
     events_path = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "source_kind": "bids",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_run-01_raw.fif"],
-            "label_carriers": [events_path],
-            "bids": {
-                "is_bids": True,
-                "subjects": ["01"],
-                "tasks": ["mi"],
-                "runs": ["01"],
-                "events_files": [events_path],
-                "has_participants_tsv": False,
-            },
-        },
+        scan_result=_bids_scan(
+            ["/tmp/source/sub-01_task-mi_run-01_raw.fif"],
+            [events_path],
+            subjects=["01"],
+            tasks=["mi"],
+            runs=["01"],
+            has_participants_tsv=False,
+        ),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "source_selection": "BIDS folder",
@@ -1401,32 +1218,21 @@ def test_bids_preset_uses_compact_actionable_first_layer(qtbot):
                 )
             ],
             "label_carrier_preview": [
-                {
-                    "path": events_path,
-                    "name": "sub-01_task-mi_run-01_events.tsv",
-                    "format": "BIDS events",
-                    "selected_target_file": (
-                        "/tmp/source/sub-01_task-mi_run-01_raw.fif"
-                    ),
-                    "bids_event_columns": ["onset", "duration", "trial_type"],
-                    "label_candidates": ["trial_type", "value"],
-                    "anchor_candidates": ["onset"],
-                    "duration_candidates": ["duration"],
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "selected_duration_field": "duration",
-                    "time_model": "seconds",
-                    "placement_method": "interval",
-                    "granularity": "trial",
-                    "events_json_sidecar_present": False,
-                    "value_decisions": {
-                        "left": {
-                            "decision": "unresolved",
-                            "suggested_name": "left",
-                        }
+                _bids_events(
+                    events_path,
+                    selected_target_file="/tmp/source/sub-01_task-mi_run-01_raw.fif",
+                    bids_event_columns=["onset", "duration", "trial_type"],
+                    label_candidates=["trial_type", "value"],
+                    anchor_candidates=["onset"],
+                    duration_candidates=["duration"],
+                    selected_duration_field="duration",
+                    placement_method="interval",
+                    events_json_sidecar_present=False,
+                    value_decisions={
+                        "left": {"decision": "unresolved", "suggested_name": "left"}
                     },
-                    "warnings": ["events.json sidecar is missing."],
-                },
+                    warnings=["events.json sidecar is missing."],
+                ),
             ],
             "action_items": [
                 {
@@ -1437,7 +1243,7 @@ def test_bids_preset_uses_compact_actionable_first_layer(qtbot):
                 }
             ],
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     _show_wizard(qtbot, dialog, 1040, 820)
 
@@ -1475,8 +1281,7 @@ def test_bids_preset_uses_compact_actionable_first_layer(qtbot):
     assert "events.tsv columns" not in match_text
     assert "Choose which values are training classes" in match_text
 
-    _show_step(dialog, "Review and Import")
-    qtbot.wait(0)
+    _show_step(dialog, "Review and Import", qtbot)
     review_text = _visible_step_text(dialog, "Review and Import")
     assert "Optional field missing: session" in review_text
     assert "BIDS events.tsv" in review_text
@@ -1508,13 +1313,7 @@ def test_shared_bids_events_display_both_reviewed_recordings(qtbot):
     events = "/tmp/source/task-mi_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "source_kind": "bids",
-            "eeg_files": eeg_files,
-            "label_carriers": [events],
-            "bids": {"is_bids": True, "events_files": [events]},
-        },
+        scan_result=_bids_scan(eeg_files, [events]),
         preview={
             "selected_eeg_files": eeg_files,
             "metadata_preview": [
@@ -1527,17 +1326,11 @@ def test_shared_bids_events_display_both_reviewed_recordings(qtbot):
                 for index, eeg in enumerate(eeg_files, start=1)
             ],
             "label_carrier_preview": [
-                {
-                    "path": events,
-                    "name": Path(events).name,
-                    "format": "BIDS events",
-                    "selected_target_files": eeg_files,
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "time_model": "seconds",
-                    "placement_method": "time_field",
-                    "granularity": "trial",
-                }
+                _bids_events(
+                    events,
+                    selected_target_files=eeg_files,
+                    placement_method="time_field",
+                )
             ],
         },
         validation_decision=_validation_decision("safe"),
@@ -1574,13 +1367,7 @@ def test_bids_review_blocks_when_one_selected_run_has_no_events_tsv(qtbot):
     }
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "source_kind": "bids",
-            "eeg_files": [eeg_1, eeg_2],
-            "label_carriers": [events_1],
-            "bids": {"is_bids": True, "events_files": [events_1]},
-        },
+        scan_result=_bids_scan([eeg_1, eeg_2], [events_1]),
         preview={
             "summary": "Found 2 EEG file(s) and 1 label/event carrier(s).",
             "source_selection": "BIDS folder",
@@ -1590,17 +1377,11 @@ def test_bids_review_blocks_when_one_selected_run_has_no_events_tsv(qtbot):
                 for eeg, run in ((eeg_1, "01"), (eeg_2, "02"))
             ],
             "label_carrier_preview": [
-                {
-                    "path": events_1,
-                    "name": "sub-01_task-mi_run-01_events.tsv",
-                    "format": "BIDS events",
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "selected_duration_field": "duration",
-                    "time_model": "seconds",
-                    "placement_method": "interval",
-                    "granularity": "trial",
-                }
+                _bids_events(
+                    events_1,
+                    selected_duration_field="duration",
+                    placement_method="interval",
+                )
             ],
             "blocked_reasons": [blocker],
             "action_items": [action_item],
@@ -1612,8 +1393,7 @@ def test_bids_review_blocks_when_one_selected_run_has_no_events_tsv(qtbot):
         },
     )
     dialog.show()
-    _show_step(dialog, "Review and Import")
-    qtbot.wait(0)
+    _show_step(dialog, "Review and Import", qtbot)
 
     review_text = _visible_step_text(dialog, "Review and Import")
     assert "1/2 EEG files paired" in review_text
@@ -1635,7 +1415,7 @@ def test_data_interpretation_preview_dialog_class_map_editor_has_bci_suggestions
         qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={"class_map": {"769": "left", "770": "right"}},
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
 
     selector = _visible_class_editors(dialog)["769"]
@@ -1664,7 +1444,7 @@ def test_data_interpretation_preview_dialog_class_map_preserves_custom_label(
         qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={"class_map": {"custom": "custom"}},
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
 
     selector = _visible_class_editors(dialog)["custom"]
@@ -1683,7 +1463,7 @@ def test_data_interpretation_preview_dialog_keeps_unchanged_sidecar_class_label(
         qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={"class_map": {"left": "Left hand", "right": "Right hand"}},
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
 
     assert dialog.get_result()["choices"] == {}
@@ -1696,11 +1476,10 @@ def test_data_interpretation_preview_dialog_event_rows_fit_after_class_map_previ
         qtbot,
         scan_result=_gdf_scan(),
         preview={"class_map": {"left": "left", "right": "right"}},
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     _show_wizard(qtbot, dialog)
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
     editors = _visible_class_editors(dialog)
     assert list(editors) == ["left", "right"]
     table = editors["left"].parentWidget()
@@ -1719,7 +1498,7 @@ def test_data_interpretation_preview_dialog_returns_event_role_review(qtbot):
                 "onset": "time anchor",
             },
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
 
     for index in range(dialog.event_tree.topLevelItemCount()):
@@ -1749,7 +1528,7 @@ def test_data_interpretation_preview_dialog_humanizes_event_role_names(qtbot):
                 "trial_type": "class cue",
             },
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
 
     visible_names = []

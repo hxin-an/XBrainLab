@@ -17,14 +17,17 @@ from XBrainLab.ui.dialogs.dataset.converted_label_table_dialog import (
 )
 
 from .controls import (
+    _bids_events,
+    _bids_scan,
+    _event,
     _gdf_scan,
     _group_text,
     _make_dialog,
     _metadata,
-    _review_action,
     _show_step,
     _show_wizard,
-    _validation_decision,
+    _single_issue,
+    _source_scan,
     _visible_group_titles,
     _visible_step_text,
 )
@@ -42,15 +45,14 @@ def _pairing_label_names(dialog):
 def test_load_labels_step_does_not_hidden_scroll_when_content_fits(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [
+        scan_result=_source_scan(
+            ["/tmp/source/A01T.gdf"],
+            [
                 "/tmp/source/labels/A01T.mat",
                 "/tmp/source/labels/A02T.mat",
                 "/tmp/source/labels/A03T.mat",
             ],
-        },
+        ),
         preview={
             "summary": "Found 1 EEG file(s) and 3 label/event carrier(s).",
             "label_carrier_preview": [
@@ -63,12 +65,11 @@ def test_load_labels_step_does_not_hidden_scroll_when_content_fits(qtbot):
                 for index in range(1, 4)
             ],
         },
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
     dialog.resize(1040, 760)
     dialog.show()
-    _show_step(dialog, "Load Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Load Labels", qtbot)
 
     scrollbar = dialog.scroll_area.verticalScrollBar()
     assert scrollbar is not None
@@ -91,11 +92,7 @@ def test_load_labels_many_file_rows_use_compact_source_context(qtbot):
     label_files = [f"/tmp/source/labels/A{index:02d}T.mat" for index in range(1, 9)]
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": label_files,
-        },
+        scan_result=_source_scan(["/tmp/source/A01T.gdf"], label_files),
         preview={
             "summary": "Found 1 EEG file(s) and 8 label/event carrier(s).",
             "label_carrier_preview": [
@@ -108,12 +105,11 @@ def test_load_labels_many_file_rows_use_compact_source_context(qtbot):
                 for label_file in label_files
             ],
         },
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
     dialog.resize(1040, 760)
     dialog.show()
-    _show_step(dialog, "Load Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Load Labels", qtbot)
 
     rows = _visible_source_rows(dialog)
     details = [row.findChild(QLabel, "DataImportSourceDetail") for row in rows]
@@ -146,12 +142,11 @@ def test_long_bids_label_filenames_keep_remove_and_load_controls_reachable(qtbot
                 for name in names
             ]
         },
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
     dialog.resize(740, 480)
     dialog.show()
-    _show_step(dialog, "Load Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Load Labels", qtbot)
     viewport = dialog.scroll_area.viewport()
     assert viewport.rect().contains(
         dialog.skip_labels_btn.mapTo(viewport, dialog.skip_labels_btn.rect().center())
@@ -178,11 +173,7 @@ def test_cancelled_revalidation_restores_staged_external_label_draft(qtbot):
     }
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": eeg,
-            "eeg_files": [eeg],
-            "label_carriers": [label],
-        },
+        scan_result=_source_scan([eeg], [label], source=eeg),
         preview={
             "metadata_preview": [_metadata(Path(eeg).name, subject="A01", task="mi")],
             "label_carrier_preview": [
@@ -195,15 +186,8 @@ def test_cancelled_revalidation_restores_staged_external_label_draft(qtbot):
                 }
             ],
         },
-        validation_decision=_validation_decision(
-            "blocked",
-            [
-                _review_action(
-                    target_step="Match Labels",
-                    issue="Label placement needs review.",
-                    severity="blocked",
-                )
-            ],
+        validation_decision=_single_issue(
+            "blocked", "Match Labels", "Label placement needs review."
         ),
         initial_step="Review and Import",
         choices={"label_carrier_choices": {label: carrier_choices}},
@@ -228,12 +212,9 @@ def test_data_interpretation_preview_dialog_records_attached_label_folder(
 ):
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
-        },
+        scan_result=_source_scan(["/tmp/source/sub-01_task-mi_raw.fif"]),
         preview={"summary": "Found 1 EEG file(s)."},
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
     monkeypatch.setattr(
         "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getExistingDirectory",
@@ -276,11 +257,10 @@ def _external_label_folder(qtbot, count):
                 for path in paths
             ]
         },
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
     dialog.show()
-    _show_step(dialog, "Load Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Load Labels", qtbot)
     return dialog, paths
 
 
@@ -288,11 +268,13 @@ def _external_label_folder(qtbot, count):
 def test_remove_folder_scope_removes_all_its_visible_labels(qtbot, count):
     dialog, paths = _external_label_folder(qtbot, count)
     label = "Label source: /tmp/external-labels"
-    assert _source_scope_texts(dialog) == [label]
+    assert _source_row_titles(dialog, scope=True) == [label]
     assert "Loaded folder" not in _visible_step_text(dialog, "Load Labels").splitlines()
-    assert _source_scope_button_texts(dialog) == ["Remove all from this folder"]
+    assert _source_row_button_texts(dialog, scope=True) == [
+        "Remove all from this folder"
+    ]
     assert _source_row_button_texts(dialog) == ["Remove file"] * count
-    _click_source_scope_button(dialog, label)
+    _click_source_row_button(dialog, label, "Remove all from this folder", scope=True)
     result = dialog.get_result()
     assert result["label_sources"] == []
     assert result["label_sources_changed"]
@@ -306,7 +288,7 @@ def test_removing_last_file_then_restoring_only_that_file(qtbot, monkeypatch):
     dialog, [path] = _external_label_folder(qtbot, 1)
     _click_source_row_button(dialog, "A01T.mat", "Remove file")
     qtbot.waitUntil(lambda: not _source_row_titles(dialog))
-    assert not _source_scope_texts(dialog)
+    assert not _source_row_titles(dialog, scope=True)
     result = dialog.get_result()
     assert result["label_sources"] == []
     assert result["label_sources_changed"]
@@ -322,7 +304,7 @@ def test_removing_last_file_then_restoring_only_that_file(qtbot, monkeypatch):
     assert result["label_sources_changed"]
     assert "excluded_label_carriers" not in result["choices"]
     assert _visible_step_text(dialog, "Load Labels").splitlines().count("A01T.mat") == 1
-    assert not _source_scope_texts(dialog)
+    assert not _source_row_titles(dialog, scope=True)
     _show_step(dialog, "Match Labels")
     assert "A01T.mat" in _pairing_label_names(dialog)
 
@@ -332,11 +314,10 @@ def test_load_labels_step_keeps_custom_fallback_out_of_first_layer(qtbot):
         qtbot,
         scan_result=_gdf_scan(),
         preview={"summary": "Found 1 EEG file(s)."},
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
     dialog.show()
-    _show_step(dialog, "Load Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Load Labels", qtbot)
 
     visible_text = _visible_step_text(dialog, "Load Labels")
     assert "Load label file" not in visible_text
@@ -351,24 +332,19 @@ def test_load_labels_step_keeps_custom_fallback_out_of_first_layer(qtbot):
 def test_load_labels_does_not_show_missing_external_source_for_internal_events(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [],
-        },
+        scan_result=_source_scan(["/tmp/source/A01T.gdf"], []),
         preview={
             "event_roles": {"internal_events": "event role candidates"},
             "internal_event_preview": {
                 "candidate_label_events": [
-                    {"event_code": "769", "event_count": 12},
+                    _event("769", 12),
                 ],
             },
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     dialog.show()
-    _show_step(dialog, "Load Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Load Labels", qtbot)
 
     assert "No nearby label/event source detected." not in _visible_step_text(
         dialog,
@@ -428,11 +404,10 @@ def test_load_labels_step_can_restore_removed_auto_detected_label_carrier(
                 }
             ],
         },
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
     dialog.show()
-    _show_step(dialog, "Load Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Load Labels", qtbot)
 
     remove_buttons = [
         button
@@ -489,11 +464,10 @@ def test_load_labels_step_hides_file_source_when_carrier_row_exists(qtbot):
                 }
             ],
         },
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
     dialog.show()
-    _show_step(dialog, "Load Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Load Labels", qtbot)
 
     visible_lines = _visible_step_text(dialog, "Load Labels").splitlines()
     assert visible_lines.count("A01T.mat") == 1
@@ -512,7 +486,9 @@ def test_removing_one_carrier_preserves_remaining_folder_and_manual_pair(qtbot):
         "Remove file",
         "Remove file",
     ]
-    assert _source_scope_button_texts(dialog) == ["Remove all from this folder"]
+    assert _source_row_button_texts(dialog, scope=True) == [
+        "Remove all from this folder"
+    ]
 
     _click_source_row_button(dialog, "A02T.mat", "Remove file")
     qtbot.waitUntil(
@@ -553,11 +529,10 @@ def test_load_labels_step_replaces_stale_button_after_reload(qtbot, monkeypatch)
                 }
             ],
         },
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
     dialog.show()
-    _show_step(dialog, "Load Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Load Labels", qtbot)
 
     _click_source_row_button(dialog, "A01T.mat", "Remove file")
     qtbot.wait(0)
@@ -616,7 +591,7 @@ def test_folder_scope_survives_rescan_and_excludes_only_its_files(
             qtbot,
             scan_result=scan.to_dict(),
             preview={},
-            validation_decision={"decision": "safe"},
+            decision="safe",
         )
 
     dialog = review([str(outside)])
@@ -627,7 +602,7 @@ def test_folder_scope_survives_rescan_and_excludes_only_its_files(
         lambda *_args: str(folder),
     )
     dialog.add_label_folder_btn.click()
-    qtbot.waitUntil(lambda: bool(_source_scope_button_texts(dialog)))
+    qtbot.waitUntil(lambda: bool(_source_row_button_texts(dialog, scope=True)))
     dialog.next_button.click()
     assert dialog.result() == QDialog.DialogCode.Accepted
     result = dialog.get_result()
@@ -638,7 +613,9 @@ def test_folder_scope_survives_rescan_and_excludes_only_its_files(
     reopened.show()
     _show_step(reopened, "Load Labels")
     qtbot.wait(0)
-    assert _source_scope_button_texts(reopened) == ["Remove all from this folder"]
+    assert _source_row_button_texts(reopened, scope=True) == [
+        "Remove all from this folder"
+    ]
     details = [
         label
         for label in reopened.findChildren(QLabel, "DataImportSourceDetail")
@@ -681,7 +658,7 @@ def test_data_interpretation_preview_dialog_rejects_duplicate_label_sources(
                 }
             ],
         },
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
     _show_step(dialog, "Load Labels")
     monkeypatch.setattr(
@@ -726,7 +703,7 @@ def test_data_interpretation_preview_dialog_rejects_duplicate_label_folder(
         qtbot,
         scan_result=_gdf_scan("/tmp/source/labels/A01T.mat"),
         preview={"summary": "Found 1 EEG file(s)."},
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
     _show_step(dialog, "Load Labels")
     monkeypatch.setattr(
@@ -748,11 +725,10 @@ def test_data_interpretation_preview_dialog_add_label_folder_requests_rescan(
 ):
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
-            "label_carriers": ["/tmp/labels/sub-01_task-mi_events.tsv"],
-        },
+        scan_result=_source_scan(
+            ["/tmp/source/sub-01_task-mi_raw.fif"],
+            ["/tmp/labels/sub-01_task-mi_events.tsv"],
+        ),
         preview={
             "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
@@ -788,7 +764,7 @@ def test_data_interpretation_preview_dialog_add_label_folder_requests_rescan(
                 }
             ],
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     monkeypatch.setattr(
         "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getExistingDirectory",
@@ -818,12 +794,9 @@ def test_data_interpretation_preview_dialog_add_label_folder_requests_rescan(
 def test_data_interpretation_preview_dialog_skip_labels_marks_choice(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
-        },
+        scan_result=_source_scan(["/tmp/source/sub-01_task-mi_raw.fif"]),
         preview={"summary": "Found 1 EEG file(s)."},
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
 
     dialog.show()
@@ -875,14 +848,7 @@ def test_skip_labels_only_rechecks_new_label_edits(
             "bids": {"is_bids": True},
             "eeg_files": ["/tmp/source/sub-01_task-mi_eeg.vhdr"],
         },
-        validation_decision=_validation_decision(
-            "blocked",
-            [
-                _review_action(
-                    target_step=target, issue="Needs review.", severity="blocked"
-                )
-            ],
-        ),
+        validation_decision=_single_issue("blocked", target, "Needs review."),
         choices={"skip_labels": True} if already_skipped else {},
     )
     _show_step(dialog, "Load Labels")
@@ -910,29 +876,27 @@ def test_match_labels_selecting_source_after_skip_clears_skip_choice(qtbot):
             "internal_event_preview": {
                 "pattern_status": "Shared event pattern detected",
                 "candidate_label_events": [
-                    {
-                        "event_code": "769",
-                        "use_as": "Class label",
-                        "event_count": 72,
-                        "coverage": "1/1 files",
-                        "evidence": "Repeated count",
-                    }
+                    _event(
+                        "769",
+                        72,
+                        use_as="Class label",
+                        coverage="1/1 files",
+                        evidence="Repeated count",
+                    )
                 ],
                 "not_used_events": [],
             },
         },
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
     dialog.show()
-    _show_step(dialog, "Load Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Load Labels", qtbot)
 
     dialog.skip_labels_btn.click()
     qtbot.wait(0)
     assert dialog.get_result()["choices"]["skip_labels"] is True
 
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
     internal_index = dialog.label_source_mode_combo.findData("internal_events")
     dialog.label_source_mode_combo.setCurrentIndex(internal_index)
     dialog.label_source_mode_combo.activated.emit(internal_index)
@@ -952,18 +916,18 @@ def test_dialog_rehydrates_skip_exclusions_and_embedded_source_choices(qtbot):
             "label_carrier_preview": [],
             "internal_event_preview": {
                 "candidate_label_events": [
-                    {
-                        "event_code": "769",
-                        "use_as": "Class label",
-                        "event_count": 72,
-                        "coverage": "1/1 files",
-                        "evidence": "Repeated count",
-                    }
+                    _event(
+                        "769",
+                        72,
+                        use_as="Class label",
+                        coverage="1/1 files",
+                        evidence="Repeated count",
+                    )
                 ],
                 "not_used_events": [],
             },
         },
-        validation_decision={"decision": "safe"},
+        decision="safe",
         choices={
             "skip_labels": True,
             "excluded_label_carriers": [label_path],
@@ -982,7 +946,7 @@ def test_explicit_empty_label_carrier_preview_does_not_restore_scan_carriers(qtb
         qtbot,
         scan_result=_gdf_scan("/tmp/source/labels/A01T.mat"),
         preview={"label_carrier_preview": []},
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
     assert not _pairing_label_names(dialog)
     assert dialog.label_source_mode_combo.currentData() == "internal_events"
@@ -1010,11 +974,10 @@ def test_load_labels_duplicate_source_after_skip_reenables_existing_labels(
                 }
             ],
         },
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
     dialog.show()
-    _show_step(dialog, "Load Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Load Labels", qtbot)
 
     dialog.skip_labels_btn.click()
     qtbot.wait(0)
@@ -1055,7 +1018,7 @@ def test_reselect_external_file_after_validated_skip_reopens_label_review(
             "label_carriers": [],
         },
         preview={"label_carrier_preview": []},
-        validation_decision={"decision": "safe"},
+        decision="safe",
         choices={"skip_labels": True},
         initial_step="Load Labels",
     )
@@ -1075,12 +1038,9 @@ def test_reselect_external_file_after_validated_skip_reopens_label_review(
 def test_attach_labels_buttons_use_clear_action_hierarchy(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
-        },
+        scan_result=_source_scan(["/tmp/source/sub-01_task-mi_raw.fif"]),
         preview={"summary": "Found 1 EEG file(s)."},
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
 
     assert dialog.add_label_file_btn.objectName() == "DataImportToolButton"
@@ -1093,41 +1053,28 @@ def test_load_labels_removing_bids_events_refreshes_active_bids_state(qtbot):
     events_path = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "source_kind": "bids",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_run-01_raw.fif"],
-            "label_carriers": [events_path],
-            "bids": {
-                "is_bids": True,
-                "subjects": ["01"],
-                "tasks": ["mi"],
-                "runs": ["01"],
-                "events_files": [events_path],
-            },
-        },
+        scan_result=_bids_scan(
+            ["/tmp/source/sub-01_task-mi_run-01_raw.fif"],
+            [events_path],
+            subjects=["01"],
+            tasks=["mi"],
+            runs=["01"],
+        ),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
-                {
-                    "path": events_path,
-                    "name": "sub-01_task-mi_run-01_events.tsv",
-                    "format": "BIDS events",
-                    "bids_event_columns": ["onset", "duration", "trial_type"],
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "selected_duration_field": "duration",
-                    "time_model": "seconds",
-                    "placement_method": "interval",
-                    "granularity": "trial",
-                },
+                _bids_events(
+                    events_path,
+                    bids_event_columns=["onset", "duration", "trial_type"],
+                    selected_duration_field="duration",
+                    placement_method="interval",
+                ),
             ],
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     dialog.show()
-    _show_step(dialog, "Load Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Load Labels", qtbot)
 
     assert dialog._has_bids_events()
     assert dialog.skip_labels_btn.isVisibleTo(dialog)
@@ -1148,8 +1095,7 @@ def test_load_labels_removing_bids_events_refreshes_active_bids_state(qtbot):
     assert not dialog.add_label_file_btn.isVisibleTo(dialog)
     assert not dialog.add_label_folder_btn.isVisibleTo(dialog)
     assert "BIDS events.tsv" in _visible_step_text(dialog, "Load Labels")
-    _show_step(dialog, "Match Labels")
-    qtbot.wait(0)
+    _show_step(dialog, "Match Labels", qtbot)
     assert not hasattr(dialog, "bids_event_review_card")
     assert dialog.get_result()["choices"]["excluded_label_carriers"] == [events_path]
 
@@ -1160,46 +1106,21 @@ def test_data_interpretation_preview_dialog_shows_label_carrier_matches(qtbot):
     generic_events = "/tmp/source/events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": [
+        scan_result=_source_scan(
+            [
                 "/tmp/source/sub-01_task-mi_run-1_raw.fif",
                 "/tmp/source/sub-01_task-mi_run-2_raw.fif",
             ],
-            "label_carriers": [events_1, events_2, generic_events],
-        },
+            [events_1, events_2, generic_events],
+        ),
         preview={
             "label_carrier_preview": [
-                {
-                    "path": events_1,
-                    "name": "sub-01_task-mi_run-1_events.tsv",
-                    "format": "BIDS events",
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "time_model": "seconds",
-                    "granularity": "trial",
-                },
-                {
-                    "path": events_2,
-                    "name": "sub-01_task-mi_run-2_events.tsv",
-                    "format": "BIDS events",
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "time_model": "seconds",
-                    "granularity": "trial",
-                },
-                {
-                    "path": generic_events,
-                    "name": "events.tsv",
-                    "format": "BIDS events",
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "time_model": "seconds",
-                    "granularity": "trial",
-                },
+                _bids_events(events_1),
+                _bids_events(events_2),
+                _bids_events(generic_events),
             ],
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
 
     assert {
@@ -1216,25 +1137,13 @@ def test_data_interpretation_preview_dialog_returns_manual_label_target_mapping(
     target_name = "sub-01_task-mi_run-2_raw.fif"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": [
-                "/tmp/source/sub-01_task-mi_run-1_raw.fif",
-                f"/tmp/source/{target_name}",
-            ],
-            "label_carriers": [generic_events],
-        },
+        scan_result=_source_scan(
+            ["/tmp/source/sub-01_task-mi_run-1_raw.fif", f"/tmp/source/{target_name}"],
+            [generic_events],
+        ),
         preview={
             "label_carrier_preview": [
-                {
-                    "path": generic_events,
-                    "name": "events.tsv",
-                    "format": "BIDS events",
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "time_model": "seconds",
-                    "granularity": "trial",
-                },
+                _bids_events(generic_events),
             ],
             "action_items": [
                 {
@@ -1249,7 +1158,7 @@ def test_data_interpretation_preview_dialog_returns_manual_label_target_mapping(
                 }
             ],
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
 
     visible_selector = dialog._eeg_label_widgets[target_name]
@@ -1288,88 +1197,43 @@ def test_data_interpretation_preview_dialog_returns_manual_label_target_mapping(
     }
 
 
-def _visible_source_rows(dialog) -> list[QFrame]:
+def _visible_source_rows(dialog, *, scope=False) -> list[QFrame]:
     panel = dialog.step_stack.widget(dialog._step_titles.index("Load Labels"))
+    name = "DataImportSourceScopeRow" if scope else "DataImportSourceRow"
     return [
         row
-        for row in dialog.label_source_rows_widget.findChildren(
-            QFrame,
-            "DataImportSourceRow",
-        )
+        for row in dialog.label_source_rows_widget.findChildren(QFrame, name)
         if row.isVisibleTo(panel)
     ]
 
 
-def _visible_source_scope_rows(dialog) -> list[QFrame]:
-    panel = dialog.step_stack.widget(dialog._step_titles.index("Load Labels"))
-    return [
-        row
-        for row in dialog.label_source_rows_widget.findChildren(
-            QFrame,
-            "DataImportSourceScopeRow",
-        )
-        if row.isVisibleTo(panel)
-    ]
-
-
-def _source_row_button_texts(dialog) -> list[str]:
-    result: list[str] = []
-    for row in _visible_source_rows(dialog):
-        buttons = row.findChildren(QPushButton)
-        assert len(buttons) == 1
-        result.append(buttons[0].text())
+def _source_row_button_texts(dialog, *, scope=False) -> list[str]:
+    result = []
+    for row in _visible_source_rows(dialog, scope=scope):
+        [button] = row.findChildren(QPushButton)
+        result.append(button.text())
     return result
 
 
-def _source_scope_button_texts(dialog) -> list[str]:
-    result: list[str] = []
-    for row in _visible_source_scope_rows(dialog):
-        buttons = row.findChildren(QPushButton)
-        assert len(buttons) == 1
-        result.append(buttons[0].text())
-    return result
-
-
-def _source_row_titles(dialog) -> list[str]:
-    result: list[str] = []
-    for row in _visible_source_rows(dialog):
-        labels = [label.text() for label in row.findChildren(QLabel)]
+def _source_row_titles(dialog, *, scope=False) -> list[str]:
+    result = []
+    for row in _visible_source_rows(dialog, scope=scope):
+        labels = row.findChildren(QLabel)
         assert labels
-        result.append(labels[0])
+        result.append(labels[0].text())
     return result
 
 
-def _source_scope_texts(dialog) -> list[str]:
-    result: list[str] = []
-    for row in _visible_source_scope_rows(dialog):
-        labels = [label.text() for label in row.findChildren(QLabel)]
-        assert labels
-        result.append(labels[0])
-    return result
-
-
-def _click_source_row_button(dialog, title: str, button_text: str) -> None:
-    for row in _visible_source_rows(dialog):
-        labels = [label.text() for label in row.findChildren(QLabel)]
-        if title not in labels:
-            continue
-        for button in row.findChildren(QPushButton):
-            if button.text() == button_text:
-                button.click()
-                return
+def _click_source_row_button(
+    dialog, title: str, button_text: str, *, scope=False
+) -> None:
+    for row in _visible_source_rows(dialog, scope=scope):
+        if title in [label.text() for label in row.findChildren(QLabel)]:
+            [button] = row.findChildren(QPushButton)
+            assert button.text() == button_text
+            button.click()
+            return
     raise AssertionError(f"No {button_text!r} button found for source row {title!r}")
-
-
-def _click_source_scope_button(dialog, text: str) -> None:
-    for row in _visible_source_scope_rows(dialog):
-        labels = [label.text() for label in row.findChildren(QLabel)]
-        if text not in labels:
-            continue
-        buttons = row.findChildren(QPushButton)
-        assert len(buttons) == 1
-        buttons[0].click()
-        return
-    raise AssertionError(f"No source scope button found for {text!r}")
 
 
 def _visible_group_titles_after_show(qtbot, dialog) -> list[str]:
