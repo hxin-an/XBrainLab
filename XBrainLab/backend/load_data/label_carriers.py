@@ -24,6 +24,7 @@ from XBrainLab.backend.load_data.event_loader import (
     timestamp_rows_from_sample_index,
 )
 from XBrainLab.backend.load_data.label_loader import (
+    INTERVAL_END_FIELDS,
     mat_label_values,
     resolve_label_column,
     timestamp_duration_value,
@@ -45,6 +46,9 @@ from .choices import (
 from .event_values import (
     RESOLVED,
     class_map_from_value_decisions,
+    is_generic_simple_class_label_series,
+    normalized_label_decisions,
+    normalized_raw_value,
     review_event_values,
 )
 from .formats import label_carrier_format
@@ -127,7 +131,7 @@ def review_label_carriers(
             if bounds is not None:
                 paired_bounds.setdefault(carrier, set()).add(bounds)
     carrier_sources = dict(carrier_sources or {})
-    label_field_recommendation = (
+    carrier_recommendation, details = (
         _bids_label_field_recommendation(
             [
                 Path(carrier)
@@ -139,10 +143,7 @@ def review_label_carriers(
             resource_reader=resource_reader,
         )
         if recommend_bids_label_field
-        else {}
-    )
-    carrier_recommendation = _label_field_recommendation_summary(
-        label_field_recommendation
+        else ({}, {})
     )
     rows: list[dict[str, Any]] = []
     for carrier in label_carriers:
@@ -167,16 +168,13 @@ def review_label_carriers(
                     label_field_recommendation=carrier_recommendation,
                 )
             )
-    details = _label_field_recommendation_details(label_field_recommendation)
-    if details:
-        for row in rows:
-            recommendation = row.get("label_field_recommendation")
-            if (
-                isinstance(recommendation, dict)
-                and recommendation.get("source") == "bids_multi_run_evidence"
-            ):
-                row["label_field_recommendation_details"] = details
-                break
+        # Only the first automatically recommended row carries full evidence.
+        if (
+            details
+            and rows[-1].get("label_field_recommendation") == carrier_recommendation
+        ):
+            rows[-1]["label_field_recommendation_details"] = details
+            details = {}
     return rows, pairing, timing_errors
 
 
@@ -282,11 +280,17 @@ def _label_carrier_plan_for_path(
 ) -> dict[str, Any]:
     source_path = target_plan["path"]
     carrier_choice = choices.get(source_path, {})
+    carrier_format = label_carrier_format(path)
+    role = carrier_choice.get("role") or "external labels"
+    value_choices = carrier_choice.get("value_decisions")
+    if not isinstance(value_choices, dict):
+        value_choices = {}
     mat = _read_mat_preview(path) if path.suffix.lower() == ".mat" else {}
-    tabular = path.suffix.lower() in {".csv", ".tsv"}
+    timing_issues: dict[str | None, str | OverflowError] = {}
+    header: tuple[str, ...] = ()
     with contextlib.ExitStack() as inputs:
         records = None
-        if tabular:
+        if path.suffix.lower() in {".csv", ".tsv"}:
             # Bind field discovery and statistics to the same open stream.
             try:
                 header, records = inputs.enter_context(_tabular_rows(path))
@@ -332,6 +336,41 @@ def _label_carrier_plan_for_path(
         )
         if selected_target_event_codes and selected_anchor in {"", "trial order"}:
             selected_anchor = selected_target_event_codes[0]
+        selection = {
+            "selected_label_field": selected_label,
+            "selected_anchor": selected_anchor,
+            "selected_target_event_codes": selected_target_event_codes,
+            "selected_duration_field": selected_duration,
+        }
+        timing = {
+            "time_model": time_model,
+            "sample_index_base": str(
+                carrier_choice.get("sample_index_base") or ""
+            ).strip(),
+            "sample_index_origin": str(
+                carrier_choice.get("sample_index_origin") or ""
+            ).strip(),
+        }
+        if (
+            records is not None
+            and bounds is not None
+            and placement_method in {"time_field", "interval"}
+            and (selected_duration or bounds)
+        ):
+            records = _review_tabular_timing(
+                header,
+                records,
+                selection,
+                timing,
+                bounds,
+                timing_issues,
+                choices=value_choices,
+                automatic=is_generic_simple_class_label_series(
+                    selected_field=selected_label,
+                    carrier_format=carrier_format,
+                    carrier_role=str(role),
+                ),
+            )
         observations = _carrier_observations(
             _carrier_rows(
                 path, mat, records, selected_label, selected_anchor, selected_duration
@@ -346,17 +385,13 @@ def _label_carrier_plan_for_path(
         if is_bids_events_name(path.name)
         else {}
     )
-    carrier_format = label_carrier_format(path)
-    role = carrier_choice.get("role") or "external labels"
     value_review = review_event_values(
         value_counts=observations.labels["value_counts"],
         selected_field=selected_label,
         carrier_format=carrier_format,
         carrier_role=str(role),
         suggested_names=level_suggestions,
-        choices=carrier_choice.get("value_decisions")
-        if isinstance(carrier_choice.get("value_decisions"), dict)
-        else {},
+        choices=value_choices,
     )
     run_class_map = class_map_from_value_decisions(value_review.decisions)
     sidecar_present = (
@@ -386,10 +421,7 @@ def _label_carrier_plan_for_path(
         "interval_start_candidates": list(fields.times),
         "event_code_candidates": fields.event_codes,
         "duration_candidates": fields.durations,
-        "selected_label_field": selected_label,
-        "selected_anchor": selected_anchor,
-        "selected_target_event_codes": selected_target_event_codes,
-        "selected_duration_field": selected_duration,
+        **selection,
         "label_row_count": observations.labels["row_count"],
         "label_value_counts": observations.labels["value_counts"],
         "value_decisions": value_review.decisions,
@@ -402,11 +434,7 @@ def _label_carrier_plan_for_path(
         "events_json_sidecar_present": sidecar_present,
         "selected_label_field_levels_available": (bool(level_suggestions)),
         "warnings": warnings,
-        "time_model": time_model,
-        "sample_index_base": str(carrier_choice.get("sample_index_base") or "").strip(),
-        "sample_index_origin": str(
-            carrier_choice.get("sample_index_origin") or ""
-        ).strip(),
+        **timing,
         "granularity": granularity,
         "placement_method": placement_method,
         "role": role,
@@ -414,8 +442,19 @@ def _label_carrier_plan_for_path(
         "reason": _label_carrier_reason(carrier_format, fields),
     }
     plan["time_label_preview"] = observations.preview
-    if tabular:
-        _review_tabular_timing(path, plan, bounds=bounds, timing_errors=timing_errors)
+    if timing_issues:
+        kept = {
+            key
+            for key, decision in value_review.decisions.items()
+            if decision.get("decision") == RESOLVED
+            and decision.get("keep_event") is True
+        }
+        for value, error in timing_issues.items():
+            if kept and (value is None or value in kept):
+                if isinstance(error, OverflowError):
+                    raise error
+                timing_errors[source_path] = error
+                break
     if recommendation and is_bids_events_name(path.name):
         plan["label_field_recommendation"] = recommendation
     if run_class_map:
@@ -428,9 +467,9 @@ def _bids_label_field_recommendation(
     *,
     sidecar_reader: BidsEventsJsonReader | None,
     resource_reader: AdmittedResourceReader | None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, Any]]:
     if not automatic_paths:
-        return {}
+        return {}, {}
     guard = (
         resource_reader.guard(
             automatic_paths, purpose="BIDS label-field recommendation preview"
@@ -461,7 +500,7 @@ def _bids_label_field_recommendation(
         ]
     evidence = _aggregate_bids_label_field_evidence(profiles)
     if evidence["row_truncated_run_count"] or evidence["byte_truncated_run_count"]:
-        return {}
+        return {}, {}
     trial_column_coverage = evidence["field_column_run_coverage"]["trial_type"]
     value_column_coverage = evidence["field_column_run_coverage"]["value"]
     trial_row_coverage = evidence["nonempty_row_coverage"]["trial_type"]
@@ -472,54 +511,32 @@ def _bids_label_field_recommendation(
         and value_row_coverage >= BIDS_LABEL_RECOMMENDATION_MIN_REFINEMENT_ROW_COVERAGE
         and value_row_coverage >= trial_row_coverage
         and evidence["multi_value_run_coverage"]["value"] == 1.0
-        and evidence["generic_trial_role_run_coverage"] == 1.0
-        and evidence["meaningful_value_refinement_run_coverage"] == 1.0
         and evidence["sidecar_level_run_coverage"]["trial_type"] == 1.0
         and evidence["sidecar_level_run_coverage"]["value"] == 1.0
         and evidence["sidecar_level_cross_run_consistency"]["value"] == 1.0
         and evidence["sidecar_observed_value_run_coverage"]["value"] == 1.0
     )
     if value_is_strong_refinement:
-        return {
-            "field": "value",
-            "source": "bids_multi_run_evidence",
-            "reason_code": "value_has_described_classes",
-            "facts": _label_field_recommendation_facts(evidence),
-            "evidence": evidence,
-        }
-
-    if (
+        field, reason = "value", "value_has_described_classes"
+    elif (
         trial_column_coverage > 0
         and value_column_coverage > 0
         and trial_row_coverage >= BIDS_LABEL_RECOMMENDATION_MIN_REFINEMENT_ROW_COVERAGE
         and value_row_coverage < trial_row_coverage
     ):
-        return {
-            "field": "trial_type",
-            "source": "bids_multi_run_evidence",
-            "reason_code": "trial_type_has_more_complete_rows",
-            "facts": _label_field_recommendation_facts(evidence),
-            "evidence": evidence,
-        }
-
-    if (
+        field, reason = "trial_type", "trial_type_has_more_complete_rows"
+    elif (
         trial_column_coverage > 0
         and evidence["nonempty_run_coverage"]["trial_type"] == 1.0
         and evidence["generic_trial_role_run_coverage"] < 1.0
     ):
-        if evidence["numeric_only"]["value"] and value_column_coverage > 0:
-            reason_code = "trial_type_over_numeric_value"
-        else:
-            reason_code = "trial_type_has_task_labels"
-        return {
-            "field": "trial_type",
-            "source": "bids_multi_run_evidence",
-            "reason_code": reason_code,
-            "facts": _label_field_recommendation_facts(evidence),
-            "evidence": evidence,
-        }
-
-    if (
+        field = "trial_type"
+        reason = (
+            "trial_type_over_numeric_value"
+            if evidence["numeric_only"]["value"] and value_column_coverage > 0
+            else "trial_type_has_task_labels"
+        )
+    elif (
         value_column_coverage > 0
         and evidence["nonempty_run_coverage"]["value"] == 1.0
         and (
@@ -527,14 +544,19 @@ def _bids_label_field_recommendation(
             or evidence["nonempty_run_coverage"]["trial_type"] < 1.0
         )
     ):
-        return {
-            "field": "value",
-            "source": "bids_multi_run_evidence",
-            "reason_code": "value_is_only_supported_field",
-            "facts": _label_field_recommendation_facts(evidence),
-            "evidence": evidence,
-        }
-    return {}
+        field, reason = "value", "value_is_only_supported_field"
+    else:
+        return {}, {}
+
+    facts = _label_field_recommendation_facts(evidence)
+    summary = {
+        "field": field,
+        "source": "bids_multi_run_evidence",
+        "reason_code": reason,
+        "facts": facts,
+    }
+    details = {"reason_code": reason, "facts": dict(facts), "evidence": evidence}
+    return summary, details
 
 
 def _explicit_label_field_recommendation(field: str) -> dict[str, Any]:
@@ -546,56 +568,15 @@ def _explicit_label_field_recommendation(field: str) -> dict[str, Any]:
     }
 
 
-def _label_field_recommendation_summary(
-    recommendation: dict[str, Any],
-) -> dict[str, Any]:
-    if not recommendation:
-        return {}
-    source = str(recommendation.get("source") or "").strip()
-    reason_code = str(recommendation.get("reason_code") or "").strip()
-    if not reason_code:
-        reason_code = (
-            "explicit_selection"
-            if source == "explicit_selection"
-            else "bids_label_field_recommendation"
-        )
-    facts = recommendation.get("facts")
-    return {
-        "field": str(recommendation.get("field") or "").strip(),
-        "source": source,
-        "reason_code": reason_code,
-        "facts": dict(facts) if isinstance(facts, dict) else {},
-    }
-
-
-def _label_field_recommendation_details(
-    recommendation: dict[str, Any],
-) -> dict[str, Any]:
-    evidence = recommendation.get("evidence")
-    if not isinstance(evidence, dict) or not evidence:
-        return {}
-    summary = _label_field_recommendation_summary(recommendation)
-    return {
-        "reason_code": summary["reason_code"],
-        "facts": summary["facts"],
-        "evidence": dict(evidence),
-    }
-
-
 def _label_field_recommendation_facts(
     evidence: dict[str, Any],
 ) -> dict[str, Any]:
-    coverage = evidence.get("nonempty_row_coverage")
-    row_coverage = coverage if isinstance(coverage, dict) else {}
     return {
-        "selected_run_count": int(evidence.get("selected_run_count") or 0),
-        "total_sampled_row_count": int(evidence.get("total_sampled_row_count") or 0),
-        "row_sample_limit_per_run": int(evidence.get("row_sample_limit_per_run") or 0),
-        "total_row_sample_limit": int(evidence.get("total_row_sample_limit") or 0),
-        "nonempty_row_coverage": {
-            "trial_type": float(row_coverage.get("trial_type") or 0.0),
-            "value": float(row_coverage.get("value") or 0.0),
-        },
+        "selected_run_count": evidence["selected_run_count"],
+        "total_sampled_row_count": evidence["total_sampled_row_count"],
+        "row_sample_limit_per_run": evidence["row_sample_limit_per_run"],
+        "total_row_sample_limit": evidence["total_row_sample_limit"],
+        "nonempty_row_coverage": dict(evidence["nonempty_row_coverage"]),
         "minimum_refinement_row_coverage": (
             BIDS_LABEL_RECOMMENDATION_MIN_REFINEMENT_ROW_COVERAGE
         ),
@@ -638,12 +619,9 @@ def _bids_label_field_profile(
                 row_truncated = next(reader, None) is not None
         for row in sampled_rows:
             sampled_row_count += 1
-            trial_type = _clean_label_value(row.get("trial_type"))
-            value = _clean_label_value(row.get("value"))
-            if trial_type:
-                counts["trial_type"][trial_type] += 1
-            if value:
-                counts["value"][value] += 1
+            for field, frequencies in counts.items():
+                if value := normalized_raw_value(row.get(field)):
+                    frequencies[value] += 1
     except (OSError, UnicodeDecodeError, csv.Error):
         columns = set()
     return {
@@ -669,7 +647,8 @@ def _bids_label_field_profile(
 def _aggregate_bids_label_field_evidence(
     profiles: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    fields = ("trial_type", "value")
+    sampled_row_counts = [int(profile["sampled_row_count"]) for profile in profiles]
+    sampled_rows = sum(sampled_row_counts)
     run_count = len(profiles)
     nonempty_run_coverage: dict[str, float] = {}
     nonempty_row_coverage: dict[str, float] = {}
@@ -682,7 +661,7 @@ def _aggregate_bids_label_field_evidence(
     sidecar_level_cross_run_consistency: dict[str, float] = {}
     sidecar_observed_value_run_coverage: dict[str, float] = {}
 
-    for field in fields:
+    for field in ("trial_type", "value"):
         field_counts = [profile["counts"][field] for profile in profiles]
         populated = [counts for counts in field_counts if counts]
         field_column_run_coverage[field] = _ratio(
@@ -690,7 +669,6 @@ def _aggregate_bids_label_field_evidence(
             run_count,
         )
         nonempty_run_coverage[field] = _ratio(len(populated), run_count)
-        sampled_rows = sum(int(profile["sampled_row_count"]) for profile in profiles)
         nonempty_rows = sum(sum(counts.values()) for counts in field_counts)
         nonempty_row_coverage[field] = _ratio(nonempty_rows, sampled_rows)
         categorical_run_coverage[field] = _ratio(
@@ -719,9 +697,10 @@ def _aggregate_bids_label_field_evidence(
             sum(_sidecar_levels_cover_observed(profile, field) for profile in profiles),
             run_count,
         )
-        observed_values = [value for counts in populated for value in counts]
-        numeric_only[field] = bool(observed_values) and all(
-            _numeric_value(value) is not None for value in observed_values
+        numeric_only[field] = bool(populated) and all(
+            _numeric_value(value) is not None
+            for counts in populated
+            for value in counts
         )
 
     generic_trial_role_run_coverage = _ratio(
@@ -745,8 +724,6 @@ def _aggregate_bids_label_field_evidence(
         generic_trial_role_run_coverage == 1.0
         and meaningful_value_refinement_run_coverage == 1.0
     )
-    sampled_row_counts = [int(profile["sampled_row_count"]) for profile in profiles]
-    sampled_byte_counts = [int(profile["sampled_byte_count"]) for profile in profiles]
     sampled_row_count_sample = sampled_row_counts[
         :PUBLIC_BIDS_RECOMMENDATION_RUN_SAMPLE_LIMIT
     ]
@@ -762,7 +739,9 @@ def _aggregate_bids_label_field_evidence(
             default=0,
         ),
         "total_byte_sample_limit": BIDS_LABEL_RECOMMENDATION_TOTAL_BYTE_LIMIT,
-        "total_sampled_byte_count": sum(sampled_byte_counts),
+        "total_sampled_byte_count": sum(
+            int(profile["sampled_byte_count"]) for profile in profiles
+        ),
         "byte_truncated_run_count": sum(
             bool(profile["byte_truncated"]) for profile in profiles
         ),
@@ -777,7 +756,7 @@ def _aggregate_bids_label_field_evidence(
         "sampled_row_counts_truncated": (
             len(sampled_row_counts) - len(sampled_row_count_sample)
         ),
-        "total_sampled_row_count": sum(sampled_row_counts),
+        "total_sampled_row_count": sampled_rows,
         "nonempty_run_coverage": nonempty_run_coverage,
         "nonempty_row_coverage": nonempty_row_coverage,
         "field_column_run_coverage": field_column_run_coverage,
@@ -961,7 +940,7 @@ def _tabular_fields(columns: list[str], *, bids: bool) -> _CarrierFields:
         "stimulus",
         "stimulus_code",
     }
-    durations = {"duration", "dur", "end", "end_time", "offset", "stop", "stop_time"}
+    durations = {"duration", "dur"} | INTERVAL_END_FIELDS
 
     def matching(names: set[str]) -> list[str]:
         return [column for column in columns if column.lower() in names]
@@ -1060,9 +1039,9 @@ def _carrier_observations(rows: Iterable[tuple[Any, Any, Any]]) -> _CarrierObser
     preview: list[dict[str, str]] = []
     try:
         for raw_label, raw_anchor, raw_duration in rows:
-            value = _clean_label_value(raw_label)
-            code = _clean_label_value(raw_anchor)
-            length = _clean_label_value(raw_duration)
+            value = normalized_raw_value(raw_label)
+            code = normalized_raw_value(raw_anchor)
+            length = normalized_raw_value(raw_duration)
             if value:
                 labels[value] += 1
             if code:
@@ -1120,41 +1099,64 @@ def _label_stats_from_counts(counts: Counter[str]) -> dict[str, Any]:
 
 
 def _review_tabular_timing(
-    path: Path,
-    plan: dict[str, Any],
+    fields: tuple[str, ...],
+    rows: Iterable[dict[str, str]],
+    selection: dict[str, Any],
+    timing: dict[str, Any],
+    bounds: set[AdmittedRecordingBounds],
+    issues: dict[str | None, str | OverflowError],
     *,
-    bounds: set[AdmittedRecordingBounds] | None,
-    timing_errors: dict[str, str],
-) -> None:
-    """Check timing only after value review identifies the events to retain."""
-    if bounds is None or plan["placement_method"] not in {"time_field", "interval"}:
+    choices: dict[str, Any],
+    automatic: bool,
+) -> Iterable[dict[str, str]]:
+    """Keep the first issue per label in source order until decisions are known."""
+    overrides = normalized_label_decisions(choices)
+    if not automatic and not overrides:
+        yield from rows
         return
-    if not (plan["selected_duration_field"] or bounds):
+    label = selection["selected_label_field"]
+    try:
+        duration_key = resolve_label_column(
+            fields, selection["selected_duration_field"]
+        )
+        anchor_key = resolve_label_column(fields, selection["selected_anchor"])
+        label_key = resolve_label_column(fields, label)
+    except ValueError as exc:
+        # A missing field only blocks a table with retained events.
+        issues[None] = str(exc)
+        yield from rows
         return
-    kept = {
-        key
-        for key, decision in plan["value_decisions"].items()
-        if decision.get("decision") == RESOLVED and decision.get("keep_event") is True
-    }
-    if not kept:
+    if not anchor_key or not label_key:
+        yield from rows
         return
-    with _tabular_rows(path) as (fields, rows):
-        try:
-            duration = resolve_label_column(fields, plan["selected_duration_field"])
-            anchor = resolve_label_column(fields, plan["selected_anchor"])
-            label = resolve_label_column(fields, plan["selected_label_field"])
-            if not anchor or not label:
-                return
-            for index, row in enumerate(rows, start=1):
-                if _clean_label_value(row.get(label)) in kept:
-                    value = timestamp_duration_value(
-                        row, onset_field=anchor, duration_field=duration
-                    )
-                    _review_external_timestamp(
-                        row[anchor], value, index=index, plan=plan, targets=bounds
-                    )
-        except ValueError as exc:
-            timing_errors[plan["path"]] = str(exc)
+    remaining = iter(rows)
+    for index, row in enumerate(remaining, start=1):
+        yield row
+        key = normalized_raw_value(row.get(label_key))
+        override = overrides.get(key)
+        keep = automatic if override is None else override.get("keep_event") is True
+        if key and keep and key not in issues:
+            try:
+                value = timestamp_duration_value(
+                    row, onset_field=anchor_key, duration_field=duration_key
+                )
+                _review_external_timestamp(
+                    row[anchor_key], value, index=index, plan=timing, targets=bounds
+                )
+            except (ValueError, OverflowError) as exc:
+                # Do not retain a traceback or raise before the review has
+                # discarded incomplete decisions and malformed stream tails.
+                message = str(exc)
+                issues[key] = (
+                    OverflowError(message)
+                    if isinstance(exc, OverflowError)
+                    else message
+                )
+                if label_key == label and override is None:
+                    # An implicit class observed in the exact selected column
+                    # is always kept. Finish the statistics without more timing.
+                    break
+    yield from remaining
 
 
 def _review_external_timestamp(
@@ -1226,7 +1228,7 @@ def _levels_for_field(payload: dict[str, Any], label_field: str) -> dict[str, st
         return {}
     result: dict[str, str] = {}
     for key, value in levels.items():
-        code = _clean_label_value(key)
+        code = normalized_raw_value(key)
         label = _clean_level_label(value)
         if code and label:
             result[code] = label
@@ -1249,25 +1251,11 @@ def _case_insensitive_mapping_value(
 def _clean_level_label(value: Any) -> str:
     if isinstance(value, dict):
         for key in ("LongName", "Description", "description", "name"):
-            text = _clean_label_value(value.get(key))
+            text = normalized_raw_value(value.get(key))
             if text:
                 return text
         return ""
-    return _clean_label_value(value)
-
-
-def _clean_label_value(value: Any) -> str:
-    if isinstance(value, Real):
-        numeric = float(value)
-        if not math.isfinite(numeric):
-            return ""
-        if numeric.is_integer():
-            return str(int(numeric))
-        return str(value).strip()
-    text = str(value or "").strip()
-    if not text or text.lower() in {"n/a", "na", "nan", "null"}:
-        return ""
-    return text
+    return normalized_raw_value(value)
 
 
 def _read_mat_preview(path: Path) -> dict[str, Any]:

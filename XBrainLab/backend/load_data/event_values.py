@@ -53,6 +53,11 @@ def review_event_values(
     decisions: dict[str, dict[str, Any]] = {}
     unresolved: list[str] = []
 
+    automatic = is_generic_simple_class_label_series(
+        selected_field=selected_field,
+        carrier_format=carrier_format,
+        carrier_role=carrier_role,
+    )
     for raw_value in observed_values:
         explicit = choice_rows.get(raw_value)
         suggested_name = str(
@@ -66,11 +71,7 @@ def review_event_values(
                 suggested_name=suggested_name,
                 count=counts[raw_value],
             )
-        elif _is_generic_simple_class_label_series(
-            selected_field=selected_field,
-            carrier_format=carrier_format,
-            carrier_role=carrier_role,
-        ):
+        elif automatic:
             decision = {
                 "role": "unknown",
                 "keep_event": True,
@@ -251,7 +252,7 @@ def kept_label_decision(
     value: Any, decisions: Mapping[str, Any]
 ) -> Mapping[str, Any] | None:
     """Match one raw value against normalized decisions, as reviewed in preview."""
-    key = _normalized_raw_value(value)
+    key = normalized_raw_value(value)
     if not key:
         return None
     decision = decisions.get(key)
@@ -308,7 +309,7 @@ def _review_explicit_decision(
     return decision
 
 
-def _is_generic_simple_class_label_series(
+def is_generic_simple_class_label_series(
     *,
     selected_field: str,
     carrier_format: str,
@@ -340,7 +341,7 @@ def _is_generic_simple_class_label_series(
 def _normalized_counts(payload: Mapping[Any, Any]) -> dict[str, int]:
     result: dict[str, int] = {}
     for raw_value, raw_count in payload.items():
-        value = _normalized_raw_value(raw_value)
+        value = normalized_raw_value(raw_value)
         if not value:
             continue
         try:
@@ -358,9 +359,9 @@ def normalized_label_decisions(
     if not isinstance(payload, Mapping):
         return {}
     return {
-        _normalized_raw_value(raw_value): decision
+        value: decision
         for raw_value, decision in payload.items()
-        if _normalized_raw_value(raw_value) and isinstance(decision, Mapping)
+        if (value := normalized_raw_value(raw_value)) and isinstance(decision, Mapping)
     }
 
 
@@ -378,16 +379,13 @@ def _normalized_string_mapping(
 
 def _sorted_values(values: Iterable[Any]) -> list[str]:
     return sorted(
-        {
-            normalized
-            for value in values
-            if (normalized := _normalized_raw_value(value))
-        },
+        {normalized for value in values if (normalized := normalized_raw_value(value))},
         key=event_code_sort_key,
     )
 
 
-def _normalized_raw_value(value: Any) -> str:
+def normalized_raw_value(value: Any) -> str:
+    """Use the same missing-value and numeric keys in preview and application."""
     if isinstance(value, Real):
         numeric = float(value)
         if not math.isfinite(numeric):

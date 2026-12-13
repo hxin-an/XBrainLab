@@ -11,6 +11,7 @@ import scipy.io
 
 from XBrainLab.backend.utils.logger import logger
 
+INTERVAL_END_FIELDS = frozenset({"end", "end_time", "stop", "stop_time", "offset"})
 _MAT_LABEL_HINTS = (
     "classlabel",
     "labels",
@@ -55,30 +56,23 @@ def load_label_file(
         ValueError: If the file format is unsupported or loading fails.
 
     """
-    if resource_reader is not None:
-        with resource_reader.open_binary(
+    if resource_reader is None:
+        if not os.path.exists(filepath):
+            raise FileNotFoundError(f"File not found: {filepath}")
+        opened = contextlib.nullcontext(filepath)
+    else:
+        opened = resource_reader.open_binary(
+            filepath, purpose="external label payload materialization"
+        )
+    with opened as source:
+        return _load_label_source(
             filepath,
-            purpose="external label payload materialization",
-        ) as source:
-            return _load_label_source(
-                filepath,
-                source,
-                label_field=label_field,
-                anchor=anchor,
-                duration_field=duration_field,
-                sequence_only=sequence_only,
-            )
-
-    if not os.path.exists(filepath):
-        raise FileNotFoundError(f"File not found: {filepath}")
-    return _load_label_source(
-        filepath,
-        filepath,
-        label_field=label_field,
-        anchor=anchor,
-        duration_field=duration_field,
-        sequence_only=sequence_only,
-    )
+            source,
+            label_field=label_field,
+            anchor=anchor,
+            duration_field=duration_field,
+            sequence_only=sequence_only,
+        )
 
 
 def _load_label_source(
@@ -131,16 +125,15 @@ def _load_txt(source: Any, *, display_path: str) -> np.ndarray:
     """
     labels = []
     try:
-        if isinstance(source, (str, os.PathLike)):
-            with open(source, encoding="utf-8") as f:
-                lines = list(f)
-        else:
-            lines = source.read().decode("utf-8").splitlines()
-        for line in lines:
-            parts = line.strip().split()
-            for p in parts:
-                with contextlib.suppress(ValueError):
-                    labels.append(int(p))
+        with contextlib.ExitStack() as inputs:
+            if isinstance(source, (str, os.PathLike)):
+                lines = inputs.enter_context(open(source, encoding="utf-8"))
+            else:
+                lines = source.read().decode("utf-8").splitlines()
+            for line in lines:
+                for token in line.split():
+                    with contextlib.suppress(ValueError):
+                        labels.append(int(token))
         return np.array(labels)
     except Exception as e:
         logger.error("Failed to load txt file %s: %s", display_path, e)
@@ -249,7 +242,22 @@ def mat_label_values(array: np.ndarray) -> np.ndarray:
 
 def _mat_label_array(data: Any) -> np.ndarray:
     """Convert a MAT label variable to the legacy 1D label array."""
-    return mat_label_values(np.array(data).astype(np.int32))
+    return mat_label_values(np.asarray(data).astype(np.int32))
+
+
+def _mat_numeric_column(data: Any, size: int, role: str) -> np.ndarray:
+    values = np.asarray(data).reshape(-1)
+    if values.size != size:
+        raise ValueError(
+            f"MAT {role} variable length does not match selected label variable."
+        )
+    try:
+        numbers = values.astype(float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"MAT {role} variable must be numeric.") from exc
+    if not np.all(np.isfinite(numbers)):
+        raise ValueError(f"MAT {role} variable contains non-finite values.")
+    return numbers
 
 
 def _mat_sample_anchor_events(
@@ -261,39 +269,13 @@ def _mat_sample_anchor_events(
 ) -> np.ndarray | list[dict[str, int]]:
     """Build MNE event rows from reviewed MAT label and sample-anchor variables."""
     labels = _mat_label_array(label_data)
-    anchors = np.array(anchor_data).squeeze().flatten()
-    if anchors.size != labels.size:
-        raise ValueError(
-            "MAT anchor variable length does not match selected label variable.",
-        )
-    try:
-        anchor_values = anchors.astype(float)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("MAT anchor variable must be numeric.") from exc
-    if not np.all(np.isfinite(anchor_values)):
-        raise ValueError("MAT anchor variable contains non-finite values.")
+    anchor_values = _mat_numeric_column(anchor_data, labels.size, "anchor")
     if not np.all(np.equal(np.mod(anchor_values, 1), 0)):
         raise ValueError("MAT anchor variable must contain integer sample indexes.")
     samples = anchor_values.astype(np.int64)
     if duration_data is not None:
-        durations = np.array(duration_data).squeeze().flatten()
-        if durations.size != labels.size:
-            raise ValueError(
-                "MAT duration variable length does not match selected label variable.",
-            )
-        try:
-            duration_values = durations.astype(float)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("MAT duration variable must be numeric.") from exc
-        if not np.all(np.isfinite(duration_values)):
-            raise ValueError("MAT duration variable contains non-finite values.")
-        if str(duration_field or "").strip().lower() in {
-            "end",
-            "end_time",
-            "stop",
-            "stop_time",
-            "offset",
-        }:
+        duration_values = _mat_numeric_column(duration_data, labels.size, "duration")
+        if str(duration_field or "").strip().lower() in INTERVAL_END_FIELDS:
             duration_values = duration_values - anchor_values
         if np.any(duration_values < 0):
             raise ValueError("MAT duration variable contains a negative interval.")
@@ -315,8 +297,10 @@ def _mat_sample_anchor_events(
                 strict=True,
             )
         ]
-    zeros = np.zeros(labels.size, dtype=np.int64)
-    return np.column_stack([samples, zeros, labels.astype(np.int64)]).astype(np.int32)
+    events = np.zeros((labels.size, 3), dtype=np.int32)
+    events[:, 0] = samples
+    events[:, 2] = labels
+    return events
 
 
 def _select_mat_variable(mat: dict[str, Any], variables: list[str]) -> str:
@@ -400,51 +384,33 @@ def _load_csv_tsv(
         # Normalize column names
         df.columns = [c.lower().strip() for c in df.columns]
 
-        # Check for timestamp columns
-        time_cols = ["time", "latency", "onset"]
-        label_cols = ["label", "trial_type", "type"]
-        duration_cols = ["duration"]
+        def column(requested: str | None, defaults: tuple[str, ...]) -> str | None:
+            return resolve_label_column(df.columns, requested) or next(
+                (name for name in defaults if name in df.columns), None
+            )
 
-        found_time = resolve_label_column(df.columns, anchor) or next(
-            (c for c in time_cols if c in df.columns),
-            None,
-        )
-        found_label = resolve_label_column(df.columns, label_field) or next(
-            (c for c in label_cols if c in df.columns),
-            None,
-        )
-        found_duration = resolve_label_column(df.columns, duration_field) or next(
-            (c for c in duration_cols if c in df.columns),
-            None,
-        )
-
-        if sequence_only:
-            return _sequence_label_values(df, found_label)
-
-        if found_time and found_label:
-            # Timestamp Mode
-            result = []
-            for _, row in df.iterrows():
-                item = {
-                    "onset": _tabular_numeric_value(row[found_time]),
-                    "label": row[found_label],
-                    "duration": timestamp_duration_value(
-                        row,
-                        onset_field=found_time,
-                        duration_field=found_duration,
-                    ),
-                }
-                result.append(item)
-            return result
-        # Sequence Mode: Assume first column is labels if no specific label column found
-        # Or if only one column exists
-        if found_label:
-            return df[found_label].values
-        if len(df.columns) == 1:
+        found_time = column(anchor, ("time", "latency", "onset"))
+        found_label = column(label_field, ("label", "trial_type", "type"))
+        found_duration = column(duration_field, ("duration",))
+        if sequence_only or not found_time or not found_label:
+            if found_label:
+                return df[found_label].values
+            if sequence_only and len(df.columns) != 1:
+                raise ValueError(  # noqa: TRY301
+                    "Label column is required for event-order labels."
+                )
             return df.iloc[:, 0].values
-        # Try to guess? Or raise error?
-        # Let's assume first column
-        return df.iloc[:, 0].values
+
+        return [
+            {
+                "onset": _tabular_numeric_value(row[found_time]),
+                "label": row[found_label],
+                "duration": timestamp_duration_value(
+                    row, onset_field=found_time, duration_field=found_duration
+                ),
+            }
+            for _, row in df.iterrows()
+        ]
 
     except Exception as e:
         logger.error("Failed to load csv/tsv file %s: %s", display_path, e)
@@ -462,14 +428,6 @@ def resolve_label_column(columns: Any, requested: str | None) -> str | None:
     raise ValueError(f"Column not found: {requested}")
 
 
-def _sequence_label_values(df: pd.DataFrame, found_label: str | None) -> Any:
-    if found_label:
-        return df[found_label].values
-    if len(df.columns) == 1:
-        return df.iloc[:, 0].values
-    raise ValueError("Label column is required for event-order labels.")
-
-
 def timestamp_duration_value(
     row: Any, *, onset_field: str, duration_field: str | None
 ) -> Any:
@@ -477,13 +435,7 @@ def timestamp_duration_value(
     if not duration_field:
         return 0.0
     value = row[duration_field]
-    if duration_field.lower().strip() in {
-        "end",
-        "end_time",
-        "stop",
-        "stop_time",
-        "offset",
-    }:
+    if duration_field.lower().strip() in INTERVAL_END_FIELDS:
         try:
             return round(float(value) - float(row[onset_field]), 10)
         except (TypeError, ValueError):

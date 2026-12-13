@@ -602,12 +602,7 @@ def test_sidecar_changed_during_read_is_not_retained(tmp_path, monkeypatch):
     ] == {"value": "replacement"}
 
 
-def test_streaming_labels_use_one_table_and_discard_counts_on_invalid_tail(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = tmp_path / "labels.csv"
-    path.write_bytes(b"onset,label\n" + b"1,left\n" * 4000 + b"2,\xff\n")
-    monkeypatch.setattr(default_parsed_content_cache(), "max_file_bytes", 1024)
+def _track_streams(path, monkeypatch):
     opened = []
     real_open = Path.open
 
@@ -618,12 +613,76 @@ def test_streaming_labels_use_one_table_and_discard_counts_on_invalid_tail(
         return handle
 
     monkeypatch.setattr(Path, "open", track_table)
-    [plan], _, _ = data_interpretation_label_carriers.review_label_carriers(
-        [str(path)], {path.name: {"label_field": "label", "anchor": "onset"}}
+    return opened
+
+
+def test_streaming_labels_use_one_table_and_discard_counts_on_invalid_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "labels.csv"
+    path.write_bytes(b"onset,labels,duration\n" + b"1,left,-1\n" * 4000 + b"2,\xff,0\n")
+    monkeypatch.setattr(default_parsed_content_cache(), "max_file_bytes", 1024)
+    opened = _track_streams(path, monkeypatch)
+    [plan], _, errors = data_interpretation_label_carriers.review_label_carriers(
+        [str(path)],
+        {path.name: {"label_field": "labels", "anchor": "onset"}},
+        selected_recordings=["recording.fif"],
     )
+    assert errors == {}
     [stream] = opened
     assert stream.closed
     assert plan["time_label_preview"] == [{"time": "1", "label": "left"}] * 3
     assert plan["label_row_count"] == 0
     assert plan["label_value_counts"] == plan["event_code_label_counts"] == {}
     assert plan["value_decisions"] == {}
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_label_timing_checks_retained_events_in_one_table_read(
+    tmp_path, monkeypatch, streaming
+):
+    path = tmp_path / "labels.csv"
+    path.write_text(
+        "onset,labels,end_time\n0,drop,-1\n3,z,2\n4,a,bad\n6,z,8\n",
+        encoding="utf-8",
+    )
+    cache = default_parsed_content_cache()
+    monkeypatch.setattr(
+        data_interpretation_parsed_cache, "_STAT_CHANGE_TIME_IS_RELIABLE", False
+    )
+    if streaming:
+        monkeypatch.setattr(cache, "max_file_bytes", 1)
+    opened = _track_streams(path, monkeypatch)
+    choices = {
+        path.name: {
+            "duration_field": "end_time",
+            "value_decisions": {
+                "drop": {"role": "artifact", "keep_event": False, "use_as_class": False}
+            },
+        }
+    }
+    [plan], _, errors = data_interpretation_label_carriers.review_label_carriers(
+        [str(path)], choices, selected_recordings=["recording.fif"]
+    )
+    assert plan["label_value_counts"] == {"drop": 1, "z": 2, "a": 1}
+    assert errors == {
+        str(path): "Timestamp label row 2 is outside the stored EEG range."
+    }
+    assert all(handle.closed for handle in opened)
+    assert cache.diagnostics()["file_read_count"] + len(opened) == 1
+
+
+def test_label_timing_stops_at_the_first_retained_failure(tmp_path):
+    path = tmp_path / "labels.csv"
+    huge = "9" * 400
+    path.write_text(f"onset,duration,labels\n0,-1,z\n1,{huge},a\n", encoding="utf-8")
+    review = data_interpretation_label_carriers.review_label_carriers
+    decision = {"role": "artifact", "keep_event": True, "use_as_class": False}
+    choices = {path.name: {"value_decisions": {"z": decision}}}
+    _, _, errors = review([str(path)], choices, selected_recordings=["recording.fif"])
+    assert errors == {
+        str(path): "Timestamp label row 1 is outside the stored EEG range."
+    }
+    decision["keep_event"] = False
+    with pytest.raises(OverflowError, match="int too large"):
+        review([str(path)], choices, selected_recordings=["recording.fif"])
