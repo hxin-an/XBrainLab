@@ -152,12 +152,14 @@ def _access_violation(module: str, node: ast.AST) -> str | None:
     """Check direct use of stable APIs. Runtime tests cover returned data and lifecycle."""
     call = _name(node.func) if isinstance(node, ast.Call) else ""
     field = node.attr if isinstance(node, ast.Attribute) else ""
+    receiver = _name(node.value) if isinstance(node, ast.Attribute) else ""
     if (
         isinstance(node, ast.Call)
         and call in {"getattr", "setattr", "delattr", "hasattr"}
         and len(node.args) >= 2
     ):
         field = _literal(node.args[1])
+        receiver = _name(node.args[0])
     if module != RUNTIME:
         if call == "ApplicationService":
             return "construct the shared service through its runtime owner"
@@ -184,28 +186,34 @@ def _access_violation(module: str, node: ast.AST) -> str | None:
         ):
             return "queries and results must publish detached data"
     if (
-        _under(module, "XBrainLab.ui", "XBrainLab.llm")
-        and (
-            isinstance(node, ast.Attribute)
-            and _name(node.value) == "study"
-            and field in STUDY_STATE
+        _under(
+            module,
+            "XBrainLab.ui",
+            "XBrainLab.llm",
+            "XBrainLab.session",
+            "XBrainLab.scripting",
         )
+        and receiver.lstrip("_") == "study"
+        and field in STUDY_STATE
         and (
             module != "XBrainLab.ui.application_capabilities"
             or field != "training_state_service"
         )
     ):
-        return f"read {field} through a command or publication"
-    if _under(module, "XBrainLab.ui") and isinstance(node, ast.Attribute):
-        receiver = _name(node.value)
-        if (receiver == "worker" and field in {"engine", "generation_thread"}) or (
-            receiver == "agent_controller" and field == "worker"
-        ):
-            return "use the Assistant runtime snapshot"
+        return f"access {field} through a command or publication"
+    if (
+        isinstance(node, ast.Attribute)
+        and _under(module, "XBrainLab.ui")
+        and (
+            (receiver == "worker" and field in {"engine", "generation_thread"})
+            or (receiver == "agent_controller" and field == "worker")
+        )
+    ):
+        return "use the Assistant runtime snapshot"
     if _bypasses_application_port(module, field or call):
         return "use the injected application port"
     if _under(module, "XBrainLab.ui.panels", "XBrainLab.ui.dialogs"):
-        if isinstance(node, ast.Attribute) and _name(node.value) in {
+        if receiver in {
             "controller",
             "training_controller",
             "dataset_controller",
@@ -216,7 +224,7 @@ def _access_violation(module: str, node: ast.AST) -> str | None:
         if (
             isinstance(node, ast.Attribute)
             and field == "execute"
-            and _name(node.value).strip("_")
+            and receiver.strip("_")
             in {"service", "application_service", "backend_facade"}
         ):
             return "use the injected application port"

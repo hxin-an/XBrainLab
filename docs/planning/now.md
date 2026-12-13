@@ -30,15 +30,15 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 | 階段 | 施工內容 | 未決數 | 方案與證據 | 測試與觀察 | 作者 | 非作者覆核 |
 | --- | --- | ---: | --- | --- | --- | --- |
 | 0 | 整理 Harness、Skills、Workflow，消除造成保守施工的規則衝突 | 0 | scripts/dev/audit_agent_guidance.py:312 以單一順序表取代七包整體勾選，允許整段替換，分別檢查實作與測試引用 | tests/unit/scripts/test_audit_agent_guidance.py:86 重現自審截字、自引及空行誤判，修正後含 CI 選路 53 項通過。證據語意由人員覆核 | root | 通過 phase0_counterreview |
-| 1 | 重新核對我們討論過的目標架構、資料所有權與模組介面 | ? | | | | |
-| 2 | 開發腳本、CI、安裝、工具鏈重構 | ? | | | | |
-| 3 | Study、ApplicationService、Command、Query、狀態發布重構 | ? | | | | |
-| 4 | Import、BIDS、Metadata、Labels、Recipe 重構 | ? | | | | |
-| 5 | Preprocess、Epoch、Dataset、Data Split 重構 | ? | | | | |
-| 6 | Training、Model、結果保存重構 | ? | | | | |
-| 7 | Evaluation、Saliency、Visualization 重構 | ? | | | | |
-| 8 | Assistant、RAG、Tool Call、Python Script 重構 | ? | | | | |
-| 9 | UI 共用元件、資源管理、非同步及生命週期重構 | ? | | | | |
+| 1 | 重新核對我們討論過的目標架構、資料所有權與模組介面 | 0 | docs/architecture/README.md:20 區分共用提交、版本發布與進度通知，保留領域純函式，列出逆向依賴及關閉耦合 | tests/unit/test_architecture_compliance.py:102 Session、動態讀寫三例先失敗，修正後連同現有產品掃描 31 項通過 | root | 通過 phase1_boundaries |
+| 2 | 開發腳本、CI、安裝、工具鏈重構 | ? | 重查 Windows 腳本基線 45 個環境錯誤與 2 個失敗，核對桌面走讀與依賴 | | | |
+| 3 | Study、ApplicationService、Command、Query、狀態發布重構 | ? | 補驗前端直接調用 Study 寫入方法，查快取鎖、同步訓練、異動後 BIDS 投影與發布一致性 | | | |
+| 4 | Import、BIDS、Metadata、Labels、Recipe 重構 | ? | 查 recipe 略過標籤分支及精靈草稿轉換 | | | |
+| 5 | Preprocess、Epoch、Dataset、Data Split 重構 | ? | 核對取消進入工作執行緒與 epoch 資源阻擋 | | | |
+| 6 | Training、Model、結果保存重構 | ? | 核對啟動時重新授權、結果重開與工作實際退出 | | | |
+| 7 | Evaluation、Saliency、Visualization 重構 | ? | 比較 Session 與面板建構結果身分及主結果回退 | | | |
+| 8 | Assistant、RAG、Tool Call、Python Script 重構 | ? | 查本機固定模式傳遞、Script 投影與資料表正規化 | | | |
+| 9 | UI 共用元件、資源管理、非同步及生命週期重構 | ? | 移除 MainWindow._assistant_owned_subprocess_count 對 worker.engine 的穿透讀取並驗證動態存取，查暫時進度、工作與視窗釋放 | | | |
 | 10 | 跨模組整合、全域重複設計審查、最終驗證 | ? | | | | |
 
 ## 跨階段驗收範圍

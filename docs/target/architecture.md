@@ -1,41 +1,46 @@
 # XBrainLab 目標架構
 
-最後更新：`2026-12-07`
+最後更新：`2026-12-13`
 
 這頁描述目標態，不代表目前已完成。現況請看 [目前架構](../architecture/README.md)。
 
-## 目標
-
-XBrainLab 的目標不是「PyQt app 旁邊加一個聊天視窗」，而是：
+## 邊界與回傳方向
 
 ```text
-human UI、assistant、scripts
-  都操作同一套 EEG workflow backend
+PyQt panels / English Assistant tools / Python Session
+    │ commands, queries, confirmation
+    ▼
+ApplicationService ── admission, execution, commit ──► domain operations
+    │                           │                          │
+    │                           ▼                          │
+    │                   Study (per analysis) ◄── validated results
+    │                     DataManager / TrainingManager
+    ├── CommandResult ──► initiating client
+    └── ApplicationViewPublication ──► Qt observers
 ```
 
-## 目標圖
+箭頭表示資料與責任交接。各層可直接傳遞已驗證資料，不要求每條箭頭都有新類別或可變副本。
+每個研究有獨立狀態，操作同一研究的入口共用服務。Study 聚合資料與生命週期，
+應用服務決定何時可以提交。領域規則應可在沒有視窗、模型推論或全域 Study 的情況下驗證。
 
-```text
-PyQt UI panels
-Assistant tools
-Headless scripts
-  |
-  v
-ApplicationService / Command API
-  |
-  v
-Focused command services
-  |
-  v
-Study / DataManager / TrainingManager
-  |
-  +-- load_data / dataset / preprocessor
-  +-- splitting / model_base / training
-  +-- evaluation / saliency / visualization
+| 責任 | 應持有的資料與介面 | 不應重做的決定 |
+| --- | --- | --- |
+| 桌面、Assistant、Python | 控制項草稿、對話、參數轉換，透過命令與查詢取得結果 | 直接寫入研究、依顯示文字判斷成功或自訂允許條件 |
+| 應用服務 | 每個 Study 的准入、確認、取消與提交順序，區分呼叫結果和帶版本的發布 | 解讀 EEG、重算切分、用第二份狀態判斷能力 |
+| 匯入與 DataManager | 先準備 recording 與已確認對應，再接收有效資料、前處理結果、epochs 與切分 | 把未確認草稿當現況，重複推斷已確認的事件語意 |
+| 前處理與切分 | 針對指定資料與設定執行轉換或分配，交回可提交結果 | 保存畫面狀態或自行發布另一份研究 |
+| TrainingManager 與訓練模組 | 設定、訓練工作、各折結果、停止與終止狀態 | 讓進度訊息取代已提交的訓練結果 |
+| Evaluation、Saliency、Visualization | 依所選結果身分讀取記錄、計算和呈現，分清運算資料與圖形資源 | 把目前選單當成非同步結果的身分 |
+| Script | 從已提交的資料產生 Python，編輯稿獨立；執行後經應用服務驗證替換 | 從控件猜設定、繞過確認直接交換研究 |
 
-ApplicationViewPublication -> Qt panels
-CommandResult -> UI / Assistant / Session
-```
+### 共享與釋放
+
+- 命令回覆回答這次操作的結果。畫面取得同一版本的狀態與允許操作，舊的發布不能覆蓋新的畫面。
+  進度通知只供即時顯示，終止通知須與可讀取結果的版本一致。
+- 長任務可在鎖外準備，提交時核對來源、版本與取消狀態。失效、拒絕與取消需可區分。
+  資源由建立它的工作、服務或視窗釋放。跨層只傳需要的資料、身分或受限讀取介面。
+- 每個規則應只有一個判斷位置。需要座標轉換、檔案驗證、跨執行緒交付或釋放時保留專責介面。
+  單純轉送參數且無額外契約的內部包裝應移除。
 
 ## 核心 contract
 

@@ -17,6 +17,19 @@ Study 的資料屬性供各模組讀取。更新 recording、epoch 或訓練設�
 
 Evaluation 的模型摘要在命令鎖下取得選定的 plan／run，於鎖外建模。重新核對訓練與模型身分後才發布最新目錄及摘要，因此檢視模型期間仍可停止訓練。
 
+## 資料持有與介面例外
+
+- `Study` 建立兩個 manager 與資料、前處理、訓練和視覺化的狀態服務。服務快取歸同一個 Study，
+  由 `application/runtime.py` 負責取得、建立和關閉時解除綁定。Session 的 `study` 可交給桌面，
+  Session 本身的操作經由應用服務執行。
+- `get_view_publication()` 供 UI 讀取已提交狀態和能力。`QueryStateCommandService` 從同版發布
+  產生狀態與摘要。訓練進度另由 `_StudyTrainingTransientUiPort` 訂閱，不能據以判定工作已釋放。
+- 領域模組仍有對應用層的具體依賴。資料與前處理提交前使用 `application/owned_work.py`
+  核對取消，視覺化讀取 `SaliencyRenderData`。Script 投影讀已確認的記錄及設定，重用資料表的
+  正規化方法。這些路徑分別涉及寫入時機、唯讀資料和格式轉換。
+- 桌面關閉時仍有一個跨層讀取。`MainWindow._assistant_owned_subprocess_count` 缺少程序快照時
+  會查詢 Assistant 的 worker 和 RAG 生命週期。這是目前的耦合點。
+
 ## 實作位置
 
 | 位置 | 負責的事 |

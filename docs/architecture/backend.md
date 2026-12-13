@@ -96,7 +96,7 @@ view. The service checks ongoing work and holds the read boundary while projecti
 service checks the publication generation before applying its results to the desktop.
 
 The import preflight estimates signal data, label carriers and sidecars in
-`application/import_resource_estimation.py`. The resource guard compares the estimate against
+`load_data/import_resource_estimation.py`. The resource guard compares the estimate against
 available memory and the confirmation policy. Header inspection and later admission of the
 actual source bytes protect different points in the import.
 

@@ -43,7 +43,14 @@ from tests.architecture_compliance import _check_file, check_architecture
             "class Session:\n    from PyQt6.QtCore import QObject",
             "headless code",
         ),
-        ("ui/panels/new.py", "state = self.study.epoch_data", "read epoch_data"),
+        ("ui/panels/new.py", "state = self.study.epoch_data", "access epoch_data"),
+        ("session.py", "return_data = self._study.datasets", "access datasets"),
+        (
+            "llm/tools/new.py",
+            'raw = getattr(study, "loaded_data_list")',
+            "access loaded_data_list",
+        ),
+        ("ui/dialogs/new.py", 'setattr(self.study, "trainer", None)', "access trainer"),
         ("llm/tools/new.py", "labels = load_label_file(path)", "admitted reader"),
         (
             "ui/panels/new.py",
