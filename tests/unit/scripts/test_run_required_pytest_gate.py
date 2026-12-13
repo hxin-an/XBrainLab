@@ -229,14 +229,19 @@ def test_early_process_exit_cannot_forge_completion_attestation(
         ("platform_contract", False, 0),
     ],
 )
+@pytest.mark.parametrize("skip_in_setup", [False, True])
 def test_required_gate_checks_real_pytest_skips(
-    child_test_project, marker, allow_optional, exit_code
+    child_test_project, marker, allow_optional, exit_code, skip_in_setup
 ) -> None:
     test_file = child_test_project / "test_skip.py"
     decorator = f"@pytest.mark.{marker}\n" if marker else ""
+    if skip_in_setup:
+        decorator += "@pytest.mark.skip(reason='fixture absent')\n"
+        body = "pytest.fail('setup did not skip')"
+    else:
+        body = "pytest.skip('fixture absent')"
     test_file.write_text(
-        f"import pytest\n\n{decorator}"
-        "def test_missing():\n    pytest.skip('fixture absent')\n",
+        f"import pytest\n\n{decorator}def test_missing():\n    {body}\n",
         encoding="utf-8",
     )
     result_path = child_test_project / "result.json"
