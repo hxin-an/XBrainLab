@@ -180,7 +180,6 @@ class _PreviewResourceAdmission:
     scan_preflight_scope: ScanPreflightScope | None = None
     confirmation_receipt_reused: bool = False
     admission_cache_reused: bool = False
-    reusable_content_identities: dict[str, dict[str, Any]] | None = None
 
     @property
     def known_label_carriers(self) -> list[str] | None:
@@ -585,7 +584,13 @@ class DataInterpretationCommandService:
             bids_events_json_reader=admission.bids_events_json_reader,
             resource_reader=admission.resource_reader,
             resource_scope=admission.resource_scope,
-            admitted_content_identities=admission.reusable_content_identities,
+            admitted_content_identities=(
+                self._latest_admitted_content_identities(
+                    admission, expected_scan_id=scan.scan_id
+                )
+                if admission.admission_cache_reused
+                else None
+            ),
         )
         if recipe is None:
             self._remember_safe_apply_resource_admission(candidate, admission)
@@ -1006,9 +1011,8 @@ class DataInterpretationCommandService:
         """Return one current preflight without trusting stale UI confirmation."""
         resource_paths = self._candidate_resource_paths(candidate)
         owned_work_checkpoint("Binding reviewed import resource scope")
-        fingerprint = fingerprint_resource_scope(
-            self._resource_scope_entries(resource_paths)
-        )
+        # Bind the source metadata before estimating, even for a cached admission.
+        entries = self._resource_scope_entries(resource_paths)
         preflight = self._reusable_safe_apply_resource_preflight(
             candidate=candidate,
             resource_paths=resource_paths,
@@ -1023,11 +1027,15 @@ class DataInterpretationCommandService:
             token=command.resource_preflight_token,
             reuse_pending=not command.resource_preflight_token,
             candidate_id=candidate.candidate_id,
-            fingerprints={
-                "scope_fingerprint": fingerprint,
-                "configuration_fingerprint": "",
-                "preflight_fingerprint": fingerprint_resource_preflight(preflight),
-            },
+            fingerprints=(
+                {
+                    "scope_fingerprint": fingerprint_resource_scope(entries),
+                    "configuration_fingerprint": "",
+                    "preflight_fingerprint": fingerprint_resource_preflight(preflight),
+                }
+                if preflight.requires_confirmation
+                else None
+            ),
         )
         return preflight, reused
 
@@ -1084,7 +1092,7 @@ class DataInterpretationCommandService:
         """Check both the reader scope and the actual preflight on insert and reuse."""
         if cls._normalized_resource_path_set(admission.resource_scope.paths) != paths:
             return False
-        rows = admission.preflight.to_diagnostics().get("files")
+        rows = admission.preflight.diagnostics.get("files")
         if not isinstance(rows, list):
             return not paths
         return (
@@ -1292,17 +1300,12 @@ class DataInterpretationCommandService:
         total = diagnostics.get("total_memory_bytes")
         if isinstance(total, int) and not isinstance(total, bool):
             diagnostics["used_memory_bytes"] = max(total - available, 0)
-        reusable_content_identities = self._latest_admitted_content_identities(
-            cached,
-            expected_scan_id=cache_key[1],
-        )
         return replace(
             cached,
             preflight=replace(cached.preflight, diagnostics=diagnostics),
             bids_events_json_reader=command_bids_reader,
             resource_scope=scope,
             admission_cache_reused=True,
-            reusable_content_identities=reusable_content_identities,
         )
 
     def _latest_admitted_content_identities(

@@ -86,11 +86,13 @@ class AdmittedResourceReader:
             or CanonicalPathIdentityScope.from_admitted_paths(canonical_paths)
         )
         expected = set(canonical_paths)
-        admitted_bytes = _preflight_file_bytes(
-            preflight,
-            expected,
-            path_identity_scope=retained_scope,
+        files = preflight.to_diagnostics().get("files")
+        rows = (
+            [row for row in files if isinstance(row, dict)]
+            if isinstance(files, list)
+            else []
         )
+        admitted_bytes = _preflight_file_bytes(rows, expected, retained_scope)
         missing = sorted(expected - admitted_bytes.keys())
         if missing:
             raise _resource_error(
@@ -116,14 +118,10 @@ class AdmittedResourceReader:
                     purpose="resource admission",
                 )
             admitted[key] = identity
-        preflight_dependencies = _preflight_dependencies(
-            preflight,
-            set(admitted),
-            path_identity_scope=retained_scope,
-        )
+        preflight_dependencies = _preflight_dependencies(rows, expected, retained_scope)
         explicit_dependencies = _explicit_dependencies(
             dependent_files,
-            admitted=set(admitted),
+            admitted=expected,
             path_identity_scope=retained_scope,
         )
         return cls(
@@ -133,9 +131,7 @@ class AdmittedResourceReader:
                 explicit_dependencies,
             ),
             recording_bounds=_preflight_recording_bounds(
-                preflight,
-                admitted=set(admitted),
-                path_identity_scope=retained_scope,
+                rows, expected, retained_scope
             ),
             canonical_path_aliases=_canonical_aliases(
                 requested_paths,
@@ -302,18 +298,12 @@ class AdmittedResourceReader:
 
 
 def _preflight_file_bytes(
-    preflight: ResourcePreflightResult,
+    rows: list[dict[str, Any]],
     expected: set[str],
-    *,
     path_identity_scope: CanonicalPathIdentityScope,
 ) -> dict[str, int]:
     admitted: dict[str, int] = {}
-    rows = preflight.to_diagnostics().get("files")
-    if not isinstance(rows, list):
-        return admitted
     for row in rows:
-        if not isinstance(row, dict):
-            continue
         raw_path = str(row.get("path") or "").strip()
         file_bytes = row.get("file_bytes")
         if not raw_path or not isinstance(file_bytes, int) or file_bytes < 0:
@@ -325,18 +315,12 @@ def _preflight_file_bytes(
 
 
 def _preflight_dependencies(
-    preflight: ResourcePreflightResult,
+    rows: list[dict[str, Any]],
     admitted: set[str],
-    *,
     path_identity_scope: CanonicalPathIdentityScope,
-) -> dict[str, tuple[str, ...]]:
+) -> dict[str, list[str]]:
     dependencies: dict[str, list[str]] = {}
-    rows = preflight.to_diagnostics().get("files")
-    if not isinstance(rows, list):
-        return {}
     for row in rows:
-        if not isinstance(row, dict):
-            continue
         owner_text = str(row.get("path") or "").strip()
         dependency_text = str(row.get("associated_data_file") or "").strip()
         if not owner_text or not dependency_text:
@@ -346,21 +330,17 @@ def _preflight_dependencies(
         if owner not in admitted or dependency not in admitted:
             continue
         dependencies.setdefault(owner, []).append(dependency)
-    return {owner: tuple(dict.fromkeys(paths)) for owner, paths in dependencies.items()}
+    return dependencies
 
 
 def _preflight_recording_bounds(
-    preflight: ResourcePreflightResult,
-    *,
+    rows: list[dict[str, Any]],
     admitted: set[str],
     path_identity_scope: CanonicalPathIdentityScope,
 ) -> dict[str, AdmittedRecordingBounds]:
     bounds: dict[str, AdmittedRecordingBounds] = {}
-    rows = preflight.to_diagnostics().get("files")
-    if not isinstance(rows, list):
-        return bounds
     for row in rows:
-        if not isinstance(row, dict) or row.get("size_bound_known", True) is not True:
+        if row.get("size_bound_known", True) is not True:
             continue
         raw_path = str(row.get("path") or "").strip()
         sample_count = row.get("time_samples")
@@ -441,11 +421,8 @@ def _merge_dependencies(
     merged: dict[str, list[str]] = {}
     for dependency_map in dependency_maps:
         for owner, dependencies in dependency_map.items():
-            owner_dependencies = merged.setdefault(owner, [])
-            for dependency in dependencies:
-                if dependency not in owner_dependencies:
-                    owner_dependencies.append(dependency)
-    return {owner: tuple(dependencies) for owner, dependencies in merged.items()}
+            merged.setdefault(owner, []).extend(dependencies)
+    return {owner: tuple(dict.fromkeys(paths)) for owner, paths in merged.items()}
 
 
 def _current_identity(path: Path) -> FileObservation:
@@ -572,18 +549,20 @@ def _changed_error(
     purpose: str,
     admitted: FileObservation | None = None,
 ) -> PreconditionError:
+    observed_identity = observed.to_diagnostics()
     details: dict[str, Any] = {
         "admitted_bytes": admitted_bytes,
         "observed_bytes": observed.file_bytes,
-        "observed_identity": observed.to_diagnostics(),
+        "observed_identity": observed_identity,
         "purpose": purpose,
     }
     if admitted is not None:
-        details["admitted_identity"] = admitted.to_diagnostics()
+        admitted_identity = admitted.to_diagnostics()
+        details["admitted_identity"] = admitted_identity
         details["changed_fields"] = [
-            field_name
-            for field_name, admitted_value in admitted.to_diagnostics().items()
-            if observed.to_diagnostics()[field_name] != admitted_value
+            name
+            for name, value in admitted_identity.items()
+            if observed_identity[name] != value
         ]
     return _resource_error(
         code="interpretation_resource_changed_after_admission",
