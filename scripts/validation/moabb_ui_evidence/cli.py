@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -17,14 +16,13 @@ from scripts.validation.moabb_user_journeys.registry import (
     load_registry,
 )
 from scripts.validation.moabb_user_journeys.storage import (
+    RUN_ID_PATTERN,
     default_plan_path,
     load_validated_plan,
     validate_plan_cache,
 )
 
 from .contract import MANIFEST_NAME, require_build_output_path
-
-RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def build_parser() -> argparse.ArgumentParser:

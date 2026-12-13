@@ -84,203 +84,111 @@ def resolve_public_fixture_dir(
     return PUBLIC_DIR
 
 
-def _sha256(*segments: str) -> str:
-    return "".join(segments)
-
-
 MNE_BIDS_TINY_FILES: tuple[tuple[str, str, int], ...] = (
     (
         "README",
-        _sha256(
-            "2424885a2575d03a",  # pragma: allowlist secret
-            "8a4733db5a8c9800",  # pragma: allowlist secret
-            "b3ab2aa956d41cd5",  # pragma: allowlist secret
-            "78a84ad79599b586",  # pragma: allowlist secret
-        ),
+        "2424885a2575d03a8a4733db5a8c9800b3ab2aa956d41cd578a84ad79599b586",  # pragma: allowlist secret
         693,
     ),
     (
         "dataset_description.json",
-        _sha256(
-            "39ebf1b7a89a6e19",  # pragma: allowlist secret
-            "280dfdd7767207df",  # pragma: allowlist secret
-            "a5c962c709efe578",  # pragma: allowlist secret
-            "ba7c5d9ce3e8b041",  # pragma: allowlist secret
-        ),
+        "39ebf1b7a89a6e19280dfdd7767207dfa5c962c709efe578ba7c5d9ce3e8b041",  # pragma: allowlist secret
         190,
     ),
     (
         "participants.json",
-        _sha256(
-            "85d31cc698fd8f6c",  # pragma: allowlist secret
-            "d98522746c71fbbd",  # pragma: allowlist secret
-            "7e36ca42393607bf",  # pragma: allowlist secret
-            "cafcaff7f4edc2fd",  # pragma: allowlist secret
-        ),
+        "85d31cc698fd8f6cd98522746c71fbbd7e36ca42393607bfcafcaff7f4edc2fd",  # pragma: allowlist secret
         771,
     ),
     (
         "participants.tsv",
-        _sha256(
-            "854ecc7216ba7648",  # pragma: allowlist secret
-            "348bd5f0d8ae51a6",  # pragma: allowlist secret
-            "df16ccbb8167d233",  # pragma: allowlist secret
-            "33def6abb2d88fda",  # pragma: allowlist secret
-        ),
+        "854ecc7216ba7648348bd5f0d8ae51a6df16ccbb8167d23333def6abb2d88fda",  # pragma: allowlist secret
         67,
     ),
     (
         "sub-01/ses-eeg/eeg/sub-01_ses-eeg_coordsystem.json",
-        _sha256(
-            "e0e01df82e280710",  # pragma: allowlist secret
-            "3fd547af9ccae636",  # pragma: allowlist secret
-            "5b79f9f91e533b4c",  # pragma: allowlist secret
-            "7f5c9490b848b0c8",  # pragma: allowlist secret
-        ),
+        "e0e01df82e2807103fd547af9ccae6365b79f9f91e533b4c7f5c9490b848b0c8",  # pragma: allowlist secret
         1040,
     ),
     (
         "sub-01/ses-eeg/eeg/sub-01_ses-eeg_electrodes.tsv",
-        _sha256(
-            "50f00c3adb3b9d04",  # pragma: allowlist secret
-            "10ceddff84d51ed4",  # pragma: allowlist secret
-            "0fe90aa89f1204bf",  # pragma: allowlist secret
-            "0e41415d78083d3e",  # pragma: allowlist secret
-        ),
+        "50f00c3adb3b9d0410ceddff84d51ed40fe90aa89f1204bf0e41415d78083d3e",  # pragma: allowlist secret
         4443,
     ),
     (
         "sub-01/ses-eeg/eeg/sub-01_ses-eeg_space-CapTrak_coordsystem.json",
-        _sha256(
-            "e0e01df82e280710",  # pragma: allowlist secret
-            "3fd547af9ccae636",  # pragma: allowlist secret
-            "5b79f9f91e533b4c",  # pragma: allowlist secret
-            "7f5c9490b848b0c8",  # pragma: allowlist secret
-        ),
+        "e0e01df82e2807103fd547af9ccae6365b79f9f91e533b4c7f5c9490b848b0c8",  # pragma: allowlist secret
         1040,
     ),
     (
         "sub-01/ses-eeg/eeg/sub-01_ses-eeg_space-CapTrak_electrodes.tsv",
-        _sha256(
-            "0172199f9543eb2e",  # pragma: allowlist secret
-            "7f3951518943d94b",  # pragma: allowlist secret
-            "15d85c3b842b0677",  # pragma: allowlist secret
-            "2a6b4e7130d71949",  # pragma: allowlist secret
-        ),
+        "0172199f9543eb2e7f3951518943d94b15d85c3b842b06772a6b4e7130d71949",  # pragma: allowlist secret
         4553,
     ),
     (
         "sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest_channels.tsv",
-        _sha256(
-            "df8883c71cb70865",  # pragma: allowlist secret
-            "73c90d2e0945c761",  # pragma: allowlist secret
-            "a3fd09b3b24f11d3",  # pragma: allowlist secret
-            "cef62f84df6e89c5",  # pragma: allowlist secret
-        ),
+        "df8883c71cb7086573c90d2e0945c761a3fd09b3b24f11d3cef62f84df6e89c5",  # pragma: allowlist secret
         5447,
     ),
     (
         "sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest_eeg.eeg",
-        _sha256(
-            "7dd6d01424bcd836",  # pragma: allowlist secret
-            "7a0c48b13253389f",  # pragma: allowlist secret
-            "3b5fb508755c56b3",  # pragma: allowlist secret
-            "214c90f3fe1e8212",  # pragma: allowlist secret
-        ),
+        "7dd6d01424bcd8367a0c48b13253389f3b5fb508755c56b3214c90f3fe1e8212",  # pragma: allowlist secret
         1380000,
     ),
     (
         "sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest_eeg.json",
-        _sha256(
-            "afe7def2643befa1",  # pragma: allowlist secret
-            "49800d927e18a6e6",  # pragma: allowlist secret
-            "7ff824f448fd44bf",  # pragma: allowlist secret
-            "42c84b582c124cd5",  # pragma: allowlist secret
-        ),
+        "afe7def2643befa149800d927e18a6e67ff824f448fd44bf42c84b582c124cd5",  # pragma: allowlist secret
         503,
     ),
     (
         "sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest_eeg.vhdr",
-        _sha256(
-            "3ff0577005cd9e49",  # pragma: allowlist secret
-            "e672d48a256d365b",  # pragma: allowlist secret
-            "4f7cbe1e96fea2a2",  # pragma: allowlist secret
-            "6334645ef9b468af",  # pragma: allowlist secret
-        ),
+        "3ff0577005cd9e49e672d48a256d365b4f7cbe1e96fea2a26334645ef9b468af",  # pragma: allowlist secret
         11078,
     ),
     (
         "sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest_eeg.vmrk",
-        _sha256(
-            "df211bf40a9578b2",  # pragma: allowlist secret
-            "4951869f2610cd79",  # pragma: allowlist secret
-            "79d68bbb9fa2594a",  # pragma: allowlist secret
-            "d10b94f60048287e",  # pragma: allowlist secret
-        ),
+        "df211bf40a9578b24951869f2610cd7979d68bbb9fa2594ad10b94f60048287e",  # pragma: allowlist secret
         529,
     ),
     (
         "sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest_events.json",
-        _sha256(
-            "8bf8e6cdeb9eaa40",  # pragma: allowlist secret
-            "b57bba4066fa8bc2",  # pragma: allowlist secret
-            "30da76217cdeda0c",  # pragma: allowlist secret
-            "19efc31de11b9cb0",  # pragma: allowlist secret
-        ),
+        "8bf8e6cdeb9eaa40b57bba4066fa8bc230da76217cdeda0c19efc31de11b9cb0",  # pragma: allowlist secret
         476,
     ),
     (
         "sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest_events.tsv",
-        _sha256(
-            "7f20d56032752bef",  # pragma: allowlist secret
-            "41d8efcf3506f105",  # pragma: allowlist secret
-            "d747bc34556f3d8b",  # pragma: allowlist secret
-            "325df80b2aaba7c5",  # pragma: allowlist secret
-        ),
+        "7f20d56032752bef41d8efcf3506f105d747bc34556f3d8b325df80b2aaba7c5",  # pragma: allowlist secret
         100,
     ),
     (
         "sub-01/ses-eeg/sub-01_ses-eeg_scans.tsv",
-        _sha256(
-            "1ec0eb51f143b243",  # pragma: allowlist secret
-            "afdecd1980060415",  # pragma: allowlist secret
-            "fb3fd4b34cfaef50",  # pragma: allowlist secret
-            "f843bd813c6c8728",  # pragma: allowlist secret
-        ),
+        "1ec0eb51f143b243afdecd1980060415fb3fd4b34cfaef50f843bd813c6c8728",  # pragma: allowlist secret
         87,
     ),
     (
         "sub-01/sub-01_sessions.json",
-        _sha256(
-            "92b0f5178442768d",  # pragma: allowlist secret
-            "cb5b67e4eb14c64d",  # pragma: allowlist secret
-            "627e534cec534ce6",  # pragma: allowlist secret
-            "a4157ae46e100e04",  # pragma: allowlist secret
-        ),
+        "92b0f5178442768dcb5b67e4eb14c64d627e534cec534ce6a4157ae46e100e04",  # pragma: allowlist secret
         261,
     ),
     (
         "sub-01/sub-01_sessions.tsv",
-        _sha256(
-            "ca47aa9a0a90bf95",  # pragma: allowlist secret
-            "05a6d380c76968d7",  # pragma: allowlist secret
-            "7503c1baed42df61",  # pragma: allowlist secret
-            "944f754b62c8afd1",  # pragma: allowlist secret
-        ),
+        "ca47aa9a0a90bf9505a6d380c76968d77503c1baed42df61944f754b62c8afd1",  # pragma: allowlist secret
         86,
     ),
 )
 
 
-def _mne_bids_tiny_downloads() -> list[FixtureFile]:
+def _bids_downloads(
+    dataset: str, base_url: str, files: tuple[tuple[str, str, int], ...]
+) -> list[FixtureFile]:
     return [
         {
-            "filename": f"{MNE_BIDS_TINY_NAME}/{relative_path}",
-            "url": f"{MNE_BIDS_TINY_RAW_BASE_URL}/{quote(relative_path, safe='/')}",
+            "filename": f"{dataset}/{relative_path}",
+            "url": f"{base_url}/{quote(relative_path, safe='/')}",
             "sha256": sha256,
             "size_bytes": size_bytes,
         }
-        for relative_path, sha256, size_bytes in MNE_BIDS_TINY_FILES
+        for relative_path, sha256, size_bytes in files
     ]
 
 
@@ -418,18 +326,6 @@ OPENNEURO_P300_FILES: tuple[tuple[str, str, int], ...] = (
 )
 
 
-def _openneuro_p300_downloads() -> list[FixtureFile]:
-    return [
-        {
-            "filename": f"{OPENNEURO_P300_NAME}/{relative_path}",
-            "url": f"{OPENNEURO_P300_BASE_URL}/{quote(relative_path, safe='/')}",
-            "sha256": sha256,
-            "size_bytes": size_bytes,
-        }
-        for relative_path, sha256, size_bytes in OPENNEURO_P300_FILES
-    ]
-
-
 _P300_SHARED_SIDECARS: tuple[tuple[str, str, int], ...] = (
     (
         "channels.tsv",
@@ -541,15 +437,14 @@ def _openneuro_p300_multisubject_downloads() -> list[FixtureFile]:
             *_P300_SHARED_SIDECARS,
         )
         downloads.extend(
-            {
-                "filename": f"{OPENNEURO_P300_NAME}/{prefix}_{suffix}",
-                "url": (
-                    f"{OPENNEURO_P300_BASE_URL}/{quote(f'{prefix}_{suffix}', safe='/')}"
+            _bids_downloads(
+                OPENNEURO_P300_NAME,
+                OPENNEURO_P300_BASE_URL,
+                tuple(
+                    (f"{prefix}_{suffix}", digest, size)
+                    for suffix, digest, size in files
                 ),
-                "sha256": sha256,
-                "size_bytes": size_bytes,
-            }
-            for suffix, sha256, size_bytes in files
+            )
         )
     return downloads
 
@@ -668,7 +563,9 @@ FIXTURE_GROUPS: list[FixtureGroup] = [
         "description": "Pinned MNE-BIDS tiny_bids EEG root, downloaded as a real external BIDS fixture.",
         "source": "MNE-BIDS tiny_bids test data",
         "entrypoint": MNE_BIDS_TINY_ENTRYPOINT,
-        "files": _mne_bids_tiny_downloads(),
+        "files": _bids_downloads(
+            MNE_BIDS_TINY_NAME, MNE_BIDS_TINY_RAW_BASE_URL, MNE_BIDS_TINY_FILES
+        ),
     },
     {
         "name": OPENNEURO_P300_NAME,
@@ -683,7 +580,9 @@ FIXTURE_GROUPS: list[FixtureGroup] = [
             "verification instead of being accepted silently"
         ),
         "entrypoint": OPENNEURO_P300_NAME,
-        "files": _openneuro_p300_downloads(),
+        "files": _bids_downloads(
+            OPENNEURO_P300_NAME, OPENNEURO_P300_BASE_URL, OPENNEURO_P300_FILES
+        ),
     },
     {
         "name": OPENNEURO_P300_MULTISUBJECT_NAME,
@@ -787,6 +686,20 @@ P300_MULTISUBJECT_GROUP_NAMES = frozenset(
     {OPENNEURO_P300_NAME, OPENNEURO_P300_MULTISUBJECT_NAME}
 )
 
+_PROFILES = {
+    "required-ci": ("Required CI", CI_REQUIRED_GROUP_NAMES, CI_REQUIRED_MAX_BYTES),
+    "teacher-preflight": (
+        "Teacher preflight",
+        TEACHER_PREFLIGHT_GROUP_NAMES,
+        TEACHER_PREFLIGHT_MAX_BYTES,
+    ),
+    "p300-multisubject": (
+        "P300 multi-subject",
+        P300_MULTISUBJECT_GROUP_NAMES,
+        P300_MULTISUBJECT_MAX_BYTES,
+    ),
+}
+
 _ALLOWED_DOWNLOAD_HOSTS = {
     "physionet.org",
     "s3.amazonaws.com",
@@ -853,50 +766,17 @@ def fixture_groups_for_profile(profile: str) -> list[FixtureGroup]:
     """Return the pinned groups selected by a download profile."""
     if profile == "all":
         return list(FIXTURE_GROUPS)
-    if profile == "required-ci":
-        selected = [
-            group
-            for group in FIXTURE_GROUPS
-            if group["name"] in CI_REQUIRED_GROUP_NAMES
-        ]
-        selected_names = {group["name"] for group in selected}
-        missing_groups = CI_REQUIRED_GROUP_NAMES - selected_names
-        if missing_groups:
-            raise RuntimeError(
-                "Required CI fixture groups are not defined: "
-                + ", ".join(sorted(missing_groups))
-            )
-        validate_fixture_profile_manifest(profile, selected)
-        return selected
-    if profile == "teacher-preflight":
-        selected = [
-            group
-            for group in FIXTURE_GROUPS
-            if group["name"] in TEACHER_PREFLIGHT_GROUP_NAMES
-        ]
-        selected_names = {group["name"] for group in selected}
-        missing_groups = TEACHER_PREFLIGHT_GROUP_NAMES - selected_names
-        if missing_groups:
-            raise RuntimeError(
-                "Teacher preflight fixture groups are not defined: "
-                + ", ".join(sorted(missing_groups))
-            )
-        return selected
-    if profile == "p300-multisubject":
-        selected = [
-            group
-            for group in FIXTURE_GROUPS
-            if group["name"] in P300_MULTISUBJECT_GROUP_NAMES
-        ]
-        selected_names = {group["name"] for group in selected}
-        missing_groups = P300_MULTISUBJECT_GROUP_NAMES - selected_names
-        if missing_groups:
-            raise RuntimeError(
-                "P300 multi-subject fixture groups are not defined: "
-                + ", ".join(sorted(missing_groups))
-            )
-        return selected
-    raise ValueError(f"Unknown fixture profile: {profile}")
+    if profile not in _PROFILES:
+        raise ValueError(f"Unknown fixture profile: {profile}")
+    title, required, _ = _PROFILES[profile]
+    selected = [group for group in FIXTURE_GROUPS if group["name"] in required]
+    missing = required - {group["name"] for group in selected}
+    if missing:
+        raise RuntimeError(
+            f"{title} fixture groups are not defined: " + ", ".join(sorted(missing))
+        )
+    validate_fixture_profile_manifest(profile, selected)
+    return selected
 
 
 def fixture_profile_size_bytes(groups: list[FixtureGroup]) -> int:
@@ -1031,7 +911,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--profile",
-        choices=("all", "required-ci", "teacher-preflight", "p300-multisubject"),
+        choices=("all", *_PROFILES),
         default=DEFAULT_FIXTURE_PROFILE,
         help=(
             "Select all fixtures, the compact required CI profile, or the "
@@ -1056,27 +936,13 @@ def main() -> int:
     public_dir = resolve_public_fixture_dir(explicit=args.output_dir)
     groups = fixture_groups_for_profile(args.profile)
     profile_size_bytes = fixture_profile_size_bytes(groups)
-    if args.profile == "required-ci" and profile_size_bytes > CI_REQUIRED_MAX_BYTES:
-        raise ValueError(
-            "Required CI fixture profile exceeds its download boundary: "
-            f"{profile_size_bytes} > {CI_REQUIRED_MAX_BYTES} bytes"
-        )
-    if (
-        args.profile == "teacher-preflight"
-        and profile_size_bytes > TEACHER_PREFLIGHT_MAX_BYTES
-    ):
-        raise ValueError(
-            "Teacher preflight fixture profile exceeds its download boundary: "
-            f"{profile_size_bytes} > {TEACHER_PREFLIGHT_MAX_BYTES} bytes"
-        )
-    if (
-        args.profile == "p300-multisubject"
-        and profile_size_bytes > P300_MULTISUBJECT_MAX_BYTES
-    ):
-        raise ValueError(
-            "P300 multi-subject fixture profile exceeds its download boundary: "
-            f"{profile_size_bytes} > {P300_MULTISUBJECT_MAX_BYTES} bytes"
-        )
+    if args.profile != "all":
+        title, _, limit = _PROFILES[args.profile]
+        if profile_size_bytes > limit:
+            raise ValueError(
+                f"{title} fixture profile exceeds its download boundary: "
+                f"{profile_size_bytes} > {limit} bytes"
+            )
 
     if args.list:
         for fixture_group in groups:

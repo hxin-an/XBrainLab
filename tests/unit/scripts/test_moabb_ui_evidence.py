@@ -125,8 +125,11 @@ def _dataset_record(root: Path, dataset_id: str) -> dict[str, object]:
     }
 
 
-def _manifest(root: Path) -> dict[str, object]:
-    records = [_dataset_record(root, dataset_id) for dataset_id in DATASET_IDS]
+def _records(root: Path) -> list[dict[str, object]]:
+    return [_dataset_record(root, dataset_id) for dataset_id in DATASET_IDS]
+
+
+def _manifest(records, *, dirty=False, source_at_start=None):
     return build_capture_manifest(
         run_id="capture-20260809",
         registry_sha256=hashlib.sha256(b"registry").hexdigest(),
@@ -135,15 +138,16 @@ def _manifest(root: Path) -> dict[str, object]:
         application_source={
             "commit_sha": "a" * 40,
             "source_digest": hashlib.sha256(b"source").hexdigest(),
-            "dirty": False,
+            "dirty": dirty,
         },
+        application_source_at_start=source_at_start,
         qt_platform="offscreen",
         datasets=records,
     )
 
 
 def test_complete_exact_source_capture_is_bounded_and_valid(tmp_path: Path) -> None:
-    manifest = _manifest(tmp_path)
+    manifest = _manifest(_records(tmp_path))
 
     assert manifest["artifact_type"] == ARTIFACT_TYPE
     assert manifest["status"] == "completed"
@@ -156,7 +160,7 @@ def test_complete_exact_source_capture_is_bounded_and_valid(tmp_path: Path) -> N
 
 
 def test_unverified_placeholder_can_never_qualify_site(tmp_path: Path) -> None:
-    manifest = _manifest(tmp_path)
+    manifest = _manifest(_records(tmp_path))
     saliency = manifest["datasets"][0]["stages"]["saliency"]
     saliency["status"] = "UNVERIFIED"
     saliency["placeholder"] = True
@@ -179,19 +183,11 @@ def test_unverified_placeholder_can_never_qualify_site(tmp_path: Path) -> None:
 def test_evaluation_route_flag_agrees_with_recorded_labels(
     tmp_path: Path, observed, claimed_match: bool, valid: bool
 ) -> None:
-    original = _manifest(tmp_path)
-    evaluation = original["datasets"][0]["stages"]["evaluation"]
+    records = _records(tmp_path)
+    evaluation = records[0]["stages"]["evaluation"]
     evaluation["observed_class_labels"] = observed
     evaluation["route_semantics_match"] = claimed_match
-    manifest = build_capture_manifest(
-        run_id=original["run_id"],
-        registry_sha256=original["registry"]["sha256"],
-        registry_profile=original["registry"]["profile_id"],
-        plan_id=original["plan_id"],
-        application_source=original["application_source"],
-        qt_platform="offscreen",
-        datasets=original["datasets"],
-    )
+    manifest = _manifest(records)
 
     ok, reason = validate_capture_manifest(manifest, output_dir=tmp_path)
 
@@ -204,7 +200,7 @@ def test_evaluation_route_flag_agrees_with_recorded_labels(
 
 
 def test_missing_exact_source_file_fails_closed(tmp_path: Path) -> None:
-    manifest = _manifest(tmp_path)
+    manifest = _manifest(_records(tmp_path))
     source_path = Path(manifest["datasets"][1]["exact_source"]["files"][0]["path"])
     source_path.unlink()
 
@@ -215,25 +211,13 @@ def test_missing_exact_source_file_fails_closed(tmp_path: Path) -> None:
 
 
 def test_missing_final_stage_forces_unverified_site_ceiling(tmp_path: Path) -> None:
-    records = [_dataset_record(tmp_path, dataset_id) for dataset_id in DATASET_IDS]
+    records = _records(tmp_path)
     records[2]["stages"]["saliency"] = {
         "status": "unverified",
         "reason": "ApplicationService saliency evidence is unavailable.",
     }
 
-    manifest = build_capture_manifest(
-        run_id="capture-partial",
-        registry_sha256=hashlib.sha256(b"registry").hexdigest(),
-        registry_profile="moabb-compact-user-journeys-v1",
-        plan_id="plan-123",
-        application_source={
-            "commit_sha": "a" * 40,
-            "source_digest": hashlib.sha256(b"source").hexdigest(),
-            "dirty": False,
-        },
-        qt_platform="offscreen",
-        datasets=records,
-    )
+    manifest = _manifest(records)
 
     assert manifest["status"] == "partial"
     assert manifest["site_qualification"]["eligible"] is False
@@ -299,28 +283,13 @@ def test_capture_cli_refuses_an_existing_output_directory(
 def test_source_change_during_capture_prevents_site_qualification(
     tmp_path: Path,
 ) -> None:
-    records = [_dataset_record(tmp_path, dataset_id) for dataset_id in DATASET_IDS]
+    records = _records(tmp_path)
     start = {
         "commit_sha": "a" * 40,
         "source_digest": hashlib.sha256(b"source-before").hexdigest(),
         "dirty": False,
     }
-    completed = {
-        "commit_sha": "a" * 40,
-        "source_digest": hashlib.sha256(b"source-after").hexdigest(),
-        "dirty": False,
-    }
-
-    manifest = build_capture_manifest(
-        run_id="capture-source-changed",
-        registry_sha256=hashlib.sha256(b"registry").hexdigest(),
-        registry_profile="moabb-compact-user-journeys-v1",
-        plan_id="plan-123",
-        application_source=completed,
-        application_source_at_start=start,
-        qt_platform="offscreen",
-        datasets=records,
-    )
+    manifest = _manifest(records, source_at_start=start)
 
     assert manifest["site_qualification"]["eligible"] is False
     assert manifest["site_qualification"]["reason_codes"] == [
@@ -332,25 +301,13 @@ def test_source_change_during_capture_prevents_site_qualification(
 def test_route_semantics_mismatch_keeps_real_screenshot_bounded_but_unqualified(
     tmp_path: Path,
 ) -> None:
-    records = [_dataset_record(tmp_path, dataset_id) for dataset_id in DATASET_IDS]
+    records = _records(tmp_path)
     evaluation = records[1]["stages"]["evaluation"]
     evaluation["observed_class_labels"] = ["T1", "T2"]
     evaluation["route_semantics_match"] = False
     records[1]["stages"]["saliency"]["route_semantics_match"] = False
 
-    manifest = build_capture_manifest(
-        run_id="capture-semantic-mismatch",
-        registry_sha256=hashlib.sha256(b"registry").hexdigest(),
-        registry_profile="moabb-compact-user-journeys-v1",
-        plan_id="plan-123",
-        application_source={
-            "commit_sha": "a" * 40,
-            "source_digest": hashlib.sha256(b"source").hexdigest(),
-            "dirty": False,
-        },
-        qt_platform="offscreen",
-        datasets=records,
-    )
+    manifest = _manifest(records)
 
     assert manifest["site_qualification"]["eligible"] is False
     assert manifest["site_qualification"]["reason_codes"] == [
@@ -361,22 +318,8 @@ def test_route_semantics_mismatch_keeps_real_screenshot_bounded_but_unqualified(
 
 
 def test_dirty_application_source_cannot_qualify_site(tmp_path: Path) -> None:
-    records = [_dataset_record(tmp_path, dataset_id) for dataset_id in DATASET_IDS]
-    source = {
-        "commit_sha": "a" * 40,
-        "source_digest": hashlib.sha256(b"source").hexdigest(),
-        "dirty": True,
-    }
-
-    manifest = build_capture_manifest(
-        run_id="capture-dirty-source",
-        registry_sha256=hashlib.sha256(b"registry").hexdigest(),
-        registry_profile="moabb-compact-user-journeys-v1",
-        plan_id="plan-123",
-        application_source=source,
-        qt_platform="offscreen",
-        datasets=records,
-    )
+    records = _records(tmp_path)
+    manifest = _manifest(records, dirty=True)
 
     assert manifest["site_qualification"]["eligible"] is False
     assert manifest["site_qualification"]["reason_codes"] == [
@@ -389,47 +332,12 @@ def test_dirty_application_source_cannot_qualify_site(tmp_path: Path) -> None:
 def test_real_finished_journey_keeps_service_open_until_capture(
     qapp, tmp_path_factory, monkeypatch, close_failure
 ):
-    from scripts.validation.chatpanel_training_fixture import (
-        write_training_ready_raw_fif,
-    )
     from scripts.validation.moabb_ui_evidence import capture
-    from scripts.validation.moabb_user_journeys.registry import (
-        REPO_ROOT,
-        load_registry,
-        materialize_dataset,
-    )
+    from tests.unit.scripts.moabb_inputs import synthetic_training_dataset
     from XBrainLab.backend import application
 
     tmp_path = tmp_path_factory.mktemp("ui-j")
-    source = write_training_ready_raw_fif(tmp_path / "training_raw.fif")
-    registry = load_registry()
-    dataset = materialize_dataset(
-        registry["datasets"][0],
-        data_root=REPO_ROOT / registry["resource_policy"]["data_root"],
-    )
-    dataset["id"] = "ui-j"
-    dataset["import"] = {
-        "source_path": str(source),
-        "source_hint": "file",
-        "choices": {"label_carrier": "embedded_events"},
-    }
-    workflow = dataset["workflow"]
-    workflow["preprocessing"] = [
-        {
-            "operation": "standard",
-            "low_freq": 4.0,
-            "high_freq": 40.0,
-            "method": "z-score",
-        }
-    ]
-    workflow["epoch"] = {"t_min": 0.0, "t_max": 1.5, "event_ids": ["left", "right"]}
-    workflow["split"] = {
-        "test_ratio": 0.25,
-        "val_ratio": 0.25,
-        "split_strategy": "trial",
-        "training_mode": "individual",
-    }
-    workflow["training_profiles"]["smoke"]["batch_size"] = 2
+    dataset = synthetic_training_dataset(tmp_path, "ui-j")
     service = application.ApplicationService()
     real_close = service.close
     if close_failure:

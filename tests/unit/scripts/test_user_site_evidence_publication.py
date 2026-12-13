@@ -421,6 +421,7 @@ def test_valid_exact_run_publishes_content_addressed_bounded_evidence(
     ("mutation", "match"),
     [
         ("stale_registry", "registry"),
+        ("duplicate_registry", "registry dataset inventory"),
         ("dirty_source", "dirty"),
         ("missing_saliency_trace", "saliency_query"),
         ("missing_metrics_file", "training curve"),
@@ -437,6 +438,16 @@ def test_incomplete_or_stale_run_fails_without_publishing_assets(
     capture_root = fixture["manifest_path"].parent
     if mutation == "stale_registry":
         fixture["registry_path"].write_text("{}\n", encoding="utf-8")
+    elif mutation == "duplicate_registry":
+        registry_path = fixture["registry_path"]
+        registry = json.loads(registry_path.read_text(encoding="utf-8"))
+        registry["datasets"].append(registry["datasets"][0])
+        failures = []
+        user_site._check_moabb_source(registry, failures)
+        assert any("duplicate" in failure for failure in failures)
+        registry_path.write_text(json.dumps(registry), encoding="utf-8")
+        capture["registry"]["sha256"] = _sha256(registry_path)
+        _rewrite_capture(fixture)
     elif mutation == "dirty_source":
         capture["application_source"]["dirty"] = True
         fixture["manifest_path"].write_text(json.dumps(capture), encoding="utf-8")

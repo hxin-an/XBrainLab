@@ -26,6 +26,7 @@ from scripts.dev.user_site_evidence import (
     EvidencePublicationError,
     publish_capture_manifest,
 )
+from scripts.dev.user_site_evidence.publication import registry_datasets
 from scripts.validation.capture_artifacts import publication_io_path
 
 CONFIG_PATH = ROOT / "mkdocs.user.yml"
@@ -124,18 +125,14 @@ FULL_COMMIT = re.compile(r"[0-9a-f]{40}", re.I)
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
-def _fail(message: str, failures: list[str]) -> None:
-    failures.append(message)
-
-
 def _read_yaml(path: Path, failures: list[str]) -> dict[str, Any]:
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
-        _fail(f"cannot read {path.relative_to(ROOT)}: {exc}", failures)
+        failures.append(f"cannot read {path.relative_to(ROOT)}: {exc}")
         return {}
     if not isinstance(data, dict):
-        _fail(f"{path.relative_to(ROOT)} must contain a mapping", failures)
+        failures.append(f"{path.relative_to(ROOT)} must contain a mapping")
         return {}
     return data
 
@@ -144,10 +141,10 @@ def _read_json(path: Path, failures: list[str]) -> dict[str, Any]:
     try:
         data = json.loads(publication_io_path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        _fail(f"cannot read {path.relative_to(ROOT)}: {exc}", failures)
+        failures.append(f"cannot read {path.relative_to(ROOT)}: {exc}")
         return {}
     if not isinstance(data, dict):
-        _fail(f"{path.relative_to(ROOT)} must contain an object", failures)
+        failures.append(f"{path.relative_to(ROOT)} must contain an object")
         return {}
     return data
 
@@ -157,53 +154,49 @@ def _source_digest(path: Path) -> str:
 
 
 def _moabb_dataset_map(source: dict[str, Any], failures: list[str]) -> dict[str, Any]:
-    datasets = source.get("datasets")
-    if not isinstance(datasets, list):
-        _fail(f"{MOABB_SOURCE.relative_to(ROOT)} has no datasets array", failures)
+    try:
+        by_id = registry_datasets(source)
+    except EvidencePublicationError as exc:
+        failures.append(f"{MOABB_SOURCE.relative_to(ROOT)}: {exc}")
         return {}
-    by_id = {
-        item.get("id"): item
-        for item in datasets
-        if isinstance(item, dict) and isinstance(item.get("id"), str)
-    }
     missing = set(MOABB_CASES) - set(by_id)
     unexpected = set(by_id) - set(MOABB_CASES)
     if missing:
-        _fail(f"MOABB source is missing required datasets: {sorted(missing)}", failures)
+        failures.append(f"MOABB source is missing required datasets: {sorted(missing)}")
     if unexpected:
-        _fail(f"MOABB source has unreviewed datasets: {sorted(unexpected)}", failures)
+        failures.append(f"MOABB source has unreviewed datasets: {sorted(unexpected)}")
     return by_id
 
 
 def _check_moabb_source(source: dict[str, Any], failures: list[str]) -> None:
     if source.get("schema_version") != "1.0.0":
-        _fail("MOABB source must use schema_version 1.0.0", failures)
+        failures.append("MOABB source must use schema_version 1.0.0")
     if source.get("profile_id") != "moabb-compact-user-journeys-v1":
-        _fail("MOABB source has an unexpected profile_id", failures)
+        failures.append("MOABB source has an unexpected profile_id")
     release = source.get("moabb_release")
     if not isinstance(release, dict) or not all(
         isinstance(release.get(field), str) and release[field].strip()
         for field in ("version", "commit", "repository")
     ):
-        _fail("MOABB source has an incomplete release identity", failures)
+        failures.append("MOABB source has an incomplete release identity")
     elif not FULL_COMMIT.fullmatch(release["commit"]):
-        _fail("MOABB source release commit must be a full commit SHA", failures)
+        failures.append("MOABB source release commit must be a full commit SHA")
     _moabb_dataset_map(source, failures)
 
 
 def _read_markdown(path: Path, failures: list[str]) -> tuple[dict[str, Any], str]:
     text = path.read_text(encoding="utf-8")
     if not text.startswith("---\n"):
-        _fail(f"{path.relative_to(ROOT)} must start with YAML front matter", failures)
+        failures.append(f"{path.relative_to(ROOT)} must start with YAML front matter")
         return {}, text
     try:
         _, raw_front_matter, body = text.split("---", 2)
         front_matter = yaml.safe_load(raw_front_matter)
     except (ValueError, yaml.YAMLError) as exc:
-        _fail(f"invalid front matter in {path.relative_to(ROOT)}: {exc}", failures)
+        failures.append(f"invalid front matter in {path.relative_to(ROOT)}: {exc}")
         return {}, text
     if not isinstance(front_matter, dict):
-        _fail(f"front matter in {path.relative_to(ROOT)} must be a mapping", failures)
+        failures.append(f"front matter in {path.relative_to(ROOT)} must be a mapping")
         return {}, body
     return front_matter, body
 
@@ -235,30 +228,30 @@ def _check_config(config: dict[str, Any], failures: list[str]) -> None:
     }
     for key, value in expected.items():
         if config.get(key) != value:
-            _fail(f"mkdocs.user.yml must set {key}: {value!r}", failures)
+            failures.append(f"mkdocs.user.yml must set {key}: {value!r}")
 
     excluded = str(config.get("exclude_docs", ""))
     for required in ("case-studies/_template.md", "case-studies/manifests/**"):
         if required not in excluded:
-            _fail(f"mkdocs.user.yml must exclude {required}", failures)
+            failures.append(f"mkdocs.user.yml must exclude {required}")
 
     nav_text = str(config.get("nav", ""))
     for metadata in MOABB_CASES.values():
         if metadata["page"] not in nav_text:
-            _fail(f"mkdocs.user.yml nav is missing {metadata['page']}", failures)
+            failures.append(f"mkdocs.user.yml nav is missing {metadata['page']}")
 
 
 def _check_required_pages(failures: list[str]) -> None:
     for relative in REQUIRED_PAGES:
         if not (DOCS_DIR / relative).is_file():
-            _fail(f"missing required user page: user_docs/{relative}", failures)
+            failures.append(f"missing required user page: user_docs/{relative}")
 
     for relative in (
         "case-studies/_template.md",
         "case-studies/manifests/_manifest-template.yml",
     ):
         if not (DOCS_DIR / relative).is_file():
-            _fail(f"missing publication template: user_docs/{relative}", failures)
+            failures.append(f"missing publication template: user_docs/{relative}")
 
 
 def _identity_complete(identity: Any) -> bool:
@@ -281,9 +274,8 @@ def _check_evidence_file(
     reference: str, manifest_path: Path, failures: list[str]
 ) -> None:
     if "latest" in reference.lower():
-        _fail(
-            f"{manifest_path.relative_to(ROOT)} uses mutable evidence: {reference}",
-            failures,
+        failures.append(
+            f"{manifest_path.relative_to(ROOT)} uses mutable evidence: {reference}"
         )
         return
     if reference.startswith(("https://", "http://")):
@@ -291,9 +283,8 @@ def _check_evidence_file(
     docs_root = publication_io_path(DOCS_DIR).resolve()
     target = (docs_root / reference).resolve()
     if not target.is_relative_to(docs_root) or not target.is_file():
-        _fail(
-            f"{manifest_path.relative_to(ROOT)} has missing user-site evidence file: {reference}",
-            failures,
+        failures.append(
+            f"{manifest_path.relative_to(ROOT)} has missing user-site evidence file: {reference}"
         )
 
 
@@ -304,14 +295,12 @@ def _check_manifest_identity(
     complete = _identity_complete(identity)
     status = manifest.get("publication_status")
     if status not in VALID_EVIDENCE_STATUS:
-        _fail(
-            f"{manifest_path.relative_to(ROOT)} has invalid publication_status",
-            failures,
+        failures.append(
+            f"{manifest_path.relative_to(ROOT)} has invalid publication_status"
         )
     if status in {"observed", "bounded"} and not complete:
-        _fail(
-            f"{manifest_path.relative_to(ROOT)} promotes evidence without complete identity",
-            failures,
+        failures.append(
+            f"{manifest_path.relative_to(ROOT)} promotes evidence without complete identity"
         )
     if not complete:
         return False
@@ -320,15 +309,13 @@ def _check_manifest_identity(
         return False
     app_revision = str(identity["app_revision"])
     if not FULL_COMMIT.fullmatch(app_revision):
-        _fail(
-            f"{manifest_path.relative_to(ROOT)} app_revision must be a full commit SHA",
-            failures,
+        failures.append(
+            f"{manifest_path.relative_to(ROOT)} app_revision must be a full commit SHA"
         )
     for field in ("manifest_id", "run_id"):
         if "latest" in str(identity[field]).lower():
-            _fail(
-                f"{manifest_path.relative_to(ROOT)} {field} must be immutable",
-                failures,
+            failures.append(
+                f"{manifest_path.relative_to(ROOT)} {field} must be immutable"
             )
     for reference in identity["evidence_files"]:
         _check_evidence_file(reference, manifest_path, failures)
@@ -343,35 +330,33 @@ def _check_case_page(path: Path, failures: list[str]) -> Path | None:
     page_status = front_matter.get("publication_status")
 
     if not isinstance(case_id, str) or not case_id:
-        _fail(f"{path.relative_to(ROOT)} has no case_id", failures)
+        failures.append(f"{path.relative_to(ROOT)} has no case_id")
     if not isinstance(record_reference, str) or not record_reference:
-        _fail(f"{path.relative_to(ROOT)} has no evidence_record", failures)
+        failures.append(f"{path.relative_to(ROOT)} has no evidence_record")
         return None
     if page_status not in VALID_EVIDENCE_STATUS:
-        _fail(f"{path.relative_to(ROOT)} has invalid publication_status", failures)
+        failures.append(f"{path.relative_to(ROOT)} has invalid publication_status")
 
     record_path = (DOCS_DIR / record_reference).resolve()
     if (
         not record_path.is_relative_to(MANIFEST_DIR.resolve())
         or not record_path.is_file()
     ):
-        _fail(f"{path.relative_to(ROOT)} has an invalid evidence_record", failures)
+        failures.append(f"{path.relative_to(ROOT)} has an invalid evidence_record")
         return None
 
     manifest = _read_yaml(record_path, failures)
     if manifest.get("schema_version") != 1:
-        _fail(f"{record_path.relative_to(ROOT)} must use schema_version 1", failures)
+        failures.append(f"{record_path.relative_to(ROOT)} must use schema_version 1")
     if manifest.get("case_id") != case_id:
-        _fail(
-            f"{path.relative_to(ROOT)} and its evidence record disagree on case_id",
-            failures,
+        failures.append(
+            f"{path.relative_to(ROOT)} and its evidence record disagree on case_id"
         )
     if manifest.get("page") != relative_page:
-        _fail(f"{record_path.relative_to(ROOT)} points to the wrong page", failures)
+        failures.append(f"{record_path.relative_to(ROOT)} points to the wrong page")
     if manifest.get("publication_status") != page_status:
-        _fail(
-            f"{path.relative_to(ROOT)} and its evidence record disagree on status",
-            failures,
+        failures.append(
+            f"{path.relative_to(ROOT)} and its evidence record disagree on status"
         )
 
     route = manifest.get("route")
@@ -379,24 +364,23 @@ def _check_case_page(path: Path, failures: list[str]) -> Path | None:
         isinstance(route.get(field), str) and route[field].strip()
         for field in ("source", "source_version", "scope", "followable_through")
     ):
-        _fail(
-            f"{record_path.relative_to(ROOT)} has an incomplete route contract",
-            failures,
+        failures.append(
+            f"{record_path.relative_to(ROOT)} has an incomplete route contract"
         )
 
     run_section = _section(body, 2, "Run this dataset")
     if not run_section:
-        _fail(f"{path.relative_to(ROOT)} has no Run this dataset section", failures)
+        failures.append(f"{path.relative_to(ROOT)} has no Run this dataset section")
     else:
         run_headings = _ordered_headings(run_section, 3)
         if run_headings[: len(RUN_HEADINGS)] != list(RUN_HEADINGS):
-            _fail(f"{path.relative_to(ROOT)} has an incomplete run contract", failures)
+            failures.append(f"{path.relative_to(ROOT)} has an incomplete run contract")
 
     identity_complete = _check_manifest_identity(manifest, record_path, failures)
     identity_section = _section(body, 2, "Evidence identity")
     if not identity_section:
-        _fail(
-            f"{path.relative_to(ROOT)} has no user-facing evidence identity", failures
+        failures.append(
+            f"{path.relative_to(ROOT)} has no user-facing evidence identity"
         )
     elif identity_complete:
         identity = manifest["identity"]
@@ -404,35 +388,32 @@ def _check_case_page(path: Path, failures: list[str]) -> Path | None:
         identity_values.extend(str(item) for item in identity["evidence_files"])
         for value in identity_values:
             if value not in identity_section:
-                _fail(
-                    f"{path.relative_to(ROOT)} omits identity value from the page: {value}",
-                    failures,
+                failures.append(
+                    f"{path.relative_to(ROOT)} omits identity value from the page: {value}"
                 )
     elif not all(
         marker in identity_section
         for marker in ("Unverified", "Not published", "None published")
     ):
-        _fail(f"{path.relative_to(ROOT)} must show its incomplete identity", failures)
+        failures.append(f"{path.relative_to(ROOT)} must show its incomplete identity")
 
     evidence_section = _section(body, 2, "Evidence and limits")
     if not evidence_section:
-        _fail(f"{path.relative_to(ROOT)} has no Evidence and limits section", failures)
+        failures.append(f"{path.relative_to(ROOT)} has no Evidence and limits section")
         return record_path
 
     stage_headings = _ordered_headings(evidence_section, 3)
     expected_headings = [heading for heading, _ in CASE_STAGES]
     if stage_headings[: len(expected_headings)] != expected_headings:
-        _fail(
-            f"{path.relative_to(ROOT)} stage sections are missing or out of order",
-            failures,
+        failures.append(
+            f"{path.relative_to(ROOT)} stage sections are missing or out of order"
         )
 
     stages = manifest.get("stages")
     expected_keys = {key for _, key in CASE_STAGES}
     if not isinstance(stages, dict) or set(stages) != expected_keys:
-        _fail(
-            f"{record_path.relative_to(ROOT)} stage keys do not match the page contract",
-            failures,
+        failures.append(
+            f"{record_path.relative_to(ROOT)} stage keys do not match the page contract"
         )
         return record_path
 
@@ -440,47 +421,42 @@ def _check_case_page(path: Path, failures: list[str]) -> Path | None:
     for heading, key in CASE_STAGES:
         stage = stages.get(key)
         if not isinstance(stage, dict):
-            _fail(f"{record_path.relative_to(ROOT)} has invalid stage {key}", failures)
+            failures.append(f"{record_path.relative_to(ROOT)} has invalid stage {key}")
             continue
         stage_status = stage.get("status")
         stage_files = stage.get("evidence_files")
         if stage_status not in VALID_EVIDENCE_STATUS or not isinstance(
             stage_files, list
         ):
-            _fail(
-                f"{record_path.relative_to(ROOT)} has invalid stage contract: {key}",
-                failures,
+            failures.append(
+                f"{record_path.relative_to(ROOT)} has invalid stage contract: {key}"
             )
             continue
         if stage_status in {"observed", "bounded"}:
             if not identity_complete or not stage_files:
-                _fail(
-                    f"{record_path.relative_to(ROOT)} promotes {key} without identity and files",
-                    failures,
+                failures.append(
+                    f"{record_path.relative_to(ROOT)} promotes {key} without identity and files"
                 )
             if not set(stage_files).issubset(global_files):
-                _fail(
-                    f"{record_path.relative_to(ROOT)} {key} files are absent from identity",
-                    failures,
+                failures.append(
+                    f"{record_path.relative_to(ROOT)} {key} files are absent from identity"
                 )
         elif stage_files:
-            _fail(
-                f"{record_path.relative_to(ROOT)} unverified {key} must have no files",
-                failures,
+            failures.append(
+                f"{record_path.relative_to(ROOT)} unverified {key} must have no files"
             )
 
         page_stage = _section(evidence_section, 3, heading)
         expected_status = f"**Status:** {str(stage_status).capitalize()}"
         if expected_status not in page_stage:
-            _fail(
-                f"{path.relative_to(ROOT)} status disagrees for stage {heading}",
-                failures,
+            failures.append(
+                f"{path.relative_to(ROOT)} status disagrees for stage {heading}"
             )
 
     if not identity_complete and any(
         status in body for status in ("**Status:** Observed", "**Status:** Bounded")
     ):
-        _fail(f"{path.relative_to(ROOT)} promotes evidence without identity", failures)
+        failures.append(f"{path.relative_to(ROOT)} promotes evidence without identity")
 
     return record_path
 
@@ -975,6 +951,22 @@ def _render_moabb_page(
     ).rstrip() + "\n"
 
 
+def _generator_identity(
+    source: dict[str, Any], dataset_id: str, source_digest: str
+) -> dict[str, Any]:
+    release = source["moabb_release"]
+    return {
+        "source": "scripts/validation/moabb_user_journeys/data/moabb-datasets-v1.json",
+        "site_copy": "assets/manifests/moabb-datasets-v1.json",
+        "schema_version": source["schema_version"],
+        "profile_id": source["profile_id"],
+        "source_sha256": source_digest,
+        "dataset_id": dataset_id,
+        "moabb_version": release["version"],
+        "moabb_commit": release["commit"],
+    }
+
+
 def _new_moabb_record(
     source: dict[str, Any],
     dataset: dict[str, Any],
@@ -1041,18 +1033,9 @@ def _new_moabb_record(
         "case_id": metadata["case_id"],
         "page": metadata["page"],
         "publication_status": publication_status,
-        "generated_from": {
-            "source": (
-                "scripts/validation/moabb_user_journeys/data/moabb-datasets-v1.json"
-            ),
-            "site_copy": "assets/manifests/moabb-datasets-v1.json",
-            "schema_version": source["schema_version"],
-            "profile_id": source["profile_id"],
-            "source_sha256": _source_digest(MOABB_SOURCE),
-            "dataset_id": dataset["id"],
-            "moabb_version": release["version"],
-            "moabb_commit": release["commit"],
-        },
+        "generated_from": _generator_identity(
+            source, dataset["id"], _source_digest(MOABB_SOURCE)
+        ),
         "identity": identity,
         "route": {
             "source": dataset["identity"]["title"],
@@ -1080,6 +1063,7 @@ def _check_moabb_publication_record(
     source_digest: str,
     failures: list[str],
 ) -> None:
+    relative = record_path.relative_to(ROOT)
     status = record.get("publication_status")
     identity = record.get("identity")
     stages = record.get("stages")
@@ -1088,73 +1072,50 @@ def _check_moabb_publication_record(
             record.get("publication") is not None
             or record.get("observations") is not None
         ):
-            _fail(
-                f"{record_path.relative_to(ROOT)} has unverified publication data",
-                failures,
-            )
+            failures.append(f"{relative} has unverified publication data")
         if isinstance(identity, dict) and (
             any(identity.get(field) is not None for field in IDENTITY_FIELDS)
             or identity.get("evidence_files") != []
         ):
-            _fail(
-                f"{record_path.relative_to(ROOT)} has manual evidence promotion",
-                failures,
-            )
+            failures.append(f"{relative} has manual evidence promotion")
         if isinstance(stages, dict) and any(
             not isinstance(stage, dict)
             or stage.get("status") != "unverified"
             or stage.get("evidence_files") != []
             for stage in stages.values()
         ):
-            _fail(
-                f"{record_path.relative_to(ROOT)} has promoted unverified stages",
-                failures,
-            )
+            failures.append(f"{relative} has promoted unverified stages")
         return
     if status != "bounded":
-        _fail(
-            f"{record_path.relative_to(ROOT)} exceeds the MOABB publication ceiling",
-            failures,
-        )
+        failures.append(f"{relative} exceeds the MOABB publication ceiling")
         return
 
     publication = record.get("publication")
     observations = record.get("observations")
     if not isinstance(publication, dict) or not isinstance(observations, dict):
-        _fail(f"{record_path.relative_to(ROOT)} has no publication receipt", failures)
+        failures.append(f"{relative} has no publication receipt")
         return
     if publication.get("schema_version") != "1.0.0":
-        _fail(
-            f"{record_path.relative_to(ROOT)} has an unsupported publication receipt",
-            failures,
-        )
+        failures.append(f"{relative} has an unsupported publication receipt")
     manifest_sha = str(publication.get("input_manifest_sha256") or "")
     if not HEX_SHA256.fullmatch(manifest_sha):
-        _fail(
-            f"{record_path.relative_to(ROOT)} has an invalid input manifest digest",
-            failures,
-        )
+        failures.append(f"{relative} has an invalid input manifest digest")
         return
     if (
         not isinstance(identity, dict)
         or identity.get("manifest_id") != f"sha256:{manifest_sha}"
     ):
-        _fail(f"{record_path.relative_to(ROOT)} manifest identity disagrees", failures)
+        failures.append(f"{relative} manifest identity disagrees")
         return
     if publication.get("registry_sha256") != source_digest:
-        _fail(
-            f"{record_path.relative_to(ROOT)} publication registry is stale", failures
-        )
+        failures.append(f"{relative} publication registry is stale")
     for field in ("application_source_digest", "execution_sha256"):
         if not HEX_SHA256.fullmatch(str(publication.get(field) or "")):
-            _fail(f"{record_path.relative_to(ROOT)} has invalid {field}", failures)
+            failures.append(f"{relative} has invalid {field}")
 
     receipts = publication.get("published_artifacts")
     if not isinstance(receipts, list) or not receipts:
-        _fail(
-            f"{record_path.relative_to(ROOT)} has no published artifact receipts",
-            failures,
-        )
+        failures.append(f"{relative} has no published artifact receipts")
         return
     receipt_by_reference: dict[str, dict[str, Any]] = {}
     allowed_kinds = {
@@ -1166,10 +1127,7 @@ def _check_moabb_publication_record(
     }
     for raw_receipt in receipts:
         if not isinstance(raw_receipt, dict):
-            _fail(
-                f"{record_path.relative_to(ROOT)} has an invalid artifact receipt",
-                failures,
-            )
+            failures.append(f"{relative} has an invalid artifact receipt")
             continue
         reference = str(raw_receipt.get("reference") or "")
         digest = str(raw_receipt.get("sha256") or "")
@@ -1189,15 +1147,10 @@ def _check_moabb_publication_record(
             or kind not in allowed_kinds
             or digest not in Path(reference).name
         ):
-            _fail(
-                f"{record_path.relative_to(ROOT)} has mutable artifact receipt",
-                failures,
-            )
+            failures.append(f"{relative} has mutable artifact receipt")
             continue
         if reference in receipt_by_reference:
-            _fail(
-                f"{record_path.relative_to(ROOT)} repeats an artifact receipt", failures
-            )
+            failures.append(f"{relative} repeats an artifact receipt")
             continue
         docs_root = publication_io_path(DOCS_DIR).resolve()
         candidate = docs_root / reference
@@ -1209,10 +1162,8 @@ def _check_moabb_publication_record(
             or target.stat().st_size != size
             or _source_digest(target) != digest
         ):
-            _fail(
-                f"{record_path.relative_to(ROOT)} published artifact integrity failed: "
-                f"{reference}",
-                failures,
+            failures.append(
+                f"{relative} published artifact integrity failed: {reference}"
             )
             continue
         receipt_by_reference[reference] = raw_receipt
@@ -1221,12 +1172,10 @@ def _check_moabb_publication_record(
     if not isinstance(evidence_files, list) or set(evidence_files) != set(
         receipt_by_reference
     ):
-        _fail(f"{record_path.relative_to(ROOT)} evidence inventory disagrees", failures)
+        failures.append(f"{relative} evidence inventory disagrees")
     observed_kinds = {item.get("kind") for item in receipt_by_reference.values()}
     if not allowed_kinds.issubset(observed_kinds):
-        _fail(
-            f"{record_path.relative_to(ROOT)} evidence kinds are incomplete", failures
-        )
+        failures.append(f"{relative} evidence kinds are incomplete")
     if not isinstance(stages, dict) or any(
         not isinstance(stage, dict)
         or stage.get("status") != "bounded"
@@ -1235,9 +1184,7 @@ def _check_moabb_publication_record(
         or not set(stage["evidence_files"]).issubset(receipt_by_reference)
         for stage in stages.values()
     ):
-        _fail(
-            f"{record_path.relative_to(ROOT)} published stages are incomplete", failures
-        )
+        failures.append(f"{relative} published stages are incomplete")
 
     summary_references = [
         reference
@@ -1245,10 +1192,7 @@ def _check_moabb_publication_record(
         if receipt.get("kind") == "bounded_metrics"
     ]
     if len(summary_references) != 1:
-        _fail(
-            f"{record_path.relative_to(ROOT)} must have one bounded metrics file",
-            failures,
-        )
+        failures.append(f"{relative} must have one bounded metrics file")
         return
     summary = _read_json(DOCS_DIR / summary_references[0], failures)
     expected_summary = {
@@ -1264,26 +1208,21 @@ def _check_moabb_publication_record(
     }
     for field, expected in expected_summary.items():
         if summary.get(field) != expected:
-            _fail(
-                f"{record_path.relative_to(ROOT)} bounded metrics disagree on {field}",
-                failures,
-            )
+            failures.append(f"{relative} bounded metrics disagree on {field}")
     application = summary.get("application")
     if not isinstance(application, dict) or (
         application.get("commit_sha") != identity.get("app_revision")
         or application.get("source_digest")
         != publication.get("application_source_digest")
     ):
-        _fail(
-            f"{record_path.relative_to(ROOT)} application identity disagrees", failures
-        )
+        failures.append(f"{relative} application identity disagrees")
 
 
 def _check_moabb_generated_cases(source: dict[str, Any], failures: list[str]) -> None:
     if not MOABB_SITE_COPY.is_file():
-        _fail("missing user-facing MOABB source contract", failures)
+        failures.append("missing user-facing MOABB source contract")
     elif MOABB_SITE_COPY.read_bytes() != MOABB_SOURCE.read_bytes():
-        _fail("user-facing MOABB source contract has drifted from its source", failures)
+        failures.append("user-facing MOABB source contract has drifted from its source")
 
     datasets = _moabb_dataset_map(source, failures)
     source_digest = _source_digest(MOABB_SOURCE)
@@ -1297,22 +1236,10 @@ def _check_moabb_generated_cases(source: dict[str, Any], failures: list[str]) ->
             continue
         record = _read_yaml(record_path, failures)
         generated_from = record.get("generated_from")
-        expected_source = {
-            "source": (
-                "scripts/validation/moabb_user_journeys/data/moabb-datasets-v1.json"
-            ),
-            "site_copy": "assets/manifests/moabb-datasets-v1.json",
-            "schema_version": source["schema_version"],
-            "profile_id": source["profile_id"],
-            "source_sha256": source_digest,
-            "dataset_id": dataset_id,
-            "moabb_version": source["moabb_release"]["version"],
-            "moabb_commit": source["moabb_release"]["commit"],
-        }
+        expected_source = _generator_identity(source, dataset_id, source_digest)
         if generated_from != expected_source:
-            _fail(
-                f"{record_path.relative_to(ROOT)} has stale generator identity",
-                failures,
+            failures.append(
+                f"{record_path.relative_to(ROOT)} has stale generator identity"
             )
             continue
         _check_moabb_publication_record(
@@ -1324,9 +1251,8 @@ def _check_moabb_generated_cases(source: dict[str, Any], failures: list[str]) ->
         )
         expected_page = _render_moabb_page(source, dataset, record)
         if page_path.read_text(encoding="utf-8") != expected_page:
-            _fail(
-                f"{page_path.relative_to(ROOT)} has drifted; run --sync-moabb",
-                failures,
+            failures.append(
+                f"{page_path.relative_to(ROOT)} has drifted; run --sync-moabb"
             )
 
 
@@ -1347,18 +1273,18 @@ def _check_case_studies(failures: list[str]) -> None:
         if not path.name.startswith("_")
     }
     for orphan in sorted(published_records - referenced_records):
-        _fail(f"orphan evidence record: {orphan.relative_to(ROOT)}", failures)
+        failures.append(f"orphan evidence record: {orphan.relative_to(ROOT)}")
 
     template = (CASE_DIR / "_template.md").read_text(encoding="utf-8")
     for heading in ("Run this dataset", "Evidence identity", "Evidence and limits"):
         if f"## {heading}" not in template:
-            _fail(f"case-study template is missing {heading}", failures)
+            failures.append(f"case-study template is missing {heading}")
     for heading in RUN_HEADINGS:
         if f"### {heading}" not in template:
-            _fail(f"case-study template is missing run field: {heading}", failures)
+            failures.append(f"case-study template is missing run field: {heading}")
     for heading, _ in CASE_STAGES:
         if f"### {heading}" not in template:
-            _fail(f"case-study template is missing stage: {heading}", failures)
+            failures.append(f"case-study template is missing stage: {heading}")
 
 
 def _check_user_language(failures: list[str]) -> None:
@@ -1368,9 +1294,8 @@ def _check_user_language(failures: list[str]) -> None:
         text = source.read_text(encoding="utf-8").lower()
         for term in FORBIDDEN_USER_TERMS:
             if term.lower() in text:
-                _fail(
-                    f"{source.relative_to(ROOT)} contains developer-facing term: {term}",
-                    failures,
+                failures.append(
+                    f"{source.relative_to(ROOT)} contains developer-facing term: {term}"
                 )
 
 
@@ -1384,14 +1309,12 @@ def _check_local_links(failures: list[str]) -> None:
                 continue
             resolved = (source.parent / target).resolve()
             if not resolved.is_relative_to(DOCS_DIR.resolve()):
-                _fail(
-                    f"{source.relative_to(ROOT)} links outside user_docs: {raw_target}",
-                    failures,
+                failures.append(
+                    f"{source.relative_to(ROOT)} links outside user_docs: {raw_target}"
                 )
             elif not resolved.exists():
-                _fail(
-                    f"{source.relative_to(ROOT)} has missing local target: {raw_target}",
-                    failures,
+                failures.append(
+                    f"{source.relative_to(ROOT)} has missing local target: {raw_target}"
                 )
 
 
@@ -1412,7 +1335,7 @@ def _check_built_site(built_dir: Path, failures: list[str]) -> None:
     )
     for relative in expected:
         if not (built_dir / relative).is_file():
-            _fail(f"built site is missing {relative}", failures)
+            failures.append(f"built site is missing {relative}")
 
     excluded_outputs = (
         "case-studies/_template/index.html",
@@ -1424,7 +1347,7 @@ def _check_built_site(built_dir: Path, failures: list[str]) -> None:
     )
     for relative in excluded_outputs:
         if (built_dir / relative).exists():
-            _fail(f"excluded publication source was rendered: {relative}", failures)
+            failures.append(f"excluded publication source was rendered: {relative}")
 
 
 MAX_PUBLICATION_RENDER_FILES = 16

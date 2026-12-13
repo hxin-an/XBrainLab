@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from scripts.validation.moabb_user_journeys.cli import build_parser
+from scripts.validation.moabb_ui_evidence import cli as capture
+from scripts.validation.moabb_user_journeys import cli as journeys
 from scripts.validation.moabb_user_journeys.registry import load_registry
 from scripts.validation.moabb_user_journeys.storage import (
     build_plan,
@@ -105,13 +106,21 @@ def test_cache_validation_requires_exact_existing_bytes(
     [["plan"], ["validate", "--files-only"], ["run-resume", "--run-id", "audit"]],
 )
 def test_existing_cache_workflow_commands_remain_available(argv: list[str]) -> None:
-    args = build_parser().parse_args(argv)
+    args = journeys.build_parser().parse_args(argv)
 
     assert args.action == argv[0]
 
 
+@pytest.mark.parametrize("run_id", ["../escape", ".", "nested/run"])
+def test_journey_and_capture_reject_unsafe_run_ids_before_loading_files(run_id):
+    with pytest.raises(ValueError, match="run-id"):
+        journeys.main(["run-resume", "--run-id", run_id])
+    with pytest.raises(ValueError, match="run-id"):
+        capture.main(["--run-id", run_id])
+
+
 def test_one_time_fetch_command_is_not_available() -> None:
-    parser = build_parser()
+    parser = journeys.build_parser()
 
     with pytest.raises(SystemExit) as exc:
         parser.parse_args(["fetch"])

@@ -25,12 +25,8 @@ from scripts.validation.moabb_user_journeys.product import (
     review_dataset,
     run_dataset_journey,
 )
-from scripts.validation.moabb_user_journeys.registry import (
-    REPO_ROOT,
-    load_registry,
-    materialize_dataset,
-)
 from scripts.validation.moabb_user_journeys.storage import write_json_atomic
+from tests.unit.scripts.moabb_inputs import first_dataset, synthetic_training_dataset
 from XBrainLab.backend.training.state import PostTrainingSaliencyPhase
 
 
@@ -74,7 +70,7 @@ def test_journey_output_setup_failure_does_not_allocate_service(tmp_path):
         services.append(service)
         return service
 
-    dataset = _dataset()
+    dataset = first_dataset()
     (tmp_path / dataset["id"]).write_text("not a directory", encoding="utf-8")
     try:
         with pytest.raises(FileExistsError):
@@ -262,19 +258,9 @@ class _UnverifiableConfiguredSeedService(_RecordingService):
         return result
 
 
-def _dataset() -> dict[str, Any]:
-    registry = load_registry()
-    return materialize_dataset(
-        registry["datasets"][0],
-        data_root=REPO_ROOT / registry["resource_policy"]["data_root"],
-    )
-
-
 def _resume_manifest(
     *,
     monkeypatch: pytest.MonkeyPatch,
-    app_sha: str,
-    dirty_paths: list[str],
     data_root: Path,
     command: list[str],
 ) -> dict[str, Any]:
@@ -284,7 +270,7 @@ def _resume_manifest(
         "_git_output",
         lambda *args: "f" * 40 if args == ("rev-parse", "HEAD") else "",
     )
-    manifest = build_manifest(
+    return build_manifest(
         run_id="resume-fixture",
         registry={"profile_id": "fixture-profile", "moabb_release": {"commit": "x"}},
         plan={
@@ -297,28 +283,6 @@ def _resume_manifest(
         command=command,
         execution_profile="smoke",
     )
-    manifest["application"] = {
-        "git_sha": app_sha,
-        "baseline_sha": "fixture-baseline",
-        "dirty_paths": dirty_paths,
-    }
-    manifest["runner"] = {
-        "registry_sha256": "fixture-registry",
-        "registry_profile": "fixture-profile",
-        "moabb_release": {"commit": "fixture-moabb"},
-        "execution_profile": "smoke",
-        "python": "fixture-python",
-        "platform": "fixture-platform",
-        "dependencies": {"mne": "fixture-mne", "torch": "fixture-torch"},
-        "command": command,
-    }
-    manifest["resource_policy"] = {
-        "data_root": str(data_root),
-        "expected_download_bytes": 0,
-        "max_download_bytes": 1,
-        "serial_downloads": True,
-    }
-    return manifest
 
 
 def _run_resume_with_existing_manifest(
@@ -329,7 +293,7 @@ def _run_resume_with_existing_manifest(
     current: dict[str, Any],
 ) -> tuple[int, list[int], dict[str, Any]]:
     """Exercise resume through its real JSON boundary without product execution."""
-    dataset = _dataset()
+    dataset = first_dataset()
     prior_dataset = empty_dataset_evidence(
         dataset,
         source_artifacts=[],
@@ -395,6 +359,7 @@ def _run_resume_with_existing_manifest(
 @pytest.mark.parametrize(
     "mismatch",
     [
+        None,
         "source_sha",
         "prior_dirty",
         "current_dirty",
@@ -404,25 +369,18 @@ def _run_resume_with_existing_manifest(
         "data_root",
     ],
 )
-def test_run_resume_replays_when_prior_provenance_differs(
+def test_run_resume_reuses_subset_only_with_matching_clean_provenance(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    mismatch: str,
+    mismatch: str | None,
 ) -> None:
     prior = _resume_manifest(
         monkeypatch=monkeypatch,
-        app_sha="a" * 40,
-        dirty_paths=[],
         data_root=tmp_path / "data",
         command=["run-resume", "--dataset", "first"],
     )
-    current = _resume_manifest(
-        monkeypatch=monkeypatch,
-        app_sha="a" * 40,
-        dirty_paths=[],
-        data_root=tmp_path / "data",
-        command=["run-resume", "--dataset", "second"],
-    )
+    current = deepcopy(prior)
+    current["runner"]["command"] = ["run-resume", "--dataset", "second"]
     if mismatch == "source_sha":
         current["application"]["git_sha"] = "b" * 40
     elif mismatch == "prior_dirty":
@@ -431,7 +389,7 @@ def test_run_resume_replays_when_prior_provenance_differs(
         current["application"]["dirty_paths"] = ["XBrainLab/changed.py"]
     elif mismatch == "data_root":
         current["resource_policy"]["data_root"] = str(tmp_path / "other-data")
-    else:
+    elif mismatch is not None:
         current["runner"][mismatch] = f"different-{mismatch}"
 
     result, replay_attempts, manifest = _run_resume_with_existing_manifest(
@@ -442,44 +400,15 @@ def test_run_resume_replays_when_prior_provenance_differs(
     )
 
     assert result == 0
-    assert replay_attempts == [2]
-    assert manifest["datasets"][0]["resume"]["attempt"] == 2
-
-
-def test_run_resume_reuses_clean_matching_provenance_for_subset_command(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    prior = _resume_manifest(
-        monkeypatch=monkeypatch,
-        app_sha="a" * 40,
-        dirty_paths=[],
-        data_root=tmp_path / "data",
-        command=["run-resume", "--dataset", "first"],
+    assert replay_attempts == ([] if mismatch is None else [2])
+    assert manifest["datasets"][0]["resume"]["attempt"] == (
+        1 if mismatch is None else 2
     )
-    current = _resume_manifest(
-        monkeypatch=monkeypatch,
-        app_sha="a" * 40,
-        dirty_paths=[],
-        data_root=tmp_path / "data",
-        command=["run-resume", "--dataset", "second"],
-    )
-
-    result, replay_attempts, manifest = _run_resume_with_existing_manifest(
-        tmp_path,
-        monkeypatch,
-        prior=prior,
-        current=current,
-    )
-
-    assert result == 0
-    assert replay_attempts == []
-    assert manifest["datasets"][0]["resume"]["attempt"] == 1
 
 
 def test_smoke_manifest_can_complete_workflow_but_quality_stays_pending() -> None:
     evidence = empty_dataset_evidence(
-        _dataset(),
+        first_dataset(),
         source_artifacts=[],
         execution_profile="smoke",
         attempt=1,
@@ -502,7 +431,7 @@ def test_showcase_requires_actual_device_curve_and_held_out_metric(
     tmp_path: Path,
 ) -> None:
     evidence = empty_dataset_evidence(
-        _dataset(),
+        first_dataset(),
         source_artifacts=[],
         execution_profile="showcase",
         attempt=1,
@@ -568,7 +497,7 @@ def test_showcase_requires_actual_device_curve_and_held_out_metric(
 
 def test_unmet_showcase_threshold_stays_pending_and_manifest_is_partial() -> None:
     evidence = empty_dataset_evidence(
-        _dataset(),
+        first_dataset(),
         source_artifacts=[],
         execution_profile="showcase",
         attempt=1,
@@ -644,7 +573,7 @@ def test_review_uses_read_only_application_service_import_commands() -> None:
     service = _RecordingService()
 
     result = review_dataset(
-        _dataset(),
+        first_dataset(),
         confirm_resource_plan=False,
         service_factory=lambda: service,
     )
@@ -678,7 +607,7 @@ def test_review_reports_product_decision_even_when_command_succeeded(
             return result
 
     report = review_dataset(
-        _dataset(), confirm_resource_plan=False, service_factory=ReviewService
+        first_dataset(), confirm_resource_plan=False, service_factory=ReviewService
     )
     assert report["status"] == expected_status
     assert report["validation_decision"] == decision
@@ -687,21 +616,27 @@ def test_review_reports_product_decision_even_when_command_succeeded(
     )
 
 
-def test_showcase_journey_records_actual_product_sequence_and_quality_inputs(
-    tmp_path: Path,
-) -> None:
-    service = _RecordingService()
-
-    evidence = run_dataset_journey(
-        _dataset(),
+def _run_recording_service(
+    tmp_path: Path, service: _RecordingService, profile: str
+) -> dict[str, Any]:
+    return run_dataset_journey(
+        first_dataset(),
         run_root=tmp_path,
         source_artifacts=[],
-        execution_profile="showcase",
+        execution_profile=profile,
         confirm_resource_plan=False,
         attempt=1,
         previous_failure=None,
         service_factory=lambda: service,
     )
+
+
+def test_showcase_journey_records_actual_product_sequence_and_quality_inputs(
+    tmp_path: Path,
+) -> None:
+    service = _RecordingService()
+
+    evidence = _run_recording_service(tmp_path, service, "showcase")
 
     assert evidence["failures"] == []
     assert service.evaluation_requests[0].trainer_identity == "moabb-journey-trainer"
@@ -767,16 +702,7 @@ def test_journey_stops_before_export_when_saliency_does_not_succeed(
             return publication
 
     service = FailedSaliencyService()
-    evidence = run_dataset_journey(
-        _dataset(),
-        run_root=tmp_path,
-        source_artifacts=[],
-        execution_profile="showcase",
-        confirm_resource_plan=False,
-        attempt=1,
-        previous_failure=None,
-        service_factory=lambda: service,
-    )
+    evidence = _run_recording_service(tmp_path, service, "showcase")
     assert evidence["failures"][0]["stage"] == "saliency"
     assert phase.value in evidence["failures"][0]["message"]
     assert evidence["quality_evidence_status"] == "failed"
@@ -794,16 +720,7 @@ def test_journey_saliency_timeout_fails_closed_and_closes_service(
             return len(self.wait_timeouts) < 2
 
     service = TimeoutSaliencyService()
-    evidence = run_dataset_journey(
-        _dataset(),
-        run_root=tmp_path,
-        source_artifacts=[],
-        execution_profile="smoke",
-        confirm_resource_plan=False,
-        attempt=1,
-        previous_failure=None,
-        service_factory=lambda: service,
-    )
+    evidence = _run_recording_service(tmp_path, service, "smoke")
     assert evidence["failures"][0]["stage"] == "saliency"
     assert evidence["failures"][0]["type"] == "TimeoutError"
     assert evidence["failures"][1]["stage"] == "cleanup"
@@ -829,7 +746,7 @@ def test_review_cleanup_failure_is_reported_without_losing_validation(
 
     service = FailedCleanupService()
     report = review_dataset(
-        _dataset(), confirm_resource_plan=False, service_factory=lambda: service
+        first_dataset(), confirm_resource_plan=False, service_factory=lambda: service
     )
     assert report["status"] == "failed"
     assert report["validation_decision"] == {"decision": "safe"}
@@ -846,7 +763,7 @@ def test_real_review_failure_closes_service_despite_persistent_background_timeou
     from XBrainLab.backend.application import ApplicationService
 
     service = ApplicationService()
-    dataset = _dataset()
+    dataset = first_dataset()
     dataset["import"]["source_path"] = str(tmp_path / "missing.fif")
     monkeypatch.setattr(service, "wait_for_background_tasks", lambda **_: False)
     try:
@@ -867,36 +784,8 @@ def test_real_journey_computes_configured_saliency_after_training(
 ) -> None:
     import numpy as np
 
-    from scripts.validation.chatpanel_training_fixture import (
-        write_training_ready_raw_fif,
-    )
-
     tmp_path = tmp_path_factory.mktemp("journey")
-    source = write_training_ready_raw_fif(tmp_path / "training_ready_raw.fif")
-    dataset = _dataset()
-    dataset["id"] = "synthetic-training-saliency"
-    dataset["import"] = {
-        "source_path": str(source),
-        "source_hint": "file",
-        "choices": {"label_carrier": "embedded_events"},
-    }
-    workflow = dataset["workflow"]
-    workflow["preprocessing"] = [
-        {
-            "operation": "standard",
-            "low_freq": 4.0,
-            "high_freq": 40.0,
-            "method": "z-score",
-        }
-    ]
-    workflow["epoch"] = {"t_min": 0.0, "t_max": 1.5, "event_ids": ["left", "right"]}
-    workflow["split"] = {
-        "test_ratio": 0.25,
-        "val_ratio": 0.25,
-        "split_strategy": "trial",
-        "training_mode": "individual",
-    }
-    workflow["training_profiles"]["smoke"]["batch_size"] = 2
+    dataset = synthetic_training_dataset(tmp_path, "synthetic-training-saliency")
     evidence = run_dataset_journey(
         dataset,
         run_root=tmp_path / "journey",
@@ -910,7 +799,7 @@ def test_real_journey_computes_configured_saliency_after_training(
     assert evidence["model"]["terminal_training_state"]["finished_run_count"] == 1
     artifacts = evidence["saliency"]["artifacts"]
     assert {item["method"] for item in artifacts} == set(
-        workflow["saliency"]["methods"]
+        dataset["workflow"]["saliency"]["methods"]
     )
     for artifact in artifacts:
         with np.load(artifact["path"], allow_pickle=False) as archive:
@@ -926,16 +815,7 @@ def test_showcase_journey_fails_closed_when_configured_seed_is_unverifiable(
 ) -> None:
     service = _UnverifiableConfiguredSeedService()
 
-    evidence = run_dataset_journey(
-        _dataset(),
-        run_root=tmp_path,
-        source_artifacts=[],
-        execution_profile="showcase",
-        confirm_resource_plan=False,
-        attempt=1,
-        previous_failure=None,
-        service_factory=lambda: service,
-    )
+    evidence = _run_recording_service(tmp_path, service, "showcase")
 
     assert evidence["quality_evidence_status"] == "failed"
     assert evidence["failures"] == [

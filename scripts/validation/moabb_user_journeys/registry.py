@@ -55,27 +55,9 @@ def validate_registry(registry: dict[str, Any], *, repo_root: Path) -> None:
     elif not _is_sha(release.get("commit"), length=40):
         errors.append("moabb_release.commit must be an exact 40-character SHA")
 
-    policy = registry.get("resource_policy")
-    if not isinstance(policy, dict):
-        errors.append("resource_policy must be an object")
-        policy = {}
-    data_root = str(policy.get("data_root") or "")
-    evidence_root = str(policy.get("evidence_root") or "")
-    if data_root != "build/moabb-data":
-        errors.append("resource_policy.data_root must be build/moabb-data")
-    if not evidence_root.startswith("build/"):
-        errors.append("resource_policy.evidence_root must stay under build/")
-    for label, relative in (("data_root", data_root), ("evidence_root", evidence_root)):
-        if relative and not _is_within_build(repo_root / relative, repo_root):
-            errors.append(
-                f"resource_policy.{label} escapes the repository build directory"
-            )
-    if policy.get("serial_downloads") is not True:
-        errors.append("resource_policy.serial_downloads must be true")
-    max_bytes = policy.get("max_download_bytes")
-    if type(max_bytes) is not int or max_bytes <= 0 or max_bytes > 1024**3:
-        errors.append("resource_policy.max_download_bytes must be in (0, 1 GiB]")
-
+    max_bytes = _validate_resource_policy(
+        registry.get("resource_policy"), repo_root, errors
+    )
     datasets = registry.get("datasets")
     if not isinstance(datasets, list) or len(datasets) < 3:
         errors.append("registry must contain at least three datasets")
@@ -99,43 +81,8 @@ def validate_registry(registry: dict[str, Any], *, repo_root: Path) -> None:
             errors.append(f"{prefix}.expected_peak_ram_bytes must be an integer")
         _validate_identity(dataset.get("identity"), prefix, errors)
         _validate_selection(dataset.get("selection"), prefix, errors)
-        files = dataset.get("files")
-        if not isinstance(files, list) or not files:
-            errors.append(f"{prefix}.files must be a non-empty list")
-            files = []
-        file_paths: set[str] = set()
-        for file_index, item in enumerate(files):
-            file_prefix = f"{prefix}.files[{file_index}]"
-            if not isinstance(item, dict):
-                errors.append(f"{file_prefix} must be an object")
-                continue
-            url = str(item.get("url") or "")
-            parsed = urlparse(url)
-            if parsed.scheme != "https" or parsed.hostname not in ALLOWED_SOURCE_HOSTS:
-                errors.append(
-                    f"{file_prefix}.url must be an approved official HTTPS source"
-                )
-            relative_path = str(item.get("relative_path") or "")
-            if not _is_safe_relative_path(relative_path):
-                errors.append(f"{file_prefix}.relative_path is unsafe")
-            if relative_path in file_paths:
-                errors.append(f"{file_prefix}.relative_path is duplicated")
-            file_paths.add(relative_path)
-            size = item.get("size_bytes")
-            if type(size) is not int or size <= 0:
-                errors.append(f"{file_prefix}.size_bytes must be positive")
-            else:
-                total_bytes += size
-            _validate_checksum(item.get("checksum"), file_prefix, errors)
-            metadata_url = str(item.get("source_metadata_url") or "")
-            metadata = urlparse(metadata_url)
-            if (
-                metadata.scheme != "https"
-                or metadata.hostname not in ALLOWED_SOURCE_HOSTS
-            ):
-                errors.append(
-                    f"{file_prefix}.source_metadata_url must be an approved official HTTPS source"
-                )
+        file_paths, byte_count = _validate_files(dataset.get("files"), prefix, errors)
+        total_bytes += byte_count
         _validate_import(dataset.get("import"), file_paths, prefix, errors)
         _validate_workflow(
             dataset.get("workflow"),
@@ -150,12 +97,70 @@ def validate_registry(registry: dict[str, Any], *, repo_root: Path) -> None:
         errors.append("registry must include a native EDF source")
     if not any("p300" in value or "erp" in value for value in paradigms):
         errors.append("registry must include a P300/ERP source")
-    if type(max_bytes) is int and total_bytes > max_bytes:
+    if max_bytes is not None and total_bytes > max_bytes:
         errors.append(
             f"selected downloads exceed profile budget: {total_bytes} > {max_bytes}"
         )
     if errors:
         raise ValueError("Invalid MOABB registry:\n- " + "\n- ".join(errors))
+
+
+def _validate_resource_policy(
+    policy: Any, repo_root: Path, errors: list[str]
+) -> int | None:
+    if not isinstance(policy, dict):
+        errors.append("resource_policy must be an object")
+        policy = {}
+    data_root = str(policy.get("data_root") or "")
+    evidence_root = str(policy.get("evidence_root") or "")
+    if data_root != "build/moabb-data":
+        errors.append("resource_policy.data_root must be build/moabb-data")
+    if not evidence_root.startswith("build/"):
+        errors.append("resource_policy.evidence_root must stay under build/")
+    for label, relative in (("data_root", data_root), ("evidence_root", evidence_root)):
+        if relative and not _is_within_build(repo_root / relative, repo_root):
+            errors.append(
+                f"resource_policy.{label} escapes the repository build directory"
+            )
+    if policy.get("serial_downloads") is not True:
+        errors.append("resource_policy.serial_downloads must be true")
+    max_bytes = policy.get("max_download_bytes")
+    if type(max_bytes) is not int or max_bytes <= 0 or max_bytes > 1024**3:
+        errors.append("resource_policy.max_download_bytes must be in (0, 1 GiB]")
+
+    return max_bytes if type(max_bytes) is int else None
+
+
+def _validate_files(files: Any, prefix: str, errors: list[str]) -> tuple[set[str], int]:
+    total_bytes = 0
+    if not isinstance(files, list) or not files:
+        errors.append(f"{prefix}.files must be a non-empty list")
+        files = []
+    file_paths: set[str] = set()
+    for file_index, item in enumerate(files):
+        file_prefix = f"{prefix}.files[{file_index}]"
+        if not isinstance(item, dict):
+            errors.append(f"{file_prefix} must be an object")
+            continue
+        for field in ("url", "source_metadata_url"):
+            parsed = urlparse(str(item.get(field) or ""))
+            if parsed.scheme != "https" or parsed.hostname not in ALLOWED_SOURCE_HOSTS:
+                errors.append(
+                    f"{file_prefix}.{field} must be an approved official HTTPS source"
+                )
+        relative_path = str(item.get("relative_path") or "")
+        if not _is_safe_relative_path(relative_path):
+            errors.append(f"{file_prefix}.relative_path is unsafe")
+        if relative_path in file_paths:
+            errors.append(f"{file_prefix}.relative_path is duplicated")
+        file_paths.add(relative_path)
+        size = item.get("size_bytes")
+        if type(size) is not int or size <= 0:
+            errors.append(f"{file_prefix}.size_bytes must be positive")
+        else:
+            total_bytes += size
+        _validate_checksum(item.get("checksum"), file_prefix, errors)
+    return file_paths, total_bytes
 
 
 def select_datasets(

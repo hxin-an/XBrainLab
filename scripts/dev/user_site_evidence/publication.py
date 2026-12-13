@@ -126,6 +126,23 @@ def publish_capture_manifest(
     }
 
 
+def registry_datasets(registry: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Reject ambiguous dataset identities before indexing a registry by ID."""
+    rows = registry.get("datasets")
+    if not isinstance(rows, list):
+        raise EvidencePublicationError("registry dataset inventory is invalid")
+    datasets = {
+        dataset_id: row
+        for row in rows
+        if isinstance(row, dict) and isinstance(dataset_id := row.get("id"), str)
+    }
+    if len(datasets) != len(rows):
+        raise EvidencePublicationError(
+            "registry dataset inventory contains missing or duplicate IDs"
+        )
+    return datasets
+
+
 def _validate_capture(
     capture: dict[str, Any],
     *,
@@ -181,32 +198,17 @@ def _validate_capture(
     if not HEX_GIT_SHA.fullmatch(str(release.get("commit") or "")):
         raise EvidencePublicationError("registry MOABB source revision is incomplete")
 
-    registry_rows = registry.get("datasets")
-    if not isinstance(registry_rows, list):
-        raise EvidencePublicationError("registry dataset inventory is invalid")
-    registry_by_id = {
-        str(item.get("id")): item
-        for item in registry_rows
-        if isinstance(item, Mapping) and item.get("id")
-    }
-    expected_ids = list(case_map)
-    if list(registry_by_id) != expected_ids:
+    registry_by_id = registry_datasets(registry)
+    if list(registry_by_id) != list(case_map):
         raise EvidencePublicationError("registry dataset inventory is not exact")
-    capture_rows = capture.get("datasets")
-    if not isinstance(capture_rows, list):
-        raise EvidencePublicationError("capture dataset inventory is invalid")
-    capture_by_id = {
-        str(item.get("dataset_id")): item
-        for item in capture_rows
-        if isinstance(item, Mapping) and item.get("dataset_id")
-    }
-    if list(capture_by_id) != expected_ids:
-        raise EvidencePublicationError("capture dataset inventory is not exact")
-
+    # validate_capture_manifest has already checked the ordered, complete
+    # capture inventory. Bind each row to the corresponding website case.
     verified: dict[str, Any] = {}
-    for dataset_id in expected_ids:
+    for dataset_id, row in zip(case_map, capture["datasets"], strict=True):
+        if row["dataset_id"] != dataset_id:
+            raise EvidencePublicationError("capture dataset inventory is not exact")
         verified[dataset_id] = _validate_dataset(
-            capture_by_id[dataset_id],
+            row,
             registry_by_id[dataset_id],
             capture_root=capture_path.parent,
             manifest_sha=manifest_sha,

@@ -102,18 +102,22 @@ def test_markdown_states_supervised_and_annotation_boundaries() -> None:
     assert "not automatically applied as supervised labels" in rendered
 
 
-@pytest.mark.parametrize(("strict_ok", "expected_exit"), [(True, 0), (False, 1)])
+@pytest.mark.parametrize(
+    ("summary", "expected_exit"),
+    [
+        ({"all_required_passed": True, "strict_ok": True}, 0),
+        ({"all_required_passed": False, "strict_ok": False}, 1),
+        pytest.param({"all_required_passed": True}, 1, id="missing-strict-result"),
+    ],
+)
 def test_cli_strict_exit_tracks_all_required_cases(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    strict_ok: bool,
+    summary: dict[str, bool],
     expected_exit: int,
 ) -> None:
     snapshot = {
-        "summary": {
-            "all_required_passed": strict_ok,
-            "strict_ok": strict_ok,
-        },
+        "summary": summary,
         "results": [],
         "claim_boundary": {"supports": "", "does_not_support": ""},
     }
@@ -134,35 +138,6 @@ def test_cli_strict_exit_tracks_all_required_cases(
     )
 
     assert preflight.main() == expected_exit
-    assert json.loads(capsys.readouterr().out) == snapshot
-
-
-def test_cli_strict_fails_closed_when_strict_result_is_missing(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    snapshot = {
-        "summary": {"all_required_passed": True},
-        "results": [],
-        "claim_boundary": {"supports": "", "does_not_support": ""},
-    }
-    monkeypatch.setattr(
-        preflight,
-        "build_teacher_preflight_snapshot",
-        lambda: snapshot,
-    )
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "report_teacher_dataset_preflight.py",
-            "--format",
-            "json",
-            "--strict",
-        ],
-    )
-
-    assert preflight.main() == 1
     assert json.loads(capsys.readouterr().out) == snapshot
 
 

@@ -441,6 +441,43 @@ FORMAT_CASES: tuple[FormatCase, ...] = (
 )
 
 
+def _derived_case(
+    case_id: str, title: str, format_name: str, suffix: str
+) -> RealWorkflowCase:
+    """All derived formats share one source and count toward format coverage only."""
+    return RealWorkflowCase(
+        case_id=case_id,
+        title=f"A01T-derived {title} format lifecycle",
+        evidence_scope="derived_format",
+        dataset_source_id="bci-competition-iv-2a-derived",
+        source_family="Graz A01T derived formats",
+        format_name=format_name,
+        tier_category="Generic EEG files with internal events / annotations",
+        source_entry=f"tests/fixtures/data/multiformat/A01T-mini-real{suffix}",
+    )
+
+
+def _generated_label_case(
+    contract: str, title: str, format_name: str
+) -> RealWorkflowCase:
+    case_id = f"generated_{contract}"
+    return RealWorkflowCase(
+        case_id=case_id,
+        title=title,
+        evidence_scope="generated_contract",
+        dataset_source_id="generated-external-label-contracts",
+        source_family="Generated contract fixture",
+        format_name=format_name,
+        tier_category="External label carriers",
+        source_entry=case_id,
+        source_hint="folder",
+        choice_profile=case_id,
+        expected_label_apply_status="applied",
+        expected_supervised_ready=True,
+        label_contract=contract,
+    )
+
+
 REAL_WORKFLOW_CASES: tuple[RealWorkflowCase, ...] = (
     RealWorkflowCase(
         case_id="checked_in_graz_gdf_mat",
@@ -456,76 +493,13 @@ REAL_WORKFLOW_CASES: tuple[RealWorkflowCase, ...] = (
         expected_supervised_ready=True,
         label_contract="mat_event_order",
     ),
-    RealWorkflowCase(
-        case_id="derived_fif_raw",
-        title="A01T-derived raw FIF format lifecycle",
-        evidence_scope="derived_format",
-        dataset_source_id="bci-competition-iv-2a-derived",
-        source_family="Graz A01T derived formats",
-        format_name="FIF",
-        tier_category="Generic EEG files with internal events / annotations",
-        source_entry="tests/fixtures/data/multiformat/A01T-mini-real_raw.fif",
-    ),
-    RealWorkflowCase(
-        case_id="derived_fif_gz_raw",
-        title="A01T-derived compressed FIF format lifecycle",
-        evidence_scope="derived_format",
-        dataset_source_id="bci-competition-iv-2a-derived",
-        source_family="Graz A01T derived formats",
-        format_name="FIF.GZ",
-        tier_category="Generic EEG files with internal events / annotations",
-        source_entry="tests/fixtures/data/multiformat/A01T-mini-real_raw.fif.gz",
-    ),
-    RealWorkflowCase(
-        case_id="derived_fif_epochs",
-        title="A01T-derived epoched FIF format lifecycle",
-        evidence_scope="derived_format",
-        dataset_source_id="bci-competition-iv-2a-derived",
-        source_family="Graz A01T derived formats",
-        format_name="Epoched FIF",
-        tier_category="Generic EEG files with internal events / annotations",
-        source_entry="tests/fixtures/data/multiformat/A01T-mini-real-epo.fif",
-    ),
-    RealWorkflowCase(
-        case_id="derived_edf",
-        title="A01T-derived EDF format lifecycle",
-        evidence_scope="derived_format",
-        dataset_source_id="bci-competition-iv-2a-derived",
-        source_family="Graz A01T derived formats",
-        format_name="EDF",
-        tier_category="Generic EEG files with internal events / annotations",
-        source_entry="tests/fixtures/data/multiformat/A01T-mini-real.edf",
-    ),
-    RealWorkflowCase(
-        case_id="derived_bdf",
-        title="A01T-derived BDF format lifecycle",
-        evidence_scope="derived_format",
-        dataset_source_id="bci-competition-iv-2a-derived",
-        source_family="Graz A01T derived formats",
-        format_name="BDF",
-        tier_category="Generic EEG files with internal events / annotations",
-        source_entry="tests/fixtures/data/multiformat/A01T-mini-real.bdf",
-    ),
-    RealWorkflowCase(
-        case_id="derived_brainvision",
-        title="A01T-derived BrainVision format lifecycle",
-        evidence_scope="derived_format",
-        dataset_source_id="bci-competition-iv-2a-derived",
-        source_family="Graz A01T derived formats",
-        format_name="BrainVision",
-        tier_category="Generic EEG files with internal events / annotations",
-        source_entry="tests/fixtures/data/multiformat/A01T-mini-real.vhdr",
-    ),
-    RealWorkflowCase(
-        case_id="derived_eeglab",
-        title="A01T-derived EEGLAB SET format lifecycle",
-        evidence_scope="derived_format",
-        dataset_source_id="bci-competition-iv-2a-derived",
-        source_family="Graz A01T derived formats",
-        format_name="EEGLAB SET",
-        tier_category="Generic EEG files with internal events / annotations",
-        source_entry="tests/fixtures/data/multiformat/A01T-mini-real.set",
-    ),
+    _derived_case("derived_fif_raw", "raw FIF", "FIF", "_raw.fif"),
+    _derived_case("derived_fif_gz_raw", "compressed FIF", "FIF.GZ", "_raw.fif.gz"),
+    _derived_case("derived_fif_epochs", "epoched FIF", "Epoched FIF", "-epo.fif"),
+    _derived_case("derived_edf", "EDF", "EDF", ".edf"),
+    _derived_case("derived_bdf", "BDF", "BDF", ".bdf"),
+    _derived_case("derived_brainvision", "BrainVision", "BrainVision", ".vhdr"),
+    _derived_case("derived_eeglab", "EEGLAB SET", "EEGLAB SET", ".set"),
     RealWorkflowCase(
         case_id="public_physionet_rest_edf",
         title="PhysioNet EEGMMI rest EDF import lifecycle",
@@ -619,80 +593,24 @@ REAL_WORKFLOW_CASES: tuple[RealWorkflowCase, ...] = (
 
 
 GENERATED_CONTRACT_CASES: tuple[RealWorkflowCase, ...] = (
-    RealWorkflowCase(
-        case_id="generated_csv_event_order",
-        title="Generated CSV label sequence aligned to EEG event order",
-        evidence_scope="generated_contract",
-        dataset_source_id="generated-external-label-contracts",
-        source_family="Generated contract fixture",
-        format_name="CSV labels",
-        tier_category="External label carriers",
-        source_entry="generated_csv_event_order",
-        source_hint="folder",
-        choice_profile="generated_csv_event_order",
-        expected_label_apply_status="applied",
-        expected_supervised_ready=True,
-        label_contract="csv_event_order",
+    _generated_label_case(
+        "csv_event_order",
+        "Generated CSV label sequence aligned to EEG event order",
+        "CSV labels",
     ),
-    RealWorkflowCase(
-        case_id="generated_csv_sample_time",
-        title="Generated CSV sample-index label placement",
-        evidence_scope="generated_contract",
-        dataset_source_id="generated-external-label-contracts",
-        source_family="Generated contract fixture",
-        format_name="CSV labels",
-        tier_category="External label carriers",
-        source_entry="generated_csv_sample_time",
-        source_hint="folder",
-        choice_profile="generated_csv_sample_time",
-        expected_label_apply_status="applied",
-        expected_supervised_ready=True,
-        label_contract="csv_sample_time",
+    _generated_label_case(
+        "csv_sample_time", "Generated CSV sample-index label placement", "CSV labels"
     ),
-    RealWorkflowCase(
-        case_id="generated_tsv_interval",
-        title="Generated TSV onset-duration interval placement",
-        evidence_scope="generated_contract",
-        dataset_source_id="generated-external-label-contracts",
-        source_family="Generated contract fixture",
-        format_name="TSV labels",
-        tier_category="External label carriers",
-        source_entry="generated_tsv_interval",
-        source_hint="folder",
-        choice_profile="generated_tsv_interval",
-        expected_label_apply_status="applied",
-        expected_supervised_ready=True,
-        label_contract="tsv_interval",
+    _generated_label_case(
+        "tsv_interval", "Generated TSV onset-duration interval placement", "TSV labels"
     ),
-    RealWorkflowCase(
-        case_id="generated_csv_event_code",
-        title="Generated CSV event-code label mapping",
-        evidence_scope="generated_contract",
-        dataset_source_id="generated-external-label-contracts",
-        source_family="Generated contract fixture",
-        format_name="CSV labels",
-        tier_category="External label carriers",
-        source_entry="generated_csv_event_code",
-        source_hint="folder",
-        choice_profile="generated_csv_event_code",
-        expected_label_apply_status="applied",
-        expected_supervised_ready=True,
-        label_contract="csv_event_code",
+    _generated_label_case(
+        "csv_event_code", "Generated CSV event-code label mapping", "CSV labels"
     ),
-    RealWorkflowCase(
-        case_id="generated_txt_event_order",
-        title="Generated TXT integer label sequence aligned to EEG event order",
-        evidence_scope="generated_contract",
-        dataset_source_id="generated-external-label-contracts",
-        source_family="Generated contract fixture",
-        format_name="TXT labels",
-        tier_category="External label carriers",
-        source_entry="generated_txt_event_order",
-        source_hint="folder",
-        choice_profile="generated_txt_event_order",
-        expected_label_apply_status="applied",
-        expected_supervised_ready=True,
-        label_contract="txt_event_order",
+    _generated_label_case(
+        "txt_event_order",
+        "Generated TXT integer label sequence aligned to EEG event order",
+        "TXT labels",
     ),
 )
 
@@ -1532,11 +1450,7 @@ def summarize_real_workflow_results(
         )
     )
     unexpected_passed_external_label_contracts = sorted(
-        {
-            contract
-            for contract in observed_passed_external_label_contracts
-            if contract not in REQUIRED_EXTERNAL_LABEL_CONTRACTS
-        }
+        observed_passed_external_label_contracts - REQUIRED_EXTERNAL_LABEL_CONTRACTS
     )
     missing_external_label_contracts = sorted(
         REQUIRED_EXTERNAL_LABEL_CONTRACTS.difference(passed_external_label_contracts)
@@ -1571,11 +1485,10 @@ def summarize_real_workflow_results(
     )
     passed_reviewed_case_ids = sorted(
         case_id
-        for case_id, requirement in REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS.items()
+        for case_id in REQUIRED_REVIEWED_LABEL_CASE_IDS
         if results_by_id.get(case_id, {}).get("status") == "passed"
-        and results_by_id[case_id].get("reviewed_evidence_tier")
-        == requirement.evidence_tier
-        and bool(results_by_id[case_id].get("reviewed_choice_preserved"))
+        and case_id not in downgraded_reviewed_case_ids
+        and case_id not in choice_failure_case_ids
     )
     missing_public_fact_case_ids = sorted(
         REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS.difference(results_by_id)
@@ -1587,24 +1500,26 @@ def summarize_real_workflow_results(
         and results_by_id[case_id].get("fixture_facts", {}).get("status") != "passed"
     )
     passed_public_fact_case_ids = sorted(
-        case_id
-        for case_id in REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS
-        if results_by_id.get(case_id, {}).get("fixture_facts", {}).get("status")
-        == "passed"
+        REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS.difference(
+            missing_public_fact_case_ids, failed_public_fact_case_ids
+        )
     )
     evidence_layers = {
         "checked_in_and_derived_formats": _summarize_evidence_layer(
             results_by_id,
+            passed_required_case_ids,
             REQUIRED_CHECKED_IN_AND_DERIVED_CASE_IDS,
             counts_toward_public_source_diversity=False,
         ),
         "generated_contracts": _summarize_evidence_layer(
             results_by_id,
+            passed_required_case_ids,
             REQUIRED_GENERATED_CONTRACT_CASE_IDS,
             counts_toward_public_source_diversity=False,
         ),
         "public_source_workflows": _summarize_evidence_layer(
             results_by_id,
+            passed_required_case_ids,
             REQUIRED_PUBLIC_SOURCE_WORKFLOW_CASE_IDS,
             counts_toward_public_source_diversity=True,
         ),
@@ -1616,77 +1531,43 @@ def summarize_real_workflow_results(
         if case_id in REQUIRED_REAL_WORKFLOW_CASE_IDS
         and result.get("status") != "passed"
     ]
-    _append_missing_failure(
-        strict_failures,
-        "Duplicate workflow evidence is not allowed",
-        duplicate_case_ids,
-    )
-    _append_missing_failure(
-        strict_failures,
-        "Evidence scope does not match the fixed case contract",
-        evidence_scope_mismatch_case_ids,
-    )
-    _append_missing_failure(
-        strict_failures,
-        "Required real-workflow cases are missing",
-        missing_required_case_ids,
-    )
-    _append_missing_failure(
-        strict_failures,
-        "Public source diversity is incomplete",
-        missing_public_families,
-    )
-    _append_missing_failure(
-        strict_failures,
-        "Tier format lifecycle coverage is incomplete",
-        missing_required_formats,
-    )
-    _append_missing_failure(
-        strict_failures,
-        "External label placement coverage is incomplete",
-        missing_external_label_contracts,
-    )
-    _append_missing_failure(
-        strict_failures,
-        "Reviewed internal-event coverage is incomplete",
-        missing_internal_event_profiles,
-    )
-    _append_missing_failure(
-        strict_failures,
-        "Required reviewed-label cases are missing",
-        missing_reviewed_case_ids,
-    )
-    _append_missing_failure(
-        strict_failures,
-        "Required reviewed-label evidence was downgraded",
-        downgraded_reviewed_case_ids,
-    )
-    _append_missing_failure(
-        strict_failures,
-        "Reviewed choices were not preserved",
-        choice_failure_case_ids,
-    )
-    _append_missing_failure(
-        strict_failures,
-        "Required public fixture fact cases are missing",
-        missing_public_fact_case_ids,
-    )
-    _append_missing_failure(
-        strict_failures,
-        "Pinned public fixture facts failed",
-        failed_public_fact_case_ids,
-    )
+    for label, values in (
+        ("Duplicate workflow evidence is not allowed", duplicate_case_ids),
+        (
+            "Evidence scope does not match the fixed case contract",
+            evidence_scope_mismatch_case_ids,
+        ),
+        ("Required real-workflow cases are missing", missing_required_case_ids),
+        ("Public source diversity is incomplete", missing_public_families),
+        ("Tier format lifecycle coverage is incomplete", missing_required_formats),
+        (
+            "External label placement coverage is incomplete",
+            missing_external_label_contracts,
+        ),
+        (
+            "Reviewed internal-event coverage is incomplete",
+            missing_internal_event_profiles,
+        ),
+        ("Required reviewed-label cases are missing", missing_reviewed_case_ids),
+        (
+            "Required reviewed-label evidence was downgraded",
+            downgraded_reviewed_case_ids,
+        ),
+        ("Reviewed choices were not preserved", choice_failure_case_ids),
+        (
+            "Required public fixture fact cases are missing",
+            missing_public_fact_case_ids,
+        ),
+        ("Pinned public fixture facts failed", failed_public_fact_case_ids),
+    ):
+        if values:
+            strict_failures.append(f"{label}: {', '.join(values)}.")
 
-    missing_status_count = sum(
-        result.get("status") == "missing"
+    statuses = [
+        result.get("status")
         for case_id, result in results_by_id.items()
         if case_id in REQUIRED_REAL_WORKFLOW_CASE_IDS
-    )
-    failed_status_count = sum(
-        result.get("status") == "failed"
-        for case_id, result in results_by_id.items()
-        if case_id in REQUIRED_REAL_WORKFLOW_CASE_IDS
-    )
+    ]
     return {
         "workflow_stages": list(WORKFLOW_STAGES),
         "required_case_count": len(REQUIRED_REAL_WORKFLOW_CASE_IDS),
@@ -1696,8 +1577,9 @@ def summarize_real_workflow_results(
         "missing_required_case_ids": missing_required_case_ids,
         "duplicate_case_ids": duplicate_case_ids,
         "evidence_scope_mismatch_case_ids": evidence_scope_mismatch_case_ids,
-        "missing_case_count": missing_status_count + len(missing_required_case_ids),
-        "failed_case_count": failed_status_count,
+        "missing_case_count": statuses.count("missing")
+        + len(missing_required_case_ids),
+        "failed_case_count": statuses.count("failed"),
         "public_case_count": len(REQUIRED_PUBLIC_SOURCE_WORKFLOW_CASE_IDS),
         "passed_public_case_count": sum(
             result.get("status") == "passed" for result in public_results
@@ -1748,27 +1630,15 @@ def summarize_real_workflow_results(
 
 def _summarize_evidence_layer(
     results_by_id: dict[str, dict[str, Any]],
+    passed_required_case_ids: list[str],
     required_case_ids: frozenset[str],
     *,
     counts_toward_public_source_diversity: bool,
 ) -> dict[str, Any]:
     missing_case_ids = sorted(required_case_ids.difference(results_by_id))
+    passed_case_ids = required_case_ids.intersection(passed_required_case_ids)
     failed_case_ids = sorted(
-        case_id
-        for case_id in required_case_ids
-        if case_id in results_by_id
-        and (
-            results_by_id[case_id].get("status") != "passed"
-            or results_by_id[case_id].get("evidence_scope")
-            != REQUIRED_CASE_EVIDENCE_SCOPES[case_id]
-        )
-    )
-    passed_case_ids = sorted(
-        case_id
-        for case_id in required_case_ids
-        if results_by_id.get(case_id, {}).get("status") == "passed"
-        and results_by_id[case_id].get("evidence_scope")
-        == REQUIRED_CASE_EVIDENCE_SCOPES[case_id]
+        required_case_ids.difference(missing_case_ids, passed_case_ids)
     )
     return {
         "required_case_count": len(required_case_ids),
@@ -1782,15 +1652,6 @@ def _summarize_evidence_layer(
             counts_toward_public_source_diversity
         ),
     }
-
-
-def _append_missing_failure(
-    failures: list[str],
-    label: str,
-    values: list[str],
-) -> None:
-    if values:
-        failures.append(f"{label}: {', '.join(values)}.")
 
 
 def _write_generated_contract_fixtures(root: Path) -> None:
@@ -1978,16 +1839,11 @@ def _workflow_choices(
             "label_event_codes": ["7"],
             "not_label_event_codes": ["0", "109"],
         },
+        "sccn_internal": {
+            "label_event_codes": [],
+            "not_label_event_codes": ["rt", "square"],
+        },
     }
-    if case.choice_profile == "sccn_internal":
-        return {
-            "label_carrier": "embedded_events",
-            "internal_event_selection": {
-                "label_event_codes": [],
-                "not_label_event_codes": ["rt", "square"],
-                "class_map": {},
-            },
-        }
     if case.choice_profile in internal_profiles:
         selection: dict[str, Any] = dict(internal_profiles[case.choice_profile])
         selection["class_map"] = {code: code for code in selection["label_event_codes"]}
@@ -2030,56 +1886,44 @@ def _workflow_choices(
     if case.choice_profile in GENERATED_LABEL_FILENAMES:
         eeg_path = source_path / GENERATED_EEG_FILENAME
         label_path = source_path / GENERATED_LABEL_FILENAMES[case.choice_profile]
-        choice: dict[str, Any]
-        class_map: dict[str, str]
-        if case.choice_profile == "generated_csv_event_order":
-            choice = {
-                "label_field": "label",
-                "target_event_codes": ["768"],
-                "placement_method": "eeg_event",
-                "time_model": "trial_order",
-                "granularity": "trial",
-            }
+        choice: dict[str, Any] = {
+            "label_field": "label",
+            "granularity": "trial",
+        }
+        class_map = {"left": "Left", "right": "Right"}
+        if case.choice_profile in {
+            "generated_csv_event_order",
+            "generated_txt_event_order",
+        }:
+            if case.choice_profile == "generated_txt_event_order":
+                choice["label_field"] = "line label sequence"
+            choice.update(
+                target_event_codes=["768"],
+                placement_method="eeg_event",
+                time_model="trial_order",
+            )
             class_map = {"1": "Left", "2": "Right"}
         elif case.choice_profile == "generated_csv_sample_time":
-            choice = {
-                "label_field": "label",
-                "anchor": "sample",
-                "placement_method": "time_field",
-                "time_model": "sample_index",
-                "sample_index_base": "zero_based",
-                "sample_index_origin": "recording_relative",
-                "granularity": "trial",
-            }
-            class_map = {"left": "Left", "right": "Right"}
+            choice.update(
+                anchor="sample",
+                placement_method="time_field",
+                time_model="sample_index",
+                sample_index_base="zero_based",
+                sample_index_origin="recording_relative",
+            )
         elif case.choice_profile == "generated_tsv_interval":
-            choice = {
-                "label_field": "label",
-                "anchor": "onset",
-                "duration_field": "duration",
-                "placement_method": "interval",
-                "time_model": "seconds",
-                "granularity": "trial",
-            }
-            class_map = {"left": "Left", "right": "Right"}
+            choice.update(
+                anchor="onset",
+                duration_field="duration",
+                placement_method="interval",
+                time_model="seconds",
+            )
         elif case.choice_profile == "generated_csv_event_code":
-            choice = {
-                "label_field": "label",
-                "anchor": "event_code",
-                "placement_method": "event_code",
-                "time_model": "seconds",
-                "granularity": "trial",
-            }
-            class_map = {"left": "Left", "right": "Right"}
+            choice.update(
+                anchor="event_code", placement_method="event_code", time_model="seconds"
+            )
         else:
-            choice = {
-                "label_field": "line label sequence",
-                "target_event_codes": ["768"],
-                "placement_method": "eeg_event",
-                "time_model": "trial_order",
-                "granularity": "trial",
-            }
-            class_map = {"1": "Left", "2": "Right"}
+            raise ValueError(f"Unknown generated label profile: {case.choice_profile}")
         choice["value_decisions"] = _class_value_decisions(class_map)
         choice["target_file"] = eeg_path.name
         return {

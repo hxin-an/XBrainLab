@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,6 +18,7 @@ from .registry import (
     select_datasets,
 )
 from .storage import (
+    RUN_ID_PATTERN,
     build_plan,
     default_plan_path,
     load_validated_plan,
@@ -26,8 +26,6 @@ from .storage import (
     validate_plan_cache,
     write_json_atomic,
 )
-
-RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def build_parser() -> argparse.ArgumentParser:

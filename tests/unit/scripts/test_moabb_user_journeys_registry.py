@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -218,8 +217,16 @@ def test_ofner_quality_floor_is_fixed_before_held_out_test_read() -> None:
     assert "once" in quality["test_access_policy"]
 
 
+@pytest.mark.parametrize("field", ["url", "source_metadata_url"])
+def test_registry_rejects_unapproved_sources(field):
+    registry = load_registry()
+    registry["datasets"][0]["files"][0][field] = "https://example.invalid/eeg"
+    with pytest.raises(ValueError, match=f"{field} must be an approved"):
+        validate_registry(registry, repo_root=REPO_ROOT)
+
+
 def test_registry_rejects_one_epoch_showcase() -> None:
-    registry = deepcopy(load_registry())
+    registry = load_registry()
     registry["datasets"][0]["workflow"]["training_profiles"]["showcase"]["epochs"] = 1
 
     with pytest.raises(ValueError, match="showcase profile"):

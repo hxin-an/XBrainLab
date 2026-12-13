@@ -28,9 +28,6 @@ from scripts.validation.fetch_public_eeg_fixtures import (
     TEACHER_PREFLIGHT_MAX_BYTES,
     FixtureFile,
     FixtureGroup,
-    _mne_bids_tiny_downloads,
-    _openneuro_p300_downloads,
-    _openneuro_p300_multisubject_downloads,
     download_fixture_file,
     fixture_file_is_valid,
     fixture_groups_for_profile,
@@ -162,7 +159,11 @@ def test_downloader_and_required_gate_consumer_share_configured_root(
 
 
 def test_mne_bids_tiny_downloads_are_pinned_external_bids_files():
-    downloads = _mne_bids_tiny_downloads()
+    downloads = next(
+        group["files"]
+        for group in fixture_groups_for_profile("required-ci")
+        if group["name"] == MNE_BIDS_TINY_NAME
+    )
     filenames = {download["filename"] for download in downloads}
 
     assert MNE_BIDS_TINY_ENTRYPOINT in filenames
@@ -277,6 +278,25 @@ def test_required_ci_profile_is_small_pinned_and_source_diverse():
     )
 
 
+@pytest.mark.parametrize(
+    ("profile", "limit"),
+    [
+        ("required-ci", 220),
+        ("teacher-preflight", 320),
+        ("p300-multisubject", 700),
+    ],
+)
+def test_profile_size_limit_is_enforced_before_io(monkeypatch, profile, limit):
+    monkeypatch.setattr(sys, "argv", ["fetch", "--profile", profile, "--list"])
+    monkeypatch.setattr(
+        fixture_fetcher,
+        "fixture_profile_size_bytes",
+        lambda groups: limit * 1024**2 + 1,
+    )
+    with pytest.raises(ValueError, match="exceeds its download boundary"):
+        fixture_fetcher.main()
+
+
 def test_required_ci_profile_rejects_incomplete_manifest(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -335,7 +355,12 @@ def test_default_download_profile_stays_within_compact_ci_boundary() -> None:
 
 
 def test_openneuro_p300_manifest_contains_three_paired_bids_runs():
-    downloads = _openneuro_p300_downloads()
+    openneuro_group = next(
+        group
+        for group in fixture_groups_for_profile("teacher-preflight")
+        if group["name"] == OPENNEURO_P300_NAME
+    )
+    downloads = openneuro_group["files"]
     filenames = {download["filename"] for download in downloads}
 
     assert f"{OPENNEURO_P300_NAME}/dataset_description.json" in filenames
@@ -349,11 +374,6 @@ def test_openneuro_p300_manifest_contains_three_paired_bids_runs():
         for download in downloads
     )
     assert all(len(download["sha256"]) == 64 for download in downloads)
-    openneuro_group = next(
-        group
-        for group in fixture_groups_for_profile("teacher-preflight")
-        if group["name"] == OPENNEURO_P300_NAME
-    )
     assert OPENNEURO_P300_VERSION == "1.1.2"
     assert OPENNEURO_P300_VERSION in openneuro_group["source"]
 
@@ -362,7 +382,11 @@ def test_p300_multisubject_profile_adds_two_complete_subjects_without_expanding_
     required_groups = fixture_groups_for_profile("required-ci")
     multisubject_groups = fixture_groups_for_profile("p300-multisubject")
     multisubject_names = {str(group["name"]) for group in multisubject_groups}
-    downloads = _openneuro_p300_multisubject_downloads()
+    downloads = next(
+        group["files"]
+        for group in multisubject_groups
+        if group["name"] == OPENNEURO_P300_MULTISUBJECT_NAME
+    )
     filenames = {download["filename"] for download in downloads}
 
     assert multisubject_names == set(P300_MULTISUBJECT_GROUP_NAMES)
