@@ -1,5 +1,6 @@
 import threading
 import time
+from contextlib import contextmanager
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -734,9 +735,8 @@ def test_stop_after_terminal_completion_preserves_completed_truth(
     assert trainer.get_progress_text() == "Pending"
 
 
-def test_run_bound_stop_accepts_progress_but_rejects_a_second_stop(
-    training_plan_holders,
-):
+@contextmanager
+def _running_trainer(training_plan_holders):
     trainer = Trainer(training_plan_holders)
     started = threading.Event()
     release = threading.Event()
@@ -749,6 +749,17 @@ def test_run_bound_stop_accepts_progress_but_rejects_a_second_stop(
     trainer.run(interact=True)
     try:
         assert started.wait(timeout=2)
+        yield trainer
+    finally:
+        trainer.stop()
+        release.set()
+        assert trainer.wait_for_completion(timeout=3)
+
+
+def test_run_bound_stop_accepts_progress_but_rejects_a_second_stop(
+    training_plan_holders,
+):
+    with _running_trainer(training_plan_holders) as trainer:
         reviewed = trainer.get_terminal_outcome()
         with trainer._state_tracker.mutation():
             training_plan_holders[0].train_record_list[0].epoch = 1
@@ -757,28 +768,13 @@ def test_run_bound_stop_accepts_progress_but_rejects_a_second_stop(
             trainer.get_terminal_outcome().state is TrainingOutcomeState.STOP_REQUESTED
         )
         assert trainer.stop(expected_run=reviewed.run) is None
-    finally:
-        trainer.stop()
-        release.set()
-        assert trainer.wait_for_completion(timeout=3)
 
 
 @pytest.mark.parametrize("replacement", [False, True])
 def test_run_bound_stop_cannot_interrupt_a_different_running_run(
     training_plan_holders, replacement
 ):
-    trainer = Trainer(training_plan_holders)
-    started = threading.Event()
-    release = threading.Event()
-
-    def train():
-        started.set()
-        assert release.wait(timeout=5)
-
-    training_plan_holders[0].train = train
-    trainer.run(interact=True)
-    try:
-        assert started.wait(timeout=2)
+    with _running_trainer(training_plan_holders) as trainer:
         current = trainer.get_terminal_outcome()
         wrong_run = TrainingRunIdentity(
             trainer_id="replaced-trainer" if replacement else current.run.trainer_id,
@@ -788,10 +784,6 @@ def test_run_bound_stop_cannot_interrupt_a_different_running_run(
         assert trainer.get_terminal_outcome() == current
         assert not trainer.interrupt
         assert not training_plan_holders[0].interrupt
-    finally:
-        trainer.stop()
-        release.set()
-        assert trainer.wait_for_completion(timeout=3)
 
 
 def test_run_bound_stop_rejects_a_completed_run(training_plan_holders):

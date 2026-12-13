@@ -5,18 +5,21 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 from weakref import ref
 
-import mne
-import numpy as np
 import pytest
 from PyQt6 import sip
 from PyQt6.QtCore import QCoreApplication, QThread, QTimer
 from PyQt6.QtWidgets import QWidget
 
+from tests.unit.backend.application.preprocess_test_support import (
+    _minimal_raw,
+    settle_reviewed_montage,
+)
 from XBrainLab.backend.application import (
     ApplicationViewPublication,
     ChangedState,
@@ -31,18 +34,13 @@ from XBrainLab.backend.application import (
     TrainCommand,
     get_application_service,
 )
-from XBrainLab.backend.application.bids_montage_preparation import (
-    MontagePreparationSnapshot,
-)
 from XBrainLab.backend.application.epoch_context import EpochDialogContext
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.runtime import get_initialized_application_service
-from XBrainLab.backend.application.state import PreparedCommandBoundary
 from XBrainLab.backend.application.view_publication import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     PUBLIC_VIEW_UNAVAILABLE_MESSAGE,
 )
-from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
 from XBrainLab.ui import (
     application_capabilities,
@@ -604,37 +602,11 @@ def test_execute_application_command_forwards_expected_publication_generation(
 
 def test_execute_application_command_preserves_reviewed_preprocess_boundary(qtbot):
     study = Study()
-    raw = Raw(
-        "channels.fif",
-        mne.io.RawArray(
-            np.zeros((2, 500)),
-            mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-            verbose="ERROR",
-        ),
-    )
+    raw = _minimal_raw(Path("channels.fif"), channel_names=("C3", "C4"))
     study.set_loaded_data_list([raw], force_update=True)
     widget = _study_widget(qtbot, study)
     service = get_application_service(study)
-    montage_status = [
-        MontagePreparationSnapshot.pending(
-            generation=1,
-            recording_paths=("channels.fif",),
-        )
-    ]
-    service.state_snapshot.montage_snapshot_provider = lambda: montage_status[0]
-    reviewed = service._view_coordinator.refresh_opportunistic()
-    reviewed_boundary = PreparedCommandBoundary(
-        publication_generation=reviewed.generation,
-        publication_revision=reviewed.revision,
-        state=reviewed.state,
-    )
-    montage_status[0] = MontagePreparationSnapshot(
-        state="ready",
-        generation=1,
-        requested_recording_paths=("channels.fif",),
-    )
-    current = service._view_coordinator.refresh_opportunistic()
-    assert current.generation > reviewed.generation
+    reviewed_boundary = settle_reviewed_montage(service)
 
     result = execute_application_command(
         widget,
@@ -642,7 +614,7 @@ def test_execute_application_command_preserves_reviewed_preprocess_boundary(qtbo
             operation=PreprocessOperation.SELECT_CHANNELS,
             channels=["C3"],
         ),
-        expected_publication_generation=reviewed.generation,
+        expected_publication_generation=reviewed_boundary.publication_generation,
         reviewed_preprocess_boundary=reviewed_boundary,
     )
 
@@ -920,6 +892,26 @@ def test_execute_application_command_async_forwards_expected_publication_generat
     assert received_generations == [41]
 
 
+def _schedule_handoff_query(widget, runtime, request_id, terminal):
+    completion = InteractionCompletionSession(
+        request_id=request_id,
+        command_name="query_state",
+        on_terminal=terminal.append,
+    )
+
+    with bind_interaction_completion(completion):
+        started = execute_application_command_async(
+            widget,
+            QueryStateCommand(),
+            on_result=lambda _result: None,
+            runtime=runtime,
+        )
+
+    assert started is True
+    assert completion.has_scheduled_command is True
+    assert terminal == []
+
+
 def test_async_application_command_reports_correlated_handoff_terminal_callback(
     qtbot,
     monkeypatch,
@@ -936,23 +928,7 @@ def test_async_application_command_reports_correlated_handoff_terminal_callback(
     )
     runtime = _ApplicationRuntimeFake(execute=lambda _command: result)
 
-    completion = InteractionCompletionSession(
-        request_id="handoff-1",
-        command_name="query_state",
-        on_terminal=terminal.append,
-    )
-
-    with bind_interaction_completion(completion):
-        started = execute_application_command_async(
-            widget,
-            QueryStateCommand(),
-            on_result=lambda _result: None,
-            runtime=runtime,
-        )
-
-    assert started is True
-    assert completion.has_scheduled_command is True
-    assert terminal == []
+    _schedule_handoff_query(widget, runtime, "handoff-1", terminal)
 
     workers[0].run()
 
@@ -975,22 +951,7 @@ def test_async_application_command_finished_without_outcome_fails_handoff(
         ),
     )
 
-    completion = InteractionCompletionSession(
-        request_id="handoff-finished-only",
-        command_name="query_state",
-        on_terminal=terminal.append,
-    )
-
-    with bind_interaction_completion(completion):
-        started = execute_application_command_async(
-            widget,
-            QueryStateCommand(),
-            on_result=lambda _result: None,
-            runtime=runtime,
-        )
-
-    assert started is True
-    assert terminal == []
+    _schedule_handoff_query(widget, runtime, "handoff-finished-only", terminal)
 
     workers[0].signals.finished.emit()
 

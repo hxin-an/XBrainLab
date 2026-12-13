@@ -9,52 +9,26 @@ import pytest
 import scipy.io
 
 import XBrainLab.backend.dataset.epochs as epochs_module
+from tests.unit.backend import recording_fixtures
+from tests.unit.backend.recording_fixtures import (
+    block_size,
+    ch_names,
+    epoch_duration,
+    event_id,
+    fs,
+    n_class,
+    n_trial,
+    session_list,
+    subject_list,
+)
 from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.preprocessor.resample import Resample
 from XBrainLab.backend.preprocessor.time_epoch import TimeEpoch
 from XBrainLab.backend.preprocessor.window_epoch import WindowEpoch
 
-epoch_duration = 3
-n_class = 2
-n_trial = 3
-fs = 5
-block_size = n_class * n_trial
-subject_list = ["1", "2", "3"]
-session_list = ["1", "2"]
-event_id = {"c1": 0, "c2": 1}
-ch_names = ["O1", "O2"]
-
-
-@pytest.fixture
-def preprocessed_data_list():
-    events = np.zeros((n_class * n_trial, 3), dtype=int)
-    events[:, 0] = np.arange(events.shape[0])
-    events[:, 2] = np.arange(n_class).repeat(n_trial)
-
-    ch_types = "eeg"
-
-    result = []
-    for subject in subject_list:
-        for session in session_list:
-            base = int(subject) * 100000 + int(session) * 1000
-            info = mne.create_info(ch_names=ch_names, sfreq=fs, ch_types=ch_types)
-            data = np.zeros((len(events), len(ch_names), epoch_duration * fs))
-            for i in range(len(events)):
-                data[i, :, :] = base + events[i, 0]
-            epochs = mne.EpochsArray(
-                data, info, events=events, tmin=0, event_id=event_id
-            )
-            raw = Raw(f"test/sub-{subject}_ses-{session}.fif", epochs)
-            raw.set_subject_name(subject)
-            raw.set_session_name(session)
-            result.append(raw)
-    return result
-
-
-@pytest.fixture
-def epochs(preprocessed_data_list):
-    return Epochs(preprocessed_data_list)
+epochs = recording_fixtures.epochs
+preprocessed_data_list = recording_fixtures.preprocessed_data_list
 
 
 def test_epochs_args_error():

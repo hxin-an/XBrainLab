@@ -206,20 +206,7 @@ def test_external_nested_arbitrary_fdt_reference_uses_exact_sidecar_size(
     assert detail["materializes_signal_data"] is False
 
 
-def test_bids_external_fdt_resolution_uses_index_without_directory_walk(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from XBrainLab.backend.load_data.bids_dataset_index import (
-        build_bids_dataset_index,
-    )
-
-    eeg_dir = tmp_path / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True)
-    (tmp_path / "dataset_description.json").write_text(
-        '{"Name":"eeglab","BIDSVersion":"1.11.0"}',
-        encoding="utf-8",
-    )
+def _write_bids_external_set(eeg_dir: Path) -> tuple[Path, Path]:
     fdt_path = eeg_dir / "sub-01_task-rest_eeg.fdt"
     fdt_path.write_bytes(b"\0" * (2 * 20 * 4))
     set_path = eeg_dir / "sub-01_task-rest_eeg.set"
@@ -235,6 +222,24 @@ def test_bids_external_fdt_resolution_uses_index_without_directory_walk(
         },
         do_compression=True,
     )
+    return set_path, fdt_path
+
+
+def test_bids_external_fdt_resolution_uses_index_without_directory_walk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from XBrainLab.backend.load_data.bids_dataset_index import (
+        build_bids_dataset_index,
+    )
+
+    eeg_dir = tmp_path / "sub-01" / "eeg"
+    eeg_dir.mkdir(parents=True)
+    (tmp_path / "dataset_description.json").write_text(
+        '{"Name":"eeglab","BIDSVersion":"1.11.0"}',
+        encoding="utf-8",
+    )
+    set_path, fdt_path = _write_bids_external_set(eeg_dir)
     build_bids_dataset_index(tmp_path)
 
     def _forbid_rewalk(_path: Path):
@@ -266,21 +271,7 @@ def test_nested_bids_eeglab_falls_back_when_parent_index_does_not_own_recording(
         '{"Name":"nested","BIDSVersion":"1.11.0"}',
         encoding="utf-8",
     )
-    fdt_path = eeg_dir / "sub-01_task-rest_eeg.fdt"
-    fdt_path.write_bytes(b"\0" * (2 * 20 * 4))
-    set_path = eeg_dir / "sub-01_task-rest_eeg.set"
-    savemat(
-        set_path,
-        {
-            "EEG": {
-                "data": fdt_path.name,
-                "nbchan": 2.0,
-                "pnts": 20.0,
-                "trials": 1.0,
-            }
-        },
-        do_compression=True,
-    )
+    set_path, fdt_path = _write_bids_external_set(eeg_dir)
     parent_index = build_bids_dataset_index(parent_root)
     assert parent_index.contains_recording(set_path) is False
 

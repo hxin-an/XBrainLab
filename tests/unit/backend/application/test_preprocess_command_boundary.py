@@ -19,7 +19,9 @@ from tests.unit.backend.application.application_test_support import (
 from tests.unit.backend.application.preprocess_test_support import (
     _apply_reviewed_epoch_fixture,
     _minimal_raw,
+    _reviewed_boundary,
     _write_reviewed_epoch_fixture,
+    settle_reviewed_montage,
 )
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -40,7 +42,6 @@ from XBrainLab.backend.application.resource_guard import (
     ResourceChecker,
     ResourceCheckResult,
 )
-from XBrainLab.backend.application.state import PreparedCommandBoundary
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
 from XBrainLab.backend.preprocessor.channel_selection import ChannelSelection
@@ -279,6 +280,25 @@ def test_reviewed_epoch_selection_keeps_exact_codes_and_all_alias_matches(
         service.close()
 
 
+def _assert_epoch_rejection_preserved_recordings(
+    study, original_preprocessed, original_loaded, original_samples
+):
+    assert study.preprocessed_data_list is original_preprocessed
+    assert len(study.loaded_data_list) == len(original_loaded)
+    assert all(
+        current is original
+        for current, original in zip(
+            study.loaded_data_list, original_loaded, strict=True
+        )
+    )
+    for raw, samples in zip(
+        study.preprocessed_data_list, original_samples, strict=True
+    ):
+        np.testing.assert_array_equal(raw.get_mne().get_data(), samples)
+    assert study.epoch_data is None
+    assert study.is_locked() is False
+
+
 @pytest.mark.parametrize(
     ("event_ids", "accepted"),
     [
@@ -345,19 +365,9 @@ def test_prepared_epoch_uses_reviewed_display_aliases_and_rejects_unreviewed_tar
             assert result.message == (
                 "EEG epoch target is not in the reviewed import labels: Artifact."
             )
-            assert service.study.preprocessed_data_list is original_preprocessed
-            assert all(
-                current is original
-                for current, original in zip(
-                    service.study.loaded_data_list, original_loaded, strict=True
-                )
+            _assert_epoch_rejection_preserved_recordings(
+                service.study, original_preprocessed, original_loaded, original_samples
             )
-            for raw, samples in zip(
-                service.study.preprocessed_data_list, original_samples, strict=True
-            ):
-                np.testing.assert_array_equal(raw.get_mne().get_data(), samples)
-            assert service.study.epoch_data is None
-            assert service.study.is_locked() is False
     finally:
         service.close()
 
@@ -511,20 +521,9 @@ def test_prepared_epoch_ram_denial_precedes_eeg_copy_and_publication(
         assert result.message == blocking.message
         assert result.diagnostics["resource_preflight"] == blocking.to_diagnostics()
         copy_spy.assert_not_called()
-        assert service.study.preprocessed_data_list is original_preprocessed
-        assert len(service.study.loaded_data_list) == len(original_loaded)
-        assert all(
-            current is original
-            for current, original in zip(
-                service.study.loaded_data_list, original_loaded, strict=True
-            )
+        _assert_epoch_rejection_preserved_recordings(
+            service.study, original_preprocessed, original_loaded, original_samples
         )
-        for raw, samples in zip(
-            service.study.preprocessed_data_list, original_samples, strict=True
-        ):
-            np.testing.assert_array_equal(raw.get_mne().get_data(), samples)
-        assert service.study.epoch_data is None
-        assert service.study.is_locked() is False
     finally:
         service.close()
 
@@ -778,29 +777,21 @@ def _two_channel_study() -> Study:
     return study
 
 
+def _select_reviewed_channel(service, boundary):
+    return service.execute(
+        PreprocessCommand(
+            operation=PreprocessOperation.SELECT_CHANNELS,
+            channels=["C3"],
+        ),
+        expected_publication_generation=boundary.publication_generation,
+        reviewed_preprocess_boundary=boundary,
+    )
+
+
 def test_channel_selection_allows_reviewed_montage_settle_before_admission() -> None:
     study = _two_channel_study()
     service = ApplicationService(study)
-    montage_status = [
-        MontagePreparationSnapshot.pending(
-            generation=1,
-            recording_paths=("channels.fif",),
-        )
-    ]
-    service.state_snapshot.montage_snapshot_provider = lambda: montage_status[0]
-    reviewed = service._view_coordinator.refresh_opportunistic()
-    reviewed_boundary = PreparedCommandBoundary(
-        publication_generation=reviewed.generation,
-        publication_revision=reviewed.revision,
-        state=reviewed.state,
-    )
-    montage_status[0] = MontagePreparationSnapshot(
-        state="ready",
-        generation=1,
-        requested_recording_paths=("channels.fif",),
-    )
-    current = service._view_coordinator.refresh_opportunistic()
-    assert current.generation > reviewed.generation
+    reviewed_boundary = settle_reviewed_montage(service)
     loaded_publications = 0
     original_set_loaded_data_list = study.set_loaded_data_list
 
@@ -811,14 +802,7 @@ def test_channel_selection_allows_reviewed_montage_settle_before_admission() -> 
 
     study.set_loaded_data_list = set_loaded_data_list_once
 
-    result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.SELECT_CHANNELS,
-            channels=["C3"],
-        ),
-        expected_publication_generation=reviewed.generation,
-        reviewed_preprocess_boundary=reviewed_boundary,
-    )
+    result = _select_reviewed_channel(service, reviewed_boundary)
 
     assert result.ok
     assert loaded_publications == 1
@@ -835,22 +819,11 @@ def test_channel_selection_reviewed_boundary_rejects_material_state_change() -> 
     study = _two_channel_study()
     service = ApplicationService(study)
     reviewed = service.get_view_publication()
-    reviewed_boundary = PreparedCommandBoundary(
-        publication_generation=reviewed.generation,
-        publication_revision=reviewed.revision,
-        state=reviewed.state,
-    )
+    reviewed_boundary = _reviewed_boundary(reviewed)
     changed = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
     assert changed.ok
 
-    result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.SELECT_CHANNELS,
-            channels=["C3"],
-        ),
-        expected_publication_generation=reviewed.generation,
-        reviewed_preprocess_boundary=reviewed_boundary,
-    )
+    result = _select_reviewed_channel(service, reviewed_boundary)
 
     assert result.failed
     assert result.error_type is ErrorType.PRECONDITION
@@ -865,21 +838,10 @@ def test_channel_selection_reviewed_boundary_rejects_unusable_publication() -> N
     study = _two_channel_study()
     service = ApplicationService(study)
     reviewed = service.get_view_publication()
-    reviewed_boundary = PreparedCommandBoundary(
-        publication_generation=reviewed.generation,
-        publication_revision=reviewed.revision,
-        state=reviewed.state,
-    )
+    reviewed_boundary = _reviewed_boundary(reviewed)
     service._view_coordinator.mark_stale("publication unavailable")
 
-    result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.SELECT_CHANNELS,
-            channels=["C3"],
-        ),
-        expected_publication_generation=reviewed.generation,
-        reviewed_preprocess_boundary=reviewed_boundary,
-    )
+    result = _select_reviewed_channel(service, reviewed_boundary)
 
     assert result.failed
     assert result.error_type is ErrorType.PRECONDITION

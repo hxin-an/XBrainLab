@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.unit.backend.resource_fixtures import observe_numpy_hash_chunks
 from XBrainLab.backend.saliency import provenance
 from XBrainLab.backend.saliency.provenance import (
     SALIENCY_CONTEXT_SCHEMA_VERSION,
@@ -191,21 +192,7 @@ def test_numpy_hashing_materializes_only_bounded_chunks(monkeypatch) -> None:
     chunk_bytes = 64
     source = np.arange(4096, dtype=np.float32).reshape(64, 64).T
     guarded = source.view(_NoWholeArrayMaterialization)
-    seen_chunk_bytes: list[int] = []
-    original_chunk_view = provenance._numpy_chunk_as_byte_view
-
-    def checked_chunk_view(chunk: np.ndarray) -> memoryview:
-        seen_chunk_bytes.append(int(chunk.nbytes))
-        assert chunk.nbytes <= chunk_bytes
-        return original_chunk_view(chunk)
-
-    monkeypatch.setattr(provenance, "_ARRAY_HASH_CHUNK_BYTES", chunk_bytes)
-    monkeypatch.setattr(
-        provenance,
-        "_numpy_chunk_as_byte_view",
-        checked_chunk_view,
-    )
-
+    seen_chunk_bytes = observe_numpy_hash_chunks(monkeypatch, chunk_bytes)
     fingerprint_saliency_model_state({"weight": guarded})
 
     assert len(seen_chunk_bytes) > 1

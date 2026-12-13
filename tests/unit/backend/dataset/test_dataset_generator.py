@@ -2,6 +2,13 @@ import numpy as np
 import pytest
 
 import XBrainLab.backend.dataset.epochs as epochs_module
+from tests.unit.backend.recording_fixtures import (
+    block_size,
+    epochs,  # noqa: F401
+    preprocessed_data_list,  # noqa: F401
+    session_list,
+    subject_list,
+)
 from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.splitting.allocation import DatasetGenerator
 from XBrainLab.backend.splitting.audit import audit_dataset_splits
@@ -11,14 +18,6 @@ from XBrainLab.backend.splitting.options import (
     SplitUnit,
     TrainingType,
     ValSplitByType,
-)
-
-from .test_epochs import (
-    block_size,
-    epochs,  # noqa: F401
-    preprocessed_data_list,  # noqa: F401
-    session_list,
-    subject_list,
 )
 
 

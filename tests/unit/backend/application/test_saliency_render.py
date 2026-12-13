@@ -235,12 +235,9 @@ def _publisher_for_holders(holders, *, montage_provider=None):
     )
 
 
-def _manual_geometry_publisher(
-    positions: tuple[tuple[float, float, float], ...],
-    *,
-    values: tuple[np.ndarray, np.ndarray] | None = None,
-) -> tuple[SaliencyRenderPublisher, SaliencyRunIdentity]:
-    epoch_data = _EpochDataWithManualGeometry(positions)
+def _geometry_holder(
+    epoch_data: _EpochData, values: tuple[np.ndarray, np.ndarray] | None = None
+) -> _Holder:
     record = _Record(
         values
         if values is not None
@@ -249,13 +246,22 @@ def _manual_geometry_publisher(
             np.full((1, 4, 4), 2.0, dtype=np.float32),
         )
     )
-    holder = _Holder(
+    return _Holder(
         epoch_data,
         SimpleNamespace(is_cross_validation=False),
         _Run(record),
         plan_index=0,
         test_mask=(True,),
     )
+
+
+def _manual_geometry_publisher(
+    positions: tuple[tuple[float, float, float], ...],
+    *,
+    values: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[SaliencyRenderPublisher, SaliencyRunIdentity]:
+    epoch_data = _EpochDataWithManualGeometry(positions)
+    holder = _geometry_holder(epoch_data, values)
     publisher = _publisher_for_holders((holder,))
     return publisher, SaliencyRunIdentity(SaliencyPlanIdentity(0), 0)
 
@@ -382,20 +388,7 @@ def test_cross_fold_saliency_keeps_appended_training_rounds_separate() -> None:
 
 
 def test_bids_geometry_requires_full_coverage_without_subsetting() -> None:
-    epoch_data = _EpochDataWithPartialBidsGeometry()
-    record = _Record(
-        (
-            np.ones((1, 4, 4), dtype=np.float32),
-            np.full((1, 4, 4), 2.0, dtype=np.float32),
-        )
-    )
-    holder = _Holder(
-        epoch_data,
-        SimpleNamespace(is_cross_validation=False),
-        _Run(record),
-        plan_index=0,
-        test_mask=(True,),
-    )
+    holder = _geometry_holder(_EpochDataWithPartialBidsGeometry())
     montage = SimpleNamespace(
         source="bids",
         channel_names=("C3", "C4", "Cz"),

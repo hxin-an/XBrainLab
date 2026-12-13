@@ -1,12 +1,13 @@
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import mne
 import numpy as np
 import pytest
 from PyQt6.QtWidgets import QLabel, QPushButton, QWidget
 
+from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from XBrainLab.backend.application import (
     ApplyMontageCommand,
     ChangedState,
@@ -658,17 +659,9 @@ def test_channel_selection_uses_captured_channels_when_montage_settles(
     from XBrainLab.backend.application.bids_montage_preparation import (
         MontagePreparationSnapshot,
     )
-    from XBrainLab.backend.dataset.recording import Raw
 
     study = Study()
-    raw = Raw(
-        "channels.fif",
-        mne.io.RawArray(
-            np.zeros((2, 500)),
-            mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-            verbose="ERROR",
-        ),
-    )
+    raw = _minimal_raw(Path("channels.fif"), channel_names=("C3", "C4"))
     study.set_loaded_data_list([raw], force_update=True)
     widget = _study_sidebar(qtbot, study)
     service = get_application_service(study)

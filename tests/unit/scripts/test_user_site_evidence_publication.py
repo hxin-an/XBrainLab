@@ -25,6 +25,7 @@ from scripts.validation.moabb_ui_evidence.contract import (
     build_capture_manifest,
     dataset_revision,
 )
+from tests.unit.scripts.moabb_inputs import capture_stages
 
 DATASET_IDS = (
     "ofner2017-mi-gdf",
@@ -270,43 +271,9 @@ def _dataset_fixture(
             "evidence_sha256": _sha256(evidence_path),
             "quality_evidence_status": "complete",
         },
-        "stages": {
-            "import_review": {
-                "status": "observed",
-                "application_service_commands": [
-                    "scan_source",
-                    "preview_interpretation",
-                    "validate_interpretation",
-                ],
-                "application_state": {"interpretation": {"has_preview": True}},
-                "screenshot": import_shot,
-            },
-            "evaluation": {
-                "status": "bounded",
-                "application_service_commands": ["evaluate"],
-                "split": "test",
-                "sample_count": 20,
-                "class_count": 2,
-                "expected_class_labels": ["left", "right"],
-                "observed_class_labels": ["left", "right"],
-                "route_semantics_match": True,
-                "screenshot": evaluation_shot,
-            },
-            "saliency": {
-                "status": "bounded",
-                "application_service_commands": ["saliency"],
-                "method": "Gradient",
-                "source_split": "test",
-                "route_semantics_match": True,
-                "render_evidence": {
-                    "axes_count": 2,
-                    "image_count": 2,
-                    "canvas_visible": True,
-                    "explanation_context": "dataset - Fold 1 - Run 1",
-                },
-                "screenshot": saliency_shot,
-            },
-        },
+        "stages": capture_stages(
+            import_shot, evaluation_shot, saliency_shot, sample_count=20
+        ),
         "limitations": ["Automated Qt capture is not Windows acceptance."],
     }
     return registry_dataset, capture_dataset

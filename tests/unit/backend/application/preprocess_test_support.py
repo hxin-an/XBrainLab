@@ -14,6 +14,10 @@ from XBrainLab.backend.application import (
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
+from XBrainLab.backend.application.bids_montage_preparation import (
+    MontagePreparationSnapshot,
+)
+from XBrainLab.backend.application.state import PreparedCommandBoundary
 from XBrainLab.backend.dataset.recording import Raw
 
 
@@ -103,3 +107,31 @@ def _apply_reviewed_epoch_fixture(
     ).ok
     assert service.execute(ValidateInterpretationCommand()).ok
     assert service.execute(ApplyInterpretationCommand(confirmed=True)).ok
+
+
+def _reviewed_boundary(reviewed) -> PreparedCommandBoundary:
+    return PreparedCommandBoundary(
+        publication_generation=reviewed.generation,
+        publication_revision=reviewed.revision,
+        state=reviewed.state,
+    )
+
+
+def settle_reviewed_montage(service: ApplicationService) -> PreparedCommandBoundary:
+    montage_status = [
+        MontagePreparationSnapshot.pending(
+            generation=1,
+            recording_paths=("channels.fif",),
+        )
+    ]
+    service.state_snapshot.montage_snapshot_provider = lambda: montage_status[0]
+    reviewed = service._view_coordinator.refresh_opportunistic()
+    reviewed_boundary = _reviewed_boundary(reviewed)
+    montage_status[0] = MontagePreparationSnapshot(
+        state="ready",
+        generation=1,
+        requested_recording_paths=("channels.fif",),
+    )
+    current = service._view_coordinator.refresh_opportunistic()
+    assert current.generation > reviewed.generation
+    return reviewed_boundary

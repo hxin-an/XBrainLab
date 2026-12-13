@@ -11,7 +11,7 @@ from typing import Any, cast
 
 import pytest
 
-from tests.unit.backend.dataset.test_epochs import (  # noqa: F401
+from tests.unit.backend.recording_fixtures import (  # noqa: F401
     epochs,
     preprocessed_data_list,
 )

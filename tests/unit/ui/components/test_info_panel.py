@@ -119,26 +119,23 @@ def test_info_panel_rows_fit_without_vertical_clipping(qtbot, panel):
     assert panel.table.visualItemRect(item).bottom() <= viewport.height()
 
 
-def test_info_panel_balances_key_and_value_columns_at_sidebar_width(qtbot, panel):
-    panel.render_summary(
-        summary_values(
-            [
-                {
-                    "subject": "subject-01",
-                    "session": "session-01",
-                    "epochs_length": 288,
-                    "is_raw": False,
-                    "event": {"labels": ["left", "right"], "count": 288},
-                    "n_channels": 22,
-                    "sampling_frequency": 250.0,
-                    "epoch_duration_samples": 300,
-                    "tmin": -0.2,
-                    "highpass": 1.0,
-                    "lowpass": 40.0,
-                }
-            ]
-        )
+def _epoch_summary(session: str | None):
+    row = _detached_row(
+        subject="subject-01",
+        session=session,
+        epochs_length=288,
+        is_raw=False,
+        event={"labels": ["left", "right"], "count": 288},
+        n_channels=22,
+        epoch_duration_samples=300,
+        tmin=-0.2,
+        highpass=1.0,
     )
+    return summary_values([row])
+
+
+def test_info_panel_balances_key_and_value_columns_at_sidebar_width(qtbot, panel):
+    panel.render_summary(_epoch_summary("session-01"))
 
     panel.resize(240, 340)
     panel.show()
@@ -305,25 +302,7 @@ def test_info_panel_text_fits_shared_narrow_sidebar_layouts(
         host_layout.setContentsMargins(10, 10, 10, 10)
         host_layout.addWidget(panel)
 
-    panel.render_summary(
-        summary_values(
-            [
-                {
-                    "subject": "subject-01",
-                    "session": None,
-                    "epochs_length": 288,
-                    "is_raw": False,
-                    "event": {"labels": ["left", "right"], "count": 288},
-                    "n_channels": 22,
-                    "sampling_frequency": 250.0,
-                    "epoch_duration_samples": 300,
-                    "tmin": -0.2,
-                    "highpass": 1.0,
-                    "lowpass": 40.0,
-                }
-            ]
-        )
-    )
+    panel.render_summary(_epoch_summary(None))
     host.show()
     qtbot.wait(0)
 

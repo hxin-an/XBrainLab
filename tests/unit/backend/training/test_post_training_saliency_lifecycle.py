@@ -470,6 +470,28 @@ class _ThreadStartFailure:
         raise RuntimeError("thread start failed")
 
 
+def _replace_trainer_on_cancel(
+    manager: TrainingManager, trainer: _Trainer, run: TrainingRunIdentity
+):
+    replacement = _Trainer(trainer.holder, run)
+
+    def replace_trainer(
+        *,
+        wait: bool,
+        request_generation: int | None = None,
+    ) -> bool:
+        assert wait is True
+        assert request_generation is not None
+        manager.trainer = cast(Any, replacement)
+        return True
+
+    return patch.object(
+        manager,
+        "_cancel_post_training_saliency",
+        side_effect=replace_trainer,
+    )
+
+
 @pytest.mark.parametrize(
     ("scenario", "disposition", "reason"),
     [
@@ -603,23 +625,7 @@ def test_scheduler_returns_typed_terminal_outcome_for_every_rejection(
             side_effect=SaliencyCancellationTimeoutError,
         )
     elif scenario == "trainer_replaced":
-        replacement = _Trainer(trainer.holder, run)
-
-        def replace_trainer(
-            *,
-            wait: bool,
-            request_generation: int | None = None,
-        ) -> bool:
-            assert wait is True
-            assert request_generation is not None
-            manager.trainer = cast(Any, replacement)
-            return True
-
-        fault = patch.object(
-            manager,
-            "_cancel_post_training_saliency",
-            side_effect=replace_trainer,
-        )
+        fault = _replace_trainer_on_cancel(manager, trainer, run)
     elif scenario == "thread_start_failed":
         fault = patch("XBrainLab.backend.training.manager.Thread", _ThreadStartFailure)
     else:  # pragma: no cover - parametrization is exhaustive
@@ -685,23 +691,7 @@ def test_scheduler_terminal_paths_do_not_reacquire_non_reentrant_job_lock(
     errors: list[BaseException] = []
 
     if scenario == "trainer_replaced":
-        replacement = _Trainer(trainer.holder, run)
-
-        def replace_trainer(
-            *,
-            wait: bool,
-            request_generation: int | None = None,
-        ) -> bool:
-            assert wait is True
-            assert request_generation is not None
-            manager.trainer = cast(Any, replacement)
-            return True
-
-        scheduler_patch = patch.object(
-            manager,
-            "_cancel_post_training_saliency",
-            side_effect=replace_trainer,
-        )
+        scheduler_patch = _replace_trainer_on_cancel(manager, trainer, run)
         expected_reason = PostTrainingSaliencyScheduleReason.TRAINER_REPLACED
     else:
 

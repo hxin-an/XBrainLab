@@ -1,11 +1,7 @@
 import numpy as np
 import pytest
 
-from XBrainLab.backend.dataset.dataset import Dataset
-from XBrainLab.backend.splitting.config import DataSplittingConfig
-from XBrainLab.backend.splitting.options import TrainingType
-
-from .test_epochs import (
+from tests.unit.backend.recording_fixtures import (
     block_size,
     epochs,  # noqa: F401
     n_class,
@@ -13,6 +9,9 @@ from .test_epochs import (
     preprocessed_data_list,  # noqa: F401
     session_list,
 )
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 
 
 def test_dataset(

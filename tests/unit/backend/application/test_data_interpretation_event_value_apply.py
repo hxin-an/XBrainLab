@@ -185,6 +185,19 @@ def test_per_run_sequence_mapping_applies_as_one_batch(tmp_path, short_second):
             assert raw.get_event_list()[0][:, 0].tolist() == [10, 20]
 
 
+def _timestamp_apply_service(eeg: Path, spec: LabelResourceSpec):
+    raw = Raw(str(eeg), eeg_signal(300))
+    service = DataInterpretationApplyService(
+        [raw],
+        data_filepath=lambda item: item.get_filepath(),
+        record_label_import=lambda **_kwargs: None,
+    )
+    resources = admit_label_resources(
+        [spec], check_import_resource_preflight([spec.path])
+    )
+    return raw, service, resources
+
+
 def test_generic_timestamp_apply_keeps_semantic_annotations_and_class_only_events(
     tmp_path: Path,
 ) -> None:
@@ -224,22 +237,8 @@ def test_generic_timestamp_apply_keeps_semantic_annotations_and_class_only_event
         label_carrier_plan=[plan],
         class_map={"left": "legacy global", "bad_segment": "legacy artifact"},
     )
-    raw = Raw(str(eeg), eeg_signal(300))
-    service = DataInterpretationApplyService(
-        [raw],
-        data_filepath=lambda item: item.get_filepath(),
-        record_label_import=lambda **_kwargs: None,
-    )
-
-    label_resources = admit_label_resources(
-        [
-            LabelResourceSpec(
-                path=str(labels),
-                label_field="label",
-                anchor="onset",
-            )
-        ],
-        check_import_resource_preflight([str(labels)]),
+    raw, service, label_resources = _timestamp_apply_service(
+        eeg, LabelResourceSpec(path=str(labels), label_field="label", anchor="onset")
     )
 
     result = service.apply_label_carriers(candidate, label_resources)
@@ -327,22 +326,14 @@ def test_bids_preview_decisions_apply_through_admitted_pandas_reader(
         label_carrier_plan=[reviewed_plan],
         class_map=dict(reviewed_plan["run_class_map"]),
     )
-    raw = Raw(str(eeg), eeg_signal(300))
-    service = DataInterpretationApplyService(
-        [raw],
-        data_filepath=lambda item: item.get_filepath(),
-        record_label_import=lambda **_kwargs: None,
-    )
-    label_resources = admit_label_resources(
-        [
-            LabelResourceSpec(
-                path=str(events),
-                label_field="trial_type",
-                anchor="onset",
-                duration_field="duration",
-            )
-        ],
-        check_import_resource_preflight([str(events)]),
+    raw, service, label_resources = _timestamp_apply_service(
+        eeg,
+        LabelResourceSpec(
+            path=str(events),
+            label_field="trial_type",
+            anchor="onset",
+            duration_field="duration",
+        ),
     )
 
     if expected_labels is not None:

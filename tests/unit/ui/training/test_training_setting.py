@@ -120,6 +120,20 @@ def _settings_dialog(qtbot, **options):
     return dialog
 
 
+def _batch_preview_dialog(qtbot, publication):
+    request = _preview_request(publication, batch_size=32)
+    return _settings_dialog(
+        qtbot,
+        recommendation=_recommendation(
+            "preview-context",
+            epochs=40,
+            batch_size=32,
+            learning_rate=0.001,
+        ),
+        resource_preview_request=request,
+    )
+
+
 def _device_dialog(qtbot, **options):
     initial = _recommendation(
         "auto-device-context",
@@ -1011,17 +1025,7 @@ class TestTrainingSetting:
         assert updated.provenance["epochs"] is (TrainingSettingProvenance.MANUAL)
 
     def test_resource_preview_reduces_only_an_untouched_batch(self, qtbot):
-        request = _preview_request(22, batch_size=32)
-        dialog = _settings_dialog(
-            qtbot,
-            recommendation=_recommendation(
-                "preview-context",
-                epochs=40,
-                batch_size=32,
-                learning_rate=0.001,
-            ),
-            resource_preview_request=request,
-        )
+        dialog = _batch_preview_dialog(qtbot, 22)
 
         current = dialog.build_training_resource_preview_request()
         assert current is not None
@@ -1120,17 +1124,7 @@ class TestTrainingSetting:
         self,
         qtbot,
     ):
-        request = _preview_request(23, batch_size=32)
-        dialog = _settings_dialog(
-            qtbot,
-            recommendation=_recommendation(
-                "preview-context",
-                epochs=40,
-                batch_size=32,
-                learning_rate=0.001,
-            ),
-            resource_preview_request=request,
-        )
+        dialog = _batch_preview_dialog(qtbot, 23)
 
         stale = dialog.build_training_resource_preview_request()
         current = dialog.build_training_resource_preview_request()

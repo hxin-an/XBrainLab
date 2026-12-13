@@ -454,22 +454,15 @@ def test_index_seal_rejects_directory_entry_mutation_after_enumeration(
     assert index_module.current_bids_dataset_index_for_path(paths["01_eeg"]) is None
 
 
-def test_service_reuses_resolved_nested_index_between_catalog_and_selection(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    container = tmp_path / "selected-container"
-    nested_root = container / "download" / "converted-bids"
-    paths = _write_bids_dataset(nested_root)
-    build_count = 0
+def _discover_subject_from_catalog(root: Path, monkeypatch: pytest.MonkeyPatch):
+    built_from: list[str | Path] = []
     original_build = index_module.build_bids_dataset_index
 
-    def _counted_build(source_path: str | Path):
-        nonlocal build_count
-        build_count += 1
+    def counted_build(source_path: str | Path):
+        built_from.append(source_path)
         return original_build(source_path)
 
-    monkeypatch.setattr(index_module, "build_bids_dataset_index", _counted_build)
+    monkeypatch.setattr(index_module, "build_bids_dataset_index", counted_build)
     service = DataInterpretationCommandService(
         cast(Any, object()),
         data_filepath=lambda data: str(data),
@@ -478,7 +471,7 @@ def test_service_reuses_resolved_nested_index_between_catalog_and_selection(
     catalog = run_discovery(
         service,
         ScanSourceCommand(
-            source_path=str(container),
+            source_path=str(root),
             source_hint="bids",
             catalog_only=True,
         ),
@@ -486,7 +479,7 @@ def test_service_reuses_resolved_nested_index_between_catalog_and_selection(
     selected = run_discovery(
         service,
         ScanSourceCommand(
-            source_path=str(container),
+            source_path=str(root),
             source_hint="bids",
             selected_bids_subjects=["02"],
         ),
@@ -494,9 +487,25 @@ def test_service_reuses_resolved_nested_index_between_catalog_and_selection(
 
     assert isinstance(catalog, tuple)
     assert isinstance(selected, tuple)
-    assert build_count == 1
-    catalog_payload = catalog[1]["bids_subject_catalog"]
-    selected_scan = selected[1]["scan_result"]
+    assert len(built_from) == 1
+    return (
+        service,
+        catalog[1]["bids_subject_catalog"],
+        selected[1]["scan_result"],
+        built_from,
+    )
+
+
+def test_service_reuses_resolved_nested_index_between_catalog_and_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    container = tmp_path / "selected-container"
+    nested_root = container / "download" / "converted-bids"
+    paths = _write_bids_dataset(nested_root)
+    _, catalog_payload, selected_scan, _ = _discover_subject_from_catalog(
+        container, monkeypatch
+    )
     assert catalog_payload["root"] == str(nested_root.resolve())
     assert catalog_payload["selection_root"] == str(container.resolve())
     assert selected_scan["source_path"] == str(nested_root.resolve())
@@ -603,41 +612,9 @@ def test_service_reuses_current_index_and_invalidates_after_sidecar_change(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     paths = _write_bids_dataset(tmp_path)
-    build_count = 0
-    original_build = index_module.build_bids_dataset_index
-
-    def _counted_build(source_path: str | Path):
-        nonlocal build_count
-        build_count += 1
-        return original_build(source_path)
-
-    monkeypatch.setattr(index_module, "build_bids_dataset_index", _counted_build)
-    service = DataInterpretationCommandService(
-        cast(Any, object()),
-        data_filepath=lambda data: str(data),
+    service, _, selected_scan, built_from = _discover_subject_from_catalog(
+        tmp_path, monkeypatch
     )
-
-    catalog = run_discovery(
-        service,
-        ScanSourceCommand(
-            source_path=str(tmp_path),
-            source_hint="bids",
-            catalog_only=True,
-        ),
-    )
-    selected = run_discovery(
-        service,
-        ScanSourceCommand(
-            source_path=str(tmp_path),
-            source_hint="bids",
-            selected_bids_subjects=["02"],
-        ),
-    )
-
-    assert isinstance(catalog, tuple)
-    assert isinstance(selected, tuple)
-    assert build_count == 1
-    selected_scan = selected[1]["scan_result"]
     assert selected_scan["eeg_files"] == [str(paths["02_eeg"].resolve())]
     assert selected_scan["bids"]["index_completeness"]["complete"] is True
 
@@ -653,7 +630,7 @@ def test_service_reuses_current_index_and_invalidates_after_sidecar_change(
     )
 
     assert isinstance(refreshed, tuple)
-    assert build_count == 2
+    assert len(built_from) == 2
     assert (
         str(added_sidecar.resolve())
         in refreshed[1]["scan_result"]["bids"]["json_sidecar_files"]

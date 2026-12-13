@@ -49,3 +49,43 @@ def synthetic_training_dataset(root: Path, dataset_id: str) -> dict[str, Any]:
     }
     workflow["training_profiles"]["smoke"]["batch_size"] = 2
     return dataset
+
+
+def capture_stages(import_shot, evaluation_shot, saliency_shot, *, sample_count: int):
+    return {
+        "import_review": {
+            "status": "observed",
+            "application_service_commands": [
+                "scan_source",
+                "preview_interpretation",
+                "validate_interpretation",
+            ],
+            "application_state": {"interpretation": {"has_preview": True}},
+            "screenshot": import_shot,
+        },
+        "evaluation": {
+            "status": "bounded",
+            "application_service_commands": ["evaluate"],
+            "split": "test",
+            "sample_count": sample_count,
+            "class_count": 2,
+            "expected_class_labels": ["left", "right"],
+            "observed_class_labels": ["left", "right"],
+            "route_semantics_match": True,
+            "screenshot": evaluation_shot,
+        },
+        "saliency": {
+            "status": "bounded",
+            "application_service_commands": ["saliency"],
+            "method": "Gradient",
+            "source_split": "test",
+            "route_semantics_match": True,
+            "render_evidence": {
+                "axes_count": 2,
+                "image_count": 2,
+                "canvas_visible": True,
+                "explanation_context": "dataset - Fold 1 - Run 1",
+            },
+            "screenshot": saliency_shot,
+        },
+    }

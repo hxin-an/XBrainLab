@@ -11,7 +11,9 @@ import numpy as np
 import pytest
 import torch
 
-from XBrainLab.backend.saliency import provenance
+from tests.unit.backend.resource_fixtures import (
+    observe_numpy_hash_chunks,
+)
 from XBrainLab.backend.saliency.artifact_integrity import (
     SALIENCY_ARTIFACT_MANIFEST_SCHEMA_VERSION,
     SaliencyArtifactIntegrityError,
@@ -28,12 +30,12 @@ from XBrainLab.backend.training.record.eval import EvalRecord
 AttributionPayload = np.ndarray | torch.Tensor
 
 
-def _context() -> SaliencyArtifactContext:
+def _context(*, model: str = "model-1") -> SaliencyArtifactContext:
     producer = SaliencyProducerIdentity.from_components(
         dataset={"identity": "dataset"},
         split={"identity": "test"},
         run={"identity": "run-1"},
-        model={"identity": "model-1"},
+        model={"identity": model},
     )
     return SaliencyArtifactContext(
         class_map=((0, "left"), (1, "right")),
@@ -311,23 +313,7 @@ def test_retain_methods_skips_incompatible_old_results_but_requires_fresh_covera
     None
 ):
     previous = _record()
-    producer = SaliencyProducerIdentity.from_components(
-        dataset={"identity": "dataset"},
-        split={"identity": "test"},
-        run={"identity": "run-1"},
-        model={"identity": "model-2"},
-    )
-    incompatible_context = SaliencyArtifactContext(
-        class_map=((0, "left"), (1, "right")),
-        channel_names=("C3", "C4"),
-        sampling_frequency_hz=100.0,
-        epoch_start_seconds=0.0,
-        epoch_end_seconds=0.01,
-        epoch_sample_count=2,
-        montage_fingerprint=None,
-        epoch_data_fingerprint=producer.dataset_fingerprint,
-        producer_identity=producer,
-    )
+    incompatible_context = _context(model="model-2")
     fresh = _smoothgrad_record(incompatible_context)
 
     fresh.retain_compatible_saliency_methods(
@@ -624,20 +610,7 @@ def test_json_parameter_tampering_keeps_metrics_but_closes_saliency(
 def test_payload_manifest_uses_bounded_exact_hash_chunks(monkeypatch) -> None:
     chunk_bytes = 64
     source = np.arange(4096, dtype=np.float32).reshape(64, 64).T
-    seen_chunk_bytes: list[int] = []
-    original_chunk_view = provenance._numpy_chunk_as_byte_view
-
-    def checked_chunk_view(chunk: np.ndarray) -> memoryview:
-        seen_chunk_bytes.append(int(chunk.nbytes))
-        assert chunk.nbytes <= chunk_bytes
-        return original_chunk_view(chunk)
-
-    monkeypatch.setattr(provenance, "_ARRAY_HASH_CHUNK_BYTES", chunk_bytes)
-    monkeypatch.setattr(
-        provenance,
-        "_numpy_chunk_as_byte_view",
-        checked_chunk_view,
-    )
+    seen_chunk_bytes = observe_numpy_hash_chunks(monkeypatch, chunk_bytes)
 
     build_saliency_artifact_manifest(
         {"Gradient": {0: source, 1: source + 1}},

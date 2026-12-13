@@ -34,6 +34,18 @@ def _bids_dialog(qtbot, channel_names, layout=None):
     return dialog
 
 
+def _pending_bids_dialog(qtbot, channel_names):
+    return _bids_dialog(
+        qtbot,
+        channel_names,
+        {
+            "source": None,
+            "status": "pending",
+            "preparation_reason": "Reading electrodes.tsv",
+        },
+    )
+
+
 @pytest.fixture
 def channel_names():
     return ["Fp1", "Fp2", "F3", "F4", "C3", "C4", "P3", "P4", "O1", "O2"]
@@ -460,15 +472,7 @@ class TestPickMontageInit:
     def test_pending_bids_summary_never_uses_manual_or_unconfigured_copy(
         self, dialog, qtbot, channel_names
     ):
-        bids_dialog = _bids_dialog(
-            qtbot,
-            channel_names,
-            {
-                "source": None,
-                "status": "pending",
-                "preparation_reason": "Reading electrodes.tsv",
-            },
-        )
+        bids_dialog = _pending_bids_dialog(qtbot, channel_names)
 
         context = bids_dialog.findChild(QLabel, "ElectrodeLayoutSummaryContext")
         title = bids_dialog.findChild(QLabel, "ElectrodeLayoutSummaryTitle")
@@ -544,15 +548,7 @@ class TestPickMontageInit:
     def test_shown_summary_refresh_reflows_long_then_short_content(
         self, dialog, qtbot, channel_names, unavailable_layout
     ):
-        bids_dialog = _bids_dialog(
-            qtbot,
-            channel_names,
-            {
-                "source": None,
-                "status": "pending",
-                "preparation_reason": "Reading electrodes.tsv",
-            },
-        )
+        bids_dialog = _pending_bids_dialog(qtbot, channel_names)
         bids_dialog.show()
         qtbot.waitExposed(bids_dialog)
 

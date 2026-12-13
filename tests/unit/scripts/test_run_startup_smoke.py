@@ -44,9 +44,7 @@ class _CompletedProcess:
         )
 
 
-def test_startup_smoke_rejects_initialized_app_that_remains_running(
-    monkeypatch,
-) -> None:
+def _spawn_timed_out_process(monkeypatch, stdout: str) -> _Owner:
     process = _TimedOutProcess()
     owner = _Owner()
     monkeypatch.setattr(
@@ -57,12 +55,19 @@ def test_startup_smoke_rejects_initialized_app_that_remains_running(
     monkeypatch.setattr(
         smoke,
         "terminate_and_collect",
-        lambda *_args, **_kwargs: (
-            "MainWindow initialized\n"
-            "XBrainLab startup smoke platform: windows\n"
-            "XBrainLab startup smoke close requested\n",
-            "",
-        ),
+        lambda *_args, **_kwargs: (stdout, ""),
+    )
+    return owner
+
+
+def test_startup_smoke_rejects_initialized_app_that_remains_running(
+    monkeypatch,
+) -> None:
+    owner = _spawn_timed_out_process(
+        monkeypatch,
+        "MainWindow initialized\n"
+        "XBrainLab startup smoke platform: windows\n"
+        "XBrainLab startup smoke close requested\n",
     )
 
     result = smoke.run_startup_smoke(expected_platform="windows")
@@ -173,18 +178,7 @@ def test_startup_smoke_rejects_owned_child_that_survives_parent(monkeypatch) -> 
 
 
 def test_startup_smoke_fails_when_init_marker_is_absent(monkeypatch) -> None:
-    process = _TimedOutProcess()
-    owner = _Owner()
-    monkeypatch.setattr(
-        smoke,
-        "spawn_owned_process",
-        lambda *_args, **_kwargs: (process, owner),
-    )
-    monkeypatch.setattr(
-        smoke,
-        "terminate_and_collect",
-        lambda *_args, **_kwargs: ("still loading\n", ""),
-    )
+    owner = _spawn_timed_out_process(monkeypatch, "still loading\n")
 
     result = smoke.run_startup_smoke()
 

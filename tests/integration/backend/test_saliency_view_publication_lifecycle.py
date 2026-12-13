@@ -268,23 +268,23 @@ def _render_request(publication) -> SaliencyRenderRequest:
     )
 
 
-def _schedule_baseline(service: ApplicationService, trainer: Trainer):
+def _completed_run_target(trainer: Trainer) -> PostTrainingSaliencyTarget:
     outcome = trainer.get_terminal_outcome()
     assert outcome.run is not None
-    target = PostTrainingSaliencyTarget(
-        run=outcome.run,
-        finished_runs_after=1,
+    return PostTrainingSaliencyTarget(run=outcome.run, finished_runs_after=1)
+
+
+def _baseline_command() -> SaliencyCommand:
+    return SaliencyCommand(
+        method="Gradient",
+        params={"profile": "recommended", "methods": list(_BASELINE_METHODS)},
     )
+
+
+def _schedule_baseline(service: ApplicationService, trainer: Trainer):
+    target = _completed_run_target(trainer)
     with post_training_saliency_target(target):
-        scheduled = service.execute(
-            SaliencyCommand(
-                method="Gradient",
-                params={
-                    "profile": "recommended",
-                    "methods": list(_BASELINE_METHODS),
-                },
-            )
-        )
+        scheduled = service.execute(_baseline_command())
         pending = service.get_view_publication()
         assert scheduled.ok is True, scheduled.message
         assert pending.state.visualization.post_training_saliency.phase is (
@@ -445,12 +445,7 @@ def test_real_mne_eegnet_all_finished_compute_republishes_coverage(
 
     def compute_all_finished():
         scanned_epochs.clear()
-        result = service.execute(
-            SaliencyCommand(
-                method="Gradient",
-                params={"profile": "recommended", "methods": list(_BASELINE_METHODS)},
-            )
-        )
+        result = service.execute(_baseline_command())
         assert result.ok, result.message
         assert study.training_manager.wait_for_saliency_job(
             timeout=_THREAD_WATCHDOG_SECONDS
@@ -575,22 +570,11 @@ def test_cancelled_close_reconciles_retained_terminal_after_owned_saliency_quies
     service, trainer, holder, record, initial_eval_record = _completed_training_service(
         runtime_owned=True
     )
-    outcome = trainer.get_terminal_outcome()
-    assert outcome.run is not None
-    target = PostTrainingSaliencyTarget(
-        run=outcome.run,
-        finished_runs_after=1,
-    )
+    target = _completed_run_target(trainer)
     compute_started, release_compute = _pause_saliency_compute(
         monkeypatch, holder, record, initial_eval_record, expect_cancel=True
     )
-    command = SaliencyCommand(
-        method="Gradient",
-        params={
-            "profile": "recommended",
-            "methods": list(_BASELINE_METHODS),
-        },
-    )
+    command = _baseline_command()
     operation = service.begin_owned_operation(command)
     application_events, saliency_events = _observe_publications(service)
 
@@ -642,12 +626,7 @@ def test_real_main_window_close_quiesces_active_owned_saliency_without_livelock(
     service, trainer, holder, record, initial_eval_record = _completed_training_service(
         runtime_owned=True
     )
-    outcome = trainer.get_terminal_outcome()
-    assert outcome.run is not None
-    target = PostTrainingSaliencyTarget(
-        run=outcome.run,
-        finished_runs_after=1,
-    )
+    target = _completed_run_target(trainer)
     compute_started = Event()
     compute_finished = Event()
     terminal_eval_record = _bound_saliency_eval_record(holder, record)
@@ -683,13 +662,7 @@ def test_real_main_window_close_quiesces_active_owned_saliency_without_livelock(
     qtbot.waitUntil(window.isVisible, timeout=1_000)
     assert window._ensure_application_publication_renderer() is not None
 
-    command = SaliencyCommand(
-        method="Gradient",
-        params={
-            "profile": "recommended",
-            "methods": list(_BASELINE_METHODS),
-        },
-    )
+    command = _baseline_command()
     operation = service.begin_owned_operation(command)
     with post_training_saliency_target(target):
         scheduled = service.execute(command, operation_id=operation.operation_id)
@@ -770,12 +743,7 @@ def test_scheduler_thread_start_failure_publishes_failed_view_and_events_once(
     service, trainer, _holder, _record, _initial_eval_record = (
         _completed_training_service()
     )
-    outcome = trainer.get_terminal_outcome()
-    assert outcome.run is not None
-    target = PostTrainingSaliencyTarget(
-        run=outcome.run,
-        finished_runs_after=1,
-    )
+    target = _completed_run_target(trainer)
 
     class _ThreadStartFailure:
         def __init__(self, *args, **kwargs) -> None:
@@ -791,15 +759,7 @@ def test_scheduler_thread_start_failure_publishes_failed_view_and_events_once(
     )
 
     with post_training_saliency_target(target):
-        result = service.execute(
-            SaliencyCommand(
-                method="Gradient",
-                params={
-                    "profile": "recommended",
-                    "methods": list(_BASELINE_METHODS),
-                },
-            )
-        )
+        result = service.execute(_baseline_command())
 
     publication = service.get_view_publication()
     status = publication.state.visualization.post_training_saliency
@@ -1678,15 +1638,7 @@ def test_stale_automatic_command_preserves_current_application_publication(
     )
 
     with post_training_saliency_target(delayed):
-        result = service.execute(
-            SaliencyCommand(
-                method="Gradient",
-                params={
-                    "profile": "recommended",
-                    "methods": list(_BASELINE_METHODS),
-                },
-            )
-        )
+        result = service.execute(_baseline_command())
 
     stale = delayed.schedule_outcome
     assert stale is not None

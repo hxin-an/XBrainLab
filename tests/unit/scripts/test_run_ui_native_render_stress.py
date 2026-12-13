@@ -293,22 +293,26 @@ def test_memory_series_rejects_incomplete_evidence(
         )
 
 
-def test_memory_contract_accepts_bounded_warmup_and_stable_trend():
-    memory_contract_failures = checks.memory_contract_failures
+def _stable_memory_samples():
     result = _passing_stress_result(cycles=3, interactive_3d=True)
+    result["product_memory_sample_count"] = 6
+    result["product_memory_samples"] = [
+        {
+            "rss_bytes": 100,
+            "uss_bytes": 90,
+            "saliency_3d_scene_count": int(index > 0),
+            "saliency_3d_engine_count": int(index > 0),
+            "qt_interactor_wrapper_count": int(index > 0),
+        }
+        for index in range(6)
+    ]
+    return result
+
+
+def test_memory_contract_accepts_bounded_warmup_and_stable_trend():
+    result = _stable_memory_samples()
     result.update(
         {
-            "product_memory_sample_count": 6,
-            "product_memory_samples": [
-                {
-                    "rss_bytes": 100,
-                    "uss_bytes": 90,
-                    "saliency_3d_scene_count": int(index > 0),
-                    "saliency_3d_engine_count": int(index > 0),
-                    "qt_interactor_wrapper_count": int(index > 0),
-                }
-                for index in range(6)
-            ],
             "product_initialization_rss_growth_bytes": 320 * 1024 * 1024,
             "product_warmup_rss_growth_bytes": 400 * 1024 * 1024,
             "steady_rss_growth_bytes": 9 * 1024 * 1024,
@@ -323,11 +327,7 @@ def test_memory_contract_accepts_bounded_warmup_and_stable_trend():
     )
 
     assert (
-        memory_contract_failures(
-            result,
-            warmup_cycles=2,
-            measurement_cycles=3,
-        )
+        checks.memory_contract_failures(result, warmup_cycles=2, measurement_cycles=3)
         == []
     )
 
@@ -342,26 +342,10 @@ def test_memory_contract_accepts_bounded_warmup_and_stable_trend():
     ],
 )
 def test_memory_contract_fails_closed_for_unbounded_native_growth(metric, value):
-    memory_contract_failures = checks.memory_contract_failures
-    result = _passing_stress_result(cycles=3, interactive_3d=True)
-    result.update(
-        {
-            "product_memory_sample_count": 6,
-            "product_memory_samples": [
-                {
-                    "rss_bytes": 100,
-                    "uss_bytes": 90,
-                    "saliency_3d_scene_count": int(index > 0),
-                    "saliency_3d_engine_count": int(index > 0),
-                    "qt_interactor_wrapper_count": int(index > 0),
-                }
-                for index in range(6)
-            ],
-            metric: value,
-        }
-    )
+    result = _stable_memory_samples()
+    result[metric] = value
 
-    assert metric in memory_contract_failures(
+    assert metric in checks.memory_contract_failures(
         result,
         warmup_cycles=2,
         measurement_cycles=3,

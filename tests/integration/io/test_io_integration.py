@@ -87,14 +87,28 @@ def _assert_real_data_shape(raw: Raw) -> Any:
     data = _mne_data(raw)
     assert data.ndim in (2, 3)
     assert data.size > 0
-    if data.ndim == 2:
-        assert data.shape[0] == raw.get_nchan()
-        assert data.shape[1] > 0
-    else:
-        assert data.shape[0] > 0
-        assert data.shape[1] == raw.get_nchan()
-        assert data.shape[2] > 0
+    assert all(length > 0 for length in data.shape)
+    # Continuous and epoched signals both end in (channel, sample).
+    assert data.shape[-2] == raw.get_nchan()
     return data
+
+
+def _assert_single_recording_import(filepath):
+    service = ApplicationService()
+    try:
+        load_result = import_recording_through_interpretation(service, filepath)
+
+        assert load_result.ok is True
+        assert load_result.diagnostics["success_count"] == 1
+        assert load_result.diagnostics["errors"] == []
+
+        summary_result = service.execute(QueryStateCommand(query="data_summary"))
+        assert summary_result.ok is True
+        summary = summary_result.diagnostics
+        assert summary["count"] == 1
+        assert summary["files"] == [os.path.basename(filepath)]
+    finally:
+        service.close()
 
 
 class TestIOIntegration:
@@ -186,18 +200,7 @@ class TestIOIntegration:
         if not os.path.exists(filepath):
             pytest.skip(f"Test data not found at {filepath}")
 
-        service = ApplicationService()
-        load_result = import_recording_through_interpretation(service, filepath)
-
-        assert load_result.ok is True
-        assert load_result.diagnostics["success_count"] == 1
-        assert load_result.diagnostics["errors"] == []
-
-        summary_result = service.execute(QueryStateCommand(query="data_summary"))
-        assert summary_result.ok is True
-        summary = summary_result.diagnostics
-        assert summary["count"] == 1
-        assert summary["files"] == [os.path.basename(filepath)]
+        _assert_single_recording_import(filepath)
 
     def test_application_service_summary_excludes_resolved_gdf_channel_normalization(
         self,
@@ -328,18 +331,7 @@ class TestIOIntegration:
         if not os.path.exists(filepath):
             pytest.skip(f"Public test data not found at {filepath}")
 
-        service = ApplicationService()
-        load_result = import_recording_through_interpretation(service, filepath)
-
-        assert load_result.ok is True
-        assert load_result.diagnostics["success_count"] == 1
-        assert load_result.diagnostics["errors"] == []
-
-        summary_result = service.execute(QueryStateCommand(query="data_summary"))
-        assert summary_result.ok is True
-        summary = summary_result.diagnostics
-        assert summary["count"] == 1
-        assert summary["files"] == [os.path.basename(filepath)]
+        _assert_single_recording_import(filepath)
 
     def test_load_non_existent_file(self):
         """Test loading a file that does not exist."""

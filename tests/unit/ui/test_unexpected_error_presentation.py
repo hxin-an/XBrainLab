@@ -145,6 +145,20 @@ def _capture_public_xbrainlab_logs(caplog):
         product_logger.removeHandler(caplog.handler)
 
 
+def _assert_training_failure_is_private(sidebar, alert, caplog):
+    with _capture_public_xbrainlab_logs(caplog):
+        outcome = sidebar.start_training_ui_action()
+
+    assert outcome is None
+    alert.assert_called_once_with(
+        sidebar,
+        severity=AlertSeverity.CRITICAL,
+        title="Training could not start",
+        message=_TRAINING_MESSAGE,
+    )
+    _assert_logged_exception(caplog)
+
+
 def test_training_start_unexpected_exception_is_private_and_actionable(
     qtbot,
     monkeypatch,
@@ -158,17 +172,7 @@ def test_training_start_unexpected_exception_is_private_and_actionable(
         _raise_unexpected,
     )
 
-    with _capture_public_xbrainlab_logs(caplog):
-        outcome = sidebar.start_training_ui_action()
-
-    assert outcome is None
-    alert.assert_called_once_with(
-        sidebar,
-        severity=AlertSeverity.CRITICAL,
-        title="Training could not start",
-        message=_TRAINING_MESSAGE,
-    )
-    _assert_logged_exception(caplog)
+    _assert_training_failure_is_private(sidebar, alert, caplog)
 
 
 def test_training_start_async_exception_is_private_and_logged(
@@ -200,17 +204,7 @@ def test_training_start_async_exception_is_private_and_logged(
         dispatch,
     )
 
-    with _capture_public_xbrainlab_logs(caplog):
-        outcome = sidebar.start_training_ui_action()
-
-    assert outcome is None
-    alert.assert_called_once_with(
-        sidebar,
-        severity=AlertSeverity.CRITICAL,
-        title="Training could not start",
-        message=_TRAINING_MESSAGE,
-    )
-    _assert_logged_exception(caplog)
+    _assert_training_failure_is_private(sidebar, alert, caplog)
 
 
 def test_data_import_unexpected_exception_keeps_failed_outcome_without_leaking(

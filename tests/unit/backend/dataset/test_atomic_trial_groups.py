@@ -2,14 +2,12 @@ from __future__ import annotations
 
 import time
 
-import mne
 import numpy as np
 import pytest
 
-import XBrainLab.backend.dataset.epochs as epochs_module
+from tests.unit.backend.recording_fixtures import recording_epochs
 from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.dataset.epochs import Epochs
-from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.splitting.allocation import DatasetGenerator
 from XBrainLab.backend.splitting.audit import audit_dataset_splits
 from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
@@ -22,51 +20,14 @@ from XBrainLab.backend.splitting.options import (
 from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 
 
-def _recording_epochs(
-    filepath: str,
-    event_samples: list[int],
-    *,
-    labels: list[int] | None = None,
-) -> Raw:
-    sfreq = 100.0
-    labels = labels or [index % 2 + 1 for index in range(len(event_samples))]
-    info = mne.create_info(["Cz"], sfreq=sfreq, ch_types="eeg")
-    raw = mne.io.RawArray(
-        np.zeros((1, max(event_samples) + 300)),
-        info,
-        verbose=False,
-    )
-    events = np.column_stack(
-        (
-            np.asarray(event_samples),
-            np.zeros(len(event_samples), dtype=int),
-            np.asarray(labels),
-        ),
-    )
-    event_id = {f"class-{label}": label for label in sorted(set(labels))}
-    mne_epochs = mne.Epochs(
-        raw,
-        events,
-        event_id=event_id,
-        tmin=0.0,
-        tmax=0.99,
-        baseline=None,
-        preload=True,
-        verbose=False,
-    )
-    wrapped = Raw(filepath, mne_epochs)
-    epochs_module.mark_xbrainlab_raw_event_source_epochs(wrapped)
-    return wrapped
-
-
 def _atomic_epochs() -> Epochs:
     return Epochs(
         [
-            _recording_epochs(
+            recording_epochs(
                 "recordings/source-a.fif",
                 [100, 150, 220, 320, 500, 700, 900, 1100, 1300],
             ),
-            _recording_epochs("recordings/source-b.fif", [100, 500]),
+            recording_epochs("recordings/source-b.fif", [100, 500]),
         ],
     )
 
@@ -319,7 +280,7 @@ def test_joint_ratio_allocation_rejects_oversized_targets_even_with_multilabel_t
 def test_generator_joint_high_ratios_reject_infeasible_fixed_targets():
     epoch_data = Epochs(
         [
-            _recording_epochs(
+            recording_epochs(
                 "recordings/five-groups-high-ratio.fif",
                 [100, 150, 300, 350, 500, 550, 700, 750, 900, 950],
                 labels=[1, 2] * 5,
@@ -633,7 +594,7 @@ def test_generator_blocks_when_any_required_test_split_removes_a_train_only_clas
 def test_trial_test_and_validation_ratios_use_the_same_original_group_scope():
     epoch_data = Epochs(
         [
-            _recording_epochs(
+            recording_epochs(
                 "recordings/five-atomic-groups.fif",
                 [100, 300, 500, 700, 900],
                 labels=[1, 2, 1, 2, 1],
@@ -656,7 +617,7 @@ def test_trial_test_and_validation_ratios_use_the_same_original_group_scope():
 def test_non_cv_ratio_without_validation_rejects_target_that_removes_train_classes():
     epoch_data = Epochs(
         [
-            _recording_epochs(
+            recording_epochs(
                 "recordings/four-atomic-groups.fif",
                 [100, 300, 500, 700],
                 labels=[1, 2, 1, 2],
@@ -797,7 +758,7 @@ def test_dataset_generator_keeps_atomic_groups_across_kfold_test_val_and_train()
 def test_class_coverage_audit_does_not_break_atomic_group_to_repair_train_split():
     epoch_data = Epochs(
         [
-            _recording_epochs(
+            recording_epochs(
                 "recordings/class-boundary.fif",
                 [100, 150, 400, 600],
                 labels=[2, 2, 1, 1],

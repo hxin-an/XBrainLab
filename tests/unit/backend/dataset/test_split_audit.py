@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 import XBrainLab.backend.dataset.epochs as epochs_module
+from tests.unit.backend.recording_fixtures import recording_epochs
 from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.dataset.recording import Raw
@@ -62,33 +63,7 @@ def _dataset(train, val, test, name="split_0") -> Dataset:
 
 
 def _recording_epochs(filepath: str, event_samples: list[int]) -> Raw:
-    sfreq = 100.0
-    info = mne.create_info(["Cz"], sfreq=sfreq, ch_types="eeg")
-    raw = mne.io.RawArray(np.zeros((1, 1_000)), info, verbose=False)
-    event_values = (np.arange(len(event_samples), dtype=int) % 2) + 1
-    events = np.column_stack(
-        (
-            np.asarray(event_samples),
-            np.zeros(len(event_samples), dtype=int),
-            event_values,
-        ),
-    )
-    event_id = {
-        f"class-{value}": int(value) for value in sorted(set(event_values.tolist()))
-    }
-    mne_epochs = mne.Epochs(
-        raw,
-        events,
-        event_id=event_id,
-        tmin=0.0,
-        tmax=0.99,
-        baseline=None,
-        preload=True,
-        verbose=False,
-    )
-    wrapped = Raw(filepath, mne_epochs)
-    epochs_module.mark_xbrainlab_raw_event_source_epochs(wrapped)
-    return wrapped
+    return recording_epochs(filepath, event_samples, sample_count=1_000)
 
 
 def _split_epoch_data(

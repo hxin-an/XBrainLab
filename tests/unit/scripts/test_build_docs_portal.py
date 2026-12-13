@@ -48,9 +48,7 @@ def _write_site(
     (root / "index.html").write_text("\n".join(homepage_lines), encoding="utf-8")
 
 
-def test_assemble_portal_keeps_developer_root_and_isolates_user_assets(
-    tmp_path: Path,
-) -> None:
+def _write_portal_sites(tmp_path: Path, *, include_developer_testing: bool = True):
     developer = tmp_path / "developer"
     user = tmp_path / "user"
     output = tmp_path / "portal"
@@ -58,9 +56,16 @@ def test_assemble_portal_keeps_developer_root_and_isolates_user_assets(
         developer,
         homepage_link="guide/",
         marker="developer",
-        include_developer_testing=True,
+        include_developer_testing=include_developer_testing,
     )
     _write_site(user, homepage_link="../", marker="user")
+    return developer, user, output
+
+
+def test_assemble_portal_keeps_developer_root_and_isolates_user_assets(
+    tmp_path: Path,
+) -> None:
+    developer, user, output = _write_portal_sites(tmp_path)
     (user / "404.html").write_text(
         '<link rel="icon" href="/assets/images/favicon.png">', encoding="utf-8"
     )
@@ -87,16 +92,7 @@ def test_assemble_portal_keeps_developer_root_and_isolates_user_assets(
 def test_assemble_portal_rejects_reserved_route_without_replacing_output(
     tmp_path: Path,
 ) -> None:
-    developer = tmp_path / "developer"
-    user = tmp_path / "user"
-    output = tmp_path / "portal"
-    _write_site(
-        developer,
-        homepage_link="guide/",
-        marker="developer",
-        include_developer_testing=True,
-    )
-    _write_site(user, homepage_link="../", marker="user")
+    developer, user, output = _write_portal_sites(tmp_path)
     (developer / "guide").mkdir()
     output.mkdir()
     (output / "keep.txt").write_text("preserved", encoding="utf-8")
@@ -108,16 +104,7 @@ def test_assemble_portal_rejects_reserved_route_without_replacing_output(
 
 
 def test_assemble_portal_rejects_root_relative_user_asset_url(tmp_path: Path) -> None:
-    developer = tmp_path / "developer"
-    user = tmp_path / "user"
-    output = tmp_path / "portal"
-    _write_site(
-        developer,
-        homepage_link="guide/",
-        marker="developer",
-        include_developer_testing=True,
-    )
-    _write_site(user, homepage_link="../", marker="user")
+    developer, user, output = _write_portal_sites(tmp_path)
     with (user / "index.html").open("a", encoding="utf-8") as stream:
         stream.write('\n<img src="/assets/images/non-relocatable.png">\n')
 
@@ -128,11 +115,9 @@ def test_assemble_portal_rejects_root_relative_user_asset_url(tmp_path: Path) ->
 
 
 def test_assemble_portal_requires_developer_testing_route(tmp_path: Path) -> None:
-    developer = tmp_path / "developer"
-    user = tmp_path / "user"
-    output = tmp_path / "portal"
-    _write_site(developer, homepage_link="guide/", marker="developer")
-    _write_site(user, homepage_link="../", marker="user")
+    developer, user, output = _write_portal_sites(
+        tmp_path, include_developer_testing=False
+    )
 
     with pytest.raises(PortalBuildError, match="developer testing guide"):
         assemble_portal(developer, user, output)
@@ -143,17 +128,15 @@ def test_assemble_portal_requires_developer_testing_route(tmp_path: Path) -> Non
 def test_assemble_portal_requires_homepage_link_to_developer_testing(
     tmp_path: Path,
 ) -> None:
-    developer = tmp_path / "developer"
-    user = tmp_path / "user"
-    output = tmp_path / "portal"
-    _write_site(developer, homepage_link="guide/", marker="developer")
+    developer, user, output = _write_portal_sites(
+        tmp_path, include_developer_testing=False
+    )
     testing_dir = developer / "developer/testing"
     testing_dir.mkdir(parents=True)
     (testing_dir / "index.html").write_text(
         "<!doctype html><p>Developer testing guide</p>",
         encoding="utf-8",
     )
-    _write_site(user, homepage_link="../", marker="user")
 
     with pytest.raises(PortalBuildError, match="homepage does not link"):
         assemble_portal(developer, user, output)

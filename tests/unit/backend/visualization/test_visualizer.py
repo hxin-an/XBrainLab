@@ -9,9 +9,9 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.ticker import FuncFormatter
 from scipy import signal
 
+from tests.unit.backend.recording_fixtures import subject_session_recordings
 from XBrainLab.backend.application.saliency_render import SaliencyRenderData
 from XBrainLab.backend.dataset.epochs import Epochs
-from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.saliency.artifact_integrity import (
     SaliencyArtifactIntegrityError,
     SaliencyIntegrityReason,
@@ -27,38 +27,11 @@ from XBrainLab.backend.visualization.saliency_topomap import SaliencyTopoMapViz
 
 MAGNITUDE_VISUALIZERS = (SaliencyMapViz, SaliencyTopoMapViz)
 
-epoch_duration = 3
-n_trial = 3
-fs = 5
-subject_list = ["1", "2", "3"]
-session_list = ["1", "2"]
 ch_names = ["O1", "O2"]
 
 
 def get_preprocessed_data_list(n_class):
-    event_id = {"c" + str(i): i for i in range(n_class)}
-    events = np.zeros((n_class * n_trial, 3), dtype=int)
-    events[:, 0] = np.arange(events.shape[0])
-    events[:, 2] = np.arange(n_class).repeat(n_trial)
-
-    ch_types = "eeg"
-
-    result = []
-    for subject in subject_list:
-        for session in session_list:
-            base = int(subject) * 100000 + int(session) * 1000
-            info = mne.create_info(ch_names=ch_names, sfreq=fs, ch_types=ch_types)
-            data = np.zeros((len(events), len(ch_names), epoch_duration * fs))
-            for i in range(len(events)):
-                data[i, :, :] = base + events[i, 0]
-            epochs = mne.EpochsArray(
-                data, info, events=events, tmin=0, event_id=event_id
-            )
-            raw = Raw(f"test/sub-{subject}_ses-{session}.fif", epochs)
-            raw.set_subject_name(subject)
-            raw.set_session_name(session)
-            result.append(raw)
-    return result
+    return subject_session_recordings({f"c{i}": i for i in range(n_class)})
 
 
 def _bound_eval_record(epochs, labels, outputs, gradient, *other_stores) -> EvalRecord:

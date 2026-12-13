@@ -1,8 +1,10 @@
-"""Memory inputs and read observations for resource preflight tests."""
+"""Memory inputs, read observations and hashing budgets for resource tests."""
 
 from __future__ import annotations
 
 from typing import Any
+
+import numpy as np
 
 from XBrainLab.backend.application.resource_guard import ResourceChecker
 
@@ -47,3 +49,24 @@ class ObservedReader:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._handle, name)
+
+
+def observe_numpy_hash_chunks(monkeypatch, chunk_bytes: int) -> list[int]:
+    from XBrainLab.backend.saliency import provenance
+
+    seen_chunk_bytes: list[int] = []
+    original_chunk_view = provenance._numpy_chunk_as_byte_view
+
+    def checked_chunk_view(chunk: np.ndarray) -> memoryview:
+        seen_chunk_bytes.append(int(chunk.nbytes))
+        assert chunk.nbytes <= chunk_bytes
+        return original_chunk_view(chunk)
+
+    monkeypatch.setattr(provenance, "_ARRAY_HASH_CHUNK_BYTES", chunk_bytes)
+    monkeypatch.setattr(
+        provenance,
+        "_numpy_chunk_as_byte_view",
+        checked_chunk_view,
+    )
+
+    return seen_chunk_bytes
