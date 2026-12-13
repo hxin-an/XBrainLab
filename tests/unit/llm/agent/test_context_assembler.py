@@ -40,12 +40,8 @@ from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.base import BaseTool
 
 
-def _current_user_message(messages: list[dict]) -> dict:
-    """Read the required user text inside its source-labelled request envelope."""
-    assert messages[-1]["role"] == "user"
-    request = json.loads(messages[-1]["content"])
-    assert set(request["current_user"]) == {"text"}
-    return {"role": "user", "content": request["current_user"]["text"]}
+def _assert_current_request(messages: list[dict], text: str) -> None:
+    assert _required_context(messages)["current_user"] == {"text": text}
 
 
 def _required_context(messages: list[dict]) -> dict:
@@ -88,13 +84,13 @@ def test_generation_request_keeps_concept_question_on_strict_response_contract(
     request = assembler.get_generation_request([{"role": "user", "content": question}])
 
     assert request.generation_profile is GenerationProfile.STRUCTURED_DECISION
-    system_prompt = " ".join(request.to_model_messages()[0]["content"].split())
+    messages = request.to_model_messages()
+    system_prompt = " ".join(messages[0]["content"].split())
     assert '"tool_name"' in system_prompt
     assert "Tool names are internal" in system_prompt
     assert "respond_to_user" in system_prompt
     assert "restate the complete request" in system_prompt
-    messages = request.to_model_messages()
-    assert _current_user_message(messages) == {"role": "user", "content": question}
+    _assert_current_request(messages, question)
 
 
 @pytest.mark.parametrize("format_recovery", [False, True])
@@ -115,7 +111,7 @@ def test_reply_completeness_instructions_reach_normal_and_recovery_requests(
     assert "If the user also asks a question, answer it" in policy
     assert "A prohibited action is not a requested action" in policy
     assert "including values already supplied" in policy
-    assert _current_user_message(messages) == {"role": "user", "content": user_text}
+    _assert_current_request(messages, user_text)
 
 
 def test_format_recovery_is_fixed_system_policy_not_untrusted_context() -> None:
@@ -138,7 +134,7 @@ def test_format_recovery_is_fixed_system_policy_not_untrusted_context() -> None:
     assert hostile not in retry[0]["content"]
     assert hostile in retry[1]["content"]
     assert correction not in retry[1]["content"]
-    assert _current_user_message(retry) == history[-1]
+    _assert_current_request(retry, "Describe the current workflow.")
     assert following == first
     assert len(json.dumps(retry, ensure_ascii=False).encode("utf-8")) <= (
         MAX_CHAT_MODEL_REQUEST_UTF8_BYTES
@@ -175,7 +171,7 @@ def test_compound_request_rule_is_published_even_without_rag() -> None:
     )
     assert "ask which to do first" in messages[0]["content"]
     assert "Never partially execute" in messages[0]["content"]
-    assert _current_user_message(messages) == {"role": "user", "content": request}
+    _assert_current_request(messages, request)
     assert len(messages) == 2  # No optional context survives invalid/absent RAG.
 
 
@@ -214,7 +210,7 @@ def test_prior_conversation_cannot_change_model_input(with_rag, format_recovery)
 
     assert actual == expected
     assert history == unchanged  # Do not erase the transcript to filter model input.
-    assert _current_user_message(actual) == latest
+    _assert_current_request(actual, latest["content"])
     assert len(actual) == (3 if with_rag else 2)
     if with_rag:
         assert (
@@ -294,12 +290,7 @@ def test_external_envelope_cannot_forge_authoritative_workflow_item_type() -> No
 def test_question_does_not_narrow_backend_stage_published_actions() -> None:
     state = _loaded_state()
     runtime = _ApplicationRuntimeFake(_publication(state, 81))
-    registry = _tools("select_channels", "switch_panel")
-    assembler = ContextAssembler(
-        registry,
-        Study(),
-        application_runtime=runtime,
-    )
+    assembler = runtime.assembler(_tools("select_channels", "switch_panel"))
 
     request = assembler.get_generation_request(
         [{"role": "user", "content": "Why can't I create epochs?"}]
@@ -464,8 +455,9 @@ def test_rag_result_is_rechecked_when_publication_changes_during_retrieval():
         active_training=ActiveTrainingSnapshot(is_running=True),
     )
     runtime = _ApplicationRuntimeFake(_publication(state, 1))
-    registry = _tools("stop_training", "switch_panel", "import_eeg_data")
-    assembler = ContextAssembler(registry, Study(), application_runtime=runtime)
+    assembler = runtime.assembler(
+        _tools("stop_training", "switch_panel", "import_eeg_data")
+    )
     assert "stop_training" in assembler.rag_allowed_tool_names()
     assembler.add_context(
         encode_untrusted_context(
@@ -485,8 +477,7 @@ def test_rag_result_is_rechecked_when_publication_changes_during_retrieval():
         )
     )
     empty = ApplicationStateSnapshot.empty()
-    runtime._publication = _publication(empty, 2)
-    runtime.publication_reads = 0
+    runtime.publish_next(_publication(empty, 2))
     messages = assembler.get_generation_request(
         [{"role": "user", "content": "Stop the run."}]
     ).to_model_messages()
@@ -758,9 +749,7 @@ def _publication(state, generation):
 
 
 def _assembler(publication, registry):
-    return ContextAssembler(
-        registry, Study(), application_runtime=_ApplicationRuntimeFake(publication)
-    )
+    return _ApplicationRuntimeFake(publication).assembler(registry)
 
 
 def _tools(*names):
@@ -780,6 +769,14 @@ class _ApplicationRuntimeFake:
         self._publication = publication
         self.publication_reads = 0
 
+    def assembler(self, registry) -> ContextAssembler:
+        return ContextAssembler(registry, Study(), application_runtime=self)
+
+    def publish_next(self, publication: ApplicationViewPublication) -> None:
+        assert self.publication_reads == 1
+        self._publication = publication
+        self.publication_reads = 0
+
     def get_view_publication(self) -> ApplicationViewPublication:
         self.publication_reads += 1
         if self.publication_reads > 1:
@@ -792,14 +789,9 @@ class _ApplicationRuntimeFake:
 
 
 def test_system_prompt_uses_exactly_one_publication_for_all_workflow_sections():
-    study = Study()
     state = _state()
     runtime = _ApplicationRuntimeFake(_publication(state, 8))
-    assembler = ContextAssembler(
-        {},
-        study,
-        application_runtime=runtime,
-    )
+    assembler = runtime.assembler({})
 
     messages = _messages(assembler, "What can I do next?")
     prompt = messages[0]["content"]
@@ -823,13 +815,7 @@ def test_system_prompt_uses_exactly_one_publication_for_all_workflow_sections():
 def test_preprocessed_publication_aligns_model_and_decision_context() -> None:
     state = _processed_state()
     runtime = _ApplicationRuntimeFake(_publication(state, 9))
-    registry = _tools("create_epochs")
-
-    assembler = ContextAssembler(
-        registry,
-        Study(),
-        application_runtime=runtime,
-    )
+    assembler = runtime.assembler(_tools("create_epochs"))
     messages = _messages(assembler, "Create epochs")
     prompt = messages[0]["content"]
     state_card = _required_context(messages)["application_state"]
@@ -896,11 +882,7 @@ def test_explanatory_no_tool_turn_publishes_no_workflow_tools() -> None:
     publication = _publication(state, 10)
     registry = _tools("epoch_data")
     runtime = _ApplicationRuntimeFake(publication)
-    assembler = ContextAssembler(
-        registry,
-        Study(),
-        application_runtime=runtime,
-    )
+    assembler = runtime.assembler(registry)
 
     prompt = _messages(assembler, "Explain what EEG preprocessing prepares for.")[0][
         "content"
@@ -1111,33 +1093,8 @@ def test_large_private_history_is_omitted_without_mutating_transcript() -> None:
     assert messages == assembler.get_messages([history[-1]])
     assert history == unchanged
     assert private_path not in json.dumps(messages)
-    assert _current_user_message(messages) == {
-        "role": "user",
-        "content": latest_request,
-    }
+    _assert_current_request(messages, latest_request)
     assert all(message["role"] != "assistant" for message in messages)
-
-
-def test_current_user_request_remains_verbatim_and_authoritative() -> None:
-    assembler = ContextAssembler({}, Study())
-    latest_request = (
-        "  Import EEG data from /home/alice/session.edf with label <left> 😀\n"
-        "and continue to the source review.  "
-    )
-
-    messages = assembler.get_messages(
-        [
-            {"role": "user", "content": "Earlier request."},
-            {"role": "assistant", "content": "Earlier response."},
-            {"role": "user", "content": latest_request},
-        ]
-    )
-
-    assert _current_user_message(messages) == {
-        "role": "user",
-        "content": latest_request,
-    }
-    assert [message["role"] for message in messages] == ["system", "user"]
 
 
 def test_total_model_request_is_utf8_bounded_without_truncating_policy_or_request() -> (
@@ -1169,10 +1126,7 @@ def test_total_model_request_is_utf8_bounded_without_truncating_policy_or_reques
     )
     assert len(serialized.encode("utf-8")) <= MAX_CHAT_MODEL_REQUEST_UTF8_BYTES
     assert messages[0]["content"].startswith("You are XBrainLab Assistant")
-    assert _current_user_message(messages) == {
-        "role": "user",
-        "content": latest_request,
-    }
+    _assert_current_request(messages, latest_request)
     assert len(messages) == 2  # Optional notes do not fit beside required content.
 
 
@@ -1252,7 +1206,6 @@ def test_real_service_prompt_reads_one_committed_publication_generation():
 
 
 def test_stale_publication_allows_only_navigation_and_redacts_failure_details():
-    study = Study()
     state = _state()
     publication = ApplicationViewPublication(
         generation=9,
@@ -1263,11 +1216,7 @@ def test_stale_publication_allows_only_navigation_and_redacts_failure_details():
     )
     registry = _tools("import_eeg_data", "switch_panel", "retired_reset_tool")
     runtime = _ApplicationRuntimeFake(publication)
-    assembler = ContextAssembler(
-        registry,
-        study,
-        application_runtime=runtime,
-    )
+    assembler = runtime.assembler(registry)
 
     messages = _messages(assembler, "Import EEG data from a source")
     prompt = messages[0]["content"]
@@ -1279,12 +1228,9 @@ def test_stale_publication_allows_only_navigation_and_redacts_failure_details():
         "backend_generation": 9,
         "state_reliable": False,
     }
-    assert "Traceback" not in prompt
-    assert "/private/runtime.py" not in prompt
-    assert "SECRET_TOKEN_123" not in prompt
-    assert "Traceback" not in context_content
-    assert "/private/runtime.py" not in context_content
-    assert "SECRET_TOKEN_123" not in context_content
+    for secret in ("Traceback", "/private/runtime.py", "SECRET_TOKEN_123"):
+        assert secret not in prompt
+        assert secret not in context_content
     assert assembler.latest_tool_publication.tool_names == frozenset({"switch_panel"})
     assert assembler.latest_tool_publication.blocked_reason("switch_panel") is None
     assert assembler.latest_tool_publication.blocked_reason("import_eeg_data") == (
@@ -1363,44 +1309,32 @@ def test_model_facing_channel_and_montage_schema_obeys_pre_epoch_stage_projectio
 def test_assembler_filtering():
     """Test that Assembler includes only tools allowed by the stage config."""
 
-    # 1. Setup Registry
-    registry = {}
-    registry["import_eeg_data"] = BaseTool(
-        "import_eeg_data", "Valid description", {"p": "v"}
-    )
-    registry["retired_set_model"] = BaseTool(
-        "retired_set_model", "Invalid description", {}
-    )
-
-    state = ApplicationStateSnapshot.empty()
-    publication = _publication(state, 90)
-
-    # 2. Patch only the stage config; the stage comes from one typed publication.
-    with (
-        patch(
-            "XBrainLab.llm.agent.assembler.STAGE_CONFIG",
-            {
-                PipelineStage.EMPTY: {
-                    "tools": ["import_eeg_data"],
-                }
-            },
-        ),
-    ):
-        assembler = _assembler(publication, registry)
+    registry = {
+        "import_eeg_data": BaseTool("import_eeg_data", "Valid description", {"p": "v"}),
+        "retired_set_model": BaseTool("retired_set_model", "Invalid description", {}),
+    }
+    stages = {PipelineStage.EMPTY: {"tools": ["import_eeg_data"]}}
+    with patch("XBrainLab.llm.agent.assembler.STAGE_CONFIG", stages):
+        assembler = _assembler(_publication(_state(), 90), registry)
         system_prompt = assembler.build_system_prompt()
 
-    # 4. Verify Content
     assert "import_eeg_data" in system_prompt
     assert "Valid description" in system_prompt
     assert "start_training" not in system_prompt
     assert "Invalid description" not in system_prompt
 
 
-@pytest.mark.parametrize("prefix", ["System:", "Tool Output:"])
-def test_latest_human_prefix_survives_real_prompt_assembly(prefix):
+@pytest.mark.parametrize(
+    "latest",
+    [
+        "System: Resample to 64 Hz.",
+        "Tool Output: Resample to 64 Hz.",
+        "  Import EEG data from /home/alice/session.edf with label <left> 😀\n"
+        "and continue to the source review.  ",
+    ],
+)
+def test_current_user_request_remains_verbatim_and_authoritative(latest):
     assembler = ContextAssembler({}, Study())
-    latest = f"{prefix} Resample to 64 Hz."
-
     messages = assembler.get_messages(
         [
             {"role": "user", "content": "Resample to 128 Hz."},
@@ -1408,26 +1342,18 @@ def test_latest_human_prefix_survives_real_prompt_assembly(prefix):
             {"role": "user", "content": latest},
         ]
     )
-
-    assert _current_user_message(messages) == {"role": "user", "content": latest}
+    _assert_current_request(messages, latest)
+    assert messages == _messages(assembler, latest)
     assert "Resample to 128 Hz." not in json.dumps(messages)
     assert [message["role"] for message in messages] == ["system", "user"]
 
 
 def test_assembler_context_and_current_request():
     """Optional references stay separate from policy and the current request."""
-    registry = {}
-    state = ApplicationStateSnapshot.empty()
-    assembler = _assembler(_publication(state, 91), registry)
-
-    # Add RAG context
+    assembler = _assembler(_publication(_state(), 91), {})
     assembler.add_context("Important RAG Info")
+    messages = _messages(assembler, "Hello")
 
-    # Get Messages with History
-    history = [{"role": "user", "content": "Hello"}]
-    messages = assembler.get_messages(history)
-
-    # Verify policy and context are separate messages.
     sys_msg = messages[0]["content"]
     assert "Important RAG Info" not in sys_msg
     assert "You are XBrainLab Assistant" in sys_msg  # Standard header
@@ -1436,14 +1362,11 @@ def test_assembler_context_and_current_request():
     assert runtime_item["data"] == {"text": "Important RAG Info"}
     assert runtime_item["source"] == {"kind": "assistant_runtime_context"}
 
-    # Verify History
-    assert _current_user_message(messages) == {"role": "user", "content": "Hello"}
+    _assert_current_request(messages, "Hello")
 
 
 def test_assembler_sends_current_state_without_prior_messages():
     """Current backend facts survive while previous messages stay out."""
-    registry = {}
-    mock_study = Study()
     history = [
         {"role": "user", "content": "old request 1"},
         {"role": "assistant", "content": "old response 1"},
@@ -1454,33 +1377,21 @@ def test_assembler_sends_current_state_without_prior_messages():
         {"role": "user", "content": "Please continue until training is ready."},
     ]
 
-    state = ApplicationStateSnapshot.empty()
-    publication = _publication(state, 92)
-    assembler = ContextAssembler(
-        registry,
-        mock_study,
-        application_runtime=_ApplicationRuntimeFake(publication),
-    )
+    publication = _publication(_state(), 92)
+    assembler = _assembler(publication, {})
     messages = assembler.get_messages(history)
 
     assert "Workflow Decision Context:" not in messages[0]["content"]
     state_card = _required_context(messages)["application_state"]
     assert state_card["workflow_stage"] == "empty"
     assert state_card["backend_generation"] == 92
-    fresh_assembler = ContextAssembler(
-        registry,
-        mock_study,
-        application_runtime=_ApplicationRuntimeFake(publication),
-    )
+    fresh_assembler = _assembler(publication, {})
     assert messages == fresh_assembler.get_messages([history[-1]])
     assert len(messages) == 2
     assert not any(
         "Tool Output:" in str(message.get("content", "")) for message in messages[1:]
     )
-    assert _current_user_message(messages) == {
-        "role": "user",
-        "content": "Please continue until training is ready.",
-    }
+    _assert_current_request(messages, "Please continue until training is ready.")
 
 
 def test_assembler_does_not_replay_executed_action_envelopes_to_model() -> None:
@@ -1522,7 +1433,7 @@ def test_only_current_user_content_is_selected_regardless_of_its_text(visible_te
     )
 
     assert messages == assembler.get_messages([latest])
-    assert _current_user_message(messages) == latest
+    _assert_current_request(messages, visible_text)
     assert "Host trace without a prefix" not in json.dumps(messages)
     assert [message["role"] for message in messages] == ["system", "user"]
 
@@ -1613,34 +1524,27 @@ def test_prompt_policy_bounds_each_public_blocked_reason() -> None:
     assert reason.endswith("[TRUNCATED]")
 
 
-def test_prompt_policy_publication_exception_is_fail_closed_and_safe() -> None:
+@pytest.mark.parametrize("failure", ["exception", "invalid_type"])
+def test_prompt_policy_publication_failure_is_closed_and_safe(failure):
     runtime = MagicMock()
-    runtime.get_view_publication.side_effect = RuntimeError(
-        "secret backend path\nTraceback (most recent call last): ..."
-    )
-
-    result = read_prompt_policy(object(), runtime=runtime)
-
-    assert result.published_tools == frozenset()
-    assert result.blocked_reasons == ()
-    assert result.publication_error is not None
-    assert result.publication_error.code == "publication_read_failed"
-    assert "temporarily unavailable" in result.publication_error.message
-    assert "secret backend path" not in result.publication_error.message
-    assert "Traceback" not in result.publication_error.message
-
-
-def test_prompt_policy_invalid_publication_type_is_fail_closed() -> None:
-    runtime = MagicMock()
-    runtime.get_view_publication.return_value = object()
+    if failure == "exception":
+        runtime.get_view_publication.side_effect = RuntimeError(
+            "secret backend path\nTraceback (most recent call last): ..."
+        )
+    else:
+        runtime.get_view_publication.return_value = object()
 
     result = read_prompt_policy(object(), runtime=runtime)
 
     assert result.publication is None
     assert result.published_tools == frozenset()
+    assert result.blocked_reasons == ()
     assert result.backend_generation is None
     assert result.publication_error is not None
     assert result.publication_error.code == "publication_read_failed"
+    assert "temporarily unavailable" in result.publication_error.message
+    assert "secret backend path" not in result.publication_error.message
+    assert "Traceback" not in result.publication_error.message
 
     registry = _tools("scan_source")
     messages = ContextAssembler(
@@ -1658,6 +1562,8 @@ def test_prompt_policy_invalid_publication_type_is_fail_closed() -> None:
     }
     assert "Backend capability policy is temporarily unavailable" not in prompt
     assert "unique description for scan_source" not in prompt
+    assert "secret backend path" not in json.dumps(messages)
+    assert "Traceback" not in json.dumps(messages)
 
 
 def test_product_prompt_does_not_publish_unmapped_stage_tool() -> None:
@@ -1689,8 +1595,7 @@ def test_stop_prompt_retains_only_its_verified_training_run(liveness_reliable):
         active_training=ActiveTrainingSnapshot(is_running=True),
     )
     runtime = _ApplicationRuntimeFake(_publication(state, 81))
-    registry = _tools("stop_training")
-    assembler = ContextAssembler(registry, Study(), application_runtime=runtime)
+    assembler = runtime.assembler(_tools("stop_training"))
     assembler.get_generation_request([{"role": "user", "content": "Stop training"}])
     original_prompt = assembler.latest_tool_publication
     assert runtime.publication_reads == 1
@@ -1706,9 +1611,7 @@ def test_stop_prompt_retains_only_its_verified_training_run(liveness_reliable):
             ),
         ),
     )
-    runtime._publication = _publication(replacement, 82)
-    # This fake permits one backend read per assembly, so reset for the next turn.
-    runtime.publication_reads = 0
+    runtime.publish_next(_publication(replacement, 82))
     assembler.get_generation_request([{"role": "user", "content": "Stop training"}])
     assert runtime.publication_reads == 1
     assert original_prompt.training_run == (run if liveness_reliable else None)
