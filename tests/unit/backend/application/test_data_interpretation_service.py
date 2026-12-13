@@ -684,7 +684,9 @@ def test_review_blocking_bids_preflight_runs_before_events_materialization(
     assert events_read_calls == 0
 
 
+@pytest.mark.parametrize("warm_cache", [False, True])
 def test_review_blocks_bids_participants_before_scan_tsv_materialization(
+    warm_cache: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -700,11 +702,19 @@ def test_review_blocks_bids_participants_before_scan_tsv_materialization(
         "onset\ttrial_type\n0\tleft\n",
         encoding="utf-8",
     )
+    service, _dataset = _service()
+    command = ReviewInterpretationCommand(
+        source_path=str(bids_root), source_hint="bids"
+    )
+    if warm_cache:
+        run_discovery(service, command)
+        _, repeated = _expect_payload(run_discovery(service, command))
+        assert repeated["resource_preflight"]["admission_cache_reused"] is True
+
     participants = bids_root / "participants.tsv"
     participants.write_text("participant_id\n", encoding="utf-8")
     with participants.open("ab") as handle:
         handle.truncate(2_000_000)
-    service, _dataset = _service()
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 100_000_000)
 
     def _must_not_read_tsv(_path: Path) -> None:
@@ -716,13 +726,7 @@ def test_review_blocks_bids_participants_before_scan_tsv_materialization(
     )
 
     with pytest.raises(PreconditionError) as raised:
-        run_discovery(
-            service,
-            ReviewInterpretationCommand(
-                source_path=str(bids_root),
-                source_hint="bids",
-            ),
-        )
+        run_discovery(service, command)
 
     diagnostics = raised.value.diagnostics["resource_preflight"]
     assert diagnostics["risk_level"] == "blocking"

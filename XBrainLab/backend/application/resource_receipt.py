@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from threading import RLock
-from typing import TYPE_CHECKING, Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any
 
 from .resource_preflight import ResourceConfirmationChallenge
 
@@ -19,8 +19,6 @@ if TYPE_CHECKING:
 DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS = 120.0
 DEFAULT_RESOURCE_RECEIPT_LIMIT = 8
 
-_T = TypeVar("_T")
-_UNSET = object()
 _PREFLIGHT_FINGERPRINT_VOLATILE_KEYS = frozenset(
     {
         "allocated_bytes",
@@ -49,15 +47,15 @@ _PREFLIGHT_FINGERPRINT_VOLATILE_KEYS = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
-class ResourceReceiptRecord(Generic[_T]):
+class _Receipt:
     """Stored challenge and its backend-only preflight payload."""
 
     challenge: ResourceConfirmationChallenge
-    payload: _T
+    payload: ResourcePreflightResult
     created_at: float
 
 
-class ResourceReceiptAuthority(Generic[_T]):
+class PreflightReceiptAuthority:
     """Thread-safe, bounded, consume-once authority for resource challenges."""
 
     def __init__(
@@ -83,116 +81,29 @@ class ResourceReceiptAuthority(Generic[_T]):
         self._challenge_id_factory = challenge_id_factory or (
             lambda: secrets.token_urlsafe(24)
         )
-        self._records: dict[str, ResourceReceiptRecord[_T]] = {}
+        self._records: dict[str, _Receipt] = {}
         self._lock = RLock()
 
-    def issue(
-        self,
-        *,
-        scope_fingerprint: str,
-        payload: _T,
-        candidate_id: str | None = None,
-        configuration_fingerprint: str | None = None,
-        preflight_fingerprint: str | None = None,
-    ) -> ResourceReceiptRecord[_T]:
-        """Store and return one challenge with its caller-owned preflight payload.
-
-        Issuance is not authorization: later peek/consume still verifies the
-        scope, expiry and one-shot lifetime before the caller starts any effect.
-        """
-        scope = _text(scope_fingerprint)
-        if not scope:
-            raise ValueError("scope_fingerprint is required")
-        with self._lock:
-            self._discard_expired_locked()
-            while len(self._records) >= self.max_receipts:
-                oldest = min(self._records.values(), key=lambda item: item.created_at)
-                self._records.pop(oldest.challenge.challenge_id, None)
-            challenge_id = _text(self._challenge_id_factory())
-            if not challenge_id:
-                raise ValueError("challenge_id_factory returned an empty value")
-            if challenge_id in self._records:
-                raise RuntimeError("Resource challenge ID collision.")
-            challenge = ResourceConfirmationChallenge(
-                challenge_id=challenge_id,
-                command_name=self.command_name,
-                scope_fingerprint=scope,
-                ttl_seconds=self.ttl_seconds,
-                candidate_id=_optional_text(candidate_id),
-                configuration_fingerprint=_optional_text(configuration_fingerprint),
-                preflight_fingerprint=_optional_text(preflight_fingerprint),
-            )
-            record = ResourceReceiptRecord(
-                challenge=challenge,
-                payload=payload,
-                created_at=self._clock(),
-            )
-            self._records[challenge.challenge_id] = record
-            return record
-
-    def pending(
-        self,
-        *,
-        scope_fingerprint: str,
-        candidate_id: str | None | object = _UNSET,
-        configuration_fingerprint: str | None | object = _UNSET,
-        preflight_fingerprint: str | None | object = _UNSET,
-    ) -> ResourceReceiptRecord[_T] | None:
-        """Return the newest unexpired challenge for the exact supplied scope."""
-        with self._lock:
-            self._discard_expired_locked()
-            records = (
-                record
-                for record in self._records.values()
-                if self._matches(
-                    record.challenge,
-                    scope_fingerprint=scope_fingerprint,
-                    candidate_id=candidate_id,
-                    configuration_fingerprint=configuration_fingerprint,
-                    preflight_fingerprint=preflight_fingerprint,
-                )
-            )
-            return max(records, key=lambda item: item.created_at, default=None)
-
-    def peek(
-        self,
-        challenge_id: str | None,
-        *,
-        scope_fingerprint: str,
-        candidate_id: str | None | object = _UNSET,
-        configuration_fingerprint: str | None | object = _UNSET,
-        preflight_fingerprint: str | None | object = _UNSET,
-    ) -> ResourceReceiptRecord[_T] | None:
-        """Validate a challenge without consuming it; mismatch invalidates it."""
-        with self._lock:
-            return self._resolve_locked(
-                challenge_id,
-                scope_fingerprint=scope_fingerprint,
-                candidate_id=candidate_id,
-                configuration_fingerprint=configuration_fingerprint,
-                preflight_fingerprint=preflight_fingerprint,
-                consume=False,
-            )
-
-    def consume(
-        self,
-        challenge_id: str | None,
-        *,
-        scope_fingerprint: str,
-        candidate_id: str | None | object = _UNSET,
-        configuration_fingerprint: str | None | object = _UNSET,
-        preflight_fingerprint: str | None | object = _UNSET,
-    ) -> ResourceReceiptRecord[_T] | None:
-        """Atomically validate and consume one challenge."""
-        with self._lock:
-            return self._resolve_locked(
-                challenge_id,
-                scope_fingerprint=scope_fingerprint,
-                candidate_id=candidate_id,
-                configuration_fingerprint=configuration_fingerprint,
-                preflight_fingerprint=preflight_fingerprint,
-                consume=True,
-            )
+    def _issue_locked(
+        self, preflight: ResourcePreflightResult, scope: dict[str, Any]
+    ) -> _Receipt:
+        self._discard_expired_locked()
+        challenge_id = _text(self._challenge_id_factory())
+        if challenge_id in self._records:
+            raise RuntimeError("Resource challenge ID collision.")
+        challenge = ResourceConfirmationChallenge(
+            challenge_id=challenge_id,
+            command_name=self.command_name,
+            ttl_seconds=self.ttl_seconds,
+            **scope,
+        )
+        # Only evict a pending confirmation after its replacement has validated.
+        record = _Receipt(challenge, preflight, self._clock())
+        if len(self._records) >= self.max_receipts:
+            oldest = min(self._records.values(), key=lambda item: item.created_at)
+            del self._records[oldest.challenge.challenge_id]
+        self._records[challenge_id] = record
+        return record
 
     def discard(self, challenge_id: str | None) -> None:
         normalized = _text(challenge_id)
@@ -205,36 +116,6 @@ class ResourceReceiptAuthority(Generic[_T]):
         with self._lock:
             self._records.clear()
 
-    def _resolve_locked(
-        self,
-        challenge_id: str | None,
-        *,
-        scope_fingerprint: str,
-        candidate_id: str | None | object,
-        configuration_fingerprint: str | None | object,
-        preflight_fingerprint: str | None | object,
-        consume: bool,
-    ) -> ResourceReceiptRecord[_T] | None:
-        self._discard_expired_locked()
-        normalized_id = _text(challenge_id)
-        if not normalized_id:
-            return None
-        record = self._records.get(normalized_id)
-        if record is None:
-            return None
-        if not self._matches(
-            record.challenge,
-            scope_fingerprint=scope_fingerprint,
-            candidate_id=candidate_id,
-            configuration_fingerprint=configuration_fingerprint,
-            preflight_fingerprint=preflight_fingerprint,
-        ):
-            self._records.pop(normalized_id, None)
-            return None
-        if consume:
-            self._records.pop(normalized_id, None)
-        return record
-
     def _discard_expired_locked(self) -> None:
         now = self._clock()
         expired = [
@@ -244,33 +125,6 @@ class ResourceReceiptAuthority(Generic[_T]):
         ]
         for challenge_id in expired:
             self._records.pop(challenge_id, None)
-
-    def _matches(
-        self,
-        challenge: ResourceConfirmationChallenge,
-        *,
-        scope_fingerprint: str,
-        candidate_id: str | None | object,
-        configuration_fingerprint: str | None | object,
-        preflight_fingerprint: str | None | object,
-    ) -> bool:
-        if challenge.command_name != self.command_name:
-            return False
-        if challenge.scope_fingerprint != _text(scope_fingerprint):
-            return False
-        checks = (
-            (candidate_id, challenge.candidate_id),
-            (configuration_fingerprint, challenge.configuration_fingerprint),
-            (preflight_fingerprint, challenge.preflight_fingerprint),
-        )
-        return all(
-            supplied is _UNSET or _optional_text(supplied) == expected
-            for supplied, expected in checks
-        )
-
-
-class PreflightReceiptAuthority(ResourceReceiptAuthority["ResourcePreflightResult"]):
-    """Admit one attempt against the currently measured resource risk and scope."""
 
     def authorize_preflight(
         self,
@@ -296,30 +150,45 @@ class PreflightReceiptAuthority(ResourceReceiptAuthority["ResourcePreflightResul
 
             source = preflight.diagnostics if fingerprints is None else fingerprints
             scope = {
-                key: str(source[key])
-                for key in (
-                    "scope_fingerprint",
-                    "configuration_fingerprint",
-                    "preflight_fingerprint",
-                )
+                "scope_fingerprint": _text(str(source["scope_fingerprint"])),
+                "configuration_fingerprint": _optional_text(
+                    str(source["configuration_fingerprint"])
+                ),
+                "preflight_fingerprint": _optional_text(
+                    str(source["preflight_fingerprint"])
+                ),
+                "candidate_id": _optional_text(candidate_id),
             }
-            receipt = self.peek(token, candidate_id=candidate_id, **scope)
-            if receipt is not None:
-                if not confirmed:
-                    raise ResourceConfirmationRequiredError(
-                        receipt.payload, challenge=receipt.challenge
-                    )
-                enforce_resource_preflight(preflight, confirmed=True)
-                if self.consume(token, candidate_id=candidate_id, **scope) is not None:
-                    return True
-                # A token can expire between its initial check and consumption.
-                receipt = None
-            elif reuse_pending:
-                receipt = self.pending(candidate_id=candidate_id, **scope)
-            if receipt is None:
-                receipt = self.issue(
-                    payload=preflight, candidate_id=candidate_id, **scope
+
+            def matches(record: _Receipt) -> bool:
+                challenge = record.challenge
+                return challenge.command_name == self.command_name and all(
+                    getattr(challenge, key) == value for key, value in scope.items()
                 )
+
+            self._discard_expired_locked()
+            key = _text(token)
+            receipt = self._records.get(key)
+            if receipt is not None and not matches(receipt):
+                del self._records[key]
+                receipt = None
+
+            if receipt is not None and confirmed:
+                enforce_resource_preflight(preflight, confirmed=True)
+                # The check itself can cross the TTL boundary.
+                self._discard_expired_locked()
+                if self._records.pop(key, None) is receipt:
+                    return True
+                receipt = None
+            elif receipt is None and reuse_pending:
+                # A request with no valid token may only redisplay a warning.
+                receipt = max(
+                    filter(matches, self._records.values()),
+                    key=lambda item: item.created_at,
+                    default=None,
+                )
+            if receipt is None:
+                receipt = self._issue_locked(preflight, scope)
             raise ResourceConfirmationRequiredError(
                 receipt.payload, challenge=receipt.challenge
             )

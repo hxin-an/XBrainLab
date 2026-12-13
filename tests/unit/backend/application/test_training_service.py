@@ -6,7 +6,6 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields, replace
 from threading import Barrier, Event, Thread
-from time import sleep
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -1518,21 +1517,11 @@ def test_training_receipt_is_consumed_once_under_concurrent_replay(
         service.handle_train(TrainCommand(confirmed=True))
     token = raised.value.diagnostics["resource_preflight"]["confirmation_token"]
 
-    authority = service._resource_receipts
-    original_matching = authority.peek
-
-    def delayed_matching(token_value, **scope):
-        receipt = original_matching(token_value, **scope)
-        if receipt is not None:
-            sleep(0.01)
-        return receipt
-
-    monkeypatch.setattr(authority, "peek", delayed_matching)
     worker_count = 8
     ready = Barrier(worker_count)
 
     def replay() -> bool:
-        ready.wait()
+        ready.wait(timeout=10)
         try:
             service.handle_train(
                 TrainCommand(

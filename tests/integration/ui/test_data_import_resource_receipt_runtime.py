@@ -16,6 +16,7 @@ from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_
 from tests.integration.ui.modal_helpers import visible_modal_dialog
 from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
+    CommandName,
     ErrorType,
     ReviewInterpretationCommand,
     get_application_service,
@@ -211,13 +212,15 @@ def _pending_receipt(
     runtime: _ImportRuntime,
     challenge: ResourceConfirmationChallenge,
 ) -> Any | None:
-    interpretation = runtime.service.interpretation
-    return interpretation._import_preflight_receipts.peek(
-        challenge.challenge_id,
-        scope_fingerprint=challenge.scope_fingerprint,
-        candidate_id=challenge.candidate_id,
-        preflight_fingerprint=challenge.preflight_fingerprint,
-    )
+    # Read after the UI operation settles. Never consume or invalidate a challenge from an assertion.
+    authority = runtime.service.interpretation._receipts[
+        CommandName.APPLY_INTERPRETATION
+    ]
+    record = authority._records.get(challenge.challenge_id)
+    if record is not None:
+        assert record.challenge == challenge
+        assert authority._clock() - record.created_at < challenge.ttl_seconds
+    return record
 
 
 def _answer_next_confirmation(
