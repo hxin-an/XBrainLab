@@ -80,8 +80,26 @@ def test_get_similar_examples_empty(mock_retriever):
     assert mock_retriever.get_similar_examples("query") == ""
 
 
+@pytest.fixture
+def offline_index(monkeypatch):
+    """Run real corpus verification and BM25 without vector storage or downloads."""
+    monkeypatch.setattr(RAGConfig, "embedding_cache_ready", lambda: True)
+    monkeypatch.setattr(RAGRetriever, "_create_embeddings", staticmethod(object))
+    clients = []
+
+    def create_client():
+        client = MagicMock(spec=["close"])
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(RAGRetriever, "_create_client", staticmethod(create_client))
+    index = MagicMock()
+    monkeypatch.setattr(RAGIndexer, "index_data", index)
+    return clients, index
+
+
 def test_indexes_share_one_verified_corpus_even_when_file_is_replaced(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, offline_index
 ):
     path = tmp_path / "gold_set.json"
     first = json.loads(RAGConfig.get_gold_set_path().read_bytes())[0]
@@ -91,16 +109,14 @@ def test_indexes_share_one_verified_corpus_even_when_file_is_replaced(
     monkeypatch.setattr(
         RAGConfig, "GOLD_SET_SHA256", hashlib.sha256(payload).hexdigest()
     )
-    monkeypatch.setattr(RAGConfig, "embedding_cache_ready", lambda: True)
     dense = []
 
-    def replace_after_index(_self, docs):
+    def replace_after_index(docs):
         dense.extend(doc.page_content for doc in docs)
         path.write_bytes(b"[]")
 
-    monkeypatch.setattr(RAGIndexer, "index_data", replace_after_index)
-    monkeypatch.setattr(RAGRetriever, "_create_embeddings", lambda self: object())
-    monkeypatch.setattr(RAGRetriever, "_create_client", lambda self: MagicMock())
+    _, index = offline_index
+    index.side_effect = replace_after_index
     retriever = RAGRetriever()
     try:
         retriever.initialize()
@@ -122,22 +138,20 @@ def test_indexes_share_one_verified_corpus_even_when_file_is_replaced(
 
 
 @pytest.mark.parametrize("dense_only", [False, True])
-def test_sparse_failure_is_not_misreported_as_successful_hybrid(dense_only):
-    client = MagicMock()
-    with (
-        patch.object(RAGConfig, "embedding_cache_ready", return_value=True),
-        patch.object(RAGRetriever, "_create_embeddings", return_value=MagicMock()),
-        patch.object(RAGRetriever, "_create_client", return_value=client),
-        patch.object(RAGIndexer, "index_data"),
-        patch.object(
-            BM25Index, "add_document", side_effect=RuntimeError("sparse failed")
-        ) as sparse,
-    ):
+def test_sparse_failure_is_not_misreported_as_successful_hybrid(
+    dense_only, offline_index
+):
+    with patch.object(
+        BM25Index, "add_document", side_effect=RuntimeError("sparse failed")
+    ) as sparse:
         retriever = RAGRetriever(dense_only=dense_only)
+        clients, index = offline_index
         retriever.initialize()
+        [client] = clients
         try:
             if dense_only:
                 sparse.assert_not_called()
+                index.assert_called_once()
                 assert retriever.is_initialized
                 assert retriever.bm25_index is None
             else:
@@ -289,23 +303,15 @@ def test_explicit_dense_only_does_not_query_sparse(mock_retriever):
 
 
 def test_initialize_failure_remains_unavailable_and_closes_created_client(
-    monkeypatch,
+    offline_index,
 ):
     retriever = RAGRetriever()
-    client = MagicMock()
-    monkeypatch.setattr(RAGConfig, "embedding_cache_ready", lambda: True)
-    monkeypatch.setattr(
-        retriever, "_create_embeddings", MagicMock(return_value=object())
-    )
-    monkeypatch.setattr(retriever, "_create_client", MagicMock(return_value=client))
-    monkeypatch.setattr(
-        RAGIndexer,
-        "index_data",
-        MagicMock(side_effect=RuntimeError("index inspection failed")),
-    )
-
+    clients, index = offline_index
+    index.side_effect = RuntimeError("index inspection failed")
     retriever.initialize()
+    [client] = clients
 
+    index.assert_called_once()
     assert retriever.is_initialized is False
     assert retriever.client is None
     assert retriever.bm25_index is None
@@ -335,14 +341,10 @@ def test_close_fences_in_flight_initialize_and_prevents_resource_republish():
 
     class _FakeClient:
         def __init__(self, path: str) -> None:
-            self.path = path
             self.closed = False
             created_clients.append(self)
             constructor_entered.set()
             assert release_constructor.wait(timeout=2)
-
-        def get_collections(self):
-            return type("Collections", (), {"collections": []})()
 
         def close(self) -> None:
             self.closed = True
@@ -364,7 +366,7 @@ def test_close_fences_in_flight_initialize_and_prevents_resource_republish():
         init_thread.join(timeout=2)
 
     assert not init_thread.is_alive()
-    assert created_clients
+    assert len(created_clients) == 1
     assert created_clients[0].closed
     assert retriever.client is None
     assert retriever.bm25_index is None
@@ -386,7 +388,7 @@ def test_concurrent_initialize_has_single_initializer():
             embedding_constructor_count += 1
         constructor_entered.set()
         assert release_constructor.wait(timeout=2)
-        return MagicMock()
+        return object()
 
     retriever = RAGRetriever()
     threads = [threading.Thread(target=retriever.initialize) for _ in range(4)]
@@ -397,7 +399,6 @@ def test_concurrent_initialize_has_single_initializer():
         patch.object(RAGIndexer, "index_data"),
         patch.object(RAGConfig, "embedding_cache_ready", return_value=True),
     ):
-        mock_client_cls.return_value.get_collections.return_value.collections = []
         for thread in threads:
             thread.start()
         assert constructor_entered.wait(timeout=2)
@@ -407,6 +408,7 @@ def test_concurrent_initialize_has_single_initializer():
 
     assert all(not thread.is_alive() for thread in threads)
     assert embedding_constructor_count == 1
+    mock_client_cls.assert_called_once()
     assert retriever.is_initialized is True
     retriever.close()
 

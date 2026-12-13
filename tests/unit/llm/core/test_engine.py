@@ -142,7 +142,6 @@ def test_engine_cleans_real_local_backend_after_partial_model_load(
 ):
     mock_config.device = "cpu"
     mock_config.load_in_4bit = False
-    tokenizer_class.from_pretrained.return_value = MagicMock()
     model_class.from_pretrained.side_effect = RuntimeError("model load failed")
     original_unload = LocalBackend.unload
     with patch.object(
@@ -156,6 +155,7 @@ def test_engine_cleans_real_local_backend_after_partial_model_load(
         with pytest.raises(RuntimeError, match="model load failed"):
             engine.load_model()
 
+    tokenizer_class.from_pretrained.assert_called_once()
     unload.assert_called_once()
     backend = unload.call_args.args[0]
     assert backend.tokenizer is None
@@ -176,20 +176,15 @@ def test_local_backend_load_success(
 ):
     backend = LocalBackend(mock_config)
 
-    # Mock return values
-    mock_tokenizer = MagicMock()
-    mock_tokenizer_cls.from_pretrained.return_value = mock_tokenizer
-
-    mock_model = MagicMock()
-    mock_model.to.return_value = mock_model
-    mock_model_cls.from_pretrained.return_value = mock_model
-
+    model = mock_model_cls.from_pretrained.return_value
+    model.to.return_value = model
     backend.load()
 
-    assert backend.is_loaded
-    assert backend.tokenizer == mock_tokenizer
-    assert backend.model == mock_model
-    mock_tokenizer_cls.from_pretrained.assert_called()
+    mock_tokenizer_cls.from_pretrained.assert_called_once()
+    mock_model_cls.from_pretrained.assert_called_once()
+    assert backend.is_loaded is True
+    assert backend.tokenizer is mock_tokenizer_cls.from_pretrained.return_value
+    assert backend.model is model
 
 
 def test_remote_backend_modules_removed():

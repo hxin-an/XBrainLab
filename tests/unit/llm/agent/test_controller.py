@@ -1752,18 +1752,22 @@ class TestExecuteDebugTool:
         )
         ctrl.is_processing = True
         ctrl._turn_orchestrator.active_generation_id = 17
-        ctrl._generate_response = MagicMock()
-        ctrl._process_tool_call = MagicMock()
+        ctrl._process_tool_call = MagicMock(wraps=ctrl._process_tool_call)
+        coordinator = ctrl._tool_attempt_coordinator
+        coordinator.evaluate = MagicMock(wraps=coordinator.evaluate)
         ctrl._execute_tool_attempt = MagicMock()
         ctrl._request_tool_confirmation = MagicMock()
-        ctrl._tool_attempt_coordinator.evaluate = MagicMock()
+        ctrl._generate_response = MagicMock()
 
         ctrl._on_generation_finished(17, [])
 
+        _assert_terminal(ctrl, "completed")
+        [reply] = ctrl.observed.response_presentation_ready
+        assert "which action to do first" in reply.text
         assert ctrl._tool_attempt_session.retry_count == 0
         ctrl._generate_response.assert_not_called()
         ctrl._process_tool_call.assert_not_called()
-        ctrl._tool_attempt_coordinator.evaluate.assert_not_called()
+        coordinator.evaluate.assert_not_called()
         ctrl._execute_tool_attempt.assert_not_called()
         ctrl._request_tool_confirmation.assert_not_called()
         assert not ctrl.observed.confirmation_requested
@@ -2214,10 +2218,7 @@ class TestOnUserConfirmed:
             _pending_decision("start_training", {}, context=prompt_context),
         )
         _set_context_reader(ctrl, return_value=prompt_context)
-        ctrl.registry.get.return_value = MagicMock(
-            description="Start training",
-            requires_confirmation=True,
-        )
+        ctrl.registry.get.return_value = tool_catalog()["start_training"]
         ctrl._generate_response = MagicMock()
         resource_warning = ToolCommandResult(
             ok=False,
@@ -2239,6 +2240,7 @@ class TestOnUserConfirmed:
             _resolve_confirmation(ctrl, approved=True)
 
         execute.assert_called_once()
+        assert not ctrl.observed.confirmation_requested
         assert ctrl.pending_interactions.confirmation is None
         navigation = ctrl.observed.panel_navigation_requested[-1]
         assert navigation.target is AssistantPanelTarget.TRAINING

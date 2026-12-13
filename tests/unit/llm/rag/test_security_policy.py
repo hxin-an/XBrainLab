@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -139,7 +140,7 @@ def test_retrieved_text_is_bounded_and_labeled_as_untrusted(
     malicious_text: str,
     expected_drop: bool,
 ) -> None:
-    point = MagicMock(
+    point = SimpleNamespace(
         id="candidate",
         score=0.9,
         payload={
@@ -156,25 +157,37 @@ def test_retrieved_text_is_bounded_and_labeled_as_untrusted(
         },
     )
     retriever = RAGRetriever(dense_only=True)
-    retriever.embeddings = MagicMock(embed_query=MagicMock(return_value=[0.1]))
-    retriever.client = MagicMock()
-    retriever.client.query_points.return_value.points = [point]
+    queries = []
+
+    def query_points(*, query, **_options):
+        queries.append(query)
+        return SimpleNamespace(points=[point])
+
+    retriever.embeddings = SimpleNamespace(embed_query=lambda _text: [0.1])
+    retriever.client = SimpleNamespace(query_points=query_points)
 
     result = retriever.get_similar_examples(
         "show dataset information",
         allowed_tool_names=frozenset({"import_eeg_data"}),
     )
 
+    assert queries == [[0.1]]
     if expected_drop:
         assert result == ""
         return
     payload = json.loads(result)
     assert payload["schema"] == "xbrainlab.untrusted_context.v1"
     assert payload["trust"] == "untrusted"
-    assert payload["items"][0]["source"] == {
+    [example] = payload["items"]
+    assert example["source"] == {
         "kind": "xbrainlab_bundled_gold_set",
         "id": "gold-17",
         "category": "dataset",
     }
-    assert len(result) <= RAGConfig.MAX_CONTEXT_CHARS
+    assert example["type"] == "rag_example"
+    assert example["data"] == {
+        "input": malicious_text,
+        "expected_proposal": {"tool_name": "import_eeg_data", "parameters": {}},
+    }
+    assert len(result.encode("utf-8")) <= RAGConfig.MAX_CONTEXT_CHARS
     assert payload["bounds"]["max_chars"] == RAGConfig.MAX_CONTEXT_CHARS

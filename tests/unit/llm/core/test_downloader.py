@@ -9,6 +9,7 @@ from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
+from PyQt6.QtCore import QThread
 
 from XBrainLab.llm.core import downloader, model_catalog
 from XBrainLab.llm.core.downloader import (
@@ -23,6 +24,7 @@ from XBrainLab.llm.core.downloader import (
     ModelDownloader,
     ModelDownloadOutcome,
     ModelDownloadStatus,
+    ModelDownloadTarget,
     ProcessCleanupPhase,
     run_download_task,
 )
@@ -194,25 +196,28 @@ def test_embedding_download_rejects_linked_mutable_files_before_transport(
 
 def test_model_downloader_publishes_failure_after_thread_terminal() -> None:
     downloader = ModelDownloader()
-    thread = MagicMock()
+    thread = QThread()
+    target = ModelDownloadTarget("repo/id", "/cache", ())
     downloader._thread = thread
-    downloader.worker = MagicMock()
-    downloader._active_target = MagicMock(repo_id="repo/id")
-    downloader.failed = MagicMock()
-    downloader.terminal = MagicMock()
+    downloader.worker = DownloadWorker(target.repo_id, target.cache_dir)
+    downloader._active_target = target
+    failures, terminals = [], []
+    downloader.failed.connect(failures.append)
+    downloader.terminal.connect(terminals.append)
 
     downloader._record_failure("error msg")
 
     assert downloader._thread is thread
-    downloader.failed.emit.assert_not_called()
-
+    assert not failures and not terminals
     downloader._on_thread_finished()
 
     assert downloader._thread is None
-    outcome = downloader.terminal.emit.call_args.args[0]
+    assert downloader.worker is None
+    [outcome] = terminals
     assert outcome.status is ModelDownloadStatus.FAILED
-    assert outcome.target.repo_id == "repo/id"
-    downloader.failed.emit.assert_called_once_with(outcome)
+    assert outcome.target == target
+    assert outcome.diagnostic_message == "error msg"
+    assert failures == [outcome]
 
 
 class _AmbiguousStartProcess:
@@ -275,26 +280,18 @@ def _queue_messages(queue, *messages):
 @pytest.fixture
 def mock_multiprocessing():
     with patch("XBrainLab.llm.core.downloader.multiprocessing") as mock_mp:
-        mock_context = MagicMock()
-        mock_mp.get_context.return_value = mock_context
-        mock_mp.Process = mock_context.Process
-        mock_mp.Queue = mock_context.Queue
-        mock_process = MagicMock()
-        mock_process.is_alive.side_effect = lambda: not mock_process.kill.called
-        mock_context.Process.return_value = mock_process
-
-        mock_queue = MagicMock()
-        mock_queue.get_nowait.side_effect = stdlib_queue.Empty
-
-        mock_context.Queue.return_value = mock_queue
-
-        yield mock_mp, mock_process, mock_queue
+        context = mock_mp.get_context.return_value
+        process = context.Process.return_value
+        process.is_alive.side_effect = lambda: not process.kill.called
+        queue = context.Queue.return_value
+        queue.get_nowait.side_effect = stdlib_queue.Empty
+        yield mock_mp, process, queue
 
 
 class TestModelDownloader:
     @pytest.mark.parametrize("success", [True, False])
     def test_download_queue_terminal(self, mock_multiprocessing, qtbot, success):
-        context, process, queue = mock_multiprocessing
+        mock_mp, process, queue = mock_multiprocessing
         messages = (
             [("progress", (50, "Halfway")), ("finished", "/path/to/model")]
             if success
@@ -309,7 +306,7 @@ class TestModelDownloader:
         assert isinstance(outcome, ModelDownloadOutcome)
         assert outcome.target.repo_id == "repo/id"
         assert outcome.target.cache_dir == str(Path("/cache").resolve(strict=False))
-        context.Process.assert_called_once()
+        mock_mp.get_context.return_value.Process.assert_called_once()
         process.start.assert_called_once()
         if success:
             assert outcome.status is ModelDownloadStatus.SUCCEEDED
@@ -324,8 +321,7 @@ class TestModelDownloader:
         mock_multiprocessing,
         qtbot,
     ):
-        _, mock_process, mock_queue = mock_multiprocessing
-        mock_queue.get_nowait.side_effect = stdlib_queue.Empty
+        _, mock_process, _ = mock_multiprocessing
         downloader = ModelDownloader(download_deadline_seconds=0.01)
 
         with qtbot.waitSignal(downloader.failed, timeout=1000) as blocker:
@@ -341,9 +337,7 @@ class TestModelDownloader:
 
     def test_cancellation(self, mock_multiprocessing, qtbot):
         """Test that cancel() calls process.terminate()."""
-        _, mock_process, mock_queue = mock_multiprocessing
-
-        mock_queue.get_nowait.side_effect = stdlib_queue.Empty
+        _, mock_process, _ = mock_multiprocessing
 
         downloader = ModelDownloader()
         downloader.start_download("repo/id", "/cache")
@@ -363,16 +357,18 @@ class TestModelDownloader:
 
     def test_start_download_ignores_if_running(self, mock_multiprocessing, qtbot):
         """If a download thread is already running, start_download is a no-op."""
-        mock_mp, _, mock_queue = mock_multiprocessing
-        mock_queue.get_nowait.side_effect = stdlib_queue.Empty
+        mock_mp, _, _ = mock_multiprocessing
 
         downloader = ModelDownloader()
         assert downloader.start_download("repo/id", "/cache") is True
-        qtbot.waitUntil(lambda: mock_mp.Process.call_count == 1, timeout=1000)
+        qtbot.waitUntil(
+            lambda: mock_mp.get_context.return_value.Process.call_count == 1,
+            timeout=1000,
+        )
 
         assert downloader.start_download("repo/other", "/cache") is False
 
-        mock_mp.Process.assert_called_once()
+        mock_mp.get_context.return_value.Process.assert_called_once()
         with qtbot.waitSignal(downloader.terminal, timeout=1000):
             downloader.cancel_download()
 
@@ -802,8 +798,15 @@ class TestDownloadWorker:
             )
             snapshot = "/cache/pinned-snapshot"
             validate = MagicMock(
-                return_value=MagicMock(
-                    ok=valid, snapshot_path=snapshot if valid else None
+                return_value=model_catalog.ModelCacheValidationResult(
+                    ok=valid,
+                    model_id=PRIMARY_MODEL_ID,
+                    revision=PRIMARY_MODEL_REVISION,
+                    message="",
+                    snapshot_path=snapshot if valid else None,
+                    model_cache_bytes=size,
+                    total_cache_bytes=size,
+                    available_disk_bytes=observation.available_disk_bytes,
                 )
             )
             monkeypatch.setattr(
@@ -841,30 +844,24 @@ class TestDownloadWorker:
         )
 
     def test_valid_stalled_snapshot_reaps_child_before_success_terminal(
-        self, stalled_snapshot
+        self, stalled_snapshot, mock_multiprocessing, monkeypatch
     ):
         worker = DownloadWorker(PRIMARY_MODEL_ID, "/cache")
         stalled_snapshot(True)
-        successes: list[str] = []
-        worker.download_finished.connect(successes.append)
-        process = MagicMock()
+        _, process, _ = mock_multiprocessing
         process.is_alive.side_effect = lambda: not process.terminate.called
-        result_queue = MagicMock()
-        result_queue.get_nowait.side_effect = stdlib_queue.Empty
-        with (
-            _patch_download_process_context(process, result_queue),
-            patch(
-                "XBrainLab.llm.core.downloader.DOWNLOAD_CONSUMPTION_POLL_INTERVAL_SEC",
-                0.0,
-            ),
-            patch(
-                "XBrainLab.llm.core.downloader.MODEL_DOWNLOAD_INACTIVITY_SEC",
-                0.0,
-            ),
-        ):
-            worker.run()
+        monkeypatch.setattr(downloader, "DOWNLOAD_CONSUMPTION_POLL_INTERVAL_SEC", 0.0)
+        monkeypatch.setattr(downloader, "MODEL_DOWNLOAD_INACTIVITY_SEC", 0.0)
+        successes = []
+        worker.download_finished.connect(
+            lambda path: successes.append(
+                (path, process.join.called, process.close.called, worker._process)
+            )
+        )
 
-        assert successes == ["/cache/pinned-snapshot"]
+        worker.run()
+
+        assert successes == [("/cache/pinned-snapshot", True, True, None)]
         process.terminate.assert_called_once_with()
         process.join.assert_called()
         process.close.assert_called_once_with()
@@ -881,8 +878,8 @@ class TestDownloadWorker:
         worker.run()
 
         mock_mp.get_context.assert_called_once_with("spawn")
-        mock_mp.Process.assert_called_once()
-        mock_mp.Queue.assert_called_once()
+        mock_mp.get_context.return_value.Process.assert_called_once()
+        mock_mp.get_context.return_value.Queue.assert_called_once()
 
     @pytest.mark.skipif(
         not hasattr(multiprocessing, "get_context"),

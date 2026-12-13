@@ -43,12 +43,17 @@ class _EmptyStreamer:
         assert stream_end and not text
 
 
+def _tokenizer(prompt="prompt text"):
+    tokenizer = MagicMock()
+    tokenizer.apply_chat_template.return_value = prompt
+    tokenizer.return_value.to.return_value = {}
+    return tokenizer
+
+
 @contextmanager
 def _blocked_generation(backend):
     """Keep a real model thread alive after the token stream ends."""
-    tokenizer = MagicMock()
-    tokenizer.apply_chat_template.return_value = "prompt text"
-    tokenizer.return_value.to.return_value = {}
+    tokenizer = _tokenizer()
 
     release = Event()
     started = Event()
@@ -183,9 +188,7 @@ class TestGenerationProfiles:
         config = _make_config(do_sample=True)
         backend = LocalBackend(config)
         backend.is_loaded = True
-        tokenizer = MagicMock()
-        tokenizer.apply_chat_template.return_value = "prompt text"
-        tokenizer.return_value.to.return_value = {}
+        tokenizer = _tokenizer()
         model = MagicMock()
         model.device = "cpu"
         backend.tokenizer = tokenizer
@@ -330,8 +333,8 @@ class TestLocalBackendLoad:
 
         cfg = _make_config(device="cuda")
         backend = LocalBackend(cfg)
-        backend.model = MagicMock()
-        backend.tokenizer = MagicMock()
+        backend.model = object()
+        backend.tokenizer = object()
         backend.is_loaded = True
 
         mock_torch = MagicMock()
@@ -419,9 +422,7 @@ class TestGenerateStream:
         from XBrainLab.llm.core.backends import local
 
         backend = local.LocalBackend(_make_config())
-        backend.tokenizer = MagicMock()
-        backend.tokenizer.apply_chat_template.return_value = "input"
-        backend.tokenizer.return_value.to.return_value = {}
+        backend.tokenizer = _tokenizer("input")
         backend.model = MagicMock(device="cpu")
         backend.is_loaded = True
         observed = []
@@ -436,14 +437,14 @@ class TestGenerateStream:
             "transformers.TextIteratorStreamer",
             partial(TextIteratorStreamer, timeout=2),
         )
-        monkeypatch.setattr(
-            TextIteratorStreamer, "end", MagicMock(side_effect=ValueError("end failed"))
-        )
+        end = MagicMock(side_effect=ValueError("end failed"))
+        monkeypatch.setattr(TextIteratorStreamer, "end", end)
         stream = backend.generate_stream(
             [{"role": "user", "content": "first"}], options=CONFIGURED_TEST_OPTIONS
         )
         assert list(stream) == []
         assert observed == [False]
+        end.assert_not_called()
         backend.model.generate.assert_not_called()
         assert backend.cancel_generation()
 
@@ -457,9 +458,7 @@ class TestGenerateStream:
         from XBrainLab.llm.core.engine import LLMEngine
 
         backend = LocalBackend(_make_config())
-        tokenizer = MagicMock()
-        tokenizer.apply_chat_template.return_value = "prompt text"
-        tokenizer.return_value.to.return_value = {}
+        tokenizer = _tokenizer()
         started = Event()
         cancelled = Event()
         send_chunk = Event()
@@ -586,9 +585,7 @@ class TestGenerateStream:
         from XBrainLab.llm.core.backends.local import LocalBackend
 
         backend = LocalBackend(_make_config())
-        tokenizer = MagicMock()
-        tokenizer.apply_chat_template.return_value = "prompt text"
-        tokenizer.return_value.to.return_value = {}
+        tokenizer = _tokenizer()
         model = MagicMock(device="cpu")
         backend.tokenizer = tokenizer
         backend.model = model

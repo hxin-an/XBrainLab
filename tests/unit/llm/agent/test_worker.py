@@ -466,12 +466,13 @@ class TestGenerateFromMessages:
     def test_generation_setup_error_is_correlated_redacted_and_released(
         self, worker, request_id, fault, detail
     ):
-        worker.engine = MagicMock(config=MagicMock(timeout=30, inference_mode="local"))
+        worker.engine = MagicMock(
+            config=LLMConfig(device="cpu", timeout=30), restart_required=False
+        )
         request = _request(f"{fault} fault", generation_id=request_id)
         error = RuntimeError(f"fault injection: {detail}")
         with (
             patch("XBrainLab.llm.agent.worker.GenerationThread") as thread,
-            patch("XBrainLab.llm.agent.worker.QTimer"),
             patch.object(LLMConfig, "load_from_file", return_value=None),
         ):
             if fault == "normalization":
@@ -501,6 +502,10 @@ class TestGenerateFromMessages:
         assert worker._active_generation_id is None
         assert worker._generation_thread_id is None
         assert worker.generation_thread is None
+        if fault == "start":
+            assert (
+                worker.timeout_timer is not None and not worker.timeout_timer.isActive()
+            )
 
     @pytest.mark.parametrize(
         ("typed", "reason"),
@@ -521,13 +526,8 @@ class TestGenerateFromMessages:
         assert not worker.observed.generation_error
 
     def test_does_not_overlap_generation_that_is_still_stopping(self, worker):
-        cfg = LLMConfig()
-        cfg.inference_mode = "local"
-        cfg.active_mode = "local"
-        cfg.model_name = LLMConfig.default_local_model_id()
-        cfg.timeout = 30
-        engine = MagicMock()
-        engine.config = cfg
+        engine = MagicMock(restart_required=False)
+        engine.cancel_generation.return_value = True
         worker.engine = engine
         running_thread = MagicMock()
         running_thread.isRunning.return_value = True
@@ -536,15 +536,14 @@ class TestGenerateFromMessages:
 
         with (
             patch("XBrainLab.llm.agent.worker.GenerationThread") as thread_class,
-            patch(
-                "XBrainLab.llm.agent.worker.LLMConfig.load_from_file",
-                return_value=cfg,
-            ) as load_config,
+            patch.object(LLMConfig, "load_from_file") as load_config,
         ):
             worker.generate_from_messages(_request("retry", generation_id=29))
 
         thread_class.assert_not_called()
         load_config.assert_not_called()
+        running_thread.requestInterruption.assert_called_once_with()
+        running_thread.wait.assert_called_once()
         engine.close.assert_not_called()
         assert worker.generation_thread is running_thread
         assert not worker.observed.error
@@ -610,20 +609,21 @@ class TestGenerateFromMessages:
         assert engine.config.temperature == 1.25
 
     def test_fails_closed_when_generation_settings_reload_fails(self, worker):
-        engine = MagicMock()
-        config = LLMConfig(device="cpu", timeout=60)
-        engine.config = config
+        engine = _StreamingEngine()
+        config = engine.config
         worker.engine = engine
 
         with (
             patch("XBrainLab.llm.agent.worker.GenerationThread") as MockGT,
-            patch("XBrainLab.llm.agent.worker.QTimer"),
             patch(
                 "XBrainLab.llm.agent.worker.LLMConfig.load_from_file",
                 side_effect=RuntimeError("boom"),
-            ),
+            ) as load,
         ):
             worker.generate_from_messages(_request("test", generation_id=31))
+
+        load.assert_called_once_with()
+        assert worker.timeout_timer is None
 
         assert worker.engine is engine
         assert engine.config is config

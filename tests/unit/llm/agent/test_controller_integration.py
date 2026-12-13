@@ -28,12 +28,8 @@ from XBrainLab.llm.agent.turn import (
     AssistantTurnDeliveryPhase,
     AssistantTurnRequest,
 )
-from XBrainLab.llm.agent.verifier import VerificationLayer
+from XBrainLab.llm.agent.verifier import VerificationLayer, VerificationResult
 from XBrainLab.llm.agent.worker import AgentWorker
-from XBrainLab.llm.tools.application_surface import (
-    ToolAvailability,
-    ToolAvailabilityContext,
-)
 
 EXPECTED_CONTROLLER_TOOL_NAMES = (
     "import_eeg_data",
@@ -523,34 +519,28 @@ def test_internal_setup_fault_unwinds_pending_metrics_and_rag_context(
 
 def test_controller_verification_flow_rejection(controller: LLMController) -> None:
     """Test that if Verifier rejects, the tool is not executed and error is logged."""
-    status_mock = MagicMock()
-    controller.status_update.connect(status_mock)
+    statuses = []
+    controller.status_update.connect(statuses.append)
     controller._turn_orchestrator.correlation = AssistantTurnCorrelation(1, 1)
-
-    mock_result = MagicMock()
-    mock_result.is_valid = False
-    mock_result.error_message = "Safety Violation"
-    controller.verifier.verify_tool_call = MagicMock(return_value=mock_result)
-    controller._turn_orchestrator.active_publication = PromptToolPublication(
-        tool_names=frozenset({"SomeTool"}),
-        backend_generation=1,
+    controller._append_history("user", "Import EEG data.")
+    controller.assembler.get_messages(controller.history)
+    publication = controller.assembler.latest_tool_publication
+    assert "import_eeg_data" in publication.tool_names
+    controller._turn_orchestrator.active_publication = publication
+    command = ("import_eeg_data", {})
+    controller.verifier.verify_tool_call = MagicMock(
+        return_value=VerificationResult(False, "Safety Violation")
     )
-    context_source = MagicMock()
-    context_source.get_context.return_value = ToolAvailabilityContext(
-        availability=ToolAvailability(tool_name="SomeTool", enabled=True),
-        state={"pipeline_stage": "empty"},
-        generation=1,
-    )
-    controller._tool_attempt_coordinator._context_source = context_source
+    controller._execute_tool_attempt = MagicMock()
 
-    command = ("SomeTool", {"param": 1})
-    response_text = '{"tool_name":"SomeTool","parameters":{"param":1}}'
-    controller._process_tool_call(command, response_text)
-
-    assert any(
-        "Blocked:" in str(call.args[0]) and "Safety Violation" in str(call.args[0])
-        for call in status_mock.call_args_list
+    controller._process_tool_call(
+        command, '{"tool_name":"import_eeg_data","parameters":{}}'
     )
+
+    controller.verifier.verify_tool_call.assert_called_once_with(command)
+    controller._execute_tool_attempt.assert_not_called()
+    assert not controller.pending_interactions.has_pending
+    assert any("Blocked:" in text and "Safety Violation" in text for text in statuses)
     last_msg = controller.history[-1]
     assert last_msg["role"] == "internal"
     assert "Tool Output:" in last_msg["content"]
