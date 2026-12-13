@@ -709,8 +709,13 @@ class TestSaliency3DPlotWidget:
                 ),
                 patch.object(widget, "_start_3d_engine_worker") as start_worker,
             ):
+                phases = []
+                widget.render_terminal.connect(lambda *args: phases.append(args))
                 widget.update_plot(publication, absolute=False)
+                generation = widget.active_render_generation
                 widget.update_plot(publication, absolute=False)
+                assert widget.active_render_generation == generation
+                assert not phases
 
         start_worker.assert_called_once()
 
@@ -971,7 +976,12 @@ class TestSaliency3DPlotWidget:
                 "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.Saliency3D",
                 FailedSaliency,
             ):
-                w._do_3d_plot(prepared_engine=object(), prepared_channel_count=1)
+                w._do_3d_plot_if_alive(
+                    w.active_render_generation,
+                    w.plotter_widget,
+                    prepared_engine=object(),
+                    prepared_channel_count=1,
+                )
 
             visible_labels = [
                 label.text()
@@ -1068,7 +1078,9 @@ class TestSaliency3DPlotWidget:
                 "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.Saliency3D",
                 SuccessfulSaliency,
             ):
-                w._do_3d_plot(
+                w._do_3d_plot_if_alive(
+                    w.active_render_generation,
+                    w.plotter_widget,
                     prepared_engine=engine,
                     prepared_channel_count=2,
                 )

@@ -177,40 +177,25 @@ def _start_worker_atomically(
     *,
     worker_factory: Callable[[], Worker],
     configure_worker: Callable[[Worker], object],
-    thread_pool_factory: Callable[[], QThreadPool | None],
+    thread_pool_factory: Callable[[], QThreadPool],
     retain_worker: Callable[[Worker], None],
     release_worker: Callable[[Worker], object],
-) -> Exception | None:
+) -> bool:
     """Start a worker only after all setup succeeds, rolling ownership back on error."""
     worker: Worker | None = None
     try:
         worker = worker_factory()
         configure_worker(worker)
         thread_pool = thread_pool_factory()
-        if thread_pool is None:
-            error = RuntimeError("Qt thread pool is unavailable.")
-            release_worker(worker)
-            logger.error("Could not start saliency background worker: %s", error)
-            return error
         retain_worker(worker)
         thread_pool.start(worker)
-    except Exception as exc:
+    except Exception:
         if worker is not None:
             with suppress(Exception):
                 release_worker(worker)
         logger.exception("Could not start saliency background worker.")
-        return exc
-    return None
-
-
-def _worker_start_failure_message(
-    worker_name: str,
-    error: Exception,
-    recovery: str,
-) -> str:
-    """Return product copy while the caller keeps technical detail in the log."""
-    del error
-    return f"{worker_name} failed to start. {recovery}"
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -1185,7 +1170,7 @@ class BaseSaliencyView(QWidget):
     def _start_render_request(self, request: _RenderRequest) -> bool:
         cancellation = threading.Event()
 
-        start_error = _start_worker_atomically(
+        started = _start_worker_atomically(
             worker_factory=lambda: Worker(
                 _execute_render_request,
                 request,
@@ -1200,14 +1185,11 @@ class BaseSaliencyView(QWidget):
             ),
             release_worker=self._render_cleanup_owner.release_start_failure,
         )
-        if start_error is not None:
+        if not started:
             if self._is_current_render_request(request):
                 self._display_error(
-                    _worker_start_failure_message(
-                        "Saliency renderer",
-                        start_error,
-                        "Try again or switch to another saliency view.",
-                    ),
+                    "Saliency renderer failed to start. "
+                    "Try again or switch to another saliency view.",
                 )
                 self._emit_render_terminal(request.generation, "failed")
             return False

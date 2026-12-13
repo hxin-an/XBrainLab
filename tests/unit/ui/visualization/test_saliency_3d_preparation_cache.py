@@ -309,12 +309,39 @@ def test_cached_engine_failure_preserves_newer_scene_key(
     newer_scene_key = ("newer-scene",)
 
     def fail_after_newer_scene_key(*_args, **_kwargs):
+        widget._invalidate_async_requests()
+        widget._current_publication_generation = publication.generation + 1
         widget._active_scene_key = newer_scene_key
         raise RuntimeError("cached engine unavailable")
 
     monkeypatch.setattr(widget, "_cached_prepared_engine", fail_after_newer_scene_key)
-    widget.show_error = MagicMock()
 
     widget.update_plot(publication, False)
 
     assert widget._active_scene_key == newer_scene_key
+    assert widget._current_publication_generation == publication.generation + 1
+
+
+def test_identical_queued_requests_wait_for_actual_render(qtbot, widget, monkeypatch):
+    publication = _publication()
+    phases = []
+    widget.render_terminal.connect(lambda *args: phases.append(args))
+    del widget._do_3d_plot_if_alive
+    scene = SimpleNamespace(engine=None, get_3d_head_plot=MagicMock())
+    monkeypatch.setattr(plot_3d_view, "Saliency3D", lambda **_: scene)
+    key = widget._prepared_engine_cache_key(publication, 0, absolute=False)
+    widget._cache_prepared_engine(key, publication, (object(), 2))
+
+    widget.update_plot(publication, False)
+    widget.update_plot(publication, False)
+    current = widget.active_render_generation
+    assert all(phase != "completed" for _, _, phase in phases)
+    qtbot.waitUntil(lambda: widget.scene_ready)
+    assert phases[-1] == (current, publication.generation, "completed")
+    widget.update_plot(publication, False)
+    assert phases[-1] == (
+        widget.active_render_generation,
+        publication.generation,
+        "completed",
+    )
+    scene.get_3d_head_plot.assert_called_once()

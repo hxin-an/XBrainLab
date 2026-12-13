@@ -50,7 +50,6 @@ from .base_saliency_view import (
     SALIENCY_RENDER_FAILED_TEXT,
     _checked_saliency_coverage,
     _start_worker_atomically,
-    _worker_start_failure_message,
 )
 from .plot_3d_head import Saliency3D
 
@@ -201,7 +200,7 @@ class Saliency3DPlotWidget(QWidget):
     _MAX_PREPARED_ENGINE_CACHE_ENTRIES = 8
     scene_controls_changed = pyqtSignal()
     render_terminal = pyqtSignal(int, int, str)
-    _cached_engine_ready = pyqtSignal(int, object, int)
+    _cached_engine_ready = pyqtSignal(int, object, int, object)
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -238,6 +237,7 @@ class Saliency3DPlotWidget(QWidget):
         self._orientation_refresh_timer.timeout.connect(
             self._refresh_orientation_widget_after_layout,
         )
+        self._preparing_scene_key: tuple[object, ...] | None = None
         self._active_scene_key: tuple[object, ...] | None = None
         self.init_ui()
 
@@ -461,6 +461,7 @@ class Saliency3DPlotWidget(QWidget):
         """Invalidate callbacks while retaining workers through ``finished``."""
         self._emit_render_terminal(phase)
         self._engine_request_id += 1
+        self._preparing_scene_key = None
         self._pending_worker_start = None
         self._pending_3d_request = None
         self._current_publication_generation = None
@@ -574,9 +575,17 @@ class Saliency3DPlotWidget(QWidget):
             if not qt_object_deleted(self):
                 self.show_error(message)
             return
-        reserved_scene_key = None
         try:
             if request_id is None:
+                # Reuse the worker and its terminal signal, not just its geometry.
+                if (
+                    self._preparing_scene_key is not None
+                    and self._preparing_scene_key
+                    == self._prepared_engine_cache_key(
+                        publication, self._requested_class_key, absolute=absolute
+                    )
+                ):
+                    return
                 request_id = self._invalidate_async_requests()
                 self._current_publication_generation = publication.generation
             elif not self._is_current_request(request_id, publication.generation):
@@ -592,16 +601,18 @@ class Saliency3DPlotWidget(QWidget):
                 selected_event,
                 absolute=absolute,
             )
-            if scene_key == self._active_scene_key:
+            prepared = self._cached_prepared_engine(scene_key, publication)
+            if (
+                prepared is not None
+                and self.scene_ready
+                and scene_key == self._active_scene_key
+            ):
                 self._emit_render_terminal("completed")
                 return
 
             if not self._can_prepare_scene(publication, absolute, request_id):
                 return
 
-            self._active_scene_key = scene_key
-            reserved_scene_key = scene_key
-            prepared = self._cached_prepared_engine(scene_key, publication)
             if prepared is not None:
                 # The panel binds this generation after update_plot returns;
                 # cached geometry must cross the same queued commit boundary.
@@ -609,9 +620,11 @@ class Saliency3DPlotWidget(QWidget):
                     request_id,
                     prepared,
                     publication.generation,
+                    scene_key,
                 )
                 return
 
+            self._preparing_scene_key = scene_key
             self._start_3d_engine_worker(
                 data,
                 selected_event,
@@ -624,10 +637,10 @@ class Saliency3DPlotWidget(QWidget):
             )
 
         except Exception as e:
-            if self._active_scene_key == reserved_scene_key:
-                self._active_scene_key = None
             logger.error("Error initializing 3D plot: %s", e, exc_info=True)
-            if not qt_object_deleted(self):
+            if request_id is not None and self._is_current_request(
+                request_id, publication.generation
+            ):
                 self.show_error(SALIENCY_PREPARATION_FAILED_TEXT)
 
     def _can_prepare_scene(
@@ -802,24 +815,17 @@ class Saliency3DPlotWidget(QWidget):
             else:
                 self._engine_worker = worker
 
-        start_error = _start_worker_atomically(
+        started = _start_worker_atomically(
             worker_factory=worker_factory,
             configure_worker=connect,
             thread_pool_factory=lambda: self._worker_pool_owner.thread_pool,
             retain_worker=retain,
             release_worker=self._release_worker,
         )
-        if start_error is not None and self._is_current_request(
-            request_id, publication_generation
-        ):
-            if not probe:
-                self._active_scene_key = None
+        if not started and self._is_current_request(request_id, publication_generation):
+            name = "3D runtime probe" if probe else "3D engine renderer"
             self.show_error(
-                _worker_start_failure_message(
-                    "3D runtime probe" if probe else "3D engine renderer",
-                    start_error,
-                    "Try again or switch to a 2D saliency view.",
-                ),
+                f"{name} failed to start. Try again or switch to a 2D saliency view."
             )
 
     def _release_worker(self, worker: Worker) -> bool:
@@ -862,21 +868,25 @@ class Saliency3DPlotWidget(QWidget):
         request_id: int,
         result: tuple[object, int],
         publication_generation: int | None,
+        prepared_cache_key: tuple[object, ...] | None = None,
         *,
         publication: SaliencyRenderPublication | None = None,
-        prepared_cache_key: tuple[object, ...] | None = None,
     ) -> None:
         if not self._is_current_request(request_id, publication_generation):
             return
+        self._preparing_scene_key = None
         try:
             if (
                 self._render_commit_guard is not None
                 and publication_generation is not None
-                and not self._render_commit_guard(request_id, publication_generation)
             ):
-                self._active_scene_key = None
-                self._emit_render_terminal("cancelled")
-                return
+                admitted = self._render_commit_guard(request_id, publication_generation)
+                if not self._is_current_request(request_id, publication_generation):
+                    return
+                if not admitted:
+                    self._active_scene_key = None
+                    self._emit_render_terminal("cancelled")
+                    return
             prepared_engine, prepared_channel_count = result
             if publication is not None and prepared_cache_key is not None:
                 self._cache_prepared_engine(
@@ -885,7 +895,9 @@ class Saliency3DPlotWidget(QWidget):
                     (prepared_engine, prepared_channel_count),
                 )
             if self.plotter_widget is None or qt_object_deleted(self.plotter_widget):
-                if not self._clear_plot_widgets():
+                if not self._clear_plot_widgets() or not self._is_current_request(
+                    request_id, publication_generation
+                ):
                     return
                 self.plotter_widget = cast(
                     QWidget,
@@ -904,18 +916,14 @@ class Saliency3DPlotWidget(QWidget):
                 prepared_engine=prepared_engine,
                 prepared_channel_count=prepared_channel_count,
                 publication_generation=publication_generation,
+                scene_key=prepared_cache_key,
             )
-        except Exception as exc:
+        except Exception:
             logger.exception("Could not initialize the 3D saliency geometry.")
             if self._is_current_request(request_id, publication_generation):
-                self._active_scene_key = None
-            if not qt_object_deleted(self):
                 self.show_error(
-                    _worker_start_failure_message(
-                        "3D geometry renderer",
-                        exc,
-                        "Try again or switch to a 2D saliency view.",
-                    ),
+                    "3D geometry renderer failed to start. "
+                    "Try again or switch to a 2D saliency view."
                 )
 
     def _on_3d_engine_error(
@@ -947,75 +955,50 @@ class Saliency3DPlotWidget(QWidget):
 
     def _do_3d_plot_if_alive(
         self,
-        request_id,
+        request_id: int,
         plotter_widget,
         *,
         prepared_engine,
         prepared_channel_count,
         publication_generation: int | None = None,
+        scene_key: tuple[object, ...] | None = None,
     ) -> None:
-        """Render only for the exact current request and plotter identity."""
-        if (
-            not self._is_current_request(request_id, publication_generation)
-            or self.plotter_widget is not plotter_widget
-            or qt_object_deleted(plotter_widget)
-        ):
+        """Only a rendered scene can satisfy a subsequent cache hit."""
+
+        def current() -> bool:
+            return (
+                self._is_current_request(request_id, publication_generation)
+                and self.plotter_widget is plotter_widget
+                and plotter_widget is not None
+                and not qt_object_deleted(plotter_widget)
+            )
+
+        if not current():
             return
-        self._do_3d_plot(
-            prepared_engine=prepared_engine,
-            prepared_channel_count=prepared_channel_count,
-            request_id=request_id,
-            publication_generation=publication_generation,
-        )
-
-    def _do_3d_plot(
-        self,
-        *,
-        prepared_engine,
-        prepared_channel_count,
-        request_id: int | None = None,
-        publication_generation: int | None = None,
-    ):
         try:
-            if qt_object_deleted(self) or qt_object_deleted(
-                self.plotter_widget,
-            ):
-                return
-            if not self.plotter_widget:
-                return
-
+            self._active_scene_key = None
             saliency = Saliency3D(
-                plotter=self.plotter_widget,
+                plotter=plotter_widget,
                 prepared_engine=prepared_engine,
                 prepared_channel_count=prepared_channel_count,
             )
+            if not current():
+                return
             saliency.get_3d_head_plot()
+            if not current():
+                return
             self._saliency_scene = saliency
             self._configure_epoch_time_controls()
             self.scene_controls.show()
+            self._active_scene_key = scene_key
             self.scene_controls_changed.emit()
-            self._queue_orientation_refresh()
-            self._emit_render_terminal("completed")
-        except Exception as e:
-            logger.error("Error executing 3D plot: %s", e, exc_info=True)
-            self._clear_active_scene_key_for_current_render(
-                request_id,
-                publication_generation,
-            )
-            if not qt_object_deleted(self):
+            if current():
+                self._queue_orientation_refresh()
+                self._emit_render_terminal("completed")
+        except Exception:
+            logger.exception("Error executing 3D plot")
+            if current():
                 self.show_error(SALIENCY_RENDER_FAILED_TEXT)
-
-    def _clear_active_scene_key_for_current_render(
-        self,
-        request_id: int | None,
-        publication_generation: int | None,
-    ) -> None:
-        """Release only the scene owned by this still-current render callback."""
-        if request_id is not None and self._is_current_request(
-            request_id,
-            publication_generation,
-        ):
-            self._active_scene_key = None
 
     def _set_epoch_time(self, value: int) -> None:
         scene = self._saliency_scene

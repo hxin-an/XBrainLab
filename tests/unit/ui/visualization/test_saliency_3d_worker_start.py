@@ -391,6 +391,40 @@ def test_failed_final_3d_render_allows_retry_of_the_same_scene(
     assert widget._saliency_scene is rendered_scene
 
 
+@pytest.mark.parametrize("fail", [True, False])
+def test_reentrant_render_cannot_finish_or_erase_a_newer_scene(
+    widget, monkeypatch, fail
+):
+    plotter = QWidget(widget.plot_container)
+    widget.plotter_widget = plotter
+    request_id = widget._invalidate_async_requests()
+    widget._current_publication_generation = 4
+    phases = []
+    widget.render_terminal.connect(lambda *args: phases.append(args))
+    newer = object()
+
+    def switch_scene():
+        widget._invalidate_async_requests()
+        widget._current_publication_generation = 5
+        widget._active_scene_key = ("newer",)
+        widget._saliency_scene = newer
+        if fail:
+            raise RuntimeError("old plot failed")
+
+    scene = SimpleNamespace(get_3d_head_plot=switch_scene)
+    monkeypatch.setattr(plot_3d_view, "Saliency3D", lambda **_: scene)
+    widget._do_3d_plot_if_alive(
+        request_id,
+        plotter,
+        prepared_engine=object(),
+        prepared_channel_count=2,
+        publication_generation=4,
+    )
+    assert phases == [(request_id, 4, "cancelled")]
+    assert widget._active_scene_key == ("newer",)
+    assert widget._saliency_scene is newer
+
+
 def test_stale_final_3d_render_failure_keeps_newer_scene_key(
     widget,
     monkeypatch,
@@ -794,7 +828,7 @@ def test_close_invalidates_engine_completion_before_geometry_initialization(
 
     with (
         patch.object(plot_3d_view.pyvistaqt, "QtInteractor") as interactor,
-        patch.object(widget, "_do_3d_plot") as render,
+        patch.object(widget, "_do_3d_plot_if_alive") as render,
         patch.object(widget, "show_error") as show_error,
     ):
         old_worker.signals.result.emit((MagicMock(), 1))

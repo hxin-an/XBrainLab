@@ -205,7 +205,12 @@ def test_completed_3d_scene_resets_time_controls_from_its_engine(
         "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.Saliency3D",
         SceneWithTimedEngine,
     ):
-        widget._do_3d_plot(prepared_engine=scene.engine, prepared_channel_count=2)
+        widget._do_3d_plot_if_alive(
+            widget.active_render_generation,
+            widget.plotter_widget,
+            prepared_engine=scene.engine,
+            prepared_channel_count=2,
+        )
 
     assert widget.scene_controls.isHidden() is False
     assert widget.epoch_time_spin.minimum() == -0.75

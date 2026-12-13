@@ -319,6 +319,7 @@ def test_overview_class_activation_invalidates_existing_native_binding(
         "display_mode": "all",
     }
 
+    assert not view._detail_interactions_enabled
     view.active_render_generation = 2
     view.class_selected.emit("right-key")
     qtbot.waitUntil(
@@ -326,6 +327,7 @@ def test_overview_class_activation_invalidates_existing_native_binding(
     )
     assert service.get_owned_operation(overview).phase is OwnedWorkPhase.CANCELLED
     detail = view.update_plot.call_args.args[0].operation_id
+    assert view._detail_interactions_enabled
     assert detail != overview
     assert view.update_plot.call_args.kwargs == {
         "selected_label_key": "right-key",
@@ -581,9 +583,8 @@ def test_panel_shutdown_fences_all_saliency_views(visualization_panel):
 
     for view in views:
         cast(Any, view).begin_render_shutdown.assert_called_once_with()
-    cast(Any, panel.tab_topo).native_render_work_idle.return_value = False
-    assert panel.native_render_work_idle() is False
-    cast(Any, panel.tab_topo).native_render_work_idle.return_value = True
+    with patch.object(panel.tab_topo, "native_render_work_idle", return_value=False):
+        assert panel.native_render_work_idle() is False
     assert panel.native_render_work_idle() is True
     panel.cancel_native_render_shutdown()
     for view in views:
@@ -926,7 +927,7 @@ def test_cancelled_shutdown_resubmits_3d_publication_to_true_worker(
         staticmethod(lambda: (True, "")),
     )
     monkeypatch.setattr(plot_3d_view.pyvistaqt, "QtInteractor", _FakeInteractor)
-    monkeypatch.setattr(panel.tab_3d, "_do_3d_plot", MagicMock())
+    monkeypatch.setattr(panel.tab_3d, "_do_3d_plot_if_alive", MagicMock())
     with patch.object(panel, "on_update"):
         panel.tabs.setCurrentIndex(3)
 
@@ -1666,7 +1667,7 @@ class TestOnUpdate:
         data = _render_data()
         current_widget, requests = _render_requests(qtbot, panel, data)
         assert requests == [expected_request]
-        current_widget.set_saliency_coverage.assert_called_with(coverage)
+        assert current_widget._saliency_coverage == coverage
         current_widget.update_plot.assert_called_once()
         rendered, absolute = current_widget.update_plot.call_args.args
         assert isinstance(rendered, SaliencyRenderPublication)
