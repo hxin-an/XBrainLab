@@ -274,11 +274,6 @@ def test_capture_cli_refuses_an_existing_output_directory(
     output_dir.mkdir(parents=True)
     sentinel = output_dir / "retained-result.bin"
     sentinel.write_bytes(b"must survive rejected capture")
-    monkeypatch.setattr(
-        cli,
-        "load_registry",
-        lambda _path: {"resource_policy": {"evidence_root": "build/evidence"}},
-    )
     monkeypatch.setattr(cli, "load_validated_plan", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(cli, "validate_plan_cache", lambda _plan: {})
     require_output = cli.require_build_output_path

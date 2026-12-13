@@ -312,11 +312,15 @@ def _validate_execution_evidence(
     digest = str(execution.get("evidence_sha256") or "")
     if not path.is_relative_to(root) or not path.is_file():
         return False, "journey evidence file is missing."
-    if not _HEX_SHA256.fullmatch(digest) or file_sha256(path) != digest:
-        return False, "journey evidence hash does not match."
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        content = path.read_bytes()
+        if (
+            not _HEX_SHA256.fullmatch(digest)
+            or hashlib.sha256(content).hexdigest() != digest
+        ):
+            return False, "journey evidence hash does not match."
+        payload = json.loads(content.decode("utf-8"))
+    except (OSError, ValueError):
         return False, "journey evidence file is unreadable."
     if not isinstance(payload, dict):
         return False, "journey evidence root is invalid."

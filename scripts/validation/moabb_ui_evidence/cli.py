@@ -55,16 +55,14 @@ def main(argv: list[str] | None = None) -> int:
         )
     registry_path = args.registry.resolve()
     registry = load_registry(registry_path)
-    plan = load_validated_plan(
-        args.plan, registry=registry, registry_path=registry_path
-    )
+    plan = load_validated_plan(args.plan, registry=registry)
 
     # This is the exact-source fail-closed boundary. Qt is not imported until
     # every declared source file has passed size and checksum verification.
     cache = validate_plan_cache(plan)
     default_output = (
         REPO_ROOT
-        / registry["resource_policy"]["evidence_root"]
+        / registry.payload["resource_policy"]["evidence_root"]
         / "qt-captures"
         / args.run_id
     )
@@ -92,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
 
         payload = capture_all_datasets(
             app=app,
-            registry=registry,
+            registry=registry.payload,
             registry_path=registry_path,
             plan=plan,
             cache=cache,

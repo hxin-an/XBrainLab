@@ -41,6 +41,29 @@ def test_plan_is_no_download_serial_and_below_cap(tmp_path, monkeypatch) -> None
     )
 
 
+def test_plan_binds_the_registry_that_was_validated(tmp_path, monkeypatch):
+    from scripts.validation.moabb_user_journeys import registry
+
+    path = tmp_path / "registry.json"
+    original = registry.DEFAULT_REGISTRY_PATH.read_bytes()
+    path.write_bytes(original)
+    validate = registry.validate_registry
+
+    def swap_after_validation(payload, *, repo_root):
+        validate(payload, repo_root=repo_root)
+        path.write_bytes(b"{}")
+
+    monkeypatch.setattr(registry, "validate_registry", swap_after_validation)
+    output = tmp_path / "plan.json"
+    assert (
+        journeys.main(["--registry", str(path), "plan", "--output", str(output)]) == 0
+    )
+    assert (
+        json.loads(output.read_bytes())["registry_sha256"]
+        == hashlib.sha256(original).hexdigest()
+    )
+
+
 @pytest.mark.parametrize(
     ("field", "invalid"),
     [("expected_download_bytes", 0), ("serial_downloads", 1), ("validated", 1)],
@@ -56,6 +79,44 @@ def test_written_plan_fails_closed_after_tampering(
 
     with pytest.raises(ValueError, match=field):
         load_validated_plan(path, registry=registry)
+
+
+def test_mutating_a_plan_cannot_rewrite_the_next_plan():
+    registry = load_registry()
+    plan = build_plan(registry)
+    plan["moabb_release"]["commit"] = "0" * 40
+    plan["files"][0]["checksum"]["value"] = "0" * 64
+    assert build_plan(registry)["plan_id"] == plan["plan_id"]
+
+
+def test_capture_rejects_registry_change_before_writing_manifest(tmp_path, monkeypatch):
+    from scripts.validation.moabb_ui_evidence import capture as renderer
+
+    registry = load_registry()
+    path = tmp_path / "registry.json"
+    path.write_bytes(registry.content)
+    target = tmp_path / "captured"
+
+    def change_registry(*args, **kwargs):
+        path.write_bytes(b"{}")
+        return {}
+
+    monkeypatch.setattr(renderer, "collect_source_identity", lambda *a, **kw: {})
+    monkeypatch.setattr(renderer, "_capture_import_review", change_registry)
+    with pytest.raises(ValueError, match="registry changed during capture"):
+        renderer.capture_all_datasets(
+            app=None,
+            registry=registry.payload,
+            registry_path=path,
+            plan=build_plan(registry),
+            cache={},
+            output_dir=target,
+            run_id="captured",
+            profile="smoke",
+            mode="import-review",
+            confirm_resource_plan=False,
+        )
+    assert not (target / "qt-capture-manifest.json").exists()
 
 
 def test_atomic_json_is_valid_and_complete(tmp_path: Path) -> None:

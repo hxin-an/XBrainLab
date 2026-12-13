@@ -7,8 +7,29 @@ import json
 import os
 import tempfile
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class JsonDocument:
+    """Keep the exact bytes that supplied an evidence object and its digest."""
+
+    content: bytes
+    payload: dict[str, Any]
+
+    @classmethod
+    def read(cls, path: Path) -> JsonDocument:
+        content = path.read_bytes()
+        payload = json.loads(content.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("Expected a JSON object")
+        return cls(content, payload)
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(self.content).hexdigest()
 
 
 def write_text_atomic(

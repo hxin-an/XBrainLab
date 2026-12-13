@@ -77,11 +77,6 @@ def test_main_isolates_preferences_before_gui_and_restores_host_on_failure(
     cache_checked = []
 
     if module_name == "moabb_ui_evidence.cli":
-        monkeypatch.setattr(
-            module,
-            "load_registry",
-            lambda _path: {"resource_policy": {"evidence_root": "build/evidence"}},
-        )
         monkeypatch.setattr(module, "load_validated_plan", lambda *a, **k: {})
 
         def validate_cache(_plan):

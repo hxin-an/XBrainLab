@@ -122,9 +122,11 @@ def capture_all_datasets(
         records.append(record)
 
     source_at_completion = collect_source_identity(REPO_ROOT, refresh=True)
+    if registry_sha256(registry_path) != plan["registry_sha256"]:
+        raise ValueError("MOABB registry changed during capture.")
     payload = build_capture_manifest(
         run_id=run_id,
-        registry_sha256=registry_sha256(registry_path),
+        registry_sha256=plan["registry_sha256"],
         registry_profile=str(registry["profile_id"]),
         plan_id=str(plan["plan_id"]),
         application_source=source_at_completion,

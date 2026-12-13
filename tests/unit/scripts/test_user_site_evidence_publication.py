@@ -380,6 +380,38 @@ def _publish(fixture: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+@pytest.mark.parametrize(
+    ("key", "field", "replace_on"),
+    [("manifest_path", "manifest_sha256", 2), ("registry_path", "registry_sha256", 3)],
+)
+def test_publication_digest_identifies_the_document_that_passed_review(
+    publication_fixture, monkeypatch, key, field, replace_on
+):
+    path = publication_fixture[key]
+    reviewed = _sha256(path)
+    original = Path.open
+    reads = 0
+
+    def replace_before_reopen(candidate, mode="r", *args, **kwargs):
+        nonlocal reads
+        if candidate == path and "r" in mode:
+            reads += 1
+            if reads == replace_on:
+                candidate.write_bytes(b"{}")
+        return original(candidate, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", replace_before_reopen)
+    published = _publish(publication_fixture)
+    assert published[field] == reviewed
+    assert all(
+        dataset["publication"][
+            "input_manifest_sha256" if key == "manifest_path" else field
+        ]
+        == reviewed
+        for dataset in published["datasets"].values()
+    )
+
+
 def test_publication_accepts_the_product_training_history(publication_fixture):
     from scripts.validation.moabb_user_journeys.evidence import persist_training_curves
     from XBrainLab.backend.application.training_history import (
@@ -463,6 +495,8 @@ def test_valid_exact_run_publishes_content_addressed_bounded_evidence(
         ("dirty_source", "dirty"),
         ("missing_saliency_trace", "saliency_query"),
         ("missing_metrics_file", "training curve"),
+        ("replaced_metrics_file", "training curve"),
+        ("replaced_evidence", "journey evidence hash"),
         ("tampered_screenshot", "screenshot"),
     ],
 )
@@ -500,11 +534,21 @@ def test_incomplete_or_stale_run_fails_without_publishing_assets(
         ]
         path.write_text(json.dumps(evidence), encoding="utf-8")
         _rewrite_capture(fixture)
-    elif mutation == "missing_metrics_file":
+    elif mutation in {
+        "missing_metrics_file",
+        "replaced_metrics_file",
+        "replaced_evidence",
+    }:
         execution = capture["datasets"][0]["execution"]
         path = capture_root / execution["evidence_path"]
         evidence = json.loads(path.read_text(encoding="utf-8"))
-        Path(evidence["training_curves"][0]["path"]).unlink()
+        curve = Path(evidence["training_curves"][0]["path"])
+        if mutation == "missing_metrics_file":
+            curve.unlink()
+        elif mutation == "replaced_metrics_file":
+            curve.write_bytes(curve.read_bytes().replace(b"0.9", b"0.8"))
+        else:
+            path.write_bytes(path.read_bytes().replace(b"0.75", b"0.85"))
     elif mutation == "tampered_screenshot":
         screenshot = capture["datasets"][0]["stages"]["saliency"]["screenshot"]
         (capture_root / screenshot["path"]).write_bytes(b"not a PNG")

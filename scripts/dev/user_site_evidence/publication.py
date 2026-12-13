@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from scripts.dev.evidence_io import source_file_digests
+from scripts.dev.evidence_io import JsonDocument, source_file_digests
 from scripts.validation.capture_artifacts import (
     SOURCE_IDENTITY_REQUIRED_FIELDS,
     publication_io_path,
@@ -96,15 +96,15 @@ def publish_capture_manifest(
     capture_path = capture_manifest_path.expanduser().resolve()
     registry_path = registry_path.expanduser().resolve()
     docs_root = publication_io_path(docs_dir.expanduser()).resolve()
-    capture = _read_json(capture_path, "capture manifest")
+    manifest = _read_json(capture_path, "capture manifest")
+    capture = manifest.payload
     registry = _read_json(registry_path, "MOABB journey registry")
-    manifest_sha = file_sha256(capture_path)
+    manifest_sha = manifest.sha256
     verified = _validate_capture(
         capture,
         capture_path=capture_path,
         manifest_sha=manifest_sha,
         registry=registry,
-        registry_path=registry_path,
         case_map=case_map,
     )
     write_plans, published_datasets = _publication_plans(
@@ -122,7 +122,7 @@ def publish_capture_manifest(
         "run_id": capture["run_id"],
         "manifest_sha256": manifest_sha,
         "application_source_digest": capture["application_source"]["source_digest"],
-        "registry_sha256": file_sha256(registry_path),
+        "registry_sha256": registry.sha256,
         "datasets": published_datasets,
         "_created_asset_paths": [str(path) for path in created_assets],
     }
@@ -150,8 +150,7 @@ def _validate_capture(
     *,
     capture_path: Path,
     manifest_sha: str,
-    registry: dict[str, Any],
-    registry_path: Path,
+    registry: JsonDocument,
     case_map: Mapping[str, Mapping[str, str]],
 ) -> dict[str, Any]:
     if capture_path.name != CAPTURE_MANIFEST_NAME:
@@ -190,17 +189,16 @@ def _validate_capture(
     if not HEX_SHA256.fullmatch(manifest_sha):
         raise EvidencePublicationError("capture manifest digest is invalid")
 
-    registry_sha = file_sha256(registry_path)
     recorded_registry = _mapping(capture.get("registry"))
-    if recorded_registry.get("sha256") != registry_sha:
+    if recorded_registry.get("sha256") != registry.sha256:
         raise EvidencePublicationError("capture registry digest is stale")
-    if recorded_registry.get("profile_id") != registry.get("profile_id"):
+    if recorded_registry.get("profile_id") != registry.payload.get("profile_id"):
         raise EvidencePublicationError("capture registry profile does not match")
-    release = _mapping(registry.get("moabb_release"))
+    release = _mapping(registry.payload.get("moabb_release"))
     if not HEX_GIT_SHA.fullmatch(str(release.get("commit") or "")):
         raise EvidencePublicationError("registry MOABB source revision is incomplete")
 
-    registry_by_id = registry_datasets(registry)
+    registry_by_id = registry_datasets(registry.payload)
     if list(registry_by_id) != list(case_map):
         raise EvidencePublicationError("registry dataset inventory is not exact")
     # validate_capture_manifest has already checked the ordered, complete
@@ -254,9 +252,10 @@ def _validate_dataset(
         execution.get("evidence_path"),
         label=f"{dataset_id} execution evidence",
     )
-    if file_sha256(evidence_path) != execution.get("evidence_sha256"):
+    document = _read_json(evidence_path, f"{dataset_id} execution evidence")
+    if document.sha256 != execution.get("evidence_sha256"):
         raise EvidencePublicationError(f"{dataset_id}: execution evidence hash changed")
-    evidence = _read_json(evidence_path, f"{dataset_id} execution evidence")
+    evidence = document.payload
     if _mapping(evidence.get("dataset")).get("id") != dataset_id:
         raise EvidencePublicationError(f"{dataset_id}: execution run identity is wrong")
     if evidence.get("failures") != []:
@@ -571,11 +570,6 @@ def _validate_training_curves(
             label="training curve",
             required_kind="training_curves",
         )
-        rows = _read_json(source.path, f"{dataset_id}: training curve file").get("rows")
-        if not has_training_curve(rows):
-            raise EvidencePublicationError(
-                f"{dataset_id}: training curve has no observed multi-point history"
-            )
         curves.append(source)
     return curves
 
@@ -696,8 +690,17 @@ def _validate_artifact(
         or size <= 0
         or size != path.stat().st_size
         or not HEX_SHA256.fullmatch(digest)
-        or file_sha256(path) != digest
     ):
+        raise EvidencePublicationError(f"{dataset_id}: {label} integrity failed")
+    if required_kind == "training_curves":
+        curve = _read_json(path, f"{dataset_id}: training curve file")
+        if len(curve.content) != size or curve.sha256 != digest:
+            raise EvidencePublicationError(f"{dataset_id}: {label} integrity failed")
+        if not has_training_curve(curve.payload.get("rows")):
+            raise EvidencePublicationError(
+                f"{dataset_id}: training curve has no observed multi-point history"
+            )
+    elif file_sha256(path) != digest:
         raise EvidencePublicationError(f"{dataset_id}: {label} integrity failed")
     return _CopySource(path=path, sha256=digest, size_bytes=size, kind=kind or label)
 
@@ -975,14 +978,11 @@ def _relative_file(root: Path, value: object, *, label: str) -> Path:
     return target
 
 
-def _read_json(path: Path, label: str) -> dict[str, Any]:
+def _read_json(path: Path, label: str) -> JsonDocument:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        return JsonDocument.read(path)
+    except (OSError, ValueError) as exc:
         raise EvidencePublicationError(f"{label} is unreadable: {exc}") from exc
-    if not isinstance(value, dict):
-        raise EvidencePublicationError(f"{label} must contain an object")
-    return value
 
 
 def _valid_metric(value: object) -> bool:

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+from scripts.dev.evidence_io import JsonDocument
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_REGISTRY_PATH = (
@@ -31,11 +32,11 @@ ALLOWED_SOURCE_HOSTS = frozenset(
 )
 
 
-def load_registry(path: Path = DEFAULT_REGISTRY_PATH) -> dict[str, Any]:
+def load_registry(path: Path = DEFAULT_REGISTRY_PATH) -> JsonDocument:
     """Load and validate the tracked dataset registry."""
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    validate_registry(payload, repo_root=REPO_ROOT)
-    return payload
+    document = JsonDocument.read(path)
+    validate_registry(document.payload, repo_root=REPO_ROOT)
+    return document
 
 
 def registry_sha256(path: Path = DEFAULT_REGISTRY_PATH) -> str:

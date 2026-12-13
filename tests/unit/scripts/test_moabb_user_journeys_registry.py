@@ -15,7 +15,7 @@ from XBrainLab.backend.model_requirements import minimum_samples_for_model
 
 
 def test_registry_pins_diverse_compact_official_sources() -> None:
-    registry = load_registry()
+    registry = load_registry().payload
 
     assert registry["moabb_release"] == {
         "version": "1.5.0",
@@ -45,7 +45,7 @@ def test_registry_pins_diverse_compact_official_sources() -> None:
 
 
 def test_registry_separates_smoke_from_showcase_quality_budget() -> None:
-    registry = load_registry()
+    registry = load_registry().payload
 
     for dataset in registry["datasets"]:
         smoke = dataset["workflow"]["training_profiles"]["smoke"]
@@ -76,7 +76,7 @@ def test_registry_separates_smoke_from_showcase_quality_budget() -> None:
 
 
 def test_physionet_selection_repeats_both_run_dependent_event_semantics() -> None:
-    registry = load_registry()
+    registry = load_registry().payload
     dataset = next(
         item
         for item in registry["datasets"]
@@ -98,7 +98,7 @@ def test_physionet_selection_repeats_both_run_dependent_event_semantics() -> Non
 
 
 def test_lee_erp_epoch_preserves_pinned_interval_and_meets_eegnet_contract() -> None:
-    registry = load_registry()
+    registry = load_registry().payload
     lee = next(
         dataset
         for dataset in registry["datasets"]
@@ -119,7 +119,7 @@ def test_lee_erp_epoch_preserves_pinned_interval_and_meets_eegnet_contract() -> 
 
 
 def test_ofner_selection_is_a_resource_bounded_full_class_evaluation_unit() -> None:
-    registry = load_registry()
+    registry = load_registry().payload
     ofner = next(
         dataset
         for dataset in registry["datasets"]
@@ -152,7 +152,7 @@ def test_ofner_selection_is_a_resource_bounded_full_class_evaluation_unit() -> N
 
 
 def test_ofner_workflow_preserves_bad_spans_without_imputation() -> None:
-    registry = load_registry()
+    registry = load_registry().payload
     ofner = next(
         dataset
         for dataset in registry["datasets"]
@@ -197,7 +197,7 @@ def test_ofner_workflow_preserves_bad_spans_without_imputation() -> None:
 
 
 def test_ofner_quality_floor_is_fixed_before_held_out_test_read() -> None:
-    registry = load_registry()
+    registry = load_registry().payload
     ofner = next(
         dataset
         for dataset in registry["datasets"]
@@ -219,14 +219,14 @@ def test_ofner_quality_floor_is_fixed_before_held_out_test_read() -> None:
 
 @pytest.mark.parametrize("field", ["url", "source_metadata_url"])
 def test_registry_rejects_unapproved_sources(field):
-    registry = load_registry()
+    registry = load_registry().payload
     registry["datasets"][0]["files"][0][field] = "https://example.invalid/eeg"
     with pytest.raises(ValueError, match=f"{field} must be an approved"):
         validate_registry(registry, repo_root=REPO_ROOT)
 
 
 def test_registry_rejects_one_epoch_showcase() -> None:
-    registry = load_registry()
+    registry = load_registry().payload
     registry["datasets"][0]["workflow"]["training_profiles"]["showcase"]["epochs"] = 1
 
     with pytest.raises(ValueError, match="showcase profile"):
@@ -234,7 +234,7 @@ def test_registry_rejects_one_epoch_showcase() -> None:
 
 
 def test_materialized_dataset_stays_under_d_drive_build_cache() -> None:
-    registry = load_registry()
+    registry = load_registry().payload
     data_root = REPO_ROOT / registry["resource_policy"]["data_root"]
 
     materialized = materialize_dataset(registry["datasets"][0], data_root=data_root)

@@ -6,18 +6,17 @@ import hashlib
 import json
 import re
 import shutil
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from scripts.dev.evidence_io import source_file_digests
+from scripts.dev.evidence_io import JsonDocument, source_file_digests
 
 from .registry import (
-    DEFAULT_REGISTRY_PATH,
     REPO_ROOT,
     expected_download_bytes,
     materialize_dataset,
-    registry_sha256,
     select_datasets,
 )
 
@@ -34,14 +33,13 @@ def default_plan_path(registry: dict[str, Any]) -> Path:
 
 
 def build_plan(
-    registry: dict[str, Any],
+    registry: JsonDocument,
     *,
     dataset_ids: list[str] | None = None,
-    registry_path: Path = DEFAULT_REGISTRY_PATH,
 ) -> dict[str, Any]:
     """Build a deterministic resource plan without network or EEG reads."""
-    datasets = select_datasets(registry, dataset_ids)
-    policy = registry["resource_policy"]
+    datasets = select_datasets(registry.payload, dataset_ids)
+    policy = registry.payload["resource_policy"]
     data_root = (REPO_ROOT / policy["data_root"]).resolve()
     expected_bytes = expected_download_bytes(datasets)
     usage_root = data_root
@@ -71,9 +69,9 @@ def build_plan(
             )
     core = {
         "schema_version": "1.0.0",
-        "registry_sha256": registry_sha256(registry_path),
-        "registry_profile": registry["profile_id"],
-        "moabb_release": registry["moabb_release"],
+        "registry_sha256": registry.sha256,
+        "registry_profile": registry.payload["profile_id"],
+        "moabb_release": deepcopy(registry.payload["moabb_release"]),
         "dataset_ids": [dataset["id"] for dataset in datasets],
         "data_root": str(data_root),
         "expected_download_bytes": expected_bytes,
@@ -95,19 +93,17 @@ def build_plan(
 def load_validated_plan(
     path: Path | None,
     *,
-    registry: dict[str, Any],
-    registry_path: Path = DEFAULT_REGISTRY_PATH,
+    registry: JsonDocument,
     dataset_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Require the exact plan, resolving the registry default for either CLI."""
-    path = (path or default_plan_path(registry)).resolve()
+    path = (path or default_plan_path(registry.payload)).resolve()
     if not path.exists():
         raise FileNotFoundError(f"Validated plan is missing: {path}")
     plan = json.loads(path.read_text(encoding="utf-8"))
     expected = build_plan(
         registry,
         dataset_ids=dataset_ids,
-        registry_path=registry_path,
     )
     if not isinstance(plan, dict):
         raise ValueError("Validated plan must be a JSON object")

@@ -11,7 +11,7 @@ from scripts.validation.moabb_user_journeys.registry import (
 
 
 def first_dataset() -> dict[str, Any]:
-    registry = load_registry()
+    registry = load_registry().payload
     return materialize_dataset(
         registry["datasets"][0],
         data_root=REPO_ROOT / registry["resource_policy"]["data_root"],

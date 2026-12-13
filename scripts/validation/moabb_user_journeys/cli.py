@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from scripts.dev.evidence_io import write_json_atomic
+from scripts.dev.evidence_io import JsonDocument, write_json_atomic
 
 from .product import review_dataset
 from .registry import (
@@ -60,24 +60,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    registry_path = args.registry.resolve()
-    registry = load_registry(registry_path)
+    registry = load_registry(args.registry.resolve())
     if args.action == "validate":
-        return _validate(args, registry, registry_path)
-    return _plan(args, registry, registry_path)
+        return _validate(args, registry)
+    return _plan(args, registry)
 
 
 def _plan(
     args: argparse.Namespace,
-    registry: dict[str, Any],
-    registry_path: Path,
+    registry: JsonDocument,
 ) -> int:
     payload = build_plan(
         registry,
         dataset_ids=args.dataset_ids,
-        registry_path=registry_path,
     )
-    output = (args.output or default_plan_path(registry)).resolve()
+    output = (args.output or default_plan_path(registry.payload)).resolve()
     write_json_atomic(output, payload)
     _print_summary(
         {
@@ -95,13 +92,11 @@ def _plan(
 
 def _validate(
     args: argparse.Namespace,
-    registry: dict[str, Any],
-    registry_path: Path,
+    registry: JsonDocument,
 ) -> int:
     plan = load_validated_plan(
         args.plan,
         registry=registry,
-        registry_path=registry_path,
         dataset_ids=args.dataset_ids,
     )
     cache = validate_plan_cache(plan)
@@ -113,7 +108,7 @@ def _validate(
                 materialize_dataset(dataset, data_root=data_root),
                 confirm_resource_plan=args.confirm_resource_plan,
             )
-            for dataset in select_datasets(registry, args.dataset_ids)
+            for dataset in select_datasets(registry.payload, args.dataset_ids)
         ]
     payload = {
         **cache,
@@ -122,7 +117,7 @@ def _validate(
             "failed" if any(review["failures"] for review in reviews) else "validated"
         ),
     }
-    root = REPO_ROOT / registry["resource_policy"]["evidence_root"]
+    root = REPO_ROOT / registry.payload["resource_policy"]["evidence_root"]
     output = (args.output or root / "validation-receipt.json").resolve()
     write_json_atomic(output, payload)
     _print_summary(

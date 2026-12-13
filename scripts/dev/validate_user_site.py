@@ -24,6 +24,7 @@ if __name__ == "__main__" and not __package__:
 
 import yaml
 
+from scripts.dev.evidence_io import JsonDocument
 from scripts.dev.user_site_evidence.publication import (
     ARTIFACT_STAGES,
     CASE_STAGES,
@@ -128,18 +129,6 @@ def _read_yaml(path: Path, failures: list[str]) -> dict[str, Any]:
         return {}
     if not isinstance(data, dict):
         failures.append(f"{path.relative_to(ROOT)} must contain a mapping")
-        return {}
-    return data
-
-
-def _read_json(path: Path, failures: list[str]) -> dict[str, Any]:
-    try:
-        data = json.loads(publication_io_path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        failures.append(f"cannot read {path.relative_to(ROOT)}: {exc}")
-        return {}
-    if not isinstance(data, dict):
-        failures.append(f"{path.relative_to(ROOT)} must contain an object")
         return {}
     return data
 
@@ -1171,15 +1160,18 @@ def _verified_summary(
     return summary
 
 
-def _check_moabb_generated_cases(source: dict[str, Any], failures: list[str]) -> None:
-    registry = MOABB_SOURCE.read_bytes()
+def _check_moabb_generated_cases(document: JsonDocument, failures: list[str]) -> None:
+    source = document.payload
+    registry = document.content
+    if MOABB_SOURCE.read_bytes() != registry:
+        failures.append("MOABB registry changed while validating the user site")
     if not MOABB_SITE_COPY.is_file():
         failures.append("missing user-facing MOABB source contract")
     elif MOABB_SITE_COPY.read_bytes() != registry:
         failures.append("user-facing MOABB source contract has drifted from its source")
 
     datasets = _moabb_dataset_map(source, failures)
-    source_digest = hashlib.sha256(registry).hexdigest()
+    source_digest = document.sha256
     for dataset_id, metadata in MOABB_CASES.items():
         dataset = datasets.get(dataset_id)
         if not isinstance(dataset, dict):
@@ -1435,14 +1427,14 @@ def _validate_existing_moabb_record(
 
 
 def _render_moabb_cases(
-    source: dict[str, Any], published: dict[str, Any] | None
+    document: JsonDocument, published: dict[str, Any] | None
 ) -> list[tuple[Path, str]]:
+    source = document.payload
     datasets = _moabb_dataset_map(source, [])
     outputs: list[tuple[Path, str]] = []
-    registry = MOABB_SOURCE.read_bytes()
-    source_digest = hashlib.sha256(registry).hexdigest()
+    source_digest = document.sha256
     if published is None:
-        outputs.append((MOABB_SITE_COPY, registry.decode("utf-8")))
+        outputs.append((MOABB_SITE_COPY, document.content.decode("utf-8")))
     for dataset_id, metadata in MOABB_CASES.items():
         record_path = MANIFEST_DIR / f"{metadata['case_id']}.yml"
         existing = None
@@ -1486,7 +1478,7 @@ class _SiteRejectedError(Exception):
 
 @contextmanager
 def _write_moabb_cases(
-    source: dict[str, Any], capture_manifest: Path | None
+    source: JsonDocument, capture_manifest: Path | None
 ) -> Iterator[None]:
     """Keep original pages and new assets until the site passes validation."""
     entries: list[_PublicationFileEntry] = []
@@ -1535,7 +1527,7 @@ def _write_moabb_cases(
 
 
 def _run_site_checks(
-    source: dict[str, Any],
+    source: JsonDocument,
     *,
     built_dir: Path | None,
 ) -> list[str]:
@@ -1560,7 +1552,7 @@ def _print_failures(failures: list[str]) -> int:
 
 
 def _publish_and_check_site(
-    source: dict[str, Any],
+    source: JsonDocument,
     capture_manifest: Path | None,
     built_dir: Path | None,
 ) -> list[str]:
@@ -1598,8 +1590,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     failures: list[str] = []
-    source = _read_json(MOABB_SOURCE, failures)
-    _check_moabb_source(source, failures)
+    try:
+        source = JsonDocument.read(publication_io_path(MOABB_SOURCE))
+    except (OSError, ValueError) as exc:
+        return _print_failures([f"cannot read {MOABB_SOURCE.relative_to(ROOT)}: {exc}"])
+    _check_moabb_source(source.payload, failures)
     if failures:
         return _print_failures(failures)
 
