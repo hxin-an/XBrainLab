@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import islice
 from typing import Any, cast
@@ -183,6 +184,18 @@ def _project_container(
         context.active_container_ids.remove(container_id)
 
 
+def _bounded_items(
+    value: dict[Any, Any], context: _ProjectionContext
+) -> Iterator[tuple[Any, Any]]:
+    """Charge each key to the shared budget before either projection reads it."""
+    for pair in islice(
+        dict.items(value), text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS
+    ):
+        if context.exhausted or not context.reserve_node():
+            break
+        yield pair
+
+
 def _project_mapping(
     value: dict[Any, Any],
     *,
@@ -191,19 +204,7 @@ def _project_mapping(
     context: _ProjectionContext,
 ) -> dict[str, Any]:
     projected: dict[str, Any] = {}
-    for index, (key, item) in enumerate(
-        islice(
-            dict.items(value),
-            text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS + 1,
-        )
-    ):
-        if (
-            index >= text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS
-            or context.exhausted
-        ):
-            break
-        if not context.reserve_node():
-            break
+    for key, item in _bounded_items(value, context):
         public_key = context.bounded_text(
             _public_mapping_key(key, disclosure=disclosure)
         )
@@ -235,13 +236,8 @@ def _project_sequence(
     context: _ProjectionContext,
 ) -> list[Any]:
     projected: list[Any] = []
-    for index, item in enumerate(
-        islice(value, text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS + 1)
-    ):
-        if (
-            index >= text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS
-            or context.exhausted
-        ):
+    for item in islice(value, text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS):
+        if context.exhausted:
             break
         if identity_mapping_keys is None:
             result = _project_value(
@@ -311,19 +307,7 @@ def _project_identity_mapping(
     context: _ProjectionContext,
 ) -> dict[str, Any]:
     projected: dict[str, Any] = {}
-    for index, (key, item) in enumerate(
-        islice(
-            dict.items(value),
-            text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS + 1,
-        )
-    ):
-        if (
-            index >= text_rules.PUBLIC_DIAGNOSTIC_MAX_CONTAINER_ITEMS
-            or context.exhausted
-        ):
-            break
-        if not context.reserve_node():
-            break
+    for key, item in _bounded_items(value, context):
         key_text = context.bounded_text(_public_mapping_key(key))
         if context.exhausted:
             break
