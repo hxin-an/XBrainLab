@@ -651,10 +651,8 @@ def test_real_main_window_close_quiesces_active_owned_saliency_without_livelock(
         cancellation_bounded_compute,
     )
     with (
-        patch("XBrainLab.ui.main_window.MainWindow.init_panels"),
         patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
         patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
     ):
         window = MainWindow(service.study)
     qtbot.addWidget(window)

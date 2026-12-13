@@ -123,7 +123,6 @@ def test_review_resource_check_replaces_status_from_changed_preview_result(qtbot
     assert "Estimated RAM 12.0 GB / Available RAM 8.0 GB" in review_text
     assert "Estimated RAM 1.0 GB" not in review_text
     assert dialog.apply_button.isEnabled() is False
-    assert dialog.can_submit_for_backend_review() is False
     assert dialog.get_result()["confirmed"] is False
     go_to_data = next(
         button
@@ -170,9 +169,10 @@ def test_edited_draft_cannot_recheck_legacy_blocker_without_typed_actions(qtbot)
     metadata_item.setText(1, "A01")
     dialog._sync_apply_state()
 
-    assert dialog._has_unresolved_required_decisions() is False
+    assert not dialog.file_tree.has_missing_subject()
+    assert not dialog._label_placement_needs_review()
     assert dialog._validation_review.is_valid is False
-    assert dialog.can_submit_for_backend_review() is False
+    assert dialog.get_result()["confirmed"] is False
     assert dialog.apply_button.isEnabled() is False
     _show_step(dialog, "Review and Import")
     assert "Subject metadata is missing." not in _visible_step_text(

@@ -376,7 +376,7 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
     _show_step(dialog, "Match Labels", qtbot)
 
     assert dialog._label_placement_needs_review() is True
-    assert dialog.can_submit_for_backend_review() is False
+    assert dialog.get_result()["confirmed"] is False
     assert not dialog.next_button.isEnabled()
 
     first_selector = _visible_class_editors(dialog)["769"]
@@ -386,7 +386,7 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
     qtbot.wait(0)
 
     assert dialog._label_placement_needs_review() is True
-    assert dialog.can_submit_for_backend_review() is False
+    assert dialog.get_result()["confirmed"] is False
     assert not dialog.next_button.isEnabled()
 
     second_selector = _visible_class_editors(dialog)["770"]
@@ -981,8 +981,6 @@ def test_bids_value_decisions_are_returned_to_backend_choices(qtbot):
         "decision_source": "user_choice",
         "provenance": "ui_event_value_editor",
     }
-    assert dialog._has_unresolved_required_decisions() is False
-    assert dialog.can_submit_for_backend_review() is True
     assert result["confirmed"] is True
 
     _show_step(dialog, "Review and Import", qtbot)
@@ -1076,8 +1074,7 @@ def test_completed_event_values_can_recheck_with_only_optional_metadata_missing(
     )
 
     assert dialog._event_value_decisions_ready_for_recheck() is True
-    assert dialog._has_unresolved_required_decisions() is False
-    assert dialog.can_submit_for_backend_review() is True
+    assert dialog.get_result()["confirmed"] is True
     assert dialog._review_summary_value_labels["Label placement"] is before
     assert dialog.apply_button.isEnabled()
     _show_step(dialog, "Review and Import")

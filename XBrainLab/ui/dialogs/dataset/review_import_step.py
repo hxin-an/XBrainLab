@@ -549,14 +549,12 @@ class ReviewImportStepMixin(WizardStepHost):
         ]
         return resolve_label_file_pairing(plans, list(self._recording_keys))
 
-    def _has_unresolved_required_decisions(
-        self, placement_needs_review: bool | None = None
-    ) -> bool:
-        if self.file_tree.has_missing_subject() or self._file_count() <= 0:
-            return True
-        if placement_needs_review is None:
-            return self._label_placement_needs_review()
-        return placement_needs_review
+    def _has_unresolved_required_decisions(self, placement_needs_review: bool) -> bool:
+        return (
+            self.file_tree.has_missing_subject()
+            or self._file_count() <= 0
+            or placement_needs_review
+        )
 
     def _review_render(self, choices: dict[str, Any] | None = None) -> _ReviewRender:
         review = self._validation_review
@@ -648,10 +646,6 @@ class ReviewImportStepMixin(WizardStepHost):
         ):
             edited_targets.add("Match Labels")
         return edited_targets
-
-    def can_submit_for_backend_review(self) -> bool:
-        """Return whether current choices may be sent back to the backend."""
-        return self._review_render().submission.can_submit_for_backend_review
 
     def _refresh_review_import_summary(
         self, render: _ReviewRender | None = None

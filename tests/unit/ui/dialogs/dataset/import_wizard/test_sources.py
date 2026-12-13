@@ -816,7 +816,6 @@ def test_skip_labels_only_rechecks_new_label_edits(
     else:
         dialog.skip_labels_btn.click()
     assert dialog.get_result()["choices"]["skip_labels"] is True
-    assert dialog.can_submit_for_backend_review() is can_recheck
     assert dialog.decision == "blocked"
     assert dialog.get_result()["confirmed"] is can_recheck
     # A missing recording identity still blocks an otherwise eligible recheck.
