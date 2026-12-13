@@ -153,7 +153,9 @@ def test_braindecode_family_real_workflow(
         holder,
         dataset,
         tiny_training_option(
-            tmp_path / model_id, evaluation=TrainingEvaluation.VAL_LOSS, seed=2407
+            output_dir=tmp_path / model_id,
+            evaluation=TrainingEvaluation.VAL_LOSS,
+            seed=2407,
         ),
         {},
     )

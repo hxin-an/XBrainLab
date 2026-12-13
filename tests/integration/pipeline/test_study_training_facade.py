@@ -30,7 +30,7 @@ def _configured_study(tmp_path, model=EEGNet, *, folds=1, epoch=1, repeat=1):
     ]
     study.training_manager.apply_configuration(
         training_option=tiny_training_option(
-            tmp_path / "training-output", epoch=epoch, repeat=repeat
+            output_dir=tmp_path / "training-output", epoch=epoch, repeat=repeat
         ),
         model_holder=ModelHolder(model, {}),
     )
@@ -48,7 +48,7 @@ class TestStudyGeneratePlan:
         previous = Trainer([])
         study.training_manager.trainer = previous
         holder = ModelHolder(EEGNet, {})
-        option = tiny_training_option(tmp_path / "training-output", epoch=2)
+        option = tiny_training_option(output_dir=tmp_path / "training-output", epoch=2)
         study.training_manager.apply_configuration(
             training_option=option, model_holder=holder
         )
@@ -85,7 +85,9 @@ class TestStudyGeneratePlan:
         if missing != "dataset":
             study.data_manager.datasets = [make_synthetic_dataset("tiny-study")[0]]
         options = {
-            "training_option": tiny_training_option(tmp_path / "training-output"),
+            "training_option": tiny_training_option(
+                output_dir=tmp_path / "training-output"
+            ),
             "model_holder": ModelHolder(EEGNet, {}),
         }
         options.pop(missing, None)

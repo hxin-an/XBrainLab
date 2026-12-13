@@ -63,8 +63,8 @@ def make_synthetic_dataset(name: str = "tiny-synthetic"):
 
 
 def tiny_training_option(
-    output_dir: Path,
     *,
+    output_dir: Path,
     epoch=1,
     repeat=1,
     evaluation=TrainingEvaluation.VAL_ACC,

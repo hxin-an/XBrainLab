@@ -10,6 +10,7 @@ from XBrainLab import Study
 from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 
 _TRAINING_OUTPUT_TEST_PATHS = (
+    "tests/integration/pipeline/test_braindecode_family_workflow.py",
     "tests/integration/pipeline/test_study_training_facade.py",
     "tests/integration/pipeline/test_trainer_model_integration.py",
     "tests/integration/pipeline/test_real_data_command_spine.py",

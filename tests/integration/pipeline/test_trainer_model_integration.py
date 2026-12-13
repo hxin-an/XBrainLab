@@ -43,7 +43,7 @@ class TestTrainerModelIntegration:
         dataset, _n_classes, _n_channels, _n_samples = synthetic_dataset
 
         holder = ModelHolder(EEGNet, {}, None)
-        option = tiny_training_option(tmp_path / "training-output", epoch=2)
+        option = tiny_training_option(output_dir=tmp_path / "training-output", epoch=2)
 
         plan = TrainingPlanHolder(holder, dataset, option, {})
         trainer = Trainer([plan])
@@ -98,7 +98,8 @@ class TestTrainerModelIntegration:
 
         holder = ModelHolder(SCCNet, {}, None)
         option = tiny_training_option(
-            tmp_path / "training-output", evaluation=TrainingEvaluation.VAL_LOSS
+            output_dir=tmp_path / "training-output",
+            evaluation=TrainingEvaluation.VAL_LOSS,
         )
 
         plan = TrainingPlanHolder(holder, dataset, option, {})
@@ -120,7 +121,7 @@ class TestMultiRepeatTraining:
         dataset, _n_cls, _n_ch, _n_samp = make_synthetic_dataset()
 
         holder = ModelHolder(EEGNet, {}, None)
-        option = tiny_training_option(tmp_path / "training-output", repeat=2)
+        option = tiny_training_option(output_dir=tmp_path / "training-output", repeat=2)
 
         plan = TrainingPlanHolder(holder, dataset, option, {})
         trainer = Trainer([plan])
