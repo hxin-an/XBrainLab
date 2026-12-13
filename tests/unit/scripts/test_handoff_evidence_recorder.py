@@ -866,7 +866,9 @@ def _record_pytest_case(
 ):
     repo = handoff.repo
     (repo / filename).write_text(source, encoding="utf-8")
-    git_output(repo, "add", filename)
+    # A checkout under CI's .test-tmp must not inherit the outer pytest root.
+    (repo / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    git_output(repo, "add", filename, "pytest.ini")
     git_output(repo, "commit", "-qm", "add required gate")
     handoff.sha = git_output(repo, "rev-parse", "HEAD")
     runner = Path(recorder_module.__file__).with_name("run_required_pytest_gate.py")
@@ -989,7 +991,7 @@ def artifact_gate(handoff, monkeypatch):
             )
         ),
     )
-    assert record["passed"] is True
+    assert record["passed"] is True, record["failure_reason"]
     return record["check_id"]
 
 

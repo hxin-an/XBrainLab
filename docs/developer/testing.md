@@ -232,7 +232,9 @@ timeout 30m prlimit --core=0 -- \
 
 v17 JSON 分開記錄模型第一次輸出、格式修復後的判分、Host 判斷與產品終態。
 例如模型在尚無資料時要求建立 epochs，報告會同時記錄選錯工具和 Host 成功擋下要求。
-`--strict` 核對固定 20 題、推論紀錄、capture 與模型清理結果。
+`--strict` 只適用於完整的 20 題 core。執行前須依上節設定
+`XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR` 的本機絕對路徑。從交付腳本執行也需設定此環境變數。
+未設定時仍會產生答案，但缺少原始記錄會使嚴格驗證失敗。請保留失敗紀錄並核對來源、推論次序及引擎關閉結果。
 工具選擇的獨立覆核標準及證據要求見[驗證契約](../validation/README.md)。
 
 ### C. 打開 GUI：檢查實際互動
