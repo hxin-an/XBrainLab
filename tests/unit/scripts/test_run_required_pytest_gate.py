@@ -30,191 +30,32 @@ def _assert_pytest_args(args: list[str], target: str) -> None:
 def test_required_gate_records_skip_xpass_and_deselection() -> None:
     observer = gate.RequiredPytestGate()
 
-    observer.pytest_runtest_logreport(
-        SimpleNamespace(
-            nodeid="tests/test_public.py::test_missing",
-            when="setup",
-            skipped=True,
-            passed=False,
-            wasxfail=None,
-            longrepr="fixture missing",
-            keywords={},
-        )
+    observer.pytest_collection_finish(SimpleNamespace(items=[object(), object()]))
+    missing = SimpleNamespace(
+        nodeid="tests/test_public.py::test_missing", when="setup", skipped=True
     )
+    observer.pytest_runtest_logreport(missing)
+    observer.pytest_runtest_logreport(missing)
     observer.pytest_runtest_logreport(
         SimpleNamespace(
             nodeid="tests/test_public.py::test_unexpected_pass",
             when="call",
-            skipped=False,
             passed=True,
             wasxfail="known gap",
-            longrepr="",
         )
     )
-    observer.pytest_deselected(
-        [SimpleNamespace(nodeid="tests/test_public.py::test_not_run")]
-    )
+    excluded = SimpleNamespace(nodeid="tests/test_public.py::test_not_run")
+    observer.pytest_deselected([excluded, excluded])
 
     assert observer.clean is False
-    assert observer.skipped == ["tests/test_public.py::test_missing"]
-    assert observer.xpassed == ["tests/test_public.py::test_unexpected_pass"]
-    assert observer.deselected == ["tests/test_public.py::test_not_run"]
-
-
-def test_required_gate_main_fails_when_pytest_skips(monkeypatch, tmp_path) -> None:
-    def fake_main(args, *, plugins):
-        _assert_pytest_args(args, "tests/integration/io/test_public_bids_fixture.py")
-        plugin = plugins[0]
-        plugin.pytest_runtest_logreport(
-            SimpleNamespace(
-                nodeid="required::case",
-                when="setup",
-                skipped=True,
-                passed=False,
-                wasxfail=None,
-                longrepr="missing fixture",
-                keywords={"optional_public_fixture": True},
-            )
-        )
-        return 0
-
-    monkeypatch.setattr(pytest, "main", fake_main)
-
-    result_path = tmp_path / "skip-result.json"
-    assert (
-        gate.main(
-            [
-                "--result-json",
-                str(result_path),
-                "--",
-                "tests/integration/io/test_public_bids_fixture.py",
-                "-q",
-            ]
-        )
-        == 1
-    )
-    payload = json.loads(result_path.read_text(encoding="utf-8"))
-    assert payload["completed"] is True
-    assert payload["exit_code"] == 1
-    assert payload["counts"]["skipped"] == 1
-
-
-def test_required_gate_allows_explicit_platform_contract_skip(
-    monkeypatch, tmp_path
-) -> None:
-    def fake_main(args, *, plugins):
-        _assert_pytest_args(args, "tests/test_platform.py")
-        observer = plugins[0]
-        observer.pytest_collection_finish(SimpleNamespace(items=[object()]))
-        observer.pytest_runtest_logreport(
-            SimpleNamespace(
-                nodeid="tests/test_platform.py::test_posix_contract",
-                when="setup",
-                skipped=True,
-                failed=False,
-                passed=False,
-                wasxfail=None,
-                keywords={"platform_contract": True},
-            )
-        )
-        return 0
-
-    monkeypatch.setattr(pytest, "main", fake_main)
-    result_path = tmp_path / "platform-skip-result.json"
-
-    assert (
-        gate.main(
-            [
-                "--result-json",
-                str(result_path),
-                "--",
-                "tests/test_platform.py",
-                "-q",
-            ]
-        )
-        == 0
-    )
-    payload = json.loads(result_path.read_text(encoding="utf-8"))
-    assert payload["counts"]["skipped"] == 1
-
-
-def test_optional_public_fixture_skip_requires_explicit_policy() -> None:
-    observer = gate.RequiredPytestGate()
-    observer.pytest_collection_finish(SimpleNamespace(items=[object()]))
-    observer.pytest_runtest_logreport(
-        SimpleNamespace(
-            nodeid="tests/test_public.py::test_downloaded_fixture",
-            when="setup",
-            skipped=True,
-            failed=False,
-            passed=False,
-            wasxfail=None,
-            keywords={"optional_public_fixture": True},
-        )
-    )
-
-    assert observer.clean is False
-    assert observer.skipped == ["tests/test_public.py::test_downloaded_fixture"]
-
-
-def test_optional_public_fixture_policy_does_not_allow_unmarked_skip() -> None:
-    observer = gate.RequiredPytestGate(allowed_skip_markers={"optional_public_fixture"})
-    observer.pytest_collection_finish(SimpleNamespace(items=[object()]))
-    observer.pytest_runtest_logreport(
-        SimpleNamespace(
-            nodeid="tests/test_general.py::test_unexpected_skip",
-            when="setup",
-            skipped=True,
-            failed=False,
-            passed=False,
-            wasxfail=None,
-            keywords={},
-        )
-    )
-
-    assert observer.clean is False
-    assert observer.skipped == ["tests/test_general.py::test_unexpected_skip"]
-
-
-def test_main_allows_only_explicit_optional_public_fixture_skip(
-    monkeypatch, tmp_path
-) -> None:
-    def fake_main(args, *, plugins):
-        _assert_pytest_args(args, "tests/test_public.py")
-        observer = plugins[0]
-        observer.pytest_collection_finish(SimpleNamespace(items=[object()]))
-        observer.pytest_runtest_logreport(
-            SimpleNamespace(
-                nodeid="tests/test_public.py::test_downloaded_fixture",
-                when="setup",
-                skipped=True,
-                failed=False,
-                passed=False,
-                wasxfail=None,
-                keywords={"optional_public_fixture": True},
-            )
-        )
-        return 0
-
-    monkeypatch.setattr(pytest, "main", fake_main)
-    result_path = tmp_path / "optional-public-skip-result.json"
-
-    assert (
-        gate.main(
-            [
-                "--result-json",
-                str(result_path),
-                "--allow-skip-marker",
-                "optional_public_fixture",
-                "--",
-                "tests/test_public.py",
-                "-q",
-            ]
-        )
-        == 0
-    )
-    payload = json.loads(result_path.read_text(encoding="utf-8"))
-    assert payload["counts"]["skipped"] == 1
+    assert observer.failure_summary().splitlines()[1:] == [
+        "- skipped: 1",
+        "  - tests/test_public.py::test_missing",
+        "- xpassed: 1",
+        "  - tests/test_public.py::test_unexpected_pass",
+        "- deselected: 1",
+        "  - tests/test_public.py::test_not_run",
+    ]
 
 
 def test_os_specific_skip_contracts_are_explicitly_marked() -> None:
@@ -379,48 +220,46 @@ def test_early_process_exit_cannot_forge_completion_attestation(
     assert not result_path.exists()
 
 
-def test_optional_public_fixture_policy_uses_real_pytest_marker_semantics(
-    child_test_project,
+@pytest.mark.parametrize(
+    ("marker", "allow_optional", "exit_code"),
+    [
+        ("optional_public_fixture", False, 1),
+        ("optional_public_fixture", True, 0),
+        ("", True, 1),
+        ("platform_contract", False, 0),
+    ],
+)
+def test_required_gate_checks_real_pytest_skips(
+    child_test_project, marker, allow_optional, exit_code
 ) -> None:
-    marked_test = child_test_project / "test_optional_public.py"
-    marked_test.write_text(
-        "import pytest\n\n"
-        "@pytest.mark.optional_public_fixture\n"
-        "def test_missing_download():\n"
-        "    pytest.skip('downloaded fixture is absent')\n",
+    test_file = child_test_project / "test_skip.py"
+    decorator = f"@pytest.mark.{marker}\n" if marker else ""
+    test_file.write_text(
+        f"import pytest\n\n{decorator}"
+        "def test_missing():\n    pytest.skip('fixture absent')\n",
         encoding="utf-8",
     )
-    unmarked_test = child_test_project / "test_unexpected_skip.py"
-    unmarked_test.write_text(
-        "import pytest\n\n"
-        "def test_unexpected_skip():\n"
-        "    pytest.skip('unexpected generic skip')\n",
-        encoding="utf-8",
+    result_path = child_test_project / "result.json"
+    command = [sys.executable, gate.__file__, "--result-json", str(result_path)]
+    if allow_optional:
+        command.extend(("--allow-skip-marker", "optional_public_fixture"))
+    args = [str(test_file), "-q"]
+    completed = subprocess.run(  # noqa: S603 - test-owned runner and file.
+        [*command, "--", *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
-    runner = Path(gate.__file__).resolve()
 
-    def run(test_file: Path, *, allow_optional: bool) -> subprocess.CompletedProcess:
-        result_path = child_test_project / f"{test_file.stem}-{allow_optional}.json"
-        command = [
-            sys.executable,
-            str(runner),
-            "--result-json",
-            str(result_path),
-        ]
-        if allow_optional:
-            command.extend(("--allow-skip-marker", "optional_public_fixture"))
-        command.extend(("--", "-q", str(test_file)))
-        return subprocess.run(  # noqa: S603 - exact test-owned runner and file.
-            command,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-
-    assert run(marked_test, allow_optional=False).returncode == 1
-    assert run(marked_test, allow_optional=True).returncode == 0
-    assert run(unmarked_test, allow_optional=True).returncode == 1
+    assert completed.returncode == exit_code, completed.stderr
+    payload = json.loads(result_path.read_text(encoding="utf-8"))
+    assert payload["completed"] is True
+    assert payload["exit_code"] == exit_code
+    assert payload["command_args"] == args
+    assert payload["counts"]["skipped"] == 1
+    assert payload["outcomes"] == {"test_skip.py::test_missing": "skipped"}
+    assert ("- skipped: 1" in completed.stderr) == bool(exit_code)
 
 
 def test_required_gate_rejects_missing_result_path() -> None:

@@ -45,74 +45,82 @@ from scripts.dev.test_runtime_paths import (
     remove_owned_pytest_temp_root,
 )
 
-LLM_UNIT_ROOT_TESTS = tuple(
-    path.as_posix() for path in sorted(Path("tests/unit/llm").glob("test_*.py"))
-)
+_Shard = tuple[str, tuple[str, ...]]
+
+
+def _test_files(directory: str, pattern: str = "test_*.py") -> tuple[str, ...]:
+    # Discovery must use the same checkout as the pytest subprocess.
+    return tuple(
+        path.relative_to(ROOT).as_posix()
+        for path in sorted((ROOT / directory).glob(pattern))
+    )
+
+
+def _domains(parent: str, *names: str) -> tuple[_Shard, ...]:
+    return tuple((name.replace("_", "-"), (f"{parent}/{name}",)) for name in names)
+
+
 LINE_COVERAGE_FLOOR = 85.0
 # tests/conftest.py excludes the native CMD launcher from non-Windows collection.
 WINDOWS_ONLY_TEST = "tests/unit/scripts/test_windows_daily_launcher.py"
-UNIT_ROOT_TESTS = tuple(
-    path.as_posix() for path in sorted(Path("tests/unit").glob("test_*.py"))
-)
-INTEGRATION_ROOT_TESTS = tuple(
-    path.as_posix() for path in sorted(Path("tests/integration").glob("test_*.py"))
-)
+_UNIT_ROOT = ("root-contracts", _test_files("tests/unit"))
+_INTEGRATION_ROOT = ("root-contracts", _test_files("tests/integration"))
 INTEGRATION_AGENT_TIMING_TESTS = (
     "tests/integration/agent/test_long_session_product_flow.py",
 )
 INTEGRATION_AGENT_COVERED_TESTS = tuple(
-    path.as_posix()
-    for path in sorted(Path("tests/integration/agent").glob("test_*.py"))
-    if path.as_posix() not in INTEGRATION_AGENT_TIMING_TESTS
+    path
+    for path in _test_files("tests/integration/agent")
+    if path not in INTEGRATION_AGENT_TIMING_TESTS
 )
-LLM_UNIT_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("root-contracts", LLM_UNIT_ROOT_TESTS),
-    ("agent", ("tests/unit/llm/agent",)),
-    ("core", ("tests/unit/llm/core",)),
-    ("rag", ("tests/unit/llm/rag",)),
-    ("tools", ("tests/unit/llm/tools",)),
-)
-UNIT_DOMAIN_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("backend", ("tests/unit/backend",)),
+
+_BACKEND = ("backend", ("tests/unit/backend",))
+_SCRIPTS = ("developer-scripts", ("tests/unit/scripts",))
+UNIT_DOMAIN_SHARDS = (
+    _BACKEND,
     ("llm", ("tests/unit/llm",)),
-    ("developer-scripts", ("tests/unit/scripts",)),
+    _SCRIPTS,
     ("ui", ("tests/unit/ui",)),
 )
-UI_UNIT_ROOT_TESTS = tuple(
-    path.as_posix() for path in sorted(Path("tests/unit/ui").glob("test_*.py"))
+LLM_UNIT_SHARDS = (
+    ("root-contracts", _test_files("tests/unit/llm")),
+    *_domains("tests/unit/llm", "agent", "core", "rag", "tools"),
 )
-UI_UNIT_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("root-contracts", UI_UNIT_ROOT_TESTS),
-    ("chat", ("tests/unit/ui/chat",)),
-    ("components", ("tests/unit/ui/components",)),
-    ("core", ("tests/unit/ui/core",)),
-    ("dataset", ("tests/unit/ui/dataset",)),
-    ("dialogs", ("tests/unit/ui/dialogs",)),
-    ("preprocess", ("tests/unit/ui/preprocess",)),
-    ("styles", ("tests/unit/ui/styles",)),
-    ("training", ("tests/unit/ui/training",)),
-    ("visualization", ("tests/unit/ui/visualization",)),
+UI_UNIT_SHARDS = (
+    ("root-contracts", _test_files("tests/unit/ui")),
+    *_domains(
+        "tests/unit/ui",
+        "chat",
+        "components",
+        "core",
+        "dataset",
+        "dialogs",
+        "preprocess",
+        "styles",
+        "training",
+        "visualization",
+    ),
 )
-UNIT_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    UNIT_DOMAIN_SHARDS[0],
-    *((f"llm-{label}", paths) for label, paths in LLM_UNIT_SHARDS),
-    UNIT_DOMAIN_SHARDS[2],
+_LLM = tuple((f"llm-{label}", paths) for label, paths in LLM_UNIT_SHARDS)
+UNIT_SHARDS = (
+    _BACKEND,
+    *_LLM,
+    _SCRIPTS,
     *((f"ui-{label}", paths) for label, paths in UI_UNIT_SHARDS),
 )
-INTEGRATION_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+_ASSISTANT_RUNTIME = ("assistant-runtime", ("tests/integration/assistant_runtime",))
+_INTEGRATION_SHARED = _domains(
+    "tests/integration", "backend", "debug", "io", "llm", "pipeline"
+)
+_INTEGRATION_UI = ("ui", ("tests/integration/ui",))
+INTEGRATION_SHARDS = (
     ("agent", ("tests/integration/agent",)),
-    ("assistant-runtime", ("tests/integration/assistant_runtime",)),
-    ("backend", ("tests/integration/backend",)),
-    ("debug", ("tests/integration/debug",)),
-    ("io", ("tests/integration/io",)),
-    ("llm", ("tests/integration/llm",)),
-    ("pipeline", ("tests/integration/pipeline",)),
-    ("ui", ("tests/integration/ui",)),
+    _ASSISTANT_RUNTIME,
+    *_INTEGRATION_SHARED,
+    _INTEGRATION_UI,
 )
-REGRESSION_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("regression", ("tests/regression",)),
-)
-_PLATFORM_COMMON_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+REGRESSION_SHARDS = (("regression", ("tests/regression",)),)
+_PLATFORM_COMMON_SHARDS: tuple[_Shard, ...] = (
     (
         "portability-contracts",
         (
@@ -212,9 +220,7 @@ _PLATFORM_COMMON_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-def platform_ci_groups(
-    *, windows: bool
-) -> dict[str, tuple[tuple[str, tuple[str, ...]], ...]]:
+def platform_ci_groups(*, windows: bool) -> dict[str, tuple[_Shard, ...]]:
     """Return the producer's declared shard selector sets for the target runner."""
     shards = tuple(
         (name, (*paths, WINDOWS_ONLY_TEST))
@@ -231,40 +237,27 @@ def platform_ci_groups(
 PLATFORM_CI_GROUPS = tuple(platform_ci_groups(windows=sys.platform == "win32").items())
 PLATFORM_SHARDS = tuple(shard for _, shards in PLATFORM_CI_GROUPS for shard in shards)
 PLATFORM_CI_COMMANDS = tuple(command for command, _shards in PLATFORM_CI_GROUPS)
-LINUX_CI_GROUPS: tuple[tuple[str, tuple[tuple[str, tuple[str, ...]], ...]], ...] = (
-    ("linux-unit-backend", (("backend", ("tests/unit/backend",)),)),
-    ("linux-unit-llm-agent", (("llm-agent", ("tests/unit/llm/agent",)),)),
-    (
-        "linux-unit-scripts",
-        (("developer-scripts", ("tests/unit/scripts",)),),
-    ),
+LINUX_CI_GROUPS: tuple[tuple[str, tuple[_Shard, ...]], ...] = (
+    ("linux-unit-backend", (_BACKEND,)),
+    ("linux-unit-llm-agent", tuple(shard for shard in _LLM if shard[0] == "llm-agent")),
+    ("linux-unit-scripts", (_SCRIPTS,)),
     ("linux-unit-ui", UI_UNIT_SHARDS),
     (
         "linux-unit-rest",
-        (
-            ("llm-root-contracts", LLM_UNIT_ROOT_TESTS),
-            ("llm-core", ("tests/unit/llm/core",)),
-            ("llm-rag", ("tests/unit/llm/rag",)),
-            ("llm-tools", ("tests/unit/llm/tools",)),
-            ("root-contracts", UNIT_ROOT_TESTS),
-        ),
+        (*(shard for shard in _LLM if shard[0] != "llm-agent"), _UNIT_ROOT),
     ),
     (
         "linux-integration-agent-timing",
         (("agent-wall-clock", INTEGRATION_AGENT_TIMING_TESTS),),
     ),
-    ("linux-integration-ui", (("ui", ("tests/integration/ui",)),)),
+    ("linux-integration-ui", (_INTEGRATION_UI,)),
     (
         "linux-integration-rest",
         (
-            ("assistant-runtime", ("tests/integration/assistant_runtime",)),
+            _ASSISTANT_RUNTIME,
             ("agent-contracts", INTEGRATION_AGENT_COVERED_TESTS),
-            ("backend", ("tests/integration/backend",)),
-            ("debug", ("tests/integration/debug",)),
-            ("io", ("tests/integration/io",)),
-            ("llm", ("tests/integration/llm",)),
-            ("pipeline", ("tests/integration/pipeline",)),
-            ("root-contracts", INTEGRATION_ROOT_TESTS),
+            *_INTEGRATION_SHARED,
+            _INTEGRATION_ROOT,
             *REGRESSION_SHARDS,
         ),
     ),
@@ -431,10 +424,10 @@ def run_pytest_attested(args: Sequence[str]) -> AttestedPytestRun:
 _SUITES = {
     "ui": ("UI unit", UI_UNIT_SHARDS),
     "llm": ("LLM unit", LLM_UNIT_SHARDS),
-    "unit": ("Unit", (*UNIT_SHARDS, ("root-contracts", UNIT_ROOT_TESTS))),
+    "unit": ("Unit", (*UNIT_SHARDS, _UNIT_ROOT)),
     "integration": (
         "Integration",
-        (*INTEGRATION_SHARDS, ("root-contracts", INTEGRATION_ROOT_TESTS)),
+        (*INTEGRATION_SHARDS, _INTEGRATION_ROOT),
     ),
     "regression": ("Regression", REGRESSION_SHARDS),
     "platform": ("Platform", PLATFORM_SHARDS),
@@ -458,7 +451,7 @@ _SINGLE_PROCESS = {
 
 def _group_outcome_failure(
     attestation: dict[str, Any],
-    shards: Sequence[tuple[str, tuple[str, ...]]],
+    shards: Sequence[_Shard],
     *,
     windows: bool,
 ) -> str | None:
@@ -468,14 +461,13 @@ def _group_outcome_failure(
     selectors: list[str] = []
     for _, paths in shards:
         for path in paths:
-            target = Path(path)
-            files = sorted(target.rglob("test_*.py")) if target.is_dir() else [target]
+            files = (
+                _test_files(path, "**/test_*.py") if (ROOT / path).is_dir() else (path,)
+            )
             if not files:
                 return f"Declared test directory contains no test files: {path}"
             selectors.extend(
-                file.as_posix()
-                for file in files
-                if windows or file.as_posix() != WINDOWS_ONLY_TEST
+                file for file in files if windows or file != WINDOWS_ONLY_TEST
             )
     return required_outcome_failure(
         attestation, selectors, allow_skipped=True, require_exact_scope=True
@@ -640,7 +632,7 @@ def verify_coverage_summary(coverage_json: Path) -> int:
 def _assert_all_test_domains_declared(
     *,
     root: Path,
-    shards: Sequence[tuple[str, tuple[str, ...]]],
+    shards: Sequence[_Shard],
 ) -> None:
     """Fail closed when a test-domain directory is missing from the runner."""
     declared = {
@@ -650,8 +642,8 @@ def _assert_all_test_domains_declared(
         if Path(path).parent == root
     }
     discovered = {
-        path
-        for path in root.iterdir()
+        path.relative_to(ROOT)
+        for path in (ROOT / root).iterdir()
         if path.is_dir() and any(path.rglob("test_*.py"))
     }
     if declared == discovered:
@@ -723,7 +715,7 @@ def _verify_local_coverage_summary() -> int:
 def _run_shards(
     *,
     gate_name: str,
-    shards: Sequence[tuple[str, tuple[str, ...]]],
+    shards: Sequence[_Shard],
     attestation_sink: list[dict[str, Any]] | None = None,
 ) -> None:
     """Run all declared test paths without sharing native-library state."""

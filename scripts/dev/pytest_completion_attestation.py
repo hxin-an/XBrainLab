@@ -180,19 +180,24 @@ def required_outcome_failure(
     outcomes = attestation.get("outcomes", {})
     if not isinstance(outcomes, Mapping):
         return "Pytest completion attestation outcomes are malformed."
+    # The full Linux suite declares files. Only named tests or classes need
+    # finer matching within a file, including their parametrized cases.
+    by_file: dict[str, dict[str, str]] = {}
+    for nodeid, outcome in outcomes.items():
+        name = str(nodeid)
+        by_file.setdefault(name.partition("::")[0], {})[name] = str(outcome)
     matched: set[str] = set()
     allowed = {"passed", "skipped"} if allow_skipped else {"passed"}
     for selector in selectors:
-        prefixes = (
-            (f"{selector}::", f"{selector}[")
-            if "::" in selector
-            else (f"{selector}::",)
-        )
-        matches = {
-            str(nodeid): str(outcome)
-            for nodeid, outcome in outcomes.items()
-            if str(nodeid) == selector or str(nodeid).startswith(prefixes)
-        }
+        file, separator, _ = selector.partition("::")
+        matches = by_file.get(file, {})
+        if separator:
+            prefixes = (f"{selector}::", f"{selector}[")
+            matches = {
+                nodeid: outcome
+                for nodeid, outcome in matches.items()
+                if nodeid == selector or nodeid.startswith(prefixes)
+            }
         if not matches:
             return f"Required pytest selector {selector!r} has no terminal evidence."
         matched.update(matches)

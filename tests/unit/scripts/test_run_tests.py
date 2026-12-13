@@ -123,21 +123,30 @@ def test_ci_entrypoints_resolve_checkout_without_an_editable_install(script):
     assert completed.returncode == 0, completed.stderr
 
 
-def test_aggregate_ci_verifiers_have_stdlib_import_closure() -> None:
+def test_ci_suites_resolve_from_checkout_with_only_stdlib(tmp_path) -> None:
+    foreign = tmp_path / "tests/unit"
+    foreign.mkdir(parents=True)
+    (foreign / "test_unrelated.py").touch()
     completed = subprocess.run(  # noqa: S603 - fixed interpreter/import probe, no shell
         [
             sys.executable,
+            "-I",
             "-S",
             "-c",
-            ("import scripts.dev.run_tests; import scripts.dev.ci_source_provenance"),
+            "import json, sys; sys.path.insert(0, sys.argv[1]); "
+            "from scripts.dev import ci_source_provenance, run_tests; "
+            "print(json.dumps(run_tests._SUITES))",
+            str(run_tests.ROOT),
         ],
-        cwd=Path(run_tests.__file__).resolve().parents[2],
+        cwd=tmp_path,
         capture_output=True,
         text=True,
+        timeout=15,
         check=False,
     )
 
     assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == json.loads(json.dumps(run_tests._SUITES))
 
 
 def test_poe_coverage_task_uses_the_verified_aggregate_runner() -> None:
@@ -652,10 +661,14 @@ def test_linux_group_rejects_incomplete_or_nonpassing_evidence_even_with_exit_ze
     assert json.loads(result.read_text(encoding="utf-8"))["exit_code"] == 1
 
 
-def test_linux_ci_evidence_verifier_aggregates_every_required_group(tmp_path) -> None:
+def test_linux_ci_evidence_verifier_aggregates_every_required_group(
+    tmp_path, monkeypatch
+) -> None:
     result_path = tmp_path / "all-regression.json"
     _write_linux_ci_evidence(tmp_path, damage="skipped")
-    assert run_tests.verify_linux_ci_evidence(tmp_path, result_path) == 0
+    with monkeypatch.context() as caller:
+        caller.chdir(tmp_path)
+        assert run_tests.verify_linux_ci_evidence(tmp_path, result_path) == 0
     payload = json.loads(result_path.read_text(encoding="utf-8"))
     assert payload["runner"] == SHARDED_PYTEST_RUNNER_ID
     assert payload["command_args"] == ["all"]
