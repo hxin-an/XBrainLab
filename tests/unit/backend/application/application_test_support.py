@@ -133,6 +133,39 @@ def _prepare_saved_training_split(service: ApplicationService) -> dict[str, Any]
     return prepared
 
 
+class _SlowCancellationPlan(TrainingPlanHolder):
+    """Keep the worker alive after interruption until the test releases cleanup."""
+
+    def __init__(self) -> None:
+        self.started = Event()
+        self.release = Event()
+        self.interrupt_requested = Event()
+        self.error: str | None = None
+        self.tracker = None
+
+    def bind_state_tracker(self, tracker) -> None:
+        self.tracker = tracker
+
+    def get_name(self) -> str:
+        return "Slow cancellation plan"
+
+    def get_plans(self) -> list[Any]:
+        return []
+
+    def get_training_status(self) -> str:
+        return "Pending"
+
+    def train(self) -> None:
+        self.started.set()
+        assert self.release.wait(timeout=THREAD_WATCHDOG_SECONDS)
+
+    def set_interrupt(self) -> None:
+        self.interrupt_requested.set()
+
+    def clear_interrupt(self) -> None:
+        self.interrupt_requested.clear()
+
+
 class _RecoveryBlockingPlan(TrainingPlanHolder):
     """Minimal real Trainer plan that exits only after StopTraining interrupts it."""
 

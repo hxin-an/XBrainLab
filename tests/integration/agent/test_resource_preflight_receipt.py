@@ -96,6 +96,7 @@ class _TrainingProbe:
         self,
         *,
         expected_trainer_identity: str | None = None,
+        expected_run: TrainingRunIdentity | None = None,
         timeout: float | None = None,
     ) -> bool:
         del timeout
@@ -103,6 +104,7 @@ class _TrainingProbe:
         return bool(
             self._terminal_outcome.is_terminal
             and run is not None
+            and (expected_run is None or expected_run == run)
             and (
                 expected_trainer_identity is None
                 or run.trainer_id == expected_trainer_identity

@@ -1389,7 +1389,7 @@ class ApplicationService(Observable):
             ):
                 snapshot = self.training_operation_monitor.start_training(
                     operation_id,
-                    str(result.diagnostics["training_trainer_identity"]),
+                    result.state.training.terminal_outcome.run,
                     result.diagnostics.get("training_handoff_generation"),
                 )
             elif (
@@ -2583,7 +2583,7 @@ class ApplicationService(Observable):
         self, identity: str, before: ApplicationStateSnapshot
     ) -> CommandResult:
         message, diagnostics = self.training_commands.complete_synchronous_training(
-            identity
+            identity, expected_run=before.training.terminal_outcome.run
         )
         return self._result_after_mutation(
             name=CommandName.TRAIN,

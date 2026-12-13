@@ -23,6 +23,11 @@ from XBrainLab.backend.application.synchronous_training_lifecycle import (
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.study import Study
+from XBrainLab.backend.training.state import (
+    TrainingOutcomeState,
+    TrainingRunIdentity,
+    TrainingTerminalOutcome,
+)
 
 
 class _TrackingLock:
@@ -51,11 +56,13 @@ class _TrainingRuntime:
         self,
         *,
         expected_trainer_identity: str,
+        expected_run: TrainingRunIdentity | None = None,
         timeout: float | None = None,
     ) -> bool:
         assert timeout is not None and timeout > 0
         assert self.lock.held is False
         self.calls += 1
+        assert expected_run == TrainingRunIdentity("trainer-A", 1)
         self.expected_identities.append(expected_trainer_identity)
         self.timeouts.append(timeout)
         return self.worker_complete
@@ -93,10 +100,16 @@ def _started_result(
     *,
     handoff_generation: object = 17,
 ) -> CommandResult:
+    state = ApplicationStateSnapshot.empty()
+    running = TrainingTerminalOutcome(
+        TrainingOutcomeState.RUNNING, TrainingRunIdentity("trainer-A", 1)
+    )
     return CommandResult.success_result(
         command_name=CommandName.TRAIN.value,
         message="Training started.",
-        state=ApplicationStateSnapshot.empty(),
+        state=replace(
+            state, training=replace(state.training, terminal_outcome=running)
+        ),
         changed_state=ChangedState(datasets_changed=True),
         diagnostics={
             "append": False,
@@ -130,6 +143,19 @@ def _coordinator(
     )
 
 
+def test_same_trainer_restart_cannot_complete_an_older_command(monkeypatch):
+    service = ApplicationService(Study())
+    newer = TrainingTerminalOutcome(
+        TrainingOutcomeState.COMPLETED, TrainingRunIdentity("trainer-A", 2)
+    )
+    monkeypatch.setattr(service.training_runtime, "terminal_outcome", lambda: newer)
+    try:
+        with pytest.raises(ApplicationError, match="runtime changed"):
+            service._complete_synchronous_training("trainer-A", _started_result().state)
+    finally:
+        service.close()
+
+
 @pytest.mark.parametrize("reliable", [True, False])
 def test_completion_waits_for_exact_terminal_then_verifies_and_merges_result(
     monkeypatch, reliable
@@ -152,11 +178,12 @@ def test_completion_waits_for_exact_terminal_then_verifies_and_merges_result(
     service._last_error = ErrorSnapshot(message="previous failure")
     call_order: list[str] = []
 
-    def complete_training(expected_trainer_identity: str) -> tuple[str, dict[str, Any]]:
+    def terminal_outcome() -> TrainingTerminalOutcome:
         assert lock.held is True
-        assert expected_trainer_identity == "trainer-A"
         call_order.append("verify_terminal_outcome")
-        return "Training completed.", {"terminal_outcome": "completed"}
+        return TrainingTerminalOutcome(
+            TrainingOutcomeState.COMPLETED, TrainingRunIdentity("trainer-A", 1)
+        )
 
     def get_state() -> ApplicationStateSnapshot:
         assert lock.held is True
@@ -164,9 +191,7 @@ def test_completion_waits_for_exact_terminal_then_verifies_and_merges_result(
         call_order.append("verify_state")
         return after
 
-    monkeypatch.setattr(
-        service.training_commands, "complete_synchronous_training", complete_training
-    )
+    monkeypatch.setattr(service.training_runtime, "terminal_outcome", terminal_outcome)
     monkeypatch.setattr(service, "get_state", get_state)
     coordinator = _coordinator(
         runtime=runtime,
@@ -214,6 +239,7 @@ def test_completion_waits_for_exact_terminal_then_verifies_and_merges_result(
         "training_handoff_generation": 17,
         "training_trainer_identity": "trainer-A",
         "terminal_outcome": "completed",
+        "training_run": {"trainer_id": "trainer-A", "run_id": 1},
     }
 
 
@@ -256,7 +282,7 @@ def test_completion_resolution_failures_use_normal_handler_failure_mapping(
         published=terminal_published,
         lock=lock,
     )
-    state = ApplicationStateSnapshot.empty()
+    state = _started_result().state
     captured_errors: list[Exception] = []
 
     def handler_failure(

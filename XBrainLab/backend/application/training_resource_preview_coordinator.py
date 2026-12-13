@@ -312,8 +312,6 @@ class TrainingResourcePreviewCoordinator:
                 job = self._pending
                 self._pending = None
                 self._active = job
-            if job is None:
-                continue
             self._run_active_job(job)
 
     def _run_active_job(self, job: _PreviewJob) -> None:

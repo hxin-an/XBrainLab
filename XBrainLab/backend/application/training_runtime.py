@@ -127,6 +127,7 @@ class TrainingCommandRuntimePort(Protocol):
         self,
         *,
         expected_trainer_identity: str | None = None,
+        expected_run: TrainingRunIdentity | None = None,
         timeout: float | None = None,
     ) -> bool: ...
 
@@ -291,6 +292,7 @@ class StudyTrainingRuntime:
         self,
         *,
         expected_trainer_identity: str | None = None,
+        expected_run: TrainingRunIdentity | None = None,
         timeout: float | None = None,
     ) -> bool:
         """Wait for one admitted run without retaining mutable trainer access."""
@@ -298,6 +300,7 @@ class StudyTrainingRuntime:
             self._manager.wait_for_training_completion(
                 timeout=timeout,
                 expected_trainer_identity=expected_trainer_identity,
+                expected_run=expected_run,
             )
         )
 

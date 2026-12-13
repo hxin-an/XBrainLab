@@ -382,6 +382,14 @@ Study.train(interact=False/True)
 - training plan queue
 - progress text
 
+應用層共用 `editable_training_fields` 建立設定讀值與提交內容。裝置選擇保留使用者要求，
+實際執行裝置及資源檢查另由後端決定。模型身分由 `ModelHolder.from_spec` 從目錄項目建立。
+`Trainer` 在啟動工作前鎖定本次 run 的身分與計畫範圍，停止與等待均須對應原工作。
+
+`TrainRecord.load` 在同一個已驗證的目錄中先讀完統計與各分割的評估檔，
+再一起更新記憶體。保留舊版僅有評估檔的讀取能力。磁碟上的多個檔案仍依序寫入，
+中斷寫入後無法僅靠格式與分割名稱辨識所有跨版本混用。
+
 Training Setting 的 epochs、batch size、learning rate、optimizer 與 evaluation strategy 目前可由
 backend deterministic recommendation contract 提供起始值。它依目前 epoch shape、split preview /
 materialized summary 與所選 model family 產生保守 starting point。每個欄位都有

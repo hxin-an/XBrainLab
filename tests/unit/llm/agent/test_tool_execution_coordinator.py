@@ -2,11 +2,13 @@
 
 from collections.abc import Callable
 from dataclasses import replace
-from threading import Event
 from unittest.mock import MagicMock
 
 import pytest
 
+from tests.unit.backend.application.application_test_support import (
+    _SlowCancellationPlan,
+)
 from XBrainLab.backend.application import StopTrainingCommand, get_application_service
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import TrainingOutcomeState
@@ -208,24 +210,17 @@ def test_execution_exception_completes_one_command_and_recovers_current_state(
     assert turn.tool_success_count == 0
 
 
-def test_stop_execution_carries_reviewed_run_and_rejects_replacement(monkeypatch):
+def test_stop_execution_carries_reviewed_run_and_rejects_replacement():
     study = Study()
     service = get_application_service(study)
     old = Trainer([])
     old.run(interact=False)
     reviewed = old.get_terminal_outcome().run
-    current = Trainer([])
+    plan = _SlowCancellationPlan()
+    current = Trainer([plan])
     study.training_manager.trainer = current
-    started = Event()
-    finish = Event()
-
-    def job():
-        started.set()
-        assert finish.wait(timeout=5)
-
-    monkeypatch.setattr(current, "job", job)
     current.run(interact=True)
-    assert started.wait(timeout=2)
+    assert plan.started.wait(timeout=2)
     context = replace(
         _enabled_context("stop_training"),
         state={
@@ -263,7 +258,7 @@ def test_stop_execution_carries_reviewed_run_and_rejects_replacement(monkeypatch
         assert not current.interrupt
     finally:
         current.stop()
-        finish.set()
+        plan.release.set()
         assert current.wait_for_completion(timeout=3)
         service.close()
 
@@ -273,12 +268,9 @@ def test_bound_stop_result_never_attributes_replacement_outcome_to_reviewed_run(
 ):
     study = Study()
     service = get_application_service(study)
-    old = Trainer([])
-    replacement = Trainer([])
-    release_old = Event()
-    release_new = Event()
-    monkeypatch.setattr(old, "job", lambda: release_old.wait(timeout=5))
-    monkeypatch.setattr(replacement, "job", lambda: release_new.wait(timeout=5))
+    first, second = _SlowCancellationPlan(), _SlowCancellationPlan()
+    old, replacement = Trainer([first]), Trainer([second])
+    release_old, release_new = first.release, second.release
     study.training_manager.trainer = old
     old.run(interact=True)
     reviewed = old.get_terminal_outcome().run

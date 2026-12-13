@@ -7,6 +7,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from tests.unit.backend.application.application_test_support import (
+    _SlowCancellationPlan,
+)
 from XBrainLab.backend.exceptions import (
     StaleSaliencyUpdateError,
     StaleTrainingPipelineMutationError,
@@ -70,7 +73,9 @@ class _StablePipelineTrainer:
     def is_running(self) -> bool:
         return False
 
-    def wait_for_completion(self, timeout: float | None = None) -> bool:
+    def wait_for_completion(
+        self, timeout: float | None = None, *, expected_run=None
+    ) -> bool:
         self.wait_calls.append(timeout)
         return True
 
@@ -366,7 +371,9 @@ class TestTrainingCompletionIdentity:
         release_wait = Event()
 
         class _BlockingTrainer(_StablePipelineTrainer):
-            def wait_for_completion(self, timeout: float | None = None) -> bool:
+            def wait_for_completion(
+                self, timeout: float | None = None, *, expected_run=None
+            ) -> bool:
                 self.wait_calls.append(timeout)
                 wait_started.set()
                 return release_wait.wait(timeout=1.0)
@@ -695,64 +702,31 @@ class TestTrain:
             tm.train()
 
     def test_synchronous_training_does_not_block_stop_admission(self) -> None:
-        run_started = Event()
-        release_run = Event()
-        stop_called = Event()
-
-        class _BlockingTrainer:
-            def run(self, *, interact: bool) -> None:
-                run_started.set()
-                if not interact:
-                    assert release_run.wait(timeout=2.0)
-
-            def wait_for_completion(self, *, timeout: float | None = None) -> bool:
-                return release_run.wait(timeout=timeout)
-
-            def stop(self, *, wait_timeout: float | None = None) -> bool:
-                del wait_timeout
-                stop_called.set()
-                release_run.set()
-                return True
-
+        plan = _SlowCancellationPlan()
         manager = TrainingManager()
-        manager.trainer = cast(Any, _BlockingTrainer())
-        errors: list[BaseException] = []
-        stop_results: list[bool] = []
-
-        def train() -> None:
-            try:
-                manager.train(interact=False)
-            except BaseException as exc:
-                errors.append(exc)
+        manager.trainer = trainer = Trainer([plan])
+        results: list[bool] = []
 
         def stop() -> None:
-            try:
-                stop_results.append(manager.stop_training(wait_timeout=0.25))
-            except BaseException as exc:
-                errors.append(exc)
+            results.append(manager.stop_training(wait_timeout=2))
 
-        training = Thread(
-            target=train,
-            daemon=True,
-        )
-        stopping = Thread(
-            target=stop,
-            daemon=True,
-        )
-
+        training = Thread(target=manager.train, daemon=True)
+        stopping = Thread(target=stop, daemon=True)
         training.start()
-        assert run_started.wait(timeout=1.0)
-        stopping.start()
-        stop_admitted_while_run_active = stop_called.wait(timeout=0.25)
-        release_run.set()
-        training.join(timeout=1.0)
-        stopping.join(timeout=1.0)
+        try:
+            assert plan.started.wait(timeout=2)
+            stopping.start()
+            assert plan.interrupt_requested.wait(timeout=2)
+            assert training.is_alive()
+        finally:
+            plan.release.set()
+            training.join(timeout=2)
+            if stopping.ident is not None:
+                stopping.join(timeout=2)
 
-        assert stop_admitted_while_run_active
-        assert not training.is_alive()
-        assert not stopping.is_alive()
-        assert errors == []
-        assert stop_results == [True]
+        assert not training.is_alive() and not stopping.is_alive()
+        assert results == [True]
+        assert trainer.get_terminal_outcome().state is TrainingOutcomeState.CANCELLED
 
     def test_stop_during_training_admission_is_honored_after_saliency_cleanup(
         self,
@@ -797,14 +771,8 @@ class TestTrain:
             except BaseException as exc:
                 errors.append(exc)
 
-        training = Thread(
-            target=train,
-            daemon=True,
-        )
-        stopping = Thread(
-            target=stop,
-            daemon=True,
-        )
+        training = Thread(target=train, daemon=True)
+        stopping = Thread(target=stop, daemon=True)
 
         training.start()
         assert cancellation_started.wait(timeout=1.0)
@@ -969,10 +937,7 @@ class TestSaliencyParams:
         )
 
         with manager._training_pipeline_lock, manager._saliency_job_lock:
-            lease = manager._begin_training_operation_locked(
-                kind="cleanup",
-                trainer=trainer,
-            )
+            lease = manager._begin_training_operation_locked()
             admitted = manager._admit_post_training_saliency_request_locked(
                 target=target,
                 trainer=trainer,
@@ -1092,19 +1057,18 @@ class TestCleanTrainer:
 def test_run_bound_stop_releases_manager_lock_before_waiting(monkeypatch):
     manager = TrainingManager()
     assert not manager.has_trainer() and not manager.is_training()
-    trainer = Trainer([])
+
+    class LockingPlan(_SlowCancellationPlan):
+        def train(self):
+            super().train()
+            with manager._training_pipeline_lock:
+                pass
+
+    plan = LockingPlan()
+    trainer = Trainer([plan])
     manager.trainer = trainer
     assert manager.has_trainer() and not manager.is_training()
-    started = Event()
-    finish = Event()
-
-    def job():
-        started.set()
-        assert finish.wait(timeout=5)
-        with manager._training_pipeline_lock:
-            pass
-
-    monkeypatch.setattr(trainer, "job", job)
+    started, finish = plan.started, plan.release
     manager.train(interact=True)
     assert started.wait(timeout=2)
     assert manager.is_training()
@@ -1130,25 +1094,23 @@ def test_run_bound_stop_releases_manager_lock_before_waiting(monkeypatch):
 
 
 @pytest.mark.parametrize("replace_trainer", [False, True])
-def test_run_bound_stop_rejects_restart_or_replacement(monkeypatch, replace_trainer):
+def test_run_bound_stop_rejects_restart_or_replacement(replace_trainer):
     manager = TrainingManager()
     old = Trainer([])
     old.run(interact=False)
     reviewed = old.get_terminal_outcome().run
     current = Trainer([]) if replace_trainer else old
     manager.trainer = current
-    started = Event()
-    finish = Event()
-
-    def job():
-        started.set()
-        assert finish.wait(timeout=5)
-
-    monkeypatch.setattr(current, "job", job)
+    plan = _SlowCancellationPlan()
+    current.add_training_plan_holders([plan])
+    started, finish = plan.started, plan.release
     current.run(interact=True)
     try:
         assert started.wait(timeout=2)
         before = current.get_terminal_outcome()
+        assert not manager.wait_for_training_completion(
+            expected_run=reviewed, timeout=0
+        )
         assert manager.stop_training_if_present(expected_run=reviewed) is None
         assert current.get_terminal_outcome() == before
         assert not current.interrupt

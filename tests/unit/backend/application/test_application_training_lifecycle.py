@@ -14,6 +14,7 @@ from tests.unit.backend.application.application_test_support import (
     _prepare_saved_training_split,
     _publish_mock_training_identity,
     _RecoveryBlockingPlan,
+    _SlowCancellationPlan,
     _valid_model_holder,
     _valid_training_option,
 )
@@ -33,42 +34,10 @@ from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import (
     TrainingLifecycleEvent,
     TrainingOutcomeState,
+    TrainingRunIdentity,
 )
 from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import TrainingPlanHolder
-
-
-class _SlowCancellationPlan(TrainingPlanHolder):
-    """Keep the worker alive after interruption until the test releases cleanup."""
-
-    def __init__(self) -> None:
-        self.started = Event()
-        self.release = Event()
-        self.interrupt_requested = Event()
-        self.error: str | None = None
-        self.tracker = None
-
-    def bind_state_tracker(self, tracker) -> None:
-        self.tracker = tracker
-
-    def get_name(self) -> str:
-        return "Slow cancellation plan"
-
-    def get_plans(self) -> list[Any]:
-        return []
-
-    def get_training_status(self) -> str:
-        return "Pending"
-
-    def train(self) -> None:
-        self.started.set()
-        assert self.release.wait(timeout=THREAD_WATCHDOG_SECONDS)
-
-    def set_interrupt(self) -> None:
-        self.interrupt_requested.set()
-
-    def clear_interrupt(self) -> None:
-        self.interrupt_requested.clear()
 
 
 def _use_trainer_for_plan_generation(
@@ -741,6 +710,7 @@ def test_close_stops_worker_blocking_synchronous_training_completion() -> None:
     def wait_for_worker(
         *,
         expected_trainer_identity: str | None = None,
+        expected_run: TrainingRunIdentity | None = None,
         timeout: float | None = None,
     ) -> bool:
         assert expected_trainer_identity == "trainer-close-test"
@@ -887,12 +857,14 @@ def test_close_waits_for_synchronous_completion_publication_to_quiesce(
     def delayed_completion_wait(
         *,
         expected_trainer_identity: str | None = None,
+        expected_run: TrainingRunIdentity | None = None,
         timeout: float | None = None,
     ) -> bool:
         completion_wait_entered.set()
         assert release_completion_wait.wait(timeout=THREAD_WATCHDOG_SECONDS)
         return original_wait(
             expected_trainer_identity=expected_trainer_identity,
+            expected_run=expected_run,
             timeout=timeout,
         )
 

@@ -27,6 +27,7 @@ from XBrainLab.backend.training.option import (
 )
 from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
+    TrainingRunIdentity,
     TrainingTerminalOutcome,
 )
 from XBrainLab.backend.training.utils import (
@@ -351,7 +352,7 @@ class TrainingCommandService:
                 "Training controller returned an invalid terminal handoff generation."
             )
         trainer_identity = self._require_training_identity(
-            self._training_terminal_outcome()
+            self.training_runtime.terminal_outcome()
         )
         completion_diagnostics: dict[str, Any] = {}
         if not command.interactive:
@@ -458,28 +459,35 @@ class TrainingCommandService:
     def complete_synchronous_training(
         self,
         expected_trainer_identity: str,
+        *,
+        expected_run: TrainingRunIdentity | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        """Verify one deferred synchronous run after its worker has exited."""
-        self._raise_for_synchronous_training_failure(expected_trainer_identity)
-        outcome = self._training_terminal_outcome(expected_trainer_identity)
-        return (
-            "Training completed.",
-            {
-                "terminal_outcome": outcome.state.value,
-                "training_run": (
-                    outcome.run.to_dict() if outcome.run is not None else None
-                ),
-            },
-        )
-
-    def _raise_for_synchronous_training_failure(
-        self,
-        expected_trainer_identity: str,
-    ) -> None:
-        """Require typed completion before publishing synchronous success."""
-        outcome = self._training_terminal_outcome(expected_trainer_identity)
-        if outcome.state is TrainingOutcomeState.COMPLETED:
-            return
+        """Verify and report the same typed outcome after worker exit."""
+        outcome = self.training_runtime.terminal_outcome()
+        run = outcome.run
+        if (
+            run is None
+            or run.trainer_id != expected_trainer_identity
+            or (expected_run is not None and run != expected_run)
+        ):
+            raise ApplicationError(
+                message="Training runtime changed before completion could be verified.",
+                error_type=ErrorType.TRAINING,
+                recoverable=True,
+                diagnostics={
+                    "training_failed": True,
+                    "training_trainer_identity": expected_trainer_identity,
+                    "observed_training_trainer_identity": (
+                        run.trainer_id if run is not None else None
+                    ),
+                },
+            )
+        diagnostics = {
+            "terminal_outcome": outcome.state.value,
+            "training_run": run.to_dict(),
+        }
+        if outcome.successful:
+            return "Training completed.", diagnostics
         if outcome.state is TrainingOutcomeState.FAILED:
             failure = outcome.detail or "Training failed."
         elif outcome.state is TrainingOutcomeState.CANCELLED:
@@ -497,37 +505,9 @@ class TrainingCommandService:
             diagnostics={
                 "training_failed": True,
                 "cuda_oom": "out of memory" in failure.lower(),
-                "terminal_outcome": outcome.state.value,
-                "training_run": (
-                    outcome.run.to_dict() if outcome.run is not None else None
-                ),
+                **diagnostics,
             },
         )
-
-    def _training_terminal_outcome(
-        self,
-        expected_trainer_identity: str | None = None,
-    ) -> TrainingTerminalOutcome:
-        outcome = self.training_runtime.terminal_outcome()
-        if expected_trainer_identity is None:
-            return outcome
-        run = outcome.run
-        if run is None or run.trainer_id != expected_trainer_identity:
-            raise ApplicationError(
-                message=(
-                    "Training runtime changed before completion could be verified."
-                ),
-                error_type=ErrorType.TRAINING,
-                recoverable=True,
-                diagnostics={
-                    "training_failed": True,
-                    "training_trainer_identity": expected_trainer_identity,
-                    "observed_training_trainer_identity": (
-                        run.trainer_id if run is not None else None
-                    ),
-                },
-            )
-        return outcome
 
     @staticmethod
     def _require_training_identity(outcome: TrainingTerminalOutcome) -> str:
@@ -641,17 +621,8 @@ class TrainingCommandService:
     ) -> ModelHolder:
         """Build a detached holder through the same catalog used by configure."""
         model_spec = get_model_spec(model_name, signal_context=signal_context)
-        if not model_spec.available:
-            reason = model_spec.unavailable_reason or "Model is unavailable."
-            raise ValueError(f"{model_spec.display_name} cannot be selected. {reason}")
-        return ModelHolder(
-            model_spec.factory,
-            dict(model_params),
-            pretrained_weight_path,
-            model_id=model_spec.model_id,
-            display_name=model_spec.display_name,
-            provider=model_spec.provider,
-            source_revision=model_spec.source_revision,
+        return ModelHolder.from_spec(
+            model_spec, dict(model_params), pretrained_weight_path
         )
 
     def _model_signal_context(self) -> dict[str, Any] | None:

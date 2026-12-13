@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from threading import Event
-
 import pytest
 
 from tests.unit.backend.application.application_test_support import (
     _positive_epoch_data,
+    _SlowCancellationPlan,
     _valid_model_holder,
     _valid_training_option,
 )
@@ -109,21 +108,39 @@ def test_trainer_read_failure_blocks_downstream_replacement(monkeypatch):
     assert study.trainer is trainer
 
 
-def test_stopping_active_run_preserves_identity_until_worker_finishes(monkeypatch):
+def test_direct_study_wait_never_joins_a_later_run(monkeypatch):
     study = Study()
-    runtime = StudyTrainingRuntime(study)
     trainer = Trainer([])
     study.training_manager.trainer = trainer
-    started, release = Event(), Event()
+    wait = trainer.wait_for_completion
+    next_plan = _SlowCancellationPlan()
 
-    def paused_job():
-        started.set()
-        assert release.wait(timeout=5)
+    def restart_before_join(*, expected_run=None):
+        assert wait(timeout=2)
+        trainer.add_training_plan_holders([next_plan])
+        study.train(interact=True)
+        assert next_plan.started.wait(timeout=2)
+        assert wait(timeout=0, expected_run=expected_run)
+        return True
 
-    monkeypatch.setattr(trainer, "job", paused_job)
+    monkeypatch.setattr(trainer, "wait_for_completion", restart_before_join)
+    try:
+        study.train(interact=False)
+        assert trainer.is_running() and not trainer.interrupt
+    finally:
+        next_plan.release.set()
+        assert wait(timeout=2)
+
+
+def test_stopping_active_run_preserves_identity_until_worker_finishes():
+    study = Study()
+    runtime = StudyTrainingRuntime(study)
+    plan = _SlowCancellationPlan()
+    trainer = Trainer([plan])
+    study.training_manager.trainer = trainer
     trainer.run(interact=True)
     try:
-        assert started.wait(timeout=5)
+        assert plan.started.wait(timeout=5)
         outcome = runtime.terminal_outcome()
         assert outcome.state is TrainingOutcomeState.RUNNING and outcome.run is not None
         assert runtime.is_training()
@@ -136,7 +153,7 @@ def test_stopping_active_run_preserves_identity_until_worker_finishes(monkeypatc
             runtime.begin_downstream_replacement()
         assert failure.value.diagnostics["code"] == "training_pipeline_active"
     finally:
-        release.set()
+        plan.release.set()
         assert trainer.wait_for_completion(timeout=5)
 
     assert runtime.wait_for_training_completion(

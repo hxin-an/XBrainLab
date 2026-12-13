@@ -188,18 +188,16 @@ class _PostTrainingSaliencyOwnership:
 class _TrainingPipelineOperationLease:
     """Short manager-owned lease for work executed outside the lifecycle lock."""
 
-    generation: int
-    kind: str
     trainer: object | None
+    admission: _TrainingStartAdmission | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _TrainingStartAdmission:
-    """Coordinate cancellation while a run is preparing its worker admission."""
+    """Cancellation intent and the resulting run of one pending start."""
 
-    lease: _TrainingPipelineOperationLease
-    trainer: object
-    stop_requested: Event = field(default_factory=Event)
+    stop_requested: bool = False
+    run: TrainingRunIdentity | None = None
     complete: Event = field(default_factory=Event)
 
 
@@ -327,9 +325,7 @@ class TrainingManager:
         # Acquire pipeline before saliency when both are needed; never wait for a
         # worker while holding the saliency lock.
         self._training_pipeline_lock = RLock()
-        self._training_operation_sequence = 0
         self._training_operation_owner: _TrainingPipelineOperationLease | None = None
-        self._training_start_admission: _TrainingStartAdmission | None = None
         self._saliency_job_lock = RLock()
         self._saliency_request_sequence = 0
         self._saliency_cancellation_epoch = 0
@@ -488,12 +484,7 @@ class TrainingManager:
                 else self.saliency_params
             )
             append_to_existing = append and trainer is not None
-            lease = self._begin_training_operation_locked(
-                kind=(
-                    "append_training_plan" if append_to_existing else "replace_trainer"
-                ),
-                trainer=trainer,
-            )
+            lease = self._begin_training_operation_locked()
 
         try:
             from .trainer import Trainer  # noqa: PLC0415
@@ -522,11 +513,7 @@ class TrainingManager:
             try:
                 self._cancel_post_training_saliency(wait=True)
                 with self._training_pipeline_lock:
-                    if (
-                        not self._training_operation_is_current_locked(lease)
-                        or self.trainer is not trainer
-                    ):
-                        raise StaleTrainingPipelineMutationError
+                    self._require_operation_current_locked(lease)
                     trainer.add_training_plan_holders(training_plan_holders)
                 logger.info("Appended %s training plans", len(training_plan_holders))
             finally:
@@ -555,42 +542,29 @@ class TrainingManager:
             trainer = self.trainer
             if trainer is None:
                 raise ValueError("No valid trainer is generated")
-            lease = self._begin_training_operation_locked(
-                kind="start_training",
-                trainer=trainer,
-            )
-            admission = _TrainingStartAdmission(lease=lease, trainer=trainer)
-            self._training_start_admission = admission
+            admission = _TrainingStartAdmission()
+            lease = self._begin_training_operation_locked(admission)
 
-        run_admitted = False
-        stop_requested = False
         try:
             self._cancel_post_training_saliency(wait=True)
-            with self._training_pipeline_lock:
-                if (
-                    not self._training_operation_is_current_locked(lease)
-                    or self.trainer is not trainer
-                    or self._training_start_admission is not admission
-                ):
-                    raise RuntimeError("Trainer changed before training could start")
-                self._retire_post_training_saliency_status()
-                # Trainer.run publishes RUNNING before starting the worker. The
-                # manager lock is held only across this short admission.
-                trainer.run(interact=True)
-                run_admitted = True
-                stop_requested = admission.stop_requested.is_set()
-        finally:
+        except BaseException:
             with self._training_pipeline_lock:
                 self._finish_training_operation_locked(lease)
-                if self._training_start_admission is admission:
-                    self._training_start_admission = None
-            if stop_requested:
-                trainer.stop(wait_timeout=0.0)
-            admission.complete.set()
-        if not run_admitted:
-            return
+            raise
+        with self._training_pipeline_lock:
+            try:
+                if not self._training_operation_is_current_locked(lease):
+                    raise RuntimeError("Trainer changed before training could start")
+                self._retire_post_training_saliency_status()
+                trainer.run(interact=True)
+                if not interact or admission.stop_requested:
+                    admission.run = read_training_terminal_outcome(trainer).run
+                if admission.stop_requested:
+                    trainer.stop(wait_timeout=0.0)
+            finally:
+                self._finish_training_operation_locked(lease)
         if not interact:
-            trainer.wait_for_completion()
+            trainer.wait_for_completion(expected_run=admission.run)
         logger.info("Started training (interact=%s)", interact)
 
     def stop_training(self, wait_timeout: float | None = None) -> bool:
@@ -617,7 +591,10 @@ class TrainingManager:
         if expected_run is not None:
             with self._training_pipeline_lock:
                 trainer = self.trainer
-                if trainer is None or self._training_start_admission is not None:
+                lease = self._training_operation_owner
+                if trainer is None or (
+                    lease is not None and lease.admission is not None
+                ):
                     return None
                 stopped = trainer.stop(expected_run=expected_run)
             if stopped is not False or wait_timeout is None:
@@ -638,27 +615,23 @@ class TrainingManager:
         """Stop an active or preparing run without losing an admission race."""
         with self._training_pipeline_lock:
             trainer = self.trainer
-            admission = self._training_start_admission
-            if admission is not None and admission.trainer is trainer:
-                admission.stop_requested.set()
-            else:
-                admission = None
-        if trainer is None:
-            return None
+            lease = self._training_operation_owner
+            if trainer is None:
+                return None
+            admission = lease.admission if lease and lease.trainer is trainer else None
+            if admission is not None:
+                admission.stop_requested = True
+
         if admission is None:
             return bool(trainer.stop(wait_timeout=wait_timeout))
-
-        # A preparing trainer may not yet expose an active worker. Record the
-        # cancellation intent first, then wait outside the manager lock.
-        trainer.stop(wait_timeout=0.0)
         if wait_timeout is None:
             return False
         deadline = monotonic() + max(0.0, float(wait_timeout))
-        admission.complete.wait(timeout=max(0.0, deadline - monotonic()))
-        if not admission.complete.is_set():
+        if not admission.complete.wait(timeout=max(0.0, deadline - monotonic())):
             return False
-        return bool(
-            trainer.stop(wait_timeout=max(0.0, deadline - monotonic())),
+        # A later start may already own the same trainer. Never stop it again.
+        return admission.run is None or trainer.wait_for_completion(
+            timeout=max(0.0, deadline - monotonic()), expected_run=admission.run
         )
 
     def wait_for_training_completion(
@@ -666,6 +639,7 @@ class TrainingManager:
         timeout: float | None = None,
         *,
         expected_trainer_identity: str | None = None,
+        expected_run: TrainingRunIdentity | None = None,
     ) -> bool:
         """Wait for one exact trainer without retaining mutable runtime access."""
         with self._training_pipeline_lock:
@@ -678,10 +652,15 @@ class TrainingManager:
             and boundary.trainer_identity != expected_trainer_identity
         ):
             return False
-        if not trainer.wait_for_completion(timeout=timeout):
+        if not trainer.wait_for_completion(timeout=timeout, expected_run=expected_run):
             return False
         with self._training_pipeline_lock:
             if self.trainer is not trainer:
+                return False
+            if (
+                expected_run is not None
+                and read_training_terminal_outcome(trainer).run != expected_run
+            ):
                 return False
             current = self._capture_training_read_boundary_locked()
             return (
@@ -810,10 +789,7 @@ class TrainingManager:
                 if trainer is None:
                     self.saliency_params = params
                     return None
-                lease = self._begin_training_operation_locked(
-                    kind="manual_saliency",
-                    trainer=trainer,
-                )
+                lease = self._begin_training_operation_locked()
                 holders = tuple(trainer.get_training_plan_holders())
 
             from .training_plan import (  # noqa: PLC0415
@@ -822,10 +798,7 @@ class TrainingManager:
 
             updates = [holder.prepare_saliency_update(params) for holder in holders]
             with self._training_pipeline_lock:
-                self._require_manual_saliency_operation_current_locked(
-                    lease,
-                    trainer,
-                )
+                self._require_operation_current_locked(lease, StaleSaliencyUpdateError)
                 publish_prepared_saliency_updates(
                     updates,
                     manager_params=params,
@@ -843,17 +816,6 @@ class TrainingManager:
                 with self._training_pipeline_lock:
                     self._finish_training_operation_locked(lease)
         return None
-
-    def _require_manual_saliency_operation_current_locked(
-        self,
-        lease: _TrainingPipelineOperationLease,
-        trainer: object,
-    ) -> None:
-        if (
-            not self._training_operation_is_current_locked(lease)
-            or self.trainer is not trainer
-        ):
-            raise StaleSaliencyUpdateError
 
     def _schedule_post_training_saliency(
         self,
@@ -2005,10 +1967,7 @@ class TrainingManager:
             if self._has_active_saliency_work_locked():
                 raise StaleTrainingPipelineMutationError
             current = self.trainer
-            lease = self._begin_training_operation_locked(
-                kind="restore_failed_training_start",
-                trainer=current,
-            )
+            lease = self._begin_training_operation_locked()
 
         try:
             if current is not None:
@@ -2029,11 +1988,8 @@ class TrainingManager:
                 restore(snapshot.trainer_startup_snapshot)
 
             with self._training_pipeline_lock, self._saliency_job_lock:
-                if (
-                    not self._training_operation_is_current_locked(lease)
-                    or self.trainer is not current
-                    or self._has_active_saliency_work_locked()
-                ):
+                self._require_operation_current_locked(lease)
+                if self._has_active_saliency_work_locked():
                     raise StaleTrainingPipelineMutationError
                 self.trainer = cast(Any, trainer)
                 self._saliency_request_sequence = snapshot.saliency_request_sequence
@@ -2047,12 +2003,15 @@ class TrainingManager:
     def _capture_pipeline_mutation_boundary_locked(
         self,
     ) -> TrainingPipelineMutationBoundary:
+        outcome = read_training_terminal_outcome(self.trainer)
+        worker_exiting = outcome.is_terminal and self.is_training()
         return TrainingPipelineMutationBoundary(
             read_boundary=self._capture_training_read_boundary_locked(),
-            terminal_outcome=read_training_terminal_outcome(self.trainer),
+            terminal_outcome=outcome,
             saliency_status=self._post_training_saliency_status,
             saliency_work_active=self._has_active_saliency_work_locked(),
-            training_work_active=self._training_operation_owner is not None,
+            training_work_active=self._training_operation_owner is not None
+            or worker_exiting,
         )
 
     def _require_training_operation_idle_locked(self) -> None:
@@ -2063,17 +2022,10 @@ class TrainingManager:
 
     def _begin_training_operation_locked(
         self,
-        *,
-        kind: str,
-        trainer: object | None,
+        admission: _TrainingStartAdmission | None = None,
     ) -> _TrainingPipelineOperationLease:
         self._require_training_operation_idle_locked()
-        self._training_operation_sequence += 1
-        lease = _TrainingPipelineOperationLease(
-            generation=self._training_operation_sequence,
-            kind=kind,
-            trainer=trainer,
-        )
+        lease = _TrainingPipelineOperationLease(self.trainer, admission)
         self._training_operation_owner = lease
         return lease
 
@@ -2081,14 +2033,24 @@ class TrainingManager:
         self,
         lease: _TrainingPipelineOperationLease,
     ) -> bool:
-        return self._training_operation_owner == lease
+        return self._training_operation_owner is lease and self.trainer is lease.trainer
+
+    def _require_operation_current_locked(
+        self,
+        lease: _TrainingPipelineOperationLease,
+        error: type[Exception] = StaleTrainingPipelineMutationError,
+    ) -> None:
+        if not self._training_operation_is_current_locked(lease):
+            raise error
 
     def _finish_training_operation_locked(
         self,
         lease: _TrainingPipelineOperationLease,
     ) -> None:
-        if self._training_operation_is_current_locked(lease):
+        if self._training_operation_owner is lease:
             self._training_operation_owner = None
+        if lease.admission is not None:
+            lease.admission.complete.set()
 
     def _capture_training_read_boundary_locked(self) -> TrainingReadBoundary:
         trainer = self.trainer
@@ -2173,10 +2135,7 @@ class TrainingManager:
             ):
                 raise StaleTrainingPipelineMutationError
             trainer = self.trainer
-            lease = self._begin_training_operation_locked(
-                kind="retire_trainer",
-                trainer=trainer,
-            )
+            lease = self._begin_training_operation_locked()
             try:
                 publish()
             except BaseException:
@@ -2212,10 +2171,7 @@ class TrainingManager:
                     "all following data will be removed if you reset this step.\n"
                     "Please clean_trainer first.",
                 )
-            lease = self._begin_training_operation_locked(
-                kind="clean_trainer",
-                trainer=trainer,
-            )
+            lease = self._begin_training_operation_locked()
         self._replace_trainer_with_lease(
             trainer=trainer,
             replacement=None,
@@ -2238,11 +2194,7 @@ class TrainingManager:
                 force_running_cleanup = force_update and trainer.is_running()
                 trainer.clean(force_update=force_running_cleanup)
             with self._training_pipeline_lock:
-                if (
-                    not self._training_operation_is_current_locked(lease)
-                    or self.trainer is not trainer
-                ):
-                    raise StaleTrainingPipelineMutationError
+                self._require_operation_current_locked(lease)
                 self.trainer = replacement
                 self._retire_post_training_saliency_status()
         finally:

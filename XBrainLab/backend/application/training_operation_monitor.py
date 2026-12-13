@@ -9,6 +9,7 @@ from time import monotonic
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     TrainingOutcomeState,
+    TrainingRunIdentity,
 )
 from XBrainLab.backend.utils.public_diagnostics import public_exception_message
 
@@ -58,7 +59,7 @@ class TrainingOperationMonitor:
     def start_training(
         self,
         operation_id: str,
-        trainer_identity: str,
+        run: TrainingRunIdentity | None,
         handoff_generation: object,
     ) -> OwnedOperationSnapshot:
         """Keep interactive training owned until its exact run terminates."""
@@ -70,7 +71,7 @@ class TrainingOperationMonitor:
         return self._start(
             operation_id,
             target=self._monitor_training,
-            args=(operation_id, trainer_identity),
+            args=(operation_id, run),
             name=f"xbrainlab-owned-training-{operation_id[:8]}",
         )
 
@@ -105,13 +106,11 @@ class TrainingOperationMonitor:
         name: str,
     ) -> OwnedOperationSnapshot:
         thread = Thread(target=target, args=args, name=name, daemon=True)
-        with self._lock:
-            self._threads[operation_id] = thread
         try:
-            thread.start()
-        except BaseException as exc:
             with self._lock:
-                self._threads.pop(operation_id, None)
+                thread.start()
+                self._threads[operation_id] = thread
+        except BaseException as exc:
             return self._registry.fail(
                 operation_id,
                 message=public_exception_message(exc),
@@ -179,17 +178,21 @@ class TrainingOperationMonitor:
             message=terminal_message,
         )
 
-    def _monitor_training(self, operation_id: str, trainer_identity: str) -> None:
+    def _monitor_training(
+        self, operation_id: str, run: TrainingRunIdentity | None
+    ) -> None:
         terminal_phase = OwnedWorkPhase.FAILED
         terminal_message = "Training did not complete successfully."
         try:
-            self._training_runtime.wait_for_training_completion(
-                expected_trainer_identity=trainer_identity,
-                timeout=None,
+            finished = (
+                run is not None
+                and self._training_runtime.wait_for_training_completion(
+                    expected_run=run,
+                    timeout=None,
+                )
             )
             outcome = self._training_runtime.terminal_outcome()
-            run = outcome.run
-            if run is None or run.trainer_id != trainer_identity:
+            if not finished or outcome.run != run:
                 terminal_message = "Training terminal identity could not be verified."
             elif outcome.state is TrainingOutcomeState.COMPLETED:
                 terminal_phase = OwnedWorkPhase.COMPLETED

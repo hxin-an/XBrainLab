@@ -144,6 +144,15 @@ def test_failed_terminal_callback_blocks_restart_until_typed_delivery_recovers()
             run=TrainingRunIdentity(trainer_id="trainer-1", run_id=1),
         ),
     )
+    stale = TrainingLifecycleEvent(
+        token=terminal.token,
+        outcome=TrainingTerminalOutcome(
+            state=TrainingOutcomeState.COMPLETED,
+            run=TrainingRunIdentity(trainer_id="trainer-1", run_id=2),
+        ),
+    )
+    assert service.publish_training_terminal(stale) is True
+    assert not service.wait_until_restart_safe(timeout=0)
     assert service.publish_training_terminal(terminal) is True
 
     assert service.wait_for_terminal_notification(generation, timeout=0.0) is True

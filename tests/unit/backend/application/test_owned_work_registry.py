@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic
@@ -669,22 +670,28 @@ def test_shutdown_fence_terminalizes_owned_saliency_without_delivery_ack(
     assert service.wait_for_background_tasks(timeout=0.0)
 
 
+@pytest.mark.parametrize("restart", [True, False])
 def test_interactive_training_operation_stays_active_until_exact_run_completes(
     monkeypatch,
+    restart,
 ) -> None:
     service = ApplicationService(Study())
     command = TrainCommand(confirmed=True, interactive=True)
     operation = service.begin_owned_operation(command)
     release_training = Event()
     run = TrainingRunIdentity(trainer_id="trainer-1", run_id=1)
+    state = service.get_state()
+    admitted = TrainingTerminalOutcome(TrainingOutcomeState.RUNNING, run)
     completed_outcome = TrainingTerminalOutcome(
         state=TrainingOutcomeState.COMPLETED,
-        run=run,
+        run=replace(run, run_id=2) if restart else run,
     )
     result = CommandResult.success_result(
         command_name="train",
         message="Training started.",
-        state=service.get_state(),
+        state=replace(
+            state, training=replace(state.training, terminal_outcome=admitted)
+        ),
         changed_state=ChangedState(training_changed=True),
         diagnostics={
             "training_trainer_identity": "trainer-1",
@@ -723,6 +730,14 @@ def test_interactive_training_operation_stays_active_until_exact_run_completes(
     )
     assert service.wait_for_background_tasks(timeout=0.0) is False
     release_training.set()
+    if restart:
+        release_monitor.set()
+        assert service.training_operation_monitor.wait_until_idle(timeout=2)
+        assert (
+            service.get_owned_operation(operation.operation_id).phase
+            is OwnedWorkPhase.FAILED
+        )
+        return
     assert terminal_published.wait(timeout=_THREAD_WATCHDOG_SECONDS)
     assert (
         service.get_owned_operation(operation.operation_id).phase
@@ -731,6 +746,41 @@ def test_interactive_training_operation_stays_active_until_exact_run_completes(
     assert service.wait_for_background_tasks(timeout=0.0) is False
     release_monitor.set()
     assert service.training_operation_monitor.wait_until_idle(timeout=1.0)
+
+
+def test_old_monitor_does_not_join_new_worker_on_same_trainer():
+    from tests.unit.backend.application.application_test_support import (
+        _SlowCancellationPlan,
+    )
+    from XBrainLab.backend.training.trainer import Trainer
+
+    study = Study()
+    service = ApplicationService(study)
+    operation = service.begin_owned_operation(
+        TrainCommand(confirmed=True, interactive=True)
+    )
+    trainer = Trainer([])
+    study.training_manager.trainer = trainer
+    trainer.run()
+    previous = trainer.get_terminal_outcome().run
+    plan = _SlowCancellationPlan()
+    trainer.add_training_plan_holders([plan])
+    trainer.run(interact=True)
+    try:
+        assert plan.started.wait(timeout=2)
+        service.training_operation_monitor.start_training(
+            operation.operation_id, previous, 1
+        )
+        assert service.training_operation_monitor.wait_until_idle(timeout=1)
+        assert (
+            service.get_owned_operation(operation.operation_id).phase
+            is OwnedWorkPhase.FAILED
+        )
+        assert trainer.is_running() and not trainer.interrupt
+    finally:
+        plan.release.set()
+        assert trainer.wait_for_completion(timeout=2)
+        service.close()
 
 
 def test_owned_saliency_monitor_rejects_mismatched_terminal_generation(

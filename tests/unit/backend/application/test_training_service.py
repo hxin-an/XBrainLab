@@ -93,7 +93,6 @@ class _TrainingController:
             ),
             "model_holder": None,
         }
-        self.progress_text = "Pending"
         self.terminal_outcome = TrainingTerminalOutcome(
             state=TrainingOutcomeState.COMPLETED,
             run=TrainingRunIdentity(trainer_id="test-trainer", run_id=1),
@@ -111,9 +110,6 @@ class _TrainingController:
 
     def notify(self, event_name: str) -> None:
         self.notifications.append(event_name)
-
-    def get_progress_text(self) -> str:
-        return self.progress_text
 
 
 class _TrainingRuntime:
@@ -138,9 +134,10 @@ class _TrainingRuntime:
         self,
         *,
         expected_trainer_identity: str | None = None,
+        expected_run: TrainingRunIdentity | None = None,
         timeout: float | None = None,
     ) -> bool:
-        del expected_trainer_identity, timeout
+        del expected_trainer_identity, expected_run, timeout
         return True
 
     def terminal_outcome(self) -> TrainingTerminalOutcome:
@@ -1286,7 +1283,6 @@ def test_synchronous_training_failure_is_not_reported_as_success(
     failure_message: str,
 ) -> None:
     training = _TrainingController()
-    training.progress_text = failure_message
     training.terminal_outcome = TrainingTerminalOutcome(
         state=TrainingOutcomeState.FAILED,
         run=TrainingRunIdentity(trainer_id="failed-trainer", run_id=1),

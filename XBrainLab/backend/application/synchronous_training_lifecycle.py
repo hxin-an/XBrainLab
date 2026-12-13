@@ -7,6 +7,8 @@ from dataclasses import replace
 from threading import Condition
 from typing import Any, Protocol
 
+from XBrainLab.backend.training.state import TrainingRunIdentity
+
 from .commands import CommandName
 from .errors import ApplicationError
 from .results import ChangedState, CommandResult, CommandStatus, ErrorType
@@ -32,6 +34,7 @@ class TrainingCompletionRuntimePort(Protocol):
         self,
         *,
         expected_trainer_identity: str,
+        expected_run: TrainingRunIdentity | None = None,
         timeout: float | None = None,
     ) -> bool: ...
 
@@ -168,6 +171,7 @@ class SynchronousTrainingLifecycleCoordinator:
             trainer_identity = self._require_trainer_identity(started)
             worker_complete = self._training_runtime.wait_for_training_completion(
                 expected_trainer_identity=trainer_identity,
+                expected_run=started.state.training.terminal_outcome.run,
                 timeout=_WORKER_COMPLETION_WAIT_SECONDS,
             )
             if not worker_complete:

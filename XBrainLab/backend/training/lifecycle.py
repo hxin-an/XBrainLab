@@ -5,13 +5,13 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from enum import Enum
 from threading import Event, Lock, Thread, Timer, current_thread
 from time import monotonic
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 from XBrainLab.backend.training.state import (
     TrainingLifecycleEvent,
+    TrainingRunIdentity,
     TrainingStateToken,
     TrainingTerminalOutcome,
 )
@@ -175,22 +175,17 @@ class SaliencyDeliveryRetry:
         self.unavailable = False
 
 
-class _TerminalHandoffPhase(str, Enum):
-    PENDING = "pending"
-    UNACKNOWLEDGED = "unacknowledged"
-    NOTIFIED = "notified"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
-
-
 @dataclass(slots=True)
 class _TerminalHandoff:
-    """Completion state for one exact service-admitted training run."""
+    """Completion remains pending until delivery succeeds or monitoring ends."""
 
     generation: int
     complete: threading.Event = field(default_factory=threading.Event)
-    phase: _TerminalHandoffPhase = _TerminalHandoffPhase.PENDING
-    detail: str | None = None
+    delivered: bool = False
+    run: TrainingRunIdentity | None = None
+
+    def wait(self, timeout: float | None) -> bool:
+        return self.complete.wait(timeout=timeout) and self.delivered
 
 
 class TrainingStateService(Observable):
@@ -212,7 +207,7 @@ class TrainingStateService(Observable):
         self._shutdown_event = threading.Event()
         self._terminal_handoff_lock = threading.Lock()
         self._terminal_handoff_sequence = 0
-        self._active_terminal_handoff: int | None = None
+        self._active_terminal_handoff: _TerminalHandoff | None = None
         self._terminal_handoffs: dict[int, _TerminalHandoff] = {}
 
     def is_training(self) -> bool:
@@ -232,22 +227,22 @@ class TrainingStateService(Observable):
                 self._study.train(interact=True)
                 lifecycle = self._lifecycle_event()
                 if lifecycle is not None:
+                    handoff.run = lifecycle.outcome.run
                     self.notify("training_started_state", lifecycle)
                 self.notify("training_started")
-                self._start_monitoring(handoff.generation)
+                self._start_monitoring(handoff)
                 return handoff.generation
 
             self.notify("training_started")
             try:
                 self._study.train(interact=False)
             finally:
-                self._publish_training_stopped(handoff.generation)
-        except BaseException as exc:
-            self._complete_terminal_handoff(
-                handoff.generation,
-                phase=_TerminalHandoffPhase.FAILED,
-                detail=f"Training start failed: {type(exc).__name__}: {exc}",
-            )
+                lifecycle = self._lifecycle_event()
+                if lifecycle is not None:
+                    handoff.run = lifecycle.outcome.run
+                self._publish_training_stopped(handoff)
+        except BaseException:
+            self._finish_handoff(handoff, delivered=False)
             raise
         return handoff.generation
 
@@ -295,15 +290,7 @@ class TrainingStateService(Observable):
             if target_generation == 0:
                 return True
             handoff = self._terminal_handoffs.get(target_generation)
-        if handoff is None or not handoff.complete.wait(timeout=timeout):
-            return False
-        with self._terminal_handoff_lock:
-            current = self._terminal_handoffs.get(target_generation)
-            return (
-                current is not None
-                and current is handoff
-                and current.phase is _TerminalHandoffPhase.NOTIFIED
-            )
+        return handoff is not None and handoff.wait(timeout)
 
     def wait_until_restart_safe(self, *, timeout: float | None = None) -> bool:
         """Wait until terminal publication and its monitor have both retired."""
@@ -318,23 +305,9 @@ class TrainingStateService(Observable):
             return max(0.0, deadline - monotonic())
 
         with self._terminal_handoff_lock:
-            active_generation = self._active_terminal_handoff
-            handoff = (
-                self._terminal_handoffs.get(active_generation)
-                if active_generation is not None
-                else None
-            )
-        if handoff is not None and not handoff.complete.wait(timeout=remaining()):
+            handoff = self._active_terminal_handoff
+        if handoff is not None and not handoff.wait(remaining()):
             return False
-        if handoff is not None:
-            with self._terminal_handoff_lock:
-                current = self._terminal_handoffs.get(handoff.generation)
-                if (
-                    current is None
-                    or current is not handoff
-                    or current.phase is not _TerminalHandoffPhase.NOTIFIED
-                ):
-                    return False
 
         thread = self._monitor_thread
         if thread is None:
@@ -350,133 +323,63 @@ class TrainingStateService(Observable):
         return True
 
     def cancel_terminal_notification_waits(self, reason: str) -> None:
-        detail = str(reason).strip() or "Training terminal notification was cancelled."
         with self._terminal_handoff_lock:
-            pending = [
-                handoff
-                for handoff in self._terminal_handoffs.values()
-                if handoff.phase
-                in {
-                    _TerminalHandoffPhase.PENDING,
-                    _TerminalHandoffPhase.UNACKNOWLEDGED,
-                }
-            ]
-            for handoff in pending:
-                handoff.phase = _TerminalHandoffPhase.CANCELLED
-                handoff.detail = detail
-                handoff.complete.set()
-                if self._active_terminal_handoff == handoff.generation:
-                    self._active_terminal_handoff = None
+            handoff = self._active_terminal_handoff
+        if handoff is not None:
+            logger.debug("Training terminal wait cancelled: %s", reason)
+            self._finish_handoff(handoff, delivered=False)
 
-    def _start_monitoring(self, generation: int) -> None:
-        if self._monitor_thread and self._monitor_thread.is_alive():
-            raise RuntimeError("The previous training monitor is still shutting down")
-
+    def _start_monitoring(self, handoff: _TerminalHandoff) -> None:
         self._shutdown_event.clear()
-        self._monitor_thread = threading.Thread(
-            target=self._monitor_loop,
-            args=(generation,),
-            daemon=True,
+        thread = threading.Thread(
+            target=self._monitor_loop, args=(handoff,), daemon=True
         )
-        self._monitor_thread.start()
+        self._monitor_thread = thread
+        thread.start()
 
-    def _monitor_loop(self, generation: int) -> None:
-        terminal_attempted = False
+    def _monitor_loop(self, handoff: _TerminalHandoff) -> None:
         try:
             while not self._shutdown_event.is_set():
                 if not self.is_training():
-                    terminal_attempted = True
-                    self._publish_training_stopped(generation)
+                    self._publish_training_stopped(handoff)
                     return
-
                 self.notify("training_updated")
-                if self._shutdown_event.wait(1.0):
-                    return
-        except BaseException as exc:
+                self._shutdown_event.wait(1.0)
+        except BaseException:
             logger.exception("Training monitor failed")
-            self._complete_terminal_handoff(
-                generation,
-                phase=_TerminalHandoffPhase.FAILED,
-                detail=f"Training monitor failed: {type(exc).__name__}: {exc}",
-            )
-        finally:
-            if not terminal_attempted:
-                phase = (
-                    _TerminalHandoffPhase.CANCELLED
-                    if self._shutdown_event.is_set()
-                    else _TerminalHandoffPhase.FAILED
-                )
-                self._complete_terminal_handoff(
-                    generation,
-                    phase=phase,
-                    detail=(
-                        "Training monitor stopped before terminal notification."
-                        if phase is _TerminalHandoffPhase.CANCELLED
-                        else "Training monitor exited before terminal notification."
-                    ),
-                )
+        self._finish_handoff(handoff, delivered=False)
 
-    def _publish_training_stopped(self, generation: int) -> bool:
+    def _publish_training_stopped(self, handoff: _TerminalHandoff) -> None:
         try:
             delivered = self.notify("training_stopped")
-        except BaseException as exc:
+        except BaseException:
             logger.exception("Training terminal notification failed")
-            self._complete_terminal_handoff(
-                generation,
-                phase=_TerminalHandoffPhase.FAILED,
-                detail=f"Terminal notification failed: {type(exc).__name__}: {exc}",
-            )
-            return False
-        self._complete_terminal_handoff(
-            generation,
-            phase=(
-                _TerminalHandoffPhase.NOTIFIED
-                if delivered
-                else _TerminalHandoffPhase.UNACKNOWLEDGED
-            ),
-            detail=(
-                None if delivered else "Terminal publication was not acknowledged."
-            ),
-        )
-        return delivered
+            self._finish_handoff(handoff, delivered=False)
+        else:
+            # A negative acknowledgement leaves this exact handoff open for retry.
+            if delivered:
+                self._finish_handoff(handoff, delivered=True)
 
     def _reserve_terminal_handoff(self) -> _TerminalHandoff:
         with self._terminal_handoff_lock:
-            active_generation = self._active_terminal_handoff
-            if active_generation is not None:
-                active = self._terminal_handoffs.get(active_generation)
-                if active is not None and active.phase in {
-                    _TerminalHandoffPhase.PENDING,
-                    _TerminalHandoffPhase.UNACKNOWLEDGED,
-                }:
-                    raise RuntimeError(
-                        "The previous training terminal handoff was not delivered"
-                    )
+            if self._active_terminal_handoff is not None:
+                raise RuntimeError(
+                    "The previous training terminal handoff was not delivered"
+                )
             self._terminal_handoff_sequence += 1
             handoff = _TerminalHandoff(generation=self._terminal_handoff_sequence)
             self._terminal_handoffs[handoff.generation] = handoff
-            self._active_terminal_handoff = handoff.generation
-            self._prune_terminal_handoffs_locked()
+            self._active_terminal_handoff = handoff
+            # Keep the latest 32 completed generations for delayed synchronous readers.
+            self._terminal_handoffs.pop(handoff.generation - 33, None)
             return handoff
 
-    def _complete_terminal_handoff(
-        self,
-        generation: int,
-        *,
-        phase: _TerminalHandoffPhase,
-        detail: str | None,
-    ) -> None:
+    def _finish_handoff(self, handoff: _TerminalHandoff, *, delivered: bool) -> None:
         with self._terminal_handoff_lock:
-            handoff = self._terminal_handoffs.get(generation)
-            if handoff is None or handoff.phase is not _TerminalHandoffPhase.PENDING:
-                return
-            handoff.phase = phase
-            handoff.detail = detail
-            if phase is _TerminalHandoffPhase.UNACKNOWLEDGED:
-                return
-            handoff.complete.set()
-            if self._active_terminal_handoff == generation:
+            if self._active_terminal_handoff is handoff:
+                handoff.delivered = delivered
                 self._active_terminal_handoff = None
+                handoff.complete.set()
 
     def _retire_previous_monitor(self) -> None:
         thread = self._monitor_thread
@@ -485,19 +388,6 @@ class TrainingStateService(Observable):
         thread.join(timeout=1.0)
         if thread.is_alive():
             raise RuntimeError("The previous training monitor is still shutting down")
-
-    def _prune_terminal_handoffs_locked(self) -> None:
-        completed = [
-            generation
-            for generation, handoff in self._terminal_handoffs.items()
-            if handoff.phase
-            not in {
-                _TerminalHandoffPhase.PENDING,
-                _TerminalHandoffPhase.UNACKNOWLEDGED,
-            }
-        ]
-        for generation in completed[:-32]:
-            self._terminal_handoffs.pop(generation, None)
 
     def clear_history(self) -> None:
         if self.is_training():
@@ -512,23 +402,11 @@ class TrainingStateService(Observable):
         self._study.clean_datasets(force_update=force_update)
 
     def publish_training_terminal(self, event: TrainingLifecycleEvent) -> object:
+        with self._terminal_handoff_lock:
+            handoff = self._active_terminal_handoff
         delivered = self.notify("training_terminal_published", event)
-        if delivered:
-            with self._terminal_handoff_lock:
-                generation = self._active_terminal_handoff
-                handoff = (
-                    self._terminal_handoffs.get(generation)
-                    if generation is not None
-                    else None
-                )
-                if handoff is not None and handoff.phase in {
-                    _TerminalHandoffPhase.PENDING,
-                    _TerminalHandoffPhase.UNACKNOWLEDGED,
-                }:
-                    handoff.phase = _TerminalHandoffPhase.NOTIFIED
-                    handoff.detail = None
-                    handoff.complete.set()
-                    self._active_terminal_handoff = None
+        if delivered and handoff is not None and handoff.run == event.outcome.run:
+            self._finish_handoff(handoff, delivered=True)
         return delivered
 
     def publish_training_analysis(self, event: TrainingLifecycleEvent) -> object:

@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import XBrainLab.backend.training.trainer as trainer_module
+from XBrainLab.backend.training.manager import TrainingManager
 from XBrainLab.backend.training.record import RecordKey, TrainRecord, TrainRecordKey
 from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
@@ -308,34 +309,26 @@ def test_trainer_owns_plan_collection_and_cannot_be_bypassed_by_list_alias():
 
 
 @pytest.mark.parametrize("interact", [True, False])
-def test_trainer_run(training_plan_holders, interact):
+def test_trainer_run(training_plan_holders, interact, monkeypatch):
     trainer = Trainer(training_plan_holders)
+    observed = []
 
-    with patch.object(trainer, "job") as job_mock:
+    def train():
+        trainer.run()
+        with pytest.raises(RuntimeError):
+            trainer.clean()
+        observed.append((threading.current_thread(), trainer.is_running()))
+        trainer.clean(force_update=True)
 
-        def job():
-            if interact:
-                assert trainer.is_running()
-                assert threading.current_thread() is not threading.main_thread()
-                call_count = job_mock.call_count
-                trainer.run()
-                assert job_mock.call_count == call_count
-                with pytest.raises(RuntimeError):
-                    trainer.clean()
-                trainer.clean(force_update=True)
-            else:
-                assert threading.current_thread() is threading.main_thread()
-
-        job_mock.side_effect = job
-        trainer.run(interact=interact)
-        job_mock.assert_called_once()
-        thread = trainer.job_thread
-        if interact:
-            assert thread is not None
-            assert thread.daemon is True
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=1.0)
-        assert trainer.is_running() is False
+    monkeypatch.setattr(training_plan_holders[0], "train", train)
+    trainer.run(interact=interact)
+    assert trainer.wait_for_completion(timeout=2)
+    worker = trainer.job_thread
+    if interact:
+        assert worker is not None and worker.daemon
+    assert observed == [(worker if interact else threading.main_thread(), True)]
+    assert not trainer.is_running()
+    assert trainer.get_terminal_outcome().state is TrainingOutcomeState.CANCELLED
 
 
 def test_concurrent_run_callers_admit_exactly_one_background_worker(
@@ -500,12 +493,16 @@ def test_snapshot_token_is_not_mutated_by_observing_dead_worker() -> None:
         assert thread is not None
         assert thread.is_alive()
         assert trainer.get_terminal_outcome().state is TrainingOutcomeState.COMPLETED
+        manager = TrainingManager()
+        manager.trainer = trainer
+        assert manager.capture_pipeline_mutation_boundary().training_work_active
         alive_token = trainer.get_state_snapshot_token()
         assert alive_token.stable is True
 
         allow_thread_exit.set()
         thread.join(timeout=2.0)
         assert not thread.is_alive()
+        assert not manager.capture_pipeline_mutation_boundary().training_work_active
         dead_token = trainer.get_state_snapshot_token()
 
     assert dead_token.stable is True
@@ -514,40 +511,20 @@ def test_snapshot_token_is_not_mutated_by_observing_dead_worker() -> None:
     assert trainer.is_running() is False
 
 
-def test_trainer_job(training_plan_holders):
+def test_trainer_job(training_plan_holders, monkeypatch):
     trainer = Trainer(training_plan_holders)
-    counter = 0
-
-    def train():
-        nonlocal counter
-        assert trainer.get_progress_text() == "Now training: Fake" + str(counter)
-        counter += 1
-
-    # We need to patch 'train' on EACH holder instance.
-    # Since training_plan_holders is a list of instances, we can patch them
-    # individually.
-    # But patch.object works on the object.
-
-    patches = [
-        patch.object(holder, "train", side_effect=train)
-        for holder in training_plan_holders
-    ]
-
-    # Start all patches
-    mocks = [p.start() for p in patches]
-
-    try:
-        trainer.job()
-        for m in mocks:
-            m.assert_called_once()
-        assert trainer.get_progress_text() == "Pending"
-        outcome = trainer.get_terminal_outcome()
-        assert outcome.state is TrainingOutcomeState.COMPLETED
-        assert outcome.run is not None
-        assert trainer.is_running() is False
-    finally:
-        for p in patches:
-            p.stop()
+    progress = []
+    for holder in training_plan_holders:
+        monkeypatch.setattr(
+            holder, "train", lambda: progress.append(trainer.get_progress_text())
+        )
+    trainer.job()
+    assert progress == ["Now training: Fake0", "Now training: Fake1"]
+    assert trainer.get_progress_text() == "Pending"
+    outcome = trainer.get_terminal_outcome()
+    assert outcome.state is TrainingOutcomeState.COMPLETED
+    assert outcome.run is not None
+    assert not trainer.is_running()
 
 
 def test_trainer_job_publishes_uncaught_plan_exception_and_stops_queue(
@@ -916,3 +893,29 @@ def test_trainer_force_clean_raises_when_job_stays_running(training_plan_holders
         trainer.clean(force_update=True)
 
     assert trainer.job_thread is thread
+
+
+def test_stop_after_thread_start_before_job_keeps_original_run(monkeypatch):
+    trainer = Trainer([])
+    entered, release = threading.Event(), threading.Event()
+    native_thread = threading.Thread
+
+    class PausedWorker(native_thread):
+        def run(self):
+            entered.set()
+            assert release.wait(timeout=5)
+            super().run()
+
+    monkeypatch.setattr(trainer_module.threading, "Thread", PausedWorker)
+    trainer.run(interact=True)
+    try:
+        assert entered.wait(timeout=2)
+        admitted = trainer.get_terminal_outcome().run
+        assert admitted is not None
+        assert trainer.stop(expected_run=admitted) is False
+    finally:
+        release.set()
+        assert trainer.wait_for_completion(timeout=2)
+    cancelled = trainer.get_terminal_outcome()
+    assert cancelled.state is TrainingOutcomeState.CANCELLED
+    assert cancelled.run == admitted

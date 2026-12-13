@@ -35,7 +35,7 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 | 3 | Study、ApplicationService、Command、Query、狀態發布重構 | 0 | XBrainLab/backend/application/service.py:560 共用命令完成與回復邏輯，直接使用 Study 鎖，保留可替換領域處理器及版本發布，移除重複查詢捷徑 | tests/unit/backend/application/test_application_montage.py:136 重現投影失敗後經中途讀取和腳本等待漏重試。Windows 應用及腳本 1478 通過、兩項檔案系統限制略過，末次獨立覆核 118 通過，型別零診斷 | root | 通過 phase3_review |
 | 4 | Import、BIDS、Metadata、Labels、Recipe 重構 | 0 | XBrainLab/backend/application/epoch_handoff.py:39 分離分類投影，移除重複配對，逐檔保留代碼。再次標記時以已驗證副本替換 MNE 和附加事件 | tests/unit/backend/load_data/test_atomic_label_import.py:191 重現兩次標籤對調造成不一致。獨立覆核匯入 251、48、啟動 7、重開後 17 項通過，整合重驗 161 項通過 | root | 通過 p4review |
 | 5 | Preprocess、Epoch、Dataset、Data Split 重構 | 0 | XBrainLab/backend/preprocessor/epoch_validation.py:21 由前處理領域統一事件選取、取樣位置，估算與執行共用。重開切分依原設定顯示，捨棄重複矩陣與過期預覽 | tests/unit/backend/application/test_preprocess_command_boundary.py:230 真實 FIF 驗證多對一與名稱衝突。Windows 1333 項通過、略過 14，最後 272 項通過、略過 4，84 組圖示相同 | root | 通過 phase5_review |
-| 6 | Training、Model、結果保存重構 | ? | 核對啟動時重新授權、結果重開與工作實際退出 | | | |
+| 6 | Training、Model、結果保存重構 | 0 | XBrainLab/backend/training/trainer.py:255 每次啟動只分配一次身分，等待與停止綁定原工作。共用模型目錄與設定欄位，重開前先驗證整組評估與統計 | tests/unit/backend/training/test_trainer.py:898 重現啟動中停止、重跑錯等、損壞分割混入。修正後 Windows 保存 217 通過、9 略過，側欄 266、跨入口 123、覆核 202 通過，型別零診斷 | root | 通過 phase6_review |
 | 7 | Evaluation、Saliency、Visualization 重構 | ? | 比較 Session 與面板建構結果身分及主結果回退 | | | |
 | 8 | Assistant、RAG、Tool Call、Python Script 重構 | ? | 查本機固定模式傳遞、Script 投影與資料表正規化 | | | |
 | 9 | UI 共用元件、資源管理、非同步及生命週期重構 | ? | 移除 MainWindow._assistant_owned_subprocess_count 對 worker.engine 的穿透讀取並驗證動態存取，查暫時進度、工作與視窗釋放 | | | |
