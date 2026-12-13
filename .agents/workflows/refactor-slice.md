@@ -1,23 +1,26 @@
 # Workflow: Refactor Slice
 
-1. Update the active plan under the root Plan-first rules. Identify the entry, affected consumers,
-   responsibility to change, rollback and observable baseline using [refactor-slicer](../skills/refactor-slicer/SKILL.md).
-2. Run the passing baseline, make the change, then exercise the same behavior through the supported
-   entry. Apply root complexity review when triggered. Continue through the authorized outcome.
-3. For deep cleanup, follow each decision across all callers, including unchanged code. Start from
-   both the supported outcome and the implementations. Check short helpers, equivalent logic under
-   different names, fixtures and script entry points. Compare against the existing owner, language
-   and library primitives before adding a shared abstraction.
-4. Reconcile each candidate with deletion, consolidation or a concrete reason to keep it. A reason
-   for keeping a file cannot justify every complex function in it. Name a distinguishing input,
-   failure or consumer for each difference retained. Follow tools through the output reader and
-   ask what fails if the tool and its dedicated tests disappear together.
-5. Check [test sensitivity](test-audit.md) and [cleanup completeness](../skills/code-reviewer/SKILL.md#cleanup-completeness)
-   separately from regressions. Revisit similar sites if a review exposes a missed class of issues.
-   Unread areas, unresolved decisions or unverified fixes keep the original scope open.
-6. Recompute candidates on the current source. Reconcile both directions with the prior list,
-   including additions, renamed and removed items. A passing run cannot prove fault sensitivity
-   or necessity. Have a non-author challenge coverage of the original scope and retention reasons
-   against actual evidence, including unchanged areas. Reopen all affected groups on a missed class.
-7. For handoff, give the revision, supported commands, expected observations, actual results and
-   limits. Another maintainer must be able to check the claim without chat history or local logs.
+The active plan owns scope and sequence. Use the first unresolved phase after a restart.
+Parallelize independent work inside that phase. Keep acceptance until the whole scope is ready.
+
+1. Describe the outcome, consumers, data invariants and credible failures. Use the
+   [architecture criteria](../skills/architecture-reviewer/SKILL.md#cleanup-decisions) to compare
+   deletion, consolidation and replacement before relying on historical retention decisions.
+2. Trace the supported entries to their outputs, then independently trace implementations back to
+   consumers. Include dynamic registrations, short helpers, tests, tooling and untouched files.
+   A caller demonstrates reachability. Justify each layer by a responsibility the simpler design
+   cannot meet, or remove it. Check language and library alternatives.
+3. Run a passing observable baseline. Implement in reversible commits, including any replacement
+   tests. Follow root complexity review. Rerun the same entry and check [test sensitivity](test-audit.md).
+4. Recompute the phase's candidates, including additions and renames. Compare both directions.
+   For each retained difference identify a distinguishing input, failure or consumer. Check
+   [cleanup completeness](../skills/code-reviewer/SKILL.md#cleanup-completeness) separately from
+   regressions. A file-level purpose cannot justify every function.
+5. Have a non-author challenge the simplest alternative and the scope before reading the author's
+   conclusions. Inspect the actual diff and evidence. Resolve gaps and recheck similar sites, including
+   previously reviewed phases. Leave a phase open while anything is unread, unresolved or untested.
+6. In the active plan record the decision and a discriminating check with separate tracked file:line
+   references, author and reviewer. Reject placeholders, self-review and unrelated citations on
+   inspection. Examples anchor the review, never substitute for full scope.
+   At final review bind the record to the last commit excluding the plan and use the
+   [handoff workflow](handoff-candidate.md).

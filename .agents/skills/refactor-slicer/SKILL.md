@@ -5,7 +5,9 @@ description: "Use for behavior-preserving XBrainLab refactors and cleanup of pro
 
 # Refactor Slicer
 
-Choose a slice by the behavior its callers share. For state changes, identify the owning command
+Choose a slice by its required outcome. A slice limits rollback cost, not the size of the solution.
+Replace a complete implementation when simpler than keeping it and fixing individual symptoms.
+Retire its unused callers, tests and configuration in the same change. For state changes, identify the owning command
 and publication contract. For presentation work, identify widget/layout ownership and the visual
 invariants. A slice may span both when the observable outcome depends on both.
 

@@ -21,47 +21,64 @@ def test_cleanup_command_refuses_missing_plan(tmp_path: Path, capsys) -> None:
     assert "Cannot establish cleanup scope" in capsys.readouterr().out
 
 
+SOURCE = "a" * 40
+IMPLEMENTATION = "scripts/dev/audit_agent_guidance.py"
+CHECK = "tests/unit/scripts/test_audit_agent_guidance.py"
+PLAN = "docs/planning/now.md"
+TRACKED = {IMPLEMENTATION, CHECK, PLAN}
+
+
 @pytest.fixture
 def reviewed_plan() -> str:
+    def examples(path: str):
+        lines = (REPO_ROOT / path).read_text(encoding="utf-8").splitlines()
+        return (i for i, line in enumerate(lines, 1) if line.strip())
+
+    source_lines, test_lines = examples(IMPLEMENTATION), examples(CHECK)
     rows = [
-        f"| {key} | 0 | AGENTS.md:1 核對第{key}項的故障輸入 | 通過 reviewer |"
-        for key in (*range(1, 8), "全局")
+        f"| {i} | phase {i} | 0 | {IMPLEMENTATION}:{next(source_lines)} change {i} | "
+        f"{CHECK}:{next(test_lines)} observed {i} | developer | 通過 reviewer |"
+        for i in range(11)
     ]
     return "\n".join(
         [
             "## 清理結案核對",
             "目前為 **已核對**",
-            "| 工作包 | 未決數 | 證據 | 非作者覆核 |",
-            "| --- | ---: | --- | --- |",
+            "| 階段 | 施工內容 | 未決數 | 方案與證據 | 測試與觀察 | 作者 | 非作者覆核 |",
+            "| --- | --- | ---: | --- | --- | --- | --- |",
             *rows,
-            "覆核版本 " + "a" * 40,
-            "## 七個工作包",
+            "覆核版本 " + SOURCE,
         ]
     )
 
 
 def test_review_is_bound_to_source_and_scope(reviewed_plan: str) -> None:
-    """Check record structure only. Reviewers must still challenge the findings."""
-    tracked = {"AGENTS.md"}
-    assert audit_cleanup(REPO_ROOT, reviewed_plan, "a" * 40, tracked) == []
-    assert audit_cleanup(REPO_ROOT, reviewed_plan, "a" * 40, set())
-    assert audit_cleanup(REPO_ROOT, reviewed_plan, "b" * 40, tracked)
-    assert audit_cleanup(REPO_ROOT, "24 checks passed", "a" * 40, tracked)
+    assert audit_cleanup(REPO_ROOT, reviewed_plan, SOURCE, TRACKED) == []
+    assert audit_cleanup(REPO_ROOT, reviewed_plan, SOURCE, {CHECK})
+    assert audit_cleanup(REPO_ROOT, reviewed_plan, "b" * 40, TRACKED)
+    assert audit_cleanup(REPO_ROOT, "24 checks passed", SOURCE, TRACKED)
 
 
 @pytest.mark.parametrize(
     ("original", "broken"),
     [
-        ("| 2 | 0", "| 2 | ?"),
-        ("| 4 | 0", "| 4 | 2"),
+        ("phase 2 | 0", "phase 2 | ?"),
+        ("phase 4 | 0", "phase 4 | 2"),
         ("| 7 |", "| 6 |"),
-        ("| 全局 |", "全局"),
+        ("| 10 |", "10"),
         ("通過 reviewer", "退回"),
         ("通過 reviewer", "通過"),
-        ("AGENTS.md:1", "CI PASS"),
-        ("AGENTS.md:1", "absent.py:1"),
-        ("AGENTS.md:1", "AGENTS.md:999999"),
-        ("AGENTS.md:1", "../AGENTS.md:1"),
+        ("通過 reviewer", "通過 developer"),
+        ("通過 reviewer |", "通過 developer"),
+        (f"{IMPLEMENTATION}:1 ", f"{PLAN}:1 "),
+        (f"{CHECK}:1 ", f"{CHECK}:2 "),
+        (f"{IMPLEMENTATION}:1 ", "CI PASS "),
+        (f"{IMPLEMENTATION}:1 ", "absent.py:1 "),
+        (f"{IMPLEMENTATION}:1 ", f"{IMPLEMENTATION}:999999 "),
+        (f"{IMPLEMENTATION}:1 ", f"../{IMPLEMENTATION}:1 "),
+        (f"{IMPLEMENTATION}:1 ", f"{IMPLEMENTATION}:3 "),
+        (f"{CHECK}:1 ", f"{IMPLEMENTATION}:1 "),
+        (f"{CHECK}:1 ", f"{CHECK}:3 "),
         ("覆核版本 ", "覆核版本 待核\n覆核版本 "),
         ("已核對", "checkpoint"),
     ],
@@ -69,8 +86,9 @@ def test_review_is_bound_to_source_and_scope(reviewed_plan: str) -> None:
 def test_incomplete_cleanup_cannot_be_delivered(
     reviewed_plan: str, original: str, broken: str
 ) -> None:
+    assert original in reviewed_plan
     assert audit_cleanup(
-        REPO_ROOT, reviewed_plan.replace(original, broken, 1), "a" * 40, {"AGENTS.md"}
+        REPO_ROOT, reviewed_plan.replace(original, broken, 1), SOURCE, TRACKED
     )
 
 

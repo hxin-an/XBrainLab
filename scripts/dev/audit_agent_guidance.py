@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tomllib
 from collections.abc import Sequence
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -298,45 +299,62 @@ def audit_guidance(root: Path) -> list[str]:
 
 def _valid_reference(root: Path, tracked: set[str], evidence: str) -> bool:
     match = re.fullmatch(r"([^:\s]+):([1-9]\d{0,7}) \S.*", evidence)
-    if not match or match[1] not in tracked:
+    if not match or match[1] not in tracked or match[1] == "docs/planning/now.md":
         return False
     path = root / match[1]
     if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
         return False
     number = int(match[2])
     with path.open(encoding="utf-8") as stream:
-        return any(line == number for line, _ in enumerate(stream, 1))
+        return bool(next(islice(stream, number - 1, number), "").strip())
 
 
 def audit_cleanup(root: Path, plan: str, source: str, tracked: set[str]) -> list[str]:
-    """Check records for the seven-package review, not the truth of the findings."""
+    """Check records for the phased cleanup review, not the truth of the findings."""
     sections = re.split(r"^## 清理結案核對$", plan, flags=re.MULTILINE)
     if len(sections) != 2:
         return ["Missing or ambiguous cleanup review in docs/planning/now.md"]
     section = sections[1].split("\n## ", 1)[0]
     rows = [
-        [cell.strip() for cell in line.strip()[1:-1].split("|")]
+        [cell.strip() for cell in line.strip()[1:].removesuffix("|").split("|")]
         for line in section.splitlines()
         if line.strip().startswith("|")
     ]
-    if any(len(row) != 4 for row in rows) or [row[0] for row in rows] != [
-        "工作包",
+    if any(len(row) != 7 for row in rows) or [row[0] for row in rows] != [
+        "階段",
         "---",
-        *"1234567",
-        "全局",
+        *map(str, range(11)),
     ]:
-        return ["Expected exactly seven work packages and one global review"]
+        return ["Expected cleanup phases 0 through 10 in order"]
     errors = []
     if re.findall(r"^目前為 \*\*(.*?)\*\*", section, re.MULTILINE) != ["已核對"]:
         errors.append("Cleanup still in progress")
-    for key, count, evidence, reviewer in rows[2:]:
-        if count != "0":
-            errors.append(f"Open package {key} ({count}): {evidence}")
+    seen: set[str] = set()
+    for key, scope, count, decision, check, author, review in rows[2:]:
+        if count != "0" or not scope:
+            errors.append(f"Open phase {key} ({count}): {scope}")
             continue
-        if not _valid_reference(root, tracked, evidence):
-            errors.append(f"Package {key}: cite repository file:line and finding")
-        if not re.fullmatch(r"通過 [a-zA-Z0-9][a-zA-Z0-9_.-]*", reviewer):
-            errors.append(f"Package {key}: missing independent review")
+        for label, record in (("implementation", decision), ("test", check)):
+            anchor = record.partition(" ")[0]
+            if (
+                not _valid_reference(root, tracked, record)
+                or record.startswith("tests/") != (label == "test")
+                or anchor in seen
+            ):
+                errors.append(
+                    f"Phase {key}: cite distinct tracked {label} file:line and finding"
+                )
+            seen.add(anchor)
+        reviewer = review.removeprefix("通過 ")
+        if (
+            reviewer == review
+            or reviewer.casefold() == author.casefold()
+            or not all(
+                re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name)
+                for name in (author, reviewer)
+            )
+        ):
+            errors.append(f"Phase {key}: missing independent review")
     versions = re.findall(r"^覆核版本 (.*)$", section, flags=re.MULTILINE)
     if not re.fullmatch("[0-9a-f]{40}", source) or versions != [source]:
         errors.append(f"Missing or stale review for source {source}")
@@ -383,7 +401,7 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument(
         "--cleanup",
         action="store_true",
-        help="also check the active seven-package review",
+        help="also check the active phased cleanup review",
     )
     check.add_argument("--format", choices=("text", "json"), default="text")
     return parser

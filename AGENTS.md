@@ -2,7 +2,7 @@
 
 ## 權威與讀取
 
-按任務需要讀取，不預防性載入全部文件：
+按任務讀取：
 
 - `docs/current.md`：產品事實與宣稱界線。
 - `docs/planning/now.md`：active priority 與 candidate。
@@ -21,7 +21,7 @@ Context compaction後依`.agents/README.md`續做，不因此停工等催促。
 使用者要求、明定 acceptance 與直接必要依賴定義 **scope ceiling**；review/評估不擴大授權。
 
 - 回答、解釋、審查、診斷或規劃：唯讀診斷回報，未要求不實作。
-- 修改、建立或修復：實作授權scope內最小coherent change及直接驗證。
+- 修改、建立或修復：以授權結果界定範圍，完成必要實作與驗證。清理可整段替換並移除舊實作。
 - 未授權的外部寫入、破壞性操作、付費行為、public contract 決策或實質 scope 擴張：先取得確認。
 - 改變使用者可見 layout、文案、互動、狀態或流程時，實作前必須先取得使用者明確確認。`XBrainLab/ui/`
   內維持 presentation 的修正照已授權 scope 實作，不重複確認。
@@ -36,7 +36,7 @@ Context compaction後依`.agents/README.md`續做，不因此停工等催促。
 Bug／feature／refactor實作前更新唯一active plan `docs/planning/now.md`：問題與證據、outcome、
 scope／non-goals、假設、步驟、focused validation、stop condition及UI確認狀態。
 
-施工更新next step/blocker；完成移除active slice，真實改變留在canonical authority。
+施工更新進度及阻礙。分階段任務保留驗收紀錄至整體交付。
 
 跨PR public contract 先核准target，source/tests不等於核准。Assistant tools 的名稱、membership、
 side effects、confirmation、visible results 都是 public contract。

@@ -11,7 +11,7 @@ showing the author's list, then reconcile both lists against the diff and eviden
 
 ## Review order
 
-1. Read the diff, owning public contract, and directly affected tests.
+1. Start with the contract and actual consumers. Form an alternative, then inspect diff and tests.
 2. Trace each changed state transition, callback, async boundary, and error path.
 3. Check EEG/data semantics, persistence, cancellation, cleanup, and UI refresh where applicable.
 4. For a defect, search the owner and directly coupled call sites for the same failure.

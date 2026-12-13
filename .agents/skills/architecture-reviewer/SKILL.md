@@ -12,6 +12,9 @@ Check how multiple readers observe a consistent revision.
 
 ## Cleanup decisions
 
+Before reading past retention arguments, sketch the smallest design meeting the user contract.
+Identify necessary inputs, outputs, mutable state and failure boundaries. Compare the actual design
+against this alternative, including the cost of changing one policy across entries.
 If this layer disappeared, which behavior, data guarantee, caller or engineering task would break?
 If none depends on it, recommend removal. Compare a realistic change with and without the layer. Which
 places would need edits, and who would own error handling, state or compatibility afterward?
