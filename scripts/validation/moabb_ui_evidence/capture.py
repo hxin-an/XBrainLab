@@ -298,8 +298,6 @@ def _capture_finished_journey(
             source_artifacts=source_artifacts,
             execution_profile=execution_profile,
             confirm_resource_plan=confirm_resource_plan,
-            attempt=1,
-            previous_failure=None,
             service_factory=lambda: service,
             close_service=False,
         )

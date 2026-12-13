@@ -13,13 +13,11 @@ from typing import Any
 
 from .evidence import (
     artifact_record,
-    collect_existing_artifacts,
     empty_dataset_evidence,
     evaluate_quality_acceptance,
     persist_training_curves,
     showcase_quality_complete,
 )
-from .storage import utc_now, write_json_atomic
 
 
 class ProductCommandError(RuntimeError):
@@ -105,8 +103,6 @@ def run_dataset_journey(
     source_artifacts: list[dict[str, Any]],
     execution_profile: str,
     confirm_resource_plan: bool,
-    attempt: int,
-    previous_failure: dict[str, Any] | None,
     service_factory: Callable[[], Any] | None = None,
     close_service: bool = True,
 ) -> dict[str, Any]:
@@ -119,13 +115,10 @@ def run_dataset_journey(
     factory = service_factory or app.ApplicationService
     dataset_dir = run_root / dataset["id"]
     dataset_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint_path = dataset_dir / "checkpoint.json"
     evidence = empty_dataset_evidence(
         dataset,
         source_artifacts=source_artifacts,
         execution_profile=execution_profile,
-        attempt=attempt,
-        previous_failure=previous_failure,
     )
     trace = evidence["command_trace"]
     total_started = time.perf_counter()
@@ -152,7 +145,6 @@ def run_dataset_journey(
             recipe_path, kind="import_recipe"
         )
         evidence["timings"]["import"] = time.perf_counter() - stage_started
-        _checkpoint(checkpoint_path, evidence, current_stage, "completed")
 
         current_stage = "preprocess"
         stage_started = time.perf_counter()
@@ -169,7 +161,6 @@ def run_dataset_journey(
                 }
             )
         evidence["timings"]["preprocess"] = time.perf_counter() - stage_started
-        _checkpoint(checkpoint_path, evidence, current_stage, "completed")
 
         for current_stage, command, section in (
             ("epoch", app.CreateEpochCommand, "epoch"),
@@ -182,7 +173,6 @@ def run_dataset_journey(
             evidence[current_stage]["state"] = _state_section(result, section)
             evidence[current_stage]["diagnostics"] = dict(result.diagnostics)
             evidence["timings"][current_stage] = time.perf_counter() - stage_started
-            _checkpoint(checkpoint_path, evidence, current_stage, "completed")
 
         current_stage = "training"
         stage_started = time.perf_counter()
@@ -240,7 +230,6 @@ def run_dataset_journey(
             "repeat_seeds": persisted_repeat_seeds,
         }
         evidence["timings"]["training"] = time.perf_counter() - stage_started
-        _checkpoint(checkpoint_path, evidence, current_stage, "completed")
 
         current_stage = "saliency"
         stage_started = time.perf_counter()
@@ -257,7 +246,6 @@ def run_dataset_journey(
                 f"Saliency computation did not succeed: {saliency_status.phase.value}."
             )
         evidence["timings"]["saliency"] = time.perf_counter() - stage_started
-        _checkpoint(checkpoint_path, evidence, current_stage, "completed")
 
         current_stage = "evaluation"
         stage_started = time.perf_counter()
@@ -294,19 +282,9 @@ def run_dataset_journey(
         )
         evidence["saliency"]["artifacts"] = saliency_artifacts
         evidence["saliency"]["artifact_export"] = saliency_export
-        evidence["screenshots"] = collect_existing_artifacts(
-            dataset_dir / "screenshots", "*.png", kind="screenshot"
-        )
         evidence["timings"]["evaluation"] = time.perf_counter() - stage_started
-        evidence["timings"]["total"] = time.perf_counter() - total_started
-        if execution_profile == "showcase":
-            evidence["quality_evidence_status"] = (
-                "complete" if showcase_quality_complete(evidence) else "pending"
-            )
-        else:
-            evidence["quality_evidence_status"] = "pending"
-        _checkpoint(checkpoint_path, evidence, "complete", "completed")
-        return evidence  # noqa: TRY300
+        if execution_profile == "showcase" and showcase_quality_complete(evidence):
+            evidence["quality_evidence_status"] = "complete"
     except ProductCommandError as exc:
         evidence["failures"].append(_failure_from_result(exc.stage, exc.result))
     except Exception as exc:
@@ -316,12 +294,6 @@ def run_dataset_journey(
         evidence["timings"]["total"] = time.perf_counter() - total_started
         if evidence["failures"] and execution_profile == "showcase":
             evidence["quality_evidence_status"] = "failed"
-        _checkpoint(
-            checkpoint_path,
-            evidence,
-            current_stage,
-            "failed" if evidence["failures"] else "completed",
-        )
     return evidence
 
 
@@ -399,28 +371,6 @@ def _failure_from_exception(stage: str, exc: Exception) -> dict[str, Any]:
         "message": str(exc),
         "recoverable": True,
     }
-
-
-def _checkpoint(
-    path: Path,
-    evidence: dict[str, Any],
-    stage: str,
-    status: str,
-) -> None:
-    previous_failure = evidence["failures"][-1] if evidence["failures"] else None
-    write_json_atomic(
-        path,
-        {
-            "schema_version": "1.0.0",
-            "dataset_id": evidence["dataset"]["id"],
-            "attempt": evidence["resume"]["attempt"],
-            "strategy": "replay_from_source",
-            "last_stage": stage,
-            "status": status,
-            "updated_at": utc_now(),
-            "failure": previous_failure,
-        },
-    )
 
 
 def _set_reproducible_seed(seed: int) -> None:

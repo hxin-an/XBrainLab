@@ -1,68 +1,13 @@
-"""Evidence manifest construction and artifact integrity helpers."""
+"""Journey evidence construction and artifact integrity helpers."""
 
 from __future__ import annotations
 
-import importlib.metadata
 import math
-import platform
-import subprocess
-import sys
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from .registry import REPO_ROOT
 from .storage import file_sha256, utc_now, write_json_atomic
-
-EVIDENCE_SCHEMA_VERSION = "1.0.0"
-BASELINE_SHA = "e2a3e0c3263bb70360074d419174ee153ee41b67"  # pragma: allowlist secret
-
-
-def build_manifest(
-    *,
-    run_id: str,
-    registry: dict[str, Any],
-    plan: dict[str, Any],
-    command: list[str],
-    execution_profile: str,
-) -> dict[str, Any]:
-    """Create an honest empty execution manifest."""
-    return {
-        "schema_version": EVIDENCE_SCHEMA_VERSION,
-        "run_id": run_id,
-        "status": "planned",
-        "quality_evidence_status": "pending",
-        "started_at": utc_now(),
-        "completed_at": None,
-        "application": {
-            "git_sha": _git_output("rev-parse", "HEAD"),
-            "baseline_sha": BASELINE_SHA,
-            "dirty_paths": _dirty_paths(),
-        },
-        "runner": {
-            "registry_sha256": plan["registry_sha256"],
-            "registry_profile": registry["profile_id"],
-            "moabb_release": dict(registry["moabb_release"]),
-            "execution_profile": execution_profile,
-            "python": sys.version,
-            "platform": platform.platform(),
-            "dependencies": _dependency_versions(),
-            "command": list(command),
-        },
-        "resource_policy": {
-            "data_root": plan["data_root"],
-            "expected_download_bytes": plan["expected_download_bytes"],
-            "max_download_bytes": plan["max_download_bytes"],
-            "serial_downloads": plan["serial_downloads"],
-        },
-        "datasets": [],
-        "failures": [],
-        "claim_boundary": [
-            "A completed workflow is engineering evidence, not a MOABB benchmark replication.",
-            "One-epoch smoke runs never qualify as model-quality evidence.",
-            "Automated execution does not replace human Windows UI acceptance.",
-        ],
-    }
 
 
 def empty_dataset_evidence(
@@ -70,8 +15,6 @@ def empty_dataset_evidence(
     *,
     source_artifacts: list[dict[str, Any]],
     execution_profile: str,
-    attempt: int,
-    previous_failure: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Create required fields before executing any product command."""
     identity = dataset["identity"]
@@ -130,11 +73,6 @@ def empty_dataset_evidence(
         "timings": {},
         "command_trace": [],
         "failures": [],
-        "resume": {
-            "attempt": attempt,
-            "strategy": "replay_from_source",
-            "previous_failure": previous_failure,
-        },
         "claim_boundary": list(dataset["claim_boundary"]),
     }
 
@@ -169,17 +107,6 @@ def persist_training_curves(
         },
     )
     return artifact_record(output_path, kind="training_curves")
-
-
-def collect_existing_artifacts(
-    directory: Path, pattern: str, *, kind: str
-) -> list[dict[str, Any]]:
-    """Collect only files produced by a real external capture or product run."""
-    if not directory.is_dir():
-        return []
-    return [
-        artifact_record(path, kind=kind) for path in sorted(directory.glob(pattern))
-    ]
 
 
 def showcase_quality_complete(dataset_evidence: dict[str, Any]) -> bool:
@@ -294,90 +221,6 @@ def evaluate_quality_acceptance(
     }
 
 
-def validate_evidence_manifest(manifest: dict[str, Any]) -> None:
-    """Lightweight runtime guard matching the tracked JSON schema's required truth."""
-    required = {
-        "schema_version",
-        "run_id",
-        "status",
-        "quality_evidence_status",
-        "application",
-        "runner",
-        "resource_policy",
-        "datasets",
-        "failures",
-        "claim_boundary",
-    }
-    missing = sorted(required.difference(manifest))
-    if missing:
-        raise ValueError(f"Evidence manifest is missing: {', '.join(missing)}")
-    if manifest["schema_version"] != EVIDENCE_SCHEMA_VERSION:
-        raise ValueError("Unsupported evidence schema version.")
-    if manifest["status"] not in {"planned", "partial", "failed", "completed"}:
-        raise ValueError("Invalid evidence status.")
-    if manifest["quality_evidence_status"] not in {"pending", "complete", "failed"}:
-        raise ValueError("Invalid quality_evidence_status.")
-    runner = manifest.get("runner")
-    execution_profile = (
-        runner.get("execution_profile") if isinstance(runner, dict) else None
-    )
-    if (
-        execution_profile == "smoke"
-        and manifest["quality_evidence_status"] != "pending"
-    ):
-        raise ValueError("Smoke evidence must keep quality_evidence_status pending.")
-    if (
-        execution_profile == "showcase"
-        and manifest["status"] == "completed"
-        and manifest["quality_evidence_status"] != "complete"
-    ):
-        raise ValueError("A completed showcase requires complete quality evidence.")
-    dataset_required = {
-        "dataset",
-        "selection",
-        "source_artifacts",
-        "import",
-        "preprocessing",
-        "epoch",
-        "split",
-        "model",
-        "seed",
-        "metrics",
-        "training_curves",
-        "quality_acceptance",
-        "quality_evidence_status",
-        "saliency",
-        "screenshots",
-        "timings",
-        "command_trace",
-        "failures",
-        "resume",
-        "claim_boundary",
-    }
-    for dataset in manifest["datasets"]:
-        missing_dataset = sorted(dataset_required.difference(dataset))
-        if missing_dataset:
-            raise ValueError(
-                f"Dataset evidence is missing: {', '.join(missing_dataset)}"
-            )
-        quality_status = dataset["quality_evidence_status"]
-        if quality_status not in {"pending", "complete", "failed"}:
-            raise ValueError("Dataset quality_evidence_status is invalid.")
-        acceptance = dataset["quality_acceptance"]
-        if not isinstance(acceptance, dict) or not {
-            "specification",
-            "evaluations",
-            "passed",
-            "status",
-        }.issubset(acceptance):
-            raise ValueError("Dataset quality_acceptance is incomplete.")
-        if quality_status == "complete" and not showcase_quality_complete(dataset):
-            raise ValueError(
-                "Complete dataset quality evidence lacks accepted metrics, curves, "
-                "actual device, or verified saliency artifacts."
-            )
-
-
 def _contains_multi_point_curve(rows: list[Any]) -> bool:
     for row in rows:
         if not isinstance(row, dict):
@@ -425,30 +268,3 @@ def _artifact_still_matches(artifact: dict[str, Any]) -> bool:
         )
     except (KeyError, OSError, TypeError, ValueError):
         return False
-
-
-def _git_output(*args: str) -> str:
-    result = subprocess.run(  # noqa: S603
-        ["git", *args],  # noqa: S607
-        cwd=REPO_ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
-
-
-def _dirty_paths() -> list[str]:
-    output = _git_output("status", "--short")
-    return [line[3:].strip() for line in output.splitlines() if len(line) >= 4]
-
-
-def _dependency_versions() -> dict[str, str | None]:
-    packages = ("braindecode", "mne", "numpy", "torch")
-    versions: dict[str, str | None] = {}
-    for package in packages:
-        try:
-            versions[package] = importlib.metadata.version(package)
-        except importlib.metadata.PackageNotFoundError:
-            versions[package] = None
-    return versions

@@ -1,31 +1,24 @@
 from __future__ import annotations
 
 import json
-from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from scripts.validation.moabb_user_journeys import cli as journey_cli
-from scripts.validation.moabb_user_journeys import evidence as journey_evidence
-from scripts.validation.moabb_user_journeys.cli import _finish_manifest
 from scripts.validation.moabb_user_journeys.evidence import (
     artifact_record,
-    build_manifest,
     empty_dataset_evidence,
     evaluate_quality_acceptance,
     persist_training_curves,
     showcase_quality_complete,
-    validate_evidence_manifest,
 )
 from scripts.validation.moabb_user_journeys.product import (
     _verify_persisted_training_seeds,
     review_dataset,
     run_dataset_journey,
 )
-from scripts.validation.moabb_user_journeys.storage import write_json_atomic
 from tests.unit.scripts.moabb_inputs import first_dataset, synthetic_training_dataset
 from XBrainLab.backend.training.state import PostTrainingSaliencyPhase
 
@@ -80,8 +73,6 @@ def test_journey_output_setup_failure_does_not_allocate_service(tmp_path):
                 source_artifacts=[],
                 execution_profile="smoke",
                 confirm_resource_plan=False,
-                attempt=1,
-                previous_failure=None,
                 service_factory=create_service,
             )
         assert services == []
@@ -258,175 +249,6 @@ class _UnverifiableConfiguredSeedService(_RecordingService):
         return result
 
 
-def _resume_manifest(
-    *,
-    monkeypatch: pytest.MonkeyPatch,
-    data_root: Path,
-    command: list[str],
-) -> dict[str, Any]:
-    """Build synthetic provenance around the real manifest shape for resume tests."""
-    monkeypatch.setattr(
-        journey_evidence,
-        "_git_output",
-        lambda *args: "f" * 40 if args == ("rev-parse", "HEAD") else "",
-    )
-    return build_manifest(
-        run_id="resume-fixture",
-        registry={"profile_id": "fixture-profile", "moabb_release": {"commit": "x"}},
-        plan={
-            "registry_sha256": "fixture-registry",
-            "data_root": str(data_root),
-            "expected_download_bytes": 0,
-            "max_download_bytes": 1,
-            "serial_downloads": True,
-        },
-        command=command,
-        execution_profile="smoke",
-    )
-
-
-def _run_resume_with_existing_manifest(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    prior: dict[str, Any],
-    current: dict[str, Any],
-) -> tuple[int, list[int], dict[str, Any]]:
-    """Exercise resume through its real JSON boundary without product execution."""
-    dataset = first_dataset()
-    prior_dataset = empty_dataset_evidence(
-        dataset,
-        source_artifacts=[],
-        execution_profile="smoke",
-        attempt=1,
-        previous_failure=None,
-    )
-    prior["datasets"] = [prior_dataset]
-    prior["status"] = "completed"
-    manifest_path = tmp_path / "runs" / "resume-fixture" / "evidence-manifest.json"
-    write_json_atomic(manifest_path, prior)
-    write_json_atomic(
-        manifest_path.parent / dataset["id"] / "checkpoint.json",
-        {"attempt": 1},
-    )
-
-    plan = {
-        "registry_sha256": "fixture-registry",
-        "data_root": current["resource_policy"]["data_root"],
-        "files": [],
-    }
-    replay_attempts: list[int] = []
-
-    def replay_dataset(*_args: Any, **kwargs: Any) -> dict[str, Any]:
-        replay_attempts.append(kwargs["attempt"])
-        replayed = deepcopy(prior_dataset)
-        replayed["resume"] = {
-            "attempt": kwargs["attempt"],
-            "strategy": "replay_from_source",
-            "previous_failure": None,
-        }
-        return replayed
-
-    monkeypatch.setattr(journey_cli, "_load_plan", lambda *_args: plan)
-    monkeypatch.setattr(journey_cli, "validate_plan_cache", lambda _plan: {"files": []})
-    monkeypatch.setattr(journey_cli, "_evidence_root", lambda _registry: tmp_path)
-    monkeypatch.setattr(journey_cli, "select_datasets", lambda *_args: [dataset])
-    monkeypatch.setattr(journey_cli, "build_manifest", lambda **_kwargs: current)
-    monkeypatch.setattr(
-        journey_cli, "materialize_dataset", lambda item, **_kwargs: item
-    )
-    monkeypatch.setattr(journey_cli, "run_dataset_journey", replay_dataset)
-
-    result = journey_cli._run_resume(
-        SimpleNamespace(
-            run_id="resume-fixture",
-            profile="smoke",
-            force=False,
-            confirm_resource_plan=False,
-            fail_fast=False,
-            dataset_ids=[dataset["id"]],
-        ),
-        {"resource_policy": {"evidence_root": "build/fixture"}},
-        tmp_path / "registry.json",
-    )
-    return (
-        result,
-        replay_attempts,
-        json.loads(manifest_path.read_text(encoding="utf-8")),
-    )
-
-
-@pytest.mark.parametrize(
-    "mismatch",
-    [
-        None,
-        "source_sha",
-        "prior_dirty",
-        "current_dirty",
-        "dependencies",
-        "python",
-        "platform",
-        "data_root",
-    ],
-)
-def test_run_resume_reuses_subset_only_with_matching_clean_provenance(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    mismatch: str | None,
-) -> None:
-    prior = _resume_manifest(
-        monkeypatch=monkeypatch,
-        data_root=tmp_path / "data",
-        command=["run-resume", "--dataset", "first"],
-    )
-    current = deepcopy(prior)
-    current["runner"]["command"] = ["run-resume", "--dataset", "second"]
-    if mismatch == "source_sha":
-        current["application"]["git_sha"] = "b" * 40
-    elif mismatch == "prior_dirty":
-        prior["application"]["dirty_paths"] = ["XBrainLab/changed.py"]
-    elif mismatch == "current_dirty":
-        current["application"]["dirty_paths"] = ["XBrainLab/changed.py"]
-    elif mismatch == "data_root":
-        current["resource_policy"]["data_root"] = str(tmp_path / "other-data")
-    elif mismatch is not None:
-        current["runner"][mismatch] = f"different-{mismatch}"
-
-    result, replay_attempts, manifest = _run_resume_with_existing_manifest(
-        tmp_path,
-        monkeypatch,
-        prior=prior,
-        current=current,
-    )
-
-    assert result == 0
-    assert replay_attempts == ([] if mismatch is None else [2])
-    assert manifest["datasets"][0]["resume"]["attempt"] == (
-        1 if mismatch is None else 2
-    )
-
-
-def test_smoke_manifest_can_complete_workflow_but_quality_stays_pending() -> None:
-    evidence = empty_dataset_evidence(
-        first_dataset(),
-        source_artifacts=[],
-        execution_profile="smoke",
-        attempt=1,
-        previous_failure=None,
-    )
-    manifest = {
-        "datasets": [evidence],
-        "failures": [],
-        "quality_evidence_status": "complete",
-    }
-
-    _finish_manifest(manifest, "smoke")
-
-    assert manifest["status"] == "completed"
-    assert manifest["quality_evidence_status"] == "pending"
-    assert evidence["model"]["epochs"] == 1
-
-
 def test_showcase_requires_actual_device_curve_and_held_out_metric(
     tmp_path: Path,
 ) -> None:
@@ -434,8 +256,6 @@ def test_showcase_requires_actual_device_curve_and_held_out_metric(
         first_dataset(),
         source_artifacts=[],
         execution_profile="showcase",
-        attempt=1,
-        previous_failure=None,
     )
     history = {
         "rows": [
@@ -495,13 +315,11 @@ def test_showcase_requires_actual_device_curve_and_held_out_metric(
     assert persisted["rows"] == history["rows"]
 
 
-def test_unmet_showcase_threshold_stays_pending_and_manifest_is_partial() -> None:
+def test_unmet_showcase_threshold_does_not_qualify_for_quality_evidence() -> None:
     evidence = empty_dataset_evidence(
         first_dataset(),
         source_artifacts=[],
         execution_profile="showcase",
-        attempt=1,
-        previous_failure=None,
     )
     evidence["quality_acceptance"] = evaluate_quality_acceptance(
         evidence["quality_acceptance"]["specification"],
@@ -518,17 +336,8 @@ def test_unmet_showcase_threshold_stays_pending_and_manifest_is_partial() -> Non
             }
         ],
     )
-    manifest = {
-        "datasets": [evidence],
-        "failures": [],
-        "quality_evidence_status": "pending",
-    }
-
-    _finish_manifest(manifest, "showcase")
-
     assert evidence["quality_acceptance"]["status"] == "threshold_not_met"
-    assert manifest["quality_evidence_status"] == "pending"
-    assert manifest["status"] == "partial"
+    assert evidence["quality_acceptance"]["passed"] is False
 
 
 def test_fixed_quality_floor_is_not_derived_from_held_out_baselines() -> None:
@@ -625,8 +434,6 @@ def _run_recording_service(
         source_artifacts=[],
         execution_profile=profile,
         confirm_resource_plan=False,
-        attempt=1,
-        previous_failure=None,
         service_factory=lambda: service,
     )
 
@@ -792,10 +599,10 @@ def test_real_journey_computes_configured_saliency_after_training(
         source_artifacts=[],
         execution_profile="smoke",
         confirm_resource_plan=False,
-        attempt=1,
-        previous_failure=None,
     )
     assert evidence["failures"] == []
+    assert evidence["model"]["epochs"] == 1
+    assert evidence["quality_evidence_status"] == "pending"
     assert evidence["model"]["terminal_training_state"]["finished_run_count"] == 1
     artifacts = evidence["saliency"]["artifacts"]
     assert {item["method"] for item in artifacts} == set(
@@ -878,48 +685,3 @@ def test_persisted_training_seed_verification_accepts_each_dataset_plan(
         tmp_path,
         expected_seeds=[1729],
     ) == [1729]
-
-
-def test_runtime_manifest_guard_requires_quality_status() -> None:
-    manifest = {
-        "schema_version": "1.0.0",
-        "run_id": "test",
-        "status": "planned",
-        "application": {},
-        "runner": {},
-        "resource_policy": {},
-        "datasets": [],
-        "failures": [],
-        "claim_boundary": [],
-    }
-
-    try:
-        validate_evidence_manifest(manifest)
-    except ValueError as exc:
-        assert "quality_evidence_status" in str(exc)
-    else:
-        raise AssertionError("quality_evidence_status must be mandatory")
-
-
-def test_runtime_manifest_guard_rejects_completed_showcase_with_pending_quality() -> (
-    None
-):
-    manifest = {
-        "schema_version": "1.0.0",
-        "run_id": "test",
-        "status": "completed",
-        "quality_evidence_status": "pending",
-        "application": {},
-        "runner": {"execution_profile": "showcase"},
-        "resource_policy": {},
-        "datasets": [],
-        "failures": [],
-        "claim_boundary": [],
-    }
-
-    try:
-        validate_evidence_manifest(manifest)
-    except ValueError as exc:
-        assert "completed showcase" in str(exc)
-    else:
-        raise AssertionError("pending showcase quality must not be completed")

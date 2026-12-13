@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
-from .evidence import build_manifest, validate_evidence_manifest
-from .product import review_dataset, run_dataset_journey
+from .product import review_dataset
 from .registry import (
     DEFAULT_REGISTRY_PATH,
     REPO_ROOT,
@@ -18,11 +16,9 @@ from .registry import (
     select_datasets,
 )
 from .storage import (
-    RUN_ID_PATTERN,
     build_plan,
     default_plan_path,
     load_validated_plan,
-    utc_now,
     validate_plan_cache,
     write_json_atomic,
 )
@@ -31,7 +27,7 @@ from .storage import (
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m scripts.validation.moabb_user_journeys",
-        description="Plan, validate, and resume MOABB-backed journeys with existing data.",
+        description="Plan and validate MOABB-backed journeys with existing data.",
     )
     parser.add_argument(
         "--registry",
@@ -54,16 +50,6 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("--confirm-resource-plan", action="store_true")
     validate.add_argument("--output", type=Path)
 
-    run = subparsers.add_parser(
-        "run-resume", help="Replay incomplete datasets through ApplicationService."
-    )
-    _add_dataset_selection(run)
-    run.add_argument("--plan", type=Path)
-    run.add_argument("--run-id", required=True)
-    run.add_argument("--profile", choices=("smoke", "showcase"), default="smoke")
-    run.add_argument("--confirm-resource-plan", action="store_true")
-    run.add_argument("--force", action="store_true")
-    run.add_argument("--fail-fast", action="store_true")
     return parser
 
 
@@ -75,8 +61,6 @@ def main(argv: list[str] | None = None) -> int:
         return _plan(args, registry, registry_path)
     if args.action == "validate":
         return _validate(args, registry, registry_path)
-    if args.action == "run-resume":
-        return _run_resume(args, registry, registry_path)
     raise AssertionError(f"Unhandled action: {args.action}")
 
 
@@ -120,7 +104,12 @@ def _validate(
     registry: dict[str, Any],
     registry_path: Path,
 ) -> int:
-    plan = _load_plan(args, registry, registry_path)
+    plan = load_validated_plan(
+        (args.plan or default_plan_path(registry)).resolve(),
+        registry=registry,
+        registry_path=registry_path,
+        dataset_ids=args.dataset_ids,
+    )
     cache = validate_plan_cache(plan)
     reviews: list[dict[str, Any]] = []
     if not args.files_only:
@@ -139,9 +128,8 @@ def _validate(
             "failed" if any(review["failures"] for review in reviews) else "validated"
         ),
     }
-    output = (
-        args.output or _evidence_root(registry) / "validation-receipt.json"
-    ).resolve()
+    root = REPO_ROOT / registry["resource_policy"]["evidence_root"]
+    output = (args.output or root / "validation-receipt.json").resolve()
     write_json_atomic(output, payload)
     _print_summary(
         {
@@ -153,196 +141,6 @@ def _validate(
         }
     )
     return 1 if payload["status"] == "failed" else 0
-
-
-def _run_resume(
-    args: argparse.Namespace,
-    registry: dict[str, Any],
-    registry_path: Path,
-) -> int:
-    _validate_run_id(args.run_id)
-    plan = _load_plan(args, registry, registry_path)
-    cache = validate_plan_cache(plan)
-    run_root = (_evidence_root(registry) / "runs" / args.run_id).resolve()
-    manifest_path = run_root / "evidence-manifest.json"
-    existing = _read_existing_manifest(manifest_path)
-    manifest = build_manifest(
-        run_id=args.run_id,
-        registry=registry,
-        plan=plan,
-        command=[
-            sys.executable,
-            "-m",
-            "scripts.validation.moabb_user_journeys",
-            *sys.argv[1:],
-        ],
-        execution_profile=args.profile,
-    )
-    selected = select_datasets(registry, args.dataset_ids)
-    existing_by_id = {
-        item["dataset"]["id"]: item
-        for item in (existing or {}).get("datasets", [])
-        if isinstance(item, dict) and isinstance(item.get("dataset"), dict)
-    }
-    source_by_dataset = _source_artifacts_by_dataset(plan, cache)
-    data_root = Path(plan["data_root"])
-    for dataset in selected:
-        dataset_id = dataset["id"]
-        prior = existing_by_id.get(dataset_id)
-        if not args.force and _can_reuse(prior, existing, manifest):
-            manifest["datasets"].append(prior)
-            continue
-        checkpoint = _read_json(run_root / dataset_id / "checkpoint.json") or {}
-        evidence = run_dataset_journey(
-            materialize_dataset(dataset, data_root=data_root),
-            run_root=run_root,
-            source_artifacts=source_by_dataset.get(dataset_id, []),
-            execution_profile=args.profile,
-            confirm_resource_plan=args.confirm_resource_plan,
-            attempt=int(checkpoint.get("attempt", 0)) + 1,
-            previous_failure=checkpoint.get("failure"),
-        )
-        manifest["datasets"].append(evidence)
-        _finish_manifest(manifest, args.profile)
-        validate_evidence_manifest(manifest)
-        write_json_atomic(manifest_path, manifest)
-        if evidence["failures"] and args.fail_fast:
-            break
-
-    _finish_manifest(manifest, args.profile)
-    validate_evidence_manifest(manifest)
-    write_json_atomic(manifest_path, manifest)
-    _print_summary(
-        {
-            "action": "run-resume",
-            "path": str(manifest_path),
-            "status": manifest["status"],
-            "quality_evidence_status": manifest["quality_evidence_status"],
-            "profile": args.profile,
-            "datasets_completed": sum(
-                not item["failures"] for item in manifest["datasets"]
-            ),
-            "datasets_selected": len(selected),
-        }
-    )
-    return 1 if manifest["status"] != "completed" else 0
-
-
-def _load_plan(
-    args: argparse.Namespace,
-    registry: dict[str, Any],
-    registry_path: Path,
-) -> dict[str, Any]:
-    path = (args.plan or default_plan_path(registry)).resolve()
-    return load_validated_plan(
-        path,
-        registry=registry,
-        registry_path=registry_path,
-        dataset_ids=args.dataset_ids,
-    )
-
-
-def _evidence_root(registry: dict[str, Any]) -> Path:
-    return REPO_ROOT / registry["resource_policy"]["evidence_root"]
-
-
-def _source_artifacts_by_dataset(
-    plan: dict[str, Any], cache: dict[str, Any]
-) -> dict[str, list[dict[str, Any]]]:
-    dataset_by_path = {
-        str(Path(item["cache_path"]).resolve()): item["dataset_id"]
-        for item in plan["files"]
-    }
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for artifact in cache["files"]:
-        dataset_id = dataset_by_path[artifact["path"]]
-        grouped.setdefault(dataset_id, []).append(artifact)
-    return grouped
-
-
-def _finish_manifest(manifest: dict[str, Any], profile: str) -> None:
-    failures = [
-        failure for dataset in manifest["datasets"] for failure in dataset["failures"]
-    ]
-    manifest["failures"] = failures
-    if failures:
-        manifest["status"] = (
-            "failed"
-            if manifest["datasets"]
-            and all(dataset["failures"] for dataset in manifest["datasets"])
-            else "partial"
-        )
-    else:
-        manifest["status"] = "completed"
-    if profile == "smoke":
-        manifest["quality_evidence_status"] = "pending"
-    elif failures:
-        manifest["quality_evidence_status"] = "failed"
-    elif manifest["datasets"] and all(
-        item["quality_evidence_status"] == "complete" for item in manifest["datasets"]
-    ):
-        manifest["quality_evidence_status"] = "complete"
-    else:
-        manifest["quality_evidence_status"] = "pending"
-    if profile == "showcase" and manifest["quality_evidence_status"] != "complete":
-        manifest["status"] = "partial" if manifest["datasets"] else "planned"
-    manifest["completed_at"] = utc_now()
-
-
-def _can_reuse(
-    prior: dict[str, Any] | None,
-    existing: dict[str, Any] | None,
-    current: dict[str, Any],
-) -> bool:
-    if prior is None or prior.get("failures"):
-        return False
-    existing = existing or {}
-    application = existing.get("application", {})
-    current_application = current["application"]
-    runner = existing.get("runner", {})
-    return (
-        bool(application.get("git_sha"))
-        and application.get("git_sha") == current_application["git_sha"]
-        and application.get("dirty_paths") == current_application["dirty_paths"] == []
-        and all(
-            runner.get(key) == current["runner"][key]
-            for key in (
-                "registry_sha256",
-                "registry_profile",
-                "moabb_release",
-                "execution_profile",
-                "python",
-                "platform",
-                "dependencies",
-            )
-        )
-        and existing.get("resource_policy", {}).get("data_root")
-        == current["resource_policy"]["data_root"]
-    )
-
-
-def _read_existing_manifest(path: Path) -> dict[str, Any] | None:
-    payload = _read_json(path)
-    if payload is not None:
-        validate_evidence_manifest(payload)
-    return payload
-
-
-def _read_json(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise ValueError(f"Expected a JSON object: {path}")
-    return payload
-
-
-def _validate_run_id(run_id: str) -> None:
-    if not RUN_ID_PATTERN.fullmatch(run_id):
-        raise ValueError(
-            "run-id must start with an alphanumeric character and contain only "
-            "letters, digits, dot, underscore, or hyphen"
-        )
 
 
 def _print_summary(payload: dict[str, Any]) -> None:

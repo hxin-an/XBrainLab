@@ -19,14 +19,17 @@ from scripts.validation.moabb_user_journeys.storage import (
 
 
 def test_plan_is_no_download_serial_and_below_cap(tmp_path, monkeypatch) -> None:
-    registry = load_registry()
     monkeypatch.setattr(
         "scripts.validation.moabb_user_journeys.storage.REPO_ROOT", tmp_path
     )
 
-    plan = build_plan(registry)
+    path = tmp_path / "plan.json"
+    assert journeys.main(["plan", "--output", str(path)]) == 0
+    plan = json.loads(path.read_text(encoding="utf-8"))
+    with pytest.raises(FileNotFoundError, match="Cached dataset file is missing"):
+        journeys.main(["validate", "--plan", str(path), "--files-only"])
 
-    assert list(tmp_path.iterdir()) == []
+    assert list(tmp_path.iterdir()) == [path]
     assert plan["validated"] is True
     assert plan["serial_downloads"] is True
     assert plan["expected_download_bytes"] == 979_833_042
@@ -101,20 +104,8 @@ def test_cache_validation_requires_exact_existing_bytes(
     assert path.read_bytes() == content if content is not None else not path.exists()
 
 
-@pytest.mark.parametrize(
-    "argv",
-    [["plan"], ["validate", "--files-only"], ["run-resume", "--run-id", "audit"]],
-)
-def test_existing_cache_workflow_commands_remain_available(argv: list[str]) -> None:
-    args = journeys.build_parser().parse_args(argv)
-
-    assert args.action == argv[0]
-
-
 @pytest.mark.parametrize("run_id", ["../escape", ".", "nested/run"])
-def test_journey_and_capture_reject_unsafe_run_ids_before_loading_files(run_id):
-    with pytest.raises(ValueError, match="run-id"):
-        journeys.main(["run-resume", "--run-id", run_id])
+def test_capture_rejects_unsafe_run_ids_before_loading_files(run_id):
     with pytest.raises(ValueError, match="run-id"):
         capture.main(["--run-id", run_id])
 
