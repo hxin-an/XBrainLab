@@ -25,9 +25,31 @@ def source(tmp_path, isolated_handoff_git_environment):
     (root / "poetry.lock").write_text("package = []\n")
     (root / ".gitignore").write_text("build/\n")
     (root / "run.py").write_text("pass\n")
+    guard = root / "scripts/validation/active_checkout.py"
+    guard.parent.mkdir(parents=True)
+    guard.write_text("pass\n")
     manual.git(root, "add", ".")
     manual.git(root, "commit", "-qm", "baseline")
     return root
+
+
+def test_preflight_finds_the_target_revisions_checkout_guard(source):
+    current = source / "scripts/validation/active_checkout.py"
+    previous = source / "scripts/dev/active_checkout.py"
+    current_sha = manual.git(source, "rev-parse", "HEAD")
+    previous.parent.mkdir()
+    current.rename(previous)
+    manual.git(source, "add", "-A")
+    manual.git(source, "commit", "-qm", "other directory")
+    other_sha = manual.git(source, "rev-parse", "HEAD")
+    assert manual.verify_environment(source, current_sha) == current
+    assert manual.verify_environment(source, other_sha) == previous
+
+    current.write_text("pass\n")
+    manual.git(source, "add", ".")
+    manual.git(source, "commit", "-qm", "ambiguous")
+    with pytest.raises(RuntimeError, match="checkout guard"):
+        manual.verify_environment(source, manual.git(source, "rev-parse", "HEAD"))
 
 
 def test_exact_source_rejects_wrong_sha_and_dirty_files(source):
@@ -242,7 +264,8 @@ def test_launch_requires_the_local_model_but_not_optional_rag_embedding(
     )
     monkeypatch.setattr(manual, "os", fake_os)
     monkeypatch.setattr(manual, "verify_source", lambda *_args: sha)
-    monkeypatch.setattr(manual, "verify_environment", lambda *_args: None)
+    guard = source_root / "scripts/validation/active_checkout.py"
+    monkeypatch.setattr(manual, "verify_environment", lambda *_args: guard)
     monkeypatch.setattr(manual, "manual_lock", lambda _source: nullcontext())
     monkeypatch.setattr(manual, "_run_root", lambda *_args: run)
     monkeypatch.setattr(manual.runpy, "run_path", run_path)

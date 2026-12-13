@@ -57,8 +57,8 @@ def verify_source(source: Path, sha: str) -> str:
     return sha
 
 
-def verify_environment(source: Path, sha: str) -> None:
-    """Read target dependency metadata before switching the worktree."""
+def verify_environment(source: Path, sha: str) -> Path:
+    """Check dependencies and locate the guard in the requested revision."""
     from packaging.requirements import Requirement
     from packaging.specifiers import SpecifierSet
     from packaging.utils import canonicalize_name
@@ -93,6 +93,21 @@ def verify_environment(source: Path, sha: str) -> None:
             )
         if requirement.specifier and not requirement.specifier.contains(installed):
             raise RuntimeError(f"Shared environment violates {requirement}")
+
+    # Manual tests can select commits on either side of the validation move.
+    guards = git(
+        source,
+        "ls-tree",
+        "-r",
+        "--name-only",
+        sha,
+        "--",
+        "scripts/validation/active_checkout.py",
+        "scripts/dev/active_checkout.py",
+    ).splitlines()
+    if len(guards) != 1:
+        raise RuntimeError("Expected exactly one checkout guard in the candidate")
+    return source / guards[0]
 
 
 def _assert_idle(source: Path) -> None:
@@ -250,7 +265,7 @@ def launch(source: Path, sha: str, cache: Path) -> None:
     if os.name != "nt":
         raise RuntimeError("Manual GUI handoff requires native Windows Python")
     verify_source(source, sha)
-    verify_environment(source, sha)
+    guard_path = verify_environment(source, sha)
     with manual_lock(source):
         verify_source(source, sha)
         run = _run_root(source, sha)
@@ -259,11 +274,9 @@ def launch(source: Path, sha: str, cache: Path) -> None:
         # Product imports may initialize logging, so establish ownership first.
         create_run(source, sha)
         os.environ.update(runtime_environment(run, cache))
-        # Load the existing provenance guard directly: importing the scripts.dev
-        # namespace first would merge the shared env's editable checkout path.
-        guard = runpy.run_path(
-            str(source / "scripts" / "validation" / "active_checkout.py")
-        )
+        # Importing the scripts namespace first could select another checkout.
+        _plain(guard_path)
+        guard = runpy.run_path(str(guard_path))
         guard["assert_active_checkout_import"](source)
         from XBrainLab.llm.core.config import LLMConfig
 
