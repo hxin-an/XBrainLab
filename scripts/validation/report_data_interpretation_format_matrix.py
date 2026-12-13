@@ -84,7 +84,7 @@ REQUIRED_EXTERNAL_LABEL_CONTRACTS = frozenset(
         "txt_event_order",
     }
 )
-INTERNAL_EVENT_CHOICE_PROFILES = frozenset(
+REQUIRED_INTERNAL_EVENT_PROFILES = frozenset(
     {
         "bbci_internal",
         "cnt_internal",
@@ -92,15 +92,6 @@ INTERNAL_EVENT_CHOICE_PROFILES = frozenset(
         "sccn_internal",
     }
 )
-REQUIRED_INTERNAL_EVENT_PROFILES = INTERNAL_EVENT_CHOICE_PROFILES
-
-
-@dataclass(frozen=True)
-class FixtureFile:
-    """A small synthetic file used only for scan/preview capability reporting."""
-
-    relative_path: str
-    kind: str = "binary"
 
 
 @dataclass(frozen=True)
@@ -110,9 +101,9 @@ class ExpectedCapability:
     coverage_label: str
     filename: str
     format_name: str
-    role: str
-    status: str
     message_contains: str
+    role: str = "eeg"
+    status: str = "needs_review"
 
     def matches(self, row: Mapping[str, Any]) -> bool:
         return (
@@ -132,7 +123,7 @@ class FormatCase:
     source_entry: str
     source_hint: str
     expected_validation: str
-    files: tuple[FixtureFile, ...]
+    files: tuple[str, ...]
     expected_capabilities: tuple[ExpectedCapability, ...]
 
 
@@ -222,7 +213,6 @@ def _recording_case(
     format_name: str,
     boundary: str,
     *,
-    kind: str = "binary",
     status: str = "needs_review",
     validation: str = "needs_confirmation",
 ) -> FormatCase:
@@ -233,10 +223,10 @@ def _recording_case(
         source_entry=filename,
         source_hint="file",
         expected_validation=validation,
-        files=(FixtureFile(filename, kind),),
+        files=(filename,),
         expected_capabilities=(
             ExpectedCapability(
-                coverage, filename, format_name, "eeg", status, boundary
+                coverage, filename, format_name, boundary, status=status
             ),
         ),
     )
@@ -250,25 +240,22 @@ FORMAT_CASES: tuple[FormatCase, ...] = (
         source_hint="auto",
         expected_validation="safe",
         files=(
-            FixtureFile("sub-01_ses-01_task-mi_run-1.gdf"),
-            FixtureFile("sub-01_ses-01_task-mi_run-1.mat", "mat_labels"),
+            "sub-01_ses-01_task-mi_run-1.gdf",
+            "sub-01_ses-01_task-mi_run-1.mat",
         ),
         expected_capabilities=(
             ExpectedCapability(
                 "GDF recording",
                 "sub-01_ses-01_task-mi_run-1.gdf",
                 "GDF",
-                "eeg",
-                "needs_review",
                 "trial anchor",
             ),
             ExpectedCapability(
                 "MAT labels",
                 "sub-01_ses-01_task-mi_run-1.mat",
                 "MAT labels",
-                "external_labels",
-                "needs_review",
                 "variable selection",
+                role="external_labels",
             ),
         ),
     ),
@@ -295,7 +282,6 @@ FORMAT_CASES: tuple[FormatCase, ...] = (
         "EEGLAB SET",
         "EEGLAB",
         "boundary",
-        kind="eeglab_set",
     ),
     FormatCase(
         case_id="brainvision_recording",
@@ -304,26 +290,24 @@ FORMAT_CASES: tuple[FormatCase, ...] = (
         source_hint="folder",
         expected_validation="needs_confirmation",
         files=(
-            FixtureFile("sub-01_ses-01_task-mi_run-1.vhdr", "brainvision_vhdr"),
-            FixtureFile("sub-01_ses-01_task-mi_run-1.vmrk", "brainvision_vmrk"),
-            FixtureFile("sub-01_ses-01_task-mi_run-1.eeg"),
+            "sub-01_ses-01_task-mi_run-1.vhdr",
+            "sub-01_ses-01_task-mi_run-1.vmrk",
+            "sub-01_ses-01_task-mi_run-1.eeg",
         ),
         expected_capabilities=(
             ExpectedCapability(
                 "BrainVision VHDR",
                 "sub-01_ses-01_task-mi_run-1.vhdr",
                 "BrainVision",
-                "eeg",
-                "needs_review",
                 "marker sidecars",
             ),
             ExpectedCapability(
                 "BrainVision VMRK",
                 "sub-01_ses-01_task-mi_run-1.vmrk",
                 "BrainVision markers",
-                "sidecar",
-                "context",
                 "associated .vhdr",
+                role="sidecar",
+                status="context",
             ),
         ),
     ),
@@ -344,21 +328,17 @@ FORMAT_CASES: tuple[FormatCase, ...] = (
         source_hint="auto",
         expected_validation="blocked",
         files=(
-            FixtureFile("dataset_description.json", "dataset_description"),
-            FixtureFile("sub-01/ses-01/eeg/sub-01_ses-01_task-mi_run-1_raw.fif"),
-            FixtureFile(
-                "sub-01/ses-01/eeg/sub-01_ses-01_task-mi_run-1_events.tsv",
-                "bids_events",
-            ),
+            "dataset_description.json",
+            "sub-01/ses-01/eeg/sub-01_ses-01_task-mi_run-1_raw.fif",
+            "sub-01/ses-01/eeg/sub-01_ses-01_task-mi_run-1_events.tsv",
         ),
         expected_capabilities=(
             ExpectedCapability(
                 "BIDS events.tsv",
                 "sub-01_ses-01_task-mi_run-1_events.tsv",
                 "BIDS events",
-                "external_labels",
-                "needs_review",
                 "onset and duration",
+                role="external_labels",
             ),
         ),
     ),
@@ -369,35 +349,32 @@ FORMAT_CASES: tuple[FormatCase, ...] = (
         source_hint="folder",
         expected_validation="blocked",
         files=(
-            FixtureFile("sub-01_ses-01_task-mi_run-1_raw.fif"),
-            FixtureFile("labels.csv", "csv_labels"),
-            FixtureFile("labels.tsv", "tsv_labels"),
-            FixtureFile("labels.txt", "txt_labels"),
+            "sub-01_ses-01_task-mi_run-1_raw.fif",
+            "labels.csv",
+            "labels.tsv",
+            "labels.txt",
         ),
         expected_capabilities=(
             ExpectedCapability(
                 "CSV labels",
                 "labels.csv",
                 "CSV / TSV labels",
-                "external_labels",
-                "needs_review",
                 "label column",
+                role="external_labels",
             ),
             ExpectedCapability(
                 "TSV labels",
                 "labels.tsv",
                 "CSV / TSV labels",
-                "external_labels",
-                "needs_review",
                 "label column",
+                role="external_labels",
             ),
             ExpectedCapability(
                 "TXT labels",
                 "labels.txt",
                 "TXT labels",
-                "external_labels",
-                "needs_review",
                 "trial-order",
+                role="external_labels",
             ),
         ),
     ),
@@ -407,15 +384,15 @@ FORMAT_CASES: tuple[FormatCase, ...] = (
         source_entry="session01_streams.xdf",
         source_hint="device_export",
         expected_validation="blocked",
-        files=(FixtureFile("session01_streams.xdf"),),
+        files=("session01_streams.xdf",),
         expected_capabilities=(
             ExpectedCapability(
                 "XDF / LSL stream export",
                 "session01_streams.xdf",
                 "XDF / LSL",
-                "device_export",
-                "blocked",
                 "stream selection",
+                role="device_export",
+                status="blocked",
             ),
         ),
     ),
@@ -635,108 +612,95 @@ REQUIRED_PUBLIC_SOURCE_WORKFLOW_CASE_IDS = _required_cases_in("public_source")
 REQUIRED_GENERATED_CONTRACT_CASE_IDS = _required_cases_in("generated_contract")
 
 
+def _eeg_facts(
+    filename: str,
+    *,
+    hz: float,
+    channels: int,
+    samples: int,
+    events: int,
+    labels: list[str],
+    unit: str = "unknown",
+    warnings: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Pinned all-EEG sources use volts internally and expose every embedded event."""
+    return {
+        "source_entry": f"tests/fixtures/data/public/{filename}",
+        "sampling_frequency_hz": hz,
+        "channel_count": channels,
+        "channel_type_counts": {"eeg": channels},
+        "channel_unit_counts": {"V": channels},
+        "source_unit_counts": {unit: channels},
+        "sample_count": samples,
+        "embedded_event_count": events,
+        "embedded_event_labels": labels,
+        "interpretation_event_count": events,
+        "import_warnings": [
+            {"category": "RuntimeWarning", "message": message, "count": 1}
+            for message in warnings
+        ],
+    }
+
+
 PUBLIC_FIXTURE_FACT_CONTRACTS: dict[str, dict[str, Any]] = {
-    "public_physionet_rest_edf": {
-        "source_entry": "tests/fixtures/data/public/physionet-eegmmidb-S008R01.edf",
-        "sampling_frequency_hz": 160.0,
-        "channel_count": 64,
-        "channel_type_counts": {"eeg": 64},
-        "channel_unit_counts": {"V": 64},
-        "source_unit_counts": {"uV": 64},
-        "sample_count": 9760,
-        "embedded_event_count": 1,
-        "embedded_event_labels": ["T0"],
-        "interpretation_event_count": 1,
-        "import_warnings": [],
-    },
-    "public_physionet_motor_edf": {
-        "source_entry": "tests/fixtures/data/public/physionet-eegmmidb-S008R04.edf",
-        "sampling_frequency_hz": 160.0,
-        "channel_count": 64,
-        "channel_type_counts": {"eeg": 64},
-        "channel_unit_counts": {"V": 64},
-        "source_unit_counts": {"uV": 64},
-        "sample_count": 19680,
-        "embedded_event_count": 30,
-        "embedded_event_labels": ["T0", "T1", "T2"],
-        "interpretation_event_count": 30,
-        "import_warnings": [],
-    },
-    "public_bbci_gdf": {
-        "source_entry": "tests/fixtures/data/public/bbci-competition-iii-O3VR.gdf",
-        "sampling_frequency_hz": 125.0,
-        "channel_count": 2,
-        "channel_type_counts": {"eeg": 2},
-        "channel_unit_counts": {"V": 2},
-        "source_unit_counts": {"unknown": 2},
-        "sample_count": 729558,
-        "embedded_event_count": 2560,
-        "embedded_event_labels": ["768", "769", "770", "781", "783", "785"],
-        "interpretation_event_count": 2560,
-        "import_warnings": [
-            {
-                "category": "RuntimeWarning",
-                "message": (
-                    "Limited 1 annotation(s) that were expanding outside the data "
-                    "range."
-                ),
-                "count": 1,
-            }
-        ],
-    },
-    "public_sccn_eeglab": {
-        "source_entry": "tests/fixtures/data/public/sccn-eeglab_data.set",
-        "sampling_frequency_hz": 128.0,
-        "channel_count": 32,
-        "channel_type_counts": {"eeg": 32},
-        "channel_unit_counts": {"V": 32},
-        "source_unit_counts": {"unknown": 32},
-        "sample_count": 30504,
-        "embedded_event_count": 154,
-        "embedded_event_labels": ["rt", "square"],
-        "interpretation_event_count": 154,
-        "import_warnings": [],
-    },
-    "public_mne_cnt": {
-        "source_entry": "tests/fixtures/data/public/scan41_short.cnt",
-        "sampling_frequency_hz": 400.0,
-        "channel_count": 128,
-        "channel_type_counts": {"eeg": 128},
-        "channel_unit_counts": {"V": 128},
-        "source_unit_counts": {"unknown": 128},
-        "sample_count": 3070,
-        "embedded_event_count": 6,
-        "embedded_event_labels": ["0", "109", "7"],
-        "interpretation_event_count": 6,
-        "import_warnings": [
-            {
-                "category": "RuntimeWarning",
-                "message": "Could not parse meas date from the header. Setting to None.",
-                "count": 1,
-            },
-            {
-                "category": "RuntimeWarning",
-                "message": (
-                    "Could not define the number of bytes automatically. "
-                    "Defaulting to 2."
-                ),
-                "count": 1,
-            },
-        ],
-    },
-    "public_mne_brainvision": {
-        "source_entry": "tests/fixtures/data/public/test_NO.vhdr",
-        "sampling_frequency_hz": 5000.0,
-        "channel_count": 65,
-        "channel_type_counts": {"eeg": 65},
-        "channel_unit_counts": {"V": 65},
-        "source_unit_counts": {"uV": 65},
-        "sample_count": 2238,
-        "embedded_event_count": 0,
-        "embedded_event_labels": [],
-        "interpretation_event_count": 0,
-        "import_warnings": [],
-    },
+    "public_physionet_rest_edf": _eeg_facts(
+        "physionet-eegmmidb-S008R01.edf",
+        hz=160.0,
+        channels=64,
+        samples=9760,
+        events=1,
+        labels=["T0"],
+        unit="uV",
+    ),
+    "public_physionet_motor_edf": _eeg_facts(
+        "physionet-eegmmidb-S008R04.edf",
+        hz=160.0,
+        channels=64,
+        samples=19680,
+        events=30,
+        labels=["T0", "T1", "T2"],
+        unit="uV",
+    ),
+    "public_bbci_gdf": _eeg_facts(
+        "bbci-competition-iii-O3VR.gdf",
+        hz=125.0,
+        channels=2,
+        samples=729558,
+        events=2560,
+        labels=["768", "769", "770", "781", "783", "785"],
+        warnings=(
+            "Limited 1 annotation(s) that were expanding outside the data range.",
+        ),
+    ),
+    "public_sccn_eeglab": _eeg_facts(
+        "sccn-eeglab_data.set",
+        hz=128.0,
+        channels=32,
+        samples=30504,
+        events=154,
+        labels=["rt", "square"],
+    ),
+    "public_mne_cnt": _eeg_facts(
+        "scan41_short.cnt",
+        hz=400.0,
+        channels=128,
+        samples=3070,
+        events=6,
+        labels=["0", "109", "7"],
+        warnings=(
+            "Could not parse meas date from the header. Setting to None.",
+            "Could not define the number of bytes automatically. Defaulting to 2.",
+        ),
+    ),
+    "public_mne_brainvision": _eeg_facts(
+        "test_NO.vhdr",
+        hz=5000.0,
+        channels=65,
+        samples=2238,
+        events=0,
+        labels=[],
+        unit="uV",
+    ),
     "public_mne_bids_eeg": {
         "source_entry": (
             "tests/fixtures/data/public/mne-bids-tiny-eeg/sub-01/ses-eeg/eeg/"
@@ -888,14 +852,59 @@ EXPECTED_EXTERNAL_CHOICE_SIGNATURES = {
 }
 
 
-GENERATED_LABEL_FILENAMES = {
-    "generated_csv_event_order": "sub-01_task-mi_run-1_labels.csv",
-    "generated_csv_sample_time": "sub-01_task-mi_run-1_labels.csv",
-    "generated_tsv_interval": "sub-01_task-mi_run-1_labels.tsv",
-    "generated_csv_event_code": "sub-01_task-mi_run-1_event_codes.csv",
-    "generated_txt_event_order": "sub-01_task-mi_run-1_labels.txt",
+_ORDER_PULSES = (768, 768, 768, 768)
+_GENERATED_LABELS = {
+    "generated_csv_event_order": (
+        "sub-01_task-mi_run-1_labels.csv",
+        "label\n1\n2\n1\n2\n",
+        _ORDER_PULSES,
+    ),
+    "generated_csv_sample_time": (
+        "sub-01_task-mi_run-1_labels.csv",
+        "sample,label\n50,left\n150,right\n",
+        (),
+    ),
+    "generated_tsv_interval": (
+        "sub-01_task-mi_run-1_labels.tsv",
+        "onset\tduration\tlabel\n0.5\t0.2\tleft\n1.5\t0.3\tright\n",
+        (),
+    ),
+    "generated_csv_event_code": (
+        "sub-01_task-mi_run-1_event_codes.csv",
+        "event_code,label\n11,left\n12,right\n",
+        (11, 12, 11),
+    ),
+    "generated_txt_event_order": (
+        "sub-01_task-mi_run-1_labels.txt",
+        "1\n2\n1\n2\n",
+        _ORDER_PULSES,
+    ),
 }
 GENERATED_EEG_FILENAME = "sub-01_task-mi_run-1_raw.fif"
+
+
+def _recording_facts(
+    mne_data: mne.io.BaseRaw | mne.BaseEpochs, event_summary: Mapping[str, Any]
+) -> dict[str, Any]:
+    channel_types = Counter(str(item) for item in mne_data.get_channel_types())
+    channel_units = Counter(
+        _canonical_channel_unit(channel.get("unit")) for channel in mne_data.info["chs"]
+    )
+    channels = len(mne_data.ch_names)
+    return {
+        "sampling_frequency_hz": float(mne_data.info["sfreq"]),
+        "channel_count": channels,
+        "channel_type_counts": dict(sorted(channel_types.items())),
+        "channel_unit_counts": dict(sorted(channel_units.items())),
+        "source_unit_counts": _source_unit_counts(mne_data, channels),
+        "sample_count": int(mne_data.n_times)
+        if isinstance(mne_data, mne.io.BaseRaw)
+        else len(mne_data.times),
+        "embedded_event_count": int(event_summary.get("count") or 0),
+        "embedded_event_labels": sorted(
+            str(item) for item in event_summary.get("labels", [])
+        ),
+    }
 
 
 def capture_public_fixture_facts(
@@ -926,6 +935,7 @@ def capture_public_fixture_facts(
 
     try:
         with (
+            contextlib.ExitStack() as cleanup,
             warnings.catch_warnings(record=True) as caught_warnings,
             mne.use_log_level("WARNING"),
             contextlib.redirect_stdout(io.StringIO()),
@@ -934,7 +944,11 @@ def capture_public_fixture_facts(
             warnings.simplefilter("always")
             raw = load_raw_data(str(source_path))
             mne_data = raw.get_mne()
-            event_summary = raw.get_event_summary(allow_scan=True)
+            if isinstance(mne_data, mne.io.BaseRaw):
+                cleanup.callback(mne_data.close)
+            result.update(
+                _recording_facts(mne_data, raw.get_event_summary(allow_scan=True))
+            )
     except Exception as exc:
         result["mismatches"] = [
             f"fixture fact load failed: {type(exc).__name__}: {exc}"
@@ -945,33 +959,10 @@ def capture_public_fixture_facts(
         (warning.category.__name__, str(warning.message).strip())
         for warning in caught_warnings
     )
-    channel_types = Counter(str(item) for item in mne_data.get_channel_types())
-    channel_units = Counter(
-        _canonical_channel_unit(channel.get("unit")) for channel in mne_data.info["chs"]
-    )
-    source_units = _source_unit_counts(mne_data, len(mne_data.ch_names))
-    result.update(
-        {
-            "sampling_frequency_hz": float(mne_data.info["sfreq"]),
-            "channel_count": len(mne_data.ch_names),
-            "channel_type_counts": dict(sorted(channel_types.items())),
-            "channel_unit_counts": dict(sorted(channel_units.items())),
-            "source_unit_counts": source_units,
-            "sample_count": len(mne_data.times),
-            "embedded_event_count": int(event_summary.get("count") or 0),
-            "embedded_event_labels": sorted(
-                str(item) for item in event_summary.get("labels", [])
-            ),
-            "import_warnings": [
-                {
-                    "category": category,
-                    "message": message,
-                    "count": count,
-                }
-                for (category, message), count in warning_counts.items()
-            ],
-        }
-    )
+    result["import_warnings"] = [
+        {"category": category, "message": message, "count": count}
+        for (category, message), count in warning_counts.items()
+    ]
     mismatches = public_fixture_fact_mismatches(contract, result)
     result["mismatches"] = mismatches
     result["status"] = "passed" if not mismatches else "failed"
@@ -1032,9 +1023,9 @@ def build_format_capability_snapshot() -> dict[str, Any]:
         for case in FORMAT_CASES:
             case_dir = fixture_root / case.case_id
             _write_case_fixture(case_dir, case)
-            case_result = _run_case(case_dir, case)
-            case_summaries.append(case_result["case_summary"])
-            rows.extend(case_result["rows"])
+            summary, case_rows = _run_case(case_dir, case)
+            case_summaries.append(summary)
+            rows.extend(case_rows)
 
     return {
         "generator": "scripts/validation/report_data_interpretation_format_matrix.py",
@@ -1556,35 +1547,26 @@ def _summarize_evidence_layer(
     }
 
 
+def _write_eeg(path: Path, pulses: tuple[int, ...] = ()) -> None:
+    """Write a short EEG recording, optionally with known event timing."""
+    names = ["Cz", "STI 014"] if pulses else ["Cz"]
+    types = ["eeg", "stim"] if pulses else ["eeg"]
+    data = np.zeros((len(names), 500))
+    if pulses:
+        data[1, 50 : 50 + 100 * len(pulses) : 100] = pulses
+    info = mne.create_info(names, sfreq=100.0, ch_types=cast(Any, types))
+    with contextlib.closing(mne.io.RawArray(data, info, verbose="ERROR")) as raw:
+        raw.save(path, overwrite=True, verbose="ERROR")
+
+
 def _write_generated_contract_fixtures(root: Path) -> None:
-    """Exercise each label parser on its own recording with known event timing."""
-    labels = {
-        "generated_csv_event_order": "label\n1\n2\n1\n2\n",
-        "generated_csv_sample_time": "sample,label\n50,left\n150,right\n",
-        "generated_tsv_interval": "onset\tduration\tlabel\n0.5\t0.2\tleft\n1.5\t0.3\tright\n",
-        "generated_csv_event_code": "event_code,label\n11,left\n12,right\n",
-        "generated_txt_event_order": "1\n2\n1\n2\n",
-    }
+    """Keep each placement contract isolated from the other label files."""
     for case in GENERATED_CONTRACT_CASES:
-        profile = case.choice_profile
         case_dir = root / case.source_entry
         case_dir.mkdir(parents=True, exist_ok=True)
-        pulses: tuple[int, ...] = ()
-        if profile in {"generated_csv_event_order", "generated_txt_event_order"}:
-            pulses = (768, 768, 768, 768)
-        elif profile == "generated_csv_event_code":
-            pulses = (11, 12, 11)
-        names = ["Cz", "STI 014"] if pulses else ["Cz"]
-        types = ["eeg", "stim"] if pulses else ["eeg"]
-        data = np.zeros((len(names), 500), dtype=np.float64)
-        if pulses:
-            data[1, 50 : 50 + 100 * len(pulses) : 100] = pulses
-        info = mne.create_info(names, sfreq=100.0, ch_types=cast(Any, types))
-        raw = mne.io.RawArray(data, info, verbose="ERROR")
-        raw.save(case_dir / GENERATED_EEG_FILENAME, overwrite=True, verbose="ERROR")
-        (case_dir / GENERATED_LABEL_FILENAMES[profile]).write_text(
-            labels[profile], encoding="utf-8"
-        )
+        filename, labels, pulses = _GENERATED_LABELS[case.choice_profile]
+        _write_eeg(case_dir / GENERATED_EEG_FILENAME, pulses)
+        (case_dir / filename).write_text(labels, encoding="utf-8")
 
 
 def build_data_interpretation_validation_snapshot(
@@ -1594,18 +1576,15 @@ def build_data_interpretation_validation_snapshot(
     snapshot = build_format_capability_snapshot()
     real_workflows = build_real_workflow_snapshot(repo_root)
     snapshot["real_workflows"] = real_workflows
+    summary = snapshot["summary"]
+    matched = bool(summary["all_expected_capabilities_match"])
+    passed = bool(real_workflows["summary"]["all_required_passed"])
     snapshot["strict_validation"] = {
-        "ok": bool(
-            snapshot["summary"]["all_expected_capabilities_observed"]
-            and snapshot["summary"]["all_expected_capabilities_match"]
-            and real_workflows["summary"]["all_required_passed"]
-        ),
-        "synthetic_capabilities_match": bool(
-            snapshot["summary"]["all_expected_capabilities_match"],
-        ),
-        "real_workflows_pass": bool(
-            real_workflows["summary"]["all_required_passed"],
-        ),
+        "ok": bool(summary["all_expected_capabilities_observed"])
+        and matched
+        and passed,
+        "synthetic_capabilities_match": matched,
+        "real_workflows_pass": passed,
     }
     return snapshot
 
@@ -1625,21 +1604,26 @@ def _fixture_manifest_evidence(
     case: RealWorkflowCase,
     repo_root: Path,
 ) -> dict[str, Any]:
+    def evidence(status: str, message: str) -> dict[str, Any]:
+        return {
+            "status": status,
+            "manifest_verified": status == "verified",
+            "message": message,
+        }
+
     if not case.fixture_group:
         if case.evidence_scope == "generated_contract":
-            return {
-                "status": "generated",
-                "manifest_verified": False,
-                "message": (
+            return evidence(
+                "generated",
+                (
                     "Generated valid EEG and label files exercise a parser/placement "
                     "contract; they are not public-source evidence."
                 ),
-            }
-        return {
-            "status": "not_applicable",
-            "manifest_verified": False,
-            "message": "Checked-in or test-local fixture; no public manifest required.",
-        }
+            )
+        return evidence(
+            "not_applicable",
+            "Checked-in or test-local fixture; no public manifest required.",
+        )
     from scripts.validation.fetch_public_eeg_fixtures import (
         FIXTURE_GROUPS,
         fixture_file_is_valid,
@@ -1650,11 +1634,9 @@ def _fixture_manifest_evidence(
         None,
     )
     if fixture_group is None:
-        return {
-            "status": "invalid",
-            "manifest_verified": False,
-            "message": f"Fixture manifest group is undefined: {case.fixture_group}",
-        }
+        return evidence(
+            "invalid", f"Fixture manifest group is undefined: {case.fixture_group}"
+        )
     public_dir = resolve_public_fixture_dir(repo_root)
     invalid_files = [
         fixture_file["filename"]
@@ -1666,20 +1648,26 @@ def _fixture_manifest_evidence(
         )
     ]
     if invalid_files:
-        return {
-            "status": "invalid",
-            "manifest_verified": False,
-            "message": "Missing or hash/size-invalid public fixture files: "
+        return evidence(
+            "invalid",
+            "Missing or hash/size-invalid public fixture files: "
             + ", ".join(invalid_files),
-        }
-    return {
-        "status": "verified",
-        "manifest_verified": True,
-        "message": (
+        )
+    return evidence(
+        "verified",
+        (
             f"Pinned public fixture group {case.fixture_group} passed size and hash "
             "verification."
         ),
-    }
+    )
+
+
+_INTERNAL_EVENTS = {
+    "physionet_r04_internal": (("T1", "T2"), ("T0",)),
+    "bbci_internal": (("769", "770"), ("768", "781", "785", "783")),
+    "cnt_internal": (("7",), ("0", "109")),
+    "sccn_internal": ((), ("rt", "square")),
+}
 
 
 def _workflow_choices(
@@ -1696,46 +1684,23 @@ def _workflow_choices(
                 }
             }
         }
-    if case.choice_profile == "physionet_r04_internal":
-        return {
-            "label_carrier": "embedded_events",
-            "internal_event_selection": {
-                "label_event_codes": ["T1", "T2"],
-                "not_label_event_codes": ["T0"],
-                "class_map": {"T1": "left fist", "T2": "right fist"},
-            },
-            "run_event_mappings": {
-                source_path.name: {"T1": "left fist", "T2": "right fist"}
-            },
+    if case.choice_profile in _INTERNAL_EVENTS:
+        codes, excluded = _INTERNAL_EVENTS[case.choice_profile]
+        class_map = {code: code for code in codes}
+        choices: dict[str, Any] = {"label_carrier": "embedded_events"}
+        if case.choice_profile == "physionet_r04_internal":
+            class_map = {"T1": "left fist", "T2": "right fist"}
+            choices["run_event_mappings"] = {source_path.name: class_map.copy()}
+        choices["internal_event_selection"] = {
+            "label_event_codes": list(codes),
+            "not_label_event_codes": list(excluded),
+            "class_map": class_map,
         }
-    internal_profiles = {
-        "bbci_internal": {
-            "label_event_codes": ["769", "770"],
-            "not_label_event_codes": ["768", "781", "785", "783"],
-        },
-        "cnt_internal": {
-            "label_event_codes": ["7"],
-            "not_label_event_codes": ["0", "109"],
-        },
-        "sccn_internal": {
-            "label_event_codes": [],
-            "not_label_event_codes": ["rt", "square"],
-        },
-    }
-    if case.choice_profile in internal_profiles:
-        selection: dict[str, Any] = dict(internal_profiles[case.choice_profile])
-        selection["class_map"] = {code: code for code in selection["label_event_codes"]}
-        return {
-            "label_carrier": "embedded_events",
-            "internal_event_selection": selection,
-        }
+        return choices
     if case.choice_profile == "bids_events":
-        eeg_path = source_path / (
-            "sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest_eeg.vhdr"
-        )
-        events_path = source_path / (
-            "sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest_events.tsv"
-        )
+        stem = "sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest"
+        eeg_path = source_path / f"{stem}_eeg.vhdr"
+        events_path = source_path / f"{stem}_events.tsv"
         return {
             "selected_eeg_files": [str(eeg_path)],
             "label_carrier_choices": {
@@ -1751,19 +1716,13 @@ def _workflow_choices(
                             "keep_event": False,
                             "use_as_class": False,
                         },
-                        "show_stimulus": {
-                            "role": "stimulus",
-                            "keep_event": True,
-                            "use_as_class": True,
-                            "class_name": "show stimulus",
-                        },
+                        **_class_value_decisions({"show_stimulus": "show stimulus"}),
                     },
                 }
             },
         }
-    if case.choice_profile in GENERATED_LABEL_FILENAMES:
-        eeg_path = source_path / GENERATED_EEG_FILENAME
-        label_path = source_path / GENERATED_LABEL_FILENAMES[case.choice_profile]
+    if case.choice_profile in _GENERATED_LABELS:
+        label_path = source_path / _GENERATED_LABELS[case.choice_profile][0]
         choice: dict[str, Any] = {
             "label_field": "label",
             "granularity": "trial",
@@ -1803,7 +1762,7 @@ def _workflow_choices(
         else:
             raise ValueError(f"Unknown generated label profile: {case.choice_profile}")
         choice["value_decisions"] = _class_value_decisions(class_map)
-        choice["target_file"] = eeg_path.name
+        choice["target_file"] = GENERATED_EEG_FILENAME
         return {
             "label_carrier_choices": {str(label_path): choice},
             "class_map": class_map,
@@ -1992,7 +1951,9 @@ def workflow_expectation_mismatches(
     return mismatches
 
 
-def _run_case(case_dir: Path, case: FormatCase) -> dict[str, Any]:
+def _run_case(
+    case_dir: Path, case: FormatCase
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     source_path = case_dir / case.source_entry
     with _report_service() as service:
         scan = service.execute(
@@ -2011,147 +1972,111 @@ def _run_case(case_dir: Path, case: FormatCase) -> dict[str, Any]:
         for item in scan_result.get("format_capabilities", [])
     }
 
-    rows = [
-        _row_for_expected_capability(
-            case=case,
-            expected=expected,
-            actual=capabilities.get(expected.filename),
-            preview_payload=preview_payload,
-            validation_payload=validation_payload,
-        )
-        for expected in case.expected_capabilities
-    ]
-    return {
-        "case_summary": {
-            "case_id": case.case_id,
-            "title": case.title,
-            "source_hint": case.source_hint,
-            "source_entry": case.source_entry,
-            "source_files": [item.relative_path for item in case.files],
-            "source_kind": scan_result["source_kind"],
-            "eeg_files": _names(scan_result.get("eeg_files", [])),
-            "label_carriers": _names(scan_result.get("label_carriers", [])),
-            "warning_count": len(scan_result.get("warnings", [])),
-            "blocked_reasons": list(scan_result.get("blocked_reasons", [])),
-            "preview_summary": preview_payload["summary"],
-            "validation_decision": validation_payload["decision"],
-        },
-        "rows": rows,
-    }
-
-
-def _row_for_expected_capability(
-    *,
-    case: FormatCase,
-    expected: ExpectedCapability,
-    actual: dict[str, Any] | None,
-    preview_payload: dict[str, Any],
-    validation_payload: dict[str, Any],
-) -> dict[str, Any]:
-    observed = actual is not None
-    actual = actual or {}
-    message = str(actual.get("message", ""))
-    matches_expected = (
-        observed
-        and expected.matches(actual)
-        and validation_payload.get("decision") == case.expected_validation
-    )
-    return {
+    decision = validation_payload["decision"]
+    summary = {
         "case_id": case.case_id,
-        "coverage_label": expected.coverage_label,
-        "source_fixture": expected.filename,
+        "title": case.title,
         "source_hint": case.source_hint,
-        "source_kind_validation": case.expected_validation,
-        "format": str(actual.get("format", "")),
-        "role": str(actual.get("role", "")),
-        "status": str(actual.get("status", "")),
-        "message": message,
-        "validation_decision": str(validation_payload.get("decision", "")),
-        "required_confirmations": list(
-            validation_payload.get("required_confirmations", [])
-        ),
-        "blocked_reasons": list(validation_payload.get("blocked_reasons", [])),
-        "preview_summary": str(preview_payload.get("summary", "")),
-        "preview_blocked_reasons": list(preview_payload.get("blocked_reasons", [])),
-        "preview_confirmation_items": list(
-            preview_payload.get("confirmation_items", [])
-        ),
-        "observed": observed,
-        "matches_expected": matches_expected,
+        "source_entry": case.source_entry,
+        "source_files": list(case.files),
+        "source_kind": scan_result["source_kind"],
+        "eeg_files": _names(scan_result.get("eeg_files", [])),
+        "label_carriers": _names(scan_result.get("label_carriers", [])),
+        "warning_count": len(scan_result.get("warnings", [])),
+        "blocked_reasons": list(scan_result.get("blocked_reasons", [])),
+        "preview_summary": preview_payload["summary"],
+        "validation_decision": decision,
     }
+    rows = []
+    for expected in case.expected_capabilities:
+        actual = capabilities.get(expected.filename)
+        observed = actual is not None
+        actual = actual or {}
+        rows.append(
+            {
+                "case_id": case.case_id,
+                "coverage_label": expected.coverage_label,
+                "source_fixture": expected.filename,
+                "source_hint": case.source_hint,
+                "source_kind_validation": case.expected_validation,
+                **{
+                    key: str(actual.get(key, ""))
+                    for key in ("format", "role", "status", "message")
+                },
+                "validation_decision": str(decision),
+                "required_confirmations": list(
+                    validation_payload.get("required_confirmations", [])
+                ),
+                "blocked_reasons": list(validation_payload.get("blocked_reasons", [])),
+                "preview_summary": str(preview_payload.get("summary", "")),
+                "preview_blocked_reasons": list(
+                    preview_payload.get("blocked_reasons", [])
+                ),
+                "preview_confirmation_items": list(
+                    preview_payload.get("confirmation_items", [])
+                ),
+                "observed": observed,
+                "matches_expected": observed
+                and expected.matches(actual)
+                and decision == case.expected_validation,
+            }
+        )
+    return summary, rows
+
+
+_TEXT_FIXTURES = {
+    ".json": json.dumps(
+        {"Name": "XBrainLab format capability fixture", "BIDSVersion": "1.9.0"},
+        indent=2,
+    ),
+    ".csv": "sample,label\n0,left\n250,right\n",
+    ".tsv": "trial\tclass\n1,left\n2,right\n",
+    ".txt": "left\nright\n",
+    ".vhdr": (
+        "Brain Vision Data Exchange Header File Version 1.0\n"
+        "[Common Infos]\n"
+        "DataFile=sub-01_ses-01_task-mi_run-1.eeg\n"
+        "MarkerFile=sub-01_ses-01_task-mi_run-1.vmrk\n"
+    ),
+    ".vmrk": (
+        "Brain Vision Data Exchange Marker File, Version 1.0\n"
+        "[Marker Infos]\n"
+        "Mk1=Stimulus,S  1,1,1,0\n"
+    ),
+}
 
 
 def _write_case_fixture(case_dir: Path, case: FormatCase) -> None:
-    for fixture in case.files:
-        path = case_dir / fixture.relative_path
+    for name in case.files:
+        path = case_dir / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        _write_fixture_file(path, fixture.kind)
-
-
-def _write_fixture_file(path: Path, kind: str) -> None:
-    if path.suffix.lower() == ".fif":
-        info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
-        raw = mne.io.RawArray(np.zeros((1, 500)), info, verbose="ERROR")
-        raw.save(path, overwrite=True, verbose="ERROR")
-    elif kind == "dataset_description":
-        path.write_text(
-            json.dumps(
+        if path.suffix == ".fif":
+            _write_eeg(path)
+        elif path.suffix == ".mat":
+            savemat(
+                str(path),
+                {"classlabel": [[1, 2, 1, 2]], "cue_onset": [[0, 250, 500, 750]]},
+            )
+        elif path.suffix == ".set":
+            savemat(
+                str(path),
                 {
-                    "Name": "XBrainLab format capability fixture",
-                    "BIDSVersion": "1.9.0",
+                    "data": np.zeros((1, 500), dtype=np.float32),
+                    "nbchan": 1,
+                    "pnts": 500,
+                    "trials": 1,
+                    "srate": 100.0,
                 },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-    elif kind == "mat_labels":
-        savemat(
-            str(path),
-            {
-                "classlabel": [[1, 2, 1, 2]],
-                "cue_onset": [[0, 250, 500, 750]],
-            },
-        )
-    elif kind == "eeglab_set":
-        savemat(
-            str(path),
-            {
-                "data": np.zeros((1, 500), dtype=np.float32),
-                "nbchan": 1,
-                "pnts": 500,
-                "trials": 1,
-                "srate": 100.0,
-            },
-            do_compression=False,
-        )
-    elif kind == "bids_events":
-        path.write_text(
-            "onset\tduration\ttrial_type\n0.0\t1.0\tleft\n2.0\t1.0\tright\n",
-            encoding="utf-8",
-        )
-    elif kind == "csv_labels":
-        path.write_text("sample,label\n0,left\n250,right\n", encoding="utf-8")
-    elif kind == "tsv_labels":
-        path.write_text("trial\tclass\n1,left\n2,right\n", encoding="utf-8")
-    elif kind == "txt_labels":
-        path.write_text("left\nright\n", encoding="utf-8")
-    elif kind == "brainvision_vhdr":
-        path.write_text(
-            "Brain Vision Data Exchange Header File Version 1.0\n"
-            "[Common Infos]\n"
-            "DataFile=sub-01_ses-01_task-mi_run-1.eeg\n"
-            "MarkerFile=sub-01_ses-01_task-mi_run-1.vmrk\n",
-            encoding="utf-8",
-        )
-    elif kind == "brainvision_vmrk":
-        path.write_text(
-            "Brain Vision Data Exchange Marker File, Version 1.0\n"
-            "[Marker Infos]\n"
-            "Mk1=Stimulus,S  1,1,1,0\n",
-            encoding="utf-8",
-        )
-    else:
-        path.write_bytes(b"scan-only placeholder\n")
+            )
+        elif name.endswith("_events.tsv"):
+            path.write_text(
+                "onset\tduration\ttrial_type\n0.0\t1.0\tleft\n2.0\t1.0\tright\n",
+                encoding="utf-8",
+            )
+        elif path.suffix in _TEXT_FIXTURES:
+            path.write_text(_TEXT_FIXTURES[path.suffix], encoding="utf-8")
+        else:
+            path.write_bytes(b"scan-only placeholder\n")
 
 
 def _names(paths: Any) -> list[str]:

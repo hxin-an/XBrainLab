@@ -6,9 +6,9 @@ from __future__ import annotations
 import argparse
 import json
 import stat
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 if __package__:
     from scripts.validation.active_checkout import assert_active_checkout_import
@@ -18,8 +18,12 @@ else:
 ROOT = Path(__file__).resolve().parents[2]
 assert_active_checkout_import(ROOT)
 
-from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from scripts.validation.fetch_public_eeg_fixtures import (
+    REPO_PUBLIC_FIXTURE_DIR,
+    resolve_public_fixture_dir,
+)
 from scripts.validation.report_data_interpretation_format_matrix import (
+    PUBLIC_FIXTURE_FACT_CONTRACTS,
     REQUIRED_EXTERNAL_LABEL_CONTRACTS,
     REQUIRED_INTERNAL_EVENT_PROFILES,
     REQUIRED_PUBLIC_SOURCE_FAMILIES,
@@ -42,55 +46,35 @@ MULTIFORMAT_FILES = (
     "A01T-mini-real.vmrk",
     "A01T-mini-real.set",
 )
+
+
+def _public_fixture(case_id: str, family: str, display_format: str) -> dict[str, str]:
+    # Inventory checks the pinned file, including the header inside the BIDS folder.
+    source = Path(PUBLIC_FIXTURE_FACT_CONTRACTS[case_id]["source_entry"])
+    return {
+        "case_id": case_id,
+        "filename": source.relative_to(REPO_PUBLIC_FIXTURE_DIR).as_posix(),
+        "source_family": family,
+        "format": display_format,
+    }
+
+
 PUBLIC_EVENT_RICH_TRAINING_FIXTURES = (
-    {
-        "filename": "physionet-eegmmidb-S008R04.edf",
-        "source_family": "PhysioNet",
-        "format": "EDF",
-    },
-    {
-        "filename": "bbci-competition-iii-O3VR.gdf",
-        "source_family": "BBCI",
-        "format": "GDF",
-    },
+    _public_fixture("public_physionet_motor_edf", "PhysioNet", "EDF"),
+    _public_fixture("public_bbci_gdf", "BBCI", "GDF"),
 )
 PUBLIC_EPOCH_ONLY_FIXTURES = (
-    {
-        "filename": "sccn-eeglab_data.set",
-        "source_family": "SCCN / EEGLAB",
-        "format": "EEGLAB .set",
-    },
-    {
-        "filename": "scan41_short.cnt",
-        "source_family": "MNE testing-data",
-        "format": "CNT",
-    },
+    _public_fixture("public_sccn_eeglab", "SCCN / EEGLAB", "EEGLAB .set"),
+    _public_fixture("public_mne_cnt", "MNE testing-data", "CNT"),
 )
 PUBLIC_IMPORT_ONLY_FIXTURES = (
-    {
-        "filename": "physionet-eegmmidb-S008R01.edf",
-        "source_family": "PhysioNet",
-        "format": "EDF",
-    },
-    {
-        "filename": "test_NO.vhdr",
-        "source_family": "MNE testing-data",
-        "format": "BrainVision .vhdr",
-    },
+    _public_fixture("public_physionet_rest_edf", "PhysioNet", "EDF"),
+    _public_fixture("public_mne_brainvision", "MNE testing-data", "BrainVision .vhdr"),
 )
-PUBLIC_BIDS_FIXTURES = (
-    {
-        "entrypoint": (
-            "mne-bids-tiny-eeg/sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest_eeg.vhdr"
-        ),
-        "source_family": "MNE-BIDS",
-        "format": "BIDS EEG",
-    },
-)
+PUBLIC_BIDS_FIXTURES = (_public_fixture("public_mne_bids_eeg", "MNE-BIDS", "BIDS EEG"),)
 
 
-@dataclass
-class DatasetLayerRow:
+class DatasetLayerRow(NamedTuple):
     """One row in the current dataset validation matrix."""
 
     layer: str
@@ -104,8 +88,7 @@ class DatasetLayerRow:
     notes: str
 
 
-@dataclass
-class DatasetMatrixRequirement:
+class DatasetMatrixRequirement(NamedTuple):
     """One required dataset breadth check for hand-test/release preflight."""
 
     key: str
@@ -150,8 +133,10 @@ def _fixture_inventory(repo_root: Path) -> _FixtureInventory:
     data = repo_root / "tests" / "fixtures" / "data"
     public = resolve_public_fixture_dir(repo_root)
 
-    def available(entries: tuple[dict[str, str], ...], key: str = "filename"):
-        return [entry for entry in entries if _nonempty_file(public / entry[key])]
+    def available(entries: tuple[dict[str, str], ...]):
+        return [
+            entry for entry in entries if _nonempty_file(public / entry["filename"])
+        ]
 
     return _FixtureInventory(
         checked_in_stems=[
@@ -168,7 +153,7 @@ def _fixture_inventory(repo_root: Path) -> _FixtureInventory:
         event_rich=available(PUBLIC_EVENT_RICH_TRAINING_FIXTURES),
         epoch_only=available(PUBLIC_EPOCH_ONLY_FIXTURES),
         import_only=available(PUBLIC_IMPORT_ONLY_FIXTURES),
-        bids=available(PUBLIC_BIDS_FIXTURES, "entrypoint"),
+        bids=available(PUBLIC_BIDS_FIXTURES),
     )
 
 
@@ -176,20 +161,55 @@ def _public_sources(fixtures: list[dict[str, str]]) -> list[str]:
     return sorted({fixture["source_family"] for fixture in fixtures})
 
 
-def _source_label(fixtures: list[dict[str, str]]) -> str:
-    sources = _public_sources(fixtures)
-    return f"{len(sources)} ({', '.join(sources)})" if sources else "not downloaded"
-
-
-def _format_label(fixtures: list[dict[str, str]]) -> str:
-    return ", ".join(fixture["format"] for fixture in fixtures) or "not downloaded"
-
-
 def _dataset_rows(
     inventory: _FixtureInventory,
     workflow_snapshot: dict[str, Any] | None,
 ) -> list[DatasetLayerRow]:
-    workflow_cases = _workflow_cases_by_id(workflow_snapshot)
+    cases = {
+        str(case["case_id"]): case
+        for case in (workflow_snapshot or {}).get("cases", [])
+        if isinstance(case, dict) and case.get("case_id")
+    }
+
+    def status(*case_ids: str) -> str:
+        if not cases:
+            return "workflow not run"
+        passed = sum(cases.get(key, {}).get("status") == "passed" for key in case_ids)
+        return f"scan/preview/validate/apply: {passed}/{len(case_ids)} passed"
+
+    def label_status(case_id: str) -> str:
+        if not cases:
+            return "workflow not run"
+        observations = cases.get(case_id, {}).get("observations", {})
+        return str(observations.get("label_apply_status", "not run"))
+
+    def public_row(
+        layer: str,
+        required: tuple[dict[str, str], ...],
+        available: list[dict[str, str]],
+        *,
+        notes: str,
+        label_attach: str = "no",
+        dataset_generation: str = "no",
+        training_smoke: str = "no",
+        bids: bool = False,
+    ) -> DatasetLayerRow:
+        sources = _public_sources(available)
+        families = ", ".join(sources)
+        if sources and not bids:
+            families = f"{len(sources)} ({families})"
+        return DatasetLayerRow(
+            layer=f"public local-only {layer}",
+            representative_data=", ".join(item["format"] for item in available)
+            or "not downloaded",
+            reproducibility_class="local-only downloaded" if bids else "local-only",
+            source_families=families or "not downloaded",
+            import_facade=status(*(item["case_id"] for item in required)),
+            label_attach=label_attach,
+            dataset_generation=dataset_generation,
+            training_smoke=training_smoke,
+            notes=notes,
+        )
 
     return [
         DatasetLayerRow(
@@ -197,13 +217,8 @@ def _dataset_rows(
             representative_data=", ".join(inventory.checked_in_stems) or "missing",
             reproducibility_class="checked-in",
             source_families="1 (Graz / BCI Competition IV 2a)",
-            import_facade=_workflow_status(
-                workflow_cases,
-                ("checked_in_graz_gdf_mat",),
-            ),
-            label_attach=_label_workflow_status(
-                workflow_cases, "checked_in_graz_gdf_mat"
-            ),
+            import_facade=status("checked_in_graz_gdf_mat"),
+            label_attach=label_status("checked_in_graz_gdf_mat"),
             dataset_generation="separate pipeline integration gate",
             training_smoke="separate one-epoch runner",
             notes=(
@@ -219,35 +234,24 @@ def _dataset_rows(
             ),
             reproducibility_class="checked-in",
             source_families="1 derived source",
-            import_facade=_workflow_status(
-                workflow_cases,
-                (
-                    "derived_fif_raw",
-                    "derived_fif_gz_raw",
-                    "derived_fif_epochs",
-                    "derived_edf",
-                    "derived_bdf",
-                    "derived_brainvision",
-                    "derived_eeglab",
-                ),
+            import_facade=status(
+                "derived_fif_raw",
+                "derived_fif_gz_raw",
+                "derived_fif_epochs",
+                "derived_edf",
+                "derived_bdf",
+                "derived_brainvision",
+                "derived_eeglab",
             ),
             label_attach="no",
             dataset_generation="no",
             training_smoke="no",
             notes="Improves format coverage, not source diversity.",
         ),
-        DatasetLayerRow(
-            layer="public local-only event-rich fixtures",
-            representative_data=_format_label(inventory.event_rich),
-            reproducibility_class="local-only",
-            source_families=_source_label(inventory.event_rich),
-            import_facade=_workflow_status(
-                workflow_cases,
-                (
-                    "public_physionet_motor_edf",
-                    "public_bbci_gdf",
-                ),
-            ),
+        public_row(
+            "event-rich fixtures",
+            PUBLIC_EVENT_RICH_TRAINING_FIXTURES,
+            inventory.event_rich,
             label_attach="reviewed internal events",
             dataset_generation="separate cross-source integration gate",
             training_smoke="separate strict cross-source runner",
@@ -256,15 +260,10 @@ def _dataset_rows(
                 "class semantics, but remains local-only."
             ),
         ),
-        DatasetLayerRow(
-            layer="public local-only import/preprocess boundary fixtures",
-            representative_data=_format_label(inventory.epoch_only),
-            reproducibility_class="local-only",
-            source_families=_source_label(inventory.epoch_only),
-            import_facade=_workflow_status(
-                workflow_cases,
-                ("public_sccn_eeglab", "public_mne_cnt"),
-            ),
+        public_row(
+            "import/preprocess boundary fixtures",
+            PUBLIC_EPOCH_ONLY_FIXTURES,
+            inventory.epoch_only,
             label_attach="reviewed events; no supervised class claim",
             dataset_generation="no; epoch creation checked separately",
             training_smoke="supervised epoch blocked by contract",
@@ -274,36 +273,22 @@ def _dataset_rows(
                 "reviewed event selection, and epoch creation only."
             ),
         ),
-        DatasetLayerRow(
-            layer="public local-only import-only fixtures",
-            representative_data=_format_label(inventory.import_only),
-            reproducibility_class="local-only",
-            source_families=_source_label(inventory.import_only),
-            import_facade=_workflow_status(
-                workflow_cases,
-                ("public_physionet_rest_edf", "public_mne_brainvision"),
-            ),
-            label_attach="no",
-            dataset_generation="no",
-            training_smoke="no",
+        public_row(
+            "import-only fixtures",
+            PUBLIC_IMPORT_ONLY_FIXTURES,
+            inventory.import_only,
             notes=(
                 "Still useful for source/format breadth, but these fixtures do not"
                 " currently provide a training-smoke path."
             ),
         ),
-        DatasetLayerRow(
-            layer="public local-only BIDS EEG fixture",
-            representative_data=_format_label(inventory.bids),
-            reproducibility_class="local-only downloaded",
-            source_families=", ".join(_public_sources(inventory.bids))
-            or "not downloaded",
-            import_facade=_workflow_status(
-                workflow_cases,
-                ("public_mne_bids_eeg",),
-            ),
-            label_attach=_label_workflow_status(workflow_cases, "public_mne_bids_eeg"),
+        public_row(
+            "BIDS EEG fixture",
+            PUBLIC_BIDS_FIXTURES,
+            inventory.bids,
+            bids=True,
+            label_attach=label_status("public_mne_bids_eeg"),
             dataset_generation="epoch handoff; creation checked separately",
-            training_smoke="no",
             notes=(
                 "Protects folder-level BIDS-EEG scan, events.tsv placement, "
                 "events sidecars, recipe replay, and epoch handoff; not a full "
@@ -311,39 +296,6 @@ def _dataset_rows(
             ),
         ),
     ]
-
-
-def _workflow_cases_by_id(
-    workflow_snapshot: dict[str, Any] | None,
-) -> dict[str, dict[str, Any]]:
-    if workflow_snapshot is None:
-        return {}
-    cases = workflow_snapshot.get("cases", [])
-    return {
-        str(case["case_id"]): case
-        for case in cases
-        if isinstance(case, dict) and case.get("case_id")
-    }
-
-
-def _workflow_status(
-    cases: dict[str, dict[str, Any]],
-    case_ids: tuple[str, ...],
-) -> str:
-    if not cases:
-        return "workflow not run"
-    passed = sum(cases.get(key, {}).get("status") == "passed" for key in case_ids)
-    return f"scan/preview/validate/apply: {passed}/{len(case_ids)} passed"
-
-
-def _label_workflow_status(
-    cases: dict[str, dict[str, Any]],
-    case_id: str,
-) -> str:
-    if not cases:
-        return "workflow not run"
-    observations = cases.get(case_id, {}).get("observations", {})
-    return str(observations.get("label_apply_status", "not run"))
 
 
 def _dataset_requirements(
@@ -391,11 +343,8 @@ def _dataset_requirements(
             key="public_epoch_only_sources",
             label="Public import/preprocess source diversity",
             ok=len(inventory.epoch_only) == len(PUBLIC_EPOCH_ONLY_FIXTURES),
-            observed=(
-                ", ".join(str(fixture["filename"]) for fixture in inventory.epoch_only)
-                if inventory.epoch_only
-                else "none"
-            ),
+            observed=", ".join(item["filename"] for item in inventory.epoch_only)
+            or "none",
             required=(
                 "the fixed SCCN EEGLAB and MNE CNT load/preprocess/epoch fixtures; "
                 "neither is supervised training evidence"
@@ -405,11 +354,8 @@ def _dataset_requirements(
             key="public_bids_eeg",
             label="Public BIDS EEG folder fixture",
             ok=bool(inventory.bids),
-            observed=(
-                ", ".join(str(fixture["source_family"]) for fixture in inventory.bids)
-                if inventory.bids
-                else "none"
-            ),
+            observed=", ".join(item["source_family"] for item in inventory.bids)
+            or "none",
             required=("downloaded MNE-BIDS tiny EEG root with events.tsv and sidecars"),
         ),
         DatasetMatrixRequirement(
@@ -517,10 +463,10 @@ def _matrix_details(
 ) -> dict[str, Any]:
     requirements = _dataset_requirements(inventory, workflows)
     return {
-        "rows": [asdict(row) for row in _dataset_rows(inventory, workflows)],
+        "rows": [row._asdict() for row in _dataset_rows(inventory, workflows)],
         "strict_validation": {
             "ok": all(requirement.ok for requirement in requirements),
-            "requirements": [asdict(requirement) for requirement in requirements],
+            "requirements": [requirement._asdict() for requirement in requirements],
         },
     }
 
