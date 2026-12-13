@@ -922,6 +922,11 @@ def test_cancelled_shutdown_resubmits_3d_publication_to_true_worker(
         def Initialize(self) -> None:
             return
 
+        def close(self) -> bool:
+            self._closed = True
+            self._RenderWindow = self.iren = None
+            return super().close()
+
     def prepare_engine(*_args, **_kwargs):
         nonlocal prepare_count
         prepare_count += 1
@@ -978,7 +983,8 @@ def test_cancelled_shutdown_resubmits_3d_publication_to_true_worker(
     assert all(thread_id != threading.get_ident() for thread_id in worker_threads)
 
 
-def test_shared_saliency_selector_drives_real_3d_worker(qtbot, monkeypatch):
+@pytest.mark.parametrize("switch", ["after", "during", "back", "burst", "shutdown"])
+def test_shared_saliency_selector_drives_real_3d_worker(qtbot, monkeypatch, switch):
     panel = _make_panel(qtbot)
     coverage = SaliencyMethodCoverageSnapshot(
         method="Gradient",
@@ -1033,23 +1039,43 @@ def test_shared_saliency_selector_drives_real_3d_worker(qtbot, monkeypatch):
             data=data,
         )
 
+    def choose(key):
+        index = panel.saliency_combo.findData(key)
+        assert index >= 0
+        panel.saliency_combo.setCurrentIndex(index)
+
+    def on_terminal(_generation, _publication, phase):
+        # The panel receives this signal queued, after this slot.
+        if phase != "completed" or len(rendered_keys) != 1:
+            return
+        choose("1")
+        if switch in {"back", "burst"}:
+            choose("0")
+        if switch == "burst":
+            choose("1")
+        if switch == "shutdown":
+            panel.begin_native_render_shutdown()
+
+    def settled():
+        return panel.native_render_work_idle() and not panel._native_render_bindings
+
+    if switch != "after":
+        panel.tab_3d.render_terminal.connect(on_terminal)
+    expected = ["0"] if switch in {"back", "shutdown"} else ["0", "1"]
     assert panel._query_port is not None
     with patch.object(panel._query_port.get_saliency_render, "side_effect", render):
         panel.on_update()
+        if switch == "after":
+            qtbot.waitUntil(lambda: bool(rendered_keys) and settled(), timeout=3000)
+            assert panel.saliency_combo.currentData() == "0"
+            choose("1")
         qtbot.waitUntil(
-            lambda: bool(rendered_keys) and panel.native_render_work_idle(),
-            timeout=3000,
-        )
-        assert panel.saliency_combo.currentData() == "0"
-        index = panel.saliency_combo.findData("1")
-        assert index >= 0
-        panel.saliency_combo.setCurrentIndex(index)
-        qtbot.waitUntil(
-            lambda: len(rendered_keys) == 2 and panel.native_render_work_idle(),
+            lambda: len(rendered_keys) == len(expected) and settled(),
             timeout=3000,
         )
 
-    assert [key for key, _thread in rendered_keys] == ["0", "1"]
+    assert panel.saliency_combo.currentData() == ("0" if switch == "back" else "1")
+    assert [key for key, _thread in rendered_keys] == expected
     assert all(worker != threading.get_ident() for _key, worker in rendered_keys)
 
 

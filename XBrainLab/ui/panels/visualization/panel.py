@@ -207,6 +207,7 @@ class _NativeRenderBinding:
     operation_id: str
     request: SaliencyRenderRequest
     display_key: tuple[object, ...]
+    refresh_after_commit: bool = False
 
     def matches(self, generation: int, publication_generation: int) -> bool:
         return (
@@ -1152,17 +1153,23 @@ class VisualizationPanel(BasePanel):
         )
         if isinstance(current_widget, BaseSaliencyView):
             current_widget.set_detail_interactions_enabled(display_mode == "single")
-        active_binding = self._native_render_bindings.get(current_widget)
-        if (
-            active_binding is not None
-            and active_binding.request == publication_request
-            and active_binding.display_key == display_key
-        ):
-            return
-        if active_binding is not None and not self._cancel_native_render_binding(
-            current_widget
-        ):
-            return
+        binding = self._native_render_bindings.get(current_widget)
+        if binding is not None:
+            changed = (binding.request, binding.display_key) != (
+                publication_request,
+                display_key,
+            )
+            # A committed render can no longer be cancelled, but its terminal
+            # signal may still be queued. Keep only the latest selection.
+            if not changed or not self._cancel_native_render_binding(current_widget):
+                if (
+                    changed != binding.refresh_after_commit
+                    and self._native_render_bindings.get(current_widget) is binding
+                ):
+                    self._native_render_bindings[current_widget] = replace(
+                        binding, refresh_after_commit=changed
+                    )
+                return
         render_publication = self._saliency_render_cache.get(publication_request)
         if render_publication is None:
             self._request_saliency_render(publication_request)
@@ -2021,9 +2028,17 @@ class VisualizationPanel(BasePanel):
             phase,
             operation_id=operation_id,
         )
-        if not settle_compute or not self._settle_rendered_compute(
-            publication_generation
+        if not settle_compute:
+            return
+        if (
+            binding.refresh_after_commit
+            and not self._native_render_shutdown_requested
+            and widget is self._current_saliency_view()
+            and widget not in self._native_render_bindings
         ):
+            self.on_update()
+            return
+        if not self._settle_rendered_compute(publication_generation):
             return
         if phase == "completed":
             show_status_message(self, "Saliency ready")
