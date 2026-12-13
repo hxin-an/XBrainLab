@@ -14,30 +14,36 @@ from scripts.validation.run_app_polish_ui_dpi_gate import (
 )
 
 
-def _capture(scale: float) -> dict[str, object]:
-    return {
-        "requested_scale_factor": scale,
-        "observed_device_pixel_ratio": scale,
-        "platform_system": "Windows",
-        "qt_platform": "windows",
-        "evidence_path": (f"scale-{round(scale * 100):03d}/app-polish-evidence.json"),
-        "evidence_valid": True,
-        "selected_surfaces": list(DPI_APP_POLISH_SURFACES),
-    }
+@pytest.fixture
+def matrix():
+    captures = [
+        {
+            "requested_scale_factor": scale,
+            "observed_device_pixel_ratio": scale,
+            "platform_system": "Windows",
+            "qt_platform": "windows",
+            "evidence_path": f"scale-{round(scale * 100):03d}/app-polish-evidence.json",
+            "evidence_valid": True,
+            "selected_surfaces": list(DPI_APP_POLISH_SURFACES),
+        }
+        for scale in REQUIRED_SCALE_FACTORS
+    ]
+    return build_dpi_gate_manifest(
+        captures=captures, source_identity={"source_digest": "a" * 64}
+    )
 
 
-def test_dpi_gate_requires_exact_windows_100_125_150_matrix():
+def _validate(matrix):
+    return validate_dpi_gate_manifest(
+        json.loads(json.dumps(matrix)), expected_source_digest="a" * 64
+    )
+
+
+def test_dpi_gate_requires_exact_windows_100_125_150_matrix(matrix):
     assert REQUIRED_SCALE_FACTORS == (1.0, 1.25, 1.5)
-    payload = build_dpi_gate_manifest(
-        captures=[_capture(scale) for scale in REQUIRED_SCALE_FACTORS],
-        source_identity={"source_digest": "a" * 64},
-    )
-
-    ok, reason = validate_dpi_gate_manifest(
-        payload,
-        expected_source_digest="a" * 64,
-    )
-
+    assert len(DPI_APP_POLISH_SURFACES) == 20
+    assert not any(name.startswith("assistant-") for name in DPI_APP_POLISH_SURFACES)
+    ok, reason = _validate(matrix)
     assert ok, reason
 
 
@@ -47,20 +53,10 @@ def test_dpi_gate_requires_exact_windows_100_125_150_matrix():
 @pytest.mark.parametrize(
     "value", [float("nan"), float("inf"), float("-inf"), "NaN", True, 10**400]
 )
-def test_dpi_gate_rejects_invalid_scale_from_json(field, value):
-    payload = build_dpi_gate_manifest(
-        captures=[_capture(scale) for scale in REQUIRED_SCALE_FACTORS],
-        source_identity={"source_digest": "a" * 64},
-    )
-    captures = payload["captures"]
-    assert isinstance(captures, list)
-    captures[0][field] = value
-    loaded = json.loads(json.dumps(payload))
-
-    ok, reason = validate_dpi_gate_manifest(loaded, expected_source_digest="a" * 64)
-
-    assert not ok
-    assert reason
+def test_dpi_gate_rejects_invalid_scale_from_json(matrix, field, value):
+    matrix["captures"][0][field] = value
+    ok, reason = _validate(matrix)
+    assert not ok and reason
 
 
 @pytest.mark.parametrize(
@@ -70,29 +66,24 @@ def test_dpi_gate_rejects_invalid_scale_from_json(field, value):
         {"platform_system": "Linux"},
         {"qt_platform": "offscreen"},
         {"selected_surfaces": []},
+        {"evidence_path": "scale-125/app-polish-evidence.json"},
+        {"requested_scale_factor": 1.25},
+        {"observed_device_pixel_ratio": 1.04},
     ],
 )
-def test_dpi_gate_requires_all_native_windows_surfaces(change):
-    captures = [_capture(scale) for scale in REQUIRED_SCALE_FACTORS]
+def test_dpi_gate_requires_all_native_windows_surfaces(matrix, change):
     if change is None:
-        captures.pop()
+        matrix["captures"].pop()
     else:
-        captures[0].update(change)
-    payload = build_dpi_gate_manifest(
-        captures=captures,
-        source_identity={"source_digest": "a" * 64},
-    )
-
-    ok, reason = validate_dpi_gate_manifest(
-        payload,
-        expected_source_digest="a" * 64,
-    )
-
+        matrix["captures"][0].update(change)
+    ok, reason = _validate(matrix)
     assert not ok
     assert "Windows" in reason or "scale" in reason
 
 
-def test_capture_scale_forces_native_windows_qt_and_exact_scale(monkeypatch, tmp_path):
+def test_capture_scale_forces_native_windows_qt_and_exact_scale(
+    matrix, monkeypatch, tmp_path
+):
     observed = {}
 
     def fake_run(command, **kwargs):
@@ -133,10 +124,7 @@ def test_capture_scale_forces_native_windows_qt_and_exact_scale(monkeypatch, tmp
     assert record["evidence_valid"] is False
     assert "schema" in str(record["validation_reason"])
 
-    payload = build_dpi_gate_manifest(
-        captures=[_capture(1.0), record, _capture(1.5)],
-        source_identity={"source_digest": "a" * 64},
-    )
-    ok, reason = validate_dpi_gate_manifest(payload, expected_source_digest="a" * 64)
+    matrix["captures"][1] = record
+    ok, reason = _validate(matrix)
     assert not ok
     assert "failed" in reason

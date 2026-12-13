@@ -15,14 +15,16 @@ Expected usage in WSL/headless environments:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import platform
 import stat
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__" and not __package__:
@@ -43,6 +45,7 @@ from PyQt6.QtWidgets import QApplication
 from scripts.validation.app_polish_capture_contract import FILTERING_SURFACES
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
+    image_is_nearly_black,
     is_nearly_black,
     screenshot_manifest,
     validate_source_identity,
@@ -73,6 +76,8 @@ AI_DOCK_STEP = "ai-dock"
 # Lazy panel materialization, dock resizing, and the final Qt polish/repaint each
 # use queued event-loop work. Capturing earlier can record a partially repainted
 # frame even though the live widget geometry is already correct.
+# PyQt exposes qWait as a static function despite the instance-method stub.
+_wait = cast(Callable[[int], None], QTest.qWait)
 PANEL_PAINT_SETTLE_MS = 300
 CONSECUTIVE_FRAME_SETTLE_MS = 80
 MAX_CONSECUTIVE_FRAME_CHANGED_RATIO = 0.02
@@ -95,17 +100,18 @@ EXPECTED_UI_ARTIFACTS = (
 )
 
 
-def compare_ui_images(
-    reference_path: Path,
-    candidate_path: Path,
+def _read_frame(path: Path, expected: Mapping[str, object]) -> Image.Image:
+    """Decode only the bytes bound to the evidence or its approved reference."""
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected["sha256"]:
+        raise ValueError(f"UI baseline changed during comparison: {path.name}.")
+    with Image.open(BytesIO(data)) as image:
+        return image.convert("RGB")
+
+
+def _compare_rgb(
+    reference_rgb: Image.Image, candidate_rgb: Image.Image
 ) -> tuple[str, dict[str, float | str]]:
-    """Compare one candidate frame with its explicitly approved reference."""
-    with (
-        Image.open(reference_path) as reference_image,
-        Image.open(candidate_path) as candidate_image,
-    ):
-        reference_rgb = reference_image.convert("RGB")
-        candidate_rgb = candidate_image.convert("RGB")
     if reference_rgb.size != candidate_rgb.size:
         return (
             "fail",
@@ -178,37 +184,40 @@ def _is_default_environment(value: object) -> bool:
     )
 
 
-def compare_ui_artifacts(
+def _compare_ui_artifacts(
     artifacts_dir: Path,
-    *,
     reference_dir: Path,
+    screenshots: Mapping[str, Mapping[str, object]],
+    references: Mapping[str, Mapping[str, object]],
 ) -> tuple[dict[str, dict[str, float | str]] | None, str]:
-    """Return measured comparisons only for a complete, passing frame set."""
+    """Measure drift and blank pixels from one decode of each bound image."""
     if reason := _capture_path_error(artifacts_dir, reference_dir):
         return None, reason
     missing = [
-        name for name in EXPECTED_UI_ARTIFACTS if not (artifacts_dir / name).is_file()
+        name for name in EXPECTED_UI_ARTIFACTS if not screenshots[name]["exists"]
     ]
     if missing:
         return None, f"Missing UI artifacts: {', '.join(missing)}"
-    unusable = [
-        name for name in EXPECTED_UI_ARTIFACTS if is_nearly_black(artifacts_dir / name)
-    ]
-    if unusable:
-        return None, f"Nearly black UI artifacts: {', '.join(unusable)}"
+    unusable = []
     missing_references = [
-        name for name in EXPECTED_UI_ARTIFACTS if not (reference_dir / name).is_file()
+        name for name in EXPECTED_UI_ARTIFACTS if not references[name]["exists"]
     ]
-    if missing_references:
-        return None, f"Missing UI references: {', '.join(missing_references)}"
 
     mismatches: list[str] = []
-    matched_metrics: list[tuple[float, float]] = []
+    max_mean = max_changed = 0.0
     comparisons = {}
     for filename in EXPECTED_UI_ARTIFACTS:
-        status, metrics = compare_ui_images(
-            reference_dir / filename, artifacts_dir / filename
-        )
+        try:
+            candidate = _read_frame(artifacts_dir / filename, screenshots[filename])
+            if image_is_nearly_black(candidate):
+                unusable.append(filename)
+                continue
+            if missing_references:
+                continue
+            reference = _read_frame(reference_dir / filename, references[filename])
+        except (OSError, ValueError) as exc:
+            return None, str(exc)
+        status, metrics = _compare_rgb(reference, candidate)
         comparisons[filename] = {"status": status, **metrics}
         if status != "pass":
             if metrics.get("reason") == "size mismatch":
@@ -222,13 +231,14 @@ def compare_ui_artifacts(
                     f"{float(metrics['changed_ratio']):.2%})"
                 )
             continue
-        matched_metrics.append(
-            (float(metrics["mean_diff"]), float(metrics["changed_ratio"]))
-        )
+        max_mean = max(max_mean, float(metrics["mean_diff"]))
+        max_changed = max(max_changed, float(metrics["changed_ratio"]))
+    if unusable:
+        return None, f"Nearly black UI artifacts: {', '.join(unusable)}"
+    if missing_references:
+        return None, f"Missing UI references: {', '.join(missing_references)}"
     if mismatches:
         return None, f"UI baseline drift: {', '.join(mismatches[:3])}"
-    max_mean = max((mean for mean, _ratio in matched_metrics), default=0.0)
-    max_changed = max((ratio for _mean, ratio in matched_metrics), default=0.0)
     return (
         comparisons,
         f"{len(EXPECTED_UI_ARTIFACTS)} UI artifacts match approved references "
@@ -245,9 +255,15 @@ def build_ui_baseline_evidence(
     qt_style: str,
     device_pixel_ratio: float,
     shutdown: Mapping[str, object],
-    comparisons: Mapping[str, Mapping[str, float | str]],
-) -> dict[str, object]:
-    """Build exact-source evidence only after candidate/reference comparison passes."""
+) -> tuple[dict[str, object] | None, str]:
+    """Bind the recorded measurements to the exact image bytes compared."""
+    screenshots = screenshot_manifest(output_dir, EXPECTED_UI_ARTIFACTS)
+    references = screenshot_manifest(reference_dir, EXPECTED_UI_ARTIFACTS)
+    comparisons, summary = _compare_ui_artifacts(
+        output_dir, reference_dir, screenshots, references
+    )
+    if comparisons is None:
+        return None, summary
     return {
         "schema_version": SCHEMA_VERSION,
         "artifact_type": ARTIFACT_TYPE,
@@ -262,17 +278,17 @@ def build_ui_baseline_evidence(
         },
         "shutdown": dict(shutdown),
         "expected_artifacts": list(EXPECTED_UI_ARTIFACTS),
-        "screenshots": screenshot_manifest(output_dir, EXPECTED_UI_ARTIFACTS),
-        "references": screenshot_manifest(reference_dir, EXPECTED_UI_ARTIFACTS),
+        "screenshots": screenshots,
+        "references": references,
         "comparisons": comparisons,
         "passed": set(comparisons) == set(EXPECTED_UI_ARTIFACTS)
         and all(item.get("status") == "pass" for item in comparisons.values())
         and shutdown_evidence_is_clean(shutdown),
         "claim_boundary": CLAIM_BOUNDARY,
-    }
+    }, summary
 
 
-def validate_ui_baseline_evidence(
+def _validate_baseline_record(
     payload: Mapping[str, object],
     *,
     output_dir: Path,
@@ -320,13 +336,39 @@ def validate_ui_baseline_evidence(
                 return False, f"UI baseline {key} changed: {filename}."
             if not observed["readable"] or observed["format"] != "PNG":
                 return False, f"UI baseline {key} requires a readable PNG: {filename}."
-    measured, summary = compare_ui_artifacts(output_dir, reference_dir=reference_dir)
+    if payload.get("passed") is not True:
+        return False, "UI baseline evidence is not marked passed."
+    if reason := _capture_path_error(output_dir, reference_dir):
+        return False, reason
+    return True, ""
+
+
+def validate_ui_baseline_evidence(
+    payload: Mapping[str, object],
+    *,
+    output_dir: Path,
+    reference_dir: Path = REFERENCE_UI_DIR,
+    current_source_identity: Mapping[str, object] | None = None,
+) -> tuple[bool, str]:
+    """Independently remeasure an existing artifact, even if marked passed."""
+    ok, reason = _validate_baseline_record(
+        payload,
+        output_dir=output_dir,
+        reference_dir=reference_dir,
+        current_source_identity=current_source_identity,
+    )
+    if not ok:
+        return False, reason
+    screenshots, references = payload["screenshots"], payload["references"]
+    if not isinstance(screenshots, Mapping) or not isinstance(references, Mapping):
+        return False, "UI baseline artifact inventory is incomplete."
+    measured, summary = _compare_ui_artifacts(
+        output_dir, reference_dir, screenshots, references
+    )
     if measured is None:
         return False, summary
     if measured != payload.get("comparisons"):
         return False, "UI baseline comparison measurements disagree with the images."
-    if payload.get("passed") is not True:
-        return False, "UI baseline evidence is not marked passed."
     return True, summary
 
 
@@ -394,7 +436,7 @@ def _prepare_capture_step(window, step_target) -> None:
 
 def _capture_panel_frames(app: QApplication, window: MainWindow, output: Path) -> int:
     def grab(path: Path, wait_ms: int, *, announce: bool = False) -> int:
-        QTest.qWait(wait_ms)
+        _wait(wait_ms)
         current = window.stack.currentWidget()
         if current is not None:
             current.repaint()
@@ -414,10 +456,10 @@ def _capture_panel_frames(app: QApplication, window: MainWindow, output: Path) -
 
 
 def _capture_panels(app: QApplication, window: MainWindow, output_dir: Path) -> int:
-    QTest.qWait(2500)
+    _wait(2500)
     for index, (filename, target) in enumerate(CAPTURE_STEPS):
         if index:
-            QTest.qWait(max(0, 500 - PANEL_PAINT_SETTLE_MS))
+            _wait(max(0, 500 - PANEL_PAINT_SETTLE_MS))
         _prepare_capture_step(window, target)
         set_window_geometry(window)
         app.processEvents()
@@ -544,14 +586,8 @@ def main(argv: list[str] | None = None) -> int:
         if source_at_start.get("source_digest") != source_at_end.get("source_digest"):
             print("Product source changed during UI baseline capture.", file=sys.stderr)
             return 6
-        comparisons, summary = compare_ui_artifacts(
-            output_dir, reference_dir=reference_dir
-        )
-        if comparisons is None:
-            print(summary, file=sys.stderr)
-            return 7
         screen = app.primaryScreen()
-        evidence = build_ui_baseline_evidence(
+        evidence, summary = build_ui_baseline_evidence(
             output_dir=output_dir,
             reference_dir=reference_dir,
             source_identity=source_at_end,
@@ -561,16 +597,24 @@ def main(argv: list[str] | None = None) -> int:
                 screen.devicePixelRatio() if screen is not None else 0.0
             ),
             shutdown=shutdown,
-            comparisons=comparisons,
         )
+        if evidence is None:
+            print(summary, file=sys.stderr)
+            return 7
         write_capture_manifest(output_dir / MANIFEST_NAME, evidence)
-        ok, reason = validate_ui_baseline_evidence(
-            evidence,
+        # Re-read the publication and both complete inventories. The hashes bind
+        # the pixels already measured above, so only external readers repeat the diff.
+        published = json.loads((output_dir / MANIFEST_NAME).read_bytes())
+        if published != evidence:
+            print("Published UI baseline evidence changed.", file=sys.stderr)
+            return 8
+        ok, reason = _validate_baseline_record(
+            published,
             output_dir=output_dir,
             reference_dir=reference_dir,
             current_source_identity=source_at_end,
         )
-        print(reason, file=sys.stdout if ok else sys.stderr)
+        print(summary if ok else reason, file=sys.stdout if ok else sys.stderr)
         return 0 if ok else 8
 
 

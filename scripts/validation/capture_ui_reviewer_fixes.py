@@ -46,19 +46,18 @@ from PyQt6.QtWidgets import (
 )
 
 from scripts.validation.capture_artifacts import (
-    collect_screenshot_artifacts,
     collect_source_identity,
     dispose_capture_widget,
     publish_capture_files,
     qt_control_bounds,
     qt_control_text,
     qt_reference_image,
+    screenshot_manifest,
     write_capture_manifest,
 )
 from scripts.validation.capture_config import isolated_capture_config
+from scripts.validation.capture_ui_polish_surfaces import match_control_references
 from scripts.validation.human_like_walkthrough.readiness import (
-    assert_region_has_no_unpainted_block,
-    assert_region_matches_reference,
     capture_stable_pair,
 )
 from scripts.validation.training_evidence_fixture import (
@@ -115,10 +114,53 @@ TRAINING_SETTING_RESOURCE_PREVIEW_SURFACES = {
     percent: filename.replace(".png", "-resource-preview.png")
     for percent, filename in TRAINING_SETTING_SURFACES.items()
 }
+PARSER_MODES = (
+    (
+        "simple",
+        "radio_split",
+        ["Sub01_Ses01.gdf", "Sub02_Ses01.gdf", "Sub03_Ses02.gdf"],
+    ),
+    (
+        "regex",
+        "radio_regex",
+        [
+            "sub-01_ses-01_task-mi_run-01_eeg.gdf",
+            "sub-02_ses-01_task-mi_run-02_eeg.gdf",
+            "sub-03_ses-02_task-mi_run-01_eeg.gdf",
+        ],
+    ),
+    (
+        "folder",
+        "radio_folder",
+        [
+            "/capture/Subject01/ses-01/eeg01.gdf",
+            "/capture/Subject02/ses-01/eeg02.gdf",
+            "/capture/Subject03/ses-02/eeg03.gdf",
+        ],
+    ),
+    ("fixed", "radio_fixed", ["A01T.gdf", "A02E.gdf", "A03T.gdf"]),
+)
+SALIENCY_STATES = (
+    ("saliency-setting-empty.png", ()),
+    ("saliency-setting-single-method.png", ("SmoothGrad",)),
+    (
+        "saliency-setting-multi-method.png",
+        ("SmoothGrad", "SmoothGrad_Squared", "VarGrad"),
+    ),
+)
+IMPORT_STATES = (
+    ("import-review-ready.png", False, False),
+    ("import-review-will-save.png", False, True),
+    ("import-review-loaded-recipe.png", True, False),
+)
+SPLIT_STATES = (
+    ("data-splitting-step-2-ratio.png", False),
+    ("data-splitting-step-2-cross-validation.png", True),
+)
+LOADED_PLOTS = {"preprocess-loaded.png": "time", "preprocess-loaded-psd.png": "psd"}
 REVIEWER_FIX_SURFACES = (
     "preprocess-no-data.png",
-    "preprocess-loaded.png",
-    "preprocess-loaded-psd.png",
+    *LOADED_PLOTS,
     "preprocess-locked.png",
     "preprocess-unavailable.png",
     "preprocessing-history-no-data.png",
@@ -134,18 +176,10 @@ REVIEWER_FIX_SURFACES = (
     "training-history-empty.png",
     *TRAINING_SETTING_SURFACES.values(),
     *TRAINING_SETTING_RESOURCE_PREVIEW_SURFACES.values(),
-    "smart-parser-simple.png",
-    "smart-parser-regex.png",
-    "smart-parser-folder.png",
-    "smart-parser-fixed.png",
-    "import-review-ready.png",
-    "import-review-will-save.png",
-    "import-review-loaded-recipe.png",
-    "saliency-setting-empty.png",
-    "saliency-setting-single-method.png",
-    "saliency-setting-multi-method.png",
-    "data-splitting-step-2-ratio.png",
-    "data-splitting-step-2-cross-validation.png",
+    *(f"smart-parser-{suffix}.png" for suffix, _, _ in PARSER_MODES),
+    *(name for name, _, _ in IMPORT_STATES),
+    *(name for name, _ in SALIENCY_STATES),
+    *(name for name, _ in SPLIT_STATES),
 )
 
 
@@ -205,11 +239,7 @@ def main(argv: list[str] | None = None) -> int:
             _capture_smart_parser_modes(app, staging_dir)
             _capture_extended_review_surfaces(app, staging_dir)
 
-            for filename, loaded, save in (
-                ("import-review-ready.png", False, False),
-                ("import-review-will-save.png", False, True),
-                ("import-review-loaded-recipe.png", True, False),
-            ):
+            for filename, loaded, save in IMPORT_STATES:
                 review = _ready_import_dialog(recipe_loaded=loaded)
                 review.resize(QSize(1100, 800))
                 review._go_to_step(review._step_titles.index("Review and Import"))
@@ -218,18 +248,17 @@ def main(argv: list[str] | None = None) -> int:
                 _capture(app, review, filename, output_dir=staging_dir)
 
             fixture_evidence_at_end = _fixture_evidence(fixture)
-            if fixture_evidence_at_start != fixture_evidence_at_end:
+            if fixture_evidence_at_start != fixture_evidence_at_end or any(
+                runtime_fixture_evidence[key] != value
+                for key, value in fixture_evidence_at_start.items()
+            ):
                 raise RuntimeError("The EEG fixture changed during focused UI capture.")
-            fixture_evidence = {
-                **fixture_evidence_at_start,
-                **runtime_fixture_evidence,
-            }
             source_identity_at_end = collect_source_identity(ROOT, refresh=True)
             _write_evidence_manifest(
                 output_dir=staging_dir,
                 source_identity_at_start=source_identity_at_start,
                 source_identity_at_end=source_identity_at_end,
-                fixture_evidence=fixture_evidence,
+                fixture_evidence=runtime_fixture_evidence,
                 geometry_checks=geometry_checks,
                 plot_checks=plot_checks,
                 generated_at=datetime.now(UTC),
@@ -258,12 +287,7 @@ def _capture_preprocess_states(
     plot_checks = []
     try:
         curves = _observe_loaded_preview_plots(preview)
-        for tab, (plot, filename) in enumerate(
-            (
-                ("time", "preprocess-loaded.png"),
-                ("psd", "preprocess-loaded-psd.png"),
-            )
-        ):
+        for tab, (filename, plot) in enumerate(LOADED_PLOTS.items()):
             preview.plot_tabs.setCurrentIndex(tab)
             pixels = _capture(
                 app,
@@ -511,8 +535,6 @@ def _capture_training_setting_surfaces(
             )
             percent = round(scale * 100)
             capture(TRAINING_SETTING_SURFACES[percent])
-            scroll_bar.setValue(scroll_bar.maximum())
-            app.processEvents()
             checks.append(_observe_training_setting_geometry(dialog, font_scale=scale))
             capture(TRAINING_SETTING_RESOURCE_PREVIEW_SURFACES[percent])
         finally:
@@ -704,6 +726,9 @@ def _observe_training_setting_geometry(
     *,
     font_scale: float,
 ) -> dict[str, Any]:
+    content_scroll, scroll_bar = _training_scroll_controls(dialog)
+    scroll_bar.setValue(scroll_bar.maximum())
+    QApplication.processEvents()
     content_ancestor = dialog.content_widget or dialog
     rows, set_button_rects, issues = _training_rows(dialog, content_ancestor)
     early_stopping = dialog.early_stopping_check
@@ -732,7 +757,6 @@ def _observe_training_setting_geometry(
     footer_rect = _widget_rect_in(dialog, button_box)
     footer_buttons = button_box.buttons()
     footer_button_rects = [_widget_rect_in(dialog, button) for button in footer_buttons]
-    content_scroll, scroll_bar = _training_scroll_controls(dialog)
     footer = {
         "geometry": _rect_payload(footer_rect),
         "button_geometries": [_rect_payload(rect) for rect in footer_button_rects],
@@ -781,8 +805,6 @@ def _observe_training_setting_geometry(
             )
         ),
     }
-    scroll_bar.setValue(scroll_bar.maximum())
-    QApplication.processEvents()
     resource_viewport = content_scroll.viewport()
     if resource_viewport is None:
         raise RuntimeError("Training Setting scroll viewport is unavailable.")
@@ -906,34 +928,8 @@ def _control_text_is_clipped(widget: QWidget) -> bool:
 
 
 def _capture_smart_parser_modes(app: QApplication, output_dir: Path) -> None:
-    modes = (
-        (
-            "simple",
-            "radio_split",
-            ["Sub01_Ses01.gdf", "Sub02_Ses01.gdf", "Sub03_Ses02.gdf"],
-        ),
-        (
-            "regex",
-            "radio_regex",
-            [
-                "sub-01_ses-01_task-mi_run-01_eeg.gdf",
-                "sub-02_ses-01_task-mi_run-02_eeg.gdf",
-                "sub-03_ses-02_task-mi_run-01_eeg.gdf",
-            ],
-        ),
-        (
-            "folder",
-            "radio_folder",
-            [
-                "/capture/Subject01/ses-01/eeg01.gdf",
-                "/capture/Subject02/ses-01/eeg02.gdf",
-                "/capture/Subject03/ses-02/eeg03.gdf",
-            ],
-        ),
-        ("fixed", "radio_fixed", ["A01T.gdf", "A02E.gdf", "A03T.gdf"]),
-    )
-    for suffix, radio_name, filenames in modes:
-        dialog = SmartParserDialog(filenames)
+    for suffix, radio_name, filenames in PARSER_MODES:
+        dialog = SmartParserDialog(list(filenames))
         getattr(dialog, radio_name).setChecked(True)
         if suffix == "simple":
             dialog.split_sep_combo.setCurrentIndex(0)
@@ -952,15 +948,7 @@ def _capture_extended_review_surfaces(
     app: QApplication,
     output_dir: Path,
 ) -> None:
-    saliency_states = (
-        ("saliency-setting-empty.png", ()),
-        ("saliency-setting-single-method.png", ("SmoothGrad",)),
-        (
-            "saliency-setting-multi-method.png",
-            ("SmoothGrad", "SmoothGrad_Squared", "VarGrad"),
-        ),
-    )
-    for filename, selected_methods in saliency_states:
+    for filename, selected_methods in SALIENCY_STATES:
         _capture(
             app,
             saliency_setting_dialog(selected_methods),
@@ -968,13 +956,8 @@ def _capture_extended_review_surfaces(
             output_dir=output_dir,
         )
 
-    for filename, cross_validation in (
-        ("data-splitting-step-2-ratio.png", False),
-        ("data-splitting-step-2-cross-validation.png", True),
-    ):
-        dialog = data_split_capture_dialog(
-            cross_validation=cross_validation,
-        )
+    for filename, cross_validation in SPLIT_STATES:
+        dialog = data_split_capture_dialog(cross_validation=cross_validation)
         _expand_data_splitting_capture(app, dialog)
         _capture(
             app,
@@ -1075,38 +1058,28 @@ def _write_evidence_manifest(
     if generated_at.tzinfo is None:
         raise RuntimeError("Focused UI capture generated_at must be timezone-aware.")
 
-    failed_geometry = [
-        check for check in geometry_checks if not bool(check.get("passed"))
-    ]
-    if failed_geometry:
-        raise RuntimeError(
-            f"Observed Training Setting geometry check failed: {failed_geometry[0]}."
-        )
-    observed_scales = {
-        int(check.get("font_scale_percent", 0)) for check in geometry_checks
-    }
-    expected_scales = {round(scale * 100) for scale in TRAINING_FONT_SCALES}
-    if observed_scales != expected_scales:
+    for check in geometry_checks:
+        if check.get("passed") is not True:
+            raise RuntimeError(
+                f"Observed Training Setting geometry check failed: {check}."
+            )
+    if [check.get("font_scale_percent") for check in geometry_checks] != list(
+        TRAINING_SETTING_SURFACES
+    ):
         raise RuntimeError(
             "Training Setting geometry evidence does not cover "
             "100%, 125%, and 150% font scales."
         )
 
-    failed_plots = [check for check in plot_checks if not bool(check.get("passed"))]
-    if failed_plots:
-        raise RuntimeError(
-            f"Observed loaded preview plot check failed: {failed_plots[0]}."
-        )
-    observed_plot_surfaces = {str(check.get("surface") or "") for check in plot_checks}
-    if observed_plot_surfaces != {
-        "preprocess-loaded.png",
-        "preprocess-loaded-psd.png",
-    }:
+    for check in plot_checks:
+        if check.get("passed") is not True:
+            raise RuntimeError(f"Observed loaded preview plot check failed: {check}.")
+    if [(check.get("surface"), check.get("plot")) for check in plot_checks] != list(
+        LOADED_PLOTS.items()
+    ):
         raise RuntimeError("Loaded preview evidence must cover time and PSD surfaces.")
 
-    screenshots = collect_screenshot_artifacts(
-        {filename: output_dir / filename for filename in REVIEWER_FIX_SURFACES}
-    )
+    screenshots = screenshot_manifest(output_dir, REVIEWER_FIX_SURFACES)
     missing = [
         filename
         for filename, metadata in screenshots.items()
@@ -1114,8 +1087,6 @@ def _write_evidence_manifest(
     ]
     if missing:
         raise RuntimeError(f"Focused UI captures are missing or unreadable: {missing}")
-    for filename, metadata in screenshots.items():
-        metadata["path"] = filename
     payload = {
         "schema_version": 2,
         "artifact_type": "xbrainlab.ui_reviewer_fixes",
@@ -1317,33 +1288,7 @@ def _assert_reviewer_surface_pixels(
             name = control.objectName() or type(control).__name__
             required[f"{name} {index}: {text[:48]}"] = control
 
-    scale_x = captured.width / max(widget.width(), 1)
-    scale_y = captured.height / max(widget.height(), 1)
-    for surface_name, control in required.items():
-        top_left = control.mapTo(widget, QPoint(0, 0))
-        bottom_right = control.mapTo(widget, control.rect().bottomRight())
-        if not widget.rect().contains(top_left) or not widget.rect().contains(
-            bottom_right
-        ):
-            raise RuntimeError(
-                f"{surface_name} is clipped outside the captured widget."
-            )
-        bounds = qt_control_bounds(top_left, control, scale_x, scale_y)
-        assert_region_has_no_unpainted_block(
-            captured,
-            bounds,
-            surface_name=surface_name,
-            max_black_ratio=0.20,
-        )
-        is_text = isinstance(control, (QLabel, QAbstractButton, QComboBox))
-        assert_region_matches_reference(
-            captured,
-            bounds,
-            qt_reference_image(control.grab()),
-            surface_name=surface_name,
-            minimum_edge_recall=0.70 if is_text else 0.42,
-            maximum_changed_pixel_ratio=1.0 if is_text else 0.55,
-        )
+    match_control_references(widget, captured, required, focused_review=True)
 
 
 if __name__ == "__main__":

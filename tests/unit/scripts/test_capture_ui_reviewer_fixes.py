@@ -260,8 +260,7 @@ def test_split_capture_timeout_waits_for_real_worker_before_deleting_dialog(
                 _dispose(qapp, dialog)
 
 
-@pytest.fixture
-def fixture_preview(qapp, monkeypatch):
+def test_real_fixture_preview_publication_and_curve_integrity(qapp, monkeypatch):
     publications = []
     render = capture_script.PreprocessPlotter.plot_sample_data
 
@@ -272,13 +271,15 @@ def fixture_preview(qapp, monkeypatch):
     monkeypatch.setattr(capture_script.PreprocessPlotter, "plot_sample_data", observe)
     preview, evidence = capture_script._real_fixture_preview(FIXTURE)
     try:
-        yield preview, evidence, publications
+        _check_fixture_render(preview, evidence, publications)
+        preview.freq_current_curve.setData([], [])
+        with pytest.raises(RuntimeError, match=r"blank plot.*psd_current"):
+            capture_script._observe_loaded_preview_plots(preview)
     finally:
-        _dispose(qapp, preview)
+        dispose_capture_widget(qapp, preview)
 
 
-def test_real_fixture_preview_populates_time_and_psd_curves(fixture_preview) -> None:
-    preview, fixture_evidence, _ = fixture_preview
+def _check_fixture_render(preview, fixture_evidence, publications):
     checks = capture_script._observe_loaded_preview_plots(preview)
     assert fixture_evidence["path"] == "tests/fixtures/data/A01T.gdf"
     assert (
@@ -300,11 +301,6 @@ def test_real_fixture_preview_populates_time_and_psd_curves(fixture_preview) -> 
     assert all(check["y_range"] > 0 for check in checks)
     json.dumps({"fixture": fixture_evidence, "plot_checks": checks})
 
-
-def test_real_fixture_preview_passes_detached_publication_to_plotter(
-    fixture_preview,
-) -> None:
-    preview, _, publications = fixture_preview
     ((plotter, publication),) = publications
     assert plotter.widget is preview
     assert isinstance(publication, PreprocessRenderPublication)
@@ -317,13 +313,6 @@ def test_real_fixture_preview_passes_detached_publication_to_plotter(
     for series in (data.current, data.original):
         assert series is not None
         assert series.values_volts.flags.writeable is False
-
-
-def test_loaded_preview_plot_guard_rejects_a_blank_curve(fixture_preview) -> None:
-    preview, _, _ = fixture_preview
-    preview.freq_current_curve.setData([], [])
-    with pytest.raises(RuntimeError, match=r"blank plot.*psd_current"):
-        capture_script._observe_loaded_preview_plots(preview)
 
 
 def test_loaded_capture_rejects_missing_fixture_without_publishing_plots(
@@ -674,9 +663,7 @@ def test_published_screenshots_match_visible_states(reviewer_capture, report):
 
 
 @pytest.fixture
-def reviewer_evidence(reviewer_capture, report, tmp_path):
-    for name in report["screenshots"]:
-        shutil.copyfile(reviewer_capture / name, tmp_path / name)
+def reviewer_evidence(report, tmp_path):
     return {
         "output_dir": tmp_path,
         "source_identity_at_start": report["source_identity_at_start"],
@@ -698,10 +685,12 @@ def reviewer_evidence(reviewer_capture, report, tmp_path):
         ("font scale", "font scales"),
         ("psd", "time and PSD"),
         ("screenshot", "missing or unreadable"),
+        ("duplicate scale", "font scales"),
+        ("wrong plot", "time and PSD"),
     ],
 )
 def test_incomplete_reviewer_evidence_cannot_publish(
-    tmp_path, reviewer_evidence, damage, reason
+    tmp_path, reviewer_capture, reviewer_evidence, damage, reason
 ):
     if damage == "geometry":
         reviewer_evidence["geometry_checks"][-1].update(passed=False, overlap_count=1)
@@ -715,8 +704,16 @@ def test_incomplete_reviewer_evidence_cannot_publish(
         reviewer_evidence["geometry_checks"].pop()
     elif damage == "psd":
         reviewer_evidence["plot_checks"].pop()
+    elif damage == "duplicate scale":
+        reviewer_evidence["geometry_checks"].append(
+            reviewer_evidence["geometry_checks"][0]
+        )
+    elif damage == "wrong plot":
+        reviewer_evidence["plot_checks"][0]["plot"] = "psd"
     else:
-        (tmp_path / "import-review-ready.png").unlink()
+        for path in reviewer_capture.glob("*.png"):
+            if path.name != "import-review-ready.png":
+                shutil.copyfile(path, tmp_path / path.name)
 
     with pytest.raises(RuntimeError, match=reason):
         capture_script._write_evidence_manifest(**reviewer_evidence)

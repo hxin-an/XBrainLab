@@ -63,6 +63,17 @@ EPOCH_BASELINE_STATE = {
     INTERNAL_EPOCH_SCREENSHOT: "On",
     BIDS_EPOCH_SCREENSHOT: "Off",
 }
+TRAINING_HISTORY_SCENARIOS = {
+    "training-history-few-rows.png": (2, False),
+    "training-history-many-rows.png": (9, True),
+}
+ASSISTANT_SCENARIOS = {
+    "assistant-setup-required-narrow.png": (320, "Assistant setup required"),
+    "assistant-active-turn-narrow.png": (420, None),
+    "assistant-loading.png": (420, "Loading local assistant"),
+    "assistant-failed.png": (420, "Assistant unavailable"),
+    "assistant-recovery-loading.png": (420, "Retrying local assistant"),
+}
 APP_POLISH_SURFACES = (
     "model-selection-dialog.png",
     "training-setting-dialog.png",
@@ -73,11 +84,7 @@ APP_POLISH_SURFACES = (
     "data-splitting-dialog.png",
     "data-splitting-dialog-narrow.png",
     "data-splitting-preview-dialog.png",
-    "assistant-setup-required-narrow.png",
-    "assistant-active-turn-narrow.png",
-    "assistant-loading.png",
-    "assistant-failed.png",
-    "assistant-recovery-loading.png",
+    *ASSISTANT_SCENARIOS,
     "saliency-setting-dialog.png",
     "saliency-setting-single-method.png",
     "saliency-setting-empty-state.png",
@@ -86,14 +93,8 @@ APP_POLISH_SURFACES = (
     "electrode-layout-bids-picker.png",
     "evaluation-controls-panel.png",
     "evaluation-metrics-table.png",
-    "training-history-few-rows.png",
-    "training-history-many-rows.png",
+    *TRAINING_HISTORY_SCENARIOS,
 )
-
-TRAINING_HISTORY_SCENARIOS = {
-    "training-history-few-rows.png": (2, False),
-    "training-history-many-rows.png": (9, True),
-}
 
 
 def build_app_polish_evidence(
@@ -147,13 +148,12 @@ def validate_app_polish_evidence(
     now: datetime | None = None,
     refresh_source_identity: bool = True,
     current_source_identity: Mapping[str, Any] | None = None,
-    expected_surfaces: Sequence[str] = APP_POLISH_SURFACES,
 ) -> tuple[bool, str]:
     """Reject missing, stale, tampered, or semantically inconsistent evidence."""
     ok, reason = POLISH_MANIFEST.validate(
         payload,
         output_dir=output_dir,
-        expected_surfaces=expected_surfaces,
+        expected_surfaces=APP_POLISH_SURFACES,
         require_complete=require_complete,
         max_age=max_age,
         now=now,

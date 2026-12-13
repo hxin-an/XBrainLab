@@ -8,7 +8,7 @@ import os
 import platform
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -46,6 +46,7 @@ from PyQt6.QtWidgets import (
 
 from scripts.validation.app_polish_capture_contract import (
     APP_POLISH_SURFACES,
+    ASSISTANT_SCENARIOS,
     BIDS_EPOCH_SCREENSHOT,
     EPOCH_BASELINE_STATE,
     EPOCH_REQUIRED_CONTROLS,
@@ -172,11 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Validated {output_dir}")
         return 0
 
-    expected_surfaces = list(APP_POLISH_SURFACES)
-    selected_set = set(args.only or expected_surfaces)
-    selected_surfaces = [
-        filename for filename in expected_surfaces if filename in selected_set
-    ]
+    selected = set(args.only or APP_POLISH_SURFACES)
     if args.only and output_dir == DEFAULT_OUTPUT_DIR:
         parser.error("--only requires a non-canonical --output-dir")
     capture_started_at = datetime.now(UTC)
@@ -197,14 +194,15 @@ def main(argv: list[str] | None = None) -> int:
             surface_contracts = {
                 filename: capture_surface(app, staging_dir / filename, factory)
                 for filename, factory in captures
-                if filename in selected_set
+                if filename in selected
             }
+            selected_surfaces = list(surface_contracts)
             _write_readme(staging_dir, selected_surfaces)
             source_identity_at_end = collect_source_identity(ROOT, refresh=True)
             screen = app.primaryScreen()
             evidence = build_app_polish_evidence(
                 staging_dir,
-                expected_surfaces=expected_surfaces,
+                expected_surfaces=APP_POLISH_SURFACES,
                 selected_surfaces=selected_surfaces,
                 surface_contracts=surface_contracts,
                 capture_started_at=capture_started_at,
@@ -424,81 +422,51 @@ def _data_splitting_dialog_narrow() -> QWidget:
     return dialog
 
 
-def _assistant_setup_required_narrow() -> ChatPanel:
-    panel = ChatPanel()
-    panel.set_runtime_state("idle")
-    panel.resize(QSize(320, 650))
-    return panel
-
-
-def _assistant_active_turn_narrow() -> ChatPanel:
+def _assistant_panel(filename: str) -> ChatPanel:
     from XBrainLab.ui.chat.controller import ChatController
 
+    width, _ = ASSISTANT_SCENARIOS[filename]
     panel = ChatPanel()
-    controller = ChatController()
-    panel.connect_controller(controller)
-    panel.set_runtime_state("ready")
-    panel.resize(QSize(420, 650))
-    panel.show()
-    app = QApplication.instance()
-    if app is not None:
-        app.processEvents()
-    controller.add_user_message("Prepare the data for training.")
-    controller.add_agent_message(
-        "I checked the workflow and need one decision before continuing.",
-    )
-    panel.set_turn_activity(
-        present_assistant_activity(
-            AssistantTurnActivity(
-                AssistantTurnActivityPhase.PREPARING,
-                turn_id=1,
-                generation=1,
+    if filename == "assistant-active-turn-narrow.png":
+        controller = ChatController()
+        panel.connect_controller(controller)
+        panel.set_runtime_state("ready")
+        panel.resize(width, 650)
+        panel.show()
+        QApplication.processEvents()
+        controller.add_user_message("Prepare the data for training.")
+        controller.add_agent_message(
+            "I checked the workflow and need one decision before continuing."
+        )
+        panel.set_turn_activity(
+            present_assistant_activity(
+                AssistantTurnActivity(
+                    AssistantTurnActivityPhase.PREPARING,
+                    turn_id=1,
+                    generation=1,
+                )
             )
         )
-    )
-    if app is not None:
-        app.processEvents()
-    return panel
-
-
-def _assistant_loading_standard() -> ChatPanel:
-    panel = ChatPanel()
-    panel.set_runtime_state("loading")
-    panel.resize(QSize(420, 650))
-    return panel
-
-
-def _assistant_failure_panel() -> ChatPanel:
-    panel = ChatPanel()
-    panel.resize(QSize(420, 650))
-    panel.show()
-    app = QApplication.instance()
-    if app is not None:
-        app.processEvents()
-    panel.set_runtime_state("failed", "The selected local model could not start.")
-    return panel
-
-
-def _assistant_failed_standard() -> ChatPanel:
-    panel = _assistant_failure_panel()
-    app = QApplication.instance()
-    panel.show_runtime_notice(
-        "**Assistant unavailable**: The selected local model could not start. "
-        "Open Assistant Settings to review the installed model and runtime."
-    )
-    if app is not None:
-        app.processEvents()
-    return panel
-
-
-def _assistant_recovery_standard() -> ChatPanel:
-    panel = _assistant_failure_panel()
-    app = QApplication.instance()
-    if app is not None:
-        app.processEvents()
-    panel.set_runtime_state("loading")
-    if app is not None:
-        app.processEvents()
+    elif filename in ("assistant-setup-required-narrow.png", "assistant-loading.png"):
+        panel.set_runtime_state(
+            "idle" if filename == "assistant-setup-required-narrow.png" else "loading"
+        )
+        panel.resize(width, 650)
+        return panel
+    else:
+        panel.resize(width, 650)
+        panel.show()
+        QApplication.processEvents()
+        panel.set_runtime_state("failed", "The selected local model could not start.")
+        if filename == "assistant-failed.png":
+            panel.show_runtime_notice(
+                "**Assistant unavailable**: The selected local model could not start. "
+                "Open Assistant Settings to review the installed model and runtime."
+            )
+        else:
+            QApplication.processEvents()
+            panel.set_runtime_state("loading")
+    QApplication.processEvents()
     return panel
 
 
@@ -709,11 +677,7 @@ def _capture_factories() -> tuple[tuple[str, Callable[[], QWidget]], ...]:
         ("data-splitting-dialog.png", _data_splitting_dialog),
         ("data-splitting-dialog-narrow.png", _data_splitting_dialog_narrow),
         ("data-splitting-preview-dialog.png", data_split_capture_dialog),
-        ("assistant-setup-required-narrow.png", _assistant_setup_required_narrow),
-        ("assistant-active-turn-narrow.png", _assistant_active_turn_narrow),
-        ("assistant-loading.png", _assistant_loading_standard),
-        ("assistant-failed.png", _assistant_failed_standard),
-        ("assistant-recovery-loading.png", _assistant_recovery_standard),
+        *((name, partial(_assistant_panel, name)) for name in ASSISTANT_SCENARIOS),
         ("saliency-setting-dialog.png", saliency_setting_dialog),
         (
             "saliency-setting-single-method.png",
@@ -803,52 +767,72 @@ def _assert_surface_pixels(
 ) -> tuple[list[str], list[dict[str, object]]]:
     required = _required_reference_controls(widget)
     with Image.open(screenshot) as captured:
-        scale_x = captured.width / max(widget.width(), 1)
-        scale_y = captured.height / max(widget.height(), 1)
-        matches = []
-        for surface_name, control in required.items():
-            if not control.isVisibleTo(widget):
-                raise RuntimeError(f"{surface_name} is hidden in {screenshot.name}.")
-            top_left = control.mapTo(widget, QPoint(0, 0))
-            bounds = qt_control_bounds(top_left, control, scale_x, scale_y)
-            assert_region_has_no_unpainted_block(
-                captured, bounds, surface_name=surface_name
-            )
-            is_text = isinstance(control, (QLabel, QAbstractButton, QComboBox))
-            is_input = isinstance(widget, ChatPanel) and control is widget.input_field
-            inset = 1 if is_text or is_input else 3
-            reference = control.grab()
-            if is_input or (
-                isinstance(widget, ChatPanel) and control is widget.turn_activity_widget
-            ):
-                # The isolated render omits inherited fill, but its edges must
-                # survive even when a sibling covers the control in both panel grabs.
-                assert_region_matches_reference(
-                    captured,
-                    bounds,
-                    qt_reference_image(reference),
-                    surface_name=surface_name,
-                    maximum_changed_pixel_ratio=1.0,
-                    content_inset=inset,
-                )
-                reference = widget.grab(QRect(top_left, control.size()))
-            matches.append(
-                assert_region_matches_reference(
-                    captured,
-                    bounds,
-                    qt_reference_image(reference),
-                    surface_name=surface_name,
-                    minimum_edge_recall=0.70 if is_text else 0.42,
-                    maximum_changed_pixel_ratio=1.0 if is_text else 0.55,
-                    content_inset=inset,
-                )
-            )
+        matches = match_control_references(widget, captured, required)
         if isinstance(widget, TrainingPanel):
-            # Compare all regions against the same decoded frame.
-            for match in _training_history_matches(widget, captured):
-                matches.append(match)
-                required[str(match["surface_name"])] = widget
-    return list(required), matches
+            matches.extend(_training_history_matches(widget, captured))
+    return [str(match["surface_name"]) for match in matches], matches
+
+
+def match_control_references(
+    widget: QWidget,
+    captured: ImageFile,
+    required: Mapping[str, QWidget],
+    *,
+    focused_review: bool = False,
+) -> list[dict[str, object]]:
+    """Compare each live control against the same decoded screenshot."""
+    scale_x = captured.width / max(widget.width(), 1)
+    scale_y = captured.height / max(widget.height(), 1)
+    matches = []
+    for surface_name, control in required.items():
+        if not focused_review and not control.isVisibleTo(widget):
+            raise RuntimeError(
+                f"{surface_name} is hidden in {Path(os.fsdecode(captured.filename)).name}."
+            )
+        top_left = control.mapTo(widget, QPoint(0, 0))
+        if focused_review and not widget.rect().contains(
+            QRect(top_left, control.size())
+        ):
+            raise RuntimeError(
+                f"{surface_name} is clipped outside the captured widget."
+            )
+        bounds = qt_control_bounds(top_left, control, scale_x, scale_y)
+        assert_region_has_no_unpainted_block(
+            captured,
+            bounds,
+            surface_name=surface_name,
+            max_black_ratio=0.20 if focused_review else 0.14,
+        )
+        is_text = isinstance(control, (QLabel, QAbstractButton, QComboBox))
+        is_input = isinstance(widget, ChatPanel) and control is widget.input_field
+        inset = 1 if not focused_review and (is_text or is_input) else 3
+        reference = control.grab()
+        if is_input or (
+            isinstance(widget, ChatPanel) and control is widget.turn_activity_widget
+        ):
+            # The isolated render omits inherited fill, but its edges must
+            # survive even when a sibling covers the control in both panel grabs.
+            assert_region_matches_reference(
+                captured,
+                bounds,
+                qt_reference_image(reference),
+                surface_name=surface_name,
+                maximum_changed_pixel_ratio=1.0,
+                content_inset=inset,
+            )
+            reference = widget.grab(QRect(top_left, control.size()))
+        matches.append(
+            assert_region_matches_reference(
+                captured,
+                bounds,
+                qt_reference_image(reference),
+                surface_name=surface_name,
+                minimum_edge_recall=0.70 if is_text else 0.42,
+                maximum_changed_pixel_ratio=1.0 if is_text else 0.55,
+                content_inset=inset,
+            )
+        )
+    return matches
 
 
 def _required_reference_controls(widget: QWidget) -> dict[str, QWidget]:
@@ -1278,13 +1262,7 @@ def _assert_assistant_layout(filename: str, widget: ChatPanel) -> None:
                 f"{filename} clips the assistant control {control_name}."
             )
 
-    expected_width, expected_title = {
-        "assistant-setup-required-narrow.png": (320, "Assistant setup required"),
-        "assistant-active-turn-narrow.png": (420, None),
-        "assistant-loading.png": (420, "Loading local assistant"),
-        "assistant-failed.png": (420, "Assistant unavailable"),
-        "assistant-recovery-loading.png": (420, "Retrying local assistant"),
-    }.get(filename, (None, None))
+    expected_width, expected_title = ASSISTANT_SCENARIOS.get(filename, (None, None))
     if expected_width is not None and widget.width() != expected_width:
         raise RuntimeError(
             f"{filename} is {widget.width()}px, expected {expected_width}px."

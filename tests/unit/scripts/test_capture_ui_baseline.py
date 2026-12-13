@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -17,8 +16,6 @@ from scripts.validation.capture_ui_baseline import (
     _prepare_capture_step,
     _validate_consecutive_frames,
     build_ui_baseline_evidence,
-    compare_ui_artifacts,
-    compare_ui_images,
     is_nearly_black,
     validate_ui_baseline_evidence,
 )
@@ -131,19 +128,8 @@ def test_consecutive_frame_gate_rejects_partial_repaint(tmp_path):
     assert _validate_consecutive_frames(first, second) == 5
 
 
-def test_baseline_evidence_binds_candidate_references_and_source(tmp_path, monkeypatch):
-    candidate_dir = tmp_path / "candidate"
-    reference_dir = tmp_path / "references"
-    candidate_dir.mkdir()
-    reference_dir.mkdir()
-    for filename in EXPECTED_UI_ARTIFACTS:
-        Image.new("RGB", (24, 16), (32, 48, 64)).save(candidate_dir / filename)
-        Image.new("RGB", (24, 16), (32, 48, 64)).save(reference_dir / filename)
-    source_identity = collect_source_identity(refresh=True)
-    measured, summary = compare_ui_artifacts(candidate_dir, reference_dir=reference_dir)
-    assert measured is not None, summary
-    payload = build_ui_baseline_evidence(
-        comparisons=measured,
+def _measure(candidate_dir, reference_dir, source_identity):
+    return build_ui_baseline_evidence(
         output_dir=candidate_dir,
         reference_dir=reference_dir,
         source_identity=source_identity,
@@ -163,6 +149,19 @@ def test_baseline_evidence_binds_candidate_references_and_source(tmp_path, monke
             },
         },
     )
+
+
+def test_baseline_evidence_binds_candidate_references_and_source(tmp_path, monkeypatch):
+    candidate_dir = tmp_path / "candidate"
+    reference_dir = tmp_path / "references"
+    candidate_dir.mkdir()
+    reference_dir.mkdir()
+    for filename in EXPECTED_UI_ARTIFACTS:
+        Image.new("RGB", (24, 16), (32, 48, 64)).save(candidate_dir / filename)
+        Image.new("RGB", (24, 16), (32, 48, 64)).save(reference_dir / filename)
+    source_identity = collect_source_identity(refresh=True)
+    payload, summary = _measure(candidate_dir, reference_dir, source_identity)
+    assert payload is not None, summary
 
     def verify(record, output_dir=candidate_dir):
         return validate_ui_baseline_evidence(
@@ -271,7 +270,10 @@ def test_prepare_capture_step_opens_ai_dock_on_dataset_page(qapp):
     [
         (None, "Missing UI artifacts"),
         (0, "Nearly black UI artifacts"),
-        (90, "UI baseline drift"),
+        (
+            90,
+            "UI baseline drift: main-window-initial.png (mean diff 165.0, changed 100.00%)",
+        ),
         (255, "match approved references"),
     ],
 )
@@ -287,29 +289,35 @@ def test_compare_ui_artifacts_requires_all_usable_matching_frames(
             frame.save(tmp_path / filename)
         elif color is not None:
             Image.new("RGB", frame.size, (color,) * 3).save(tmp_path / filename)
-    measured, summary = compare_ui_artifacts(tmp_path, reference_dir=references)
-    assert (measured is not None) == (color == 255)
+    evidence, summary = _measure(tmp_path, references, collect_source_identity())
+    assert (evidence is not None) == (color == 255)
     assert reason in summary
+    if evidence is not None:
+        assert isinstance(evidence["comparisons"], dict)
+        assert all(
+            item == {"status": "pass", "mean_diff": 0, "changed_ratio": 0}
+            for item in evidence["comparisons"].values()
+        )
 
 
-def test_compare_ui_images_detects_visual_drift(tmp_path: Path):
-    reference = tmp_path / "reference.png"
-    candidate = tmp_path / "candidate.png"
-    Image.new("RGB", (20, 20), (255, 255, 255)).save(reference)
-    Image.new("RGB", (20, 20), (255, 255, 255)).save(candidate)
+def test_changed_frame_during_measurement_cannot_publish(tmp_path, monkeypatch):
+    references = tmp_path / "refs"
+    references.mkdir()
+    for filename in EXPECTED_UI_ARTIFACTS:
+        for folder in (tmp_path, references):
+            Image.new("RGB", (20, 20), "white").save(folder / filename)
+    original = baseline.screenshot_manifest
 
-    status, metrics = compare_ui_images(reference, candidate)
+    def replace_after_hash(root, names):
+        metadata = original(root, names)
+        if root == references:
+            # Still within the visual tolerance but no longer the approved bytes.
+            Image.new("RGB", (20, 20), (254, 254, 254)).save(root / names[0])
+        return metadata
 
-    assert status == "pass"
-    assert metrics["mean_diff"] == 0
-    assert metrics["changed_ratio"] == 0
-
-    Image.new("RGB", (20, 20), (0, 0, 0)).save(candidate)
-    status, metrics = compare_ui_images(reference, candidate)
-
-    assert status == "fail"
-    assert isinstance(metrics["mean_diff"], float)
-    assert metrics["mean_diff"] > 0
+    monkeypatch.setattr(baseline, "screenshot_manifest", replace_after_hash)
+    evidence, summary = _measure(tmp_path, references, collect_source_identity())
+    assert evidence is None and "changed during comparison" in summary
 
 
 @pytest.mark.parametrize("overlap", ["same", "hardlink", "temporary", "approved"])
