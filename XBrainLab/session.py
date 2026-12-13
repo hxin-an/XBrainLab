@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, TypedDict, Unpack
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 from uuid import uuid4
 
 from XBrainLab.backend.application.dataset_split_preview import (
@@ -54,6 +54,9 @@ from .backend.application.runtime import (
 from .backend.study import Study
 from .scripting import SPLIT_AMOUNTS, TRAINING_MODES, default_saliency_profile
 
+if TYPE_CHECKING:
+    from .backend.application.service import ApplicationService
+
 # A desktop script run owns only the Sessions constructed in its execution context.
 _script_sessions: ContextVar[list[Session] | None] = ContextVar(
     "xbrainlab_script_sessions", default=None
@@ -69,6 +72,15 @@ def _require_success(result: CommandResult) -> CommandResult:
             result.diagnostics,
         )
     return result
+
+
+def _execute_reviewed(
+    service: ApplicationService, command: Command, generation: int
+) -> CommandResult:
+    """Dispatch on the same runtime and generation that supplied the inputs."""
+    return _require_success(
+        service.execute(command, expected_publication_generation=generation)
+    )
 
 
 class _TrainingOptions(TypedDict, total=False):
@@ -115,11 +127,8 @@ class Session:
 
     def _execute_on_current_publication(self, command: Command) -> CommandResult:
         service = get_application_service(self.study)
-        return _require_success(
-            service.execute(
-                command,
-                expected_publication_generation=service.get_view_publication().generation,
-            )
+        return _execute_reviewed(
+            service, command, service.get_view_publication().generation
         )
 
     def import_data(
@@ -200,19 +209,18 @@ class Session:
             raise PreconditionError(
                 "Wait for BIDS electrode layout preparation to finish."
             )
-        _require_success(
-            service.execute(
-                ApplyMontageCommand(
-                    channels=list(channels),
-                    positions=[(x, y, z) for x, y, z in positions_m],
-                    montage_name=name,
-                    keep_bids_layout=keep_bids_layout,
-                    electrode_names=None
-                    if electrode_names is None
-                    else list(electrode_names),
-                ),
-                expected_publication_generation=service.get_view_publication().generation,
-            )
+        _execute_reviewed(
+            service,
+            ApplyMontageCommand(
+                channels=list(channels),
+                positions=[(x, y, z) for x, y, z in positions_m],
+                montage_name=name,
+                keep_bids_layout=keep_bids_layout,
+                electrode_names=None
+                if electrode_names is None
+                else list(electrode_names),
+            ),
+            service.get_view_publication().generation,
         )
 
     def wait_for_bids_layout(self) -> None:
@@ -371,13 +379,13 @@ class Session:
         preview = service.get_dataset_split_preview(
             DatasetSplitPreviewRequest(uuid4().hex, generation, specification)
         )
-        result = service.execute(
+        _execute_reviewed(
+            service,
             SaveDatasetSplitCommand(
                 split_config=specification.to_payload(), preview_receipt=preview.receipt
             ),
-            expected_publication_generation=generation,
+            generation,
         )
-        _require_success(result)
 
     def filter(
         self, low_freq: float, high_freq: float, *, notch_freq: float | None = None
@@ -506,11 +514,11 @@ class Session:
             configured is not None and publication.state != configured.state
         ):
             raise PreconditionError("The study changed after configuring training.")
-        trained = service.execute(
+        _execute_reviewed(
+            service,
             TrainCommand(confirmed=True, interactive=False),
-            expected_publication_generation=publication.generation,
+            publication.generation,
         )
-        _require_success(trained)
 
     def evaluation_metrics(
         self, *, fold: int = 1, run: int = 1, split: str = "test"
@@ -565,13 +573,10 @@ class Session:
         publication = service.get_view_publication()
         if publication.state.training.has_trainer:
             raise PreconditionError("Use compute_saliency() for trained results.")
-        result = service.execute(
-            SaliencyCommand(
-                params=self._saliency_parameters(methods, method_params, profile)
-            ),
-            expected_publication_generation=publication.generation,
+        params = self._saliency_parameters(methods, method_params, profile)
+        _execute_reviewed(
+            service, SaliencyCommand(params=params), publication.generation
         )
-        _require_success(result)
 
     def compute_saliency(
         self,
@@ -590,11 +595,9 @@ class Session:
             or outcome.state is not TrainingOutcomeState.COMPLETED
         ):
             raise PreconditionError("Complete training before computing saliency.")
-        result = service.execute(
-            SaliencyCommand(params=params),
-            expected_publication_generation=publication.generation,
+        result = _execute_reviewed(
+            service, SaliencyCommand(params=params), publication.generation
         )
-        _require_success(result)
         schedule = result.diagnostics.get("post_training_saliency_schedule", {})
         if schedule.get("disposition") != "scheduled":
             raise PreconditionError("Saliency computation could not be scheduled.")

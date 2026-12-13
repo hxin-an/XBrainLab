@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QTextCursor
-from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog
+from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog, QToolButton
 
 
 def _preview(qtbot, source, blocker: str | None = ""):
@@ -366,8 +366,6 @@ def test_typing_recolors_without_moving_cursor_or_running(qtbot):
 def test_study_file_folds_preserve_edits_execution_export_and_error_line(
     qtbot, monkeypatch, tmp_path
 ):
-    from PyQt6.QtWidgets import QToolButton
-
     source = (
         "session.import_data(\n"
         "    EEG_SOURCE,\n"
@@ -429,8 +427,6 @@ def test_study_file_folds_preserve_edits_execution_export_and_error_line(
 def test_short_file_lists_stay_visible_and_unfinished_edit_keeps_long_list_folded(
     qtbot,
 ):
-    from PyQt6.QtWidgets import QToolButton
-
     source = (
         "rate = 128\n"
         "session.import_data(EEG, choices={\n"
@@ -444,6 +440,7 @@ def test_short_file_lists_stay_visible_and_unfinished_edit_keeps_long_list_folde
         "        ['editing']: {},\n"
         "    },\n"
         "})\n"
+        "label_sources=[\n"
     )
     dialog = _preview(qtbot, source)
     editor = dialog.preview

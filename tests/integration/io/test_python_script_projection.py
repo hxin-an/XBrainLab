@@ -3,7 +3,6 @@
 import ast
 import json
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from pathlib import Path
 from threading import Event
 
@@ -17,9 +16,7 @@ from tests.integration.backend.test_application_service_workflow import (
 )
 from tests.integration.io.test_bids_epoch_duration_handoff import (
     _apply_duration_review_bids_run,
-    _write_duration_review_bids_run,
 )
-from XBrainLab import Session
 from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
     ConfigureTrainingCommand,
@@ -36,9 +33,7 @@ from XBrainLab.backend.application.commands import (
     UpdateMetadataCommand,
 )
 from XBrainLab.backend.application.errors import ApplicationError, PreconditionError
-from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.application.training_snapshot import training_option_snapshot
-from XBrainLab.backend.study import Study
 from XBrainLab.scripting.execution import ScriptExecutionError, build_script_session
 
 
@@ -56,14 +51,13 @@ def _exported_source_path(script: str) -> Path:
 
 
 def test_preview_tracks_committed_data_through_review_failure_and_reset(tmp_path):
-    study = Study()
-    service = get_application_service(study)
     first = tmp_path / "one's-raw.fif"
     second = tmp_path / "two-raw.fif"
     scripts.write_eeg(first)
     scripts.write_eeg(second)
 
-    try:
+    with scripts.analysis() as (session, service):
+        study = session.study
         assert service.get_python_script_preview()[1]
         assert "interpretation" not in vars(service)
         scripts.execute(
@@ -126,20 +120,15 @@ def test_preview_tracks_committed_data_through_review_failure_and_reset(tmp_path
         assert "set_recording_metadata(" in scripts.export(service)
         scripts.execute(service, NewSessionCommand(confirmed=True))
         assert service.get_python_script_preview()[1]
-    finally:
-        service.close()
 
 
 def test_duration_review_epochs_export_with_live_confirmation_and_imported_epochs_replay(
     tmp_path,
 ):
     root = tmp_path / "bids"
-    eeg, events = _write_duration_review_bids_run(root)
     with scripts.analysis() as (session, service):
         study = session.study
-        _, command = _apply_duration_review_bids_run(
-            service, bids_root=root, eeg_path=eeg, events_path=events
-        )
+        _, command = _apply_duration_review_bids_run(service, root)
         assert service.wait_for_background_tasks(timeout=5)
         kwargs = {
             "event_names": command.event_ids,
@@ -172,7 +161,7 @@ def test_duration_review_epochs_export_with_live_confirmation_and_imported_epoch
             assert receiver.get_state().epoch.epoch_count == 2
             assert receiver.get_python_script_preview() == (source, "")
 
-        assert service.execute(NewSessionCommand(confirmed=True)).ok
+        scripts.execute(service, NewSessionCommand(confirmed=True))
         assert service.execute(
             ReviewInterpretationCommand(str(path), choices={"skip_labels": True})
         ).ok
@@ -184,7 +173,7 @@ def test_duration_review_epochs_export_with_live_confirmation_and_imported_epoch
 
 @pytest.mark.parametrize("saliency_before_append", [True, False])
 def test_complete_script_replays_epochs_split_training_and_saliency(
-    tmp_path, saliency_before_append
+    tmp_path, monkeypatch, saliency_before_append
 ):
     with scripts.analysis() as (session, service):
         scripts.import_motor(session, _write_synthetic_raw_fif(tmp_path))
@@ -210,7 +199,8 @@ def test_complete_script_replays_epochs_split_training_and_saliency(
             session.compute_saliency(methods=methods)
         else:
             # The next round has two repeats and its own seeds and optimizer.
-            configured = service.execute(
+            scripts.execute(
+                service,
                 ConfigureTrainingCommand(
                     epoch=1,
                     batch_size=4,
@@ -220,9 +210,8 @@ def test_complete_script_replays_epochs_split_training_and_saliency(
                     repeat=2,
                     device="cpu",
                     output_dir=str(tmp_path / "next"),
-                )
+                ),
             )
-            assert configured.ok, configured.message
         # Start Training in the desktop appends a round with the saved settings.
         started = scripts.execute(service, TrainCommand(confirmed=True))
         assert service.wait_for_background_tasks(
@@ -287,8 +276,30 @@ def test_complete_script_replays_epochs_split_training_and_saliency(
                 [item.method for item in run.methods if item.available]
                 for run in view.saliency_coverage
             ] == ([methods, []] if saliency_before_append else [methods] * run_count)
+        if not saliency_before_append:
+            # The projection must match every repeat by identity, even out of order.
+            publication = service.get_view_publication()
+            runs = publication.state.visualization.saliency_coverage
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    service._view_coordinator, "committed", lambda: publication
+                )
+                runs.reverse()
+                assert scripts.export(service) == exported
+                last, middle, first = runs
+                runs[1] = last
+                assert "cannot be replayed" in service.get_python_script_preview()[1]
+                runs[1] = middle
+                for incomplete in (first, middle, last):
+                    methods_before = incomplete.methods.copy()
+                    incomplete.methods.clear()
+                    assert (
+                        "cannot be replayed" in service.get_python_script_preview()[1]
+                    )
+                    incomplete.methods.extend(methods_before)
+                runs.reverse()
         # A later draft is restored after the completed rounds.
-        assert service.execute(ConfigureTrainingCommand(model_name="SCCNet")).ok
+        scripts.execute(service, ConfigureTrainingCommand(model_name="SCCNet"))
         assert (
             "SCCNet" in scripts.export(service).split("session.configure_training(")[-1]
         )
@@ -311,19 +322,19 @@ def test_relative_recipe_replays_original_eeg_after_chdir(
     same_name_recipes, monkeypatch
 ):
     original, other = same_name_recipes
-    with closing(Session()) as session:
+    with scripts.analysis() as (session, service):
         monkeypatch.chdir(original.parent)
         session.load_recipe(original.name, confirmed=True)
-        exported = scripts.export(scripts.backend(session))
+        exported = scripts.export(service)
         monkeypatch.chdir(other.parent)
-        with closing(build_script_session(exported)) as replay:
+        with scripts.analysis(exported) as (replay, _):
             expected = session.study.loaded_data_list[0]
             actual = replay.study.loaded_data_list[0]
             assert actual.get_filepath() == expected.get_filepath()
             np.testing.assert_array_equal(
                 actual.get_mne().get_data(), expected.get_mne().get_data()
             )
-        assert scripts.export(scripts.backend(session)) == exported
+        assert scripts.export(service) == exported
 
 
 def test_recipe_export_survives_saving_copies_and_reviewing_another_recipe(
@@ -345,8 +356,8 @@ def test_recipe_export_survives_saving_copies_and_reviewing_another_recipe(
         scripts.execute(service, ApplyInterpretationCommand(confirmed=True))
         replacement = scripts.export(service)
         assert replacement != exported
-        with closing(build_script_session(replacement)) as replay:
-            assert scripts.backend(replay).get_state().epoch.exists
+        with scripts.analysis(replacement) as (_, replayed):
+            assert replayed.get_state().epoch.exists
 
 
 @pytest.mark.parametrize("action", ["preview", "replace"])
@@ -419,22 +430,19 @@ def test_recipe_exports_follow_script_replacement_rollback_retry_and_reset(
         scripts.apply_script(service, staged, generation)
         assert scripts.export(service) == pending
         assert not source.get_python_script_preview()[0]
-        assert service.execute(NewSessionCommand(confirmed=True)).ok
+        scripts.execute(service, NewSessionCommand(confirmed=True))
         assert not service.get_python_script_preview()[0]
 
 
 def test_recipe_derived_bids_script_keeps_recipe_and_rechecks_sources(tmp_path):
     root = tmp_path / "bids"
-    eeg, events = _write_duration_review_bids_run(root)
     recipe = tmp_path / "import.json"
     with (
         scripts.analysis() as (_, service),
         scripts.analysis() as (restored, restored_service),
     ):
-        _apply_duration_review_bids_run(
-            service, bids_root=root, eeg_path=eeg, events_path=events
-        )
-        assert service.execute(SaveInterpretationRecipeCommand(str(recipe))).ok
+        _apply_duration_review_bids_run(service, root)
+        scripts.execute(service, SaveInterpretationRecipeCommand(str(recipe)))
         restored.load_recipe(recipe, confirmed=True)
         exported = scripts.export(restored_service)
         assert "session.load_recipe(IMPORT_RECIPE" in exported
@@ -448,6 +456,7 @@ def test_recipe_derived_bids_script_keeps_recipe_and_rechecks_sources(tmp_path):
             )
             assert original.get_event_list()[1] == repeated.get_event_list()[1]
         # The export still exercises the recipe owner's source-drift check on replay.
+        (events,) = root.rglob("*_events.tsv")
         events.write_text(events.read_text() + "\n")
         with pytest.raises(ScriptExecutionError, match="recipe inputs changed"):
             build_script_session(exported)
@@ -505,7 +514,7 @@ def test_preprocess_history_replays_signals_events_and_deferred_normalization(
             np.testing.assert_allclose(values.min(axis=-1), 0, atol=1e-7)
             np.testing.assert_allclose(values.max(axis=-1), 1, atol=1e-6)
         source = scripts.export(service)
-        with closing(build_script_session(source)) as replay:
+        with scripts.analysis(source) as (replay, _):
             actual = replay.study.preprocessed_data_list[0]
             np.testing.assert_array_equal(
                 actual.get_mne().get_data(), row.get_mne().get_data()
@@ -535,7 +544,7 @@ def test_imported_epochs_keep_the_desktop_preprocessing_lock_in_python(tmp_path)
         assert str(blocked.value) == result.message
         source = scripts.export(service)
         assert ".normalize(" not in source
-        with closing(build_script_session(source)) as replay:
+        with scripts.analysis(source) as (replay, _):
             np.testing.assert_array_equal(
                 replay.study.preprocessed_data_list[0].get_mne().get_data(),
                 values,

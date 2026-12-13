@@ -29,7 +29,10 @@ from XBrainLab.ui.dialogs.common import (
     normalize_dialog_button_box,
 )
 from XBrainLab.ui.dialogs.python_script_folding import StudyScriptEditor
-from XBrainLab.ui.dialogs.python_script_highlighting import highlight_python_source
+from XBrainLab.ui.dialogs.python_script_highlighting import (
+    highlight_python_source,
+    script_text,
+)
 from XBrainLab.ui.styles.theme import Theme
 
 _MAX_SCRIPT_BYTES = 1024 * 1024
@@ -264,10 +267,19 @@ class PythonScriptDialog(QDialog):
         timer = QTimer(editor)
         timer.setSingleShot(True)
         timer.setInterval(100)
-        timer.timeout.connect(lambda: highlight_python_source(editor))
+        timer.timeout.connect(self._highlight_editor)
         editor.textChanged.connect(timer.start)
         editor.textChanged.connect(self._sync_actions)
         return timer
+
+    def _highlight_editor(self) -> None:
+        # A bound Qt receiver disconnects with the dialog. Capturing the editor
+        # in a timer callback can keep a pending draft alive past teardown.
+        timer = self.sender()
+        if isinstance(timer, QTimer):
+            editor = timer.parent()
+            if isinstance(editor, (QTextEdit, StudyScriptEditor)):
+                highlight_python_source(editor)
 
     def _discard_changes(self, names: list[str]) -> bool:
         return not names or ask_confirmation(
@@ -387,11 +399,6 @@ class PythonScriptDialog(QDialog):
             available and not _editor_document(self.preview).isEmpty()
         )
 
-    def _active_text(self) -> str:
-        # Qt represents paragraph breaks internally using U+2029. toPlainText()
-        # also rewrites non-breaking spaces that may be part of Python strings.
-        return _editor_document(self.preview).toRawText().replace("\u2029", "\n")
-
     def _request_run(self) -> None:
         if not self.run_button.isEnabled():
             return
@@ -413,7 +420,7 @@ class PythonScriptDialog(QDialog):
             ):
                 return
         filename = str(self._opened_path) if opened else "<XBrainLab script>"
-        self.run_requested.emit(self._active_text(), filename)
+        self.run_requested.emit(script_text(_editor_document(self.preview)), filename)
 
     def _show_running_hint(self) -> None:
         self.run_button.setText("Running…")
@@ -472,7 +479,7 @@ class PythonScriptDialog(QDialog):
         if not destination:
             return
 
-        source = self._active_text()
+        source = script_text(_editor_document(self.preview))
         try:
             data = source.encode(_python_encoding(source.encode("utf-8")))
         except ValueError:

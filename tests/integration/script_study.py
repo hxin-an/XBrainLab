@@ -7,6 +7,7 @@ import mne
 import numpy as np
 import pytest
 
+from tests.interpretation_choices import class_value_decisions
 from XBrainLab import Session
 from XBrainLab.backend.application.commands import (
     ApplyMontageCommand,
@@ -118,6 +119,22 @@ def write_eeg(path: Path) -> None:
         mne.create_info(["C3", "Cz", "C4"], 200.0, ch_types="eeg"),
         verbose=False,
     ).save(path, verbose=False)
+
+
+def bids_interval_choices(eeg, events, classes):
+    return {
+        "selected_eeg_files": [str(eeg)],
+        "label_carrier_choices": {
+            str(events): {
+                "label_field": "trial_type",
+                "anchor": "onset",
+                "duration_field": "duration",
+                "time_model": "seconds",
+                "placement_method": "interval",
+                "value_decisions": class_value_decisions(classes),
+            }
+        },
+    }
 
 
 def bids_layout_files(tmp_path):

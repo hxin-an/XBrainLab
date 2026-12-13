@@ -7,7 +7,6 @@ import numpy as np
 import pytest
 
 from tests.integration import script_study as scripts
-from tests.interpretation_choices import class_value_decisions
 from XBrainLab import Session
 from XBrainLab.backend.application.commands import (
     ApplyMontageCommand,
@@ -17,7 +16,6 @@ from XBrainLab.backend.application.commands import (
     UpdateMetadataCommand,
 )
 from XBrainLab.backend.application.errors import ApplicationError
-from XBrainLab.scripting.execution import build_script_session
 
 
 def test_table_edits_and_removed_recordings_survive_python_replay(tmp_path):
@@ -123,21 +121,9 @@ def test_replay_uses_ready_bids_positions_for_epoch_and_training_input(tmp_path)
         ),
         encoding="utf-8",
     )
-    choices = {
-        "selected_eeg_files": [str(path)],
-        "label_carrier_choices": {
-            str(events): {
-                "label_field": "trial_type",
-                "anchor": "onset",
-                "duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "interval",
-                "value_decisions": class_value_decisions(
-                    {"left": "left", "right": "right"}
-                ),
-            }
-        },
-    }
+    choices = scripts.bids_interval_choices(
+        path, events, {"left": "left", "right": "right"}
+    )
     with scripts.analysis() as (original, service):
         original.import_data(root, choices=choices, source_hint="bids", confirmed=True)
         assert service.wait_for_background_tasks(timeout=5)
@@ -153,7 +139,7 @@ def test_replay_uses_ready_bids_positions_for_epoch_and_training_input(tmp_path)
             < source.index("create_epochs(")
             < source.index("session.train(")
         )
-        with closing(build_script_session(source)) as replay:
+        with scripts.analysis(source) as (replay, _):
             expected = (
                 original.study.datasets[0].get_epoch_data().get_montage_position()
             )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from itertools import chain
+from operator import attrgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, assert_never
 
@@ -204,9 +204,9 @@ def _recording_mismatch(
     loaded: Sequence[Raw],
     processed: Sequence[Raw],
 ) -> str:
-    loaded_paths = [row.get_filepath() for row in loaded]
-    current_paths = [row.get_filepath() for row in processed]
-    if loaded_paths != retained or current_paths != loaded_paths:
+    if any(
+        [row.get_filepath() for row in rows] != retained for rows in (loaded, processed)
+    ):
         return "The active recording list differs from the applied import review."
 
     expected_files = {
@@ -214,11 +214,12 @@ def _recording_mismatch(
         for item in origin.candidate.content_identity.get("files", [])
         if item.get("role") == "selected_eeg"
     }
-    for recording in chain(loaded, processed):
-        identity = recording.get_source_content_identity()
-        expected = expected_files.get(lexical_path_identity(recording.get_filepath()))
-        if not identity or identity["sha256"] != expected:
-            return "The active EEG does not match the reviewed source identity."
+    for path, original, current in zip(retained, loaded, processed, strict=True):
+        expected = expected_files.get(lexical_path_identity(path))
+        for recording in (original, current):
+            identity = recording.get_source_content_identity()
+            if not identity or identity["sha256"] != expected:
+                return "The active EEG does not match the reviewed source identity."
 
     return ""
 
@@ -474,46 +475,42 @@ def _saliency_arguments(configured: dict[str, Any]) -> dict[str, Any]:
     profile = params.get("profile", "")
     if profile != default_saliency_profile(methods):
         arguments["profile"] = profile
-    overrides = {
-        method: {
+    for method in methods:
+        overrides = {
             key: value
             for key, value in params.get(method, {}).items()
             if DEFAULT_ADVANCED_SALIENCY_PARAMS.get(key) != value
         }
-        for method in methods
-    }
-    if any(overrides.values()):
-        arguments["method_params"] = {
-            method: values for method, values in overrides.items() if values
-        }
+        if overrides:
+            arguments.setdefault("method_params", {})[method] = overrides
     return arguments
 
 
-_Coverage = tuple[
-    dict[str, set[tuple[int, int]]],
-    dict[str, dict[str, Any]],
-    set[tuple[int, int]],
-]
-
-
-def _saliency_replay_coverage(
-    state: ApplicationStateSnapshot, plans: tuple[TrainingPlanHolder, ...]
-) -> _Coverage | None:
-    """Collect covered runs and reject incomplete or conflicting stored settings."""
-    view = state.visualization
-    if len(view.saliency_coverage) != state.training.run_count:
+def _saliency_rounds(
+    state: ApplicationStateSnapshot,
+    plans: tuple[TrainingPlanHolder, ...],
+    width: int,
+    completed: Sequence[str],
+) -> tuple[dict[str, int], dict[str, dict[str, Any]]] | None:
+    """Match each stored run once and find the last complete round per method."""
+    coverage = state.visualization.saliency_coverage
+    if len(coverage) != state.training.run_count:
         return None
-    reached: dict[str, set[tuple[int, int]]] = {}
+    records = (
+        (index, repeat, plan, record)
+        for index, plan in enumerate(plans)
+        for repeat, record in enumerate(plan.get_plans())
+    )
+    boundary: dict[str, int] = {}
     parameters: dict[str, dict[str, Any]] = {}
-    eligible = set()
-    for run in view.saliency_coverage:
-        plan = plans[run.plan_index]
-        record = plan.get_plans()[run.run_index]
-        key = (run.plan_index, run.run_index)
-        if any(method.available for method in run.methods) or (
-            plan.get_saliency_evaluation_split(record) is not None
-        ):
-            eligible.add(key)
+    previous: dict[str, int] | None = None
+    previous_round = 0
+    ordered = sorted(coverage, key=attrgetter("plan_index", "run_index"))
+    for run, (index, repeat, plan, record) in zip(ordered, records, strict=True):
+        if (run.plan_index, run.run_index) != (index, repeat):
+            return None
+        round_number = index // width + 1
+        current = {}
         for method in run.methods:
             if any(c.store_key is not None and not c.available for c in method.classes):
                 return None
@@ -521,55 +518,31 @@ def _saliency_replay_coverage(
                 continue
             if record.eval_record is None:
                 return None
-            effective = record.eval_record.saliency_method_parameters.get(method.method)
+            name = method.method
+            effective = record.eval_record.saliency_method_parameters.get(name)
             if (
                 not isinstance(effective, dict)
-                or parameters.setdefault(method.method, effective) != effective
+                or parameters.setdefault(name, effective) != effective
             ):
                 return None
-            reached.setdefault(method.method, set()).add(key)
-    return reached, parameters, eligible
-
-
-def _saliency_boundaries(
-    state: ApplicationStateSnapshot,
-    plans: tuple[TrainingPlanHolder, ...],
-    width: int,
-    latest: dict[str, Any],
-    coverage: _Coverage,
-) -> dict[str, int] | None:
-    """Each method must cover every eligible run up through its last round."""
-    view = state.visualization
-    status = view.post_training_saliency
-    reached, parameters, eligible = coverage
-    selected = set(latest["methods"])
-    if not selected.issubset(reached) or any(
-        parameters[method] != view.saliency_params.get(method, {})
-        for method in selected
-    ):
-        return None
-    boundary: dict[str, int] = {}
-    for method, runs in reached.items():
-        rounds = max(index for index, _ in runs) // width + 1
-        if method in selected and status.phase == PostTrainingSaliencyPhase.SUCCEEDED:
-            rounds = len(plans) // width
-        if runs != {key for key in eligible if key[0] < rounds * width}:
+            current[name] = round_number
+        if not current and plan.get_saliency_evaluation_split(record) is None:
+            continue
+        # A compute call covers all eligible runs to date. Later rounds may
+        # drop a method, but a method cannot reappear after a gap.
+        if previous is not None and (
+            not current.keys() <= previous.keys()
+            or (previous_round == round_number and current.keys() != previous.keys())
+        ):
             return None
-        boundary[method] = rounds
-    last = max(boundary.values())
-    if any(boundary[method] != last for method in selected) or any(
-        plan.saliency_params != view.saliency_params for plan in plans[: last * width]
-    ):
-        return None
-    if status.phase == PostTrainingSaliencyPhase.SUCCEEDED and (
-        status.run != state.training.terminal_outcome.run
-        or status.methods != tuple(latest["methods"])
-    ):
-        return None
-    if status.phase == PostTrainingSaliencyPhase.IDLE and last == len(plans) // width:
-        return None
-
-    return boundary
+        boundary.update(current)
+        previous, previous_round = current, round_number
+    # A successful computation can include trailing rounds without eligible splits.
+    for method in completed:
+        if not previous or method not in previous:
+            return None
+        boundary[method] = len(plans) // width
+    return boundary, parameters
 
 
 def _project_saliency(
@@ -589,14 +562,28 @@ def _project_saliency(
     if not view.saliency_configured and not view.saliency_available:
         return ""
     blocker = "The computed saliency settings cannot be replayed by this script."
-    coverage = _saliency_replay_coverage(state, plans)
-    if coverage is None or not view.saliency_params:
+    if not view.saliency_params:
         return blocker
     latest = _saliency_arguments(view.saliency_params)
-    reached, parameters, _ = coverage
-    if not reached and status.phase == PostTrainingSaliencyPhase.IDLE:
+    completed = status.phase == PostTrainingSaliencyPhase.SUCCEEDED
+    if completed and (
+        status.run != state.training.terminal_outcome.run
+        or status.methods != tuple(latest["methods"])
+    ):
+        return blocker
+    coverage = _saliency_rounds(
+        state, plans, width, status.methods if completed else ()
+    )
+    if coverage is None:
+        return blocker
+    boundary, parameters = coverage
+    last = max(boundary.values(), default=len(round_calls))
+    for plan in plans[: last * width]:
+        if plan.saliency_params != view.saliency_params:
+            return blocker
+    if not boundary:
         # A pre-training configuration has no saliency artifacts or completion event.
-        if any(plan.saliency_params != view.saliency_params for plan in plans):
+        if completed:
             return blocker
         round_calls[:1] = [
             session_call("configure_training", first_training),
@@ -604,11 +591,15 @@ def _project_saliency(
             "session.start_training()",
         ]
         return ""
-    boundary = _saliency_boundaries(state, plans, width, latest, coverage)
-    if not boundary:
-        return blocker
     selected = set(latest["methods"])
-    last = max(boundary.values())
+    if any(
+        boundary.get(method) != last
+        or parameters[method] != view.saliency_params.get(method, {})
+        for method in selected
+    ):
+        return blocker
+    if not completed and last == len(round_calls):
+        return blocker
 
     # Append retained methods to the last training round that covers them.
     # The most recent selection must remain active even when a round has both.

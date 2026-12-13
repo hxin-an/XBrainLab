@@ -2,6 +2,7 @@
 
 import ast
 import tokenize
+from collections import defaultdict, deque
 from collections.abc import Iterator
 from io import StringIO
 
@@ -45,6 +46,12 @@ def _file_lists(source: str) -> Iterator[tuple[str, int, int, int]]:
     if not any(key in source for key in _FILE_FIELDS):
         return
     lines = source.split("\n")
+    # Each unfinished header used to rescan the entire remainder of the draft.
+    endings: dict[str, deque[int]] = defaultdict(deque)
+    for index, text in enumerate(lines):
+        end = text.rstrip().removesuffix(",")
+        if end.lstrip() in ("]", "}"):
+            endings[end].append(index)
     try:
         tokens = tokenize.generate_tokens(StringIO(source).readline)
         for token in tokens:
@@ -63,14 +70,15 @@ def _file_lists(source: str) -> Iterator[tuple[str, int, int, int]]:
                 continue
             closing = "}" if key == "label_carrier_choices" else "]"
             end = header[: len(header) - len(header.lstrip())] + closing
-            for last in range(line, len(lines)):
-                if lines[last].rstrip() not in (end, end + ","):
-                    continue
+            candidates = endings[end]
+            while candidates and candidates[0] < line:
+                candidates.popleft()
+            if candidates:
+                last = candidates[0]
                 literal = "\n".join([token.string, *lines[line:last], closing])
                 count = _fold_size(literal, closing)
                 if count >= FOLD_MIN_ITEMS:
                     yield _FILE_FIELDS[key], line - 1, last, count
-                break
     except (SyntaxError, tokenize.TokenError):
         # The local draft may end mid-expression while the user types.
         return
