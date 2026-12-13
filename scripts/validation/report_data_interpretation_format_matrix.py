@@ -120,11 +120,21 @@ class FormatCase:
 
     case_id: str
     title: str
-    source_entry: str
-    source_hint: str
-    expected_validation: str
-    files: tuple[str, ...]
     expected_capabilities: tuple[ExpectedCapability, ...]
+    source_hint: str = "file"
+    expected_validation: str = "needs_confirmation"
+    # Directory fixtures can include unscored support files or nested BIDS paths.
+    fixture_files: tuple[str, ...] = ()
+
+    @property
+    def files(self) -> tuple[str, ...]:
+        return self.fixture_files or tuple(
+            item.filename for item in self.expected_capabilities
+        )
+
+    @property
+    def source_entry(self) -> str:
+        return self.files[0] if self.source_hint in {"file", "device_export"} else "."
 
 
 @dataclass(frozen=True)
@@ -148,42 +158,6 @@ class RealWorkflowCase:
     label_contract: str = ""
 
 
-class ReviewedLabelCaseRequirement(NamedTuple):
-    """Independent of the workflow inputs so a downgraded case still fails."""
-
-    evidence_tier: str
-    choice_profile: str
-
-
-REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS = {
-    "checked_in_graz_gdf_mat": ReviewedLabelCaseRequirement(
-        "supervised", "a01t_external_labels"
-    ),
-    "public_physionet_motor_edf": ReviewedLabelCaseRequirement(
-        "supervised", "physionet_r04_internal"
-    ),
-    "public_bbci_gdf": ReviewedLabelCaseRequirement("supervised", "bbci_internal"),
-    "public_sccn_eeglab": ReviewedLabelCaseRequirement(
-        "io_epoch_only", "sccn_internal"
-    ),
-    "public_mne_cnt": ReviewedLabelCaseRequirement("io_epoch_only", "cnt_internal"),
-    "public_mne_bids_eeg": ReviewedLabelCaseRequirement(
-        "label_apply_only", "bids_events"
-    ),
-    **{
-        profile: ReviewedLabelCaseRequirement("generated_supervised_contract", profile)
-        for profile in (
-            "generated_csv_event_order",
-            "generated_csv_sample_time",
-            "generated_tsv_interval",
-            "generated_csv_event_code",
-            "generated_txt_event_order",
-        )
-    },
-}
-REQUIRED_REVIEWED_LABEL_CASE_IDS = frozenset(REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS)
-
-
 def _resolve_source_entry(source_entry: str, repo_root: Path = ROOT) -> Path:
     """Resolve public entries centrally without relocating other fixture classes."""
     relative_path = Path(source_entry)
@@ -194,156 +168,102 @@ def _resolve_source_entry(source_entry: str, repo_root: Path = ROOT) -> Path:
     return (resolve_public_fixture_dir(repo_root) / public_relative_path).resolve()
 
 
-def _recording_case(
-    case_id: str,
-    title: str,
-    filename: str,
-    coverage: str,
-    format_name: str,
-    boundary: str,
-    *,
-    status: str = "needs_review",
-    validation: str = "needs_confirmation",
-) -> FormatCase:
-    """Single-recording cases scan the same file whose capability is checked."""
-    return FormatCase(
-        case_id=case_id,
-        title=title,
-        source_entry=filename,
-        source_hint="file",
-        expected_validation=validation,
-        files=(filename,),
-        expected_capabilities=(
-            ExpectedCapability(
-                coverage, filename, format_name, boundary, status=status
-            ),
-        ),
-    )
-
-
-FORMAT_CASES: tuple[FormatCase, ...] = (
+_MI = "sub-01_ses-01_task-mi_run-1"
+_REST = "sub-01_ses-01_task-rest_run-1"
+_BIDS_DIR = "sub-01/ses-01/eeg"
+FORMAT_CASES = (
     FormatCase(
-        case_id="gdf_with_mat_labels",
-        title="GDF recording with external MAT labels",
-        source_entry=".",
-        source_hint="auto",
-        expected_validation="safe",
-        files=(
-            "sub-01_ses-01_task-mi_run-1.gdf",
-            "sub-01_ses-01_task-mi_run-1.mat",
-        ),
-        expected_capabilities=(
-            ExpectedCapability(
-                "GDF recording",
-                "sub-01_ses-01_task-mi_run-1.gdf",
-                "GDF",
-                "trial anchor",
-            ),
+        "gdf_with_mat_labels",
+        "GDF recording with external MAT labels",
+        (
+            ExpectedCapability("GDF recording", f"{_MI}.gdf", "GDF", "trial anchor"),
             ExpectedCapability(
                 "MAT labels",
-                "sub-01_ses-01_task-mi_run-1.mat",
+                f"{_MI}.mat",
                 "MAT labels",
                 "variable selection",
                 role="external_labels",
             ),
         ),
-    ),
-    _recording_case(
-        "edf_recording",
-        "EDF recording with annotation review boundary",
-        "sub-01_ses-01_task-rest_run-1.edf",
-        "EDF recording",
-        "EDF",
-        "annotations",
-    ),
-    _recording_case(
-        "bdf_recording",
-        "BDF recording with annotation review boundary",
-        "sub-01_ses-01_task-rest_run-2.bdf",
-        "BDF recording",
-        "BDF",
-        "EDF / BDF",
-    ),
-    _recording_case(
-        "eeglab_set",
-        "EEGLAB SET with boundary-marker review",
-        "sub-01_ses-01_task-mi_run-1.set",
-        "EEGLAB SET",
-        "EEGLAB",
-        "boundary",
+        source_hint="auto",
+        expected_validation="safe",
     ),
     FormatCase(
-        case_id="brainvision_recording",
-        title="BrainVision header plus marker sidecar",
-        source_entry=".",
-        source_hint="folder",
-        expected_validation="needs_confirmation",
-        files=(
-            "sub-01_ses-01_task-mi_run-1.vhdr",
-            "sub-01_ses-01_task-mi_run-1.vmrk",
-            "sub-01_ses-01_task-mi_run-1.eeg",
-        ),
-        expected_capabilities=(
+        "edf_recording",
+        "EDF recording with annotation review boundary",
+        (ExpectedCapability("EDF recording", f"{_REST}.edf", "EDF", "annotations"),),
+    ),
+    FormatCase(
+        "bdf_recording",
+        "BDF recording with annotation review boundary",
+        (
             ExpectedCapability(
-                "BrainVision VHDR",
-                "sub-01_ses-01_task-mi_run-1.vhdr",
-                "BrainVision",
-                "marker sidecars",
+                "BDF recording", "sub-01_ses-01_task-rest_run-2.bdf", "BDF", "EDF / BDF"
+            ),
+        ),
+    ),
+    FormatCase(
+        "eeglab_set",
+        "EEGLAB SET with boundary-marker review",
+        (ExpectedCapability("EEGLAB SET", f"{_MI}.set", "EEGLAB", "boundary"),),
+    ),
+    FormatCase(
+        "brainvision_recording",
+        "BrainVision header plus marker sidecar",
+        (
+            ExpectedCapability(
+                "BrainVision VHDR", f"{_MI}.vhdr", "BrainVision", "marker sidecars"
             ),
             ExpectedCapability(
                 "BrainVision VMRK",
-                "sub-01_ses-01_task-mi_run-1.vmrk",
+                f"{_MI}.vmrk",
                 "BrainVision markers",
                 "associated .vhdr",
                 role="sidecar",
                 status="context",
             ),
         ),
-    ),
-    _recording_case(
-        "mne_fif_recording",
-        "MNE FIF recording with complete filename metadata",
-        "sub-01_ses-01_task-rest_run-1_raw.fif",
-        "MNE FIF",
-        "MNE FIF",
-        "loaded as an EEG recording",
-        status="supported",
-        validation="safe",
+        source_hint="folder",
+        fixture_files=(f"{_MI}.vhdr", f"{_MI}.vmrk", f"{_MI}.eeg"),
     ),
     FormatCase(
-        case_id="bids_events_root",
-        title="BIDS EEG root with events.tsv",
-        source_entry=".",
-        source_hint="auto",
-        expected_validation="blocked",
-        files=(
-            "dataset_description.json",
-            "sub-01/ses-01/eeg/sub-01_ses-01_task-mi_run-1_raw.fif",
-            "sub-01/ses-01/eeg/sub-01_ses-01_task-mi_run-1_events.tsv",
+        "mne_fif_recording",
+        "MNE FIF recording with complete filename metadata",
+        (
+            ExpectedCapability(
+                "MNE FIF",
+                f"{_REST}_raw.fif",
+                "MNE FIF",
+                "loaded as an EEG recording",
+                status="supported",
+            ),
         ),
-        expected_capabilities=(
+        expected_validation="safe",
+    ),
+    FormatCase(
+        "bids_events_root",
+        "BIDS EEG root with events.tsv",
+        (
             ExpectedCapability(
                 "BIDS events.tsv",
-                "sub-01_ses-01_task-mi_run-1_events.tsv",
+                f"{_MI}_events.tsv",
                 "BIDS events",
                 "onset and duration",
                 role="external_labels",
             ),
         ),
+        source_hint="auto",
+        expected_validation="blocked",
+        fixture_files=(
+            "dataset_description.json",
+            f"{_BIDS_DIR}/{_MI}_raw.fif",
+            f"{_BIDS_DIR}/{_MI}_events.tsv",
+        ),
     ),
     FormatCase(
-        case_id="tabular_and_text_labels",
-        title="Generic CSV, TSV, and TXT label carriers",
-        source_entry=".",
-        source_hint="folder",
-        expected_validation="blocked",
-        files=(
-            "sub-01_ses-01_task-mi_run-1_raw.fif",
-            "labels.csv",
-            "labels.tsv",
-            "labels.txt",
-        ),
-        expected_capabilities=(
+        "tabular_and_text_labels",
+        "Generic CSV, TSV, and TXT label carriers",
+        (
             ExpectedCapability(
                 "CSV labels",
                 "labels.csv",
@@ -366,15 +286,14 @@ FORMAT_CASES: tuple[FormatCase, ...] = (
                 role="external_labels",
             ),
         ),
+        source_hint="folder",
+        expected_validation="blocked",
+        fixture_files=(f"{_MI}_raw.fif", "labels.csv", "labels.tsv", "labels.txt"),
     ),
     FormatCase(
-        case_id="xdf_lsl_device_export",
-        title="XDF / LSL stream export blocked until stream selection exists",
-        source_entry="session01_streams.xdf",
-        source_hint="device_export",
-        expected_validation="blocked",
-        files=("session01_streams.xdf",),
-        expected_capabilities=(
+        "xdf_lsl_device_export",
+        "XDF / LSL stream export blocked until stream selection exists",
+        (
             ExpectedCapability(
                 "XDF / LSL stream export",
                 "session01_streams.xdf",
@@ -384,6 +303,8 @@ FORMAT_CASES: tuple[FormatCase, ...] = (
                 status="blocked",
             ),
         ),
+        source_hint="device_export",
+        expected_validation="blocked",
     ),
 )
 
@@ -542,6 +463,8 @@ REQUIRED_CASE_EVIDENCE_SCOPES = {
 }
 
 
+# Independent of the run configuration: deleting a generated input must not
+# shrink either the workflow or the reviewed-label denominator.
 def _required_cases_in(*scopes: str) -> frozenset[str]:
     return frozenset(
         case_id
@@ -556,6 +479,26 @@ REQUIRED_CHECKED_IN_AND_DERIVED_CASE_IDS = _required_cases_in(
 )
 REQUIRED_PUBLIC_SOURCE_WORKFLOW_CASE_IDS = _required_cases_in("public_source")
 REQUIRED_GENERATED_CONTRACT_CASE_IDS = _required_cases_in("generated_contract")
+
+
+class ReviewedLabel(NamedTuple):
+    evidence_tier: str
+    choice_profile: str
+
+
+REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS = {
+    "checked_in_graz_gdf_mat": ReviewedLabel("supervised", "a01t_external_labels"),
+    "public_physionet_motor_edf": ReviewedLabel("supervised", "physionet_r04_internal"),
+    "public_bbci_gdf": ReviewedLabel("supervised", "bbci_internal"),
+    "public_sccn_eeglab": ReviewedLabel("io_epoch_only", "sccn_internal"),
+    "public_mne_cnt": ReviewedLabel("io_epoch_only", "cnt_internal"),
+    "public_mne_bids_eeg": ReviewedLabel("label_apply_only", "bids_events"),
+    **{
+        key: ReviewedLabel("generated_supervised_contract", key)
+        for key in REQUIRED_GENERATED_CONTRACT_CASE_IDS
+    },
+}
+REQUIRED_REVIEWED_LABEL_CASE_IDS = frozenset(REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS)
 
 
 def _eeg_facts(
@@ -1989,8 +1932,8 @@ _TEXT_FIXTURES = {
     ".vhdr": (
         "Brain Vision Data Exchange Header File Version 1.0\n"
         "[Common Infos]\n"
-        "DataFile=sub-01_ses-01_task-mi_run-1.eeg\n"
-        "MarkerFile=sub-01_ses-01_task-mi_run-1.vmrk\n"
+        f"DataFile={_MI}.eeg\n"
+        f"MarkerFile={_MI}.vmrk\n"
     ),
     ".vmrk": (
         "Brain Vision Data Exchange Marker File, Version 1.0\n"

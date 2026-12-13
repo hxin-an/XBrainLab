@@ -75,51 +75,41 @@ def test_build_format_capability_snapshot_covers_import_boundary_formats(
     assert len(report_services) == len(format_matrix.FORMAT_CASES)
     assert all(service.is_closed for service in report_services)
 
-    labels = set(snapshot["summary"]["coverage_labels"])
-    assert {
-        "GDF recording",
-        "EDF recording",
-        "BDF recording",
-        "EEGLAB SET",
-        "BrainVision VHDR",
-        "BrainVision VMRK",
-        "MNE FIF",
-        "MAT labels",
-        "CSV labels",
-        "TSV labels",
-        "BIDS events.tsv",
-        "TXT labels",
-        "XDF / LSL stream export",
-    } <= labels
-    assert snapshot["summary"]["case_count"] >= 8
-    assert snapshot["summary"]["all_expected_capabilities_observed"] is True
-    assert snapshot["summary"]["all_expected_capabilities_match"] is True
-
-    rows_by_label = {str(row["coverage_label"]): row for row in snapshot["rows"]}
-    assert rows_by_label["GDF recording"]["status"] == "needs_review"
-    assert rows_by_label["GDF recording"]["validation_decision"] == "safe"
-    assert "trial anchor" in rows_by_label["GDF recording"]["message"]
-    assert rows_by_label["BIDS events.tsv"]["format"] == "BIDS events"
-    assert rows_by_label["BIDS events.tsv"]["role"] == "external_labels"
-    assert rows_by_label["BIDS events.tsv"]["validation_decision"] == "blocked"
-    assert rows_by_label["MNE FIF"]["status"] == "supported"
-    assert rows_by_label["MNE FIF"]["validation_decision"] == "safe"
-    assert rows_by_label["BrainVision VMRK"]["status"] == "context"
-    assert rows_by_label["CSV labels"]["validation_decision"] == "blocked"
+    rows = {row["coverage_label"]: row for row in snapshot["rows"]}
+    # Pin all thirteen capabilities independently of the producer, including expected blocks.
+    assert {key: row["validation_decision"] for key, row in rows.items()} == {
+        "GDF recording": "safe",
+        "MAT labels": "safe",
+        "EDF recording": "needs_confirmation",
+        "BDF recording": "needs_confirmation",
+        "EEGLAB SET": "needs_confirmation",
+        "BrainVision VHDR": "needs_confirmation",
+        "BrainVision VMRK": "needs_confirmation",
+        "MNE FIF": "safe",
+        "CSV labels": "blocked",
+        "TSV labels": "blocked",
+        "TXT labels": "blocked",
+        "BIDS events.tsv": "blocked",
+        "XDF / LSL stream export": "blocked",
+    }
+    summary = snapshot["summary"]
+    assert summary["coverage_labels"] == list(rows)
+    assert summary["case_count"] == 9
+    assert summary["all_expected_capabilities_observed"] is True
+    assert summary["all_expected_capabilities_match"] is True
+    assert rows["GDF recording"]["status"] == "needs_review"
+    assert "trial anchor" in rows["GDF recording"]["message"]
+    assert rows["BIDS events.tsv"]["format"] == "BIDS events"
+    assert rows["BIDS events.tsv"]["role"] == "external_labels"
+    assert rows["MNE FIF"]["status"] == "supported"
+    assert rows["BrainVision VMRK"]["status"] == "context"
     assert any(
         "Label carrier pairing is incomplete" in reason
-        for reason in rows_by_label["CSV labels"]["blocked_reasons"]
+        for reason in rows["CSV labels"]["blocked_reasons"]
     )
-    assert rows_by_label["TSV labels"]["validation_decision"] == "blocked"
-    assert rows_by_label["TXT labels"]["validation_decision"] == "blocked"
-    assert rows_by_label["XDF / LSL stream export"]["status"] == "blocked"
-    assert rows_by_label["XDF / LSL stream export"]["validation_decision"] == (
-        "blocked"
-    )
-    assert (
-        "stream selection is not available"
-        in rows_by_label["XDF / LSL stream export"]["message"]
-    )
+    xdf = rows["XDF / LSL stream export"]
+    assert xdf["status"] == "blocked"
+    assert "stream selection is not available" in xdf["message"]
     assert (
         "does not implement an XDF / LSL stream parser"
         in snapshot["claim_boundary"]["does_not_support"]
@@ -343,38 +333,23 @@ def test_empty_workflow_selection_cannot_vacuously_pass_required_contracts(
     )
 
 
-def test_required_reviewed_label_case_ids_are_fixed_and_include_cnt():
-    assert (
-        frozenset(
-            {
-                "checked_in_graz_gdf_mat",
-                "generated_csv_event_code",
-                "generated_csv_event_order",
-                "generated_csv_sample_time",
-                "generated_tsv_interval",
-                "generated_txt_event_order",
-                "public_bbci_gdf",
-                "public_mne_bids_eeg",
-                "public_mne_cnt",
-                "public_physionet_motor_edf",
-                "public_sccn_eeglab",
-            }
-        )
-        == REQUIRED_REVIEWED_LABEL_CASE_IDS
-    )
-    assert (
-        REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS["public_mne_cnt"].evidence_tier
-        == "io_epoch_only"
-    )
-    assert (
-        REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS["public_sccn_eeglab"].evidence_tier
-        == "io_epoch_only"
-    )
+def test_reviewed_label_cases_cannot_change_tier():
     assert {
-        REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS[case_id].evidence_tier
-        for case_id in REQUIRED_REVIEWED_LABEL_CASE_IDS
-        if case_id.startswith("generated_")
-    } == {"generated_supervised_contract"}
+        key: requirement.evidence_tier
+        for key, requirement in REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS.items()
+    } == {
+        "checked_in_graz_gdf_mat": "supervised",
+        "public_bbci_gdf": "supervised",
+        "public_physionet_motor_edf": "supervised",
+        "public_mne_bids_eeg": "label_apply_only",
+        "public_mne_cnt": "io_epoch_only",
+        "public_sccn_eeglab": "io_epoch_only",
+        "generated_csv_event_code": "generated_supervised_contract",
+        "generated_csv_event_order": "generated_supervised_contract",
+        "generated_csv_sample_time": "generated_supervised_contract",
+        "generated_tsv_interval": "generated_supervised_contract",
+        "generated_txt_event_order": "generated_supervised_contract",
+    }
 
 
 def test_reviewed_label_summary_cannot_shrink_or_accept_downgrade():
