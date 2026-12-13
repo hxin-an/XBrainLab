@@ -9,6 +9,18 @@
 研究封存、本機設定與共用環境不動。小提交獨立回退，保留切片複雜度審查。
 使用者指定新 subagent 採 `gpt-6.3-astra`。不新增管理平台，不藉縮碼降低 gate。
 
+## 腳本替代設計試驗
+
+從 `182f1710` 重開第 2 階段。舊表填零後仍移除了 5,602 行腳本，過去的用途說明不能證明每層都必要。
+本次從使用者需要的操作和可觀察輸出反推最短實作。先核對全體腳本與消費者，再以佔比最大的 UI 驗證為主，
+連同相鄰的資料、CI 及測試一起比較。假設每項重複工作只需一處執行，每種獨有的失敗情境都要能單獨重現。
+CLI、產物契約、必要 gate、產品與畫面均保持，無可見 UI 變更。先跑改前對照，改後以相同入口及失敗注入檢驗。
+延伸核對相鄰的四個公開來源、擷取命令表及記憶體公式。共用命令執行，保留獨立預期值及真實 CPU 重載。
+走讀驗證依工作階段拆開，讓成功與失敗共用主視窗關閉程序。對照完整操作紀錄、截圖及可選相依缺失情境。
+視覺化讀回測試改用一次實際離屏訓練輸出。保留互動式 3D 的隔離輸入，檢查像素、重複畫面、損壞檔案及跨案例隔離。
+修錯和重構分帳。回歸通過只回答功能問題。保留每段設計前，須驗證移除或替換的影響，回到尚未消除的重複責任。
+非作者檢查有無遺漏的任務、仍可替換的實作及失去的辨識力。未驗的項目維持未決，試驗不等於整體交付。
+
 ## 施工順序
 
 先寫出使用者或維護者需要的輸出及不可失去的保護，獨立構想簡單做法，再和現況比較。
@@ -52,7 +64,7 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 | --- | --- | ---: | --- | --- | --- | --- |
 | 0 | 整理 Harness、Skills、Workflow，消除造成保守施工的規則衝突 | 0 | scripts/dev/audit_agent_guidance.py:312 以單一順序表取代七包整體勾選，允許整段替換，分別檢查實作與測試引用 | tests/unit/scripts/test_audit_agent_guidance.py:86 重現自審截字、自引及空行誤判，修正後含 CI 選路 53 項通過。證據語意由人員覆核 | root | 通過 phase0_counterreview |
 | 1 | 重新核對我們討論過的目標架構、資料所有權與模組介面 | 0 | docs/architecture/README.md:20 區分共用提交、版本發布與進度通知，保留領域純函式，列出逆向依賴及關閉耦合 | tests/unit/test_architecture_compliance.py:102 Session、動態讀寫三例先失敗，修正後連同現有產品掃描 31 項通過 | root | 通過 phase1_boundaries |
-| 2 | 開發腳本、CI、安裝、工具鏈重構 | 0 | scripts/dev/run_tests.py:459 共用來源修訂雜湊，統一分組指令並拒絕假綠，修復改名漏跑、逾時殘留、錯開工作樹，精簡擷取、來源報表與評測 | tests/unit/scripts/test_run_tests.py:646 核對八組實際分檔及九種錯誤。Windows 擷取 431 項、啟動 45 項通過，432 組新舊評測相同。實測 POSIX 巢狀回收 回查三檔 149 項通過，Windows 略過 2 項 POSIX。 | root | 通過 phase2_challenge |
+| 2 | 開發腳本、CI、安裝、工具鏈重構 | 1 | scripts/dev/run_tests.py:459 共用來源修訂雜湊，統一分組指令並拒絕假綠，修復改名漏跑、逾時殘留、錯開工作樹，精簡擷取、來源報表與評測 | tests/unit/scripts/test_run_tests.py:646 核對八組實際分檔及九種錯誤。Windows 擷取 431 項、啟動 45 項通過，432 組新舊評測相同。實測 POSIX 巢狀回收 回查三檔 149 項通過，Windows 略過 2 項 POSIX。 | root | 原版 phase2_challenge，本次未決 |
 | 3 | Study、ApplicationService、Command、Query、狀態發布重構 | 0 | XBrainLab/backend/study.py:54 版本序列由 Study 持有，服務仍決定何時發布。離開再載入後舊批准不再命中新資料。服務共用命令完成與回復、BIDS 失敗後重試 | tests/integration/backend/test_python_session.py:99 重現跨錄製重設，重建後版本 4→9，拒絕過期與重複回覆。前次 phase3_review 1478 項通過、2 檔案系統限制略過，本次 79、獨立 324 通過 | root | 通過 phase8_review |
 | 4 | Import、BIDS、Metadata、Labels、Recipe 重構 | 0 | XBrainLab/backend/application/epoch_handoff.py:39 分離分類投影，移除重複配對，逐檔保留代碼。再次標記時以已驗證副本替換 MNE 和附加事件 | tests/unit/backend/load_data/test_atomic_label_import.py:191 重現兩次標籤對調造成不一致。獨立覆核匯入 251、48、啟動 7、重開後 17 項通過，整合重驗 161 項通過 | root | 通過 p4review |
 | 5 | Preprocess、Epoch、Dataset、Data Split 重構 | 0 | XBrainLab/backend/preprocessor/epoch_validation.py:21 由前處理領域統一事件選取、取樣位置，估算與執行共用。重開切分依原設定顯示，捨棄重複矩陣與過期預覽 | tests/unit/backend/application/test_preprocess_command_boundary.py:232 真實 FIF 驗證多對一與名稱衝突。Windows 1333 項通過、略過 14，最後 272 項通過、略過 4，84 組圖示相同 | root | 通過 phase5_review |
@@ -60,7 +72,7 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 | 7 | Evaluation、Saliency、Visualization 重構 | 0 | XBrainLab/backend/training/saliency_update.py:154 訓練紀錄決定選用權重，歸因計畫比對來源與完整性，顯示沿用已核對的跨折樣本與類別，不重讀另一份預測 | tests/unit/backend/training/test_training_plan.py:1496 實算驗證集連續兩方法，確認主指標不變。重現同世代替換、重複與漏寫、標籤及同名 Fold 選取錯誤。Windows 最終獨立覆核 493 項通過，型別零診斷 | root | 通過 phase7_review |
 | 8 | Assistant、RAG、Tool Call、Python Script 重構 | 0 | XBrainLab/llm/agent/controller.py:608 以一次終結取代重覆發布，工具批准綁定原研究版本，設定保存成功才採用。共用檢索與提示呈現、腳本回放參數與訓練輪次 | tests/unit/ui/dialogs/test_model_settings.py:1370 實測停用時重開、161 筆檢索與 322 組輸入比對、兩輪腳本重播。Windows 設定 347、工具 434、下載 56、獨立覆核 543 通過，含交集 | root | 通過 phase8_review |
 | 9 | UI 共用元件、資源管理、非同步及生命週期重構 | 0 | XBrainLab/ui/main_window.py:288 單一面板載入工作在通知前釋放，取消關閉後恢復等待。Assistant 持有程序計數，移除重複 UI 狀態、共用服務與測試建立方式 | tests/unit/ui/test_main_window_sync.py:1063 四個取消時點、失敗立即重試、同名訊息換角色。Windows 覆核 917、249 通過，含原生繪圖子程序。修正位置測試後重驗 206 通過，型別零診斷，批次重疊 | root | 通過 p9review |
-| 10 | 跨模組整合、全域重複設計審查、最終驗證 | 1 | XBrainLab/ui/panels/visualization/panel.py:1137 已提交的繪圖不能取消，完成後只讀取當下選擇。 | tests/unit/ui/test_visualization_panel_coverage.py:987 延遲回覆前切換先失敗，修正後切換、切回、連切及關閉全部通過。 | 主實作者 | intra_trainvis |
+| 10 | 跨模組整合、全域重複設計審查、最終驗證 | 1 | XBrainLab/ui/panels/visualization/panel.py:1137 繪圖問題已驗。未決為整體淨減與新版交付驗證。 | tests/unit/ui/test_visualization_panel_coverage.py:987 延遲回覆前切換先失敗，修正後切換、切回、連切及關閉全部通過。 | 主實作者 | intra_trainvis |
 
 ## 跨階段驗收範圍
 
