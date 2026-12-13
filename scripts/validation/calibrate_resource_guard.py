@@ -20,18 +20,10 @@ if __name__ == "__main__" and not __package__:
 import numpy as np
 import torch
 
-from scripts.validation.resource_calibration_contract import (
-    CALIBRATION_SOURCE_PATHS as _CALIBRATION_SOURCE_PATHS,
-)
+from scripts.validation import resource_calibration_contract as contract
 from scripts.validation.resource_calibration_contract import (
     EXPECTED_CALIBRATION_MODELS,
     RESOURCE_CALIBRATION_SCHEMA_VERSION,
-)
-from scripts.validation.resource_calibration_contract import (
-    collect_calibration_source_identity as _collect_calibration_source_identity,
-)
-from scripts.validation.resource_calibration_contract import (
-    strict_calibration_failure_reasons as _strict_calibration_failure_reasons,
 )
 from XBrainLab.backend.application.resource_guard import (
     RAM_BLOCKING_RATIO,
@@ -61,7 +53,7 @@ MAX_CUDA_PROBE_AVAILABLE_RATIO = 0.10
 
 _MODEL_TYPES = (EEGNet, SCCNet, ShallowConvNet)
 ROOT = Path(__file__).resolve().parents[2]
-CALIBRATION_SOURCE_PATHS = _CALIBRATION_SOURCE_PATHS
+CALIBRATION_SOURCE_PATHS = contract.CALIBRATION_SOURCE_PATHS
 
 
 class _CalibrationEpochData:
@@ -108,7 +100,7 @@ class _CalibrationDataset:
 
 def collect_calibration_source_identity() -> dict[str, Any]:
     """Collect traceability for the source files that define this calibration."""
-    return _collect_calibration_source_identity(ROOT)
+    return contract.collect_calibration_source_identity(ROOT)
 
 
 def build_calibration_report(
@@ -175,6 +167,7 @@ def build_calibration_report(
         int(int(available) * MAX_CUDA_PROBE_AVAILABLE_RATIO),
     )
     model_reports = []
+    all_covered = True
     for model_type in _MODEL_TYPES:
         holder = ModelHolder(model_type, {})
         estimate = estimate_training_resources(
@@ -194,25 +187,21 @@ def build_calibration_report(
                 }
             )
             continue
-        model_reports.append(
-            _calibrate_model_step(
-                model_type,
-                estimate=estimate,
-                probe_budget=probe_budget,
-            )
+        row = _calibrate_model_step(
+            model_type, estimate=estimate, probe_budget=probe_budget
         )
+        model_reports.append(row)
+        if (
+            row["status"] == "measured"
+            and row["estimate_covers_observed_peak"] is not True
+        ):
+            all_covered = False
 
-    failures = [
-        item
-        for item in model_reports
-        if item.get("status") == "measured"
-        and not item.get("estimate_covers_observed_peak")
-    ]
     report["cuda_probe"] = {
         "status": "measured",
         "probe_budget_bytes": probe_budget,
         "models": model_reports,
-        "all_estimates_cover_observed_peak": not failures,
+        "all_estimates_cover_observed_peak": all_covered,
     }
     report["gpu_after_probe"] = ResourceChecker.get_gpu_vram_status(0)
     return report
@@ -224,7 +213,7 @@ def strict_calibration_failure_reasons(
     validate_source: bool = False,
 ) -> list[str]:
     """Return strict failures, including current calibration-source freshness."""
-    return _strict_calibration_failure_reasons(
+    return contract.strict_calibration_failure_reasons(
         report,
         repo_root=ROOT,
         validate_source=validate_source,
@@ -303,6 +292,7 @@ def _calibrate_model_step(
     observed_allocated = max(peak_allocated - baseline_allocated, 0)
     observed_reserved = max(peak_reserved - baseline_reserved, 0)
     estimated_bytes = int(estimate["estimated_gpu_batch_working_set_bytes"])
+    covered = contract.peak_coverage(estimated_bytes, observed_allocated)
     return {
         "model": model_type.__name__,
         "status": "measured",
@@ -313,7 +303,7 @@ def _calibrate_model_step(
         "estimate_to_observed_allocated_ratio": (
             None if observed_allocated == 0 else estimated_bytes / observed_allocated
         ),
-        "estimate_covers_observed_peak": estimated_bytes >= observed_allocated,
+        "estimate_covers_observed_peak": covered is True,
         "fold_count": estimate["fold_count"],
         "repeat_count": estimate["repeat_count"],
         "peak_execution_scope": estimate["peak_execution_scope"],

@@ -96,6 +96,17 @@ def calibration_source_digest(
     return digest.hexdigest()
 
 
+def peak_coverage(estimated: object, allocated: object) -> bool | None:
+    """Compare byte counts, distinguishing invalid measurements from shortfalls."""
+    if (
+        type(estimated) is not int
+        or type(allocated) is not int
+        or min(estimated, allocated) < 0
+    ):
+        return None
+    return estimated >= allocated
+
+
 def strict_calibration_failure_reasons(
     report: Mapping[str, Any],
     *,
@@ -161,22 +172,38 @@ def strict_calibration_failure_reasons(
         failures.append("CUDA probe must be measured for strict calibration")
         return failures
 
-    raw_models = probe.get("models")
-    model_rows = raw_models if isinstance(raw_models, list) else []
-    by_name = {
-        str(row.get("model")): row
-        for row in model_rows
-        if isinstance(row, Mapping) and row.get("model")
-    }
-    model_names = [
-        str(row.get("model"))
-        for row in model_rows
-        if isinstance(row, Mapping) and row.get("model")
-    ]
-    if len(model_names) != len(set(model_names)):
-        failures.append("CUDA calibration contains duplicate model rows")
-    missing = [name for name in EXPECTED_CALIBRATION_MODELS if name not in by_name]
-    unexpected = sorted(set(by_name) - set(EXPECTED_CALIBRATION_MODELS))
+    failures.extend(_model_failures(probe.get("models")))
+    if probe.get("all_estimates_cover_observed_peak") is not True:
+        failures.append("not all resource estimates cover their observed peak")
+    return failures
+
+
+def _model_failures(rows: object) -> list[str]:
+    failures: list[str] = []
+    seen: set[str] = set()
+    model_rows = rows if isinstance(rows, list) else []
+    for row in model_rows:
+        name = row.get("model") if isinstance(row, Mapping) else None
+        if not isinstance(name, str) or not name:
+            failures.append("invalid CUDA calibration model row")
+            continue
+        if name in seen:
+            failures.append("CUDA calibration contains duplicate model rows")
+        seen.add(name)
+        if row.get("status") != "measured":
+            failures.append(f"{name} must be measured in strict calibration")
+            continue
+        covered = peak_coverage(
+            row.get("estimated_vram_bytes"),
+            row.get("observed_peak_allocated_delta_bytes"),
+        )
+        if covered is None:
+            failures.append(f"{name} has missing or invalid calibration byte counts")
+        elif not covered or row.get("estimate_covers_observed_peak") is not True:
+            failures.append(f"{name} estimate underestimates the observed peak")
+
+    missing = [name for name in EXPECTED_CALIBRATION_MODELS if name not in seen]
+    unexpected = sorted(seen.difference(EXPECTED_CALIBRATION_MODELS))
     if missing:
         failures.append(
             "required calibration models are missing: " + ", ".join(missing)
@@ -185,16 +212,6 @@ def strict_calibration_failure_reasons(
         failures.append(
             "unexpected calibration models are present: " + ", ".join(unexpected)
         )
-    for model_name in EXPECTED_CALIBRATION_MODELS:
-        row = by_name.get(model_name)
-        if row is None:
-            continue
-        if row.get("status") != "measured":
-            failures.append(f"{model_name} must be measured in strict calibration")
-        elif row.get("estimate_covers_observed_peak") is not True:
-            failures.append(f"{model_name} estimate underestimates the observed peak")
-    if probe.get("all_estimates_cover_observed_peak") is not True:
-        failures.append("not all resource estimates cover their observed peak")
     return failures
 
 
@@ -248,22 +265,18 @@ def _source_identity_failures(
                     label = "digest" if key == "source_digest" else key
                     failures.append(f"calibration source {label} is stale")
 
-            if (
-                identity.get("dirty") is not False
-                or identity.get("dirty_count") != 0
-                or identity.get("relevant_dirty_paths") != []
+            for source, action in (
+                (identity, "was recorded"),
+                (current_identity, "is being checked"),
             ):
-                failures.append(
-                    "exact-source calibration was recorded from a dirty worktree"
-                )
-            if (
-                current_identity.get("dirty") is not False
-                or current_identity.get("dirty_count") != 0
-                or current_identity.get("relevant_dirty_paths") != []
-            ):
-                failures.append(
-                    "exact-source calibration is being checked from a dirty worktree"
-                )
+                if (
+                    source.get("dirty") is not False
+                    or source.get("dirty_count") != 0
+                    or source.get("relevant_dirty_paths") != []
+                ):
+                    failures.append(
+                        f"exact-source calibration {action} from a dirty worktree"
+                    )
     return failures
 
 

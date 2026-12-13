@@ -24,114 +24,49 @@ def _source_identity(source_digest: str, **overrides: object) -> dict:
     return identity
 
 
-def test_source_identity_excludes_only_protected_root_settings(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        contract,
-        "_git_lines",
-        lambda _repo_root, *_args: [
-            " M settings.json",
-            " M XBrainLab/backend/application/resource_guard.py",
-        ],
-    )
-    monkeypatch.setattr(
-        contract,
-        "_git_value",
-        lambda _repo_root, *args: {
-            ("branch", "--show-current"): "feature/calibration",
-            ("rev-parse", "HEAD"): "a" * 40,
-            ("rev-parse", "HEAD^{tree}"): "b" * 40,
-        }.get(args, ""),
-    )
-    monkeypatch.setattr(
-        contract,
-        "calibration_source_digest",
-        lambda _repo_root, _source_paths: "c" * 64,
-    )
-
-    identity = contract.collect_calibration_source_identity(tmp_path)
-
-    assert identity["dirty"] is True
-    assert identity["dirty_count"] == 1
-    assert identity["relevant_dirty_paths"] == [
-        "XBrainLab/backend/application/resource_guard.py"
-    ]
-    assert identity["protected_local_changes"] == ["settings.json"]
+_GUARD = "XBrainLab/backend/application/resource_guard.py"
 
 
-def test_source_identity_accepts_unstaged_protected_settings_only(
+@pytest.mark.parametrize(
+    ("lines", "dirty_count", "protected", "relevant"),
+    [
+        ([" M settings.json", f" M {_GUARD}"], 1, ["settings.json"], [_GUARD]),
+        ([" M settings.json"], 0, ["settings.json"], []),
+        (["M  settings.json"], 1, [], []),
+        (None, None, [], []),
+    ],
+)
+def test_source_identity_only_exempts_unstaged_root_settings(
     monkeypatch,
     tmp_path,
+    lines,
+    dirty_count,
+    protected,
+    relevant,
 ):
-    monkeypatch.setattr(
-        contract,
-        "_git_lines",
-        lambda _repo_root, *_args: [" M settings.json"],
-    )
-    monkeypatch.setattr(contract, "_git_value", lambda _repo_root, *_args: "a" * 40)
-    monkeypatch.setattr(
-        contract,
-        "calibration_source_digest",
-        lambda _repo_root, _source_paths: "c" * 64,
-    )
-
+    monkeypatch.setattr(contract, "_git_lines", lambda *_args: lines)
+    monkeypatch.setattr(contract, "_git_value", lambda *_args: "a" * 40)
     identity = contract.collect_calibration_source_identity(tmp_path)
 
-    assert identity["dirty"] is False
-    assert identity["dirty_count"] == 0
-    assert identity["relevant_dirty_paths"] == []
-    assert identity["protected_local_changes"] == ["settings.json"]
-
-
-def test_source_identity_rejects_staged_protected_settings(
-    monkeypatch,
-    tmp_path,
-):
-    monkeypatch.setattr(
-        contract,
-        "_git_lines",
-        lambda _repo_root, *_args: ["M  settings.json"],
-    )
-    monkeypatch.setattr(contract, "_git_value", lambda _repo_root, *_args: "a" * 40)
-    monkeypatch.setattr(
-        contract,
-        "calibration_source_digest",
-        lambda _repo_root, _source_paths: "c" * 64,
-    )
-
-    identity = contract.collect_calibration_source_identity(tmp_path)
-
-    assert identity["status_available"] is True
-    assert identity["dirty"] is True
-    assert identity["dirty_count"] == 1
-    assert identity["protected_local_changes"] == []
+    assert identity["status_available"] is (lines is not None)
+    assert identity["dirty"] is (None if dirty_count is None else bool(dirty_count))
+    assert identity["dirty_count"] == dirty_count
+    assert identity["relevant_dirty_paths"] == relevant
+    assert identity["protected_local_changes"] == protected
 
 
 def test_source_identity_fails_closed_when_git_status_is_unavailable(
-    monkeypatch,
-    tmp_path,
+    monkeypatch, tmp_path
 ):
-    monkeypatch.setattr(contract, "_git_lines", lambda _repo_root, *_args: None)
-    monkeypatch.setattr(contract, "_git_value", lambda _repo_root, *_args: "a" * 40)
-    monkeypatch.setattr(
-        contract,
-        "calibration_source_digest",
-        lambda _repo_root, _source_paths: "c" * 64,
-    )
-
-    identity = contract.collect_calibration_source_identity(tmp_path)
-
-    assert identity["status_available"] is False
-    assert identity["dirty"] is None
-    assert identity["dirty_count"] is None
-
+    monkeypatch.setattr(contract, "_git_lines", lambda *_args: None)
+    monkeypatch.setattr(contract, "_git_value", lambda *_args: "a" * 40)
     report = _report("c" * 64)
-    report["source_identity"] = identity
+    report["source_identity"] = contract.collect_calibration_source_identity(tmp_path)
     failures = contract.strict_calibration_failure_reasons(
         report,
         repo_root=tmp_path,
         validate_source=True,
     )
-
     assert "calibration source git status is unavailable" in failures
 
 
@@ -156,6 +91,8 @@ def _report(source_digest: str) -> dict:
                 {
                     "model": model,
                     "status": "measured",
+                    "estimated_vram_bytes": 128,
+                    "observed_peak_allocated_delta_bytes": 128,
                     "estimate_covers_observed_peak": True,
                 }
                 for model in contract.EXPECTED_CALIBRATION_MODELS
@@ -336,3 +273,63 @@ def test_non_exact_checkpoint_validation_preserves_recorded_identity():
     )
 
     assert failures == []
+
+
+@pytest.mark.parametrize(
+    "field", ["estimated_vram_bytes", "observed_peak_allocated_delta_bytes"]
+)
+@pytest.mark.parametrize("invalid", [True, -1, 0.0, "0", None])
+def test_strict_calibration_rejects_invalid_peak_bytes(field, invalid):
+    report = _report("c" * 64)
+    row = report["cuda_probe"]["models"][0]
+    row["observed_peak_allocated_delta_bytes"] = 0
+    if invalid is None:
+        del row[field]
+    else:
+        row[field] = invalid
+
+    assert any(
+        "EEGNet" in error
+        for error in contract.strict_calibration_failure_reasons(report)
+    )
+
+
+@pytest.mark.parametrize("extra", [None, {}, {"model": []}])
+def test_strict_calibration_rejects_extra_rows(extra):
+    report = _report("c" * 64)
+    report["cuda_probe"]["models"].append(extra)
+    assert contract.strict_calibration_failure_reasons(report)
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"), [("EEGNet", "duplicate"), ("other", "unexpected")]
+)
+def test_strict_calibration_rejects_extra_measured_models(name, reason):
+    report = _report("c" * 64)
+    rows = report["cuda_probe"]["models"]
+    rows.append({**rows[0], "model": name})
+    assert any(
+        reason in failure
+        for failure in contract.strict_calibration_failure_reasons(report)
+    )
+
+
+def test_strict_calibration_recomputes_allocated_peak_even_if_flags_claim_success():
+    report = _report("c" * 64)
+    probe = report["cuda_probe"]
+    row = probe["models"][0]
+    row["observed_peak_reserved_delta_bytes"] = 1000
+    for peak in (0, 128):
+        row["observed_peak_allocated_delta_bytes"] = peak
+        assert contract.strict_calibration_failure_reasons(report) == []
+    row["observed_peak_allocated_delta_bytes"] = 129
+    assert any(
+        "EEGNet" in error and "underestimates" in error
+        for error in contract.strict_calibration_failure_reasons(report)
+    )
+    row["estimated_vram_bytes"] = 129
+    probe["all_estimates_cover_observed_peak"] = False
+    assert (
+        "not all resource estimates cover their observed peak"
+        in contract.strict_calibration_failure_reasons(report)
+    )
