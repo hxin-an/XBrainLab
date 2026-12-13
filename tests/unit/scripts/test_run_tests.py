@@ -818,57 +818,31 @@ def test_declared_integration_shards_cover_every_test_domain() -> None:
     assert declared_paths == actual_domains
 
 
-def test_ui_gate_runs_every_ui_domain_in_isolated_processes(
-    pytest_calls,
-) -> None:
-    assert run_tests.main(["ui"]) == 0
-
-    expected_paths = {
-        Path(path).as_posix()
-        for _label, paths in run_tests.UI_UNIT_SHARDS
-        for path in paths
-    }
-    root_tests = {path.as_posix() for path in Path("tests/unit/ui").glob("test_*.py")}
-    domain_paths = {
+@pytest.mark.parametrize(
+    ("domain", "shards"),
+    [("ui", run_tests.UI_UNIT_SHARDS), ("llm", run_tests.LLM_UNIT_SHARDS)],
+)
+def test_native_domains_run_in_isolated_processes(pytest_calls, domain, shards):
+    assert run_tests.main([domain]) == 0
+    root = Path("tests/unit") / domain
+    root_tests = {path.as_posix() for path in root.glob("test_*.py")}
+    subdirectories = {
         path.as_posix()
-        for path in Path("tests/unit/ui").iterdir()
+        for path in root.iterdir()
         if path.is_dir() and any(path.rglob("test_*.py"))
     }
-
-    assert expected_paths == root_tests | domain_paths
-    assert pytest_calls == [
-        ("--capture=sys", *paths, "-q") for _label, paths in run_tests.UI_UNIT_SHARDS
-    ]
+    assert {
+        path for _, paths in shards for path in paths
+    } == root_tests | subdirectories
+    assert len(pytest_calls) == len(subdirectories) + 1
+    assert all(root.as_posix() not in call for call in pytest_calls)
+    assert pytest_calls == [("--capture=sys", *paths, "-q") for _, paths in shards]
 
 
 def test_ui_shard_paths_are_portable_posix_cli_arguments() -> None:
     assert all(
         "\\" not in path for _label, paths in run_tests.UI_UNIT_SHARDS for path in paths
     )
-
-
-def test_llm_gate_runs_every_native_domain_in_isolated_processes(
-    pytest_calls,
-) -> None:
-    assert run_tests.main(["llm"]) == 0
-
-    root = Path("tests/unit/llm")
-    root_tests = {path.as_posix() for path in root.glob("test_*.py")}
-    domain_paths = {
-        path.as_posix()
-        for path in root.iterdir()
-        if path.is_dir() and any(path.rglob("test_*.py"))
-    }
-    executed_paths = {
-        path
-        for call in pytest_calls
-        for path in call
-        if path.startswith("tests/unit/llm")
-    }
-
-    assert executed_paths == root_tests | domain_paths
-    assert len(pytest_calls) == len(domain_paths) + 1
-    assert all("tests/unit/llm" not in call for call in pytest_calls)
 
 
 @pytest.mark.parametrize(
@@ -914,14 +888,24 @@ def test_shard_runtime_args_keep_ci_evidence_isolated(
     )
 
 
-def test_main_owns_one_complete_coverage_lifecycle(monkeypatch, tmp_path) -> None:
-    calls: list[tuple[str, ...]] = []
-    summary_path = tmp_path / "coverage.json"
+@pytest.fixture
+def coverage_calls(monkeypatch):
+    calls = []
 
     def record_command(args, **kwargs):
         assert kwargs == {"cwd": run_tests.ROOT, "check": False}
         calls.append(tuple(args))
         return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(run_tests.subprocess, "run", record_command)
+    return calls
+
+
+def test_main_owns_one_complete_coverage_lifecycle(
+    monkeypatch, tmp_path, coverage_calls
+):
+    calls = coverage_calls
+    summary_path = tmp_path / "coverage.json"
 
     def fake_dispatch(command, sink):
         assert command == "all"
@@ -933,7 +917,6 @@ def test_main_owns_one_complete_coverage_lifecycle(monkeypatch, tmp_path) -> Non
         return 0
 
     monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
-    monkeypatch.setattr(run_tests.subprocess, "run", record_command)
     monkeypatch.setattr(run_tests, "_dispatch", fake_dispatch)
     monkeypatch.setattr(run_tests, "LOCAL_COVERAGE_SUMMARY_PATH", summary_path)
     monkeypatch.setattr(run_tests, "verify_coverage_summary", verify_summary)
@@ -949,20 +932,15 @@ def test_main_owns_one_complete_coverage_lifecycle(monkeypatch, tmp_path) -> Non
 
 
 def test_main_does_not_report_partial_coverage_after_shard_failure(
-    monkeypatch,
-) -> None:
-    calls: list[tuple[str, ...]] = []
-
-    def record_command(args, **kwargs):
-        calls.append(tuple(args))
-        return subprocess.CompletedProcess(args, 0)
+    monkeypatch, coverage_calls
+):
+    calls = coverage_calls
 
     def fail_dispatch(command, sink):
         calls.append(("dispatch",))
         raise SystemExit(1)
 
     monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
-    monkeypatch.setattr(run_tests.subprocess, "run", record_command)
     monkeypatch.setattr(run_tests, "_dispatch", fail_dispatch)
 
     assert run_tests.main(["all"]) == 1
@@ -973,16 +951,10 @@ def test_main_does_not_report_partial_coverage_after_shard_failure(
 
 
 def test_linux_ci_covered_group_defers_coverage_report_until_aggregate(
-    monkeypatch,
-) -> None:
-    calls: list[tuple[str, ...]] = []
-
-    def record_command(args, **kwargs):
-        calls.append(tuple(args))
-        return subprocess.CompletedProcess(args, 0)
-
+    monkeypatch, coverage_calls
+):
+    calls = coverage_calls
     monkeypatch.delenv("XBL_TEST_COVERAGE", raising=False)
-    monkeypatch.setattr(run_tests.subprocess, "run", record_command)
     monkeypatch.setattr(
         run_tests,
         "_dispatch",

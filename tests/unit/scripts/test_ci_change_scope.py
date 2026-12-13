@@ -98,6 +98,9 @@ def test_ui_paths_continue_to_select_visual_regression() -> None:
 def test_ui_visual_capture_helpers_select_visual_regression() -> None:
     for path in (
         "scripts/validation/capture_artifacts.py",
+        "scripts/validation/capture_config.py",
+        "scripts/validation/training_evidence_fixture.py",
+        "scripts/validation/run_native_platform_product_smoke.py",
         "scripts/validation/human_like_walkthrough/readiness.py",
         "scripts/validation/ui_navigation.py",
     ):
