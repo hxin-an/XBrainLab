@@ -260,6 +260,11 @@ class ApplicationViewStore:
             refresh_error=diagnostic_error,
         )
 
+    @property
+    def revision(self) -> int:
+        with self._lock:
+            return self._publication.revision
+
     def read(self) -> ApplicationViewPublication:
         """Return an isolated copy of the committed publication."""
         with self._lock:
@@ -398,9 +403,7 @@ class ApplicationViewCoordinator:
 
     def __init__(
         self,
-        initial_state: ApplicationStateSnapshot,
         *,
-        initial_training_boundary: TrainingReadBoundary,
         build_state: Callable[[], ApplicationStateSnapshot],
         build_training_history: Callable[[], list[dict[str, Any]]] | None = None,
         build_data_summary_rows: Callable[[], list[dict[str, Any]]] | None = None,
@@ -409,21 +412,32 @@ class ApplicationViewCoordinator:
             nullcontext
         ),
         generations: Iterator[int] | None = None,
-        initial_training_history: tuple[dict[str, Any], ...] | None = None,
-        initial_data_summary_rows: tuple[dict[str, Any], ...] | None = None,
     ) -> None:
-        self._store = ApplicationViewStore(
-            initial_state,
-            initial_training_boundary,
-            generations=generations,
-            initial_training_history=initial_training_history,
-            initial_data_summary_rows=initial_data_summary_rows,
-        )
         self._build_state = build_state
         self._build_training_history = build_training_history
         self._build_data_summary_rows = build_data_summary_rows
         self._capture_training_boundary = capture_training_boundary
         self._training_snapshot_read = training_snapshot_read
+
+        state, boundary, history, rows, stable = self._capture()
+        if history is None and build_training_history is not None:
+            history = ()
+        self._store = ApplicationViewStore(
+            state,
+            boundary,
+            generations=generations,
+            initial_training_history=history,
+            initial_data_summary_rows=rows,
+        )
+        if not stable:
+            self._store.mark_stale(
+                "Training state changed during application initialization."
+            )
+
+    @property
+    def revision(self) -> int:
+        """Check for an unseen version without copying history or dataset rows."""
+        return self._store.revision
 
     def committed(self) -> ApplicationViewPublication:
         """Return an isolated copy of the current atomic publication."""
@@ -460,6 +474,28 @@ class ApplicationViewCoordinator:
         except Exception as exc:
             return self._store.mark_stale(exc)
 
+    def _capture(
+        self,
+    ) -> tuple[
+        ApplicationStateSnapshot,
+        TrainingReadBoundary,
+        tuple[dict[str, Any], ...] | None,
+        tuple[dict[str, Any], ...] | None,
+        bool,
+    ]:
+        """Read state and detach both sets of rows within one training boundary."""
+        with self._training_snapshot_read():
+            before = self._capture_training_boundary()
+            state = self._build_state()
+            history = rows = None
+            if state.state_reliable and before.stable:
+                if self._build_training_history is not None:
+                    history = tuple(deepcopy(self._build_training_history()))
+                if self._build_data_summary_rows is not None:
+                    rows = tuple(deepcopy(self._build_data_summary_rows()))
+            after = self._capture_training_boundary()
+        return state, after, history, rows, before == after and after.stable
+
     def _build_with_stable_training_boundary(
         self,
     ) -> tuple[
@@ -468,28 +504,15 @@ class ApplicationViewCoordinator:
         tuple[dict[str, Any], ...] | None,
         tuple[dict[str, Any], ...] | None,
     ]:
-        """Retry boundary drift only, never an authoritative read failure."""
-        for attempt in range(_STABLE_CAPTURE_ATTEMPTS):
-            with self._training_snapshot_read():
-                before = self._capture_training_boundary()
-                state = self._build_state()
-                history = rows = None
-                if state.state_reliable and before.stable:
-                    history = self._capture_rows(self._build_training_history)
-                    rows = self._capture_rows(self._build_data_summary_rows)
-                after = self._capture_training_boundary()
-            if before == after and after.stable:
-                return state, after, history, rows
-            if attempt + 1 == _STABLE_CAPTURE_ATTEMPTS:
-                return self._unstable_snapshot(state), after, history, rows
-        raise RuntimeError("Application state capture did not run.")
-
-    @staticmethod
-    def _capture_rows(
-        build: Callable[[], list[dict[str, Any]]] | None,
-    ) -> tuple[dict[str, Any], ...] | None:
-        """Detach mutable rows before the surrounding read boundary closes."""
-        return tuple(deepcopy(build())) if build is not None else None
+        """Only refresh may retry drift. Initialization and recovery observe once."""
+        state, boundary, history, rows, stable = self._capture()
+        for _ in range(1, _STABLE_CAPTURE_ATTEMPTS):
+            if stable:
+                break
+            state, boundary, history, rows, stable = self._capture()
+        if not stable:
+            state = self._unstable_snapshot(state)
+        return state, boundary, history, rows
 
     def mark_stale(self, reason: str) -> ApplicationViewPublication:
         """Mark the committed generation stale while a command owns mutation."""
@@ -502,16 +525,14 @@ class ApplicationViewCoordinator:
         """Restore a command's prior publication only after a strict state check."""
         if not expected.usable:
             return deepcopy(expected.state), False
-        before_boundary = self._capture_training_boundary()
         try:
-            state = self._build_state()
-            training_history = self._capture_rows(self._build_training_history)
-            data_summary_rows = self._capture_rows(self._build_data_summary_rows)
-            after_boundary = self._capture_training_boundary()
+            state, after_boundary, training_history, data_summary_rows, stable = (
+                self._capture()
+            )
         except Exception as exc:
             self._store.mark_stale(exc)
             raise
-        if before_boundary != after_boundary or not after_boundary.stable:
+        if not stable:
             state = self._unstable_snapshot(state)
         if not state.state_reliable:
             self._store.mark_stale(_unreliable_state_message(state))

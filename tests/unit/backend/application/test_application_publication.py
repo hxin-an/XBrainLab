@@ -714,7 +714,7 @@ def test_training_updated_does_not_wait_for_the_command_lock(monkeypatch) -> Non
         worker.submit(service.training.notify, "training_updated").result(
             timeout=THREAD_WATCHDOG_SECONDS
         )
-        assert service._committed_view_publication() == before
+        assert service._view_coordinator.committed() == before
         build.assert_not_called()
 
 
@@ -744,9 +744,9 @@ def test_training_updated_recovers_after_a_transient_unstable_snapshot(
     monkeypatch.setattr(service.state_snapshot, "build", build)
 
     service.training.notify("training_updated")
-    transient = service._committed_view_publication()
+    transient = service._view_coordinator.committed()
     service.training.notify("training_updated")
-    recovered = service._committed_view_publication()
+    recovered = service._view_coordinator.committed()
 
     assert transient.usable is False
     assert transient.generation == before.generation
@@ -913,7 +913,7 @@ def test_stale_committed_view_exposes_fail_closed_consumer_capabilities() -> Non
     service = ApplicationService(Study())
     service._view_coordinator.mark_stale("background state unavailable")
 
-    publication = service._committed_view_publication()
+    publication = service._view_coordinator.committed()
 
     assert publication.usable is False
     assert publication.public_unavailable_code == "application_state_unavailable"

@@ -299,7 +299,7 @@ def test_mainwindow_renderer_delays_terminal_until_qt_render(main_window, qtbot)
         publication.state.pipeline_stage
     )
 
-    assert service._publish_view_changed(publication) is True
+    assert service._view_event_publisher.publish(publication) is True
     assert len(terminal_events) == 1
 
 
@@ -326,7 +326,7 @@ def test_mainwindow_failed_render_keeps_terminal_retryable(main_window, qtbot):
     )
 
     renderer._render_publication = render
-    assert service._publish_view_changed(publication) is False
+    assert service._view_event_publisher.publish(publication) is False
     qtbot.waitUntil(lambda: len(terminal_events) == 1, timeout=1_000)
     assert len(terminal_events) == 1
 

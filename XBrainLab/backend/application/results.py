@@ -15,6 +15,7 @@ from XBrainLab.backend.utils.public_diagnostics import (
     public_diagnostic_value,
 )
 
+from .serialization import serialize_json_value
 from .state import ApplicationStateSnapshot
 
 HandlerResult = str | tuple[str, dict[str, Any]]
@@ -77,24 +78,20 @@ class ChangedState:
         before: ApplicationStateSnapshot,
         after: ApplicationStateSnapshot,
     ) -> ChangedState:
-        before_dict = before.to_dict()
-        after_dict = after.to_dict()
+        def changed(left: object, right: object) -> bool:
+            # Paths, NumPy values and tuples compare as published JSON.
+            return serialize_json_value(left) != serialize_json_value(right)
+
         return cls(
-            raw_changed=before_dict["raw"] != after_dict["raw"],
-            preprocessed_changed=(
-                before_dict["preprocessed"] != after_dict["preprocessed"]
-            ),
-            epoch_changed=before_dict["epoch"] != after_dict["epoch"],
-            datasets_changed=before_dict["dataset"] != after_dict["dataset"],
-            training_changed=before_dict["training"] != after_dict["training"],
-            evaluation_changed=before_dict["evaluation"] != after_dict["evaluation"],
-            visualization_changed=(
-                before_dict["visualization"] != after_dict["visualization"]
-            ),
-            interpretation_changed=(
-                before_dict["interpretation"] != after_dict["interpretation"]
-            ),
-            error_changed=before_dict["last_error"] != after_dict["last_error"],
+            raw_changed=changed(before.raw, after.raw),
+            preprocessed_changed=changed(before.preprocessed, after.preprocessed),
+            epoch_changed=changed(before.epoch, after.epoch),
+            datasets_changed=changed(before.dataset, after.dataset),
+            training_changed=changed(before.training, after.training),
+            evaluation_changed=changed(before.evaluation, after.evaluation),
+            visualization_changed=changed(before.visualization, after.visualization),
+            interpretation_changed=changed(before.interpretation, after.interpretation),
+            error_changed=changed(before.last_error, after.last_error),
         )
 
     def merged_with(self, other: ChangedState) -> ChangedState:

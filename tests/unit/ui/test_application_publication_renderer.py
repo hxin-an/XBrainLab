@@ -240,7 +240,7 @@ def test_shutdown_pause_blocks_render_and_acknowledgement(
     publication = _next_publication(service.get_view_publication())
     renderer.pause_for_shutdown()
 
-    assert service._publish_view_changed(publication) is False
+    assert service._view_event_publisher.publish(publication) is False
     if other_observer:
         non_owner.assert_called_once_with(publication)
         assert (
@@ -271,8 +271,8 @@ def test_cancelled_shutdown_resumes_and_acknowledges_latest_publication(
     latest = _next_publication(first)
 
     renderer.pause_for_shutdown()
-    assert service._publish_view_changed(first) is False
-    assert service._publish_view_changed(latest) is False
+    assert service._view_event_publisher.publish(first) is False
+    assert service._view_event_publisher.publish(latest) is False
 
     renderer.resume_after_cancelled_shutdown()
 

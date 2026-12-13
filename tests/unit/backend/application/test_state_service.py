@@ -1449,10 +1449,7 @@ def test_malformed_epoch_model_inputs_fail_capability_state_closed() -> None:
 
 def test_authoritative_read_failure_marks_committed_publication_stale() -> None:
     state_builder = _snapshot_service()
-    boundary = state_builder.capture_training_read_boundary()
     coordinator = ApplicationViewCoordinator(
-        state_builder.build(),
-        initial_training_boundary=boundary,
         build_state=state_builder.build,
         capture_training_boundary=state_builder.capture_training_read_boundary,
     )

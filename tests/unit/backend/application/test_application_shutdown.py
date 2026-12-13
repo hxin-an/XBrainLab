@@ -181,7 +181,7 @@ def test_shutdown_fence_release_rejects_unusable_refresh_publication() -> None:
     assert service.release_shutdown_fence() is False
     assert service.shutdown_lifecycle.is_shutdown_fenced is True
     assert service.shutdown_lifecycle.fence_generation == fence_generation
-    assert service._committed_view_publication().usable is False
+    assert service._view_coordinator.committed().usable is False
 
     service.state_snapshot.build = original_build
 

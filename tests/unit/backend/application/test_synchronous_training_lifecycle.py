@@ -246,7 +246,7 @@ def test_completion_waits_for_exact_terminal_then_verifies_and_merges_result(
 def test_late_completion_after_close_cannot_mutate_application_state() -> None:
     service = ApplicationService(Study())
     before_error = service._last_error
-    before_publication = service._committed_view_publication()
+    before_publication = service._view_coordinator.committed()
     callbacks: list[ApplicationViewPublication] = []
     service.subscribe("application_view_publication_changed", callbacks.append)
     service.close()
@@ -255,7 +255,7 @@ def test_late_completion_after_close_cannot_mutate_application_state() -> None:
 
     assert service.is_closed is True
     assert service._last_error is before_error
-    assert service._committed_view_publication() == before_publication
+    assert service._view_coordinator.committed() == before_publication
     assert callbacks == []
     assert result.failed is True
     assert result.changed_state == ChangedState()

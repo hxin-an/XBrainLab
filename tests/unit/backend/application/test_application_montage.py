@@ -205,7 +205,7 @@ def test_bids_montage_failure_retains_candidate_until_view_recovers(
     assert refresh_attempted.wait(timeout=2.0)
     assert service.bids_montage_preparation.wait_for_idle(timeout=2.0)
 
-    failed_view = service._committed_view_publication()
+    failed_view = service._view_coordinator.committed()
     assert failed_view.usable is False
     assert epoch.channel_position == previous
     assert service.bids_montage_preparation.snapshot().state == "pending"
@@ -216,7 +216,7 @@ def test_bids_montage_failure_retains_candidate_until_view_recovers(
     if recovery == "still_failing":
         assert not service.wait_for_background_tasks(timeout=2.0)
         assert service.bids_montage_preparation.has_pending_promotion
-        assert not service._committed_view_publication().usable
+        assert not service._view_coordinator.committed().usable
         assert epoch.channel_position == previous
         service.close()
         return

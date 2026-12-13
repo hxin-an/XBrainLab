@@ -4,15 +4,34 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import fields
+from dataclasses import fields, replace
 from inspect import signature
+from pathlib import Path
+
+import numpy as np
 
 from XBrainLab.backend.application.commands import QueryStateCommand, VisualizeCommand
 from XBrainLab.backend.application.errors import map_exception
 from XBrainLab.backend.application.results import ChangedState, CommandResult, ErrorType
+from XBrainLab.backend.application.state import ApplicationStateSnapshot
 from XBrainLab.backend.exceptions import SaliencyCancellationTimeoutError
 from XBrainLab.llm.agent.tool_feedback import format_tool_output
 from XBrainLab.llm.tools.result_contract import ToolCommandResult
+
+
+def test_changed_state_compares_serialized_areas_without_derived_views() -> None:
+    state = ApplicationStateSnapshot.empty()
+    before = replace(
+        state, raw=replace(state.raw, diagnostics={"data": (Path("a"), np.arange(2))})
+    )
+    after = replace(
+        state,
+        raw=replace(state.raw, diagnostics={"data": ["a", [0, 1]]}),
+        active_training=replace(state.active_training, is_running=True),
+    )
+    assert ChangedState.between(before, after) == ChangedState()
+    after.raw.diagnostics["data"][1][0] = 1
+    assert ChangedState.between(before, after) == ChangedState(raw_changed=True)
 
 
 class _MutableDomainObject:

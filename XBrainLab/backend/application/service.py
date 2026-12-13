@@ -281,42 +281,16 @@ class ApplicationService(Observable):
                 self.bids_montage_preparation.can_restore_bids
             ),
         )
-        capture_boundary = self.state_snapshot.capture_training_read_boundary
-        initial_training_boundary = capture_boundary()
-        initial_state = self.state_snapshot.build(last_error=self._last_error)
-        initial_training_history = (
-            tuple(self.state_snapshot.training_history())
-            if initial_state.state_reliable and initial_training_boundary.stable
-            else ()
-        )
-        initial_data_summary_rows = (
-            tuple(self.dataset.get_active_data_rows())
-            if initial_state.state_reliable and initial_training_boundary.stable
-            else None
-        )
-        final_initial_training_boundary = capture_boundary()
         self._view_coordinator = ApplicationViewCoordinator(
-            initial_state,
-            initial_training_boundary=final_initial_training_boundary,
             build_state=lambda: self.state_snapshot.build(last_error=self._last_error),
             build_training_history=self.state_snapshot.training_history,
             build_data_summary_rows=self.dataset.get_active_data_rows,
-            capture_training_boundary=capture_boundary,
+            capture_training_boundary=self.state_snapshot.capture_training_read_boundary,
             generations=self.study._application_view_generations,
             training_snapshot_read=self.training_runtime.snapshot_read,
-            initial_training_history=initial_training_history,
-            initial_data_summary_rows=initial_data_summary_rows,
         )
-        if (
-            initial_training_boundary != final_initial_training_boundary
-            or not final_initial_training_boundary.stable
-        ):
-            self._view_coordinator.mark_stale(
-                "Training state changed during application initialization."
-            )
-        initial_publication = self._view_coordinator.committed()
         self._view_event_publisher = ApplicationViewEventPublisher(
-            initial_revision=initial_publication.revision,
+            initial_revision=self._view_coordinator.revision,
             deliver=lambda publication: self.notify_delivery(
                 APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
                 publication,
@@ -339,14 +313,14 @@ class ApplicationService(Observable):
             is_mutation_in_progress=self._publication_delivery_is_fenced,
             is_shutdown_fenced=(lambda: self.shutdown_lifecycle.is_shutdown_fenced),
             refresh_training_publication=self._view_coordinator.refresh_strict,
-            committed_view_publication=self._committed_view_publication,
-            publish_view_changed=self._publish_view_changed,
+            committed_view_publication=self._view_coordinator.committed,
+            publish_view_changed=self._view_event_publisher.publish,
             view_revision_delivered=(self._view_event_publisher.has_delivered_revision),
         )
         self.training_publications = self.publication_lifecycle.coordinator
         self.saliency_render = SaliencyRenderPublisher(
             training_runtime=self.training_runtime,
-            get_publication=self._committed_view_publication,
+            get_publication=self._view_coordinator.committed,
             capture_training_boundary=(
                 self.state_snapshot.capture_training_read_boundary
             ),
@@ -360,7 +334,7 @@ class ApplicationService(Observable):
         )
         self.evaluation_render = EvaluationRenderPublisher(
             training_runtime=self.training_runtime,
-            get_publication=self._committed_view_publication,
+            get_publication=self._view_coordinator.committed,
             capture_training_boundary=(
                 self.state_snapshot.capture_training_read_boundary
             ),
@@ -371,12 +345,12 @@ class ApplicationService(Observable):
         )
         self.preprocess_render = PreprocessRenderPublisher(
             dataset=self.dataset,
-            get_publication=self._committed_view_publication,
+            get_publication=self._view_coordinator.committed,
         )
         self.dataset_split_preview = DatasetSplitPreviewPublisher(
             dataset=self.dataset,
             generator_factory=self.study.get_datasets_generator,
-            get_publication=self._committed_view_publication,
+            get_publication=self._view_coordinator.committed,
         )
         self.query_state_commands = QueryStateCommandService(
             dataset=self.dataset,
@@ -402,9 +376,11 @@ class ApplicationService(Observable):
             dataset_split_preview=self.dataset_split_preview,
             publication_lifecycle=self.publication_lifecycle,
             refresh_training_publication=self._view_coordinator.refresh_strict,
-            committed_view_publication=self._committed_view_publication,
+            committed_view_publication=self._view_coordinator.committed,
             wait_for_synchronous_training_quiescence=(
-                self._wait_for_synchronous_training_quiescence
+                lambda limit: self.synchronous_training_lifecycle.wait_until_quiescent(
+                    timeout=limit
+                )
             ),
         )
         self.training_operation_monitor = TrainingOperationMonitor(
@@ -418,7 +394,7 @@ class ApplicationService(Observable):
             retry_terminal_delivery=self.training_publications.retry_training_terminal_delivery,
             command_lock=self._command_lock,
             complete_training=self._complete_synchronous_training,
-            committed_publication=self._committed_view_publication,
+            committed_publication=self._view_coordinator.committed,
             handler_failure=self._handler_failure_result,
             completion_is_closed=lambda: self.shutdown_lifecycle.is_closed,
         )
@@ -451,7 +427,7 @@ class ApplicationService(Observable):
             has_trainer=self.training_runtime.has_trainer,
             pipeline_transaction=self.pipeline_transaction,
             get_publication_generation=lambda: (
-                self._committed_view_publication().generation
+                self._view_coordinator.committed().generation
             ),
         )
 
@@ -486,9 +462,6 @@ class ApplicationService(Observable):
             get_state=self.get_state,
         )
 
-    def _wait_for_synchronous_training_quiescence(self, timeout: float) -> bool:
-        return self.synchronous_training_lifecycle.wait_until_quiescent(timeout=timeout)
-
     def close(self) -> None:
         """Idempotently detach lifecycle observers and release runtime ownership."""
         from .runtime import begin_application_service_close  # noqa: PLC0415
@@ -519,7 +492,7 @@ class ApplicationService(Observable):
 
     def _closed_command_result(self, command: Command | Any) -> CommandResult:
         """Return a stable rejection without rebuilding closed backend state."""
-        publication = self._committed_view_publication()
+        publication = self._view_coordinator.committed()
         name = self._command_identity(command)
         return rejected_precondition(
             command_name=name,
@@ -574,7 +547,7 @@ class ApplicationService(Observable):
     def get_view_publication(self) -> ApplicationViewPublication:
         """Return committed truth, recovering a stale view only when reads are safe."""
         self._ensure_open()
-        publication = self._committed_view_publication()
+        publication = self._view_coordinator.committed()
         if (
             publication.usable
             and publication.state.visualization.montage_preparation_state != "pending"
@@ -584,7 +557,7 @@ class ApplicationService(Observable):
             return publication
         try:
             self._ensure_open()
-            publication = self._committed_view_publication()
+            publication = self._view_coordinator.committed()
             if self._mutation_in_progress:
                 return publication
             montage = self.bids_montage_preparation
@@ -601,8 +574,8 @@ class ApplicationService(Observable):
         # Recovery can change publication health without changing domain
         # generation. Deliver the latest committed revision after releasing the
         # mutation lock so Qt and headless observers converge on the same truth.
-        publication = self._committed_view_publication()
-        self._publish_view_changed(publication)
+        publication = self._view_coordinator.committed()
+        self._view_event_publisher.publish(publication)
         return publication
 
     def get_saliency_render(
@@ -696,7 +669,7 @@ class ApplicationService(Observable):
                 or not self.training_resource_preview.wait_for_idle(timeout=0)
             ):
                 raise PreconditionError("Wait for the active operation to finish.")
-            publication = self._committed_view_publication()
+            publication = self._view_coordinator.committed()
             if not publication.usable:
                 raise PreconditionError(
                     "The current study has no verified publication."
@@ -822,8 +795,8 @@ class ApplicationService(Observable):
         transaction = self.pipeline_transaction
         prior_pipeline = transaction.capture()
         working_pipeline = source.pipeline_transaction.capture()
-        prior_publication = self._committed_view_publication()
-        source_publication = source._committed_view_publication()
+        prior_publication = self._view_coordinator.committed()
+        source_publication = source._view_coordinator.committed()
         prior_error = self._last_error
         with self._defer_publication_delivery():
             self._mutation_in_progress = True
@@ -908,7 +881,7 @@ class ApplicationService(Observable):
         with self._idle_query(busy=busy, changing=busy):
             if self.owned_work.active_snapshots():
                 raise PreconditionError(busy)
-            publication = self._committed_view_publication()
+            publication = self._view_coordinator.committed()
             if not publication.usable:
                 raise PreconditionError(
                     "The study has no verified publication available for export."
@@ -990,12 +963,12 @@ class ApplicationService(Observable):
             )
         try:
             self._ensure_open()
-            publication = self._committed_view_publication()
+            publication = self._view_coordinator.committed()
             return self.preprocess_commands.epoch_dialog_context(
                 publication, changing=self._mutation_in_progress
             )
         except PreconditionError as exc:
-            publication = self._committed_view_publication()
+            publication = self._view_coordinator.committed()
             return EpochDialogContext.unavailable(
                 reason=str(exc),
                 capability=publication.effective_capabilities.get(
@@ -1005,7 +978,7 @@ class ApplicationService(Observable):
             )
         except (TypeError, ValueError):
             logger.error("Failed to build detached EEG epoch setup.", exc_info=True)
-            publication = self._committed_view_publication()
+            publication = self._view_coordinator.committed()
             return EpochDialogContext.unavailable(
                 publication_generation=publication.generation,
             )
@@ -1038,7 +1011,7 @@ class ApplicationService(Observable):
         self, expected_generation: int | None, unavailable: str
     ) -> ApplicationViewPublication:
         """Read settings against one verified revision under the caller's lock."""
-        publication = self._committed_view_publication()
+        publication = self._view_coordinator.committed()
         if (
             expected_generation is not None
             and publication.generation != expected_generation
@@ -1135,7 +1108,7 @@ class ApplicationService(Observable):
         """Revalidate application identity after native estimate completion."""
         with self._command_lock:
             admission = self.shutdown_lifecycle.snapshot()
-            publication = self._committed_view_publication()
+            publication = self._view_coordinator.committed()
             return bool(
                 not admission.closing
                 and not admission.closed
@@ -1191,7 +1164,7 @@ class ApplicationService(Observable):
         ):
             if expected_identity is not None:
                 expected_identity.require_publication(
-                    self._committed_view_publication()
+                    self._view_coordinator.committed()
                 )
             review = self.interpretation.current_review()
             if expected_identity is not None:
@@ -1266,17 +1239,13 @@ class ApplicationService(Observable):
             self.publication_lifecycle.publish_training_terminal_state()
         )
 
-    def _committed_view_publication(self) -> ApplicationViewPublication:
-        """Copy the internal publication without exposing mutable nested values."""
-        return self._view_coordinator.committed()
-
     def _query_published(
         self, command: QueryStateCommand, expected_generation: int | None
     ) -> CommandResult:
         closed = self._closed_command_result_if_any(command)
         if closed is not None:
             return closed
-        publication = self._committed_view_publication()
+        publication = self._view_coordinator.committed()
         if (
             command.query == "state"
             and not publication.usable
@@ -1285,7 +1254,7 @@ class ApplicationService(Observable):
             self.publication_lifecycle.reconcile_pending_saliency_terminal(
                 blocking=False
             )
-            publication = self._committed_view_publication()
+            publication = self._view_coordinator.committed()
         rejection = self._expected_publication_rejection(
             command, expected_generation, publication
         )
@@ -1576,7 +1545,7 @@ class ApplicationService(Observable):
         # not rebuild mutable product state or clear another command's error
         # while that command owns the shared lock.  Terminal training truth is
         # published by the normal lifecycle observer after the worker reacts.
-        before = self._committed_view_publication().state
+        before = self._view_coordinator.committed().state
         try:
             # The emergency control path must remain cold-start safe: resolving
             # the lazy TrainingCommandService imports torch and can take seconds
@@ -1661,7 +1630,7 @@ class ApplicationService(Observable):
             or current_post_training_saliency_target() is not None
         ):
             return None
-        publication = self._committed_view_publication()
+        publication = self._view_coordinator.committed()
         if not publication.usable:
             return None
         outcome = self.training_runtime.terminal_outcome()
@@ -1685,7 +1654,7 @@ class ApplicationService(Observable):
         snapshot: OwnedOperationSnapshot,
     ) -> CommandResult:
         name = self._command_identity(command)
-        publication = self._committed_view_publication()
+        publication = self._view_coordinator.committed()
         return CommandResult.failure_result(
             command_name=name,
             message="The operation was cancelled.",
@@ -1705,7 +1674,7 @@ class ApplicationService(Observable):
         command: Command | Any,
         error: OwnedOperationClaimError,
     ) -> CommandResult:
-        publication = self._committed_view_publication()
+        publication = self._view_coordinator.committed()
         diagnostics: dict[str, object] = {
             "operation_id": error.operation_id,
             "operation_claim_rejected": True,
@@ -1761,7 +1730,10 @@ class ApplicationService(Observable):
             or self._publication_delivery_is_fenced()
         ):
             return False
-        return self._publish_view_changed(self._committed_view_publication())
+        publisher = self._view_event_publisher
+        return publisher.has_delivered_revision(
+            self._view_coordinator.revision
+        ) or publisher.publish(self._view_coordinator.committed())
 
     def _publication_delivery_is_fenced(self) -> bool:
         """Whether observers must wait for the active command to verify its view."""
@@ -1775,13 +1747,6 @@ class ApplicationService(Observable):
             yield
         finally:
             self._publication_delivery_fence_depth -= 1
-
-    def _publish_view_changed(
-        self,
-        publication: ApplicationViewPublication,
-    ) -> bool:
-        """Notify consumers with one immutable committed publication."""
-        return self._view_event_publisher.publish(publication)
 
     def acknowledge_view_publication_delivery(
         self,
@@ -1951,7 +1916,7 @@ class ApplicationService(Observable):
                 rejection = self._mutation_shutdown_rejection(command)
                 if rejection is not None:
                     return rejection
-                before_publication = self._committed_view_publication()
+                before_publication = self._view_coordinator.committed()
                 rejection = self._expected_publication_rejection(
                     command,
                     expected_publication_generation,
@@ -1997,7 +1962,7 @@ class ApplicationService(Observable):
             rejection = self._mutation_shutdown_rejection(command)
             if rejection is not None:
                 return rejection
-            current_publication = self._committed_view_publication()
+            current_publication = self._view_coordinator.committed()
             try:
                 current_boundary = self.state_snapshot.capture_training_read_boundary()
             except Exception as exc:
@@ -2110,7 +2075,7 @@ class ApplicationService(Observable):
         rejection = self._mutation_shutdown_rejection(command)
         if rejection is not None:
             return rejection
-        publication = self._committed_view_publication()
+        publication = self._view_coordinator.committed()
         if expected_generation is not None:
             rejection = self._expected_publication_rejection(
                 command, expected_generation, publication
@@ -2171,7 +2136,7 @@ class ApplicationService(Observable):
             state = self.get_state()
         except Exception as exc:
             return self._state_read_failure_result(command_name(command).value, exc)
-        return state, self._committed_view_publication()
+        return state, self._view_coordinator.committed()
 
     def _execute_prepared_command(
         self,
@@ -2352,7 +2317,7 @@ class ApplicationService(Observable):
                 state = self.get_state()
             except Exception as state_error:
                 return self._state_read_failure_result(name.value, state_error)
-            publication = self._committed_view_publication()
+            publication = self._view_coordinator.committed()
             if self._preparation_is_current(plan, state, publication):
                 return self._handler_failure_result(name, state, publication, error)
             return self._handler_failure_result(
@@ -2390,7 +2355,7 @@ class ApplicationService(Observable):
 
     def _training_restart_pending_result(self) -> CommandResult:
         """Return a retryable result when terminal monitor cleanup is incomplete."""
-        publication = self._committed_view_publication()
+        publication = self._view_coordinator.committed()
         message = (
             "The previous training run is still finalizing. Retry after its final "
             "status is published."
@@ -2432,7 +2397,7 @@ class ApplicationService(Observable):
         if expected_generation is None:
             return None
         if publication is None:
-            publication = self._committed_view_publication()
+            publication = self._view_coordinator.committed()
         if (
             isinstance(expected_generation, bool)
             or not isinstance(expected_generation, int)
@@ -2476,7 +2441,7 @@ class ApplicationService(Observable):
         """Serialize mutable-object reads only when the command lock is available."""
         acquired = self._command_lock.acquire(blocking=False)
         if not acquired:
-            publication = self._committed_view_publication()
+            publication = self._view_coordinator.committed()
             message = "Application state is changing. Retry this query shortly."
             return rejected_precondition(
                 command_name=CommandName.QUERY_STATE.value,
@@ -2492,7 +2457,7 @@ class ApplicationService(Observable):
         try:
             if self.shutdown_lifecycle.snapshot().closed:
                 return self._closed_command_result(command)
-            publication = self._committed_view_publication()
+            publication = self._view_coordinator.committed()
             rejection = self._expected_publication_rejection(
                 command, expected_publication_generation, publication
             )
@@ -2549,7 +2514,7 @@ class ApplicationService(Observable):
                 return self._state_read_failure_result(name.value, exc)
             before = self._state_fallback(exc)
         return self._execute_verified_command(
-            command, name, before, self._committed_view_publication()
+            command, name, before, self._view_coordinator.committed()
         )
 
     def _invalidate_import_review(self, edit: TableEdit | None) -> bool:
@@ -2659,7 +2624,7 @@ class ApplicationService(Observable):
                 "training_read_trainer_identity": after_boundary.trainer_identity,
             }
         if name in {CommandName.EVALUATE, CommandName.VISUALIZE}:
-            publication = self._committed_view_publication()
+            publication = self._view_coordinator.committed()
             publication_key = (
                 "evaluation_publication_generation"
                 if name is CommandName.EVALUATE
@@ -2701,7 +2666,7 @@ class ApplicationService(Observable):
         with self._command_lock:
             if self.shutdown_lifecycle.snapshot().closing:
                 return
-            before = self._committed_view_publication()
+            before = self._view_coordinator.committed()
             promoted = self.bids_montage_preparation.promote_result(
                 work,
                 snapshot,
@@ -2709,7 +2674,7 @@ class ApplicationService(Observable):
             )
             if not promoted:
                 return
-            publication = self._committed_view_publication()
+            publication = self._view_coordinator.committed()
             if (
                 before.usable
                 and publication.usable
@@ -2721,7 +2686,7 @@ class ApplicationService(Observable):
                 )
             ):
                 self._montage_only_publication_revision = publication.revision
-        self._publish_view_changed(publication)
+        self._view_event_publisher.publish(publication)
 
     def _handle_apply_montage(self, command: Command) -> HandlerResult:
         if not isinstance(command, ApplyMontageCommand):
@@ -2903,7 +2868,7 @@ class ApplicationService(Observable):
             CommandName.REVIEW_INTERPRETATION,
             CommandName.RELOAD_INTERPRETATION_RECIPE,
         }:
-            publication = self._committed_view_publication()
+            publication = self._view_coordinator.committed()
             diagnostics = {
                 **diagnostics,
                 "review_publication_generation": publication.generation,

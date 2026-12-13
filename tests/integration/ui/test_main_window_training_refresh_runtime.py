@@ -870,7 +870,7 @@ def test_gui_import_to_subject_training_and_reopened_results(
         try:
             # Public reads can recover stale publications. Inspect only already
             # committed/cached state so diagnostics cannot refresh the failure away.
-            publication = service._committed_view_publication()
+            publication = service._view_coordinator.committed()
             capability = publication.effective_capabilities.get("preprocess")
             panel = window.dataset_panel
             button = panel.sidebar.chan_select_btn
