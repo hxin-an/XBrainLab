@@ -69,6 +69,15 @@ def _make_dialog(qtbot, *, decision=None, **options):
     return dialog
 
 
+def _pending_preview_dialog(qtbot, **preview):
+    return _make_dialog(
+        qtbot,
+        scan_result={"source_path": "/tmp/source"},
+        preview=preview,
+        decision="needs_confirmation",
+    )
+
+
 def _source_scan(eeg_files, labels=None, *, source="/tmp/source", source_kind=None):
     scan = {"source_path": source, "eeg_files": eeg_files}
     if source_kind is not None:

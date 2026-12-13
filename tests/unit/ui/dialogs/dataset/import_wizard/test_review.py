@@ -24,6 +24,7 @@ from .controls import (
     _mat_trials,
     _metadata,
     _mi_metadata,
+    _pending_preview_dialog,
     _review_action,
     _show_step,
     _show_wizard,
@@ -1020,14 +1021,10 @@ def test_blocked_import_only_promotes_true_blockers_to_first_layer(qtbot):
 
 
 def test_data_interpretation_preview_dialog_returns_review_edits(qtbot):
-    dialog = _make_dialog(
+    dialog = _pending_preview_dialog(
         qtbot,
-        scan_result={"source_path": "/tmp/source"},
-        preview={
-            "metadata_preview": [_mi_metadata()],
-            "class_map": {"1": "left", "2": "right"},
-        },
-        decision="needs_confirmation",
+        metadata_preview=[_mi_metadata()],
+        class_map={"1": "left", "2": "right"},
     )
 
     metadata_item = dialog.file_tree.topLevelItem(0)
@@ -1094,13 +1091,9 @@ _REAPPLIED_RECIPE = "Saved recipe choices were reapplied before validation: meta
 
 
 def test_data_interpretation_preview_dialog_shows_recipe_reload_summary(qtbot):
-    dialog = _make_dialog(
+    dialog = _pending_preview_dialog(
         qtbot,
-        scan_result={"source_path": "/tmp/source"},
-        preview={
-            "recipe_reload_summary": {"message": _REAPPLIED_RECIPE},
-        },
-        decision="needs_confirmation",
+        recipe_reload_summary={"message": _REAPPLIED_RECIPE},
     )
 
     _show_step(dialog, "Review and Import")
@@ -1143,21 +1136,17 @@ def test_review_keeps_wrapped_recipe_summary_fully_visible(qtbot):
 def test_data_interpretation_preview_dialog_keeps_recipe_trace_out_of_review_actions(
     qtbot,
 ):
-    dialog = _make_dialog(
+    dialog = _pending_preview_dialog(
         qtbot,
-        scan_result={"source_path": "/tmp/source"},
-        preview={
-            "recipe_trace": [
-                "scan:scan-1",
-                "candidate:candidate-1",
-                "metadata:subject",
-                "metadata_override:session",
-                "choices:metadata_overrides",
-                "choices:event_roles",
-                "choices:label_carriers",
-            ],
-        },
-        decision="needs_confirmation",
+        recipe_trace=[
+            "scan:scan-1",
+            "candidate:candidate-1",
+            "metadata:subject",
+            "metadata_override:session",
+            "choices:metadata_overrides",
+            "choices:event_roles",
+            "choices:label_carriers",
+        ],
     )
 
     _show_step(dialog, "Review and Import")
@@ -1178,30 +1167,26 @@ def test_data_interpretation_preview_dialog_keeps_recipe_trace_out_of_review_act
 
 
 def test_data_interpretation_preview_dialog_shows_recipe_reload_diff(qtbot):
-    dialog = _make_dialog(
+    dialog = _pending_preview_dialog(
         qtbot,
-        scan_result={"source_path": "/tmp/source"},
-        preview={
-            "recipe_reload_summary": {
-                "message": "Saved recipe choices were reapplied before validation.",
-                "diff_rows": [
-                    {
-                        "item": "EEG files",
-                        "status": "Changed",
-                        "detail": (
-                            "Matched 1 saved file(s). Missing from scan: "
-                            "missing.fif. New in scan: sub-02.fif."
-                        ),
-                    },
-                    {
-                        "item": "Saved choices",
-                        "status": "Reapplied",
-                        "detail": "metadata overrides, event roles.",
-                    },
-                ],
-            },
+        recipe_reload_summary={
+            "message": "Saved recipe choices were reapplied before validation.",
+            "diff_rows": [
+                {
+                    "item": "EEG files",
+                    "status": "Changed",
+                    "detail": (
+                        "Matched 1 saved file(s). Missing from scan: "
+                        "missing.fif. New in scan: sub-02.fif."
+                    ),
+                },
+                {
+                    "item": "Saved choices",
+                    "status": "Reapplied",
+                    "detail": "metadata overrides, event roles.",
+                },
+            ],
         },
-        decision="needs_confirmation",
     )
 
     _show_step(dialog, "Review and Import")

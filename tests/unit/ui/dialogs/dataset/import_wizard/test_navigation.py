@@ -24,6 +24,7 @@ from .controls import (
     _metadata,
     _mi_metadata,
     _onset_table,
+    _pending_preview_dialog,
     _review_action,
     _show_step,
     _show_wizard,
@@ -623,21 +624,17 @@ def test_data_interpretation_preview_dialog_skip_labels_keeps_metadata_edits(qtb
 
 
 def test_data_interpretation_preview_dialog_applies_smart_parse_task_and_run(qtbot):
-    dialog = _make_dialog(
+    dialog = _pending_preview_dialog(
         qtbot,
-        scan_result={"source_path": "/tmp/source"},
-        preview={
-            "metadata_preview": [
-                _metadata(
-                    "sub-01_task-mi_run-02_raw.fif",
-                    subject=(None, "needs_confirmation"),
-                    session=(None, "needs_confirmation"),
-                    task=(None, "needs_confirmation"),
-                    run=(None, "needs_confirmation"),
-                ),
-            ],
-        },
-        decision="needs_confirmation",
+        metadata_preview=[
+            _metadata(
+                "sub-01_task-mi_run-02_raw.fif",
+                subject=(None, "needs_confirmation"),
+                session=(None, "needs_confirmation"),
+                task=(None, "needs_confirmation"),
+                run=(None, "needs_confirmation"),
+            ),
+        ],
     )
 
     dialog.file_tree.apply_parsed_values(
@@ -663,29 +660,25 @@ def test_data_interpretation_preview_dialog_applies_smart_parse_task_and_run(qtb
 
 
 def test_data_interpretation_preview_dialog_shows_format_boundaries(qtbot):
-    dialog = _make_dialog(
+    dialog = _pending_preview_dialog(
         qtbot,
-        scan_result={"source_path": "/tmp/source"},
-        preview={
-            "format_capabilities": [
-                {
-                    "name": "brainvision.vhdr",
-                    "format": "BrainVision",
-                    "status": "needs_review",
-                    "message": "Review stimulus, response, sync, and segment markers.",
-                },
-                {
-                    "name": "lsl_recording.xdf",
-                    "format": "XDF / LSL",
-                    "status": "blocked",
-                    "message": (
-                        "XDF / LSL stream selection is not available in this "
-                        "import wizard yet."
-                    ),
-                },
-            ],
-        },
-        decision="needs_confirmation",
+        format_capabilities=[
+            {
+                "name": "brainvision.vhdr",
+                "format": "BrainVision",
+                "status": "needs_review",
+                "message": "Review stimulus, response, sync, and segment markers.",
+            },
+            {
+                "name": "lsl_recording.xdf",
+                "format": "XDF / LSL",
+                "status": "blocked",
+                "message": (
+                    "XDF / LSL stream selection is not available in this "
+                    "import wizard yet."
+                ),
+            },
+        ],
     )
 
     _show_step(dialog, "Review and Import")

@@ -25,6 +25,7 @@ from .controls import (
     _group_text,
     _make_dialog,
     _metadata,
+    _onset_table,
     _show_step,
     _show_wizard,
     _single_issue,
@@ -700,18 +701,13 @@ def test_data_interpretation_preview_dialog_add_label_folder_requests_rescan(
                 ),
             ],
             "label_carrier_preview": [
-                {
-                    "path": "/tmp/labels/sub-01_task-mi_events.tsv",
-                    "name": "sub-01_task-mi_events.tsv",
-                    "format": "TSV",
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "time_model": "seconds",
-                    "granularity": "trial",
-                    "role": "class cue labels",
-                    "source_kind": "user_added",
-                    "source_location": "/tmp/labels",
-                },
+                _onset_table(
+                    "/tmp/labels/sub-01_task-mi_events.tsv",
+                    "TSV",
+                    role="class cue labels",
+                    source_kind="user_added",
+                    source_location="/tmp/labels",
+                ),
             ],
             "action_items": [
                 {

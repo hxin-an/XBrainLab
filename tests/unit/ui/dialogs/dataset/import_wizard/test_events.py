@@ -27,6 +27,7 @@ from .controls import (
     _make_dialog,
     _mat_trials,
     _metadata,
+    _pending_preview_dialog,
     _review_action,
     _show_step,
     _show_wizard,
@@ -1340,19 +1341,10 @@ def test_bids_review_blocks_when_one_selected_run_has_no_events_tsv(qtbot):
     assert not dialog.apply_button.isEnabled()
 
 
-def _event_review(qtbot, **preview):
-    return _make_dialog(
-        qtbot,
-        scan_result={"source_path": "/tmp/source"},
-        preview=preview,
-        decision="needs_confirmation",
-    )
-
-
 def test_data_interpretation_preview_dialog_class_map_editor_has_bci_suggestions(
     qtbot,
 ):
-    dialog = _event_review(qtbot, class_map={"769": "left", "770": "right"})
+    dialog = _pending_preview_dialog(qtbot, class_map={"769": "left", "770": "right"})
 
     selector = _visible_class_editors(dialog)["769"]
     assert selector.isEditable()
@@ -1376,7 +1368,7 @@ def test_data_interpretation_preview_dialog_class_map_editor_has_bci_suggestions
 def test_data_interpretation_preview_dialog_class_map_preserves_custom_label(
     qtbot,
 ):
-    dialog = _event_review(qtbot, class_map={"custom": "custom"})
+    dialog = _pending_preview_dialog(qtbot, class_map={"custom": "custom"})
 
     selector = _visible_class_editors(dialog)["custom"]
 
@@ -1390,7 +1382,7 @@ def test_data_interpretation_preview_dialog_class_map_preserves_custom_label(
 def test_data_interpretation_preview_dialog_keeps_unchanged_sidecar_class_label(
     qtbot,
 ):
-    dialog = _event_review(
+    dialog = _pending_preview_dialog(
         qtbot, class_map={"left": "Left hand", "right": "Right hand"}
     )
 
@@ -1417,7 +1409,7 @@ def test_data_interpretation_preview_dialog_event_rows_fit_after_class_map_previ
 
 
 def test_data_interpretation_preview_dialog_returns_event_role_review(qtbot):
-    dialog = _event_review(
+    dialog = _pending_preview_dialog(
         qtbot,
         event_roles={
             "cue": "class label candidate",
@@ -1443,7 +1435,7 @@ def test_data_interpretation_preview_dialog_returns_event_role_review(qtbot):
 
 
 def test_data_interpretation_preview_dialog_humanizes_event_role_names(qtbot):
-    dialog = _event_review(
+    dialog = _pending_preview_dialog(
         qtbot,
         event_roles={
             "label_carrier": "external label or event source",
