@@ -12,7 +12,7 @@
 ## 施工順序
 
 先寫出使用者或維護者需要的輸出及不可失去的保護，獨立構想簡單做法，再和現況比較。
-有人呼叫不能證明中間層必要。重寫時連同舊入口與專屬測試一起核對，保留有差異的失敗案例。
+逐階段核對重構前後的資料所有權、介面、讀寫方向與可刪除的舊路徑。有人呼叫不能證明中間層必要。重寫時連同舊入口與專屬測試一起核對，保留有差異的失敗案例。
 每步先跑可觀察基線，改後驗相同契約，遇到漏查類別重查同類。
 
 依下表順序施工。每階段先確認可觀察行為、資料與責任，再決定要重寫或刪除的部分。
@@ -34,7 +34,7 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 | 2 | 開發腳本、CI、安裝、工具鏈重構 | 0 | 共用來源修訂雜湊，消除大型測試重複。 scripts/dev/run_tests.py:459 統一分組指令並拒絕假綠，修復改名漏跑、逾時殘留、錯開工作樹，精簡擷取、來源報表與評測 | tests/unit/scripts/test_run_tests.py:646 核對八組實際分檔及九種錯誤。Windows 擷取 431 項、啟動 45 項通過，432 組新舊評測相同。實測 POSIX 巢狀回收 回查三檔 149 項通過，Windows 略過 2 項 POSIX。 | root | 通過 phase2_challenge |
 | 3 | Study、ApplicationService、Command、Query、狀態發布重構 | 0 | XBrainLab/backend/application/service.py:560 共用命令完成與回復邏輯，直接使用 Study 鎖，保留可替換領域處理器及版本發布，移除重複查詢捷徑 | tests/unit/backend/application/test_application_montage.py:136 重現投影失敗後經中途讀取和腳本等待漏重試。Windows 應用及腳本 1478 通過、兩項檔案系統限制略過，末次獨立覆核 118 通過，型別零診斷 | root | 通過 phase3_review |
 | 4 | Import、BIDS、Metadata、Labels、Recipe 重構 | 0 | XBrainLab/backend/application/epoch_handoff.py:39 分離分類投影，移除重複配對，逐檔保留代碼。再次標記時以已驗證副本替換 MNE 和附加事件 | tests/unit/backend/load_data/test_atomic_label_import.py:191 重現兩次標籤對調造成不一致。獨立覆核匯入 251、48、啟動 7、重開後 17 項通過，整合重驗 161 項通過 | root | 通過 p4review |
-| 5 | Preprocess、Epoch、Dataset、Data Split 重構 | ? | 核對取消進入工作執行緒與 epoch 資源阻擋 | | | |
+| 5 | Preprocess、Epoch、Dataset、Data Split 重構 | 0 | XBrainLab/backend/preprocessor/epoch_validation.py:21 由前處理領域統一事件選取、取樣位置，估算與執行共用。重開切分依原設定顯示，捨棄重複矩陣與過期預覽 | tests/unit/backend/application/test_preprocess_command_boundary.py:230 真實 FIF 驗證多對一與名稱衝突。Windows 1333 項通過、略過 14，最後 272 項通過、略過 4，84 組圖示相同 | root | 通過 phase5_review |
 | 6 | Training、Model、結果保存重構 | ? | 核對啟動時重新授權、結果重開與工作實際退出 | | | |
 | 7 | Evaluation、Saliency、Visualization 重構 | ? | 比較 Session 與面板建構結果身分及主結果回退 | | | |
 | 8 | Assistant、RAG、Tool Call、Python Script 重構 | ? | 查本機固定模式傳遞、Script 投影與資料表正規化 | | | |

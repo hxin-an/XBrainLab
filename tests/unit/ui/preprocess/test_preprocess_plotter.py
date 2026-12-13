@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+from PyQt6.QtCore import QPointF
 from scipy.signal import welch
 
 from XBrainLab.backend.application.preprocess_render import (
@@ -76,11 +77,23 @@ def _publication(
     )
 
 
-def test_plotter_init_has_no_backend_controller(widget) -> None:
-    plotter = PreprocessPlotter(widget)
-
-    assert plotter.widget is widget
-    assert not hasattr(plotter, "controller")
+def test_crosshair_snaps_to_current_signal_and_ignores_shutdown(widget, qtbot):
+    widget.resize(800, 500)
+    widget.show()
+    PreprocessPlotter(widget).plot_sample_data(
+        _publication(current=_series(), original=_series(scale=2))
+    )
+    qtbot.waitUntil(lambda: widget.plot_time.isVisible())
+    box = widget.plot_time.getPlotItem().getViewBox()
+    pos = box.mapViewToScene(QPointF(2.003, 0))
+    widget._mouse_moved_time((pos,))
+    assert widget.v_line_time.value() == pytest.approx(2.0)
+    assert widget.h_line_time.value() == pytest.approx(
+        _series().values_volts[200] * 1e6
+    )
+    widget.prepare_for_shutdown()
+    widget._mouse_moved_time((QPointF(1, 1),))
+    assert widget.v_line_time.value() == pytest.approx(2.0)
 
 
 @pytest.mark.parametrize("frequency_tab", [False, True], ids=["time", "psd"])
@@ -189,7 +202,9 @@ def test_time_domain_aligns_raw_baseline_without_changing_filtered_signal(
 
 def test_time_tab_defers_psd_work(widget) -> None:
     plotter = PreprocessPlotter(widget)
-    with patch.object(plotter, "_calc_psd_task") as calculate:
+    with patch(
+        "XBrainLab.ui.panels.preprocess.plotters.preprocess_plotter.welch"
+    ) as calculate:
         plotter.plot_sample_data(_publication(current=_series()))
 
     calculate.assert_not_called()

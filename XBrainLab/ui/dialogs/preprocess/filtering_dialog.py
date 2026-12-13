@@ -186,8 +186,6 @@ class FilteringDialog(BaseDialog):
             spin.valueChanged.connect(self._update_validation)
         self.toggle_bandpass(True)
         self.toggle_notch(False)
-        self._sync_notch_mode()
-        self._update_validation()
 
     @staticmethod
     def _valid_sampling_rate(value: float | None) -> float | None:
@@ -212,7 +210,6 @@ class FilteringDialog(BaseDialog):
     def toggle_notch(self, checked: bool) -> None:
         self.notch_content.setEnabled(checked)
         self._sync_notch_mode()
-        self._update_validation()
 
     def toggle_bandpass(self, checked: bool) -> None:
         self.bandpass_content.setEnabled(checked)

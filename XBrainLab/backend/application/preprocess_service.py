@@ -5,7 +5,6 @@ from __future__ import annotations
 import hmac
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from math import isfinite
 from typing import Any
 
 from XBrainLab.backend.dataset.recording import Raw
@@ -13,6 +12,7 @@ from XBrainLab.backend.dataset.state import (
     DatasetChannelSelectionPort,
     PreparedChannelSelection,
 )
+from XBrainLab.backend.preprocessor.epoch_validation import reviewed_event_targets
 from XBrainLab.backend.preprocessor.normalize import (
     NORMALIZATION_RUNTIME_KEY,
     NORMALIZATION_SCOPE,
@@ -22,6 +22,7 @@ from XBrainLab.backend.preprocessor.state import (
     PreprocessProductPort,
 )
 from XBrainLab.backend.preprocessor.time_epoch import summarize_epoch_boundaries
+from XBrainLab.backend.utils.check import finite_float_or_none
 
 from .commands import (
     Command,
@@ -285,14 +286,9 @@ class PreprocessCommandService:
             )
         if operation == PreprocessOperation.NORMALIZE:
             method = self._require(command.method, "method")
-            raw_count, epoch_count = self._normalization_target_counts_for(source_data)
             return (
                 self.preprocess.prepare_normalization(method, source_data=source_data),
-                self._normalization_result(
-                    str(method),
-                    raw_count=raw_count,
-                    epoch_count=epoch_count,
-                ),
+                self._normalization_result(str(method), source_data),
             )
         if operation == PreprocessOperation.REREFERENCE:
             ref_channels: str | list[str]
@@ -331,13 +327,8 @@ class PreprocessCommandService:
                 normalization=command.method,
             )
             if command.method:
-                raw_count, epoch_count = self._normalization_target_counts_for(
-                    source_data
-                )
                 message, diagnostics = self._normalization_result(
-                    command.method,
-                    raw_count=raw_count,
-                    epoch_count=epoch_count,
+                    command.method, source_data
                 )
                 return prepared, (
                     f"Standard preprocessing applied. {message}",
@@ -349,42 +340,32 @@ class PreprocessCommandService:
         )
 
     @staticmethod
-    def _finite_float(value: Any) -> float | None:
-        if isinstance(value, bool):
-            return None
-        try:
-            converted = float(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        return converted if isfinite(converted) else None
-
-    @classmethod
-    def _validate_bandpass(cls, low_freq: float, high_freq: float) -> None:
-        low = cls._finite_float(low_freq)
-        high = cls._finite_float(high_freq)
+    def _validate_bandpass(low_freq: float, high_freq: float) -> None:
+        low = finite_float_or_none(low_freq)
+        high = finite_float_or_none(high_freq)
         if low is None or high is None or not 0 <= low < high:
             raise PreconditionError(
                 "Band-pass cutoffs must be finite and satisfy "
                 "0 <= low_freq < high_freq."
             )
 
-    @classmethod
-    def _validate_resampling_rate(cls, rate: float) -> None:
-        frequency = cls._finite_float(rate)
+    @staticmethod
+    def _validate_resampling_rate(rate: float) -> None:
+        frequency = finite_float_or_none(rate)
         if frequency is None or frequency <= 0:
             raise PreconditionError(
                 "Resampling requires a finite rate greater than zero."
             )
 
-    @classmethod
-    def _lowest_reliable_sampling_rate(cls, source_data: Sequence[Any]) -> float | None:
+    @staticmethod
+    def _lowest_reliable_sampling_rate(source_data: Sequence[Any]) -> float | None:
         reliable_rates: list[float] = []
         for data in source_data:
             getter = getattr(data, "get_sfreq", None)
             if not callable(getter):
                 continue
             with suppress(Exception):
-                sampling_rate = cls._finite_float(getter())
+                sampling_rate = finite_float_or_none(getter())
                 if sampling_rate is not None and sampling_rate > 0:
                     reliable_rates.append(sampling_rate)
         return min(reliable_rates, default=None)
@@ -401,7 +382,7 @@ class PreprocessCommandService:
         diagnostic_code: str,
     ) -> None:
         sampling_rate = cls._lowest_reliable_sampling_rate(source_data)
-        requested_frequency = cls._finite_float(frequency)
+        requested_frequency = finite_float_or_none(frequency)
         if (
             sampling_rate is None
             or requested_frequency is None
@@ -593,27 +574,31 @@ class PreprocessCommandService:
             raise PreconditionError("; ".join(blockers))
         if event_ids is None and defaults:
             return defaults
-        explicit_targets: list[str] = []
-        aliases = self._event_label_aliases(handoff)
-        if isinstance(event_ids, (list, dict)):
-            explicit_targets = [str(item) for item in event_ids]
-        if explicit_targets and defaults:
-            allowed = set(defaults) | set(aliases)
-            missing = [item for item in explicit_targets if item not in allowed]
-            if missing and bool(handoff.get("supervised_ready")):
-                raise PreconditionError(
-                    "EEG epoch target is not in the reviewed import labels: "
-                    + ", ".join(str(item) for item in missing)
-                    + ".",
-                )
-            if isinstance(event_ids, list):
-                return [aliases.get(str(item), str(item)) for item in event_ids]
-            if isinstance(event_ids, dict):
-                return {
-                    aliases.get(str(key), str(key)): int(value)
-                    for key, value in event_ids.items()
-                }
-        return event_ids
+        if not defaults or not event_ids or not isinstance(event_ids, (list, dict)):
+            return event_ids
+
+        targets = reviewed_event_targets(
+            defaults,
+            self._normalized_event_label_aliases(handoff.get("event_label_aliases")),
+        )
+        missing = [str(key) for key in event_ids if str(key) not in targets]
+        if missing and handoff.get("supervised_ready"):
+            raise PreconditionError(
+                "EEG epoch target is not in the reviewed import labels: "
+                + ", ".join(missing)
+                + ".",
+            )
+        if isinstance(event_ids, dict):
+            return {
+                name: int(value)
+                for key, value in event_ids.items()
+                for name in targets.get(str(key), [str(key)])
+            }
+        return list(
+            dict.fromkeys(
+                name for key in event_ids for name in targets.get(str(key), [str(key)])
+            )
+        )
 
     def _enforce_epoch_confirmation(
         self,
@@ -673,19 +658,6 @@ class PreprocessCommandService:
             "be verified.",
             diagnostics={"epoch_handoff_error": reason},
         )
-
-    @staticmethod
-    def _event_label_aliases(handoff: dict[str, Any]) -> dict[str, str]:
-        raw_aliases = handoff.get("event_label_aliases")
-        if not isinstance(raw_aliases, dict):
-            return {}
-        aliases: dict[str, str] = {}
-        for event_name, label_name in raw_aliases.items():
-            event_text = str(event_name).strip()
-            label_text = str(label_name).strip()
-            if event_text and label_text and event_text != label_text:
-                aliases[label_text] = event_text
-        return aliases
 
     @classmethod
     def _event_label_aliases_by_source(
@@ -778,19 +750,12 @@ class PreprocessCommandService:
         return aliases
 
     @staticmethod
-    def _normalization_target_counts_for(
-        data_list: Sequence[Any],
-    ) -> tuple[int, int]:
-        raw_count = sum(bool(data.is_raw()) for data in data_list)
-        return raw_count, len(data_list) - raw_count
-
-    @staticmethod
     def _normalization_result(
         method: str,
-        *,
-        raw_count: int,
-        epoch_count: int,
+        data_list: Sequence[Any],
     ) -> tuple[str, dict[str, Any]]:
+        raw_count = sum(bool(data.is_raw()) for data in data_list)
+        epoch_count = len(data_list) - raw_count
         display_method = method[:1].upper() + method[1:]
         if raw_count and epoch_count:
             message = (

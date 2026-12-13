@@ -267,6 +267,11 @@ resample / rereference / normalize 與 epoch materialization 共用這個方向�
 
 `Epochs` 是 dataset generation 前的統一資料容器。
 
+`preprocessor/epoch_validation.py` 定義事件選取與取樣位置。明確指定已審核的原始事件名稱時，
+只選該事件。其餘可用的顯示名稱會展開為對應的所有事件，重複選取只計一次。
+應用服務驗證可用性，記憶體估算、邊界檢查和實際切段沿用相同的選取規則與含首尾取樣點的時間窗。
+每筆錄製自己的類別對應仍在該筆資料上套用。
+
 Time Epoching 在 `ApplicationService` 進入 MNE materialization 前先檢查所選事件與每段
 recording 的邊界。若只有不超過所選事件 `1%` 的尾端／起始事件無法容納完整 window，系統會
 建立其餘 epochs，並在 command message、diagnostics 與 preprocessing history 明確記錄排除

@@ -156,30 +156,6 @@ def test_application_preprocess_operations_use_prepared_command_path(
             )
         elif effect == "resample":
             assert prepared.get_sfreq() == 128.0
-        elif effect == "normalize":
-            assert prepared.get_runtime_detail("normalization") == {
-                "method": "z score",
-                "scope": "per_epoch_per_channel",
-                "status": "pending",
-                "requested_on": "raw",
-                "uses_recording_statistics": False,
-            }
-            assert {
-                key: result.diagnostics[key]
-                for key in (
-                    "normalization_method",
-                    "normalization_scope",
-                    "raw_requests_deferred",
-                    "epoched_items_normalized",
-                    "recording_statistics_used",
-                )
-            } == {
-                "normalization_method": "z-score",
-                "normalization_scope": "per_epoch_per_channel",
-                "raw_requests_deferred": 1,
-                "epoched_items_normalized": 0,
-                "recording_statistics_used": False,
-            }
         elif effect == "average_reference":
             assert np.allclose(prepared.get_mne().get_data().sum(axis=0), 0.0)
         elif effect == "named_reference":
@@ -190,6 +166,7 @@ def test_application_preprocess_operations_use_prepared_command_path(
             assert prepared.get_sfreq() == 128.0
             assert prepared.get_filter_range() == (4.0, 40.0)
             assert np.allclose(prepared.get_mne().get_data().sum(axis=0), 0.0)
+        if effect in {"normalize", "standard"}:
             assert prepared.get_runtime_detail("normalization") == {
                 "method": "z score",
                 "scope": "per_epoch_per_channel",
@@ -207,7 +184,9 @@ def test_application_preprocess_operations_use_prepared_command_path(
                     "recording_statistics_used",
                 )
             } == {
-                "normalization_method": "z score",
+                "normalization_method": "z-score"
+                if effect == "normalize"
+                else "z score",
                 "normalization_scope": "per_epoch_per_channel",
                 "raw_requests_deferred": 1,
                 "epoched_items_normalized": 0,

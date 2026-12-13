@@ -11,6 +11,7 @@ from XBrainLab.backend.application.preprocess_render import (
     PreprocessRenderPublication,
     PreprocessRenderRequest,
 )
+from XBrainLab.backend.utils.check import finite_float_or_none
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.application_capabilities import (
     execute_application_command,
@@ -30,16 +31,19 @@ class PreprocessRenderDataUnavailableError(RuntimeError):
 def query_preprocess_render(
     context: Any,
     *,
+    publication_generation: int | None = None,
     channel_index: int,
     start_seconds: float,
     duration_seconds: float = DEFAULT_PREPROCESS_PREVIEW_SECONDS,
 ) -> PreprocessRenderPublication | None:
     """Return one bounded detached signal publication for the active view."""
-    view = get_application_view_publication(context)
-    if view is None or not bool(getattr(view, "usable", False)):
-        return None
+    if publication_generation is None:
+        view = get_application_view_publication(context)
+        if view is None or not view.usable:
+            return None
+        publication_generation = view.generation
     request = PreprocessRenderRequest(
-        publication_generation=view.generation,
+        publication_generation=publication_generation,
         channel_index=max(0, int(channel_index)),
         start_seconds=max(0.0, float(start_seconds)),
         duration_seconds=float(duration_seconds),
@@ -56,26 +60,27 @@ def query_preprocess_render(
     return publication
 
 
-def query_preprocess_data_rows(
-    context: Any,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
-    """Return detached current/original aggregate rows for form validation."""
-    result = execute_application_command(
-        context,
-        QueryStateCommand(query="data_lists"),
-    )
-    if result is None:
+def query_filter_sampling_rate(
+    context: Any, publication_generation: int
+) -> float | None:
+    """Return the lowest current sampling rate from the reviewed generation."""
+    try:
+        result = execute_application_command(
+            context,
+            QueryStateCommand(query="data_lists"),
+            expected_publication_generation=publication_generation,
+        )
+    except Exception:
+        logger.warning("Filter sampling rate unavailable.", exc_info=True)
         return None
-    if result.failed:
-        return [], []
-    diagnostics = result.diagnostics
-    current = diagnostics.get("preprocessed_rows")
-    original = diagnostics.get("raw_rows")
-    return (
-        [dict(row) for row in current if isinstance(row, dict)]
-        if isinstance(current, list)
-        else [],
-        [dict(row) for row in original if isinstance(row, dict)]
-        if isinstance(original, list)
-        else [],
+    if result is None or result.failed:
+        return None
+    rows = result.diagnostics.get("preprocessed_rows")
+    if not isinstance(rows, list):
+        return None
+    rates = (
+        finite_float_or_none(row.get("sampling_frequency"))
+        for row in rows
+        if isinstance(row, dict)
     )
+    return min((rate for rate in rates if rate is not None and rate > 0), default=None)

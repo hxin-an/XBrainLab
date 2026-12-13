@@ -250,8 +250,13 @@ class PreprocessPanel(BasePanel):
         channel_index = max(0, self.preview_widget.chan_combo.currentIndex())
         start_seconds = max(0.0, float(self.preview_widget.time_spin.value()))
         try:
+            view = self._application_view_publication
+            if view is not None and not view.usable:
+                self.preview_widget.reset_view()
+                return None
             publication = query_preprocess_render(
                 self,
+                publication_generation=view.generation if view is not None else None,
                 channel_index=channel_index,
                 start_seconds=start_seconds,
             )

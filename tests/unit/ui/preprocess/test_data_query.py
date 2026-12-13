@@ -18,7 +18,7 @@ from XBrainLab.backend.application.results import (
 )
 from XBrainLab.ui.panels.preprocess.data_query import (
     PreprocessRenderDataUnavailableError,
-    query_preprocess_data_rows,
+    query_filter_sampling_rate,
     query_preprocess_render,
 )
 
@@ -111,9 +111,9 @@ def test_query_preprocess_render_surfaces_safe_application_failure() -> None:
         )
 
 
-def test_query_preprocess_data_rows_uses_detached_application_query() -> None:
+def test_query_filter_sampling_rate_uses_detached_application_query() -> None:
     current = {"sampling_frequency": 128.0, "channels": ["C3"]}
-    original = {"sampling_frequency": 256.0, "channels": ["C3"]}
+    original = {"sampling_frequency": 64.0, "channels": ["C3"]}
     result = CommandResult.success_result(
         "query_state",
         "Data rows ready.",
@@ -129,20 +129,18 @@ def test_query_preprocess_data_rows_uses_detached_application_query() -> None:
         "XBrainLab.ui.panels.preprocess.data_query.execute_application_command",
         return_value=result,
     ) as execute:
-        rows = query_preprocess_data_rows(object())
+        rate = query_filter_sampling_rate(object(), 7)
 
-    assert rows == ([current], [original])
-    assert rows is not None
-    assert rows[0][0] is not current
+    assert rate == 128
+    assert execute.call_args.kwargs["expected_publication_generation"] == 7
     command = execute.call_args.args[1]
     assert isinstance(command, QueryStateCommand)
     assert command.query == "data_lists"
-    rows[0][0]["sampling_frequency"] = 64.0
     assert current["sampling_frequency"] == 128.0
-    assert rows[1][0] is not original
+    assert original["sampling_frequency"] == 64.0
 
 
-def test_query_preprocess_data_rows_failed_query_returns_empty_rows() -> None:
+def test_query_filter_sampling_rate_failed_query_returns_no_rate() -> None:
     result = CommandResult.failure_result(
         "query_state",
         "Query failed.",
@@ -156,4 +154,4 @@ def test_query_preprocess_data_rows_failed_query_returns_empty_rows() -> None:
         "XBrainLab.ui.panels.preprocess.data_query.execute_application_command",
         return_value=result,
     ):
-        assert query_preprocess_data_rows(object()) == ([], [])
+        assert query_filter_sampling_rate(object(), 7) is None

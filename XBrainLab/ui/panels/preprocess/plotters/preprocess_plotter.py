@@ -43,36 +43,17 @@ class PreprocessPlotter:
             + float(np.median(current_finite))
         )
 
-    def _calc_psd_task(
-        self,
-        signal: np.ndarray,
-        sampling_frequency: float,
-        original_signal: np.ndarray | None = None,
-        original_sampling_frequency: float | None = None,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
-        """Calculate PSD for current and optional original signal windows."""
+    @staticmethod
+    def _plot_psd(curve: Any, signal: np.ndarray, sampling_frequency: float) -> None:
         frequencies, power = welch(
             signal,
             fs=sampling_frequency,
-            nperseg=min(len(signal), 256 * 4),
+            nperseg=min(len(signal), 1024),
         )
-        original_frequencies: np.ndarray | None = None
-        original_power: np.ndarray | None = None
-        if original_signal is not None:
-            original_frequencies, original_power = welch(
-                original_signal,
-                fs=(
-                    original_sampling_frequency
-                    if original_sampling_frequency is not None
-                    else sampling_frequency
-                ),
-                nperseg=min(len(original_signal), 256 * 4),
-            )
-        return frequencies, power, original_frequencies, original_power
-
-    def _show_preview_unavailable(self, message: str) -> None:
-        logger.warning("Preprocess preview data unavailable: %s", message)
-        self.widget.show_unavailable_message(message)
+        curve.setData(
+            frequencies,
+            10 * np.log10(np.maximum(power, np.finfo(float).tiny)),
+        )
 
     def plot_sample_data(
         self,
@@ -147,31 +128,18 @@ class PreprocessPlotter:
 
             if self.widget.plot_tabs.currentIndex() == 1:
                 self.widget.plot_freq.setTitle("Calculating PSD...")
-                result = self._calc_psd_task(
+                if original is not None and original_microvolts is not None:
+                    self._plot_psd(
+                        self.widget.freq_original_curve,
+                        original_microvolts,
+                        original.sampling_frequency,
+                    )
+                self._plot_psd(
+                    self.widget.freq_current_curve,
                     current_microvolts,
                     current.sampling_frequency,
-                    original_microvolts,
-                    (original.sampling_frequency if original is not None else None),
                 )
-                self._apply_psd_result(result, channel_name)
+                self.widget.plot_freq.setTitle(f"{channel_name} (PSD)")
         except Exception as error:
             logger.error("Plotting failed: %s", error, exc_info=True)
-            self._show_preview_unavailable(PREVIEW_RENDER_FAILED_MESSAGE)
-
-    def _apply_psd_result(
-        self,
-        result: tuple[Any, Any, Any, Any],
-        channel_name: str,
-    ) -> None:
-        """Apply the synchronously calculated PSD within the guarded UI render."""
-        frequencies, power, original_frequencies, original_power = result
-        if original_frequencies is not None and original_power is not None:
-            self.widget.freq_original_curve.setData(
-                original_frequencies,
-                10 * np.log10(np.maximum(original_power, np.finfo(float).tiny)),
-            )
-        self.widget.freq_current_curve.setData(
-            frequencies,
-            10 * np.log10(np.maximum(power, np.finfo(float).tiny)),
-        )
-        self.widget.plot_freq.setTitle(f"{channel_name} (PSD)")
+            self.widget.show_unavailable_message(PREVIEW_RENDER_FAILED_MESSAGE)

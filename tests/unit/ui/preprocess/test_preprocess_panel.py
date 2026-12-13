@@ -54,6 +54,24 @@ def _render_publication() -> PreprocessRenderPublication:
     )
 
 
+def test_preprocess_render_uses_same_generation_as_sidebar(qtbot):
+    study = Study()
+    service = get_application_service(study)
+    panel = PreprocessPanel(publication_port=service)
+    qtbot.addWidget(panel)
+    try:
+        view = service.get_view_publication()
+        with patch(
+            "XBrainLab.ui.panels.preprocess.data_query.get_preprocess_render_publication",
+            return_value=None,
+        ) as read:
+            panel.update_panel()
+        assert read.call_args.args[1].publication_generation == view.generation
+    finally:
+        panel.close()
+        service.close()
+
+
 def test_preprocess_panel_renders_only_application_query_publication(qtbot) -> None:
     panel = PreprocessPanel()
     qtbot.addWidget(panel)
@@ -399,10 +417,11 @@ def test_filtering_dialog_uses_lowest_published_sampling_rate(qtbot) -> None:
                 },
             ),
         ) as query,
-        patch.object(
-            panel.sidebar,
-            "_begin_preprocess_review",
-            return_value=(SimpleNamespace(publication_generation=3), True),
+        patch(
+            "XBrainLab.ui.panels.preprocess.sidebar.get_command_review_context",
+            return_value=SimpleNamespace(
+                publication_generation=3, capability=SimpleNamespace(enabled=True)
+            ),
         ),
         patch("XBrainLab.ui.panels.preprocess.sidebar.FilteringDialog") as dialog,
     ):
@@ -410,16 +429,18 @@ def test_filtering_dialog_uses_lowest_published_sampling_rate(qtbot) -> None:
         panel.sidebar.open_filtering()
     assert dialog.call_args.kwargs["sampling_rate_hz"] == 128.0
     assert query.call_args.args[0] is panel
+    assert query.call_args.kwargs["expected_publication_generation"] == 3
 
 
 def test_preprocess_async_schedule_failure_never_uses_sync_command(qtbot) -> None:
     panel = PreprocessPanel()
     qtbot.addWidget(panel)
     with (
-        patch.object(
-            panel.sidebar,
-            "_begin_preprocess_review",
-            return_value=(SimpleNamespace(publication_generation=3), True),
+        patch(
+            "XBrainLab.ui.panels.preprocess.sidebar.get_command_review_context",
+            return_value=SimpleNamespace(
+                publication_generation=3, capability=SimpleNamespace(enabled=True)
+            ),
         ),
         patch("XBrainLab.ui.panels.preprocess.sidebar.FilteringDialog") as dialog,
         patch(

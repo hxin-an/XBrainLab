@@ -216,7 +216,10 @@ class PreprocessRenderPublisher:
         if not isinstance(request, PreprocessRenderRequest):
             raise TypeError("request must be a PreprocessRenderRequest")
         before = self._get_publication()
-        self._validate_guard(request, before)
+        if not before.usable or before.generation != request.publication_generation:
+            raise self._stale_error(
+                request, before_publication=before, after_publication=before
+            )
         try:
             data = self._copy_render_data(request)
         except PreconditionError:
@@ -226,37 +229,17 @@ class PreprocessRenderPublisher:
                 "The signal preview could not be prepared"
             ) from exc
         after = self._get_publication()
-        if (
-            after.generation != before.generation
-            or not after.usable
-            or not before.usable
-        ):
+        if not after.usable or after.generation != before.generation:
             raise self._stale_error(
                 request,
                 before_publication=before,
                 after_publication=after,
             )
-        self._validate_guard(request, after)
         return PreprocessRenderPublication(
             request=request,
             generation=after.generation,
             data=data,
         )
-
-    def _validate_guard(
-        self,
-        request: PreprocessRenderRequest,
-        publication: ApplicationViewPublication,
-    ) -> None:
-        if (
-            not publication.usable
-            or publication.generation != request.publication_generation
-        ):
-            raise self._stale_error(
-                request,
-                before_publication=publication,
-                after_publication=publication,
-            )
 
     def _copy_render_data(
         self,

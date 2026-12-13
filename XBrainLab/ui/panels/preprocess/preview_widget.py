@@ -40,35 +40,12 @@ PREVIEW_RENDER_FAILED_MESSAGE = (
 
 
 class PreviewWidget(QWidget):
-    """Widget for signal visualization (time and frequency domains).
+    """Time and PSD plots with linked navigation and debounced redraws."""
 
-    Provides interactive PyQtGraph plots with crosshair cursors,
-    channel selection, Y-scale control, and time/epoch navigation.
-
-    Attributes:
-        request_plot_update: Signal emitted when plot parameters change
-            and a redraw is needed.
-        plot_time: ``pg.PlotWidget`` for the time-domain view.
-        plot_freq: ``pg.PlotWidget`` for the frequency-domain (PSD) view.
-        chan_combo: ``QComboBox`` for selecting the displayed channel.
-        yscale_spin: ``QDoubleSpinBox`` for manual Y-axis scaling.
-        time_slider: ``QSlider`` for scrubbing through time or epochs.
-        time_spin: ``QDoubleSpinBox`` for precise time/epoch entry.
-        plot_timer: ``QTimer`` used for debouncing parameter changes.
-
-    """
-
-    # Signal to request a plot update from the controller/plotter
     request_plot_update = pyqtSignal()
     MAX_EVENT_MARKERS = 32
 
     def __init__(self, parent=None):
-        """Initialize the preview widget.
-
-        Args:
-            parent: Optional parent widget.
-
-        """
         super().__init__(parent)
         self._native_plot_shutdown = False
         self._native_plot_finalized = False
@@ -97,166 +74,30 @@ class PreviewWidget(QWidget):
         self.plot_tabs = QTabWidget()
         self.plot_tabs.setStyleSheet(Stylesheets.TAB_WIDGET_CLEAN)
 
-        # Tab 1: Time Domain
-        self.tab_time = QWidget()
-        time_layout = QVBoxLayout(self.tab_time)
-
-        self.plot_time = pg.PlotWidget()
-        self.plot_time.setLabel(
-            "left",
-            "Amplitude",
-            units="uV",
-            color=Theme.TEXT_MUTED,
-        )
-        self.plot_time.setLabel(
-            "bottom",
-            "Time",
-            units="s",
-            color=Theme.TEXT_MUTED,
-        )
-        self.plot_time.showGrid(x=True, y=True, alpha=0.3)
-        self.plot_time.getAxis("left").setPen(Theme.BORDER)
-        self.plot_time.getAxis("bottom").setPen(Theme.BORDER)
-        self.plot_time.getAxis("left").setTextPen(Theme.TEXT_MUTED)
-        self.plot_time.getAxis("bottom").setTextPen(Theme.TEXT_MUTED)
-        # Disable properties menu and Mouse Interaction (Zoom/Pan)
-        self.plot_time.setMenuEnabled(False)
-        self.plot_time.setMouseEnabled(x=False, y=False)
-        time_plot_item = self.plot_time.getPlotItem()
-        if time_plot_item is not None:
-            time_plot_item.getViewBox().setMouseEnabled(x=False, y=False)
-            time_plot_item.hideButtons()
         self.time_event_markers = []
         self.time_excluded_regions = []
-        self.time_original_curve = self.plot_time.plot(
-            [],
-            [],
-            pen=pg.mkPen(
-                Theme.CHART_ORIGINAL_DATA,
-                width=1,
-                style=Qt.PenStyle.DashLine,
-            ),
-            name="Original",
-        )
-        self.time_current_curve = self.plot_time.plot(
-            [],
-            [],
-            pen=pg.mkPen(Theme.CHART_PRIMARY, width=1.5),
-            name="Current",
-        )
+        (
+            self.plot_time,
+            self.time_original_curve,
+            self.time_current_curve,
+            self.v_line_time,
+            self.h_line_time,
+            self.label_time,
+        ) = self._add_plot("Time Domain", ("Amplitude", "uV"), ("Time", "s"))
         self.time_current_curve.sigPlotChanged.connect(
             self._on_current_curve_data_changed
         )
-
-        # Crosshair Time
-        self.v_line_time = pg.InfiniteLine(
-            angle=90,
-            movable=False,
-            pen=pg.mkPen(Theme.ACCENT_WARNING, width=1, style=Qt.PenStyle.DashLine),
-        )
-        self.h_line_time = pg.InfiniteLine(
-            angle=0,
-            movable=False,
-            pen=pg.mkPen(Theme.ACCENT_WARNING, width=1, style=Qt.PenStyle.DashLine),
-        )
-        self.label_time = pg.TextItem(
-            anchor=(0, 1),
-            color=Theme.ACCENT_WARNING,
-            fill=(30, 30, 30, 200),  # Semi-transparent dark background
-        )
-        self.v_line_time.setZValue(1000)
-        self.h_line_time.setZValue(1000)
-        self.label_time.setZValue(1000)
-        if time_plot_item is not None:
-            time_plot_item.addItem(self.v_line_time, ignoreBounds=True)
-            time_plot_item.addItem(self.h_line_time, ignoreBounds=True)
-            time_plot_item.addItem(self.label_time, ignoreBounds=True)
-        self.proxy_time = self._create_mouse_proxy(
-            self.plot_time,
-            self._mouse_moved_time,
-        )
-
-        time_layout.addWidget(self.plot_time)
-        self.plot_tabs.addTab(self.tab_time, "Time Domain")
-
-        # Tab 2: Frequency Domain (PSD)
-        self.tab_freq = QWidget()
-        freq_layout = QVBoxLayout(self.tab_freq)
-
-        self.plot_freq = pg.PlotWidget()
-        self.plot_freq.setLabel(
-            "left",
-            "Power",
-            units="dB/Hz",
-            color=Theme.TEXT_MUTED,
-        )
-        self.plot_freq.setLabel(
-            "bottom",
-            "Frequency",
-            units="Hz",
-            color=Theme.TEXT_MUTED,
-        )
-        self.plot_freq.showGrid(x=True, y=True, alpha=0.3)
-        self.plot_freq.getAxis("left").setPen(Theme.BORDER)
-        self.plot_freq.getAxis("bottom").setPen(Theme.BORDER)
-        self.plot_freq.getAxis("left").setTextPen(Theme.TEXT_MUTED)
-        self.plot_freq.getAxis("bottom").setTextPen(Theme.TEXT_MUTED)
-        # Disable properties menu and Mouse Interaction (Zoom/Pan)
-        self.plot_freq.setMenuEnabled(False)
-        self.plot_freq.setMouseEnabled(x=False, y=False)
-        freq_plot_item = self.plot_freq.getPlotItem()
-        if freq_plot_item is not None:
-            freq_plot_item.getViewBox().setMouseEnabled(x=False, y=False)
-            freq_plot_item.hideButtons()
-        self.freq_original_curve = self.plot_freq.plot(
-            [],
-            [],
-            pen=pg.mkPen(
-                Theme.CHART_ORIGINAL_DATA,
-                width=1,
-                style=Qt.PenStyle.DashLine,
-            ),
-            name="Original",
-        )
-        self.freq_current_curve = self.plot_freq.plot(
-            [],
-            [],
-            pen=pg.mkPen(Theme.CHART_PRIMARY, width=1.5),
-            name="Current",
-        )
-
-        # Crosshair Freq
-        self.v_line_freq = pg.InfiniteLine(
-            angle=90,
-            movable=False,
-            pen=pg.mkPen(Theme.ACCENT_WARNING, width=1, style=Qt.PenStyle.DashLine),
-        )
-        self.h_line_freq = pg.InfiniteLine(
-            angle=0,
-            movable=False,
-            pen=pg.mkPen(Theme.ACCENT_WARNING, width=1, style=Qt.PenStyle.DashLine),
-        )
-        self.label_freq = pg.TextItem(
-            anchor=(0, 1),
-            color=Theme.ACCENT_WARNING,
-            fill=(30, 30, 30, 200),  # Semi-transparent dark background
-        )
-        self.v_line_freq.setZValue(1000)
-        self.h_line_freq.setZValue(1000)
-        self.label_freq.setZValue(1000)
-        if freq_plot_item is not None:
-            freq_plot_item.addItem(self.v_line_freq, ignoreBounds=True)
-            freq_plot_item.addItem(self.h_line_freq, ignoreBounds=True)
-            freq_plot_item.addItem(self.label_freq, ignoreBounds=True)
-        self.proxy_freq = self._create_mouse_proxy(
+        (
             self.plot_freq,
-            self._mouse_moved_freq,
-        )
+            self.freq_original_curve,
+            self.freq_current_curve,
+            self.v_line_freq,
+            self.h_line_freq,
+            self.label_freq,
+        ) = self._add_plot("Frequency (PSD)", ("Power", "dB/Hz"), ("Frequency", "Hz"))
+        self._connect_mouse_proxies()
         self.plot_time.installEventFilter(self)
         self.plot_freq.installEventFilter(self)
-
-        freq_layout.addWidget(self.plot_freq)
-        self.plot_tabs.addTab(self.tab_freq, "Frequency (PSD)")
         self.plot_tabs.currentChanged.connect(self._on_plot_param_changed)
 
         plot_content_layout.addWidget(self.plot_tabs)
@@ -301,73 +142,24 @@ class PreviewWidget(QWidget):
         signal_legend_layout.setContentsMargins(0, 0, 0, 0)
         signal_legend_layout.setSpacing(20)
 
-        self.loaded_signal_legend = QWidget(self.signal_legend)
-        loaded_legend_layout = QHBoxLayout(self.loaded_signal_legend)
-        loaded_legend_layout.setContentsMargins(0, 0, 0, 0)
-        loaded_legend_layout.setSpacing(6)
-        loaded_swatch = QFrame()
-        loaded_swatch.setObjectName("PreprocessLoadedLegendSwatch")
-        loaded_swatch.setFixedSize(18, 8)
-        loaded_swatch.setStyleSheet(
-            "background: transparent; border: none; "
-            f"border-top: 1px dashed {Theme.CHART_ORIGINAL_DATA};"
+        self.loaded_signal_legend, self.loaded_signal_legend_text = self._legend_entry(
+            "Loaded", "Raw signal", f"1px dashed {Theme.CHART_ORIGINAL_DATA}"
         )
-        self.loaded_signal_legend_text = QLabel("Raw signal")
-        self.loaded_signal_legend_text.setObjectName("PreprocessLoadedLegendText")
-        loaded_legend_layout.addWidget(loaded_swatch)
-        loaded_legend_layout.addWidget(self.loaded_signal_legend_text)
         self.loaded_signal_legend.setToolTip(
             "Raw signal is baseline-aligned for visual comparison only. "
             "The underlying EEG data is unchanged."
         )
-
-        self.current_signal_legend = QWidget(self.signal_legend)
-        current_legend_layout = QHBoxLayout(self.current_signal_legend)
-        current_legend_layout.setContentsMargins(0, 0, 0, 0)
-        current_legend_layout.setSpacing(6)
-        current_swatch = QFrame()
-        current_swatch.setObjectName("PreprocessCurrentLegendSwatch")
-        current_swatch.setFixedSize(18, 8)
-        current_swatch.setStyleSheet(
-            "background: transparent; border: none; "
-            f"border-top: 2px solid {Theme.CHART_PRIMARY};"
+        self.current_signal_legend, self.current_signal_legend_text = (
+            self._legend_entry(
+                "Current", "Preprocessed signal", f"2px solid {Theme.CHART_PRIMARY}"
+            )
         )
-        self.current_signal_legend_text = QLabel("Preprocessed signal")
-        self.current_signal_legend_text.setObjectName("PreprocessCurrentLegendText")
-        current_legend_layout.addWidget(current_swatch)
-        current_legend_layout.addWidget(self.current_signal_legend_text)
-
-        self.event_legend = QWidget(self.signal_legend)
-        self.event_legend.setObjectName("PreprocessEventLegend")
-        event_legend_layout = QHBoxLayout(self.event_legend)
-        event_legend_layout.setContentsMargins(0, 0, 0, 0)
-        event_legend_layout.setSpacing(6)
-        event_swatch = QFrame()
-        event_swatch.setObjectName("PreprocessEventLegendSwatch")
-        event_swatch.setFixedSize(10, 10)
-        event_swatch.setStyleSheet(
-            f"background-color: {Theme.ACCENT_SUCCESS}; border: none;"
+        self.event_legend, self.event_legend_text = self._legend_entry(
+            "Event", "Events", color=Theme.ACCENT_SUCCESS
         )
-        self.event_legend_text = QLabel("Events")
-        self.event_legend_text.setObjectName("PreprocessEventLegendText")
-        event_legend_layout.addWidget(event_swatch)
-        event_legend_layout.addWidget(self.event_legend_text)
-
-        self.excluded_legend = QWidget(self.signal_legend)
-        self.excluded_legend.setObjectName("PreprocessExcludedLegend")
-        excluded_legend_layout = QHBoxLayout(self.excluded_legend)
-        excluded_legend_layout.setContentsMargins(0, 0, 0, 0)
-        excluded_legend_layout.setSpacing(6)
-        excluded_swatch = QFrame()
-        excluded_swatch.setObjectName("PreprocessExcludedLegendSwatch")
-        excluded_swatch.setFixedSize(10, 10)
-        excluded_swatch.setStyleSheet(
-            f"background-color: {Theme.ACCENT_ERROR}; border: none;"
+        self.excluded_legend, self.excluded_legend_text = self._legend_entry(
+            "Excluded", "Excluded", color=Theme.ACCENT_ERROR
         )
-        self.excluded_legend_text = QLabel("Excluded")
-        self.excluded_legend_text.setObjectName("PreprocessExcludedLegendText")
-        excluded_legend_layout.addWidget(excluded_swatch)
-        excluded_legend_layout.addWidget(self.excluded_legend_text)
         signal_legend_layout.addWidget(self.loaded_signal_legend)
         signal_legend_layout.addWidget(self.current_signal_legend)
         signal_legend_layout.addWidget(self.event_legend)
@@ -447,6 +239,72 @@ class PreviewWidget(QWidget):
             state="empty",
         )
 
+    def _add_plot(self, title, vertical_axis, horizontal_axis):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        plot = pg.PlotWidget()
+        for axis, (label, units) in (
+            ("left", vertical_axis),
+            ("bottom", horizontal_axis),
+        ):
+            plot.setLabel(axis, label, units=units, color=Theme.TEXT_MUTED)
+            plot.getAxis(axis).setPen(Theme.BORDER)
+            plot.getAxis(axis).setTextPen(Theme.TEXT_MUTED)
+        plot.showGrid(x=True, y=True, alpha=0.3)
+        plot.setMenuEnabled(False)
+        plot.setMouseEnabled(x=False, y=False)
+        plot_item = plot.getPlotItem()
+        if plot_item is not None:
+            plot_item.getViewBox().setMouseEnabled(x=False, y=False)
+            plot_item.hideButtons()
+        original = plot.plot(
+            [],
+            [],
+            pen=pg.mkPen(
+                Theme.CHART_ORIGINAL_DATA, width=1, style=Qt.PenStyle.DashLine
+            ),
+            name="Original",
+        )
+        current = plot.plot(
+            [], [], pen=pg.mkPen(Theme.CHART_PRIMARY, width=1.5), name="Current"
+        )
+        pen = pg.mkPen(Theme.ACCENT_WARNING, width=1, style=Qt.PenStyle.DashLine)
+        vertical = pg.InfiniteLine(angle=90, movable=False, pen=pen)
+        horizontal = pg.InfiniteLine(angle=0, movable=False, pen=pen)
+        text = pg.TextItem(
+            anchor=(0, 1), color=Theme.ACCENT_WARNING, fill=(30, 30, 30, 200)
+        )
+        for item in (vertical, horizontal, text):
+            item.setZValue(1000)
+            if plot_item is not None:
+                plot_item.addItem(item, ignoreBounds=True)
+        layout.addWidget(plot)
+        self.plot_tabs.addTab(tab, title)
+        return plot, original, current, vertical, horizontal, text
+
+    def _legend_entry(self, name, text, line=None, *, color=None):
+        entry = QWidget(self.signal_legend)
+        layout = QHBoxLayout(entry)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        swatch = QFrame()
+        prefix = f"Preprocess{name}Legend"
+        swatch.setObjectName(prefix + "Swatch")
+        if line:
+            swatch.setFixedSize(18, 8)
+            swatch.setStyleSheet(
+                f"background: transparent; border: none; border-top: {line};"
+            )
+        else:
+            entry.setObjectName(prefix)
+            swatch.setFixedSize(10, 10)
+            swatch.setStyleSheet(f"background-color: {color}; border: none;")
+        label = QLabel(text)
+        label.setObjectName(prefix + "Text")
+        layout.addWidget(swatch)
+        layout.addWidget(label)
+        return entry, label
+
     @staticmethod
     def _preview_state_widget(
         title: str,
@@ -497,6 +355,16 @@ class PreviewWidget(QWidget):
         self.plot_timer = QTimer(self)
         self.plot_timer.setSingleShot(True)
         self.plot_timer.timeout.connect(self._emit_plot_update)
+
+    def _connect_mouse_proxies(self):
+        self.proxy_time = self._create_mouse_proxy(
+            self.plot_time,
+            self._mouse_moved_time,
+        )
+        self.proxy_freq = self._create_mouse_proxy(
+            self.plot_freq,
+            self._mouse_moved_freq,
+        )
 
     @staticmethod
     def _create_mouse_proxy(plot: pg.PlotWidget, slot) -> pg.SignalProxy:
@@ -576,14 +444,7 @@ class PreviewWidget(QWidget):
             or not self._attach_owned_plot_items()
         ):
             return
-        self.proxy_time = self._create_mouse_proxy(
-            self.plot_time,
-            self._mouse_moved_time,
-        )
-        self.proxy_freq = self._create_mouse_proxy(
-            self.plot_freq,
-            self._mouse_moved_freq,
-        )
+        self._connect_mouse_proxies()
         for plot in (self.plot_time, self.plot_freq):
             plot.setUpdatesEnabled(True)
             viewport = plot.viewport()
@@ -730,117 +591,64 @@ class PreviewWidget(QWidget):
         self.plot_timer.start(50)
 
     def _mouse_moved_time(self, evt):
-        """Handle mouse movement over the time-domain plot.
-
-        Args:
-            evt: Mouse event tuple from ``pg.SignalProxy``.
-
-        """
         self._update_crosshair(
-            evt,
+            evt[0],
             self.plot_time,
+            self.time_current_curve,
             self.v_line_time,
             self.h_line_time,
             self.label_time,
         )
 
     def _mouse_moved_freq(self, evt):
-        """Handle mouse movement over the frequency-domain plot.
-
-        Args:
-            evt: Mouse event tuple from ``pg.SignalProxy``.
-
-        """
         self._update_crosshair(
-            evt,
+            evt[0],
             self.plot_freq,
+            self.freq_current_curve,
             self.v_line_freq,
             self.h_line_freq,
             self.label_freq,
         )
 
-    def _update_crosshair(self, evt, plot, v_line, h_line, label):
-        """Update crosshair lines and label for a given plot widget.
-
-        Snaps the crosshair to the nearest point on the *Current* data
-        curve when available.
-
-        Args:
-            evt: Mouse event tuple from ``pg.SignalProxy``.
-            plot: The ``pg.PlotWidget`` to map coordinates in.
-            v_line: Vertical ``pg.InfiniteLine`` crosshair.
-            h_line: Horizontal ``pg.InfiniteLine`` crosshair.
-            label: ``pg.TextItem`` displaying coordinate values.
-
-        """
-        pos = evt[0]
-        if plot.sceneBoundingRect().contains(pos):
-            mouse_point = plot.plotItem.vb.mapSceneToView(pos)
-            x_mouse = mouse_point.x()
-
-            # Find closest point on "Current" curve if available
-            target_curve = None
-            for item in plot.listDataItems():
-                if item.name() == "Current":
-                    target_curve = item
-                    break
-
-            snapped = False
-            if target_curve:
-                x_data = target_curve.xData
-                y_data = target_curve.yData
-
-                if x_data is not None and y_data is not None and len(x_data) > 0:
-                    # Find closest index
-                    # Note: x_data is typically sorted for time/freq plots
-                    idx = np.searchsorted(x_data, x_mouse)
-
-                    # Handle boundaries and check closest neighbor
-                    if idx >= len(x_data):
-                        idx = len(x_data) - 1
-                    elif idx > 0 and abs(x_mouse - x_data[idx - 1]) < abs(
-                        x_mouse - x_data[idx],
-                    ):
-                        idx = idx - 1
-
-                    x_snap = x_data[idx]
-                    y_snap = y_data[idx]
-
-                    v_line.setPos(x_snap)
-                    h_line.setPos(y_snap)
-                    label.setText(f"X={x_snap:.3f}, Y={y_snap:.2f}")
-                    label.setPos(x_snap, y_snap)
-                    snapped = True
-
-            if not snapped:
-                # Fallback to mouse position if no data or curve not found
-                v_line.setPos(x_mouse)
-                h_line.setPos(mouse_point.y())
-                label.setText(f"X={x_mouse:.2f}, Y={mouse_point.y():.2f}")
-                label.setPos(x_mouse, mouse_point.y())
-
-            v_line.show()
-            h_line.show()
-            label.show()
+    def _update_crosshair(self, pos, plot, curve, v_line, h_line, label):
+        """Snap to the nearest current sample, falling back to mouse coordinates."""
+        if self._native_plot_shutdown:
+            return
+        if not plot.sceneBoundingRect().contains(pos):
+            for item in (v_line, h_line, label):
+                item.hide()
+            return
+        point = plot.plotItem.vb.mapSceneToView(pos)
+        x, y = point.x(), point.y()
+        x_data, y_data = curve.xData, curve.yData
+        if x_data is not None and y_data is not None and len(x_data):
+            idx = min(int(np.searchsorted(x_data, x)), len(x_data) - 1)
+            if idx > 0 and abs(x - x_data[idx - 1]) < abs(x - x_data[idx]):
+                idx -= 1
+            x, y = x_data[idx], y_data[idx]
+            label.setText(f"X={x:.3f}, Y={y:.2f}")
         else:
-            v_line.hide()
-            h_line.hide()
-            label.hide()
+            label.setText(f"X={x:.2f}, Y={y:.2f}")
+        v_line.setPos(x)
+        h_line.setPos(y)
+        label.setPos(x, y)
+        for item in (v_line, h_line, label):
+            item.show()
 
-    def reset_view(self):
-        """Clear plots and replace the canvas with an intentional empty state."""
+    def _clear_preview(self):
         self.plot_timer.stop()
         self.clear_plot_data()
         self.plot_time.setTitle("")
         self.plot_freq.setTitle("")
+
+    def reset_view(self):
+        """Clear plots and replace the canvas with an intentional empty state."""
+        self._clear_preview()
         self._set_preview_interactive(False, state="empty")
 
     def show_locked_message(self, message: str):
         """Display a locked state and remove misleading interaction affordances."""
-        self.plot_timer.stop()
-        self.clear_plot_data()
-        self.plot_time.setTitle("")
-        self.plot_freq.setTitle("")
+        self._clear_preview()
         detail = str(message).strip()
         if not detail or detail.casefold() == "preprocessing locked":
             detail = (
@@ -852,10 +660,7 @@ class PreviewWidget(QWidget):
 
     def show_unavailable_message(self, message: str) -> None:
         """Display an actionable preview failure without implying epoching."""
-        self.plot_timer.stop()
-        self.clear_plot_data()
-        self.plot_time.setTitle("")
-        self.plot_freq.setTitle("")
+        self._clear_preview()
         detail = str(message).strip()
         self.unavailable_state_detail.setText(detail or PREVIEW_RENDER_FAILED_MESSAGE)
         self._set_preview_interactive(False, state="unavailable")

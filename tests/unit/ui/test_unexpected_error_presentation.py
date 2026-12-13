@@ -392,7 +392,6 @@ def test_preprocess_async_exception_is_private_and_logged(
         outcome = sidebar._execute_preprocess_command(
             MagicMock(),
             blocked_title="Filtering Blocked",
-            on_success=MagicMock(),
         )
 
     assert outcome.status is InteractionStatus.ACCEPTED
@@ -426,7 +425,6 @@ def test_preprocess_unscheduled_product_command_returns_stable_blocked_outcome(
     outcome = sidebar._execute_preprocess_command(
         MagicMock(),
         blocked_title="Filtering Blocked",
-        on_success=MagicMock(),
     )
 
     assert outcome.status is InteractionStatus.BLOCKED

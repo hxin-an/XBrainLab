@@ -506,7 +506,7 @@ class TestPreprocessSidebar:
             ) as schedule,
             patch("XBrainLab.ui.panels.preprocess.sidebar.show_warning") as warning,
             patch("XBrainLab.ui.panels.preprocess.sidebar.show_error") as critical,
-            patch.object(sidebar, "_handle_epoch_command_success") as success,
+            patch.object(sidebar, "_show_status") as success,
         ):
             dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
             dialog.return_value.get_result.return_value = (
