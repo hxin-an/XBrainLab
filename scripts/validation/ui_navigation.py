@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Mapping
 from contextlib import suppress
 from typing import Any
 
-from PyQt6.QtCore import QCoreApplication, QEventLoop, QPoint, QSize, QTimer
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QCoreApplication, QEventLoop, QPoint, QSize, Qt, QTimer
+from PyQt6.QtWidgets import QApplication, QWidget
 
 from scripts.validation.run_native_platform_product_smoke import (
     shutdown_snapshot_is_clean,
@@ -53,13 +55,45 @@ def open_workflow_panel(
 BASELINE_WINDOW_SIZE = QSize(1280, 800)
 
 
-def set_baseline_window_geometry(window: Any) -> None:
+def set_window_geometry(window: QWidget, size: QSize = BASELINE_WINDOW_SIZE) -> None:
+    """Set deterministic capture geometry."""
+    window.setWindowState(Qt.WindowState.WindowNoState)
     screen = window.screen() or QApplication.primaryScreen()
     if screen is not None:
         window.move(screen.availableGeometry().topLeft())
     else:
         window.move(QPoint(0, 0))
-    window.resize(BASELINE_WINDOW_SIZE)
+    window.resize(size)
+
+
+def settle_window_geometry_for_capture(
+    app: QApplication,
+    window: QWidget,
+    size: QSize = BASELINE_WINDOW_SIZE,
+    *,
+    recovery_wait_ms: int = 320,
+) -> None:
+    """Let startup geometry timers run, then restore capture dimensions."""
+    deadline = time.monotonic() + max(recovery_wait_ms, 0) / 1000
+    app.processEvents()
+    while time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    set_window_geometry(window, size)
+    app.processEvents()
+    window.repaint()
+    app.processEvents()
+
+
+def shutdown_evidence_is_clean(shutdown: object) -> bool:
+    if not isinstance(shutdown, Mapping):
+        return False
+    return (
+        shutdown.get("ok") is True
+        and shutdown.get("timed_out") is False
+        and shutdown.get("window_visible") is False
+        and shutdown_snapshot_is_clean(shutdown.get("snapshot"))
+    )
 
 
 def observe_window_close(

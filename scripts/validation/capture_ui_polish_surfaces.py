@@ -181,7 +181,6 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if args.only and output_dir == DEFAULT_OUTPUT_DIR:
         parser.error("--only requires a non-canonical --output-dir")
-    surface_contracts: dict[str, dict[str, Any]] = {}
     capture_started_at = datetime.now(UTC)
     source_identity_at_start = collect_source_identity(ROOT, refresh=True)
 
@@ -197,25 +196,11 @@ def main(argv: list[str] | None = None) -> int:
             dir=output_dir.parent,
         ) as staging_name:
             staging_dir = Path(staging_name)
-            for filename, factory in captures:
-                if filename not in selected_set:
-                    continue
-                widget = factory()
-                try:
-                    widget.show()
-                    _settle_capture_widget(app, widget)
-                    _assert_capture_geometry(filename, widget)
-                    frame_readiness = _capture(widget, staging_dir / filename)
-                    surface_contracts[filename] = _surface_contract(
-                        filename,
-                        widget,
-                        frame_readiness=frame_readiness,
-                    )
-                finally:
-                    widget.close()
-                    widget.deleteLater()
-                    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-                    app.processEvents()
+            surface_contracts = {
+                filename: capture_surface(app, staging_dir / filename, factory)
+                for filename, factory in captures
+                if filename in selected_set
+            }
             _write_readme(staging_dir, selected_surfaces)
             source_identity_at_end = collect_source_identity(ROOT, refresh=True)
             screen = app.primaryScreen()
@@ -353,90 +338,58 @@ def _training_setting_dialog() -> QWidget:
     return dialog
 
 
-def _epoching_internal_events_dialog() -> EpochingDialog:
-    dialog = EpochingDialog(
-        None,
-        epoch_context={
-            "available_events": [
-                {"name": "769", "count": 72},
-                {"name": "770", "count": 72},
-                {"name": "771", "count": 72},
-                {"name": "772", "count": 72},
-            ],
-            "recommended_events": ["769", "770", "771", "772"],
-            "suggested_t_min": -0.2,
-            "suggested_t_max": 1.0,
-            "suggested_baseline": (-0.2, 0.0),
-            "has_import_hint": True,
-            "source": "labels inside EEG files",
-            "placement_method": "internal_events",
-            "placement_label": "Events inside EEG files",
-            "window_mode": "event_locked",
-            "window_evidence": "Suggested from the import label matching step.",
-            "context_availability": EpochContextAvailability.ready(
-                window_mode=EpochWindowMode.EVENT_LOCKED,
-                window_explanation="Use one fixed event-locked window.",
-            ).to_payload(),
-            "epoch_handoff": {
-                "ready": True,
-                "supervised_ready": True,
-                "label_source": "internal_events",
-                "placement_modes": ["internal_events"],
-                "default_epoch_events": ["769", "770", "771", "772"],
-                "selected_event_names": ["769", "770", "771", "772"],
-                "supervised_blockers": [],
-            },
-        },
-    )
-    dialog.show()
-    _settle_capture_widget(cast(QApplication, QApplication.instance()), dialog)
-    return dialog
-
-
-def _epoching_bids_interval_duration_dialog() -> EpochingDialog:
-    dialog = EpochingDialog(
-        None,
-        epoch_context={
-            "available_events": [
-                {"name": "left", "count": 36},
-                {"name": "right", "count": 36},
-            ],
-            "recommended_events": ["left", "right"],
-            "suggested_t_min": 0.0,
-            "suggested_t_max": 1.5,
-            "suggested_baseline": None,
-            "has_import_hint": True,
-            "source": "BIDS events",
-            "placement_method": "interval",
-            "placement_label": "Label interval",
-            "label_field": "trial_type",
-            "time_field": "onset",
-            "duration_field": "duration",
-            "window_mode": "duration",
-            "window_evidence": (
-                "Uses the largest reviewed BIDS duration from Match Labels."
+def _epoching_dialog(*, bids: bool) -> EpochingDialog:
+    events = ["left", "right"] if bids else ["769", "770", "771", "772"]
+    placement = "interval" if bids else "internal_events"
+    window_mode = EpochWindowMode.DURATION if bids else EpochWindowMode.EVENT_LOCKED
+    context = {
+        "available_events": [
+            {"name": name, "count": 36 if bids else 72} for name in events
+        ],
+        "recommended_events": events,
+        "suggested_t_min": 0.0 if bids else -0.2,
+        "suggested_t_max": 1.5 if bids else 1.0,
+        "suggested_baseline": None if bids else (-0.2, 0.0),
+        "has_import_hint": True,
+        "source": "BIDS events" if bids else "labels inside EEG files",
+        "placement_method": placement,
+        "placement_label": "Label interval" if bids else "Events inside EEG files",
+        "window_mode": window_mode.value,
+        "window_evidence": (
+            "Uses the largest reviewed BIDS duration from Match Labels."
+            if bids
+            else "Suggested from the import label matching step."
+        ),
+        "context_availability": EpochContextAvailability.ready(
+            window_mode=window_mode,
+            window_explanation=(
+                "Use one fixed window. Its end follows the largest reviewed BIDS duration."
+                if bids
+                else "Use one fixed event-locked window."
             ),
-            "context_availability": EpochContextAvailability.ready(
-                window_mode=EpochWindowMode.DURATION,
-                window_explanation=(
-                    "Use one fixed window. Its end follows the largest reviewed "
-                    "BIDS duration."
-                ),
-            ).to_payload(),
-            "epoch_handoff": {
-                "ready": True,
-                "supervised_ready": True,
-                "label_source": "bids_events",
-                "placement_modes": ["interval"],
-                "default_epoch_events": ["left", "right"],
-                "selected_event_names": ["left", "right"],
-                "supervised_blockers": [],
-            },
+        ).to_payload(),
+        "epoch_handoff": {
+            "ready": True,
+            "supervised_ready": True,
+            "label_source": "bids_events" if bids else "internal_events",
+            "placement_modes": [placement],
+            "default_epoch_events": events.copy(),
+            "selected_event_names": events.copy(),
+            "supervised_blockers": [],
         },
-    )
+    }
+    if bids:
+        context.update(
+            label_field="trial_type", time_field="onset", duration_field="duration"
+        )
+    dialog = EpochingDialog(None, epoch_context=context)
     dialog.show()
     _settle_capture_widget(cast(QApplication, QApplication.instance()), dialog)
     return dialog
+
+
+_epoching_internal_events_dialog = partial(_epoching_dialog, bids=False)
+_epoching_bids_interval_duration_dialog = partial(_epoching_dialog, bids=True)
 
 
 def _fit_dialog_to_native_layout(dialog: QWidget, minimum: QSize) -> None:
@@ -454,42 +407,6 @@ def _fit_dialog_to_native_layout(dialog: QWidget, minimum: QSize) -> None:
     dialog.resize(target)
     if isinstance(app, QApplication):
         app.processEvents()
-    if isinstance(dialog, EpochingDialog):
-        screen = dialog.screen()
-        available_height = (
-            max(screen.availableGeometry().height() - 48, 1)
-            if screen is not None
-            else dialog.height() + (6 * 32)
-        )
-        if dialog.height() > available_height:
-            dialog.resize(dialog.width(), available_height)
-            if isinstance(app, QApplication):
-                app.processEvents()
-        controls = tuple(
-            control
-            for control in (
-                dialog.event_list,
-                dialog.tmin_spin,
-                dialog.tmax_spin,
-                dialog.baseline_check,
-                dialog.b_min_spin,
-                dialog.b_max_spin,
-            )
-            if control is not None
-        )
-        for _ in range(6):
-            if all(
-                control.isVisibleTo(dialog)
-                and control.visibleRegion().contains(control.rect())
-                for control in controls
-            ):
-                break
-            next_height = min(dialog.height() + 32, available_height)
-            if next_height <= dialog.height():
-                break
-            dialog.resize(dialog.width(), next_height)
-            if isinstance(app, QApplication):
-                app.processEvents()
 
 
 def _data_splitting_dialog() -> DataSplittingDialog:
@@ -587,21 +504,17 @@ def _assistant_recovery_standard() -> ChatPanel:
     return panel
 
 
-def _saliency_setting_dialog() -> QWidget:
-    return SaliencySettingDialog(None, saliency_params=None)
-
-
-def _saliency_setting_single_method() -> QWidget:
+def saliency_setting_dialog(
+    selected_methods: tuple[str, ...] | None = None,
+) -> SaliencySettingDialog:
     dialog = SaliencySettingDialog(None, saliency_params=None)
-    for method, check in dialog.method_checks.items():
-        check.setChecked(method == "SmoothGrad")
-    return dialog
-
-
-def _saliency_setting_empty_state() -> QWidget:
-    dialog = SaliencySettingDialog(None, saliency_params=None)
-    for check in dialog.method_checks.values():
-        check.setChecked(False)
+    if selected_methods is None:
+        return dialog
+    unknown = set(selected_methods).difference(dialog.method_checks)
+    if unknown:
+        raise RuntimeError(f"Unknown saliency methods for capture: {sorted(unknown)}")
+    for method, checkbox in dialog.method_checks.items():
+        checkbox.setChecked(method in selected_methods)
     return dialog
 
 
@@ -649,32 +562,17 @@ def _montage_dialog(*, bids_summary: bool = False, expanded: bool = False) -> QW
     return dialog
 
 
-def _set_montage_dialog() -> QWidget:
-    return _montage_dialog()
-
-
-def _electrode_layout_bids_summary() -> QWidget:
-    return _montage_dialog(bids_summary=True)
-
-
-def _electrode_layout_bids_picker() -> QWidget:
-    return _montage_dialog(bids_summary=True, expanded=True)
-
-
 def _evaluation_controls_panel() -> EvaluationPanel:
     panel = EvaluationPanel(parent=None)
-    panel.model_combo.blockSignals(True)
-    panel.run_combo.blockSignals(True)
-    panel.split_combo.blockSignals(True)
-    panel.model_combo.clear()
-    panel.run_combo.clear()
-    panel.split_combo.clear()
-    panel.model_combo.addItem("All Folds", object())
-    panel.run_combo.addItem("Run 1", object())
-    panel.split_combo.addItem("Test", "test")
-    panel.model_combo.blockSignals(False)
-    panel.run_combo.blockSignals(False)
-    panel.split_combo.blockSignals(False)
+    for combo, label, value in (
+        (panel.model_combo, "All Folds", object()),
+        (panel.run_combo, "Run 1", object()),
+        (panel.split_combo, "Test", "test"),
+    ):
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(label, value)
+        combo.blockSignals(False)
     panel.chk_percentage.blockSignals(True)
     panel.chk_percentage.setChecked(True)
     panel.chk_percentage.blockSignals(False)
@@ -688,36 +586,19 @@ def _metrics_table() -> QWidget:
     table.resize(QSize(780, 210))
     table.update_data(
         {
-            0: {
-                "precision": 0.4762,
-                "recall": 0.2326,
-                "f1-score": 0.3125,
-                "support": 43,
-            },
-            1: {
-                "precision": 0.3788,
-                "recall": 0.5814,
-                "f1-score": 0.4587,
-                "support": 43,
-            },
-            2: {
-                "precision": 0.5429,
-                "recall": 0.4419,
-                "f1-score": 0.4872,
-                "support": 43,
-            },
-            3: {
-                "precision": 0.6600,
-                "recall": 0.7674,
-                "f1-score": 0.7097,
-                "support": 43,
-            },
-            "macro_avg": {
-                "precision": 0.5145,
-                "recall": 0.5058,
-                "f1-score": 0.4920,
-                "support": 172,
-            },
+            label: {
+                "precision": precision,
+                "recall": recall,
+                "f1-score": f1,
+                "support": support,
+            }
+            for label, precision, recall, f1, support in (
+                (0, 0.4762, 0.2326, 0.3125, 43),
+                (1, 0.3788, 0.5814, 0.4587, 43),
+                (2, 0.5429, 0.4419, 0.4872, 43),
+                (3, 0.6600, 0.7674, 0.7097, 43),
+                ("macro_avg", 0.5145, 0.5058, 0.4920, 172),
+            )
         }
     )
     return table
@@ -849,17 +730,44 @@ def _capture_factories() -> tuple[tuple[str, Callable[[], QWidget]], ...]:
         ("assistant-loading.png", _assistant_loading_standard),
         ("assistant-failed.png", _assistant_failed_standard),
         ("assistant-recovery-loading.png", _assistant_recovery_standard),
-        ("saliency-setting-dialog.png", _saliency_setting_dialog),
-        ("saliency-setting-single-method.png", _saliency_setting_single_method),
-        ("saliency-setting-empty-state.png", _saliency_setting_empty_state),
-        ("set-montage-dialog.png", _set_montage_dialog),
-        ("electrode-layout-bids-summary.png", _electrode_layout_bids_summary),
-        ("electrode-layout-bids-picker.png", _electrode_layout_bids_picker),
+        ("saliency-setting-dialog.png", saliency_setting_dialog),
+        (
+            "saliency-setting-single-method.png",
+            partial(saliency_setting_dialog, ("SmoothGrad",)),
+        ),
+        ("saliency-setting-empty-state.png", partial(saliency_setting_dialog, ())),
+        ("set-montage-dialog.png", _montage_dialog),
+        (
+            "electrode-layout-bids-summary.png",
+            partial(_montage_dialog, bids_summary=True),
+        ),
+        (
+            "electrode-layout-bids-picker.png",
+            partial(_montage_dialog, bids_summary=True, expanded=True),
+        ),
         ("evaluation-controls-panel.png", _evaluation_controls_panel),
         ("evaluation-metrics-table.png", _metrics_table),
         ("training-history-few-rows.png", _training_history_few_rows),
         ("training-history-many-rows.png", _training_history_many_rows),
     )
+
+
+def capture_surface(
+    app: QApplication, output: Path, factory: Callable[[], QWidget]
+) -> dict[str, Any]:
+    """Capture the same settled geometry and pixels for focused and baseline runs."""
+    widget = factory()
+    try:
+        widget.show()
+        _settle_capture_widget(app, widget)
+        _assert_capture_geometry(output.name, widget)
+        frame = _capture(widget, output)
+        return _surface_contract(output.name, widget, frame_readiness=frame)
+    finally:
+        widget.close()
+        widget.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
 
 
 def _capture(widget: QWidget, output_path: Path) -> dict[str, object]:
@@ -934,21 +842,32 @@ def _assert_surface_pixels(
                 captured, bounds, surface_name=surface_name
             )
             is_text = isinstance(control, (QLabel, QAbstractButton, QComboBox))
-            # The isolated editor grab omits the parent-composited fill.
-            transparent_input = (
-                isinstance(widget, ChatPanel) and control is widget.input_field
-            )
+            is_input = isinstance(widget, ChatPanel) and control is widget.input_field
+            inset = 1 if is_text or is_input else 3
+            reference = control.grab()
+            if is_input or (
+                isinstance(widget, ChatPanel) and control is widget.turn_activity_widget
+            ):
+                # The isolated render omits inherited fill, but its edges must
+                # survive even when a sibling covers the control in both panel grabs.
+                assert_region_matches_reference(
+                    captured,
+                    bounds,
+                    qt_reference_image(reference),
+                    surface_name=surface_name,
+                    maximum_changed_pixel_ratio=1.0,
+                    content_inset=inset,
+                )
+                reference = widget.grab(QRect(top_left, control.size()))
             matches.append(
                 assert_region_matches_reference(
                     captured,
                     bounds,
-                    qt_reference_image(control.grab()),
+                    qt_reference_image(reference),
                     surface_name=surface_name,
                     minimum_edge_recall=0.70 if is_text else 0.42,
-                    maximum_changed_pixel_ratio=1.0
-                    if is_text or transparent_input
-                    else 0.55,
-                    content_inset=1 if is_text or transparent_input else 3,
+                    maximum_changed_pixel_ratio=1.0 if is_text else 0.55,
+                    content_inset=inset,
                 )
             )
     if isinstance(widget, TrainingPanel):

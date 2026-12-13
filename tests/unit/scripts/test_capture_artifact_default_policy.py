@@ -15,7 +15,6 @@ CAPTURE_SOURCES = (
     VALIDATION / "run_chatpanel_ui_dpi_gate.py",
     ROOT / "scripts/dev/update_quality_dashboard.py",
 )
-TRACKED_DEFAULT_ALLOWLIST: set[tuple[str, str]] = set()
 OUTPUT_OPTIONS = {"--artifact-dir", "--artifacts-dir", "--eval-dir", "--output-dir"}
 FORBIDDEN_SEGMENTS = {"artifacts", "handoff-evidence"}
 TRACKED_ARTIFACT_ALLOWLIST = {
@@ -31,10 +30,6 @@ def _assignment_name(node: ast.Assign | ast.AnnAssign) -> str | None:
     if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
         return None
     return node.targets[0].id
-
-
-def _assignment_value(node: ast.Assign | ast.AnnAssign) -> ast.expr | None:
-    return node.value
 
 
 def _is_output_default_name(name: str) -> bool:
@@ -81,10 +76,8 @@ def _violations(source_path: Path) -> list[str]:
     for node in tree.body:
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
             name = _assignment_name(node)
-            value = _assignment_value(node)
+            value = node.value
             if name is None or value is None or not _is_output_default_name(name):
-                continue
-            if (relative_path, name) in TRACKED_DEFAULT_ALLOWLIST:
                 continue
             segments = _forbidden_segments(value)
             if segments:

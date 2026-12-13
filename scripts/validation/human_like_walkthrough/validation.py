@@ -18,19 +18,6 @@ from scripts.validation.human_like_walkthrough.contract import (
 )
 from XBrainLab.llm.core.model_catalog import PRIMARY_LOCAL_MODEL_ID
 
-ASSISTANT_REVIEW_KEYS = (
-    "assistant_processing_contract_review",
-    "assistant_runtime_contract_review",
-    "assistant_dock_contract_review",
-    "assistant_full_window_contract_review",
-    "assistant_notice_contract_review",
-    "assistant_signal_path_review",
-    "assistant_error_contract_review",
-    "assistant_claim_contract_review",
-    "assistant_interaction_contract_review",
-    "assistant_settings_recovery_review",
-)
-
 
 def build_assistant_contract_reviews(
     phases: list[dict[str, Any]],
@@ -38,32 +25,7 @@ def build_assistant_contract_reviews(
     """Build every assistant-specific review from one phase collection."""
     return {
         "assistant_stage_copy_review": build_assistant_stage_copy_review(phases),
-        "assistant_processing_contract_review": (
-            build_assistant_processing_contract_review(phases)
-        ),
-        "assistant_runtime_contract_review": build_assistant_runtime_contract_review(
-            phases
-        ),
-        "assistant_dock_contract_review": build_assistant_dock_contract_review(phases),
-        "assistant_full_window_contract_review": (
-            build_assistant_full_window_contract_review(phases)
-        ),
-        "assistant_notice_contract_review": build_assistant_notice_contract_review(
-            phases
-        ),
-        "assistant_signal_path_review": build_assistant_signal_path_review(phases),
-        "assistant_error_contract_review": build_assistant_error_contract_review(
-            phases
-        ),
-        "assistant_claim_contract_review": build_assistant_claim_contract_review(
-            phases
-        ),
-        "assistant_interaction_contract_review": (
-            build_assistant_interaction_contract_review(phases)
-        ),
-        "assistant_settings_recovery_review": (
-            build_assistant_settings_recovery_review(phases)
-        ),
+        **{key: check(phases) for key, check in _ASSISTANT_CHECKS.items()},
     }
 
 
@@ -72,7 +34,7 @@ def assistant_contract_findings(
 ) -> list[str]:
     """Flatten findings from the required assistant behavior contracts."""
     findings: list[str] = []
-    for key in ASSISTANT_REVIEW_KEYS:
+    for key in _ASSISTANT_CHECKS:
         findings.extend(str(item) for item in reviews[key].get("findings", []))
     return findings
 
@@ -1227,3 +1189,17 @@ def geometry_int(state: dict[str, Any], key: str) -> int:
         return int(state.get(key, 0))
     except (TypeError, ValueError):
         return 0
+
+
+_ASSISTANT_CHECKS = {
+    "assistant_processing_contract_review": build_assistant_processing_contract_review,
+    "assistant_runtime_contract_review": build_assistant_runtime_contract_review,
+    "assistant_dock_contract_review": build_assistant_dock_contract_review,
+    "assistant_full_window_contract_review": build_assistant_full_window_contract_review,
+    "assistant_notice_contract_review": build_assistant_notice_contract_review,
+    "assistant_signal_path_review": build_assistant_signal_path_review,
+    "assistant_error_contract_review": build_assistant_error_contract_review,
+    "assistant_claim_contract_review": build_assistant_claim_contract_review,
+    "assistant_interaction_contract_review": build_assistant_interaction_contract_review,
+    "assistant_settings_recovery_review": build_assistant_settings_recovery_review,
+}

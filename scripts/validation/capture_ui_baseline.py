@@ -22,6 +22,7 @@ import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__" and not __package__:
@@ -36,7 +37,7 @@ from XBrainLab.ui.qt_runtime import (
 
 configure_qt_platform_for_runtime()
 
-from PyQt6.QtCore import QPoint, QSize, Qt, QTimer
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from scripts.validation.app_polish_capture_contract import FILTERING_SURFACES
@@ -51,10 +52,15 @@ from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_consecutive_complete_frames,
 )
-from scripts.validation.run_native_platform_product_smoke import (
-    shutdown_snapshot_is_clean,
+from scripts.validation.ui_navigation import (
+    observe_window_close,
+    open_workflow_panel,
+    set_window_geometry,
+    shutdown_evidence_is_clean,
 )
-from scripts.validation.ui_navigation import open_workflow_panel
+
+if TYPE_CHECKING:
+    from XBrainLab.ui.main_window import MainWindow
 
 ARTIFACTS_DIR = ROOT / "build" / "dev-artifacts" / "ui-baseline"
 OUTPUT_PATH = ARTIFACTS_DIR / "main-window-initial.png"
@@ -64,7 +70,6 @@ SCHEMA_VERSION = 2
 ARTIFACT_TYPE = "xbrainlab.ui_visual_baseline"
 GENERATOR = "scripts/validation/capture_ui_baseline.py"
 AI_DOCK_STEP = "ai-dock"
-BASELINE_WINDOW_SIZE = QSize(1280, 800)
 # Lazy panel materialization, dock resizing, and the final Qt polish/repaint each
 # use queued event-loop work. Capturing earlier can record a partially repainted
 # frame even though the live widget geometry is already correct.
@@ -282,7 +287,7 @@ def build_ui_baseline_evidence(
         "references": _artifact_manifest(reference_dir),
         "comparisons": comparisons,
         "passed": all(item.get("status") == "pass" for item in comparisons.values())
-        and _shutdown_evidence_is_clean(shutdown),
+        and shutdown_evidence_is_clean(shutdown),
         "claim_boundary": CLAIM_BOUNDARY,
     }
 
@@ -318,7 +323,7 @@ def validate_ui_baseline_evidence(
             False,
             "Missing or invalid default-scale UI capture environment or claim.",
         )
-    if not _shutdown_evidence_is_clean(payload.get("shutdown")):
+    if not shutdown_evidence_is_clean(payload.get("shutdown")):
         return False, "UI baseline did not publish a clean terminal shutdown."
     if payload.get("expected_artifacts") != list(EXPECTED_UI_ARTIFACTS):
         return False, "UI baseline artifact inventory is incomplete."
@@ -344,30 +349,6 @@ def validate_ui_baseline_evidence(
     if payload.get("passed") is not True:
         return False, "UI baseline evidence is not marked passed."
     return True, summary
-
-
-def _shutdown_evidence_is_clean(shutdown: object) -> bool:
-    if not isinstance(shutdown, Mapping):
-        return False
-    return (
-        shutdown.get("ok") is True
-        and shutdown.get("timed_out") is False
-        and shutdown.get("window_visible") is False
-        and shutdown_snapshot_is_clean(shutdown.get("snapshot"))
-    )
-
-
-def _set_baseline_window_geometry(window) -> None:
-    """Force the screenshot window to the approved capture dimensions."""
-    window.setWindowState(Qt.WindowState.WindowNoState)
-    screen = window.screen() or QApplication.primaryScreen()
-    target = BASELINE_WINDOW_SIZE
-    if screen is not None:
-        available = screen.availableGeometry()
-        window.move(available.topLeft())
-    else:
-        window.move(QPoint(0, 0))
-    window.resize(target)
 
 
 def _capture_window_frame(
@@ -432,6 +413,63 @@ def _prepare_capture_step(window, step_target) -> None:
     open_workflow_panel(window, step_target)
 
 
+def _capture_panel_frames(app: QApplication, window: MainWindow, output: Path) -> int:
+    def grab(path: Path, wait_ms: int, *, announce: bool = False) -> int:
+        QTest.qWait(wait_ms)
+        current = window.stack.currentWidget()
+        if current is not None:
+            current.repaint()
+        window.repaint()
+        app.processEvents()
+        return _capture_window_frame(window, path, announce=announce)
+
+    first = _first_frame_path(output)
+    try:
+        code = grab(first, PANEL_PAINT_SETTLE_MS)
+        if code:
+            return code
+        code = grab(output, CONSECUTIVE_FRAME_SETTLE_MS, announce=True)
+        return code or _validate_consecutive_frames(first, output)
+    finally:
+        first.unlink(missing_ok=True)
+
+
+def _capture_panels(app: QApplication, window: MainWindow, output_dir: Path) -> int:
+    QTest.qWait(2500)
+    for index, (filename, target) in enumerate(CAPTURE_STEPS):
+        if index:
+            QTest.qWait(max(0, 500 - PANEL_PAINT_SETTLE_MS))
+        _prepare_capture_step(window, target)
+        set_window_geometry(window)
+        app.processEvents()
+        current = window.stack.currentWidget()
+        if current is not None:
+            current.ensurePolished()
+            layout = current.layout()
+            if layout is not None:
+                layout.activate()
+            current.updateGeometry()
+            current.update()
+        window.update()
+        code = _capture_panel_frames(app, window, output_dir / filename)
+        if code:
+            return code
+    return 0
+
+
+def _capture_filters(app: QApplication, output_dir: Path) -> None:
+    from scripts.validation.capture_ui_polish_surfaces import (
+        _apply_capture_application_theme,
+        _capture_factories,
+        capture_surface,
+    )
+
+    _apply_capture_application_theme(app)
+    factories = dict(_capture_factories())
+    for filename in FILTERING_SURFACES:
+        capture_surface(app, output_dir / filename, factories[filename])
+
+
 def capture_window(
     app: QApplication,
     output_path: Path,
@@ -441,171 +479,27 @@ def capture_window(
     from XBrainLab.backend.study import Study
     from XBrainLab.ui.main_window import MainWindow
 
-    result: dict[str, int | bool] = {"code": 3, "shutdown_requested": False}
-    shutdown_snapshots: list[dict[str, object]] = []
-    shutdown_timer = QTimer()
-    shutdown_timer.setSingleShot(True)
-
     study = Study()
     get_application_service(study)
     window = MainWindow(study)
-    app.setQuitOnLastWindowClosed(False)
-
-    def _shutdown_completed(snapshot: object) -> None:
-        if isinstance(snapshot, Mapping):
-            shutdown_snapshots.append(dict(snapshot))
-        shutdown_timer.stop()
-        app.quit()
-
-    def _request_shutdown(code: int) -> None:
-        if bool(result["shutdown_requested"]):
-            return
-        result["code"] = code
-        result["shutdown_requested"] = True
-        shutdown_timer.start(SHUTDOWN_TIMEOUT_MS)
-        QTimer.singleShot(0, window.close)
-
-    window.shutdown_completed.connect(_shutdown_completed)
-    shutdown_timer.timeout.connect(app.quit)
-    _set_baseline_window_geometry(window)
-    window.show()
-
-    def _capture_callback(callback, *args) -> None:
-        try:
-            callback(*args)
-        except Exception as error:
-            print(f"UI baseline capture failed: {error}", file=sys.stderr)
-            _request_shutdown(5)
-
-    def _run_step(step_index: int) -> None:
-        _filename, step_target = CAPTURE_STEPS[step_index]
-        _prepare_capture_step(window, step_target)
-        _set_baseline_window_geometry(window)
-
-        app.processEvents()
-        current_widget = window.stack.currentWidget()
-        if current_widget is not None:
-            current_widget.ensurePolished()
-            layout = current_widget.layout()
-            if layout is not None:
-                layout.activate()
-            current_widget.updateGeometry()
-            current_widget.update()
-        window.update()
-        QTimer.singleShot(
-            PANEL_PAINT_SETTLE_MS,
-            lambda: _capture_callback(_capture_prepared_step, step_index),
-        )
-
-    def _capture_prepared_step(step_index: int) -> None:
-        filename, _step_target = CAPTURE_STEPS[step_index]
-        app.processEvents()
-        current_widget = window.stack.currentWidget()
-        if current_widget is not None:
-            current_widget.repaint()
-        window.repaint()
-        app.processEvents()
-
-        step_output = output_path.parent / filename
-        first_frame = _first_frame_path(step_output)
-        result["code"] = _capture_window_frame(window, first_frame)
-        if result["code"] != 0:
-            first_frame.unlink(missing_ok=True)
-            _request_shutdown(int(result["code"]))
-            return
-
-        QTimer.singleShot(
-            CONSECUTIVE_FRAME_SETTLE_MS,
-            lambda: _capture_callback(
-                _capture_stable_step, step_index, first_frame, step_output
-            ),
-        )
-
-    def _capture_stable_step(
-        step_index: int,
-        first_frame: Path,
-        step_output: Path,
-    ) -> None:
-        app.processEvents()
-        current_widget = window.stack.currentWidget()
-        if current_widget is not None:
-            current_widget.repaint()
-        window.repaint()
-        app.processEvents()
-
-        result["code"] = _capture_window_frame(
-            window,
-            step_output,
-            announce=True,
-        )
-        if result["code"] == 0:
-            result["code"] = _validate_consecutive_frames(first_frame, step_output)
-        first_frame.unlink(missing_ok=True)
-        if result["code"] != 0:
-            _request_shutdown(int(result["code"]))
-            return
-
-        if step_index + 1 >= len(CAPTURE_STEPS):
-            try:
-                from scripts.validation.capture_ui_polish_surfaces import (
-                    _apply_capture_application_theme,
-                    _assert_capture_geometry,
-                    _capture,
-                    _capture_factories,
-                    _settle_capture_widget,
-                )
-
-                _apply_capture_application_theme(app)
-                for filename, factory in _capture_factories():
-                    if filename not in FILTERING_SURFACES:
-                        continue
-                    dialog = factory()
-                    try:
-                        dialog.show()
-                        _settle_capture_widget(app, dialog)
-                        _assert_capture_geometry(filename, dialog)
-                        _capture(dialog, output_path.parent / filename)
-                    finally:
-                        dialog.close()
-                        dialog.deleteLater()
-            except Exception as error:
-                print(f"Filter baseline capture failed: {error}", file=sys.stderr)
-                _request_shutdown(5)
-                return
-            _request_shutdown(0)
-            return
-
-        QTimer.singleShot(
-            max(0, 500 - PANEL_PAINT_SETTLE_MS),
-            lambda: _capture_callback(_run_step, step_index + 1),
-        )
-
-    QTimer.singleShot(2500, lambda: _capture_callback(_run_step, 0))
-    app.exec()
-    timed_out = (
-        bool(result["shutdown_requested"])
-        and not shutdown_snapshots
-        and not shutdown_timer.isActive()
-    )
-    shutdown_timer.stop()
-    snapshot = shutdown_snapshots[-1] if shutdown_snapshots else {}
+    stage = "UI"
     try:
-        window_visible = bool(window.isVisible())
-    except RuntimeError:
-        window_visible = False
-    clean = shutdown_snapshot_is_clean(snapshot) and not window_visible
-    if clean:
-        window.deleteLater()
-    drain_qt_runtime_after_event_loop(app)
-    app.quit()
-    shutdown = {
-        "ok": clean,
-        "timed_out": timed_out,
-        "window_visible": window_visible,
-        "snapshot": snapshot,
-    }
-    code = int(result["code"])
-    return (code if clean else 9), shutdown
+        set_window_geometry(window)
+        window.show()
+        code = _capture_panels(app, window, output_path.parent)
+        if code == 0:
+            stage = "Filter"
+            _capture_filters(app, output_path.parent)
+    except Exception as error:
+        print(f"{stage} baseline capture failed: {error}", file=sys.stderr)
+        code = 5
+    finally:
+        shutdown = observe_window_close(app, window, timeout_ms=SHUTDOWN_TIMEOUT_MS)
+        if shutdown["ok"]:
+            window.deleteLater()
+        drain_qt_runtime_after_event_loop(app)
+        app.quit()
+    return (code if shutdown["ok"] else 9), shutdown
 
 
 def main(argv: list[str] | None = None) -> int:

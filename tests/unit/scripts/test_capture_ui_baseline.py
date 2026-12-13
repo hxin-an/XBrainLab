@@ -19,9 +19,11 @@ from scripts.validation.capture_ui_baseline import (
     build_ui_baseline_evidence,
     compare_ui_images,
     is_nearly_black,
-    shutdown_snapshot_is_clean,
     validate_ui_artifacts,
     validate_ui_baseline_evidence,
+)
+from scripts.validation.run_native_platform_product_smoke import (
+    shutdown_snapshot_is_clean,
 )
 
 
@@ -159,62 +161,39 @@ def test_baseline_evidence_binds_candidate_references_and_source(tmp_path, monke
         },
     )
 
-    ok, reason = validate_ui_baseline_evidence(
-        payload,
-        output_dir=candidate_dir,
-        reference_dir=reference_dir,
-        current_source_identity=source_identity,
-    )
-
-    assert ok, reason
-    assert payload["passed"] is True
-
-    for update in (
-        {"claim_boundary": "Approved by humans"},
-        {"capture_environment": None},
-        {
-            "capture_environment": {
-                **payload["capture_environment"],
-                "device_pixel_ratio": 1.5,
-            }
-        },
-    ):
-        ok, _ = validate_ui_baseline_evidence(
-            {**payload, **update},
-            output_dir=candidate_dir,
+    def verify(record, output_dir=candidate_dir):
+        return validate_ui_baseline_evidence(
+            record,
+            output_dir=output_dir,
             reference_dir=reference_dir,
             current_source_identity=source_identity,
         )
-        assert not ok
 
-    ok, _ = validate_ui_baseline_evidence(
-        payload,
-        output_dir=reference_dir,
-        reference_dir=reference_dir,
-        current_source_identity=source_identity,
-    )
-    assert not ok
+    ok, reason = verify(payload)
+    assert ok, reason
+    assert payload["passed"] is True
+    environment = payload["capture_environment"]
+    assert isinstance(environment, dict)
+    for update in (
+        {"claim_boundary": "Approved by humans"},
+        {"capture_environment": None},
+        {"capture_environment": {**environment, "device_pixel_ratio": 1.5}},
+    ):
+        assert not verify({**payload, **update})[0]
+    assert not verify(payload, output_dir=reference_dir)[0]
 
+    comparisons = payload["comparisons"]
+    assert isinstance(comparisons, dict)
     for metric in ("mean_diff", "changed_ratio"):
         with monkeypatch.context() as patch:
-            patch.setitem(payload["comparisons"][EXPECTED_UI_ARTIFACTS[0]], metric, 0.5)
-            ok, reason = validate_ui_baseline_evidence(
-                payload,
-                output_dir=candidate_dir,
-                reference_dir=reference_dir,
-                current_source_identity=source_identity,
-            )
+            patch.setitem(comparisons[EXPECTED_UI_ARTIFACTS[0]], metric, 0.5)
+            ok, reason = verify(payload)
             assert not ok and "comparison" in reason, metric
 
     Image.new("RGB", (24, 16), (200, 20, 20)).save(
         reference_dir / EXPECTED_UI_ARTIFACTS[0]
     )
-    ok, reason = validate_ui_baseline_evidence(
-        payload,
-        output_dir=candidate_dir,
-        reference_dir=reference_dir,
-        current_source_identity=source_identity,
-    )
+    ok, reason = verify(payload)
     assert not ok
     assert "references changed" in reason
 

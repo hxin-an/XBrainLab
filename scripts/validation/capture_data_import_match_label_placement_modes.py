@@ -7,19 +7,61 @@ from typing import Any
 
 from XBrainLab.ui.dialogs.dataset import DataInterpretationPreviewDialog
 
+DATA_ROOT = "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data"
+SUBJECTS = ("A01", "A02", "A03")
+EVENT_CLASSES = {
+    "769": ("Left hand", 72),
+    "770": ("Right hand", 70),
+    "771": ("Feet", 70),
+    "772": ("Tongue", 70),
+}
+
+
+def event(
+    event_code: str,
+    use_as: str,
+    event_count: int,
+    evidence: str,
+    *,
+    coverage: str = "3/3 files",
+) -> dict[str, Any]:
+    return {
+        "event_code": event_code,
+        "use_as": use_as,
+        "event_count": event_count,
+        **({"coverage": coverage} if coverage else {}),
+        "evidence": evidence,
+    }
+
+
+def external_events(*, coverage: str = "") -> dict[str, Any]:
+    return {
+        "pattern_status": "Event pattern ready for review",
+        "candidate_label_events": [
+            event(
+                code, "Class label", count, "Repeated count + timing", coverage=coverage
+            )
+            for code, (_, count) in EVENT_CLASSES.items()
+        ],
+        "not_used_events": [
+            event("768", "Trial timing", 288, "Matches class total", coverage=coverage),
+            event("1023", "Artifact", 6, "Artifact text", coverage=coverage),
+        ],
+    }
+
 
 def build_dialog(method: str) -> DataInterpretationPreviewDialog:
     preview = preview_payload(method)
     return DataInterpretationPreviewDialog(
         parent=None,
         scan_result={
-            "source_path": "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data",
+            "source_path": DATA_ROOT,
             "source_kind": "file",
             "eeg_files": [
-                "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/A01T.gdf",
+                f"{DATA_ROOT}/A01T.gdf",
             ],
             "label_carriers": [
-                "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/label/A01T.mat",
+                f"{DATA_ROOT}/label/A01T.mat",
             ],
         },
         preview=preview,
@@ -38,14 +80,11 @@ def preview_payload(method: str) -> dict[str, Any]:
         "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
         "source_selection": "1 selected file",
         "selected_eeg_files": [
-            "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/A01T.gdf",
+            f"{DATA_ROOT}/A01T.gdf",
         ],
         "label_carrier_preview": [
             {
-                "path": (
-                    "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/"
-                    "label/A01T.mat"
-                ),
+                "path": f"{DATA_ROOT}/label/A01T.mat",
                 "name": "A01T.mat",
                 "format": "MAT",
                 "target_file": "A01T.gdf",
@@ -68,10 +107,7 @@ def preview_payload(method: str) -> dict[str, Any]:
                 "selected_anchor_stats": {
                     "row_count": 282,
                     "value_counts": {
-                        "769": 72,
-                        "770": 70,
-                        "771": 70,
-                        "772": 70,
+                        code: count for code, (_, count) in EVENT_CLASSES.items()
                     }
                     if method == "event_code"
                     else {},
@@ -94,49 +130,7 @@ def preview_payload(method: str) -> dict[str, Any]:
                 "placement_review": placement_reviews()[method],
             }
         ],
-        "internal_event_preview": {
-            "pattern_status": "Event pattern ready for review",
-            "candidate_label_events": [
-                {
-                    "event_code": "769",
-                    "use_as": "Class label",
-                    "event_count": 72,
-                    "evidence": "Repeated count + timing",
-                },
-                {
-                    "event_code": "770",
-                    "use_as": "Class label",
-                    "event_count": 70,
-                    "evidence": "Repeated count + timing",
-                },
-                {
-                    "event_code": "771",
-                    "use_as": "Class label",
-                    "event_count": 70,
-                    "evidence": "Repeated count + timing",
-                },
-                {
-                    "event_code": "772",
-                    "use_as": "Class label",
-                    "event_count": 70,
-                    "evidence": "Repeated count + timing",
-                },
-            ],
-            "not_used_events": [
-                {
-                    "event_code": "768",
-                    "use_as": "Trial timing",
-                    "event_count": 288,
-                    "evidence": "Matches class total",
-                },
-                {
-                    "event_code": "1023",
-                    "use_as": "Artifact",
-                    "event_count": 6,
-                    "evidence": "Artifact text",
-                },
-            ],
-        },
+        "internal_event_preview": external_events(),
     }
 
 
@@ -192,53 +186,22 @@ def placement_reviews() -> dict[str, dict[str, Any]]:
             "label_rows": 282,
             "label_code_count": 4,
             "matched_code_count": 4,
-            "matched_codes": ["769", "770", "771", "772"],
+            "matched_codes": list(EVENT_CLASSES),
             "missing_codes": [],
             "code_mappings": [
                 {
-                    "event_code": "769",
-                    "label_values": ["Left hand"],
-                    "label_rows": 72,
-                    "eeg_event_count": 72,
+                    "event_code": code,
+                    "label_values": [name],
+                    "label_rows": count,
+                    "eeg_event_count": count,
                     "status": "ready",
                     "review": "Ready.",
-                },
-                {
-                    "event_code": "770",
-                    "label_values": ["Right hand"],
-                    "label_rows": 70,
-                    "eeg_event_count": 70,
-                    "status": "ready",
-                    "review": "Ready.",
-                },
-                {
-                    "event_code": "771",
-                    "label_values": ["Feet"],
-                    "label_rows": 70,
-                    "eeg_event_count": 70,
-                    "status": "ready",
-                    "review": "Ready.",
-                },
-                {
-                    "event_code": "772",
-                    "label_values": ["Tongue"],
-                    "label_rows": 70,
-                    "eeg_event_count": 70,
-                    "status": "ready",
-                    "review": "Ready.",
-                },
+                }
+                for code, (name, count) in EVENT_CLASSES.items()
             ],
             "unlabeled_eeg_events": [
-                {
-                    "event_code": "768",
-                    "use_as": "Trial timing",
-                    "event_count": 288,
-                },
-                {
-                    "event_code": "1023",
-                    "use_as": "Artifact",
-                    "event_count": 6,
-                },
+                {key: value for key, value in event.items() if key != "evidence"}
+                for event in external_events()["not_used_events"]
             ],
             "summary": "All 4 label event codes match EEG events.",
         },

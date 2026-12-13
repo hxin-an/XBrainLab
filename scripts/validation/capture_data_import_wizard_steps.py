@@ -51,6 +51,13 @@ from scripts.validation.capture_artifacts import (
     write_capture_manifest,
 )
 from scripts.validation.capture_data_import_match_label_placement_modes import (
+    DATA_ROOT,
+    EVENT_CLASSES,
+    SUBJECTS,
+    event,
+    external_events,
+)
+from scripts.validation.capture_data_import_match_label_placement_modes import (
     build_dialog as build_placement_mode_dialog,
 )
 from scripts.validation.data_import_capture_contract import (
@@ -1185,30 +1192,13 @@ def _assert_no_clipped_inline_actions(widget: QWidget, output_path: Path) -> Non
 
 
 def _base_scan() -> dict[str, Any]:
+    paths = [f"{DATA_ROOT}/label/{subject}T.mat" for subject in SUBJECTS]
     return {
-        "source_path": "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data",
+        "source_path": DATA_ROOT,
         "source_kind": "file",
-        "eeg_files": [
-            "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/A01T.gdf",
-            "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/A02T.gdf",
-            "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/A03T.gdf",
-        ],
-        "label_carriers": [
-            "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/label/A01T.mat",
-            "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/label/A02T.mat",
-            "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/label/A03T.mat",
-        ],
-        "label_carrier_sources": {
-            "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/label/A01T.mat": (
-                "auto"
-            ),
-            "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/label/A02T.mat": (
-                "auto"
-            ),
-            "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/label/A03T.mat": (
-                "auto"
-            ),
-        },
+        "eeg_files": [f"{DATA_ROOT}/{subject}T.gdf" for subject in SUBJECTS],
+        "label_carriers": paths,
+        "label_carrier_sources": dict.fromkeys(paths, "auto"),
         "bids": {"is_bids": False, "events_files": []},
     }
 
@@ -1245,7 +1235,7 @@ def _many_labels_dialog() -> DataInterpretationPreviewDialog:
     carriers = []
     paths = []
     for index in range(1, 13):
-        path = f"/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/label/A{index:02d}T.mat"
+        path = f"{DATA_ROOT}/label/A{index:02d}T.mat"
         paths.append(path)
         carriers.append(
             {
@@ -1294,10 +1284,10 @@ def _internal_events_dialog() -> DataInterpretationPreviewDialog:
             "internal_event_preview": {
                 "pattern_status": "Shared event pattern detected",
                 "candidate_label_events": [
-                    _event("769", "Class label", 216, "Repeats once per trial"),
-                    _event("770", "Class label", 216, "Repeats once per trial"),
-                    _event("771", "Class label", 216, "Repeats once per trial"),
-                    _event(
+                    event("769", "Class label", 216, "Repeats once per trial"),
+                    event("770", "Class label", 216, "Repeats once per trial"),
+                    event("771", "Class label", 216, "Repeats once per trial"),
+                    event(
                         "772",
                         "Class label",
                         144,
@@ -1306,9 +1296,9 @@ def _internal_events_dialog() -> DataInterpretationPreviewDialog:
                     ),
                 ],
                 "not_used_events": [
-                    _event("768", "Trial timing", 864, "Trial start marker"),
-                    _event("1023", "Exclude bad trials", 18, "Rejected trial marker"),
-                    _event("32766", "Ignore", 3, "System / boundary marker"),
+                    event("768", "Trial timing", 864, "Trial start marker"),
+                    event("1023", "Exclude bad trials", 18, "Rejected trial marker"),
+                    event("32766", "Ignore", 3, "System / boundary marker"),
                 ],
             },
         },
@@ -1322,10 +1312,10 @@ def _loaded_label_files_dialog() -> DataInterpretationPreviewDialog:
         scan_result={
             **_base_scan(),
             "eeg_files": [
-                "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/A01T.gdf",
+                f"{DATA_ROOT}/A01T.gdf",
             ],
             "label_carriers": [
-                "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/label/A01T.mat",
+                f"{DATA_ROOT}/label/A01T.mat",
             ],
         },
         preview={
@@ -1333,25 +1323,21 @@ def _loaded_label_files_dialog() -> DataInterpretationPreviewDialog:
             "source_selection": "1 selected file",
             "metadata_preview": [_metadata_rows()[0]],
             "label_carrier_preview": [_label_carriers()[0]],
-            "internal_event_preview": _external_target_event_preview(),
+            "internal_event_preview": external_events(coverage="3/3 files"),
         },
         validation_decision={"decision": "needs_confirmation"},
     )
 
 
 def _bids_events_dialog() -> DataInterpretationPreviewDialog:
-    events_path = (
-        "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/bids/"
-        "sub-01_task-mi_run-01_events.tsv"
-    )
+    events_path = f"{DATA_ROOT}/bids/sub-01_task-mi_run-01_events.tsv"
     return DataInterpretationPreviewDialog(
         parent=None,
         scan_result={
-            "source_path": "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/bids",
+            "source_path": f"{DATA_ROOT}/bids",
             "source_kind": "bids",
             "eeg_files": [
-                "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/bids/"
-                "sub-01_task-mi_run-01_raw.fif",
+                f"{DATA_ROOT}/bids/sub-01_task-mi_run-01_raw.fif",
             ],
             "label_carriers": [events_path],
             "bids": {
@@ -1446,15 +1432,13 @@ def _bids_events_dialog() -> DataInterpretationPreviewDialog:
 
 
 def _conversion_fallback_dialog() -> DataInterpretationPreviewDialog:
-    label_path = (
-        "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/custom_labels.mat"
-    )
+    label_path = f"{DATA_ROOT}/custom_labels.mat"
     return DataInterpretationPreviewDialog(
         parent=None,
         scan_result={
             **_base_scan(),
             "eeg_files": [
-                "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/A01T.gdf",
+                f"{DATA_ROOT}/A01T.gdf",
             ],
             "label_carriers": [label_path],
         },
@@ -1528,102 +1512,47 @@ def _review_import_dialog() -> DataInterpretationPreviewDialog:
 def _metadata_rows() -> list[dict[str, Any]]:
     return [
         {
-            "file": "A01T.gdf",
-            "subject": {"value": "A01", "decision": "safe"},
+            "file": f"{subject}T.gdf",
+            "subject": {"value": subject, "decision": "safe"},
             "session": {"value": "T", "decision": "needs_confirmation"},
             "task": {"value": "motor-imagery", "decision": "safe"},
             "run": {"value": "01", "decision": "safe"},
-        },
-        {
-            "file": "A02T.gdf",
-            "subject": {"value": "A02", "decision": "safe"},
-            "session": {"value": "T", "decision": "needs_confirmation"},
-            "task": {"value": "motor-imagery", "decision": "safe"},
-            "run": {"value": "01", "decision": "safe"},
-        },
-        {
-            "file": "A03T.gdf",
-            "subject": {"value": "A03", "decision": "safe"},
-            "session": {"value": "T", "decision": "needs_confirmation"},
-            "task": {"value": "motor-imagery", "decision": "safe"},
-            "run": {"value": "01", "decision": "safe"},
-        },
+        }
+        for subject in SUBJECTS
     ]
 
 
 def _label_carriers() -> list[dict[str, Any]]:
-    carriers = []
-    for name, target in (
-        ("A01T.mat", "A01T.gdf"),
-        ("A02T.mat", "A02T.gdf"),
-        ("A03T.mat", "A03T.gdf"),
-    ):
-        carriers.append(
-            {
-                "path": (
-                    "/mnt/d/workspace_v2/projects/lab/XBrainLab/tests/data/label/"
-                    f"{name}"
-                ),
-                "name": name,
-                "format": "MAT",
-                "target_file": target,
-                "label_candidates": ["classlabel"],
-                "anchor_candidates": ["trial order"],
-                "event_code_candidates": ["event_code"],
-                "selected_label_field": "classlabel",
-                "selected_anchor": "trial order",
-                "selected_target_event_codes": ["769", "770", "771", "772"],
-                "label_row_count": 282,
-                "label_value_counts": {"1": 72, "2": 70, "3": 70, "4": 70},
-                "time_model": "trial_order",
-                "granularity": "trial",
-                "placement_method": "eeg_event",
-                "role": "external labels",
-                "placement_review": {
-                    "method": "eeg_event",
-                    "status": "ready",
-                    "label_field": "classlabel",
-                    "label_rows": 282,
-                    "selected_eeg_events": 282,
-                    "matched": 282,
-                    "summary": "282 label rows match 282 selected EEG events.",
-                },
-            }
-        )
-    return carriers
-
-
-def _external_target_event_preview() -> dict[str, Any]:
-    return {
-        "pattern_status": "Event pattern ready for review",
-        "candidate_label_events": [
-            _event("769", "Class label", 72, "Repeated count + timing"),
-            _event("770", "Class label", 70, "Repeated count + timing"),
-            _event("771", "Class label", 70, "Repeated count + timing"),
-            _event("772", "Class label", 70, "Repeated count + timing"),
-        ],
-        "not_used_events": [
-            _event("768", "Trial timing", 288, "Matches class total"),
-            _event("1023", "Artifact", 6, "Artifact text"),
-        ],
-    }
-
-
-def _event(
-    event_code: str,
-    use_as: str,
-    event_count: int,
-    evidence: str,
-    *,
-    coverage: str = "3/3 files",
-) -> dict[str, Any]:
-    return {
-        "event_code": event_code,
-        "use_as": use_as,
-        "event_count": event_count,
-        "coverage": coverage,
-        "evidence": evidence,
-    }
+    return [
+        {
+            "path": f"{DATA_ROOT}/label/{subject}T.mat",
+            "name": f"{subject}T.mat",
+            "format": "MAT",
+            "target_file": f"{subject}T.gdf",
+            "label_candidates": ["classlabel"],
+            "anchor_candidates": ["trial order"],
+            "event_code_candidates": ["event_code"],
+            "selected_label_field": "classlabel",
+            "selected_anchor": "trial order",
+            "selected_target_event_codes": list(EVENT_CLASSES),
+            "label_row_count": 282,
+            "label_value_counts": {"1": 72, "2": 70, "3": 70, "4": 70},
+            "time_model": "trial_order",
+            "granularity": "trial",
+            "placement_method": "eeg_event",
+            "role": "external labels",
+            "placement_review": {
+                "method": "eeg_event",
+                "status": "ready",
+                "label_field": "classlabel",
+                "label_rows": 282,
+                "selected_eeg_events": 282,
+                "matched": 282,
+                "summary": "282 label rows match 282 selected EEG events.",
+            },
+        }
+        for subject in SUBJECTS
+    ]
 
 
 if __name__ == "__main__":

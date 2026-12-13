@@ -9,6 +9,7 @@ import sys
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
@@ -55,6 +56,9 @@ from scripts.validation.capture_artifacts import (
     write_capture_manifest,
 )
 from scripts.validation.capture_config import isolated_capture_config
+from scripts.validation.capture_ui_polish_surfaces import (
+    saliency_setting_dialog as _saliency_setting_dialog,
+)
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_consecutive_complete_frames,
     assert_region_has_no_unpainted_block,
@@ -89,9 +93,6 @@ from XBrainLab.ui.dialogs.preprocess.normalize_dialog import NormalizeDialog
 from XBrainLab.ui.dialogs.preprocess.rereference_dialog import RereferenceDialog
 from XBrainLab.ui.dialogs.preprocess.resampling_dialog import ResampleDialog
 from XBrainLab.ui.dialogs.training.training_setting_dialog import TrainingSettingDialog
-from XBrainLab.ui.dialogs.visualization.saliency_setting_dialog import (
-    SaliencySettingDialog,
-)
 from XBrainLab.ui.panels.preprocess.history_widget import HistoryWidget
 from XBrainLab.ui.panels.preprocess.plotters.preprocess_plotter import PreprocessPlotter
 from XBrainLab.ui.panels.preprocess.preview_widget import (
@@ -253,80 +254,53 @@ def _capture_preprocess_states(
     preview = PreviewWidget()
     preview.resize(QSize(920, 620))
     preview.reset_view()
-    _capture(
-        app,
-        preview,
-        "preprocess-no-data.png",
-        output_dir=output_dir,
-    )
+    _capture(app, preview, "preprocess-no-data.png", output_dir=output_dir)
 
     preview, fixture_evidence = _real_fixture_preview(fixture)
-    curve_checks = _observe_loaded_preview_plots(preview)
-    preview.plot_tabs.setCurrentIndex(0)
-    time_pixels = _capture(
-        app,
-        preview,
-        "preprocess-loaded.png",
-        output_dir=output_dir,
-        dispose=False,
-        loaded_plot="time",
-    )
-    preview.plot_tabs.setCurrentIndex(1)
-    psd_pixels = _capture(
-        app,
-        preview,
-        "preprocess-loaded-psd.png",
-        output_dir=output_dir,
-        loaded_plot="psd",
-    )
-    plot_checks = [
-        {
-            "surface": "preprocess-loaded.png",
-            "plot": "time",
-            "curve_checks": [
-                check for check in curve_checks if check["curve"].startswith("time_")
-            ],
-            **time_pixels,
-        },
-        {
-            "surface": "preprocess-loaded-psd.png",
-            "plot": "psd",
-            "curve_checks": [
-                check for check in curve_checks if check["curve"].startswith("psd_")
-            ],
-            **psd_pixels,
-        },
-    ]
+    plot_checks = []
+    try:
+        curves = _observe_loaded_preview_plots(preview)
+        for tab, (plot, filename) in enumerate(
+            (
+                ("time", "preprocess-loaded.png"),
+                ("psd", "preprocess-loaded-psd.png"),
+            )
+        ):
+            preview.plot_tabs.setCurrentIndex(tab)
+            pixels = _capture(
+                app,
+                preview,
+                filename,
+                output_dir=output_dir,
+                dispose=False,
+                loaded_plot=plot,
+            )
+            plot_checks.append(
+                {
+                    "surface": filename,
+                    "plot": plot,
+                    "curve_checks": [
+                        row for row in curves if row["curve"].startswith(f"{plot}_")
+                    ],
+                    **pixels,
+                }
+            )
+    finally:
+        _dispose_widget(app, preview)
 
-    preview = PreviewWidget()
-    preview.resize(QSize(920, 620))
-    preview.show_locked_message("Preprocessing locked")
-    _capture(
-        app,
-        preview,
-        "preprocess-locked.png",
-        output_dir=output_dir,
-    )
-
-    preview = PreviewWidget()
-    preview.resize(QSize(920, 620))
-    preview.show_unavailable_message(PREVIEW_RENDER_FAILED_MESSAGE)
-    _capture(
-        app,
-        preview,
-        "preprocess-unavailable.png",
-        output_dir=output_dir,
-    )
+    for state in ("locked", "unavailable"):
+        preview = PreviewWidget()
+        preview.resize(QSize(920, 620))
+        if state == "locked":
+            preview.show_locked_message("Preprocessing locked")
+        else:
+            preview.show_unavailable_message(PREVIEW_RENDER_FAILED_MESSAGE)
+        _capture(app, preview, f"preprocess-{state}.png", output_dir=output_dir)
 
     history = HistoryWidget()
     history.resize(QSize(920, history.height()))
     history.show_no_data()
-    _capture(
-        app,
-        history,
-        "preprocessing-history-no-data.png",
-        output_dir=output_dir,
-    )
+    _capture(app, history, "preprocessing-history-no-data.png", output_dir=output_dir)
 
     history = HistoryWidget()
     history.resize(QSize(920, history.height()))
@@ -465,65 +439,31 @@ def _observe_loaded_preview_plots(
 
 
 def _capture_preprocess_dialogs(app: QApplication, output_dir: Path) -> None:
-    filtering = FilteringDialog(None, sampling_rate_hz=250.0)
-    _capture(
-        app,
-        filtering,
-        "preprocess-filtering-dialog.png",
-        output_dir=output_dir,
-    )
+    for state in ("dialog", "toggled", "invalid"):
+        filtering = FilteringDialog(None, sampling_rate_hz=250.0)
+        if state == "toggled":
+            filtering.bandpass_check.click()
+            filtering.notch_check.click()
+        elif state == "invalid":
+            filtering.h_freq_spin.setValue(130.0)
+        _capture(
+            app, filtering, f"preprocess-filtering-{state}.png", output_dir=output_dir
+        )
 
-    filtering = FilteringDialog(None, sampling_rate_hz=250.0)
-    filtering.bandpass_check.click()
-    filtering.notch_check.click()
-    _capture(
-        app,
-        filtering,
-        "preprocess-filtering-toggled.png",
-        output_dir=output_dir,
-    )
-
-    filtering = FilteringDialog(None, sampling_rate_hz=250.0)
-    filtering.h_freq_spin.setValue(130.0)
-    _capture(
-        app,
-        filtering,
-        "preprocess-filtering-invalid.png",
-        output_dir=output_dir,
-    )
-
-    channel_names = ["Fz", "C3", "Cz", "C4", "Pz"]
-    rereference = RereferenceDialog(None, channel_names)
-    _capture(
-        app,
-        rereference,
-        "preprocess-rereference-average.png",
-        output_dir=output_dir,
-    )
-
-    rereference = RereferenceDialog(None, channel_names)
-    rereference.selected_channels_radio.setChecked(True)
-    c3_item = rereference.chan_list.item(1)
-    c4_item = rereference.chan_list.item(3)
-    if c3_item is None or c4_item is None:
-        raise RuntimeError("Re-reference capture channels are unavailable.")
-    c3_item.setSelected(True)
-    c4_item.setSelected(True)
-    _capture(
-        app,
-        rereference,
-        "preprocess-rereference-selected.png",
-        output_dir=output_dir,
-    )
-
-    rereference = RereferenceDialog(None, channel_names)
-    rereference.selected_channels_radio.setChecked(True)
-    _capture(
-        app,
-        rereference,
-        "preprocess-rereference-selection-required.png",
-        output_dir=output_dir,
-    )
+    channels = ["Fz", "C3", "Cz", "C4", "Pz"]
+    for state in ("average", "selected", "selection-required"):
+        dialog = RereferenceDialog(None, channels)
+        if state != "average":
+            dialog.selected_channels_radio.setChecked(True)
+        if state == "selected":
+            for index in (1, 3):
+                channel = dialog.chan_list.item(index)
+                if channel is None:
+                    raise RuntimeError("Re-reference capture channels are unavailable.")
+                channel.setSelected(True)
+        _capture(
+            app, dialog, f"preprocess-rereference-{state}.png", output_dir=output_dir
+        )
 
     _capture(
         app,
@@ -569,43 +509,31 @@ def _capture_training_setting_surfaces(
     output_dir: Path,
 ) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
-    dialog: TrainingSettingDialog | None = None
-    try:
-        for scale in TRAINING_FONT_SCALES:
-            dialog = _training_setting_dialog()
+    for scale in TRAINING_FONT_SCALES:
+        dialog = _training_setting_dialog()
+        try:
             _apply_training_setting_font_scale(dialog, scale)
             dialog.show()
             _settle_widget(app, dialog)
             _, scroll_bar = _training_scroll_controls(dialog)
             scroll_bar.setValue(0)
-            _capture(
+            # Scroll-viewport containment is checked by geometry. Clipped children
+            # do not provide stable image references.
+            capture = partial(
+                _capture,
                 app,
                 dialog,
-                TRAINING_SETTING_SURFACES[round(scale * 100)],
                 output_dir=output_dir,
-                # The geometry audit above owns scroll-viewport containment;
-                # clipped child grabs are not stable references for that check.
                 compare_child_references=False,
                 dispose=False,
             )
+            percent = round(scale * 100)
+            capture(TRAINING_SETTING_SURFACES[percent])
             scroll_bar.setValue(scroll_bar.maximum())
             app.processEvents()
-            checks.append(
-                _observe_training_setting_geometry(
-                    dialog,
-                    font_scale=scale,
-                )
-            )
-            _capture(
-                app,
-                dialog,
-                TRAINING_SETTING_RESOURCE_PREVIEW_SURFACES[round(scale * 100)],
-                output_dir=output_dir,
-                compare_child_references=False,
-            )
-            dialog = None
-    finally:
-        if dialog is not None:
+            checks.append(_observe_training_setting_geometry(dialog, font_scale=scale))
+            capture(TRAINING_SETTING_RESOURCE_PREVIEW_SURFACES[percent])
+        finally:
             _dispose_widget(app, dialog)
     return checks
 
@@ -877,22 +805,14 @@ def _observe_training_setting_geometry(
     resource_viewport = content_scroll.viewport()
     if resource_viewport is None:
         raise RuntimeError("Training Setting scroll viewport is unavailable.")
-    resource_note_top_left = resource_preview_note.mapTo(
-        resource_viewport,
-        QPoint(0, 0),
-    )
-    resource_note_rect = QRect(
-        resource_note_top_left,
-        resource_preview_note.size(),
-    )
+    resource_note_rect = _widget_rect_in(resource_viewport, resource_preview_note)
     resource_note_visible = resource_preview_note.isVisibleTo(resource_viewport)
     resource_note_contained = resource_viewport.rect().contains(resource_note_rect)
     resource_note_text_complete = not _control_text_is_clipped(resource_preview_note)
     batch_entry = dialog.bs_entry
     if batch_entry is None:
         raise RuntimeError("Training Setting batch field is unavailable.")
-    batch_top_left = batch_entry.mapTo(resource_viewport, QPoint(0, 0))
-    batch_rect = QRect(batch_top_left, batch_entry.size())
+    batch_rect = _widget_rect_in(resource_viewport, batch_entry)
     batch_visible_with_note = bool(
         batch_entry.isVisibleTo(resource_viewport)
         and resource_viewport.rect().contains(batch_rect)
@@ -914,45 +834,30 @@ def _observe_training_setting_geometry(
             and "adjusted to 8" in resource_preview_note.text()
         ),
     }
-    if overlap_rows:
-        raise RuntimeError(
-            "Training Setting overlap at "
-            f"{round(font_scale * 100)}%: {overlap_rows[0]['label']}."
-        )
-    if clipped_rows:
-        raise RuntimeError(
-            "Training Setting clipped text at "
-            f"{round(font_scale * 100)}%: {clipped_rows[0]['label']}."
-        )
-    if outside_rows:
-        raise RuntimeError(
-            "Training Setting control outside dialog at "
-            f"{round(font_scale * 100)}%: {outside_rows[0]['label']}."
-        )
-    if failed_set_buttons:
-        raise RuntimeError(
-            "Training Setting Set-button column failed at "
-            f"{round(font_scale * 100)}%: {failed_set_buttons[0]['label']}."
-        )
-    if not footer["passed"]:
-        raise RuntimeError(
-            "Training Setting footer geometry failed at "
-            f"{round(font_scale * 100)}%: {footer}."
-        )
-    if not resource_preview["passed"]:
-        raise RuntimeError(
-            "Training Setting resource preview is not fully visible at "
-            f"{round(font_scale * 100)}%: {resource_preview}."
-        )
-    if not scrollbar["passed"]:
-        raise RuntimeError(
-            "Training Setting scrollbar clearance failed at "
-            f"{round(font_scale * 100)}%: {scrollbar}."
-        )
+    percent = round(font_scale * 100)
+    for rows_with_issue, issue in (
+        (overlap_rows, "overlap"),
+        (clipped_rows, "clipped text"),
+        (outside_rows, "control outside dialog"),
+        (failed_set_buttons, "Set-button column failed"),
+    ):
+        if rows_with_issue:
+            raise RuntimeError(
+                f"Training Setting {issue} at {percent}%: {rows_with_issue[0]['label']}."
+            )
+    for observation, issue in (
+        (footer, "footer geometry failed"),
+        (resource_preview, "resource preview is not fully visible"),
+        (scrollbar, "scrollbar clearance failed"),
+    ):
+        if not observation["passed"]:
+            raise RuntimeError(
+                f"Training Setting {issue} at {percent}%: {observation}."
+            )
 
     return {
         "font_scale": float(font_scale),
-        "font_scale_percent": round(font_scale * 100),
+        "font_scale_percent": percent,
         "base_font_point_size": float(
             dialog.property("capture_base_font_point_size")
             or dialog.font().pointSizeF()
@@ -970,11 +875,7 @@ def _observe_training_setting_geometry(
         "resource_preview": resource_preview,
         "early_stopping": early_stop,
         "rows": rows,
-        "passed": bool(rows)
-        and all(bool(row["passed"]) for row in rows)
-        and bool(footer["passed"])
-        and bool(scrollbar["passed"])
-        and bool(resource_preview["passed"]),
+        "passed": bool(rows) and all(row["passed"] for row in rows),
     }
 
 
@@ -1109,18 +1010,6 @@ def _capture_extended_review_surfaces(
             output_dir=output_dir,
             compare_child_references=False,
         )
-
-
-def _saliency_setting_dialog(
-    selected_methods: tuple[str, ...],
-) -> SaliencySettingDialog:
-    dialog = SaliencySettingDialog(None, saliency_params=None)
-    unknown = set(selected_methods).difference(dialog.method_checks)
-    if unknown:
-        raise RuntimeError(f"Unknown saliency methods for capture: {sorted(unknown)}")
-    for method, checkbox in dialog.method_checks.items():
-        checkbox.setChecked(method in selected_methods)
-    return dialog
 
 
 def _expand_data_splitting_capture(

@@ -562,7 +562,9 @@ def test_matplotlib_window_capture_falls_back_to_visible_qt_canvas(
     assert capture_code == 0
     assert canvas.isVisible()
     with Image.open(screenshot) as image:
-        red, green, blue = image.getpixel((120, 120))
+        pixel = image.getpixel((120, 120))
+        assert isinstance(pixel, tuple) and len(pixel) == 3
+        red, green, blue = pixel
         assert red > green > blue
 
 
@@ -625,7 +627,9 @@ def test_matplotlib_window_capture_preserves_scroll_area_canvas(
         return
     with Image.open(screenshot) as image:
         assert image.getpixel((geometry["x"] + 10, geometry["y"] + 10)) == (180, 70, 45)
-        red, green, blue = image.getpixel((300, 120))
+        pixel = image.getpixel((300, 120))
+        assert isinstance(pixel, tuple) and len(pixel) == 3
+        red, green, blue = pixel
         assert green > blue > red
 
 
@@ -1443,17 +1447,6 @@ def test_validate_visualization_payload_requires_3d_blocked_reason(tmp_path):
     assert "3D Plot" in reason
 
 
-def test_validate_visualization_payload_requires_3d_terminal_state(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["blocked_renders"][0]["terminal_settled"] = False
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "3D Plot" in reason
-    assert "terminal" in reason
-
-
 def test_validate_visualization_payload_accepts_xcb_interactive_3d_render(
     tmp_path,
 ) -> None:
@@ -1548,11 +1541,12 @@ def test_interactive_capture_grabs_framebuffer_before_tab_transition(
         lambda *_args, **_kwargs: {"ok": True},
     )
 
-    result = capture_script._capture_interactive_tab(
+    result = capture_script._capture_3d_tab(
         cast(Any, object()),
         window,
         tmp_path,
         capture_script.THREE_D_TAB_SPECS[0],
+        blocked=False,
     )
 
     assert calls == ["framebuffer", "transitions"]
@@ -1762,77 +1756,59 @@ def test_orientation_capture_ready_layout_does_not_accept_invalid_overlay(
     assert "geometry is invalid" in evidence["after_tab_return"]["reason"]
 
 
-def test_validate_visualization_payload_rejects_plotter_only_xcb_evidence(
-    tmp_path,
-) -> None:
-    payload = _interactive_payload_with_screenshots(tmp_path)
-    render = payload["interactive_renders"][0]
-    render["render_evidence"] = {
-        "ok": False,
-        "render_window_rendered": False,
-        "actor_count": 0,
-        "last_render_seconds": 0.0,
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "3D Plot" in reason
-    assert "render" in reason.lower()
-
-
-def test_validate_visualization_payload_rejects_unpainted_xcb_frame(
-    tmp_path,
-) -> None:
-    payload = _interactive_payload_with_screenshots(tmp_path)
-    payload["interactive_renders"][0]["screenshot_region"] = {
-        "ok": False,
-        "reason": "3D plot region contains unpainted capture pixels",
-        "sentinel_fraction": 0.54,
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "3D Plot" in reason
-    assert "unpainted" in reason
-
-
-def test_validate_visualization_payload_rejects_control_overlap(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["ui_state"]["control_layout"] = {
-        "ok": False,
-        "hidden_or_empty": [],
-        "overlaps": ["plan/run"],
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Visualization controls" in reason
-    assert "plan/run" in reason
-
-
-def test_validate_visualization_payload_rejects_distant_control_label_pair(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["ui_state"]["control_layout"] = {
-        "ok": False,
-        "hidden_or_empty": [],
-        "overlaps": [],
-        "distant_pairs": ["plan"],
-        "pair_gaps": {
-            "plan": {
-                "horizontal_gap": 320,
-                "row_delta": 0,
+@pytest.mark.parametrize(
+    ("field", "damage", "expected"),
+    [
+        (
+            "render_evidence",
+            {
+                "ok": False,
+                "render_window_rendered": False,
+                "actor_count": 0,
+                "last_render_seconds": 0.0,
             },
-        },
-    }
-
+            "render",
+        ),
+        (
+            "screenshot_region",
+            {
+                "ok": False,
+                "reason": "3D plot region contains unpainted capture pixels",
+                "sentinel_fraction": 0.54,
+            },
+            "unpainted",
+        ),
+    ],
+)
+def test_rejects_incomplete_xcb_frame(tmp_path, field, damage, expected):
+    payload = _interactive_payload_with_screenshots(tmp_path)
+    payload["interactive_renders"][0][field] = damage
     ok, reason = validate_visualization_render_payload(payload)
+    assert ok is False
+    assert "3D Plot" in reason
+    assert expected in reason.lower()
 
+
+@pytest.mark.parametrize(
+    ("damage", "expected"),
+    [
+        ({"overlaps": ["plan/run"]}, "plan/run"),
+        (
+            {
+                "distant_pairs": ["plan"],
+                "pair_gaps": {"plan": {"horizontal_gap": 320, "row_delta": 0}},
+            },
+            "plan",
+        ),
+    ],
+)
+def test_rejects_invalid_control_layout(tmp_path, damage, expected):
+    payload = _payload_with_screenshots(tmp_path)
+    payload["ui_state"]["control_layout"].update(ok=False, **damage)
+    ok, reason = validate_visualization_render_payload(payload)
     assert ok is False
     assert "Visualization controls" in reason
-    assert "plan" in reason
+    assert expected in reason
 
 
 def test_control_label_pair_gaps_flags_split_grid_distance():
@@ -1868,33 +1844,29 @@ def test_validate_visualization_payload_rejects_uncaught_qt_exception(tmp_path):
     assert "missing token" in reason
 
 
-def test_validate_visualization_payload_rejects_clipped_3d_message(tmp_path):
+@pytest.mark.parametrize(
+    ("field", "damage", "expected"),
+    [
+        ("terminal_settled", False, "terminal"),
+        (
+            "message_evidence",
+            {"ok": False, "clipped_by_hint": True},
+            "3D Plot blocked reason",
+        ),
+        (
+            "screenshot_region",
+            {"ok": False, "reason": "message region has no visible foreground"},
+            "visible foreground",
+        ),
+    ],
+)
+def test_rejects_incomplete_blocked_3d_message(tmp_path, field, damage, expected):
     payload = _payload_with_screenshots(tmp_path)
-    payload["blocked_renders"][0]["message_evidence"] = {
-        "ok": False,
-        "clipped_by_hint": True,
-    }
-
+    payload["blocked_renders"][0][field] = damage
     ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "3D Plot blocked reason" in reason
-
-
-def test_validate_visualization_payload_rejects_unpainted_3d_message_region(
-    tmp_path,
-):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["blocked_renders"][0]["screenshot_region"] = {
-        "ok": False,
-        "reason": "message region has no visible foreground",
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
     assert ok is False
     assert "3D Plot" in reason
-    assert "visible foreground" in reason
+    assert expected in reason
 
 
 def test_validate_visualization_payload_rejects_missing_screenshot_file(tmp_path):

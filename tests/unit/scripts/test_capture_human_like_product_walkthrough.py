@@ -936,8 +936,6 @@ def test_walkthrough_capture_records_actual_navigation_and_scripted_confirmation
             app,
             manager,
             controller,
-            manager.chat_dock,
-            manager.chat_panel,
             record_phase,
             lambda _target, _key: "card.png",
         )
@@ -3125,45 +3123,35 @@ def test_resource_smoke_accepts_idle_qt_and_explicit_cuda_runtime_threads() -> N
     assert summary["extra_live_python_thread_native_ids"] == [21]
 
 
-def test_resource_smoke_accepts_bounded_idle_qt_pool_after_concurrency_drop() -> None:
-    idle_records = [
-        {
-            "native_id": native_id,
-            "name": "Thread (pooled)",
-            "wait_channel": "futex_wait_queue",
-        }
-        for native_id in range(21, 27)
-    ]
-    summary = build_resource_smoke_summary(
-        [
-            _resource_sample(
-                "start",
-                os_ids=[10],
-                platform_name="linux",
-                os_thread_records=[
-                    {"native_id": 10, "name": "python", "wait_channel": "0"}
-                ],
-                qt_max_threads=2,
-                cuda_runtime_initialized=False,
-            ),
-            _resource_sample(
-                "after_close",
-                os_ids=[10, 21, 22, 23, 24, 25, 26],
-                platform_name="linux",
-                os_thread_records=[
-                    {"native_id": 10, "name": "python", "wait_channel": "0"},
-                    *idle_records,
-                ],
-                qt_max_threads=2,
-                cuda_runtime_initialized=False,
-                max_rss_kb=120,
-                current_rss_kb=120,
-            ),
-        ]
+@pytest.mark.parametrize(
+    ("initial", "settled", "wait"),
+    [
+        ({"os_ids": [10, 11]}, True, False),
+        ({"qt_active_threads": 1}, False, False),
+        ({"live_ids": [10, 21]}, False, False),
+        ({"current_rss_kb": 1_300_100}, False, False),
+        ({}, True, True),
+        ({}, False, True),
+    ],
+)
+def test_windows_after_close_waits_only_for_native_exit(initial, settled, wait):
+    start = _resource_sample("start", platform_name="win32")
+    pending = _resource_sample(
+        "after_close", platform_name="win32", **{"os_ids": [10, 21], **initial}
     )
-
-    assert summary["passed"] is True
-    assert summary["persistent_runtime_os_thread_ids"] == [21, 22, 23, 24, 25, 26]
+    final = (
+        _resource_sample("after_close", platform_name="win32") if settled else pending
+    )
+    with (
+        patch.object(
+            walkthrough_module, "resource_snapshot", side_effect=[pending, final]
+        ),
+        patch.object(walkthrough_module, "time") as clock,
+    ):
+        clock.monotonic.side_effect = [0, 0, 40]
+        sample = walkthrough_module._after_close_sample([start])
+    assert clock.sleep.called is wait
+    assert build_resource_smoke_summary([start, sample])["passed"] is settled
 
 
 def _linux_dormant_qt_resource_notes(
@@ -3206,7 +3194,11 @@ def _linux_dormant_qt_resource_notes(
 
 @pytest.mark.parametrize(
     ("thread_name", "wait_channel"),
-    [("Thread (pooled)", "futex_do_wait"), ("python3.11", "futex_wait_queue")],
+    [
+        ("Thread (pooled)", "futex_do_wait"),
+        ("Thread (pooled)", "futex_wait_queue"),
+        ("python3.11", "futex_wait_queue"),
+    ],
 )
 def test_resource_smoke_accepts_ci_observed_linux_dormant_qt_pool(
     thread_name, wait_channel

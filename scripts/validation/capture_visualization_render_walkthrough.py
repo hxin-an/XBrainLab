@@ -56,16 +56,15 @@ from scripts.validation.capture_artifacts import (
 )
 from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.chatpanel_training_fixture import write_training_ready_raw_fif
-from scripts.validation.run_native_platform_product_smoke import (
-    shutdown_snapshot_is_clean,
-)
 from scripts.validation.training_evidence_fixture import (
     prepare_training_dataset_ready_state,
 )
 from scripts.validation.ui_navigation import (
     observe_window_close,
     open_workflow_panel,
-    set_baseline_window_geometry,
+    set_window_geometry,
+    settle_window_geometry_for_capture,
+    shutdown_evidence_is_clean,
 )
 from XBrainLab.backend.application import (
     ApplyMontageCommand,
@@ -368,10 +367,10 @@ def run_visualization_render_walkthrough(
             )
 
         window = MainWindow(study)
-        set_baseline_window_geometry(window)
+        set_window_geometry(window)
         _schedule_message_box_dismissal(payload)
         window.show()
-        _process_events(app, 300)
+        settle_window_geometry_for_capture(app, window)
         panel = cast(
             Any,
             open_workflow_panel(window, 4, timeout_ms=int(timeout_seconds * 1_000)),
@@ -414,15 +413,12 @@ def run_visualization_render_walkthrough(
         if payload["renders"]:
             payload["screenshots"]["ready"] = payload["renders"][0]["screenshot"]
         if all(render.get("ok") for render in payload["renders"]):
+            blocked = three_d_runtime["expected_outcome"] == "blocked"
+            group = "blocked_renders" if blocked else "interactive_renders"
             for spec in THREE_D_TAB_SPECS:
-                if three_d_runtime["expected_outcome"] == "blocked":
-                    payload["blocked_renders"].append(
-                        _capture_blocked_tab(app, window, output_dir, spec),
-                    )
-                else:
-                    payload["interactive_renders"].append(
-                        _capture_interactive_tab(app, window, output_dir, spec),
-                    )
+                payload[group].append(
+                    _capture_3d_tab(app, window, output_dir, spec, blocked=blocked)
+                )
 
         payload["final_state"] = service.get_state().to_dict()
         payload["shutdown"] = _close_window_for_capture(app, window)
@@ -568,23 +564,19 @@ def _capture_render_tab(
         screenshot_path,
         canvas_geometry=evidence["canvas_geometry"],
     )
-    screenshot_path, screenshot_sha256 = _content_addressed_screenshot_path(
-        screenshot_path, capture_code
-    )
-    screenshot_region = _screenshot_region_evidence(
+    screenshot = _screenshot_record(
         screenshot_path,
+        capture_code,
         evidence["canvas_geometry"],
-        window_size=evidence["window_size"],
+        evidence["window_size"],
     )
     render = {
         **evidence,
         "tab": tab_name,
         "transform_controls": _transform_control_evidence(panel),
-        "screenshot": _artifact_path(screenshot_path),
-        "screenshot_sha256": screenshot_sha256,
+        **screenshot,
         "render_settled": render_settled,
         "colorbar_margin_ok": _colorbar_margin_ok(tab_name, evidence["artist_layout"]),
-        "screenshot_region": screenshot_region,
         "explanation_context": explanation_context,
     }
     failure = _render_failure_reason(spec, render)
@@ -832,112 +824,45 @@ def _safe_call(target: Any, method_name: str, *, default: Any) -> Any:
         return default
 
 
-def _capture_blocked_tab(
+def _capture_3d_tab(
     app: QApplication,
     window: Any,
     output_dir: Path,
     spec: dict[str, str],
+    *,
+    blocked: bool,
 ) -> dict[str, Any]:
     panel = window.visualization_panel
     tab_name = spec["tab"]
     tab_index = _find_tab_index(panel, tab_name)
     if tab_index < 0:
+        missing = (
+            {"blocked_reason": ""}
+            if blocked
+            else {"outcome": "missing", "terminal_settled": False}
+        )
         return {
             "tab": tab_name,
             "screenshot": "",
             "ok": False,
             "failure_reason": f"Tab not found: {tab_name}",
-            "blocked_reason": "",
             "plotter_created": False,
+            **missing,
         }
     panel.tabs.setCurrentIndex(tab_index)
     _process_events(app, 50)
     widget = panel.tabs.currentWidget()
     expected_reason = spec["expected_reason"]
-    terminal_settled = _wait_for_3d_capture_terminal_state(
-        app,
-        widget,
-        expected_outcome="blocked",
-        expected_reason=expected_reason,
-    )
-    blocked_reason = _visible_label_text(widget, expected_reason)
-    message_evidence = _blocked_message_evidence(widget, expected_reason)
-    message_geometry = _visible_label_geometry(widget, window, expected_reason)
-    plotter_created = bool(getattr(widget, "plotter_widget", None))
-    screenshot_path = output_dir / spec["screenshot"]
-    capture_code = _capture_fully_rendered_window(
-        window,
-        screenshot_path,
-        capture_method="qt_widget_grab",
-    )
-    screenshot_path, screenshot_sha256 = _content_addressed_screenshot_path(
-        screenshot_path, capture_code
-    )
-    window_size = {"width": int(window.width()), "height": int(window.height())}
-    screenshot_region = _screenshot_region_evidence(
-        screenshot_path,
-        message_geometry,
-        window_size=window_size,
-        allow_sparse_foreground=True,
-    )
-    ok = (
-        capture_code == 0
-        and terminal_settled["settled"]
-        and terminal_settled["outcome"] == "blocked"
-        and expected_reason in blocked_reason
-        and not plotter_created
-        and message_evidence["ok"]
-        and message_geometry["ok"]
-        and screenshot_region["ok"]
-    )
-    return {
-        "tab": tab_name,
-        "screenshot": _artifact_path(screenshot_path),
-        "screenshot_sha256": screenshot_sha256,
-        "ok": ok,
-        "failure_reason": ""
-        if ok
-        else (f"{tab_name} did not settle on an unclipped expected blocked reason."),
-        "terminal_settled": terminal_settled["settled"],
-        "outcome": terminal_settled["outcome"],
-        "blocked_reason": blocked_reason,
-        "message_evidence": message_evidence,
-        "message_geometry": message_geometry,
-        "window_size": window_size,
-        "screenshot_region": screenshot_region,
-        "plotter_created": plotter_created,
-    }
-
-
-def _capture_interactive_tab(
-    app: QApplication,
-    window: Any,
-    output_dir: Path,
-    spec: dict[str, str],
-) -> dict[str, Any]:
-    panel = window.visualization_panel
-    tab_name = spec["tab"]
-    tab_index = _find_tab_index(panel, tab_name)
-    if tab_index < 0:
-        return {
-            "tab": tab_name,
-            "screenshot": "",
-            "ok": False,
-            "failure_reason": f"Tab not found: {tab_name}",
-            "outcome": "missing",
-            "terminal_settled": False,
-            "plotter_created": False,
-        }
-    panel.tabs.setCurrentIndex(tab_index)
-    _process_events(app, 50)
-    widget = panel.tabs.currentWidget()
     terminal = _wait_for_3d_capture_terminal_state(
         app,
         widget,
-        window=window,
-        expected_outcome="rendered",
-        expected_reason=spec["expected_reason"],
+        window=None if blocked else window,
+        expected_outcome="blocked" if blocked else "rendered",
+        expected_reason=expected_reason,
     )
+    if blocked:
+        return _capture_blocked_message(window, output_dir, spec, widget, terminal)
+
     plotter = getattr(widget, "plotter_widget", None)
     if terminal["settled"] and plotter is not None:
         render = getattr(plotter, "render", None)
@@ -976,15 +901,13 @@ def _capture_interactive_tab(
             screenshot_path,
             capture_method=capture_method,
         )
-    screenshot_path, screenshot_sha256 = _content_addressed_screenshot_path(
-        screenshot_path, capture_code
-    )
-    window_size = {"width": int(window.width()), "height": int(window.height())}
-    screenshot_region = _screenshot_region_evidence(
+    screenshot = _screenshot_record(
         screenshot_path,
+        capture_code,
         plotter_geometry,
-        window_size=window_size,
+        {"width": int(window.width()), "height": int(window.height())},
     )
+    screenshot_region = screenshot["screenshot_region"]
     orientation_bindings = _capture_orientation_bindings(
         app, panel, widget, window, tab_index=tab_index
     )
@@ -1005,8 +928,7 @@ def _capture_interactive_tab(
         )
     return {
         "tab": tab_name,
-        "screenshot": _artifact_path(screenshot_path),
-        "screenshot_sha256": screenshot_sha256,
+        **screenshot,
         "ok": ok,
         "failure_reason": failure_reason,
         "outcome": terminal["outcome"],
@@ -1014,11 +936,61 @@ def _capture_interactive_tab(
         "plotter_created": bool(render_evidence.get("plotter_created")),
         "plotter_visible": bool(render_evidence.get("plotter_visible")),
         "plotter_geometry": plotter_geometry,
-        "window_size": window_size,
         "render_evidence": render_evidence,
         "orientation_bindings": orientation_bindings,
-        "screenshot_region": screenshot_region,
         "capture_method": capture_method,
+    }
+
+
+def _capture_blocked_message(
+    window: Any,
+    output_dir: Path,
+    spec: dict[str, str],
+    widget: Any,
+    terminal: dict[str, Any],
+) -> dict[str, Any]:
+    tab_name = spec["tab"]
+    expected_reason = spec["expected_reason"]
+    blocked_reason = _visible_label_text(widget, expected_reason)
+    message_evidence = _blocked_message_evidence(widget, expected_reason)
+    message_geometry = _visible_label_geometry(widget, window, expected_reason)
+    plotter_created = bool(getattr(widget, "plotter_widget", None))
+    screenshot_path = output_dir / spec["screenshot"]
+    capture_code = _capture_fully_rendered_window(
+        window,
+        screenshot_path,
+        capture_method="qt_widget_grab",
+    )
+    screenshot = _screenshot_record(
+        screenshot_path,
+        capture_code,
+        message_geometry,
+        {"width": int(window.width()), "height": int(window.height())},
+        allow_sparse_foreground=True,
+    )
+    ok = (
+        capture_code == 0
+        and terminal["settled"]
+        and terminal["outcome"] == "blocked"
+        and expected_reason in blocked_reason
+        and not plotter_created
+        and message_evidence["ok"]
+        and message_geometry["ok"]
+        and screenshot["screenshot_region"]["ok"]
+    )
+    return {
+        "tab": tab_name,
+        **screenshot,
+        "ok": ok,
+        "failure_reason": ""
+        if ok
+        else (f"{tab_name} did not settle on an unclipped expected blocked reason."),
+        "terminal_settled": terminal["settled"],
+        "outcome": terminal["outcome"],
+        "blocked_reason": blocked_reason,
+        "message_evidence": message_evidence,
+        "message_geometry": message_geometry,
+        "plotter_created": plotter_created,
     }
 
 
@@ -1552,13 +1524,7 @@ def validate_visualization_render_payload(
         first = str(payload["uncaught_exceptions"][0]).splitlines()[-1]
         return False, f"Uncaught Qt/runtime exception during capture: {first}"
 
-    shutdown = payload.get("shutdown") or {}
-    if (
-        shutdown.get("ok") is not True
-        or shutdown.get("timed_out") is not False
-        or shutdown.get("window_visible") is not False
-        or not shutdown_snapshot_is_clean(shutdown.get("snapshot"))
-    ):
+    if not shutdown_evidence_is_clean(payload.get("shutdown")):
         return False, "MainWindow did not publish a clean terminal shutdown."
 
     training = payload.get("training") or {}
@@ -2222,6 +2188,29 @@ def _content_addressed_screenshot_path(
     destination = path.with_name(f"{path.stem}-{digest[:12]}{path.suffix}")
     path.replace(destination)
     return destination, digest
+
+
+def _screenshot_record(
+    path: Path,
+    capture_code: int,
+    geometry: dict[str, Any],
+    window_size: dict[str, int],
+    *,
+    allow_sparse_foreground: bool = False,
+) -> dict[str, Any]:
+    """Bind each saved tab to its measured region before any resize or tab switch."""
+    path, digest = _content_addressed_screenshot_path(path, capture_code)
+    return {
+        "screenshot": _artifact_path(path),
+        "screenshot_sha256": digest,
+        "window_size": window_size,
+        "screenshot_region": _screenshot_region_evidence(
+            path,
+            geometry,
+            window_size=window_size,
+            allow_sparse_foreground=allow_sparse_foreground,
+        ),
+    }
 
 
 def _remove_previous_visualization_screenshots(output_dir: Path) -> None:

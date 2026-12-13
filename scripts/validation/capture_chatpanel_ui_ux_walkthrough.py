@@ -1883,6 +1883,32 @@ def _teardown_checks(observation: dict[str, Any]) -> dict[str, bool]:
     }
 
 
+def _admit_turn(manager: Any, turn_id: int, label: str) -> AssistantTurnCorrelation:
+    state = manager._assistant_turn_state
+    submission = state.begin_submission()
+    correlation = AssistantTurnCorrelation(
+        generation=submission.generation, turn_id=turn_id
+    )
+    if state.complete_admission(submission, correlation) is False:
+        raise RuntimeError(f"Could not admit the {label} capture turn.")
+    return correlation
+
+
+def _publish_activity(
+    manager: Any, turn: AssistantTurnCorrelation, phase: AssistantTurnActivityPhase
+) -> None:
+    manager.on_assistant_activity_changed(
+        AssistantTurnActivity(
+            phase,
+            command_name="scan_source"
+            if phase is AssistantTurnActivityPhase.RUNNING_COMMAND
+            else "",
+            turn_id=turn.turn_id,
+            generation=turn.generation,
+        )
+    )
+
+
 def _capture_main_window_dock_walkthrough(
     app: QApplication,
     output_dir: Path,
@@ -1949,19 +1975,13 @@ def _capture_main_window_dock_walkthrough(
                 "compact_navigation_visible": (
                     window.compact_nav_combo.isVisibleTo(window)
                 ),
-                "compact_navigation_geometry": [
-                    window.compact_nav_combo.x(),
-                    window.compact_nav_combo.y(),
-                    window.compact_nav_combo.width(),
-                    window.compact_nav_combo.height(),
-                ],
+                "compact_navigation_geometry": list(
+                    window.compact_nav_combo.geometry().getRect()
+                ),
                 "flexible_space_hidden": window.top_bar_spacer.isHidden(),
-                "flexible_space_geometry": [
-                    window.top_bar_spacer.x(),
-                    window.top_bar_spacer.y(),
-                    window.top_bar_spacer.width(),
-                    window.top_bar_spacer.height(),
-                ],
+                "flexible_space_geometry": list(
+                    window.top_bar_spacer.geometry().getRect()
+                ),
                 "visible_navigation_buttons": sum(
                     button.isVisibleTo(window) for button in window.nav_btns
                 ),
@@ -2003,19 +2023,29 @@ def _capture_main_window_dock_walkthrough(
         and all(not hasattr(record, "actions") for record in restored_records)
     )
 
-    live_submission = manager._assistant_turn_state.begin_submission()
-    live_correlation = AssistantTurnCorrelation(
-        generation=live_submission.generation,
-        turn_id=700,
-    )
-    if (
-        manager._assistant_turn_state.complete_admission(
-            live_submission,
-            live_correlation,
+    def record(state: str) -> dict[str, Any]:
+        name = f"main_window_dock_420_{state}"
+        return _main_window_screen_record(
+            app,
+            output_dir,
+            window,
+            dock,
+            panel,
+            name=name,
+            filename=name.replace("_", "-") + ".png",
         )
-        is False
-    ):
-        raise RuntimeError("Could not admit the live response capture turn.")
+
+    def button_state() -> dict[str, Any]:
+        _settle_layout(app, window)
+        return {
+            "button_text": panel.send_btn.text(),
+            "button_enabled": panel.send_btn.isEnabled(),
+            "cancelability": panel.turn_activity_widget.property(
+                "assistantCancelability"
+            ),
+        }
+
+    live_correlation = _admit_turn(manager, 700, "live response")
     manager._handle_response_presentation(
         AssistantResponsePresentation(
             correlation=live_correlation,
@@ -2027,15 +2057,7 @@ def _capture_main_window_dock_walkthrough(
     bubbles = _layout_bubbles(panel)
     if not bubbles:
         raise RuntimeError("Plain assistant response did not render in the real dock.")
-    response_screen = _main_window_screen_record(
-        app,
-        output_dir,
-        window,
-        dock,
-        panel,
-        name="main_window_dock_420_response_visible",
-        filename=RESPONSE_SCREEN,
-    )
+    response_screen = record("response_visible")
     before_index = window.stack.currentIndex()
     before_widget = window.stack.currentWidget()
     before_widget_type = (
@@ -2052,142 +2074,42 @@ def _capture_main_window_dock_walkthrough(
     manager._on_assistant_turn_finished(
         AssistantTurnTerminal(correlation=live_correlation, outcome="completed")
     )
-    screens = [
-        response_screen,
-        _main_window_screen_record(
-            app,
-            output_dir,
-            window,
-            dock,
-            panel,
-            name="main_window_dock_420_navigation",
-            filename="main-window-dock-420-navigation.png",
-        ),
-    ]
-
-    stopping_turn_id = 701
-    stopping_submission = manager._assistant_turn_state.begin_submission()
-    stopping_correlation = AssistantTurnCorrelation(
-        generation=stopping_submission.generation,
-        turn_id=stopping_turn_id,
-    )
-    if (
-        manager._assistant_turn_state.complete_admission(
-            stopping_submission,
-            stopping_correlation,
-        )
-        is False
-    ):
-        raise RuntimeError("Could not admit the stopping capture turn.")
-    manager.on_assistant_activity_changed(
-        AssistantTurnActivity(
-            AssistantTurnActivityPhase.THINKING,
-            turn_id=stopping_turn_id,
-            generation=stopping_correlation.generation,
-        )
-    )
-    _settle_layout(app, window)
-    cancellable_state = {
-        "button_text": panel.send_btn.text(),
-        "button_enabled": panel.send_btn.isEnabled(),
-        "cancelability": panel.turn_activity_widget.property("assistantCancelability"),
-    }
+    screens = [response_screen, record("navigation")]
+    stopping = _admit_turn(manager, 701, "stopping")
+    _publish_activity(manager, stopping, AssistantTurnActivityPhase.THINKING)
+    cancellable_state = button_state()
     stop_clicks: list[bool] = []
     panel.stop_generation.connect(lambda: stop_clicks.append(True))
     cast(Any, QTest.mouseClick)(panel.send_btn, Qt.MouseButton.LeftButton)
-    manager.on_assistant_activity_changed(
-        AssistantTurnActivity(
-            AssistantTurnActivityPhase.STOPPING,
-            turn_id=stopping_turn_id,
-            generation=stopping_correlation.generation,
-        )
-    )
-    _settle_layout(app, window)
-    stopping_state = {
-        "button_text": panel.send_btn.text(),
-        "button_enabled": panel.send_btn.isEnabled(),
-        "cancelability": panel.turn_activity_widget.property("assistantCancelability"),
-        "real_stop_click_emitted": stop_clicks == [True],
-    }
-    screens.append(
-        _main_window_screen_record(
-            app,
-            output_dir,
-            window,
-            dock,
-            panel,
-            name="main_window_dock_420_stopping",
-            filename="main-window-dock-420-stopping.png",
-        )
-    )
+    _publish_activity(manager, stopping, AssistantTurnActivityPhase.STOPPING)
+    stopping_state = button_state()
+    stopping_state["real_stop_click_emitted"] = stop_clicks == [True]
+    screens.append(record("stopping"))
 
     late_event_states: list[tuple[str, bool]] = []
     for phase in (
         AssistantTurnActivityPhase.THINKING,
         AssistantTurnActivityPhase.RUNNING_COMMAND,
     ):
-        manager.on_assistant_activity_changed(
-            AssistantTurnActivity(
-                phase,
-                command_name=(
-                    "scan_source"
-                    if phase is AssistantTurnActivityPhase.RUNNING_COMMAND
-                    else ""
-                ),
-                turn_id=stopping_turn_id,
-                generation=stopping_correlation.generation,
-            )
-        )
+        _publish_activity(manager, stopping, phase)
         late_event_states.append((panel.send_btn.text(), panel.send_btn.isEnabled()))
     stopping_state["late_activity_latched"] = all(
         text == "Stopping" and not enabled for text, enabled in late_event_states
     )
     manager._on_assistant_turn_finished(
         AssistantTurnTerminal(
-            correlation=stopping_correlation,
+            correlation=stopping,
             outcome="cancelled",
         )
     )
-    command_submission = manager._assistant_turn_state.begin_submission()
-    command_correlation = AssistantTurnCorrelation(
-        generation=command_submission.generation,
-        turn_id=702,
-    )
-    if (
-        manager._assistant_turn_state.complete_admission(
-            command_submission,
-            command_correlation,
-        )
-        is False
-    ):
-        raise RuntimeError("Could not admit the command capture turn.")
-    manager.on_assistant_activity_changed(
-        AssistantTurnActivity(
-            AssistantTurnActivityPhase.RUNNING_COMMAND,
-            command_name="scan_source",
-            turn_id=command_correlation.turn_id,
-            generation=command_correlation.generation,
-        )
-    )
-    _settle_layout(app, window)
+    command = _admit_turn(manager, 702, "command")
+    _publish_activity(manager, command, AssistantTurnActivityPhase.RUNNING_COMMAND)
     command_state = {
-        "button_text": panel.send_btn.text(),
-        "button_enabled": panel.send_btn.isEnabled(),
-        "cancelability": panel.turn_activity_widget.property("assistantCancelability"),
+        **button_state(),
         "primary_status": panel.turn_activity_title.text(),
         "step": panel.turn_activity_step.text(),
     }
-    screens.append(
-        _main_window_screen_record(
-            app,
-            output_dir,
-            window,
-            dock,
-            panel,
-            name="main_window_dock_420_command_running",
-            filename="main-window-dock-420-command-running.png",
-        )
-    )
+    screens.append(record("command_running"))
 
     _set_dock_panel_width(
         app,
@@ -2290,18 +2212,21 @@ def _capture_assistant_settings(
         dialog.check_local_model_status()
         _settle_layout(app, dialog)
     lifecycle.publish_not_installed_inspection()
-    _settle_layout(app, dialog)
+
+    screens: list[dict[str, Any]] = []
+    exact_fields = (dialog.temperature_spin, dialog.top_p_spin, dialog.max_tokens_spin)
 
     def record(
-        filename: str,
-        *,
         state: str,
         expected_status: str,
         expected_action: str,
+        *,
         advanced: bool = False,
         save_enabled: bool = False,
         expected_primary_action: str = "Save Changes",
-    ) -> dict[str, Any]:
+    ) -> None:
+        filename = f"assistant-settings-{state}.png"
+        _settle_layout(app, dialog)
         body_viewport = dialog.settings_body_scroll.viewport()
         if body_viewport is None:
             raise RuntimeError("Assistant Settings scroll viewport is unavailable.")
@@ -2329,16 +2254,10 @@ def _capture_assistant_settings(
             )
             <= dialog.local_status_label.contentsRect().width() + 2
         )
-        fields_inside_viewport = True
-        if advanced:
-            fields_inside_viewport = all(
-                human_evidence._widget_inside(body_viewport, field)
-                for field in (
-                    dialog.temperature_spin,
-                    dialog.top_p_spin,
-                    dialog.max_tokens_spin,
-                )
-            )
+        fields_inside_viewport = not advanced or all(
+            human_evidence._widget_inside(body_viewport, field)
+            for field in exact_fields
+        )
         checks = {
             "dialog_title_complete": dialog.windowTitle() == "Assistant Settings",
             "heading_complete": dialog.heading_label.text() == "Assistant Settings",
@@ -2411,11 +2330,7 @@ def _capture_assistant_settings(
                 not advanced
                 or all(
                     field.buttonSymbols() is QAbstractSpinBox.ButtonSymbols.NoButtons
-                    for field in (
-                        dialog.temperature_spin,
-                        dialog.top_p_spin,
-                        dialog.max_tokens_spin,
-                    )
+                    for field in exact_fields
                 )
             ),
         }
@@ -2437,52 +2352,27 @@ def _capture_assistant_settings(
             text_content_regions=("heading",) if not advanced else (),
         )
         checks["render_content_ready"] = capture["render_content"]["passed"]
-        return {
-            "file": filename,
-            "state": state,
-            "logical_size": [dialog.width(), dialog.height()],
-            "checks": checks,
-            "failures": [name for name, passed in checks.items() if not passed],
-            **capture,
-        }
+        screens.append(
+            {
+                "file": filename,
+                "state": state,
+                "logical_size": [dialog.width(), dialog.height()],
+                "checks": checks,
+                "failures": [name for name, passed in checks.items() if not passed],
+                **capture,
+            }
+        )
 
-    not_installed = record(
-        ASSISTANT_SETTINGS_SCREEN_FILES[0],
-        state="not-installed",
-        expected_status="Not installed",
-        expected_action="Install Model",
-    )
+    record("not-installed", "Not installed", "Install Model")
     dialog.local_action_btn.click()
-    lifecycle.progress.emit(
-        42,
-        "Downloaded 2.13 GB of about 5.08 GB.",
-    )
-    _settle_layout(app, dialog)
-    installing = record(
-        ASSISTANT_SETTINGS_SCREEN_FILES[1],
-        state="installing",
-        expected_status="Downloaded 2.13 GB of about 5.08 GB.",
-        expected_action="Cancel",
-    )
+    lifecycle.progress.emit(42, "Downloaded 2.13 GB of about 5.08 GB.")
+    record("installing", "Downloaded 2.13 GB of about 5.08 GB.", "Cancel")
     with patch("XBrainLab.ui.dialogs.model_settings_dialog.show_alert"):
         lifecycle.publish_download_failure()
-    _settle_layout(app, dialog)
-    failed = record(
-        ASSISTANT_SETTINGS_SCREEN_FILES[2],
-        state="failed",
-        expected_status="Install failed",
-        expected_action="Retry",
-    )
+    record("failed", "Install failed", "Retry")
     dialog.check_local_model_status()
     lifecycle.publish_ready_inspection()
-    _settle_layout(app, dialog)
-    ready = record(
-        ASSISTANT_SETTINGS_SCREEN_FILES[3],
-        state="ready",
-        expected_status="Ready",
-        expected_action="Delete",
-        save_enabled=True,
-    )
+    record("ready", "Ready", "Delete", save_enabled=True)
     runtime.publish(
         AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.LOADING,
@@ -2491,14 +2381,7 @@ def _capture_assistant_settings(
             requested_model_id=config.model_name,
         )
     )
-    _settle_layout(app, dialog)
-    runtime_loading = record(
-        ASSISTANT_SETTINGS_SCREEN_FILES[4],
-        state="runtime-loading",
-        expected_status="Ready",
-        expected_action="Loading…",
-        save_enabled=True,
-    )
+    record("runtime-loading", "Ready", "Loading…", save_enabled=True)
     runtime.publish(
         AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.READY,
@@ -2513,36 +2396,17 @@ def _capture_assistant_settings(
     vertical_scroll = dialog.settings_body_scroll.verticalScrollBar()
     if vertical_scroll is not None:
         vertical_scroll.setValue(vertical_scroll.maximum())
-    _settle_layout(app, dialog)
-    advanced = record(
-        ASSISTANT_SETTINGS_SCREEN_FILES[5],
-        state="advanced",
-        expected_status="Ready",
-        expected_action="Delete",
-        advanced=True,
-        save_enabled=True,
-    )
+    record("advanced", "Ready", "Delete", advanced=True, save_enabled=True)
     dialog.advanced_toggle.setChecked(False)
     config.local_model_enabled = False
     dialog.update_validation_state()
-    _settle_layout(app, dialog)
-    disabled = record(
-        ASSISTANT_SETTINGS_SCREEN_FILES[6],
-        state="disabled",
-        expected_status="Ready",
-        expected_action="Delete",
+    record(
+        "disabled",
+        "Ready",
+        "Delete",
         save_enabled=True,
         expected_primary_action="Enable Assistant",
     )
-    screens = [
-        not_installed,
-        installing,
-        failed,
-        ready,
-        runtime_loading,
-        advanced,
-        disabled,
-    ]
     result = {
         "screens": screens,
         "passed": all(

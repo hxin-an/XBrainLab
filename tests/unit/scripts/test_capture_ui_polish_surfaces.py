@@ -488,35 +488,48 @@ def test_assistant_capture_rejects_missing_setup_action(qtbot) -> None:
         _assert_capture_geometry("assistant-missing-action.png", panel)
 
 
+@pytest.mark.usefixtures("capture_application_theme")
+@pytest.mark.parametrize("erased", ["turn_activity_widget", "send_btn"])
 def test_assistant_pixel_gate_rejects_same_theme_erased_activity_and_stop(
-    qtbot,
-    tmp_path,
+    qtbot, tmp_path, erased
 ) -> None:
     panel = _assistant_active_turn_narrow()
     qtbot.addWidget(panel)
     panel.show()
-    qtbot.wait(20)
     screenshot = tmp_path / "assistant-erased.png"
-    assert panel.grab().save(str(screenshot))
+    evidence = _capture(panel, screenshot)
+    assert isinstance(evidence["required_regions"], list)
+    assert "Assistant activity feedback" in evidence["required_regions"]
     with Image.open(screenshot) as captured:
         damaged = captured.convert("RGB")
-    draw = ImageDraw.Draw(damaged)
-    for control in (
-        panel.turn_activity_widget,
-        panel.send_btn,
-    ):
-        top_left = control.mapTo(panel, QPoint(0, 0))
-        draw.rectangle(
-            (
-                top_left.x(),
-                top_left.y(),
-                top_left.x() + control.width() - 1,
-                top_left.y() + control.height() - 1,
-            ),
-            fill="#1e1e1e",
-        )
+    control = getattr(panel, erased)
+    bounds = control.rect().translated(control.mapTo(panel, QPoint(0, 0)))
+    ImageDraw.Draw(damaged).rectangle(bounds.getCoords(), fill="#1e1e1e")
     damaged.save(screenshot)
 
+    with pytest.raises(RuntimeError, match="reference render"):
+        _assert_surface_pixels(panel, screenshot)
+
+
+@pytest.mark.usefixtures("capture_application_theme")
+@pytest.mark.parametrize("covered", ["turn_activity_widget", "input_field"])
+def test_assistant_rejects_sibling_covering_transparent_control(
+    qapp, qtbot, tmp_path, covered
+):
+    panel = _assistant_active_turn_narrow()
+    qtbot.addWidget(panel)
+    panel.show()
+    screenshot = tmp_path / "assistant-overlay.png"
+    _capture(panel, screenshot)
+    control = getattr(panel, covered)
+    overlay = QLabel("OVERLAP ERROR   " * 20, panel)
+    overlay.setGeometry(control.rect().translated(control.mapTo(panel, QPoint())))
+    overlay.setStyleSheet("background:#143aa0; color:white; font-size:14px;")
+    overlay.show()
+    overlay.raise_()
+    _settle_capture_widget(qapp, panel)
+    assert panel.grab().save(str(screenshot))
+    _assert_capture_geometry(screenshot.name, panel)
     with pytest.raises(RuntimeError, match="reference render"):
         _assert_surface_pixels(panel, screenshot)
 
@@ -928,7 +941,11 @@ def test_training_history_real_button_pixels_distinguish_disabled_start(
     assert few_semantics["start_visual"] != many_semantics["start_visual"]
 
 
-def _evidence_payload(tmp_path, *, generated_at: datetime) -> tuple[dict, dict]:
+_CAPTURE_DATE = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def polish_evidence(tmp_path):
     filenames = ["surface-a.png", "surface-b.png"]
     for index, filename in enumerate(filenames):
         Image.new("RGB", (20 + index, 12), (40, 80 + index, 120)).save(
@@ -949,11 +966,15 @@ def _evidence_payload(tmp_path, *, generated_at: datetime) -> tuple[dict, dict]:
             }
             for filename in filenames
         },
-        generated_at=generated_at,
+        generated_at=_CAPTURE_DATE,
         source_identity=identity,
         qt_platform="offscreen",
     )
-    return payload, identity
+
+    def validate(*, current=identity, now=_CAPTURE_DATE):
+        return _validate_test_evidence(payload, tmp_path, current, now=now)
+
+    return payload, identity, validate
 
 
 def _validate_test_evidence(
@@ -1003,10 +1024,9 @@ def _single_surface_payload(
 
 
 def test_app_polish_validator_rejects_machine_pass_without_stable_frames(
-    tmp_path,
+    polish_evidence,
 ) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
+    payload, _, validate = polish_evidence
     payload["surface_contracts"]["surface-a.png"]["frame_readiness"] = {
         "consecutive_complete_frames": 1,
         "stable": False,
@@ -1014,12 +1034,7 @@ def test_app_polish_validator_rejects_machine_pass_without_stable_frames(
         "required_regions": [],
     }
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-    )
+    ok, reason = validate()
 
     assert ok is False
     assert "frame readiness" in reason.lower()
@@ -1112,17 +1127,11 @@ def test_app_polish_validator_checks_allocations_against_recorded_total(
 
 
 def test_app_polish_manifest_records_current_source_and_screenshot_integrity(
-    tmp_path,
+    polish_evidence,
 ) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
+    payload, _, validate = polish_evidence
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-    )
+    ok, reason = validate()
 
     assert ok is True, reason
     assert payload["generated_at_utc"] == "2026-07-16T08:00:00+00:00"
@@ -1139,69 +1148,37 @@ def test_app_polish_manifest_records_current_source_and_screenshot_integrity(
         assert len(metadata["sha256"]) == 64
 
 
-def test_app_polish_validator_rejects_partial_capture_as_complete(tmp_path) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
-    payload["capture_scope"]["selected_surfaces"] = ["surface-a.png"]
-    payload["capture_scope"]["complete"] = False
+@pytest.mark.parametrize(
+    ("narrow_inventory", "expected"),
+    [(False, "partial capture"), (True, "canonical surface inventory")],
+)
+def test_app_polish_validator_rejects_missing_surface(
+    polish_evidence, narrow_inventory, expected
+):
+    payload, _, validate = polish_evidence
+    scope = payload["capture_scope"]
+    scope["selected_surfaces"] = ["surface-a.png"]
+    scope["complete"] = narrow_inventory
+    if narrow_inventory:
+        scope["expected_surfaces"] = ["surface-a.png"]
     payload["screenshots"].pop("surface-b.png")
     payload["surface_contracts"].pop("surface-b.png")
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-    )
-
+    ok, reason = validate()
     assert ok is False
-    assert "partial capture" in reason.lower()
-
-
-def test_app_polish_validator_rejects_narrowed_expected_surface_denominator(
-    tmp_path,
-) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
-    payload["capture_scope"]["expected_surfaces"] = ["surface-a.png"]
-    payload["capture_scope"]["selected_surfaces"] = ["surface-a.png"]
-    payload["capture_scope"]["complete"] = True
-    payload["screenshots"].pop("surface-b.png")
-    payload["surface_contracts"].pop("surface-b.png")
-
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-    )
-
-    assert ok is False
-    assert "canonical surface inventory" in reason.lower()
-
-
-def test_app_polish_validator_rejects_completion_source_digest_mutation(
-    tmp_path,
-) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
-    payload["capture_session"]["source_digest_at_completion"] = "0" * 64
-
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-    )
-
-    assert ok is False
-    assert "capture completion" in reason.lower()
+    assert expected in reason.lower()
 
 
 @pytest.mark.parametrize(
     ("mutation", "expected_reason"),
     [
         (lambda payload: payload.pop("schema_version"), "schema version"),
+        (
+            lambda payload: payload["capture_session"].update(
+                source_digest_at_completion="0" * 64
+            ),
+            "capture completion",
+        ),
         (
             lambda payload: payload["screenshots"]["surface-a.png"].pop("sha256"),
             "incomplete",
@@ -1212,21 +1189,15 @@ def test_app_polish_validator_rejects_completion_source_digest_mutation(
         ),
     ],
 )
-def test_app_polish_validator_rejects_missing_contract_fields(
-    tmp_path,
+def test_app_polish_validator_rejects_inconsistent_contract(
+    polish_evidence,
     mutation,
     expected_reason,
 ) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
+    payload, _, validate = polish_evidence
     mutation(payload)
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-    )
+    ok, reason = validate()
 
     assert ok is False
     assert expected_reason in reason.lower()
@@ -1256,26 +1227,19 @@ def test_sparse_glyph_reference_has_detail_and_rejects_erasure(
         )
 
 
-def test_app_polish_validator_rejects_stale_timestamp(tmp_path) -> None:
-    generated = datetime(2026, 7, 14, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=generated)
+def test_app_polish_validator_rejects_stale_timestamp(polish_evidence) -> None:
+    _, _, validate = polish_evidence
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=generated + timedelta(days=2),
-    )
+    ok, reason = validate(now=_CAPTURE_DATE + timedelta(days=2))
 
     assert ok is False
     assert "timestamp is stale" in reason.lower()
 
 
 def test_app_polish_validator_accepts_new_commit_with_identical_source_content(
-    tmp_path,
+    polish_evidence,
 ) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
+    _, identity, validate = polish_evidence
     current = deepcopy(identity)
     current["branch"] = f"{identity['branch']}-different"
     current["commit_sha"] = "a" * 40
@@ -1284,36 +1248,24 @@ def test_app_polish_validator_accepts_new_commit_with_identical_source_content(
     current["dirty_digest"] = "c" * 64
     current["source_digest"] = "d" * 64
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        current,
-        now=now,
-    )
+    ok, reason = validate(current=current)
 
     assert ok is True, reason
 
 
-def test_app_polish_validator_rejects_stale_source_content(tmp_path) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
+def test_app_polish_validator_rejects_stale_source_content(polish_evidence) -> None:
+    _, identity, validate = polish_evidence
     current = deepcopy(identity)
     current["source_content_digest"] = "0" * 64
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        current,
-        now=now,
-    )
+    ok, reason = validate(current=current)
 
     assert ok is False
     assert "stale (source_content_digest)" in reason.lower()
 
 
-def test_app_polish_rejects_non_png_even_with_matching_hash(tmp_path):
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
+def test_app_polish_rejects_non_png_even_with_matching_hash(tmp_path, polish_evidence):
+    payload, _, validate = polish_evidence
     filename = "surface-a.png"
     path = tmp_path / filename
     Image.new("RGB", (20, 12), (40, 80, 120)).save(path, format="JPEG")
@@ -1322,22 +1274,18 @@ def test_app_polish_rejects_non_png_even_with_matching_hash(tmp_path):
         "path": filename,
     }
 
-    ok, reason = _validate_test_evidence(payload, tmp_path, identity, now=now)
+    ok, reason = validate()
 
     assert not ok and "PNG" in reason
 
 
-def test_app_polish_validator_rejects_tampered_screenshot_bytes(tmp_path) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    payload, identity = _evidence_payload(tmp_path, generated_at=now)
+def test_app_polish_validator_rejects_tampered_screenshot_bytes(
+    tmp_path, polish_evidence
+) -> None:
+    _, _, validate = polish_evidence
     Image.new("RGB", (20, 12), (255, 0, 0)).save(tmp_path / "surface-a.png")
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-    )
+    ok, reason = validate()
 
     assert ok is False
     assert "metadata/hash mismatch" in reason.lower()
