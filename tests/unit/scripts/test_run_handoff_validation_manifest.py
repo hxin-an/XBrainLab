@@ -7,7 +7,6 @@ from threading import Barrier
 
 import pytest
 
-from scripts.dev import handoff_evidence_recorder as recorder
 from scripts.dev import handoff_gate_spec as registry
 from scripts.dev import run_handoff_validation_manifest as runner
 from scripts.dev.handoff_gate_spec import GateSpec
@@ -26,32 +25,14 @@ def _gate(name: str, code: str = "print('gate diagnostic')", **kwargs) -> GateSp
     )
 
 
-def _install_plan(
-    monkeypatch,
-    specs,
-    *,
-    serial=(),
-    prerequisite=(),
-    lanes=(),
-    final=(),
-    desktop_ids=(),
-):
-    # Only replace the expensive commands and their schedule. Source identity,
-    # subprocesses, artifact verification and the dossier are the real owners.
-    profiles = {"handoff": tuple(spec.check_id for spec in specs)}
-    if desktop_ids:
-        profiles["desktop-source"] = desktop_ids
-    registered = {s.check_id: s for s in specs}
-    registered.update(
-        {name: _gate(name) for name in desktop_ids if name not in registered}
-    )
-    for module in (runner, recorder, registry):
-        monkeypatch.setattr(module, "HANDOFF_RELEASE_PROFILES", profiles)
-        monkeypatch.setattr(module, "HANDOFF_GATE_SPECS", registered)
-    monkeypatch.setattr(runner, "_SERIAL_GATE_IDS", serial)
-    monkeypatch.setattr(runner, "_DEFERRED_PREREQUISITE_IDS", prerequisite)
-    monkeypatch.setattr(runner, "_POST_REGRESSION_LANES", lanes)
-    monkeypatch.setattr(runner, "_FINAL_GATE_IDS", final)
+def _install_plan(monkeypatch, *specs):
+    # Keep real subprocesses, registry lookups, on-disk evidence and validation.
+    profiles = {
+        profile: tuple(s.check_id for s in specs if s.profile in (None, profile))
+        for profile in ("handoff", "desktop-source")
+    }
+    monkeypatch.setattr(registry, "HANDOFF_RELEASE_PROFILES", profiles)
+    monkeypatch.setattr(registry, "HANDOFF_GATE_SPECS", {s.check_id: s for s in specs})
 
 
 @pytest.fixture
@@ -71,20 +52,27 @@ def checkout(tmp_path):
     }
 
 
-def test_runner_rejects_registry_required_id_drift(monkeypatch, checkout):
-    _install_plan(monkeypatch, [_gate("present")], serial=("present",))
-    monkeypatch.setattr(registry, "HANDOFF_RELEASE_PROFILES", {"handoff": ("missing",)})
+@pytest.mark.parametrize(
+    "required",
+    [("missing",), ("first",), ("first", "final", "first"), ("final", "first")],
+)
+def test_registry_drift_stops_before_execution(monkeypatch, checkout, required):
+    _install_plan(monkeypatch, _gate("first"), _gate("final", lane="final"))
+    monkeypatch.setattr(registry, "HANDOFF_RELEASE_PROFILES", {"handoff": required})
     with pytest.raises(runner.HandoffManifestError, match="release profile drift"):
         runner.run_handoff_manifest(**checkout)
     assert not checkout["evidence_root"].exists()
 
 
-@pytest.mark.parametrize("serial", [("first",), ("first", "second", "first")])
-def test_missing_or_repeated_scheduled_gate_stops_before_execution(
-    monkeypatch, checkout, serial
-):
-    _install_plan(monkeypatch, [_gate("first"), _gate("second")], serial=serial)
-    with pytest.raises(runner.HandoffManifestError, match="execution plan drifted"):
+@pytest.mark.parametrize(
+    "lanes", [("serial", "checks"), ("final", "final"), ("checks", "serial", "final")]
+)
+def test_misplaced_publication_stops_before_execution(monkeypatch, checkout, lanes):
+    _install_plan(
+        monkeypatch,
+        *(_gate(f"gate-{index}", lane=lane) for index, lane in enumerate(lanes)),
+    )
+    with pytest.raises(runner.HandoffManifestError, match="serial prefix"):
         runner.run_handoff_manifest(**checkout)
     assert not checkout["evidence_root"].exists()
 
@@ -93,28 +81,21 @@ def test_missing_or_repeated_scheduled_gate_stops_before_execution(
 def test_profile_runs_selected_commands_and_verifies_their_evidence(
     monkeypatch, checkout, profile
 ):
-    main_ids = (
-        "first-gate",
-        "second-gate",
-        "stable-assistant-model-eval",
-        "handoff-dashboard",
-    )
-    desktop_ids = (
-        "first-gate",
-        "second-gate",
-        "bounded-assistant-model-eval",
-        "desktop-source-handoff-dashboard",
-    )
     _install_plan(
         monkeypatch,
-        [_gate(name) for name in main_ids],
-        serial=("second-gate", "first-gate"),
-        lanes=(main_ids[2:3],),
-        final=main_ids[3:],
-        desktop_ids=desktop_ids,
+        _gate("first-gate"),
+        _gate("second-gate"),
+        _gate("stable", lane="models", profile="handoff"),
+        _gate("bounded", lane="models", profile="desktop-source"),
+        _gate("dashboard", lane="final", profile="handoff"),
+        _gate("desktop-dashboard", lane="final", profile="desktop-source"),
     )
     result = runner.run_handoff_manifest(**checkout, release_profile=profile)
-    selected = list(desktop_ids if profile == "desktop-source" else main_ids)
+    selected = ["first-gate", "second-gate"] + (
+        ["bounded", "desktop-dashboard"]
+        if profile == "desktop-source"
+        else ["stable", "dashboard"]
+    )
     assert result == {
         "ok": True,
         "reason": "",
@@ -149,10 +130,11 @@ def test_parallel_lanes_wait_for_prerequisite_and_publish_before_final_gate(
     ids = ("lane-a-first", "lane-a-second", "lane-b", "fetch-gate", "final-gate")
     _install_plan(
         monkeypatch,
-        [_gate(i) for i in ids],
-        prerequisite=("fetch-gate",),
-        lanes=(("lane-a-first", "lane-a-second"), ("lane-b",)),
-        final=("final-gate",),
+        _gate("lane-a-first", lane="checks"),
+        _gate("lane-a-second", lane="checks"),
+        _gate("lane-b", lane="desktop"),
+        _gate("fetch-gate", lane="prepare"),
+        _gate("final-gate", lane="final"),
     )
     rendezvous = Barrier(2)
     record_gate = runner.record_handoff_command
@@ -178,7 +160,7 @@ def test_parallel_lanes_wait_for_prerequisite_and_publish_before_final_gate(
     assert result["dossier_verified"], result["reason"]
 
 
-@pytest.mark.parametrize("stage", ["serial", "prerequisite", "parallel", "final"])
+@pytest.mark.parametrize("stage", ["serial", "prepare", "checks", "final"])
 @pytest.mark.parametrize("failure", ["return-code", "missing-artifact"])
 def test_failure_preserves_diagnostic_and_stops_publication(
     monkeypatch, checkout, stage, failure
@@ -188,25 +170,22 @@ def test_failure_preserves_diagnostic_and_stops_publication(
         "print('gate diagnostic'); raise SystemExit(1)"
         if failure == "return-code"
         else "print('gate diagnostic')",
+        lane=stage,
         required_artifact_paths=("required.json",)
         if failure == "missing-artifact"
         else (),
     )
     # A sibling in another lane may complete. A later gate in the failed lane
     # must not run; no deferred results become part of a verified dossier.
-    parallel = stage == "parallel"
-    extra = [_gate("sibling"), _gate("later")] if parallel else []
-    gates = [failing, *extra]
+    parallel = stage == "checks"
+    gates = [failing]
+    if parallel:
+        gates.extend([_gate("sibling", lane="desktop"), _gate("later", lane="checks")])
+    elif stage == "prepare":
+        gates.append(_gate("later", lane="checks"))
     if stage != "final":
-        gates.append(_gate("final-gate"))
-    _install_plan(
-        monkeypatch,
-        gates,
-        serial=("failing-gate",) if stage == "serial" else (),
-        prerequisite=("failing-gate",) if stage == "prerequisite" else (),
-        lanes=(("failing-gate", "later"), ("sibling",)) if parallel else (),
-        final=("failing-gate",) if stage == "final" else ("final-gate",),
-    )
+        gates.append(_gate("final-gate", lane="final"))
+    _install_plan(monkeypatch, *gates)
     result = runner.run_handoff_manifest(**checkout)
     assert not result["ok"] and not result["dossier_verified"]
     assert result["completed_check_ids"] == (
@@ -224,5 +203,5 @@ def test_failure_preserves_diagnostic_and_stops_publication(
     assert (logs / "section-1-failing-gate.stderr.log").is_file()
     assert not (logs / "section-1-later.stdout.log").exists()
     assert not (logs / "section-1-final-gate.stdout.log").exists()
-    if stage in ("prerequisite", "parallel"):
+    if stage in ("prepare", "checks"):
         assert not (evidence / "handoff-evidence.json").exists()

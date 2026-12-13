@@ -19,6 +19,9 @@ MODEL_CACHE_DIR_TOKEN: Final = "{model_cache_dir}"  # noqa: S105 - path placehol
 RAG_CACHE_DIR_TOKEN: Final = "{rag_cache_dir}"  # noqa: S105 - path placeholder
 DASHBOARD_LATEST_PATHS: Final = ("dashboard/latest.json", "dashboard/latest.md")
 _DASHBOARD_PRESERVED_PATHS = ("resource-calibration.json", "dashboard/history.jsonl")
+_PROFILES = ("handoff", "desktop-source")
+# Within a lane, run in registry order. Only these four lanes run concurrently.
+PARALLEL_LANES = ("checks", "desktop", "models", "data")
 _SAFE_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
 _SAFE_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _PYTEST_FORBIDDEN = (
@@ -108,8 +111,14 @@ class GateSpec:
     stdout_artifact_path: str | None = None
     pytest_attestation_path: str | None = None
     required_pytest_selectors: tuple[str, ...] = ()
+    lane: str = "serial"
+    profile: str | None = None
 
     def __post_init__(self) -> None:
+        if self.lane not in ("serial", "prepare", *PARALLEL_LANES, "final"):
+            raise ValueError(f"Invalid execution lane for {self.check_id!r}.")
+        if self.profile is not None and self.profile not in _PROFILES:
+            raise ValueError(f"Invalid release profile for {self.check_id!r}.")
         if not _SAFE_ID.fullmatch(self.check_id):
             raise ValueError(f"Invalid handoff check id: {self.check_id!r}.")
         if self.section not in {str(number) for number in range(1, 9)}:
@@ -311,6 +320,7 @@ def _pytest_gate(
     return GateSpec(
         check_id=check_id,
         section=section,
+        lane="checks",
         argv=(
             *_NATIVE_PYTHON,
             "-m",
@@ -330,11 +340,13 @@ def _pytest_gate(
     )
 
 
-def _assistant_eval_gate(check_id: str) -> GateSpec:
+def _assistant_eval_gate(check_id: str, profile: str) -> GateSpec:
     artifact = f"{check_id}.json"
     return GateSpec(
         check_id=check_id,
+        profile=profile,
         section="4",
+        lane="models",
         argv=(
             *_NATIVE_PYTHON,
             "scripts/validation/run_stable_assistant_model_eval.py",
@@ -358,11 +370,13 @@ def _capture_gate(
     environment: EnvironmentPolicy = _QT_MNE,
     timeout_seconds: int = 1800,
     validate_only: bool = False,
+    lane: str = "checks",
 ) -> GateSpec:
     """Use the same directory for invocation, collection and validation replay."""
     directory = f"ui/{output}"
     return GateSpec(
         check_id=check_id,
+        lane=lane,
         section="5",
         argv=(
             *_NATIVE_PYTHON,
@@ -378,15 +392,18 @@ def _capture_gate(
     )
 
 
-def _dashboard_gate(check_id: str, *profile: str) -> GateSpec:
+def _dashboard_gate(check_id: str, profile: str) -> GateSpec:
+    options = () if profile == "handoff" else ("--handoff-profile", profile)
     return GateSpec(
         check_id=check_id,
+        profile=profile,
+        lane="final",
         section="8",
         argv=(
             *_NATIVE_PYTHON,
             "scripts/dev/update_quality_dashboard.py",
             "--handoff",
-            *profile,
+            *options,
             "--output-dir",
             f"{EVIDENCE_ROOT_TOKEN}/dashboard",
             "--resource-calibration-path",
@@ -401,87 +418,41 @@ def _dashboard_gate(check_id: str, *profile: str) -> GateSpec:
 
 
 _GATE_SPECS = (
+    GateSpec("git-status", "1", ("git", "status", "--short", "--branch"), 30),
+    GateSpec("git-head", "1", ("git", "rev-parse", "HEAD"), 30),
     GateSpec(
-        check_id="git-status",
-        section="1",
-        argv=("git", "status", "--short", "--branch"),
-        timeout_seconds=30,
+        "git-upstream",
+        "1",
+        ("git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"),
+        30,
     ),
     GateSpec(
-        check_id="git-head",
-        section="1",
-        argv=("git", "rev-parse", "HEAD"),
-        timeout_seconds=30,
+        "git-divergence",
+        "1",
+        ("git", "rev-list", "--left-right", "--count", "HEAD...@{upstream}"),
+        30,
+    ),
+    GateSpec("git-worktrees", "1", ("git", "worktree", "list", "--porcelain"), 30),
+    GateSpec("git-diff-check", "1", ("git", "diff", "--check"), 30),
+    GateSpec("ruff-check", "1", (*_POETRY_EXEC, "ruff", "check", "."), 1800),
+    GateSpec(
+        "ruff-format-check",
+        "1",
+        (*_POETRY_EXEC, "ruff", "format", "--check", "."),
+        1800,
     ),
     GateSpec(
-        check_id="git-upstream",
-        section="1",
-        argv=(
-            "git",
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ),
-        timeout_seconds=30,
+        "basedpyright",
+        "1",
+        (*_POETRY_EXEC, "python", "scripts/dev/run_basedpyright_regression.py"),
+        3600,
     ),
+    GateSpec("mkdocs-strict", "1", (*_POETRY_EXEC, "mkdocs", "build", "--strict"), 600),
     GateSpec(
-        check_id="git-divergence",
-        section="1",
-        argv=(
-            "git",
-            "rev-list",
-            "--left-right",
-            "--count",
-            "HEAD...@{upstream}",
-        ),
-        timeout_seconds=30,
-    ),
-    GateSpec(
-        check_id="git-worktrees",
-        section="1",
-        argv=("git", "worktree", "list", "--porcelain"),
-        timeout_seconds=30,
-    ),
-    GateSpec(
-        check_id="git-diff-check",
-        section="1",
-        argv=("git", "diff", "--check"),
-        timeout_seconds=30,
-    ),
-    GateSpec(
-        check_id="ruff-check",
-        section="1",
-        argv=(*_POETRY_EXEC, "ruff", "check", "."),
-        timeout_seconds=1800,
-    ),
-    GateSpec(
-        check_id="ruff-format-check",
-        section="1",
-        argv=(*_POETRY_EXEC, "ruff", "format", "--check", "."),
-        timeout_seconds=1800,
-    ),
-    GateSpec(
-        check_id="basedpyright",
-        section="1",
-        argv=(
-            *_POETRY_EXEC,
-            "python",
-            "scripts/dev/run_basedpyright_regression.py",
-        ),
-        timeout_seconds=3600,
-    ),
-    GateSpec(
-        check_id="mkdocs-strict",
-        section="1",
-        argv=(*_POETRY_EXEC, "mkdocs", "build", "--strict"),
-        timeout_seconds=600,
-    ),
-    GateSpec(
-        check_id="architecture-compliance",
-        section="2",
-        argv=(*_POETRY_EXEC, "python", "tests/architecture_compliance.py"),
-        timeout_seconds=900,
+        "architecture-compliance",
+        "2",
+        (*_POETRY_EXEC, "python", "tests/architecture_compliance.py"),
+        900,
     ),
     GateSpec(
         check_id="complete-regression",
@@ -544,6 +515,7 @@ _GATE_SPECS = (
     GateSpec(
         check_id="granite-runtime",
         section="4",
+        lane="models",
         argv=(
             *_NATIVE_PYTHON,
             "scripts/validation/inspect_local_assistant_runtime.py",
@@ -560,11 +532,12 @@ _GATE_SPECS = (
         required_artifact_paths=("granite-runtime.json",),
         stdout_artifact_path="granite-runtime.json",
     ),
-    _assistant_eval_gate("stable-assistant-model-eval"),
-    _assistant_eval_gate("bounded-assistant-model-eval"),
+    _assistant_eval_gate("stable-assistant-model-eval", "handoff"),
+    _assistant_eval_gate("bounded-assistant-model-eval", "desktop-source"),
     GateSpec(
         check_id="rag-offline",
         section="4",
+        lane="models",
         argv=(
             *_NATIVE_PYTHON,
             "scripts/validation/verify_rag.py",
@@ -589,6 +562,7 @@ _GATE_SPECS = (
     ),
     GateSpec(
         check_id="visualization-render",
+        lane="checks",
         section="5",
         argv=(
             *_NATIVE_PYTHON,
@@ -616,14 +590,14 @@ _GATE_SPECS = (
         "data-import-wizard-capture",
         "capture_data_import_wizard_steps.py",
         "data-import-wizard-steps",
-        environment=EnvironmentPolicy(
-            required=(("QT_QPA_PLATFORM", "xcb"), ("MNE_DONTWRITE_HOME", "true"))
-        ),
+        lane="desktop",
+        environment=_QT_XCB_MNE,
     ),
     _capture_gate(
         "data-import-wizard-validate",
         "capture_data_import_wizard_steps.py",
         "data-import-wizard-steps",
+        lane="desktop",
         environment=_QT,
         timeout_seconds=300,
         validate_only=True,
@@ -645,6 +619,7 @@ _GATE_SPECS = (
     ),
     GateSpec(
         check_id="ui-native-render-stress",
+        lane="checks",
         section="6",
         argv=(
             *_NATIVE_PYTHON,
@@ -659,6 +634,7 @@ _GATE_SPECS = (
     ),
     GateSpec(
         check_id="fetch-required-ci",
+        lane="prepare",
         section="7",
         argv=(
             *_POETRY_EXEC,
@@ -671,6 +647,7 @@ _GATE_SPECS = (
     ),
     GateSpec(
         check_id="verify-required-ci",
+        lane="prepare",
         section="7",
         argv=(
             *_POETRY_EXEC,
@@ -684,6 +661,7 @@ _GATE_SPECS = (
     ),
     GateSpec(
         check_id="dataset-validation-matrix",
+        lane="data",
         section="7",
         argv=(
             *_NATIVE_PYTHON,
@@ -710,6 +688,7 @@ _GATE_SPECS = (
     ),
     GateSpec(
         check_id="moabb-import-conformance",
+        lane="data",
         section="7",
         argv=(
             *_NATIVE_PYTHON,
@@ -747,6 +726,7 @@ _GATE_SPECS = (
     ),
     GateSpec(
         check_id="public-cross-source-training",
+        lane="data",
         section="7",
         argv=(
             *_NATIVE_PYTHON,
@@ -762,6 +742,7 @@ _GATE_SPECS = (
     ),
     GateSpec(
         check_id="resource-calibration",
+        lane="models",
         section="8",
         argv=(
             *_NATIVE_PYTHON,
@@ -775,6 +756,7 @@ _GATE_SPECS = (
     ),
     GateSpec(
         check_id="startup-smoke",
+        lane="desktop",
         section="8",
         argv=(
             "xvfb-run",
@@ -790,6 +772,7 @@ _GATE_SPECS = (
     ),
     GateSpec(
         check_id="ui-visual-baseline",
+        lane="desktop",
         section="8",
         argv=(
             "xvfb-run",
@@ -804,36 +787,22 @@ _GATE_SPECS = (
         environment=_QT_XCB_MNE,
         required_artifact_paths=("ui/visual-baseline",),
     ),
-    _dashboard_gate("handoff-dashboard"),
-    _dashboard_gate(
-        "desktop-source-handoff-dashboard", "--handoff-profile", "desktop-source"
-    ),
+    _dashboard_gate("handoff-dashboard", "handoff"),
+    _dashboard_gate("desktop-source-handoff-dashboard", "desktop-source"),
 )
-
-if len({spec.check_id for spec in _GATE_SPECS}) != len(_GATE_SPECS):
-    raise RuntimeError("Handoff gate check ids must be unique.")
 
 HANDOFF_GATE_SPECS: Final = MappingProxyType(
     {spec.check_id: spec for spec in _GATE_SPECS}
 )
-REQUIRED_HANDOFF_CHECK_IDS: Final = tuple(
-    spec.check_id
-    for spec in _GATE_SPECS
-    if spec.check_id
-    not in {"bounded-assistant-model-eval", "desktop-source-handoff-dashboard"}
-)
-_DESKTOP_SOURCE_CHECK_IDS: Final = tuple(
-    "bounded-assistant-model-eval"
-    if check_id == "stable-assistant-model-eval"
-    else "desktop-source-handoff-dashboard"
-    if check_id == "handoff-dashboard"
-    else check_id
-    for check_id in REQUIRED_HANDOFF_CHECK_IDS
-)
+if len(HANDOFF_GATE_SPECS) != len(_GATE_SPECS):
+    raise RuntimeError("Handoff gate check ids must be unique.")
+
 HANDOFF_RELEASE_PROFILES: Final = MappingProxyType(
     {
-        "handoff": REQUIRED_HANDOFF_CHECK_IDS,
-        "desktop-source": _DESKTOP_SOURCE_CHECK_IDS,
+        profile: tuple(
+            spec.check_id for spec in _GATE_SPECS if spec.profile in (None, profile)
+        )
+        for profile in _PROFILES
     }
 )
 

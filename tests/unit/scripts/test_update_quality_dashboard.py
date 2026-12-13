@@ -289,16 +289,13 @@ def test_final_recorder_preserves_history_and_only_publishes_a_passing_run(
         return (0 if outcome == "pass" else 1), "", "", False
 
     monkeypatch.setattr(recorder, "_run_bounded_command", run_final)
-    spec = dashboard.HANDOFF_GATE_SPECS[
-        dashboard.handoff_profile_check_ids("handoff")[-1]
-    ]
     args = {
         "repo_root": source,
         "evidence_root": dossier,
-        "section": spec.section,
-        "check_id": spec.check_id,
-        "command": spec.resolve_argv(dossier),
-        "timeout_seconds": spec.timeout_seconds,
+        "check_id": dashboard.handoff_profile_check_ids("handoff")[-1],
+        "manifest_source_identity": dashboard.collect_source_identity(
+            source, refresh=True
+        ),
         "expected_branch": "candidate",
         "release_profile": "handoff",
     }
