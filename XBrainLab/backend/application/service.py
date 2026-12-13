@@ -8,7 +8,7 @@ from dataclasses import replace
 from functools import cached_property
 from threading import Lock
 from time import monotonic
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from XBrainLab.backend.application.saliency_state import (
     VisualizationProductPort,
@@ -53,7 +53,6 @@ from .commands import (
     CreateEpochCommand,
     EvaluateCommand,
     PreprocessCommand,
-    PreviewInterpretationCommand,
     QueryStateCommand,
     ReloadInterpretationRecipeCommand,
     ReviewInterpretationCommand,
@@ -62,11 +61,11 @@ from .commands import (
     StopTrainingCommand,
     TableEdit,
     TrainCommand,
-    ValidateInterpretationCommand,
     VisualizeCommand,
     command_name,
 )
 from .data_interpretation_discovery_preparation import (
+    DiscoveryCommand,
     InterpretationDiscoveryPlan,
 )
 from .data_table_service import DataTableCommandService
@@ -108,6 +107,7 @@ from .owned_work import (
 )
 from .pipeline_transaction import PipelineStateTransaction
 from .preprocess_preparation import (
+    PreprocessMutationPlan,
     preprocess_boundary_matches,
     reviewed_channel_selection_matches,
     uses_prepared_preprocess,
@@ -180,9 +180,20 @@ from .view_publication import (
 
 if TYPE_CHECKING:
     from .analysis_service import AnalysisCommandService
+    from .data_interpretation_apply_preparation import InterpretationApplyPlan
     from .data_interpretation_service import DataInterpretationCommandService
     from .dataset_generation_service import DatasetGenerationCommandService
     from .training_service import TrainingCommandService
+
+    _Preparation = (
+        InterpretationDiscoveryPlan | InterpretationApplyPlan | PreprocessMutationPlan
+    )
+    _PreparedCommand = (
+        DiscoveryCommand
+        | ApplyInterpretationCommand
+        | PreprocessCommand
+        | CreateEpochCommand
+    )
 
 _CLOSED_SERVICE_MESSAGE = (
     "This XBrainLab application service is closed. Use the current application "
@@ -192,7 +203,12 @@ _UNRECOGNIZED_COMMAND_NAME = "unsupported_command"
 _TRAINING_RESTART_SAFETY_WAIT_SECONDS = 2.0
 _SYNCHRONOUS_BACKGROUND_WAIT_SECONDS = 300.0
 _CONTEXT_READ_LOCK_WAIT_SECONDS = 0.1
-_Preparation = TypeVar("_Preparation")
+
+
+def _uses_preparation(command: object) -> TypeGuard[_PreparedCommand]:
+    return uses_prepared_preprocess(command) or isinstance(
+        command, (DiscoveryCommand, ApplyInterpretationCommand)
+    )
 
 
 class ApplicationService(Observable):
@@ -1721,15 +1737,7 @@ class ApplicationService(Observable):
     @staticmethod
     def _owned_work_policy(command: Command | Any) -> tuple[OwnedWorkKind, bool]:
         """Return the task category and whether a pending operation can be cancelled."""
-        if isinstance(
-            command,
-            (
-                ScanSourceCommand,
-                ReviewInterpretationCommand,
-                PreviewInterpretationCommand,
-                ValidateInterpretationCommand,
-            ),
-        ):
+        if isinstance(command, DiscoveryCommand):
             return OwnedWorkKind.IMPORT_REVIEW, True
         if isinstance(command, ApplyInterpretationCommand):
             return OwnedWorkKind.IMPORT_APPLY, True
@@ -1845,30 +1853,12 @@ class ApplicationService(Observable):
         closed = self._closed_command_result_if_any(command)
         if closed is not None:
             return closed, None
-        if uses_prepared_preprocess(command):
-            result = self._execute_preprocess_two_phase(
+        if _uses_preparation(command):
+            result = self._execute_prepared_command(
                 command,
-                expected_publication_generation=expected_publication_generation,
-                reviewed_preprocess_boundary=reviewed_preprocess_boundary,
-            )
-        elif isinstance(
-            command,
-            (
-                ScanSourceCommand,
-                ReviewInterpretationCommand,
-                PreviewInterpretationCommand,
-                ValidateInterpretationCommand,
-            ),
-        ):
-            result = self._execute_interpretation_discovery_two_phase(
-                command,
-                expected_publication_generation=expected_publication_generation,
-            )
-        elif isinstance(command, ApplyInterpretationCommand):
-            result = self._execute_apply_interpretation_two_phase(
-                command,
-                expected_publication_generation=expected_publication_generation,
-                reviewed_revision=reviewed_interpretation_revision,
+                expected_publication_generation,
+                reviewed_interpretation_revision,
+                reviewed_preprocess_boundary,
             )
         elif (
             isinstance(command, EvaluateCommand)
@@ -2144,12 +2134,10 @@ class ApplicationService(Observable):
 
     def _begin_preparation(
         self,
-        command: Command,
+        command: _PreparedCommand,
         expected_generation: int | None,
-        begin: Callable[[PreparedCommandBoundary], _Preparation],
-        *,
-        reviewed_revision: int | None = None,
-        reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
+        reviewed_revision: int | None,
+        reviewed_preprocess_boundary: PreparedCommandBoundary | None,
     ) -> _Preparation | CommandResult:
         """Capture the verified inputs under the lock before any detached EEG work."""
         rejection = self._mutation_shutdown_rejection(command)
@@ -2186,12 +2174,21 @@ class ApplicationService(Observable):
             return self._stale_preparation_start(command, publication)
         try:
             self._ensure_command_allowed(command, before)
-            return begin(
-                PreparedCommandBoundary(
-                    publication_generation=publication.generation,
-                    publication_revision=publication.revision,
-                    state=before,
+            boundary = PreparedCommandBoundary(
+                publication_generation=publication.generation,
+                publication_revision=publication.revision,
+                state=before,
+            )
+            if isinstance(command, DiscoveryCommand):
+                return self.interpretation.begin_interpretation_discovery(
+                    command, application_boundary=boundary
                 )
+            if isinstance(command, ApplyInterpretationCommand):
+                return self.interpretation.begin_apply_interpretation(
+                    command, application_boundary=boundary
+                )
+            return self.preprocess_commands.begin_prepared_command(
+                command, application_boundary=boundary
             )
         except Exception as exc:
             return self._handler_failure_result(name, before, publication, exc)
@@ -2248,79 +2245,98 @@ class ApplicationService(Observable):
             return self._state_read_failure_result(command_name(command).value, exc)
         return state, self._committed_view_publication()
 
-    def _execute_interpretation_discovery_two_phase(
+    def _execute_prepared_command(
         self,
-        command: (
-            ScanSourceCommand
-            | ReviewInterpretationCommand
-            | PreviewInterpretationCommand
-            | ValidateInterpretationCommand
-        ),
-        *,
-        expected_publication_generation: int | None,
+        command: _PreparedCommand,
+        expected_generation: int | None,
+        reviewed_revision: int | None,
+        reviewed_preprocess_boundary: PreparedCommandBoundary | None,
     ) -> CommandResult:
-        """Run source discovery outside the shared lock and publish if current."""
+        """Admit and publish under lock, preparing EEG data outside it."""
+        if isinstance(command, DiscoveryCommand):
+            admission = "Preparing selected EEG data"
+            checking = "Checking selected EEG data"
+            diagnostic = "stale_prepared_interpretation_discovery"
+            stale = (
+                "Application state changed while Data Import discovery was prepared. "
+                "Review the current workflow and retry."
+            )
+            committing = (
+                "Application state is changing while Data Import discovery commits."
+            )
+        elif isinstance(command, ApplyInterpretationCommand):
+            admission = "Preparing reviewed EEG import"
+            checking = "Admitting prepared interpretation apply"
+            diagnostic = "stale_prepared_interpretation_apply"
+            stale = (
+                "Application state changed while EEG recordings were prepared. "
+                "Review the current Data Import choices and retry."
+            )
+            committing = "Application state is changing while prepared data commits."
+        else:
+            admission = "Admitting EEG preprocessing"
+            checking = "Admitting prepared EEG preprocessing"
+            diagnostic = "stale_prepared_preprocess"
+            stale = (
+                "Application state changed while EEG preprocessing was prepared. "
+                "Review the current data and retry."
+            )
+            committing = (
+                "Application state is changing while prepared EEG data commits."
+            )
+
         name = command_name(command)
         with self._command_lock:
-            owned_work_checkpoint("Preparing selected EEG data")
+            owned_work_checkpoint(admission)
             plan = self._begin_preparation(
                 command,
-                expected_publication_generation,
-                lambda boundary: self.interpretation.begin_interpretation_discovery(
-                    command, application_boundary=boundary
-                ),
+                expected_generation,
+                reviewed_revision,
+                reviewed_preprocess_boundary,
             )
             if isinstance(plan, CommandResult):
                 return plan
 
         try:
-            prepared = self.interpretation.prepare_interpretation_discovery(plan)
+            commit = self._prepare_commit(plan)
         except Exception as exc:
-            return self._prepared_command_failed(
-                command,
-                exc,
-                is_current=lambda state,
-                publication: self._interpretation_discovery_boundary_matches(
-                    plan, current_state=state, publication=publication
-                ),
-            )
+            return self._prepared_command_failed(command, exc, plan)
 
         with self._command_lock:
-            owned_work_checkpoint("Checking selected EEG data")
+            owned_work_checkpoint(checking)
             current = self._prepared_commit_state(command)
             if isinstance(current, CommandResult):
                 return current
-            current_state, current_publication = current
-            if not self._interpretation_discovery_boundary_matches(
-                plan,
-                current_state=current_state,
-                publication=current_publication,
+            state, publication = current
+            if not self._can_commit_preparation(
+                plan, state, publication, expected_generation, reviewed_revision
             ):
                 return self._stale_prepared_result(
                     name=name,
-                    diagnostic="stale_prepared_interpretation_discovery",
-                    message=(
-                        "Application state changed while Data Import discovery "
-                        "was prepared. "
-                        "Review the current workflow and retry."
-                    ),
-                    publication=current_publication,
+                    diagnostic=diagnostic,
+                    message=stale,
+                    publication=publication,
                     expected_generation=plan.application.publication_generation,
                     expected_revision=plan.application.publication_revision,
                 )
-
             return self._execute_verified_command(
-                command,
-                name,
-                current_state,
-                current_publication,
-                lambda: self.interpretation.commit_prepared_interpretation_discovery(
-                    prepared
-                ),
-                stale_reason=(
-                    "Application state is changing while Data Import discovery commits."
-                ),
+                command, name, state, publication, commit, stale_reason=committing
             )
+
+    def _prepare_commit(self, plan: _Preparation) -> Callable[[], HandlerResult]:
+        """Compute now. Resolve the current owner only when the commit is admitted."""
+        if isinstance(plan, InterpretationDiscoveryPlan):
+            discovery = self.interpretation.prepare_interpretation_discovery(plan)
+            return lambda: self.interpretation.commit_prepared_interpretation_discovery(
+                discovery
+            )
+        if isinstance(plan, PreprocessMutationPlan):
+            transform = self.preprocess_commands.prepare_command(plan)
+            return lambda: self.preprocess_commands.commit_prepared_command(transform)
+        recordings = self.interpretation.prepare_apply_interpretation(plan)
+        return lambda: self.interpretation.commit_prepared_apply_interpretation(
+            recordings
+        )
 
     @staticmethod
     def _stale_prepared_result(
@@ -2348,27 +2364,47 @@ class ApplicationService(Observable):
             },
         )
 
-    def _interpretation_discovery_boundary_matches(
+    def _preparation_is_current(
         self,
-        plan: InterpretationDiscoveryPlan,
-        *,
-        current_state: ApplicationStateSnapshot,
+        plan: _Preparation,
+        state: ApplicationStateSnapshot,
         publication: ApplicationViewPublication,
     ) -> bool:
-        return bool(
-            publication.usable
-            and publication.state == current_state
-            and self.interpretation.discovery_plan_is_current(plan)
+        if isinstance(plan, PreprocessMutationPlan):
+            return preprocess_boundary_matches(
+                plan, current_state=state, publication=publication
+            )
+        if publication.state != state:
+            return False
+        if isinstance(plan, InterpretationDiscoveryPlan):
+            return publication.usable and self.interpretation.discovery_plan_is_current(
+                plan
+            )
+        return publication.matches_boundary(plan.application)
+
+    def _can_commit_preparation(
+        self,
+        plan: _Preparation,
+        state: ApplicationStateSnapshot,
+        publication: ApplicationViewPublication,
+        expected_generation: int | None,
+        reviewed_revision: int | None,
+    ) -> bool:
+        if not publication.usable:
+            return False
+        if self._preparation_is_current(plan, state, publication):
+            return True
+        # Only a successful, reviewed import may cross this precise montage update.
+        return (
+            isinstance(plan.command, ApplyInterpretationCommand)
+            and state == publication.state
+            and self._is_reviewed_montage_transition(
+                publication, expected_generation, reviewed_revision
+            )
         )
 
     def _prepared_command_failed(
-        self,
-        command: Command,
-        error: Exception,
-        *,
-        is_current: Callable[
-            [ApplicationStateSnapshot, ApplicationViewPublication], bool
-        ],
+        self, command: Command, error: Exception, plan: _Preparation
     ) -> CommandResult:
         """Keep errors from superseded work out of the current study."""
         name = command_name(command)
@@ -2378,7 +2414,7 @@ class ApplicationService(Observable):
             except Exception as state_error:
                 return self._state_read_failure_result(name.value, state_error)
             publication = self._committed_view_publication()
-            if not is_current(state, publication):
+            if not self._preparation_is_current(plan, state, publication):
                 return self._detached_prepare_failure_result(
                     command=command, error=error, publication=publication
                 )
@@ -2417,82 +2453,6 @@ class ApplicationService(Observable):
             diagnostics=diagnostics,
         )
 
-    def _execute_apply_interpretation_two_phase(
-        self,
-        command: ApplyInterpretationCommand,
-        *,
-        expected_publication_generation: int | None,
-        reviewed_revision: int | None,
-    ) -> CommandResult:
-        """Prepare Raw data outside the command lock, then commit a guarded payload."""
-        name = CommandName.APPLY_INTERPRETATION
-        with self._command_lock:
-            owned_work_checkpoint("Preparing reviewed EEG import")
-            plan = self._begin_preparation(
-                command,
-                expected_publication_generation,
-                lambda boundary: self.interpretation.begin_apply_interpretation(
-                    command, application_boundary=boundary
-                ),
-                reviewed_revision=reviewed_revision,
-            )
-            if isinstance(plan, CommandResult):
-                return plan
-
-        try:
-            prepared = self.interpretation.prepare_apply_interpretation(plan)
-        except Exception as exc:
-            return self._prepared_command_failed(
-                command,
-                exc,
-                is_current=lambda state, publication: state == publication.state
-                and publication.matches_boundary(plan.application),
-            )
-
-        with self._command_lock:
-            owned_work_checkpoint("Admitting prepared interpretation apply")
-            current = self._prepared_commit_state(command)
-            if isinstance(current, CommandResult):
-                return current
-            current_state, current_publication = current
-            boundary = plan.application
-            if (
-                not current_publication.usable
-                or current_state != current_publication.state
-                or not (
-                    current_publication.matches_boundary(boundary)
-                    or self._is_reviewed_montage_transition(
-                        current_publication,
-                        expected_publication_generation,
-                        reviewed_revision,
-                    )
-                )
-            ):
-                return self._stale_prepared_result(
-                    name=name,
-                    diagnostic="stale_prepared_interpretation_apply",
-                    message=(
-                        "Application state changed while EEG recordings were prepared. "
-                        "Review the current Data Import choices and retry."
-                    ),
-                    publication=current_publication,
-                    expected_generation=plan.application.publication_generation,
-                    expected_revision=plan.application.publication_revision,
-                )
-
-            return self._execute_verified_command(
-                command,
-                name,
-                current_state,
-                current_publication,
-                lambda: self.interpretation.commit_prepared_apply_interpretation(
-                    prepared
-                ),
-                stale_reason=(
-                    "Application state is changing while prepared data commits."
-                ),
-            )
-
     def _is_reviewed_montage_transition(
         self,
         publication: ApplicationViewPublication,
@@ -2508,74 +2468,6 @@ class ApplicationService(Observable):
             and publication.revision == reviewed_revision + 1
             and publication.revision == self._montage_only_publication_revision
         )
-
-    def _execute_preprocess_two_phase(
-        self,
-        command: PreprocessCommand | CreateEpochCommand,
-        *,
-        expected_publication_generation: int | None,
-        reviewed_preprocess_boundary: PreparedCommandBoundary | None,
-    ) -> CommandResult:
-        """Prepare EEG transforms outside the lock, then commit if still current."""
-        name = command_name(command)
-        with self._command_lock:
-            owned_work_checkpoint("Admitting EEG preprocessing")
-            plan = self._begin_preparation(
-                command,
-                expected_publication_generation,
-                lambda boundary: self.preprocess_commands.begin_prepared_command(
-                    command, application_boundary=boundary
-                ),
-                reviewed_preprocess_boundary=reviewed_preprocess_boundary,
-            )
-            if isinstance(plan, CommandResult):
-                return plan
-
-        try:
-            prepared = self.preprocess_commands.prepare_command(plan)
-        except Exception as exc:
-            return self._prepared_command_failed(
-                command,
-                exc,
-                is_current=lambda state, publication: preprocess_boundary_matches(
-                    plan, current_state=state, publication=publication
-                ),
-            )
-
-        with self._command_lock:
-            owned_work_checkpoint("Admitting prepared EEG preprocessing")
-            current = self._prepared_commit_state(command)
-            if isinstance(current, CommandResult):
-                return current
-            current_state, current_publication = current
-            if not preprocess_boundary_matches(
-                plan,
-                current_state=current_state,
-                publication=current_publication,
-            ):
-                return self._stale_prepared_result(
-                    name=name,
-                    diagnostic="stale_prepared_preprocess",
-                    message=(
-                        "Application state changed while EEG preprocessing was "
-                        "prepared. "
-                        "Review the current data and retry."
-                    ),
-                    publication=current_publication,
-                    expected_generation=plan.application.publication_generation,
-                    expected_revision=plan.application.publication_revision,
-                )
-
-            return self._execute_verified_command(
-                command,
-                name,
-                current_state,
-                current_publication,
-                lambda: self.preprocess_commands.commit_prepared_command(prepared),
-                stale_reason=(
-                    "Application state is changing while prepared EEG data commits."
-                ),
-            )
 
     def _complete_synchronous_training(
         self, identity: str, before: ApplicationStateSnapshot

@@ -7,7 +7,7 @@ import os
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from importlib import import_module
 from itertools import islice
@@ -690,12 +690,8 @@ class ResourceChecker:
             )
         return _memory_check_result(
             required_memory_bytes=estimate["estimated_ram_working_set_bytes"],
-            available_memory_bytes=ram.get("available_bytes"),
-            total_memory_bytes=ram.get("total_bytes"),
-            used_memory_bytes=ram.get("used_bytes"),
-            warning_ratio=RAM_WARNING_RATIO,
-            blocking_ratio=RAM_BLOCKING_RATIO,
-            resource_name="RAM",
+            memory=ram,
+            gpu=False,
             blocking_title="EEG epoch data is too large for available RAM.",
             warning_title="EEG epoch data is close to available RAM.",
             operation_risk=(
@@ -762,12 +758,8 @@ class ResourceChecker:
             )
         return _memory_check_result(
             required_memory_bytes=estimate["estimated_ram_working_set_bytes"],
-            available_memory_bytes=ram.get("available_bytes"),
-            total_memory_bytes=ram.get("total_bytes"),
-            used_memory_bytes=ram.get("used_bytes"),
-            warning_ratio=RAM_WARNING_RATIO,
-            blocking_ratio=RAM_BLOCKING_RATIO,
-            resource_name="RAM",
+            memory=ram,
+            gpu=False,
             blocking_title="Dataset is too large to load safely.",
             warning_title="Dataset may be large for available RAM.",
             operation_risk=(
@@ -876,72 +868,35 @@ class ResourceChecker:
     ) -> ResourceCheckResult:
         """Check the selected device immediately before model materialization."""
         selected_device = str(device or "cpu").strip().lower()
-        common_details = {
+        gpu = selected_device.startswith("cuda")
+        details: dict[str, Any] = {
             "operation": "local_model_load",
             "selected_device": selected_device,
+            "memory_kind": "vram" if gpu else "ram",
         }
-        if selected_device.startswith("cuda"):
-            gpu_idx = _gpu_index_from_device(selected_device)
-            vram = ResourceChecker.get_gpu_vram_status(gpu_idx)
-            details = {
-                **common_details,
-                **vram,
-                "memory_kind": "vram",
-                "gpu_index": vram.get("gpu_index", gpu_idx),
-            }
-            if vram.get("available_bytes") is None:
-                reason = str(vram.get("reason") or "gpu_memory_unavailable")
-                message = _gpu_memory_unavailable_message(reason, gpu_idx)
-                return ResourceCheckResult(
-                    required_memory_bytes=int(required_memory_bytes),
-                    available_memory_bytes=None,
-                    total_memory_bytes=vram.get("total_bytes"),
-                    used_memory_bytes=vram.get("used_bytes"),
-                    risk_level=RISK_UNKNOWN,
-                    message=(
-                        f"{message} Local model loading remains blocked until "
-                        "GPU memory can be queried again."
-                    ),
-                    suggestions=MODEL_LOAD_MEMORY_SUGGESTIONS,
-                    details=details,
-                )
-            return _memory_check_result(
-                required_memory_bytes=required_memory_bytes,
-                available_memory_bytes=vram.get("available_bytes"),
-                total_memory_bytes=vram.get("total_bytes"),
-                used_memory_bytes=vram.get("used_bytes"),
-                warning_ratio=VRAM_WARNING_RATIO,
-                blocking_ratio=VRAM_BLOCKING_RATIO,
-                resource_name="GPU memory",
-                blocking_title=(
-                    "Local model cannot be loaded safely with available GPU memory."
-                ),
-                warning_title=("Local model loading is close to available GPU memory."),
-                operation_risk=(
-                    "Loading may fail with CUDA out of memory or make the "
-                    "application unresponsive."
-                ),
-                suggestions=MODEL_LOAD_MEMORY_SUGGESTIONS,
-                details=details,
-            )
+        gpu_idx = _gpu_index_from_device(selected_device) if gpu else None
+        if gpu:
+            memory = ResourceChecker.get_gpu_vram_status(gpu_idx)
+            details.update(memory)
+            details.setdefault("gpu_index", gpu_idx)
+        else:
+            memory = ResourceChecker.get_system_ram_status()
 
-        ram = ResourceChecker.get_system_ram_status()
-        details = {
-            **common_details,
-            "memory_kind": "ram",
-        }
+        resource = "GPU memory" if gpu else "RAM"
         result = _memory_check_result(
             required_memory_bytes=required_memory_bytes,
-            available_memory_bytes=ram.get("available_bytes"),
-            total_memory_bytes=ram.get("total_bytes"),
-            used_memory_bytes=ram.get("used_bytes"),
-            warning_ratio=RAM_WARNING_RATIO,
-            blocking_ratio=RAM_BLOCKING_RATIO,
-            resource_name="RAM",
-            blocking_title="Local model cannot be loaded safely with available RAM.",
-            warning_title="Local model loading is close to available RAM.",
+            memory=memory,
+            gpu=gpu,
+            requested_index=gpu_idx,
+            blocking_title=(
+                f"Local model cannot be loaded safely with available {resource}."
+            ),
+            warning_title=f"Local model loading is close to available {resource}.",
             operation_risk=(
-                "Loading may exhaust system memory or make the application "
+                "Loading may fail with CUDA out of memory or make the "
+                "application unresponsive."
+                if gpu
+                else "Loading may exhaust system memory or make the application "
                 "unresponsive."
             ),
             suggestions=MODEL_LOAD_MEMORY_SUGGESTIONS,
@@ -949,18 +904,12 @@ class ResourceChecker:
         )
         if result.risk_level != RISK_UNKNOWN:
             return result
-        return ResourceCheckResult(
-            required_memory_bytes=result.required_memory_bytes,
-            available_memory_bytes=result.available_memory_bytes,
-            total_memory_bytes=result.total_memory_bytes,
-            used_memory_bytes=result.used_memory_bytes,
-            risk_level=result.risk_level,
+        return replace(
+            result,
             message=(
                 f"{result.message} Local model loading remains blocked until "
-                "RAM can be queried again."
+                f"{resource} can be queried again."
             ),
-            suggestions=result.suggestions,
-            details=result.details,
         )
 
     @staticmethod
@@ -1002,26 +951,11 @@ class ResourceChecker:
         owned_work_checkpoint("Training preview model parameters ready")
         gpu_idx = training_gpu_index(training_option)
         vram = ResourceChecker.get_gpu_vram_status(gpu_idx)
-        if vram.get("available_bytes") is None:
-            reason = str(vram.get("reason") or "gpu_memory_unavailable")
-            return ResourceCheckResult(
-                required_memory_bytes=estimate["estimated_vram_bytes"],
-                available_memory_bytes=None,
-                total_memory_bytes=vram.get("total_bytes"),
-                used_memory_bytes=vram.get("used_bytes"),
-                risk_level=RISK_UNKNOWN,
-                message=_gpu_memory_unavailable_message(reason, gpu_idx),
-                suggestions=TRAINING_VRAM_SUGGESTIONS,
-                details={**estimate, **vram, "uses_cpu": False, "gpu_index": gpu_idx},
-            )
         result = _memory_check_result(
             required_memory_bytes=estimate["estimated_vram_bytes"],
-            available_memory_bytes=vram.get("available_bytes"),
-            total_memory_bytes=vram.get("total_bytes"),
-            used_memory_bytes=vram.get("used_bytes"),
-            warning_ratio=VRAM_WARNING_RATIO,
-            blocking_ratio=VRAM_BLOCKING_RATIO,
-            resource_name="GPU memory",
+            memory=vram,
+            gpu=True,
+            requested_index=gpu_idx,
             blocking_title="Training configuration may exceed available GPU memory.",
             warning_title="Training configuration is close to available GPU memory.",
             operation_risk=(
@@ -1030,23 +964,25 @@ class ResourceChecker:
             suggestions=TRAINING_VRAM_SUGGESTIONS,
             details={**estimate, **vram, "uses_cpu": False, "gpu_index": gpu_idx},
         )
-        if not estimate["model_parameter_estimate_reliable"] and not result.blocking:
-            details = dict(result.details)
-            details["reason"] = "model_parameter_estimate_unavailable"
-            return ResourceCheckResult(
-                required_memory_bytes=result.required_memory_bytes,
-                available_memory_bytes=result.available_memory_bytes,
-                total_memory_bytes=result.total_memory_bytes,
-                used_memory_bytes=result.used_memory_bytes,
-                risk_level=RISK_UNKNOWN,
-                message=(
-                    "Unable to verify GPU memory because the selected model could "
-                    "not be instantiated for estimation."
-                ),
-                suggestions=TRAINING_VRAM_SUGGESTIONS,
-                details=details,
-            )
-        return result
+        if (
+            vram.get("available_bytes") is None
+            or estimate["model_parameter_estimate_reliable"]
+            or result.blocking
+        ):
+            return result
+        return replace(
+            result,
+            risk_level=RISK_UNKNOWN,
+            message=(
+                "Unable to verify GPU memory because the selected model could "
+                "not be instantiated for estimation."
+            ),
+            suggestions=TRAINING_VRAM_SUGGESTIONS,
+            details={
+                **result.details,
+                "reason": "model_parameter_estimate_unavailable",
+            },
+        )
 
     @staticmethod
     def format_memory_size(value: int | float | None) -> str:
@@ -1517,12 +1453,8 @@ def _training_dataset_ram_check(
     required_ram = int(estimate["estimated_ram_working_set_bytes"] or 0)
     return _memory_check_result(
         required_memory_bytes=required_ram,
-        available_memory_bytes=ram.get("available_bytes"),
-        total_memory_bytes=ram.get("total_bytes"),
-        used_memory_bytes=ram.get("used_bytes"),
-        warning_ratio=RAM_WARNING_RATIO,
-        blocking_ratio=RAM_BLOCKING_RATIO,
-        resource_name="RAM",
+        memory=ram,
+        gpu=False,
         blocking_title="Training dataset is too large for available RAM.",
         warning_title="Training dataset is close to available RAM.",
         operation_risk="Training may freeze or crash the application.",
@@ -1534,12 +1466,9 @@ def _training_dataset_ram_check(
 def _memory_check_result(
     *,
     required_memory_bytes: int | float | None,
-    available_memory_bytes: int | None,
-    total_memory_bytes: int | None,
-    used_memory_bytes: int | None,
-    warning_ratio: float,
-    blocking_ratio: float,
-    resource_name: str,
+    memory: Mapping[str, Any],
+    gpu: bool,
+    requested_index: int | None = None,
     blocking_title: str,
     warning_title: str,
     operation_risk: str,
@@ -1547,59 +1476,56 @@ def _memory_check_result(
     details: dict[str, Any],
 ) -> ResourceCheckResult:
     required = None if required_memory_bytes is None else int(required_memory_bytes)
-    result_details = {
-        **dict(details),
-        "warning_ratio": float(warning_ratio),
-        "blocking_ratio": float(blocking_ratio),
-        "required_to_available_ratio": (
-            None
-            if required is None or not available_memory_bytes
-            else float(required / available_memory_bytes)
-        ),
-    }
-    if required is None or available_memory_bytes is None:
-        return ResourceCheckResult(
-            required_memory_bytes=required,
-            available_memory_bytes=available_memory_bytes,
-            total_memory_bytes=total_memory_bytes,
-            used_memory_bytes=used_memory_bytes,
-            risk_level=RISK_UNKNOWN,
-            message=f"Unable to estimate available {resource_name}.",
-            suggestions=suggestions,
-            details=result_details,
-        )
+    available = memory.get("available_bytes")
+    resource = "GPU memory" if gpu else "RAM"
+    warning = VRAM_WARNING_RATIO if gpu else RAM_WARNING_RATIO
+    blocking = VRAM_BLOCKING_RATIO if gpu else RAM_BLOCKING_RATIO
 
-    if required > available_memory_bytes * blocking_ratio:
-        risk = RISK_BLOCKING
-        title = blocking_title
-        risk_text = "Too large"
-    elif required > available_memory_bytes * warning_ratio:
-        risk = RISK_WARNING
-        title = warning_title
-        risk_text = "Warning"
+    if gpu and available is None:
+        # Keep device query failures distinct from estimates with measured ratios.
+        risk = RISK_UNKNOWN
+        reason = str(memory.get("reason") or "gpu_memory_unavailable")
+        message = _gpu_memory_unavailable_message(reason, requested_index)
     else:
-        risk = RISK_SAFE
-        title = "Resource check: Safe"
-        risk_text = "Safe"
-
-    message = _resource_message(
-        title=title,
-        required=required,
-        available=available_memory_bytes,
-        resource_name=resource_name,
-        risk_text=risk_text,
-        operation_risk=operation_risk if risk != RISK_SAFE else "",
-        suggestions=suggestions if risk != RISK_SAFE else (),
-    )
+        details = {
+            **details,
+            "warning_ratio": warning,
+            "blocking_ratio": blocking,
+            "required_to_available_ratio": (
+                None
+                if required is None or not available
+                else float(required / available)
+            ),
+        }
+        if required is None or available is None:
+            risk = RISK_UNKNOWN
+            message = f"Unable to estimate available {resource}."
+        else:
+            if required > available * blocking:
+                risk, title, label = RISK_BLOCKING, blocking_title, "Too large"
+            elif required > available * warning:
+                risk, title, label = RISK_WARNING, warning_title, "Warning"
+            else:
+                risk, title, label = RISK_SAFE, "Resource check: Safe", "Safe"
+                operation_risk, suggestions = "", ()
+            message = _resource_message(
+                title=title,
+                required=required,
+                available=available,
+                resource_name=resource,
+                risk_text=label,
+                operation_risk=operation_risk,
+                suggestions=suggestions,
+            )
     return ResourceCheckResult(
         required_memory_bytes=required,
-        available_memory_bytes=available_memory_bytes,
-        total_memory_bytes=total_memory_bytes,
-        used_memory_bytes=used_memory_bytes,
+        available_memory_bytes=available,
+        total_memory_bytes=memory.get("total_bytes"),
+        used_memory_bytes=memory.get("used_bytes"),
         risk_level=risk,
         message=message,
-        suggestions=suggestions if risk != RISK_SAFE else (),
-        details=result_details,
+        suggestions=suggestions,
+        details=details,
     )
 
 
