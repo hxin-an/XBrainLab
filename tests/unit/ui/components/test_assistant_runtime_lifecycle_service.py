@@ -43,6 +43,15 @@ TEST_ACTIVE_MODEL_ID = "test/runtime-active"
 TEST_TARGET_MODEL_ID = "test/runtime-target"
 
 
+def _controller_factory(controllers):
+    def create(_study):
+        controller = _Controller()
+        controllers.append(controller)
+        return controller
+
+    return create
+
+
 @pytest.fixture
 def restart_runtime(monkeypatch, qtbot):
     config = _ready_config()
@@ -51,11 +60,6 @@ def restart_runtime(monkeypatch, qtbot):
     controllers = []
     dispatchers = [_SignalledCleanupDispatcher()]
 
-    def create_controller(_study):
-        controller = _Controller()
-        controllers.append(controller)
-        return controller
-
     def create_dispatcher():
         dispatcher = _Dispatcher()
         dispatchers.append(dispatcher)
@@ -63,7 +67,7 @@ def restart_runtime(monkeypatch, qtbot):
 
     lifecycle = AssistantRuntimeLifecycle(
         object(),
-        controller_factory=create_controller,
+        controller_factory=_controller_factory(controllers),
         dispatcher=dispatchers[0],
         dispatcher_factory=create_dispatcher,
         config_loader=lambda: config,
@@ -737,7 +741,7 @@ def test_lifecycle_owns_start_snapshot_dispatch_and_shutdown(qtbot) -> None:
         selection_detail=launch_spec.selection_detail,
         execution_device=launch_spec.execution_device,
         device_fallback_reason=launch_spec.device_fallback_reason,
-        activation_id=getattr(launch_spec, "activation_id", 0),
+        activation_id=launch_spec.activation_id,
     )
     controller.runtime_state_changed.emit(ready)
     assert lifecycle.current == ready
@@ -1358,14 +1362,9 @@ def test_failed_activation_can_retry_without_rebuilding_controller(
     dispatcher = _Dispatcher()
     controllers: list[_Controller] = []
 
-    def factory(_study: object) -> _Controller:
-        controller = _Controller()
-        controllers.append(controller)
-        return controller
-
     lifecycle = AssistantRuntimeLifecycle(
         study=object(),
-        controller_factory=factory,
+        controller_factory=_controller_factory(controllers),
         dispatcher=dispatcher,
         config_loader=lambda: _ready_config(target_model),
     )
@@ -1414,23 +1413,9 @@ def test_failed_reconfiguration_preserves_live_runtime_identity_and_delete_guard
     model_id = LLMConfig.default_local_model_id()
     controller = _Controller()
     dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=lambda: _ready_config(model_id),
-    )
+    lifecycle = _lifecycle(controller, dispatcher)
     started = lifecycle.activate(_ready_config(model_id))
-    assert started.activation_id is not None
-    lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=model_id,
-            activation_id=started.activation_id,
-        )
-    )
+    _publish_ready(lifecycle, model_id=model_id, activation_id=started.activation_id)
     invalid = _ready_config(model_id)
     invalid.inference_mode = "not-a-runtime"
 
@@ -1455,30 +1440,31 @@ def test_failed_reconfiguration_preserves_live_runtime_identity_and_delete_guard
     assert lifecycle.current.model_id == model_id
 
 
-def test_activation_watchdog_fails_and_retry_restores_ready(qtbot) -> None:
-    model_id = LLMConfig.default_local_model_id()
+@pytest.fixture
+def timed_out_activation(qtbot):
+    controllers = []
     dispatcher = _Dispatcher()
-    factory_calls = 0
-
-    def factory(_study: object) -> _Controller:
-        nonlocal factory_calls
-        factory_calls += 1
-        return _Controller()
-
     lifecycle = AssistantRuntimeLifecycle(
         study=object(),
-        controller_factory=factory,
+        controller_factory=_controller_factory(controllers),
         dispatcher=dispatcher,
-        config_loader=lambda: _ready_config(model_id),
+        config_loader=_ready_config,
         activation_timeout_ms=10,
     )
-
-    started = lifecycle.activate(_ready_config(model_id))
+    started = lifecycle.activate(_ready_config())
     assert started.status is RuntimeActivationStatus.STARTED
+    assert started.activation_id is not None
     qtbot.waitUntil(
         lambda: lifecycle.current.phase is AssistantRuntimePhase.FAILED,
         timeout=1_000,
     )
+    yield lifecycle, started, dispatcher, controllers
+    lifecycle.close()
+
+
+def test_activation_watchdog_fails_and_retry_restores_ready(timed_out_activation):
+    lifecycle, started, dispatcher, controllers = timed_out_activation
+    model_id = LLMConfig.default_local_model_id()
     assert "timed out" in lifecycle.current.error.lower()
 
     blocked = lifecycle.activate(_ready_config(model_id))
@@ -1502,19 +1488,14 @@ def test_activation_watchdog_fails_and_retry_restores_ready(qtbot) -> None:
     _publish_ready(lifecycle, model_id=model_id, activation_id=retried.activation_id)
 
     assert lifecycle.current.phase is AssistantRuntimePhase.READY
-    assert factory_calls == 1
+    assert len(controllers) == 1
     assert dispatcher.bind_calls == 1
 
 
 def test_repeated_activation_cannot_replace_pending_load_identity():
     model_id = LLMConfig.default_local_model_id()
     dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: _Controller(),
-        dispatcher=dispatcher,
-        config_loader=lambda: _ready_config(model_id),
-    )
+    lifecycle = _lifecycle(_Controller(), dispatcher)
     first = lifecycle.activate(_ready_config(model_id))
 
     repeated = lifecycle.activate(_ready_config(model_id))
@@ -1532,36 +1513,13 @@ def test_repeated_activation_cannot_replace_pending_load_identity():
     lifecycle.close()
 
 
-def test_timed_out_activation_recovers_when_its_late_ready_arrives(qtbot) -> None:
-    model_id = LLMConfig.default_local_model_id()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: _Controller(),
-        dispatcher=_Dispatcher(),
-        config_loader=lambda: _ready_config(model_id),
-        activation_timeout_ms=10,
-    )
-
-    started = lifecycle.activate(_ready_config(model_id))
-    assert started.activation_id is not None
-    qtbot.waitUntil(
-        lambda: lifecycle.current.phase is AssistantRuntimePhase.FAILED,
-        timeout=1_000,
-    )
-
+def test_timed_out_activation_recovers_when_its_late_ready_arrives(
+    timed_out_activation,
+):
+    lifecycle, started, _, _ = timed_out_activation
     assert lifecycle.expected_activation_id == started.activation_id
     assert lifecycle.active_local_runtime_blocks_model_deletion() is True
-
-    lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=model_id,
-            activation_id=started.activation_id,
-        )
-    )
-
+    _publish_ready(lifecycle, activation_id=started.activation_id)
     assert lifecycle.current.phase is AssistantRuntimePhase.READY
     assert lifecycle.current.initialized is True
     assert lifecycle.expected_activation_id is None
@@ -1786,52 +1744,52 @@ def test_failed_close_blocks_dispatch_and_late_ready_until_cleanup_succeeds() ->
     assert lifecycle.active_local_runtime_blocks_model_deletion() is False
 
 
-def test_deactivation_unloads_persists_and_can_reactivate_in_same_process(
-    monkeypatch,
-) -> None:
-    controllers: list[_Controller] = []
-    dispatchers: list[_Dispatcher] = []
+@pytest.mark.parametrize("save_ok", [True, False], ids=["saved", "save-failed"])
+def test_deactivation_replaces_dispatcher_and_preserves_saved_state(
+    monkeypatch, save_ok
+):
+    controllers, dispatchers, terminal, saves = [], [], [], []
 
-    def controller_factory(_study: object) -> _Controller:
-        controller = _Controller()
-        controllers.append(controller)
-        return controller
-
-    def dispatcher_factory() -> _Dispatcher:
+    def dispatcher_factory():
         dispatcher = _Dispatcher()
         dispatchers.append(dispatcher)
         return dispatcher
 
     config = _ready_config()
-    monkeypatch.setattr(config, "save_to_file", lambda filepath=None: True)
+    monkeypatch.setattr(
+        config,
+        "save_to_file",
+        lambda filepath=None: saves.append(config.local_model_enabled) or save_ok,
+    )
     lifecycle = AssistantRuntimeLifecycle(
         study=object(),
-        controller_factory=controller_factory,
+        controller_factory=_controller_factory(controllers),
         dispatcher_factory=dispatcher_factory,
         config_loader=lambda: config,
     )
-    terminal: list[tuple[bool, str]] = []
     lifecycle.deactivation_finished.connect(
         lambda ok, message: terminal.append((ok, message))
     )
     assert lifecycle.start() is True
-    _publish_ready(lifecycle)
+    if save_ok:
+        _publish_ready(lifecycle)
 
     result = lifecycle.request_deactivation(config)
-
     assert result.status is RuntimeCommandAdmissionStatus.ACCEPTED
-    assert terminal == [(True, "Assistant disabled.")]
-    assert config.local_model_enabled is False
+    assert result.accepted is True
+    assert saves == [False]
+    assert config.local_model_enabled is (not save_ok)
     assert dispatchers[0].closed is True
     assert lifecycle.controller is None
     assert lifecycle.initialized is False
     assert lifecycle.state is AssistantRuntimeLifecycleState.OPEN
     assert len(dispatchers) == 2
-
+    if not save_ok:
+        assert terminal == [(False, "Assistant could not save the disabled setting.")]
+        return
+    assert terminal == [(True, "Assistant disabled.")]
     config.local_model_enabled = True
-    activation = lifecycle.activate(config)
-
-    assert activation.status is RuntimeActivationStatus.STARTED
+    assert lifecycle.activate(config).status is RuntimeActivationStatus.STARTED
     assert lifecycle.controller is controllers[1]
     assert len(controllers) == 2
 
@@ -1842,16 +1800,11 @@ def test_production_dispatcher_deactivation_closes_controller_and_reopens(
 ) -> None:
     controllers: list[_Controller] = []
 
-    def controller_factory(_study: object) -> _Controller:
-        controller = _Controller()
-        controllers.append(controller)
-        return controller
-
     config = _ready_config()
     monkeypatch.setattr(config, "save_to_file", lambda filepath=None: True)
     lifecycle = AssistantRuntimeLifecycle(
         study=object(),
-        controller_factory=controller_factory,
+        controller_factory=_controller_factory(controllers),
         config_loader=lambda: config,
     )
     try:
@@ -1896,9 +1849,8 @@ def test_deactivation_rejects_active_turn_without_mutating_config(monkeypatch) -
     assert lifecycle.state is AssistantRuntimeLifecycleState.OPEN
 
 
-def test_async_deactivation_cleanup_failure_never_persists_disabled(
-    monkeypatch,
-) -> None:
+@pytest.mark.parametrize("shutdown", [False, True], ids=["cleanup-failed", "shutdown"])
+def test_interrupted_deactivation_never_persists_disabled(monkeypatch, shutdown):
     dispatcher = _SignalledCleanupDispatcher()
     config = _ready_config()
     saves: list[bool] = []
@@ -1921,79 +1873,21 @@ def test_async_deactivation_cleanup_failure_never_persists_disabled(
     assert lifecycle.start() is True
 
     result = lifecycle.request_deactivation(config)
-    dispatcher.cleanup_finished.emit(False, "cleanup failed")
-
     assert result.status is RuntimeCommandAdmissionStatus.ACCEPTED
-    assert config.local_model_enabled is True
-    assert saves == []
-    assert terminal == [(False, "cleanup failed")]
-    assert lifecycle.state is AssistantRuntimeLifecycleState.CLEANUP_PENDING
-
-
-def test_deactivation_save_failure_restores_enabled_config(monkeypatch) -> None:
-    dispatchers: list[_Dispatcher] = []
-
-    def dispatcher_factory() -> _Dispatcher:
-        dispatcher = _Dispatcher()
-        dispatchers.append(dispatcher)
-        return dispatcher
-
-    config = _ready_config()
-    monkeypatch.setattr(config, "save_to_file", lambda filepath=None: False)
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: _Controller(),
-        dispatcher_factory=dispatcher_factory,
-        config_loader=lambda: config,
-    )
-    terminal: list[tuple[bool, str]] = []
-    lifecycle.deactivation_finished.connect(
-        lambda ok, message: terminal.append((ok, message))
-    )
-    assert lifecycle.start() is True
-
-    result = lifecycle.request_deactivation(config)
-
     assert result.accepted is True
-    assert config.local_model_enabled is True
-    assert lifecycle.state is AssistantRuntimeLifecycleState.OPEN
-    assert lifecycle.controller is None
-    assert len(dispatchers) == 2
-    assert terminal == [(False, "Assistant could not save the disabled setting.")]
-
-
-def test_application_close_during_deactivation_finishes_terminally(
-    monkeypatch,
-) -> None:
-    dispatcher = _SignalledCleanupDispatcher()
-    config = _ready_config()
-    saves: list[bool] = []
-    monkeypatch.setattr(
-        config,
-        "save_to_file",
-        lambda filepath=None: saves.append(config.local_model_enabled) or True,
-    )
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: _Controller(),
-        dispatcher=dispatcher,
-        dispatcher_factory=_Dispatcher,
-        config_loader=lambda: config,
-    )
-    terminal: list[tuple[bool, str]] = []
-    lifecycle.deactivation_finished.connect(
-        lambda ok, message: terminal.append((ok, message))
-    )
-    assert lifecycle.start() is True
-    assert lifecycle.request_deactivation(config).accepted is True
-
-    assert lifecycle.close() is False
-    dispatcher.cleanup_finished.emit(True, "")
-
-    assert lifecycle.state is AssistantRuntimeLifecycleState.CLOSED
+    if shutdown:
+        assert lifecycle.close() is False
+        dispatcher.cleanup_finished.emit(True, "")
+        assert lifecycle.state is AssistantRuntimeLifecycleState.CLOSED
+        assert terminal == [
+            (False, "Application shutdown replaced the disable request.")
+        ]
+    else:
+        dispatcher.cleanup_finished.emit(False, "cleanup failed")
+        assert lifecycle.state is AssistantRuntimeLifecycleState.CLEANUP_PENDING
+        assert terminal == [(False, "cleanup failed")]
     assert config.local_model_enabled is True
     assert saves == []
-    assert terminal == [(False, "Application shutdown replaced the disable request.")]
 
 
 def test_close_exception_keeps_runtime_retryable_until_cleanup_succeeds() -> None:
@@ -2026,16 +1920,10 @@ def test_close_exception_keeps_runtime_retryable_until_cleanup_succeeds() -> Non
 
 
 def test_activate_closed_lifecycle_reports_unavailable_instead_of_started() -> None:
-    factory_calls = 0
-
-    def factory(_study: object) -> object:
-        nonlocal factory_calls
-        factory_calls += 1
-        return _Controller()
-
+    controllers = []
     lifecycle = AssistantRuntimeLifecycle(
         study=object(),
-        controller_factory=factory,
+        controller_factory=_controller_factory(controllers),
         dispatcher=_Dispatcher(),
     )
     assert lifecycle.close() is True
@@ -2047,7 +1935,7 @@ def test_activate_closed_lifecycle_reports_unavailable_instead_of_started() -> N
     assert lifecycle.current.phase is AssistantRuntimePhase.FAILED
     assert lifecycle.controller is None
     assert lifecycle.initialized is False
-    assert factory_calls == 0
+    assert controllers == []
 
 
 def test_agent_manager_keeps_runtime_state_out_of_its_instance(qtbot) -> None:
