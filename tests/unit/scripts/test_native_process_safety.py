@@ -12,7 +12,7 @@ from scripts.dev import native_process_safety
 ROOT = Path(__file__).resolve().parents[3]
 NATIVE_STRESS_SCRIPTS = (
     ROOT / "scripts" / "validation" / "run_ui_native_render_stress.py",
-    ROOT / "scripts" / "validation" / "run_preprocess_async_filter_stress.py",
+    ROOT / "tests" / "integration" / "ui" / "test_preprocess_async_filter_lifecycle.py",
     ROOT / "scripts" / "validation" / "run_preprocess_native_lifecycle_stress.py",
 )
 
@@ -33,7 +33,7 @@ def test_native_safety_guard_precedes_native_imports(script_path: Path) -> None:
     tree = ast.parse(script_path.read_text(encoding="utf-8"))
     setup = next(
         node
-        for node in tree.body
+        for node in ast.walk(tree)
         if isinstance(node, (ast.Assign, ast.AnnAssign))
         and isinstance(node.value, ast.Call)
         and isinstance(node.value.func, ast.Name)
@@ -41,7 +41,7 @@ def test_native_safety_guard_precedes_native_imports(script_path: Path) -> None:
     )
     guard = next(
         node
-        for node in tree.body
+        for node in ast.walk(tree)
         if isinstance(node, ast.If)
         and any(
             isinstance(candidate, ast.Attribute)
@@ -52,10 +52,10 @@ def test_native_safety_guard_precedes_native_imports(script_path: Path) -> None:
     )
     first_native_import = min(
         node.lineno
-        for node in tree.body
+        for node in ast.walk(tree)
         if isinstance(node, ast.ImportFrom)
         and node.module is not None
-        and node.module.split(".", 1)[0] in {"PyQt6", "XBrainLab"}
+        and node.module.startswith(("PyQt6", "XBrainLab", "scripts.validation"))
     )
 
     assert setup.lineno < guard.lineno < first_native_import

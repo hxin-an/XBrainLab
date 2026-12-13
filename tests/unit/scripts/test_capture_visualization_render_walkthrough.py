@@ -289,12 +289,12 @@ def test_visualization_provenance_contract_requires_result_identity() -> None:
 
 def test_wait_for_saliency_render_observes_worker_completion(qapp) -> None:
     widget = SimpleNamespace(
-        _render_workers={1: object()},
+        native_render_work_idle=lambda: False,
         error_label=QLabel("Rendering saliency..."),
     )
 
     def finish() -> None:
-        widget._render_workers.clear()
+        widget.native_render_work_idle = lambda: True
         widget.error_label.setText("")
 
     QTimer.singleShot(10, finish)
@@ -304,7 +304,7 @@ def test_wait_for_saliency_render_observes_worker_completion(qapp) -> None:
 
 def test_wait_for_saliency_render_times_out_while_worker_is_pending(qapp) -> None:
     widget = SimpleNamespace(
-        _render_workers={1: object()},
+        native_render_work_idle=lambda: False,
         error_label=QLabel("Rendering saliency..."),
     )
 
@@ -315,7 +315,7 @@ def test_wait_for_saliency_render_ignores_hidden_stale_loading_text(qapp) -> Non
     label = QLabel("Rendering saliency...")
     label.hide()
     widget = SimpleNamespace(
-        _render_workers={},
+        native_render_work_idle=lambda: True,
         error_label=label,
     )
 
@@ -334,7 +334,7 @@ def test_wait_for_saliency_render_requires_target_generation_and_visible_canvas(
     error_label.hide()
     widget = SimpleNamespace(
         _plot_generation=2,
-        _render_workers={},
+        native_render_work_idle=lambda: True,
         error_label=error_label,
         canvas=canvas,
     )
@@ -371,7 +371,7 @@ def test_wait_for_saliency_render_waits_through_backend_loading_label(
     error_label.show()
     widget = SimpleNamespace(
         _plot_generation=3,
-        _render_workers={},
+        native_render_work_idle=lambda: True,
         error_label=error_label,
         canvas=canvas,
     )

@@ -47,7 +47,7 @@ from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.ui.interaction_outcome import InteractionStatus
 from XBrainLab.ui.panels.visualization.panel import (
     VisualizationPanel,
-    _SaliencyRenderTask,
+    _SaliencyRenderJob,
 )
 from XBrainLab.ui.panels.visualization.saliency_views import plot_3d_view
 from XBrainLab.ui.panels.visualization.saliency_views.map_view import SaliencyMapWidget
@@ -390,16 +390,12 @@ def test_normalized_render_worker_claims_the_raw_operation_identity(view) -> Non
     )
     raw_request = replace(normalized_request, normalize=False)
     operation = service.begin_saliency_render(raw_request)
-    task = _SaliencyRenderTask(
-        request=normalized_request,
-        operation_id=operation.operation_id,
+    returned_request, raw_publication, normalized_publication = (
+        VisualizationPanel._load_saliency_render(
+            service, normalized_request, operation.operation_id
+        )
     )
-
-    returned_task, raw_publication, normalized_publication = (
-        VisualizationPanel._load_saliency_render(service, task)
-    )
-
-    assert returned_task == task
+    assert returned_request is normalized_request
     assert not isinstance(raw_publication, PreconditionError)
     assert raw_publication.request == raw_request
     assert raw_publication.operation_id == operation.operation_id
@@ -507,7 +503,7 @@ def test_publication_runtime_composes_through_active_real_map_view(qtbot):
     assert not panel.tab_map.canvas.isVisibleTo(panel.tab_map)
     assert not panel.tab_map.error_label.isHidden()
     assert panel.tab_map.active_render_publication_generation is None
-    assert panel._current_saliency_render_task() is None
+    assert panel._current_saliency_request() is None
     # The canvas commits before Qt delivers the queued terminal to the panel.
     qtbot.waitUntil(lambda: not panel._native_render_bindings)
     service = panel._query_port
@@ -689,7 +685,7 @@ def test_panel_cleanup_fences_late_saliency_worker_callbacks(visualization_panel
     panel.cleanup()
 
     assert panel._native_render_shutdown_requested is True
-    assert panel._saliency_render_pending_task is None
+    assert panel._saliency_render_job is None
     for view in views:
         cast(Any, view).begin_render_shutdown.assert_called_once_with()
 
@@ -727,12 +723,11 @@ def active_render(visualization_panel):
         method="Gradient",
     )
     operation = panel._query_port.begin_saliency_render(request)
-    task = _SaliencyRenderTask(request, operation.operation_id)
     worker = MagicMock()
     worker.is_alive.return_value = False
-    panel._saliency_render_worker = worker
-    panel._saliency_render_active_task = task
-    yield panel, task, worker
+    job = _SaliencyRenderJob(worker, request, operation.operation_id)
+    panel._saliency_render_job = job
+    yield panel, job, worker
     panel._on_saliency_render_finished(worker)
 
 
@@ -740,25 +735,22 @@ def test_saliency_worker_ownership_lasts_until_finished_callback(
     active_render,
 ):
     panel, active, worker = active_render
-    stale_pending = replace(
-        active,
-        request=replace(active.request, method="SmoothGrad"),
-    )
-    panel._saliency_render_pending_task = stale_pending
+    panel._request_saliency_render(replace(active.request, method="SmoothGrad"))
+    assert active.pending is not None
 
     assert panel.native_render_work_idle() is False
 
     # Returning A while A's Qt callbacks are queued must clear stale B rather
     # than replace the still-owned worker or launch B after A finishes.
-    panel._request_saliency_render(replace(active, operation_id=""))
+    panel._request_saliency_render(active.request)
 
-    assert panel._saliency_render_worker is worker
-    assert panel._saliency_render_pending_task is None
+    assert panel._saliency_render_job is active
+    assert active.pending is None
     worker.start.assert_not_called()
 
     panel._on_saliency_render_finished(worker)
 
-    assert panel._saliency_render_worker is None
+    assert panel._saliency_render_job is None
     assert panel.native_render_work_idle() is True
 
 
@@ -769,8 +761,8 @@ def test_saliency_worker_error_for_fresh_task_finishes_owned_operation(
     panel, active, worker = active_render
     with patch.object(
         panel,
-        "_current_saliency_render_task",
-        return_value=replace(active, operation_id=""),
+        "_current_saliency_request",
+        return_value=active.request,
     ):
         panel._on_saliency_render_error(worker, ("RuntimeError", "boom"))
 
@@ -784,10 +776,7 @@ def test_saliency_worker_requeues_active_task_after_its_result_was_discarded(
     active_render,
 ):
     panel, active, worker = active_render
-    different_selection = replace(
-        active,
-        request=replace(active.request, method="SmoothGrad"),
-    )
+    different_selection = replace(active.request, method="SmoothGrad")
     publication = SaliencyRenderPublication(
         request=active.request,
         generation=active.request.publication_generation,
@@ -798,25 +787,25 @@ def test_saliency_worker_requeues_active_task_after_its_result_was_discarded(
 
     with patch.object(
         panel,
-        "_current_saliency_render_task",
+        "_current_saliency_request",
         return_value=different_selection,
     ):
-        panel._on_saliency_render_ready(worker, (active, publication, None))
+        panel._on_saliency_render_ready(worker, (active.request, publication, None))
 
-    assert panel._saliency_render_result_seen is True
+    assert active.discarded is True
     assert not panel._saliency_render_cache
 
     # A completed while B was selected, so A's result was intentionally
     # discarded. Returning to A before its finished signal must queue a fresh
     # A request instead of leaving the view on a permanent loading message.
-    panel._request_saliency_render(active)
+    panel._request_saliency_render(active.request)
 
-    assert panel._saliency_render_pending_task == active
+    assert active.pending == active.request
 
     with patch.object(panel, "_request_saliency_render") as request_render:
         panel._on_saliency_render_finished(worker)
 
-    request_render.assert_called_once_with(active)
+    request_render.assert_called_once_with(active.request)
 
 
 def test_saliency_worker_terminal_for_current_result_avoids_duplicate_render(
@@ -834,41 +823,41 @@ def test_saliency_worker_terminal_for_current_result_avoids_duplicate_render(
     with (
         patch.object(
             panel,
-            "_current_saliency_render_task",
-            return_value=active,
+            "_current_saliency_request",
+            return_value=active.request,
         ),
         patch.object(panel, "on_update"),
     ):
-        panel._on_saliency_render_ready(worker, (active, publication, None))
+        panel._on_saliency_render_ready(worker, (active.request, publication, None))
 
     assert panel._saliency_render_cache.get(active.request) is publication
-    assert panel._saliency_render_result_seen is False
+    assert active.discarded is False
 
-    panel._request_saliency_render(active)
+    panel._request_saliency_render(active.request)
 
-    assert panel._saliency_render_pending_task is None
+    assert active.pending is None
 
 
 def test_saliency_cache_miss_never_queries_backend_on_gui_thread(
     visualization_panel,
+    qtbot,
 ):
     panel = visualization_panel
-    request = SaliencyRenderRequest(
-        publication_generation=1,
-        run=SaliencyRunIdentity(
-            plan=SaliencyPlanIdentity(plan_index=0),
-            run_index=0,
-        ),
-        method="Gradient",
-    )
-
+    _publish_eegnet_run(panel)
+    reads = []
     publish = panel._query_port.get_saliency_render
-    publish.reset_mock()
+    render = publish.side_effect
 
-    publication = panel._saliency_render_cache.get(request)
+    def record_read(request):
+        reads.append(threading.get_ident())
+        return render(request)
 
-    assert publication is None
-    publish.assert_not_called()
+    publish.side_effect = record_read
+    panel.on_update()
+    wait_for_plot(qtbot, panel, _current_widget(panel))
+
+    assert len(reads) == 1
+    assert reads[0] != threading.get_ident()
 
 
 def test_panel_native_resource_finalizer_is_idempotent(visualization_panel):

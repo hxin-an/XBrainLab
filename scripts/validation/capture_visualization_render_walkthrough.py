@@ -621,7 +621,6 @@ def _wait_for_saliency_render(
     deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
     while time.monotonic() <= deadline:
         app.processEvents()
-        workers = getattr(widget, "_render_workers", None)
         label = getattr(widget, "error_label", None)
         loading_message_visible = terminal_message_visible = False
         if label is not None and isinstance(label, QLabel):
@@ -643,7 +642,7 @@ def _wait_for_saliency_render(
         )
         if (
             generation_ready
-            and not workers
+            and widget.native_render_work_idle()
             and not loading_message_visible
             and result_visible
         ):

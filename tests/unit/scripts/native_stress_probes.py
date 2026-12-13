@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-import importlib
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from scripts.validation import run_ui_native_render_stress as stress
+from tests.integration.ui import test_preprocess_async_filter_lifecycle as filters
 
 
 class _BeforeGui(RuntimeError):
@@ -84,7 +85,18 @@ def test_stress_failure_returns_nonzero(monkeypatch, tmp_path):
     assert stress.main() == 1
 
 
-def test_active_render_close_releases_blocked_workers_on_failure(monkeypatch):
+@pytest.mark.parametrize("owned", [True, False])
+def test_active_render_close_releases_blocked_workers_on_failure(monkeypatch, owned):
+    from XBrainLab.backend.application.owned_work import (
+        OwnedWorkKind,
+        OwnedWorkRegistry,
+    )
+
+    registry = OwnedWorkRegistry()
+    if owned:
+        operation = registry.begin(OwnedWorkKind.RENDER, cancellable=True)
+        registry.claim_start(operation.operation_id)
+
     render = MagicMock()
     pool = MagicMock()
     panel = MagicMock()
@@ -98,45 +110,36 @@ def test_active_render_close_releases_blocked_workers_on_failure(monkeypatch):
         MagicMock(side_effect=[None, RuntimeError("lost window")]),
     )
 
-    with pytest.raises(RuntimeError, match="lost window"):
+    expected = "lost window" if owned else "Desktop does not own"
+    with pytest.raises(RuntimeError, match=expected):
         stress._exercise_active_render_close(
             app=MagicMock(),
             window=MagicMock(),
             visualization_panel=panel,
             runtime=render,
-            application_service=MagicMock(),
+            application_service=SimpleNamespace(
+                get_active_owned_operation=registry.first_active
+            ),
             thread_pool=pool,
             interactive_3d_status="SKIP",
         )
 
     assert render.block_next_render.call_args.kwargs["release"].is_set()
-    assert pool.start.call_args.args[0]._release.is_set()
+    if owned:
+        assert pool.start.call_args.args[0]._release.is_set()
+    else:
+        pool.start.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("module_name", "arguments", "result"),
-    [
-        (
-            "run_preprocess_async_filter_stress",
-            ["--fixture"],
-            {"ok": True},
-        ),
-        (
-            "run_ui_native_render_stress",
-            ["--fixture"],
-            {"interactive_3d_probe": {"status": "SKIP"}},
-        ),
-    ],
-)
+@pytest.mark.parametrize("filter_session", [True, False])
 @pytest.mark.parametrize("fail", [False, True])
 def test_native_stress_main_isolates_and_restores_host_preferences(
-    monkeypatch, tmp_path, module_name, arguments, result, fail
+    monkeypatch, tmp_path, filter_session, fail
 ):
     from PyQt6.QtCore import QByteArray
 
     from XBrainLab.ui.qt_settings import application_settings
 
-    module = importlib.import_module(f"scripts.validation.{module_name}")
     host = tmp_path / "host config"
     host.mkdir()
     host_settings = host / "settings.json"
@@ -156,33 +159,35 @@ def test_native_stress_main_isolates_and_restores_host_preferences(
         observed.append(isolated)
         if fail:
             raise _BeforeGui
-        return result
+        return {"interactive_3d_probe": {"status": "SKIP"}}
 
-    monkeypatch.setattr(module, "run_stress", fake_stress)
-    argv = [module_name, *arguments, str(fixture), "--cycles", "1"]
-    monkeypatch.setattr(sys, "argv", argv)
-
-    if fail and module_name == "run_preprocess_async_filter_stress":
-        with pytest.raises(_BeforeGui):
-            module.main()
+    if filter_session:
+        monkeypatch.setattr(filters, "_exercise_filters", fake_stress)
+        if fail:
+            with pytest.raises(_BeforeGui):
+                filters._run_child()
+        else:
+            filters._run_child()
     else:
-        assert module.main() == (1 if fail else 0)
+        monkeypatch.setattr(stress, "run_stress", fake_stress)
+        monkeypatch.setattr(
+            sys, "argv", [stress.__file__, "--fixture", str(fixture), "--cycles", "1"]
+        )
+        assert stress.main() == (1 if fail else 0)
     assert os.environ["XBRAINLAB_CONFIG_DIR"] == str(host)
     assert host_settings.read_bytes() == b'{"host": true}\n'
     assert observed and all(not path.exists() for path in observed)
 
 
 def test_async_stress_failed_import_releases_real_application_service(
-    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    qapp, tmp_path: Path
 ) -> None:
-    from scripts.validation import run_preprocess_async_filter_stress as runner
     from XBrainLab.backend.application import ApplicationService
 
     service = ApplicationService()
-    monkeypatch.setattr(runner, "get_application_service", lambda _study: service)
     try:
         with pytest.raises(RuntimeError):
-            runner.run_stress((tmp_path / "missing.gdf",), cycles=1)
+            filters._run_session(qapp, service, [str(tmp_path / "missing.gdf")])
         assert service.is_closed
     finally:
         service.close()

@@ -56,6 +56,40 @@ def test_saliency_render_returns_before_background_work_finishes(qtbot):
     assert view.error_label.isHidden()
 
 
+def test_unowned_worker_signals_cannot_finish_or_replace_live_render(qtbot):
+    view = BaseSaliencyView()
+    qtbot.addWidget(view)
+    started = threading.Event()
+    release = threading.Event()
+    rendered = Figure()
+
+    def render():
+        started.set()
+        assert release.wait(timeout=3.0)
+        return rendered
+
+    view._render_figure_async(render, error_context="owned")
+    owner = view._render_cleanup_owner
+    other = base_saliency_view.Worker(Figure)
+    owner.connect_worker(other)
+    try:
+        assert started.wait(timeout=1.0)
+        late = base_saliency_view._RenderOutcome(
+            generation=view.active_render_generation, context="late", figure=Figure()
+        )
+        other.signals.result.emit(late)
+        other.signals.error.emit((RuntimeError, RuntimeError("unowned"), ""))
+        other.signals.finished.emit()
+        assert late.figure is None
+        assert view.fig is None
+        assert view.error_label.text() == "Rendering saliency..."
+        assert owner.active_worker_count == 1
+    finally:
+        release.set()
+        qtbot.waitUntil(view.native_render_work_idle, timeout=3000)
+    assert view.fig is rendered
+
+
 def test_saliency_render_result_is_published_on_widget_thread(qtbot):
     view = BaseSaliencyView()
     qtbot.addWidget(view)
@@ -228,7 +262,7 @@ def test_stale_saliency_render_is_closed_instead_of_installed(qtbot):
     first = None
     gc.collect()
     assert first_ref() is None
-    assert view._render_workers == {}
+    assert view._render_cleanup_owner.active_worker is None
 
 
 def test_saliency_render_coalesces_queued_requests_to_latest(qtbot):
@@ -267,7 +301,7 @@ def test_saliency_render_coalesces_queued_requests_to_latest(qtbot):
     qtbot.waitUntil(lambda: view.fig is latest, timeout=3000)
 
     assert started == ["first", "latest"]
-    assert view._render_workers == {}
+    assert view._render_cleanup_owner.active_worker is None
 
 
 def test_close_does_not_wait_for_render_and_late_figure_is_closed(qtbot):
@@ -302,20 +336,18 @@ def test_close_does_not_wait_for_render_and_late_figure_is_closed(qtbot):
         assert elapsed < 0.2
         assert view.fig is None
         assert view.canvas is None
-        retained_worker_count = len(view._render_workers)
-        cleanup_owner = getattr(view, "_render_cleanup_owner", None)
-        retained_owner_count = (
-            cleanup_owner.active_worker_count if cleanup_owner is not None else 0
-        )
+        owner = view._render_cleanup_owner
+        assert owner.active_worker is not None
+        assert owner.active_worker_count == 1
 
         release_render.set()
-        qtbot.waitUntil(lambda: view._render_workers == {}, timeout=3000)
+        qtbot.waitUntil(
+            lambda: view._render_cleanup_owner.active_worker is None, timeout=3000
+        )
         gc.collect()
         qtbot.wait(50)
         late_figure_released = rendered_figure_ref[0]() is None
 
-    assert retained_worker_count == 1
-    assert retained_owner_count == 1
     assert late_figure_released
     assert published == []
     assert not pending_started.is_set()
@@ -343,34 +375,27 @@ def test_qt_teardown_drops_late_result_and_releases_figure(qtbot):
     ):
         view._render_figure_async(render, error_context="delete")
         assert figure_created.wait(timeout=1.0)
-        owner = getattr(view, "_render_cleanup_owner", None)
-        owner_thread = owner.thread() if owner is not None else None
-        assert owner_thread is view.thread()
-        worker = next(iter(view._render_workers.values()))
+        owner = view._render_cleanup_owner
+        assert owner.thread() is view.thread()
+        worker = owner.active_worker
+        assert worker is not None
         worker_ref = weakref.ref(worker)
         signals_ref = weakref.ref(worker.signals)
         del worker
 
         view.deleteLater()
         qtbot.waitUntil(lambda: sip.isdeleted(view), timeout=1000)
-        retained_owner_count = owner.active_worker_count if owner is not None else 0
+        retained_owner_count = owner.active_worker_count
         retained_worker = worker_ref() is not None
         retained_signals = signals_ref() is not None
         release_render.set()
-        if owner is not None:
-            qtbot.waitUntil(lambda: owner.active_worker_count == 0, timeout=3000)
-            qtbot.waitUntil(lambda: sip.isdeleted(owner), timeout=3000)
-            owner_deleted = True
-        else:
-            qtbot.wait(100)
-            owner_deleted = False
+        qtbot.waitUntil(lambda: owner.active_worker_count == 0, timeout=3000)
+        qtbot.waitUntil(lambda: sip.isdeleted(owner), timeout=3000)
         gc.collect()
         worker_released = worker_ref() is None
         signals_released = signals_ref() is None
         late_figure_released = rendered_figure_ref[0]() is None
 
-    assert owner is not None
-    assert owner_deleted
     assert retained_owner_count == 1
     assert retained_worker
     assert retained_signals
@@ -378,8 +403,7 @@ def test_qt_teardown_drops_late_result_and_releases_figure(qtbot):
     assert signals_released
     assert late_figure_released
     assert published == []
-    assert view._render_workers == {}
-    assert owner_thread is not None
+    assert view._render_cleanup_owner.active_worker is None
 
 
 def test_long_worker_render_keeps_gui_heartbeat_responsive(qtbot):
@@ -410,7 +434,9 @@ def test_long_worker_render_keeps_gui_heartbeat_responsive(qtbot):
     qtbot.waitUntil(lambda: heartbeat_count >= 5, timeout=500)
 
     release.set()
-    qtbot.waitUntil(lambda: view._render_workers == {}, timeout=3000)
+    qtbot.waitUntil(
+        lambda: view._render_cleanup_owner.active_worker is None, timeout=3000
+    )
 
 
 def test_replacing_qtagg_canvas_deletes_widget_and_breaks_figure_cycle(qtbot):
@@ -654,7 +680,7 @@ def test_saliency_render_start_failure_is_actionable_released_and_retryable(
 
     view._render_figure_async(lambda: Figure(), error_context="test")
 
-    assert view._render_workers == {}
+    assert view._render_cleanup_owner.active_worker is None
     assert "Rendering saliency..." not in view.error_label.text()
     assert "Saliency renderer failed to start" in view.error_label.text()
     assert "RuntimeError" not in view.error_label.text()
@@ -678,7 +704,7 @@ def test_saliency_render_start_failure_is_actionable_released_and_retryable(
     view._render_figure_async(lambda: rendered, error_context="retry")
 
     qtbot.waitUntil(lambda: view.fig is rendered, timeout=1_000)
-    assert view._render_workers == {}
+    assert view._render_cleanup_owner.active_worker is None
     assert view.error_label.isHidden()
 
 
@@ -712,7 +738,7 @@ def test_runtime_guard_rejects_render_callable_that_captures_qwidget(qtbot):
     view._render_figure_async(render, error_context="captured QWidget")
 
     assert not called.is_set()
-    assert view._render_workers == {}
+    assert view._render_cleanup_owner.active_worker is None
     assert "Saliency could not be rendered" in view.error_label.text()
 
 
@@ -738,7 +764,7 @@ def test_runtime_guard_rejects_callable_object_with_qwidget_attribute(qtbot):
     )
 
     assert not called.is_set()
-    assert view._render_workers == {}
+    assert view._render_cleanup_owner.active_worker is None
     assert "Saliency could not be rendered" in view.error_label.text()
 
 
@@ -776,7 +802,7 @@ def test_runtime_guard_rejects_slotted_callable_with_qwidget_attribute(
     )
 
     assert not called.is_set()
-    assert view._render_workers == {}
+    assert view._render_cleanup_owner.active_worker is None
     assert "Saliency could not be rendered" in view.error_label.text()
 
 

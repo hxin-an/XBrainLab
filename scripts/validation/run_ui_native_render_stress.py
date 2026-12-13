@@ -12,6 +12,7 @@ import threading
 import time
 import traceback
 import weakref
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -57,23 +58,26 @@ from PyQt6.QtWidgets import QApplication, QLabel
 
 from scripts.validation.ui_navigation import open_workflow_panel
 from XBrainLab.backend.application import (
+    ApplicationService,
     ApplicationViewPublication,
     ApplyInterpretationCommand,
     PreviewInterpretationCommand,
     SaliencyPlanIdentity,
     SaliencyRenderData,
     SaliencyRenderPublication,
-    SaliencyRenderRequest,
     SaliencyRunIdentity,
     ScanSourceCommand,
     ValidateInterpretationCommand,
+    build_capability_policy,
     get_application_service,
 )
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationSnapshot,
-    OwnedWorkRegistry,
+    OwnedWorkKind,
+    OwnedWorkPhase,
 )
 from XBrainLab.backend.application.results import ChangedState, CommandResult
+from XBrainLab.backend.application.saliency_render import SaliencyRenderRequest
 from XBrainLab.backend.application.saliency_render_work import (
     SaliencyRenderWorkController,
 )
@@ -84,10 +88,7 @@ from XBrainLab.backend.application.state import (
     SaliencyRunCoverageSnapshot,
     VisualizationStateSnapshot,
 )
-from XBrainLab.backend.application.view_publication import ApplicationViewStore
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training.state import TrainingReadBoundary
-from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
 from XBrainLab.ui.main_window import MainWindow
 from XBrainLab.ui.panels.visualization.panel import VisualizationPanel
@@ -181,48 +182,48 @@ def _native_stress_render_data(sequence: int) -> SaliencyRenderData:
     )
 
 
-def _native_stress_render_publication(sequence: int) -> SaliencyRenderPublication:
-    generation = 10_000 + sequence
-    request = SaliencyRenderRequest(
-        publication_generation=generation,
-        run=SaliencyRunIdentity(
-            plan=SaliencyPlanIdentity(plan_index=0),
-            run_index=0,
-        ),
-        method="Gradient",
-    )
+_STRESS_RUN = SaliencyRunIdentity(SaliencyPlanIdentity(0), 0)
+
+
+def _native_stress_render_publication(
+    sequence: int, request: SaliencyRenderRequest | None = None
+) -> SaliencyRenderPublication:
+    if request is None:
+        request = SaliencyRenderRequest(
+            publication_generation=10_000 + sequence, run=_STRESS_RUN, method="Gradient"
+        )
     return SaliencyRenderPublication(
         request=request,
-        generation=generation,
+        generation=request.publication_generation,
         training_generation=1,
         data=_native_stress_render_data(sequence),
     )
 
 
-class _NativeStressApplicationRuntime(Observable):
-    """Minimal typed application publication fixture for product render stress."""
+class _StressSaliencyFixture:
+    """Supply detached data while the desktop owns cancellation and commit."""
 
-    def __init__(
-        self,
-        publication_identity: ApplicationViewPublication,
-    ) -> None:
-        super().__init__()
-        self._state = _native_stress_saliency_state()
-        self._store = ApplicationViewStore(
-            self._state,
-            TrainingReadBoundary.no_trainer(),
+    def __init__(self, service: ApplicationService) -> None:
+        identity = service.get_view_publication()
+        state = _native_stress_saliency_state()
+        self._publication = ApplicationViewPublication(
+            generation=identity.generation,
+            revision=identity.revision,
+            state=state,
+            capabilities=build_capability_policy(state),
         )
-        self._publication_generation = publication_identity.generation
-        self._publication_revision = publication_identity.revision
         self.render_publications_served = 0
         self.render_operations_started = 0
-        self._next_render_started: threading.Event | None = None
-        self._next_render_release: threading.Event | None = None
-        self._owned_work = OwnedWorkRegistry()
-        self._saliency_render_work = SaliencyRenderWorkController(
-            registry=self._owned_work,
+        self._barrier: tuple[threading.Event, threading.Event] | None = None
+        self._work = SaliencyRenderWorkController(
+            registry=service.owned_work,
             publish=self.get_saliency_render,
         )
+        self.prepare_saliency_render_variants = self._work.prepare_variants
+        self.finish_saliency_render = self._work.finish
+        self.enter_saliency_render_commit = self._work.enter_commit
+        self.cancel_owned_operation = service.cancel_owned_operation
+        self.get_owned_operation = service.get_owned_operation
 
     def block_next_render(
         self,
@@ -231,18 +232,13 @@ class _NativeStressApplicationRuntime(Observable):
         release: threading.Event,
     ) -> None:
         """Hold exactly one publication read for deterministic close coverage."""
-        if self._next_render_started is not None:
+        if self._barrier is not None:
             raise RuntimeError("A native stress render is already blocked.")
-        self._next_render_started = started
-        self._next_render_release = release
+        self._barrier = (started, release)
 
     def get_view_publication(self) -> ApplicationViewPublication:
         """Keep the synthetic panel inside the desktop revision ledger."""
-        return replace(
-            self._store.read(),
-            generation=self._publication_generation,
-            revision=self._publication_revision,
-        )
+        return deepcopy(self._publication)
 
     def execute(
         self,
@@ -255,10 +251,10 @@ class _NativeStressApplicationRuntime(Observable):
         return CommandResult.success_result(
             command_name=str(command_name),
             message="Native saliency publication fixture ready.",
-            state=self._state,
+            state=self._publication.state,
             changed_state=ChangedState(),
             diagnostics={
-                "visualization_publication_generation": self._publication_generation,
+                "visualization_publication_generation": self._publication.generation,
             },
         )
 
@@ -266,30 +262,21 @@ class _NativeStressApplicationRuntime(Observable):
         self,
         request: SaliencyRenderRequest,
     ) -> SaliencyRenderPublication:
-        expected_run = SaliencyRunIdentity(
-            plan=SaliencyPlanIdentity(0),
-            run_index=0,
-        )
         if (
-            request.publication_generation != self._publication_generation
-            or request.run != expected_run
+            request.publication_generation != self._publication.generation
+            or request.run != _STRESS_RUN
             or request.method != "Gradient"
         ):
             raise RuntimeError("Native stress received a stale saliency request.")
-        started = self._next_render_started
-        release = self._next_render_release
-        self._next_render_started = None
-        self._next_render_release = None
-        if started is not None and release is not None:
+        if self._barrier is not None:
+            started, release = self._barrier
+            self._barrier = None
             started.set()
             if not release.wait(timeout=15.0):
                 raise RuntimeError("Native stress render release timed out.")
         self.render_publications_served += 1
-        return SaliencyRenderPublication(
-            request=request,
-            generation=self._publication_generation,
-            training_generation=1,
-            data=_native_stress_render_data(self.render_publications_served),
+        return _native_stress_render_publication(
+            self.render_publications_served, request
         )
 
     def begin_saliency_render(
@@ -297,38 +284,7 @@ class _NativeStressApplicationRuntime(Observable):
         request: SaliencyRenderRequest,
     ) -> OwnedOperationSnapshot:
         self.render_operations_started += 1
-        return self._saliency_render_work.begin(request)
-
-    def prepare_saliency_render_variants(
-        self,
-        operation_id: str,
-        request: SaliencyRenderRequest,
-        *,
-        include_normalized: bool,
-    ) -> tuple[SaliencyRenderPublication, SaliencyRenderPublication | None]:
-        return self._saliency_render_work.prepare_variants(
-            operation_id,
-            request,
-            include_normalized=include_normalized,
-        )
-
-    def finish_saliency_render(
-        self,
-        operation_id: str,
-        phase: str,
-        *,
-        message: str = "",
-    ) -> None:
-        self._saliency_render_work.finish(operation_id, phase, message=message)
-
-    def enter_saliency_render_commit(self, operation_id: str) -> bool:
-        return self._saliency_render_work.enter_commit(operation_id)
-
-    def cancel_owned_operation(self, operation_id: str) -> bool:
-        return self._owned_work.cancel(operation_id)
-
-    def get_owned_operation(self, operation_id: str) -> OwnedOperationSnapshot:
-        return self._owned_work.snapshot(operation_id)
+        return self._work.begin(request)
 
 
 def _pump_events(app: QApplication, milliseconds: int = 30) -> None:
@@ -393,24 +349,21 @@ def _replace_visualization_panel_with_publication_fixture(
     *,
     app: QApplication,
     window: MainWindow,
-    runtime: _NativeStressApplicationRuntime,
+    runtime: _StressSaliencyFixture,
 ) -> VisualizationPanel:
     """Install a real product panel backed by typed application publications."""
-    previous_panel = cast(Any, open_workflow_panel(window, 4))
-    begin_shutdown = getattr(previous_panel, "begin_native_render_shutdown", None)
-    if callable(begin_shutdown):
-        begin_shutdown()
-    native_idle = getattr(previous_panel, "native_render_work_idle", None)
-    if callable(native_idle):
-        _pump_until(app, lambda: bool(native_idle()), timeout_seconds=8.0)
-    finalize = getattr(previous_panel, "finalize_native_render_resources", None)
-    if callable(finalize):
-        _pump_until(app, lambda: bool(finalize()), timeout_seconds=8.0)
+    previous_panel = open_workflow_panel(window, 4)
+    if not isinstance(previous_panel, VisualizationPanel):
+        raise RuntimeError("Expected the product Visualization panel.")
+    previous_panel.begin_native_render_shutdown()
+    _pump_until(app, previous_panel.native_render_work_idle, timeout_seconds=8.0)
+    _pump_until(
+        app, previous_panel.finalize_native_render_resources, timeout_seconds=8.0
+    )
 
     panel = VisualizationPanel(
         parent=window,
         query_port=runtime,
-        publication_port=runtime,
         action_port=runtime,
     )
     panel.resize(1100, 700)
@@ -436,7 +389,7 @@ def _three_d_actor_count(plotter: object) -> int:
     renderer = getattr(plotter, "renderer", None)
     actors = getattr(renderer, "actors", None)
     try:
-        return len(actors)
+        return len(actors) if actors is not None else 0
     except TypeError:
         return 0
 
@@ -446,7 +399,7 @@ def _visible_3d_message(view: Saliency3DPlotWidget) -> str:
     for index in range(view.plot_layout.count()):
         item = view.plot_layout.itemAt(index)
         widget = item.widget() if item is not None else None
-        if isinstance(widget, QLabel) and widget.isVisible():
+        if widget is not None and isinstance(widget, QLabel) and widget.isVisible():
             messages.append(widget.text())
     return " ".join(messages)
 
@@ -455,7 +408,7 @@ def _exercise_product_saliency_tabs(
     *,
     app: QApplication,
     panel: VisualizationPanel,
-    runtime: _NativeStressApplicationRuntime,
+    runtime: _StressSaliencyFixture,
     process: psutil.Process,
     cycles: int,
     native_render_scope: str,
@@ -913,7 +866,9 @@ def _exercise_saliency_lifecycle(
         owner = view._render_cleanup_owner
         if owner.active_worker_count != 1:
             raise RuntimeError("Cleanup owner did not retain the active worker.")
-        worker = next(iter(view._render_workers.values()))
+        worker = owner.active_worker
+        if worker is None:
+            raise RuntimeError("Owned saliency worker disappeared during capture.")
         worker_ref = weakref.ref(worker)
         signals_ref = weakref.ref(worker.signals)
         worker = None
@@ -1088,7 +1043,7 @@ def _exercise_active_render_close(
     app: QApplication,
     window: MainWindow,
     visualization_panel: VisualizationPanel,
-    runtime: _NativeStressApplicationRuntime,
+    runtime: _StressSaliencyFixture,
     application_service: Any,
     thread_pool: QThreadPool,
     interactive_3d_status: str,
@@ -1132,6 +1087,9 @@ def _exercise_active_render_close(
         visualization_panel.mark_refresh_dirty()
         _activate_saliency_tab(visualization_panel, 0)
         _pump_until(app, render_started.is_set, timeout_seconds=3.0)
+        render = application_service.get_active_owned_operation(OwnedWorkKind.RENDER)
+        if render is None or render.phase is not OwnedWorkPhase.RUNNING:
+            raise RuntimeError("Desktop does not own the blocked native render.")
         if visualization_panel.native_render_work_idle():
             raise RuntimeError(
                 "Product visualization render did not retain active close ownership."
@@ -1217,6 +1175,11 @@ def _exercise_active_render_close(
             del visualization_panel.finalize_native_render_resources
         render_release.set()
         unrelated_release.set()
+    if (
+        application_service.get_owned_operation(render.operation_id).phase
+        is not OwnedWorkPhase.CANCELLED
+    ):
+        raise RuntimeError("Desktop did not cancel the blocked native render.")
     _pump_until(app, unrelated_finished.is_set, timeout_seconds=3.0)
     _pump_until(
         app,
@@ -1370,9 +1333,7 @@ def _measure_render_lifecycle(
         _exercise_render_cycle(app=app, window=window, panel=panel, cycle=cycle + 1)
 
     saliency_metrics = _exercise_saliency_lifecycle(app=app, cycles=cycles)
-    publication_runtime = _NativeStressApplicationRuntime(
-        service.get_view_publication(),
-    )
+    publication_runtime = _StressSaliencyFixture(service)
     visualization_panel = _replace_visualization_panel_with_publication_fixture(
         app=app,
         window=window,

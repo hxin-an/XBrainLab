@@ -68,7 +68,7 @@ from XBrainLab.ui.panels.visualization import panel as panel_module
 from XBrainLab.ui.panels.visualization.panel import (
     VisualizationPanel,
     _NativeRenderBinding,
-    _SaliencyRenderTask,
+    _SaliencyRenderJob,
 )
 from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import (
     BaseSaliencyView,
@@ -400,7 +400,7 @@ def test_saliency_render_worker_start_failure_terminalizes_and_allows_retry(
             method_coverage(),
         ),
     )
-    task = panel._current_saliency_render_task()
+    task = panel._current_saliency_request()
     assert task is not None
     runtime = cast(Any, panel._query_port)
     first_worker, retry_worker = MagicMock(), MagicMock()
@@ -412,10 +412,9 @@ def test_saliency_render_worker_start_failure_terminalizes_and_allows_retry(
 
     panel._request_saliency_render(task)
 
-    failed_id = workers.call_args.args[2].operation_id
+    failed_id = workers.call_args.args[3]
     assert runtime.get_owned_operation(failed_id).phase is OwnedWorkPhase.FAILED
-    assert panel._saliency_render_worker is None
-    assert panel._saliency_render_active_task is None
+    assert panel._saliency_render_job is None
     assert panel.native_render_work_idle()
     assert panel._saliency_operation_presenter.active_operation_id is None
     current_widget.show_error.assert_called_once_with(
@@ -425,9 +424,9 @@ def test_saliency_render_worker_start_failure_terminalizes_and_allows_retry(
     panel._request_saliency_render(task)
 
     retry_worker.start.assert_called_once_with()
-    assert panel._saliency_render_worker is retry_worker
-    assert panel._saliency_render_active_task is not None
-    retry_id = panel._saliency_render_active_task.operation_id
+    assert panel._saliency_render_job is not None
+    assert panel._saliency_render_job.worker is retry_worker
+    retry_id = panel._saliency_render_job.operation_id
     assert retry_id != failed_id
     panel._on_saliency_render_finished(retry_worker)
     assert runtime.get_owned_operation(retry_id).phase is OwnedWorkPhase.CANCELLED
@@ -3405,13 +3404,10 @@ def test_visualization_panel_refuses_real_study_query_none_domain_fallback(
 def test_saliency_render_loader_only_returns_expected_stale_errors(
     monkeypatch, expected_stale
 ):
-    task = _SaliencyRenderTask(
-        SaliencyRenderRequest(
-            publication_generation=1,
-            run=SaliencyRunIdentity(SaliencyPlanIdentity(0), 0),
-            method="Gradient",
-        ),
-        "render-owned",
+    request = SaliencyRenderRequest(
+        publication_generation=1,
+        run=SaliencyRunIdentity(SaliencyPlanIdentity(0), 0),
+        method="Gradient",
     )
     error = PreconditionError(
         "Results changed", diagnostics={"saliency_render_stale": expected_stale}
@@ -3426,14 +3422,16 @@ def test_saliency_render_loader_only_returns_expected_stale_errors(
         prepare,
     )
     if expected_stale:
-        assert VisualizationPanel._load_saliency_render(object(), task) == (
-            task,
+        assert VisualizationPanel._load_saliency_render(
+            object(), request, "render-owned"
+        ) == (
+            request,
             error,
             None,
         )
     else:
         with pytest.raises(PreconditionError) as failure:
-            VisualizationPanel._load_saliency_render(object(), task)
+            VisualizationPanel._load_saliency_render(object(), request, "render-owned")
         assert failure.value is error
 
 
@@ -3448,19 +3446,17 @@ def test_saliency_render_errors_follow_current_lineage_and_release_busy(
         method="Gradient",
     )
     operation = panel._query_port.begin_saliency_render(request)
-    task = _SaliencyRenderTask(request, operation.operation_id)
-    current = _SaliencyRenderTask(
-        replace(
-            request,
-            publication_generation=2 if kind == "obsolete_stale" else 1,
-            normalize=True,
-        ),
+    current = replace(
+        request,
+        publication_generation=2 if kind == "obsolete_stale" else 1,
+        normalize=True,
     )
     worker = object()
-    panel._saliency_render_worker = worker
-    panel._saliency_render_active_task = task
+    panel._saliency_render_job = _SaliencyRenderJob(
+        worker, request, operation.operation_id
+    )
     panel._saliency_compute_in_progress = True
-    monkeypatch.setattr(panel, "_current_saliency_render_task", lambda: current)
+    monkeypatch.setattr(panel, "_current_saliency_request", lambda: current)
     monkeypatch.setattr(
         panel, "_saliency_compute_awaits_current_render", lambda generation: True
     )
@@ -3477,7 +3473,7 @@ def test_saliency_render_errors_follow_current_lineage_and_release_busy(
     if kind == "current_failure":
         panel._on_saliency_render_error(worker, (type(error), error, ""))
     else:
-        panel._on_saliency_render_ready(worker, (task, error, None))
+        panel._on_saliency_render_ready(worker, (request, error, None))
     if kind == "obsolete_stale":
         assert panel._saliency_compute_in_progress
         widget.show_error.assert_not_called()
@@ -3670,21 +3666,22 @@ def test_subject_stale_result_cannot_replace_new_selection(subject_panel):
     with QSignalBlocker(panel.subject_combo):
         panel.subject_combo.setCurrentIndex(2)
     operation = panel._query_port.begin_saliency_render(old_publication.request)
-    old_task = _SaliencyRenderTask(old_publication.request, operation.operation_id)
     worker = object()
-    panel._saliency_render_worker = worker
-    panel._saliency_render_active_task = old_task
+    panel._saliency_render_job = _SaliencyRenderJob(
+        worker, old_publication.request, operation.operation_id
+    )
     panel.tab_map.update_plot.reset_mock()
-    panel._on_saliency_render_ready(worker, (old_task, old_publication, None))
+    panel._on_saliency_render_ready(
+        worker, (old_publication.request, old_publication, None)
+    )
     assert (
         panel._query_port.get_owned_operation(operation.operation_id).phase
         is OwnedWorkPhase.CANCELLED
     )
     panel.tab_map.update_plot.assert_not_called()
     assert panel.subject_combo.currentData() == 9
-    assert panel._saliency_render_cache.get(old_task.request) is None
-    panel._saliency_render_worker = None
-    panel._saliency_render_active_task = None
+    assert panel._saliency_render_cache.get(old_publication.request) is None
+    panel._on_saliency_render_finished(worker)
 
 
 def test_subject_change_cancels_bound_native_render_before_update(

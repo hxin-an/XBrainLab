@@ -574,9 +574,9 @@ def test_visualization_retries_cross_fold_summary_after_terminal_publication(
 
     assert render_attempts_before_result == [5]
     assert panel.run_combo.currentData() == selected
-    task = requested.call_args.args[0]
-    assert task.request.run == selected
-    assert task.request.publication_generation == 5
+    request = requested.call_args.args[0]
+    assert request.run == selected
+    assert request.publication_generation == 5
 
 
 def test_visualization_ignores_irrelevant_application_revision(qtbot) -> None:

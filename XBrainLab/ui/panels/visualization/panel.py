@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
@@ -194,12 +194,15 @@ def explanation_provenance_text(
     return " · ".join((*identity, aggregation))
 
 
-@dataclass(frozen=True, slots=True)
-class _SaliencyRenderTask:
-    """One exact saliency publication requested outside the GUI thread."""
+@dataclass(slots=True)
+class _SaliencyRenderJob:
+    """One worker owns the pending selection until Qt delivers finished."""
 
+    worker: PythonThreadWorker
     request: SaliencyRenderRequest
-    operation_id: str = field(default="", compare=False)
+    operation_id: str
+    pending: SaliencyRenderRequest | None = None
+    discarded: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,10 +273,7 @@ class VisualizationPanel(BasePanel):
         self._saliency_action_requires_recompute = False
         self._native_render_shutdown_requested = False
         self._native_render_resources_finalized = False
-        self._saliency_render_worker: PythonThreadWorker | None = None
-        self._saliency_render_active_task: _SaliencyRenderTask | None = None
-        self._saliency_render_pending_task: _SaliencyRenderTask | None = None
-        self._saliency_render_result_seen = False
+        self._saliency_render_job: _SaliencyRenderJob | None = None
         self._native_render_bindings: dict[_SaliencyView, _NativeRenderBinding] = {}
 
         super().__init__(parent=parent)
@@ -904,12 +904,12 @@ class VisualizationPanel(BasePanel):
                 operation_id,
                 runtime=cast("ApplicationUiRuntime", self._action_port),
             )
-        self._saliency_render_pending_task = None
-        active_task = self._saliency_render_active_task
-        if active_task is not None and active_task.operation_id:
+        job = self._saliency_render_job
+        if job is not None:
+            job.pending = None
             cancel_application_operation(
                 self,
-                active_task.operation_id,
+                job.operation_id,
                 runtime=cast("ApplicationUiRuntime", self._query_port),
             )
         for widget in tuple(self._native_render_bindings):
@@ -919,7 +919,7 @@ class VisualizationPanel(BasePanel):
 
     def native_render_work_idle(self) -> bool:
         """Return true after every saliency worker reaches terminal cleanup."""
-        return self._saliency_render_worker is None and all(
+        return self._saliency_render_job is None and all(
             view.native_render_work_idle() for view in self._saliency_views()
         )
 
@@ -1168,10 +1168,7 @@ class VisualizationPanel(BasePanel):
             return
         render_publication = self._saliency_render_cache.get(publication_request)
         if render_publication is None:
-            task = _SaliencyRenderTask(
-                request=publication_request,
-            )
-            self._request_saliency_render(task)
+            self._request_saliency_render(publication_request)
             current_widget.show_message(
                 (
                     "Preparing the All Folds saliency summary..."
@@ -1191,7 +1188,8 @@ class VisualizationPanel(BasePanel):
         self._saliency_render_cache.clear()
         # A normalized load also prepares raw data. Switching back to raw while
         # loading can therefore satisfy the queued request immediately.
-        self._saliency_render_pending_task = None
+        if self._saliency_render_job is not None:
+            self._saliency_render_job.pending = None
         self._sync_subject_choices(render_publication)
         selected_values = render_publication.data.saliency_by_class.get(
             selected_label_key
@@ -1284,21 +1282,14 @@ class VisualizationPanel(BasePanel):
         if hasattr(self, "sidebar"):
             self.sidebar.refresh_view_controls()
 
-    def _request_saliency_render(self, task: _SaliencyRenderTask) -> None:
+    def _request_saliency_render(self, request: SaliencyRenderRequest) -> None:
         if self._native_render_shutdown_requested:
             return
-        worker = self._saliency_render_worker
-        # Ownership lasts until the queued ``finished`` callback runs.  The
-        # Python thread may already have exited while Qt still has result and
-        # finished signals queued, so replacing it based on ``is_alive`` would
-        # lose the terminal callback and can publish stale work.
-        if worker is not None:
-            self._saliency_render_pending_task = (
-                None
-                if task == self._saliency_render_active_task
-                and not self._saliency_render_result_seen
-                else task
-            )
+        job = self._saliency_render_job
+        if job is not None:
+            # An exited thread can still have queued Qt callbacks. Keep only the
+            # latest selection, retrying the original if its result was discarded.
+            job.pending = request if job.discarded or request != job.request else None
             return
         runtime = self._query_port
         if runtime is None:
@@ -1307,46 +1298,39 @@ class VisualizationPanel(BasePanel):
             return
         operation = begin_saliency_render_operation(
             self,
-            replace(task.request, normalize=False),
+            replace(request, normalize=False),
             runtime=cast("ApplicationUiRuntime", runtime),
         )
         if operation is None:
             self._set_saliency_render_status(self._current_saliency_view(), "failed")
             return
-        task = replace(task, operation_id=operation.operation_id)
-        self._saliency_render_active_task = task
-        self._set_saliency_render_status(
-            self._current_saliency_view(),
-            "running",
-            operation_id=task.operation_id,
-        )
-        self._saliency_operation_presenter.bind(
-            task.operation_id,
-            stage="Queued saliency render",
-        )
-        self._saliency_render_pending_task = None
-        self._saliency_render_result_seen = False
         worker = PythonThreadWorker(
             self._load_saliency_render,
             runtime,
-            task,
+            request,
+            operation.operation_id,
             name="xbrainlab-saliency-publication",
         )
-        self._saliency_render_worker = worker
+        self._saliency_render_job = _SaliencyRenderJob(
+            worker, request, operation.operation_id
+        )
+        self._set_saliency_render_status(
+            self._current_saliency_view(),
+            "running",
+            operation_id=operation.operation_id,
+        )
+        self._saliency_operation_presenter.bind(
+            operation.operation_id,
+            stage="Queued saliency render",
+        )
         worker.signals.result.connect(
-            lambda result, owned_worker=worker: self._on_saliency_render_ready(
-                owned_worker,
-                result,
-            )
+            lambda result: self._on_saliency_render_ready(worker, result)
         )
         worker.signals.error.connect(
-            lambda error, owned_worker=worker: self._on_saliency_render_error(
-                owned_worker,
-                error,
-            )
+            lambda error: self._on_saliency_render_error(worker, error)
         )
         worker.signals.finished.connect(
-            lambda owned_worker=worker: self._on_saliency_render_finished(owned_worker)
+            lambda: self._on_saliency_render_finished(worker)
         )
         try:
             worker.start()
@@ -1355,7 +1339,7 @@ class VisualizationPanel(BasePanel):
             failure_message = "Saliency render worker could not start."
             try:
                 terminalized = self._finish_render_operation(
-                    task.operation_id,
+                    operation.operation_id,
                     "failed",
                     failure_message,
                 )
@@ -1368,57 +1352,46 @@ class VisualizationPanel(BasePanel):
             if not terminalized:
                 fail_application_operation(
                     self,
-                    task.operation_id,
+                    operation.operation_id,
                     message=failure_message,
                     runtime=cast("ApplicationUiRuntime", runtime),
                 )
-            self._saliency_render_worker = None
-            self._saliency_render_active_task = None
-            self._saliency_render_result_seen = False
+            self._saliency_render_job = None
             self._saliency_operation_presenter.refresh()
             self._set_saliency_render_status(
                 self._current_saliency_view(),
                 "failed",
-                operation_id=task.operation_id,
+                operation_id=operation.operation_id,
             )
             self._show_current_render_error()
 
     @staticmethod
     def _load_saliency_render(
         runtime,
-        task: _SaliencyRenderTask,
+        request: SaliencyRenderRequest,
+        operation_id: str,
     ):
-        raw_request = replace(task.request, normalize=False)
+        raw_request = replace(request, normalize=False)
         try:
             variants = prepare_saliency_render_variants_operation(
                 None,
-                task.operation_id,
+                operation_id,
                 raw_request,
-                include_normalized=task.request.normalize,
+                include_normalized=request.normalize,
                 runtime=runtime,
             )
         except PreconditionError as error:
             if error.diagnostics.get("saliency_render_stale") is not True:
                 raise
-            return task, error, None
+            return request, error, None
         if variants is None:
             raise RuntimeError("Saliency render publication is unavailable")
         raw_publication, normalized_publication = variants
         if not isinstance(raw_publication, SaliencyRenderPublication):
             raise RuntimeError("Saliency render publication is unavailable")
-        return task, raw_publication, normalized_publication
+        return request, raw_publication, normalized_publication
 
-    @staticmethod
-    def _saliency_tasks_share_lineage(
-        first: _SaliencyRenderTask,
-        second: _SaliencyRenderTask,
-    ) -> bool:
-        return replace(first.request, normalize=False) == replace(
-            second.request,
-            normalize=False,
-        )
-
-    def _current_saliency_render_task(self) -> _SaliencyRenderTask | None:
+    def _current_saliency_request(self) -> SaliencyRenderRequest | None:
         publication = self._application_view_publication
         run = self.run_combo.currentData()
         if (
@@ -1427,13 +1400,12 @@ class VisualizationPanel(BasePanel):
             or not isinstance(run, (SaliencyRunIdentity, SaliencyCrossFoldIdentity))
         ):
             return None
-        request = self._render_request(
+        return self._render_request(
             publication,
             run,
             self.method_combo.currentText(),
             self._current_saliency_view(),
         )
-        return _SaliencyRenderTask(request)
 
     def _render_request(
         self, publication, run, method, widget
@@ -1458,51 +1430,54 @@ class VisualizationPanel(BasePanel):
 
     def _accept_render_callback(
         self, worker: PythonThreadWorker
-    ) -> _SaliencyRenderTask | None:
-        """Only the active worker can publish a result for the current selection."""
-        if self._saliency_render_worker is not worker:
+    ) -> _SaliencyRenderJob | None:
+        job = self._saliency_render_job
+        if job is None or job.worker is not worker:
             return None
-        task = self._saliency_render_active_task
         if self._native_render_shutdown_requested:
-            if task is not None and task.operation_id:
-                self._finish_render_operation(task.operation_id, "cancelled")
+            self._finish_render_operation(job.operation_id, "cancelled")
             return None
-        self._saliency_render_result_seen = True
-        if task is None:
+        job.discarded = True
+        current = self._current_saliency_request()
+        if (
+            current is None
+            or replace(current, normalize=job.request.normalize) != job.request
+        ):
+            self._finish_render_operation(job.operation_id, "cancelled")
             return None
-        current = self._current_saliency_render_task()
-        if current is None or not self._saliency_tasks_share_lineage(task, current):
-            self._finish_render_operation(task.operation_id, "cancelled")
-            return None
-        return task
+        return job
 
     def _on_saliency_render_ready(
         self,
         worker: PythonThreadWorker,
         result: object,
     ) -> None:
-        task = self._accept_render_callback(worker)
-        if task is None:
+        job = self._accept_render_callback(worker)
+        if job is None:
             return
-        if not isinstance(result, tuple) or len(result) != 3 or result[0] is not task:
+        if (
+            not isinstance(result, tuple)
+            or len(result) != 3
+            or result[0] is not job.request
+        ):
             self._fail_saliency_render(
-                task, "Saliency render worker returned an invalid result."
+                job, "Saliency render worker returned an invalid result."
             )
             return
         _, raw_publication, normalized_publication = result
         if isinstance(raw_publication, PreconditionError):
-            self._fail_saliency_render(task, raw_publication)
+            self._fail_saliency_render(job, raw_publication)
             return
-        variants = [(replace(task.request, normalize=False), raw_publication)]
-        if task.request.normalize:
-            variants.append((task.request, normalized_publication))
+        variants = [(replace(job.request, normalize=False), raw_publication)]
+        if job.request.normalize:
+            variants.append((job.request, normalized_publication))
         if any(
             not self._render_publication_matches_request(publication, request)
-            or publication.operation_id != task.operation_id
+            or publication.operation_id != job.operation_id
             for request, publication in variants
         ):
             self._finish_render_operation(
-                task.operation_id,
+                job.operation_id,
                 "failed",
                 "Saliency render publication identity changed.",
             )
@@ -1513,10 +1488,10 @@ class VisualizationPanel(BasePanel):
             return
         self._saliency_render_cache = dict(variants)
         # The active result is now accepted into the exact-lineage cache. A
-        # synchronous ``on_update`` may request the same task while the worker's
+        # synchronous ``on_update`` may request the same job while the worker's
         # queued ``finished`` signal still owns cleanup; that is not a discarded
         # result and must not schedule a duplicate backend publication.
-        self._saliency_render_result_seen = False
+        job.discarded = False
         self.on_update()
 
     def _on_saliency_render_error(
@@ -1524,16 +1499,16 @@ class VisualizationPanel(BasePanel):
         worker: PythonThreadWorker,
         error: tuple,
     ) -> None:
-        task = self._accept_render_callback(worker)
-        if task is not None:
-            self._fail_saliency_render(task, error[1] if len(error) > 1 else error)
+        job = self._accept_render_callback(worker)
+        if job is not None:
+            self._fail_saliency_render(job, error[1] if len(error) > 1 else error)
 
-    def _fail_saliency_render(self, task: _SaliencyRenderTask, detail: object) -> None:
+    def _fail_saliency_render(self, job: _SaliencyRenderJob, detail: object) -> None:
         if (
             isinstance(detail, PreconditionError)
             and detail.diagnostics.get("saliency_render_stale") is True
         ):
-            self._finish_render_operation(task.operation_id, "cancelled")
+            self._finish_render_operation(job.operation_id, "cancelled")
             widget = self._current_saliency_view()
             self._set_saliency_render_status(widget, "cancelled")
             if widget is not None:
@@ -1543,34 +1518,23 @@ class VisualizationPanel(BasePanel):
                 )
         else:
             logger.error("Saliency render publication failed: %s", detail)
-            self._finish_render_operation(task.operation_id, "failed", str(detail))
+            self._finish_render_operation(job.operation_id, "failed", str(detail))
             self._set_saliency_render_status(self._current_saliency_view(), "failed")
             self._show_current_render_error()
-        self._settle_rendered_compute(task.request.publication_generation)
+        self._settle_rendered_compute(job.request.publication_generation)
 
     def _on_saliency_render_finished(self, worker: PythonThreadWorker) -> None:
-        if self._saliency_render_worker is not worker:
+        job = self._saliency_render_job
+        if job is None or job.worker is not worker:
             return
-        active_task = self._saliency_render_active_task
-        self._saliency_render_worker = None
-        self._saliency_render_active_task = None
-        self._saliency_render_result_seen = False
-        pending = self._saliency_render_pending_task
-        self._saliency_render_pending_task = None
-        if (
-            active_task is not None
-            and active_task.operation_id
-            and not any(
-                binding.operation_id == active_task.operation_id
-                for binding in self._native_render_bindings.values()
-            )
+        self._saliency_render_job = None
+        if not any(
+            binding.operation_id == job.operation_id
+            for binding in self._native_render_bindings.values()
         ):
-            self._finish_render_operation(
-                active_task.operation_id,
-                "cancelled",
-            )
-        if pending is not None and not self._native_render_shutdown_requested:
-            self._request_saliency_render(pending)
+            self._finish_render_operation(job.operation_id, "cancelled")
+        if job.pending is not None and not self._native_render_shutdown_requested:
+            self._request_saliency_render(job.pending)
 
     @staticmethod
     def _render_publication_matches_request(

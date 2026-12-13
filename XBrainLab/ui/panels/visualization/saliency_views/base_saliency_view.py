@@ -555,9 +555,8 @@ class _RenderCleanupOwner(QObject):
         super().__init__(app)
         self._view_ref: Callable[[], BaseSaliencyView | None] = weakref.ref(view)
         self._view_identity = id(view)
-        self._jobs: dict[int, _OwnedRenderJob] = {}
-        self.workers: dict[int, Worker] = {}
-        self._signal_generations: dict[int, int] = {}
+        # The coordinator grants a single lease through the queued finished slot.
+        self._job: _OwnedRenderJob | None = None
         self._view_detached = False
         self._thread_pool = QThreadPool(self)
         self._thread_pool.setMaxThreadCount(1)
@@ -565,7 +564,11 @@ class _RenderCleanupOwner(QObject):
 
     @property
     def active_worker_count(self) -> int:
-        return len(self._jobs)
+        return int(self._job is not None)
+
+    @property
+    def active_worker(self) -> Worker | None:
+        return self._job.worker if self._job is not None else None
 
     @property
     def thread_pool(self) -> QThreadPool:
@@ -582,36 +585,25 @@ class _RenderCleanupOwner(QObject):
         worker: Worker,
         cancellation: threading.Event,
     ) -> None:
-        job = _OwnedRenderJob(
-            request=request,
-            worker=worker,
-            cancellation=cancellation,
-        )
-        self._jobs[request.generation] = job
-        self.workers[request.generation] = worker
-        self._signal_generations[id(worker.signals)] = request.generation
+        if self._job is not None:
+            raise RuntimeError("A saliency worker already owns this view.")
+        self._job = _OwnedRenderJob(request, worker, cancellation)
         _ACTIVE_RENDER_CLEANUP_OWNERS.add(self)
 
-    def release_start_failure(
-        self,
-        generation: int,
-        worker: Worker,
-    ) -> bool:
-        job = self._jobs.get(generation)
-        if job is not None and job.worker is not worker:
-            return False
-        self._jobs.pop(generation, None)
-        self.workers.pop(generation, None)
-        self._signal_generations.pop(id(worker.signals), None)
+    def release_start_failure(self, worker: Worker) -> None:
+        if worker is self.active_worker:
+            self._job = None
         self._disconnect_worker(worker)
         self._release_owner_if_idle()
-        return job is not None
+
+    def cancel_active(self) -> None:
+        if self._job is not None:
+            self._job.cancellation.set()
 
     def detach_view(self) -> None:
         self._view_detached = True
         self._view_ref = lambda: None
-        for job in self._jobs.values():
-            job.cancellation.set()
+        self.cancel_active()
         self._release_owner_if_idle()
 
     def _live_view(self) -> BaseSaliencyView | None:
@@ -620,18 +612,17 @@ class _RenderCleanupOwner(QObject):
             return None
         return view
 
-    def _generation_for_sender(self) -> int | None:
-        sender = self.sender()
-        if sender is None:
-            return None
-        return self._signal_generations.get(id(sender))
+    def _sender_job(self) -> _OwnedRenderJob | None:
+        job = self._job
+        return job if job is not None and self.sender() is job.worker.signals else None
 
     @pyqtSlot(object)
     def _on_result(self, outcome: object) -> None:
         if not isinstance(outcome, _RenderOutcome):
             logger.error("Saliency renderer returned an invalid result.")
             return
-        if outcome.generation not in self._jobs:
+        job = self._sender_job()
+        if job is None or outcome.generation != job.request.generation:
             outcome.close_figure()
             return
         _MATPLOTLIB_RENDER_COORDINATOR.enter_gui_phase(
@@ -646,40 +637,25 @@ class _RenderCleanupOwner(QObject):
 
     @pyqtSlot(tuple)
     def _on_error(self, error: tuple[Any, Any, str]) -> None:
-        generation = self._generation_for_sender()
-        if generation is None:
-            return
-        job = self._jobs.get(generation)
-        if job is None:
-            return
-        _MATPLOTLIB_RENDER_COORDINATOR.enter_gui_phase(
-            self._view_identity,
-            generation,
-        )
-        outcome = _RenderOutcome(
-            generation=generation,
-            context=job.request.context,
-            publication_generation=job.request.publication_generation,
-            error=error,
-        )
-        view = self._live_view()
-        if view is not None:
-            view._consume_render_outcome(outcome)
+        job = self._sender_job()
+        if job is not None:
+            self._on_result(
+                _RenderOutcome(
+                    generation=job.request.generation,
+                    context=job.request.context,
+                    publication_generation=job.request.publication_generation,
+                    error=error,
+                )
+            )
 
     @pyqtSlot()
     def _on_finished(self) -> None:
-        generation = self._generation_for_sender()
-        if generation is None:
-            return
-        job = self._jobs.pop(generation, None)
+        job = self._sender_job()
         if job is None:
             return
-        self.workers.pop(generation, None)
-        self._signal_generations.pop(id(job.worker.signals), None)
+        self._job = None
         self._disconnect_worker(job.worker)
-        view = self._live_view()
-        if view is not None:
-            view._render_worker_finished(generation, job.worker)
+        generation = job.request.generation
         _MATPLOTLIB_RENDER_COORDINATOR.complete(
             self._view_identity,
             generation,
@@ -697,7 +673,7 @@ class _RenderCleanupOwner(QObject):
                 signal.disconnect(slot)
 
     def _release_owner_if_idle(self) -> None:
-        if self._jobs:
+        if self._job is not None:
             return
         _ACTIVE_RENDER_CLEANUP_OWNERS.discard(self)
         if self._view_detached:
@@ -785,8 +761,6 @@ class BaseSaliencyView(QWidget):
         self._plot_generation = 0
         self._render_publication_generation: int | None = None
         self._render_cleanup_owner = _RenderCleanupOwner(self)
-        self._render_workers = self._render_cleanup_owner.workers
-        self._active_render_cancellation: threading.Event | None = None
         self._render_shutdown_requested = False
         self._closed = False
         self._native_plot_cleanup_owner: _NativePlotCleanupOwner | None = None
@@ -1193,8 +1167,7 @@ class BaseSaliencyView(QWidget):
             publication_generation=publication_generation,
             render_fn=render_fn,
         )
-        if self._render_workers:
-            self._cancel_active_render()
+        self._render_cleanup_owner.cancel_active()
         _MATPLOTLIB_RENDER_COORDINATOR.submit_render(self, request)
 
     def _prepare_for_render_request(self, request: _RenderRequest) -> None:
@@ -1220,20 +1193,14 @@ class BaseSaliencyView(QWidget):
             ),
             configure_worker=self._render_cleanup_owner.connect_worker,
             thread_pool_factory=lambda: self._render_cleanup_owner.thread_pool,
-            retain_worker=lambda worker: self._retain_render_worker(
+            retain_worker=lambda worker: self._render_cleanup_owner.retain(
                 request,
                 worker,
                 cancellation,
             ),
-            release_worker=lambda worker: (
-                self._render_cleanup_owner.release_start_failure(
-                    request.generation,
-                    worker,
-                )
-            ),
+            release_worker=self._render_cleanup_owner.release_start_failure,
         )
         if start_error is not None:
-            self._active_render_cancellation = None
             if self._is_current_render_request(request):
                 self._display_error(
                     _worker_start_failure_message(
@@ -1253,31 +1220,6 @@ class BaseSaliencyView(QWidget):
             and request.generation == self._plot_generation
             and request.publication_generation == self._render_publication_generation
         )
-
-    def _cancel_active_render(self) -> None:
-        if self._active_render_cancellation is not None:
-            self._active_render_cancellation.set()
-
-    def _retain_render_worker(
-        self,
-        request: _RenderRequest,
-        worker: Worker,
-        cancellation: threading.Event,
-    ) -> None:
-        self._render_cleanup_owner.retain(
-            request,
-            worker,
-            cancellation,
-        )
-        self._active_render_cancellation = cancellation
-
-    def _render_worker_finished(
-        self,
-        generation: int,
-        worker: Worker,
-    ) -> None:
-        del generation, worker
-        self._active_render_cancellation = None
 
     @pyqtSlot(object)
     def _consume_render_outcome(self, outcome: object) -> None:
@@ -1369,7 +1311,7 @@ class BaseSaliencyView(QWidget):
         self._plot_generation += 1
         self._render_publication_generation = None
         _MATPLOTLIB_RENDER_COORDINATOR.cancel_render_requests(self)
-        self._cancel_active_render()
+        self._render_cleanup_owner.cancel_active()
 
     def invalidate_render_publication(self) -> None:
         """Reject every callback owned by an older application publication."""
@@ -1450,7 +1392,6 @@ class BaseSaliencyView(QWidget):
             self._render_shutdown_requested = True
             self._cancel_pending_render()
             self._render_cleanup_owner.detach_view()
-            self._active_render_cancellation = None
         owner = self._detach_native_plot_resources()
         _MATPLOTLIB_RENDER_COORDINATOR.finalize_plot(owner)
         return self.native_render_resources_finalized()

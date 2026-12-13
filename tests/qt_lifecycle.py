@@ -15,21 +15,15 @@ if TYPE_CHECKING:
     from XBrainLab.ui.chat.transcript_view import ChatTranscriptView
 
 
-def run_native_stress(script: str, marker: str, **environment: str) -> dict[str, Any]:
-    """Require one successful native child report without interpreter aborts."""
-    root = Path(__file__).resolve().parents[1]
+def run_native_child(*arguments: str, timeout: int, **environment: str) -> str:
+    """Fail on crashes and allocator corruption even when the child exits zero."""
     completed = subprocess.run(  # noqa: S603
-        [
-            sys.executable,
-            str(root / "scripts" / "validation" / script),
-            "--cycles",
-            "8",
-        ],
-        cwd=root,
+        [sys.executable, *arguments],
+        cwd=Path(__file__).resolve().parents[1],
         env={**os.environ, "MPLBACKEND": "Agg", **environment},
         text=True,
         capture_output=True,
-        timeout=120,
+        timeout=timeout,
         check=False,
     )
     combined = f"{completed.stdout}\n{completed.stderr}".casefold()
@@ -41,9 +35,22 @@ def run_native_stress(script: str, marker: str, **environment: str) -> dict[str,
         "core dumped",
     ):
         assert symptom not in combined, combined
+    return completed.stdout
+
+
+def run_native_stress(script: str, marker: str, **environment: str) -> dict[str, Any]:
+    """Require one successful native child report without interpreter aborts."""
+    root = Path(__file__).resolve().parents[1]
+    output = run_native_child(
+        str(root / "scripts" / "validation" / script),
+        "--cycles",
+        "8",
+        timeout=120,
+        **environment,
+    )
     (report,) = [
         line.removeprefix(marker)
-        for line in completed.stdout.splitlines()
+        for line in output.splitlines()
         if line.startswith(marker)
     ]
     result = json.loads(report)

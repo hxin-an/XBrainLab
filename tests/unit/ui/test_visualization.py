@@ -372,7 +372,6 @@ class TestSaliencyMapWidget:
         new_figure = Figure()
         widget._plot_generation = 2
         widget._render_publication_generation = 2
-        widget._render_workers[2] = MagicMock()
 
         original_figure = widget.fig
         widget._consume_render_outcome(
@@ -388,7 +387,6 @@ class TestSaliencyMapWidget:
         assert widget.canvas.figure is original_figure
 
         widget._plot_generation = 3
-        widget._render_workers[3] = MagicMock()
         widget._consume_render_outcome(
             _RenderOutcome(
                 generation=3,
