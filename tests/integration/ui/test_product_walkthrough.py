@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
@@ -857,17 +858,11 @@ class _ConfirmEmbeddedEvents(QDialog):
         return {"confirmed": True, "choices": {"label_carrier": "embedded_events"}}
 
 
-def test_import_command_success_refreshes_dataset_table_without_stale_controller(
-    test_app,
-    qtbot,
-    tmp_path,
-):
-    """A backend import command success must refresh UI from command/query truth."""
+def _import_embedded_fif(test_app, qtbot, fif_path):
     from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
         EegSourceSelection,
     )
 
-    fif_path = _write_synthetic_raw_fif(tmp_path)
     test_app.switch_page(0)
 
     with (
@@ -884,16 +879,31 @@ def test_import_command_success_refreshes_dataset_table_without_stale_controller
             kind="files",
             paths=(str(fif_path),),
         )
+        assert test_app.dataset_panel.sidebar.import_btn.text() == "Import Data"
         _click(qtbot, test_app.dataset_panel.sidebar.import_btn)
         _wait_for_raw_count(qtbot, test_app.study, 1)
 
     qtbot.waitUntil(lambda: test_app.dataset_panel.table.rowCount() == 1, timeout=5000)
+    assert test_app.dataset_panel.table.rowCount() == 1
+
+
+def test_import_command_success_refreshes_dataset_table_without_stale_controller(
+    test_app,
+    qtbot,
+    tmp_path,
+):
+    """A backend import command success must refresh UI from command/query truth."""
+    fif_path = _write_synthetic_raw_fif(tmp_path)
+    _import_embedded_fif(test_app, qtbot, fif_path)
     loaded_rows = _query_diagnostics(test_app.study, "data_lists")["raw_rows"]
     assert test_app.dataset_panel.table.rowCount() == 1
     name_item = test_app.dataset_panel.table.item(0, 0)
     assert name_item.data(Qt.ItemDataRole.UserRole) is None
     row_identity = name_item.data(test_app.dataset_panel._ROW_IDENTITY_ROLE)
-    assert row_identity.canonical_filepath.endswith(loaded_rows[0]["filename"])
+    assert isinstance(row_identity, str)
+    assert Path(row_identity).is_absolute()
+    assert Path(row_identity).samefile(fif_path)
+    assert name_item.text() == loaded_rows[0]["filename"]
     ledger = test_app.dataset_panel._application_render_ledger
     assert ledger.pending_publication is None
     assert ledger.timer.isActive() is False
@@ -904,30 +914,18 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
     test_app, qtbot, tmp_path, monkeypatch
 ):
     """Drive import -> preprocess -> epoch -> split -> configure -> dry-run train UI."""
-    from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
-        EegSourceSelection,
-    )
-
     monkeypatch.setattr(
         QMessageBox,
         "information",
         lambda *_args, **_kwargs: QMessageBox.StandardButton.Ok,
     )
     blocking_messages: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        QMessageBox,
-        "warning",
-        lambda _parent, title, text, *_args, **_kwargs: blocking_messages.append(
-            (str(title), str(text)),
-        ),
-    )
-    monkeypatch.setattr(
-        QMessageBox,
-        "critical",
-        lambda _parent, title, text, *_args, **_kwargs: blocking_messages.append(
-            (str(title), str(text)),
-        ),
-    )
+
+    def record_blocker(_parent, title, text, *_args, **_kwargs):
+        blocking_messages.append((str(title), str(text)))
+
+    for kind in ("warning", "critical"):
+        monkeypatch.setattr(QMessageBox, kind, record_blocker)
     fif_path = _write_synthetic_raw_fif(tmp_path)
     fake_train_calls: list[TrainCommand] = []
 
@@ -1021,29 +1019,7 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
     test_app.init_agent()
     manager = test_app.agent_manager
 
-    test_app.switch_page(0)
-
-    with (
-        patch(
-            "XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog.EegSourceChooserDialog",
-        ) as SourceChooser,
-        patch(
-            "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.DataInterpretationPreviewDialog",
-            _ConfirmEmbeddedEvents,
-        ),
-    ):
-        SourceChooser.return_value.exec.return_value = True
-        SourceChooser.return_value.get_result.return_value = EegSourceSelection(
-            kind="files",
-            paths=(str(fif_path),),
-        )
-        assert test_app.dataset_panel.sidebar.import_btn.text() == "Import Data"
-        _click(qtbot, test_app.dataset_panel.sidebar.import_btn)
-        _wait_for_raw_count(qtbot, test_app.study, 1)
-
-    qtbot.waitUntil(lambda: test_app.dataset_panel.table.rowCount() == 1, timeout=5000)
-    assert test_app.dataset_panel.table.rowCount() == 1
-
+    _import_embedded_fif(test_app, qtbot, fif_path)
     _click(qtbot, test_app.nav_btns[1])
     _wait_for_workflow_panel(qtbot, test_app, 1, "preprocess_panel")
     qtbot.waitUntil(
