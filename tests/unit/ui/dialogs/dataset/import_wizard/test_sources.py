@@ -42,31 +42,31 @@ def _pairing_label_names(dialog):
     }
 
 
-def test_load_labels_step_does_not_hidden_scroll_when_content_fits(qtbot):
-    dialog = _make_dialog(
+def _nearby_labels(qtbot, count=1, **fields):
+    folder = "/tmp/source/labels"
+    paths = [f"{folder}/A{index:02}T.mat" for index in range(1, count + 1)]
+    return _make_dialog(
         qtbot,
-        scan_result=_source_scan(
-            ["/tmp/source/A01T.gdf"],
-            [
-                "/tmp/source/labels/A01T.mat",
-                "/tmp/source/labels/A02T.mat",
-                "/tmp/source/labels/A03T.mat",
-            ],
-        ),
+        scan_result=_source_scan(["/tmp/source/A01T.gdf"], paths),
         preview={
-            "summary": "Found 1 EEG file(s) and 3 label/event carrier(s).",
+            "summary": f"Found 1 EEG file(s) and {count} label/event carrier(s).",
             "label_carrier_preview": [
                 {
-                    "path": f"/tmp/source/labels/A0{index}T.mat",
-                    "name": f"A0{index}T.mat",
+                    "path": path,
+                    "name": Path(path).name,
                     "source_kind": "auto",
-                    "source_location": "/tmp/source/labels",
+                    "source_location": folder,
+                    **fields,
                 }
-                for index in range(1, 4)
+                for path in paths
             ],
         },
         decision="safe",
     )
+
+
+def test_load_labels_step_does_not_hidden_scroll_when_content_fits(qtbot):
+    dialog = _nearby_labels(qtbot, 3)
     dialog.resize(1040, 760)
     dialog.show()
     _show_step(dialog, "Load Labels", qtbot)
@@ -89,46 +89,20 @@ def test_load_labels_step_does_not_hidden_scroll_when_content_fits(qtbot):
 
 
 def test_load_labels_many_file_rows_use_compact_source_context(qtbot):
-    label_files = [f"/tmp/source/labels/A{index:02d}T.mat" for index in range(1, 9)]
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_source_scan(["/tmp/source/A01T.gdf"], label_files),
-        preview={
-            "summary": "Found 1 EEG file(s) and 8 label/event carrier(s).",
-            "label_carrier_preview": [
-                {
-                    "path": label_file,
-                    "name": Path(label_file).name,
-                    "source_kind": "auto",
-                    "source_location": "/tmp/source/labels",
-                }
-                for label_file in label_files
-            ],
-        },
-        decision="safe",
-    )
+    dialog = _nearby_labels(qtbot, 8)
     dialog.resize(1040, 760)
     dialog.show()
     _show_step(dialog, "Load Labels", qtbot)
 
     rows = _visible_source_rows(dialog)
-    details = [row.findChild(QLabel, "DataImportSourceDetail") for row in rows]
-
     assert len(rows) == 8
-    assert all(row.property("dense") is True for row in rows)
-    assert all(detail is not None for detail in details)
-    assert all(detail.wordWrap() is False for detail in details if detail is not None)
-    assert all(
-        detail.text() == "Detected nearby · labels"
-        for detail in details
-        if detail is not None
-    )
+    for row in rows:
+        assert row.property("dense") is True
+        detail = row.findChild(QLabel, "DataImportSourceDetail")
+        assert detail is not None and not detail.wordWrap()
+        assert detail.text() == "Detected nearby · labels"
+        assert detail.toolTip() == "Found in folder: /tmp/source/labels"
     assert "/tmp/source/labels" not in _visible_step_text(dialog, "Load Labels")
-    assert all(
-        detail.toolTip() == "Found in folder: /tmp/source/labels"
-        for detail in details
-        if detail is not None
-    )
 
 
 def test_long_bids_label_filenames_keep_remove_and_load_controls_reachable(qtbot):
@@ -387,24 +361,12 @@ def test_load_labels_step_can_restore_removed_auto_detected_label_carrier(
     monkeypatch,
 ):
     auto_label = "/tmp/source/labels/A01T.mat"
-    dialog = _make_dialog(
+    dialog = _nearby_labels(
         qtbot,
-        scan_result=_gdf_scan(auto_label),
-        preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
-            "label_carrier_preview": [
-                {
-                    "path": auto_label,
-                    "name": "A01T.mat",
-                    "source_kind": "auto_discovered",
-                    "source_location": "/tmp/source/labels",
-                    "selected_label_field": "classlabel",
-                    "selected_anchor": "768",
-                    "placement_method": "eeg_event_order",
-                }
-            ],
-        },
-        decision="safe",
+        source_kind="auto_discovered",
+        selected_label_field="classlabel",
+        selected_anchor="768",
+        placement_method="eeg_event_order",
     )
     dialog.show()
     _show_step(dialog, "Load Labels", qtbot)
@@ -515,22 +477,7 @@ def test_removing_one_carrier_preserves_remaining_folder_and_manual_pair(qtbot):
 
 def test_load_labels_step_replaces_stale_button_after_reload(qtbot, monkeypatch):
     label_file = "/tmp/source/labels/A01T.mat"
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_gdf_scan(label_file),
-        preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
-            "label_carrier_preview": [
-                {
-                    "path": label_file,
-                    "name": "A01T.mat",
-                    "source_kind": "auto",
-                    "source_location": "/tmp/source/labels",
-                }
-            ],
-        },
-        decision="safe",
-    )
+    dialog = _nearby_labels(qtbot)
     dialog.show()
     _show_step(dialog, "Load Labels", qtbot)
 
@@ -644,22 +591,7 @@ def test_data_interpretation_preview_dialog_rejects_duplicate_label_sources(
     monkeypatch,
 ):
     auto_label = "/tmp/source/labels/A01T.mat"
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_gdf_scan(auto_label),
-        preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
-            "label_carrier_preview": [
-                {
-                    "path": auto_label,
-                    "name": "A01T.mat",
-                    "source_kind": "auto",
-                    "source_location": "/tmp/source/labels",
-                }
-            ],
-        },
-        decision="safe",
-    )
+    dialog = _nearby_labels(qtbot)
     _show_step(dialog, "Load Labels")
     monkeypatch.setattr(
         "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getOpenFileNames",
@@ -691,8 +623,47 @@ def test_label_source_identity_does_not_resolve_the_filesystem(monkeypatch):
         {},
         {},
     )
-    assert state.add_source(r"d:\DATASETS\labels\A01T.mat") == "duplicate"
-    assert state.add_source("/mnt/d/datasets/labels/A01T.mat/") == "duplicate"
+    assert state.add_sources([r"d:\DATASETS\labels\A01T.mat"]) == {"duplicate"}
+    assert state.add_sources(["/mnt/d/datasets/labels/A01T.mat/"]) == {"duplicate"}
+
+
+def test_label_source_batch_drops_only_the_previous_exclusion():
+    from XBrainLab.ui.dialogs.dataset.wizard_state import LabelSourceState
+
+    first = r"C:\data\run-1\labels.tsv"
+    other = r"C:\data\run-2\labels.tsv"
+    next_file = r"C:\data\run-3\labels.tsv"
+    state = LabelSourceState.from_review(
+        {
+            "label_sources": [first, other],
+            "label_carriers": [first, other],
+            "label_carrier_sources": {first: first, other: other},
+        },
+        {},
+        {},
+    )
+    assert state.remove_carrier(first)
+    assert state.remove_carrier(other)
+    alias = "c:/DATA/run-1/labels.tsv"
+    assert state.add_sources([alias, first, next_file]) == {
+        "restored",
+        "duplicate",
+        "added",
+    }
+    assert state.extra_sources == [first, next_file]
+    assert state.excluded_carriers == [other]
+    folders, carriers, unmatched = state.source_rows()
+    assert not folders
+    assert [row["path"] for row in carriers] == [first]
+    assert unmatched == [next_file]
+    assert state.remove_carrier(alias)
+    assert state.extra_sources == [next_file]
+    assert state.source_rows() == ([], [], [next_file])
+
+    share = r"\\wsl.localhost\Ubuntu\home\user"
+    pair = [share + r"\A\x.mat", share + r"\a\x.mat"]
+    assert state.add_sources(pair) == {"added"}
+    assert state.extra_sources[-2:] == pair
 
 
 def test_data_interpretation_preview_dialog_rejects_duplicate_label_folder(

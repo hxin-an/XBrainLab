@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from XBrainLab.backend.load_data.choices import choice_strings
 from XBrainLab.backend.load_data.path_identity import (
@@ -16,19 +16,21 @@ def _source_key(path: str) -> str:
     return normalized_path_identity(path).rstrip("/")
 
 
-def _covers(source: str, path: str) -> bool:
-    """Whether a file or its immediate folder selects this path."""
-    key, other = _source_key(source), _source_key(path)
-    if not key or not other:
-        return False
-    return key == other or key == other.rpartition("/")[0]
+def _carrier_sources(carrier: dict[str, Any]) -> set[str]:
+    """Use the carrier, its immediate folder and the scanner's recorded source."""
+    path = _source_key(str(carrier.get("path") or ""))
+    keys = {path, path.rpartition("/")[0]} - {""}
+    if location := str(carrier.get("source_location") or ""):
+        keys.add(_source_key(location))
+    return keys
 
 
-def _belongs_to(carrier: dict[str, Any], source: str) -> bool:
-    location = str(carrier.get("source_location") or "")
-    return _covers(source, str(carrier.get("path") or "")) or (
-        bool(location) and _source_key(source) == _source_key(location)
-    )
+def _carriers_by_source(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    by_source: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        for source in _carrier_sources(row):
+            by_source.setdefault(source, []).append(row)
+    return by_source
 
 
 @dataclass
@@ -81,9 +83,6 @@ class LabelSourceState:
             folder_keys,
         )
 
-    def is_folder(self, path: str) -> bool:
-        return _source_key(path) in self._folder_keys
-
     @property
     def changed(self) -> bool:
         return self.extra_sources != self.initial_sources
@@ -102,8 +101,19 @@ class LabelSourceState:
             if _source_key(str(row.get("path") or "")) not in excluded
         ]
 
-    def has_visible_carrier(self, source: str) -> bool:
-        return any(_belongs_to(row, source) for row in self.visible_carriers())
+    def source_rows(self) -> tuple[list[str], list[dict[str, Any]], list[str]]:
+        """Preserve selection order without rescanning carriers for each source."""
+        carriers = self.visible_carriers()
+        covered = _carriers_by_source(carriers)
+        folders: list[str] = []
+        unmatched: list[str] = []
+        for source in self.extra_sources:
+            key = _source_key(source)
+            if key in self._folder_keys:
+                folders.append(source)
+            elif key not in covered:
+                unmatched.append(source)
+        return folders, carriers, unmatched
 
     def remove_source(self, source: str) -> bool:
         key = _source_key(source)
@@ -111,13 +121,14 @@ class LabelSourceState:
         if kept == self.extra_sources:
             return False
         self.extra_sources = kept
-        self.excluded_carriers.extend(
-            str(row["path"])
-            for row in self.visible_carriers()
-            if row.get("path")
-            and _belongs_to(row, source)
-            and not self.is_excluded(str(row["path"]))
-        )
+        removed: set[str] = set()
+        for row in self.visible_carriers():
+            if row.get("path") and key in _carrier_sources(row):
+                path = str(row["path"])
+                identity = _source_key(path)
+                if not identity or identity not in removed:
+                    self.excluded_carriers.append(path)
+                    removed.add(identity)
         return True
 
     def remove_carrier(self, path: str) -> bool:
@@ -133,55 +144,75 @@ class LabelSourceState:
             {"path": path},
         )
         self.excluded_carriers.append(path)
+        emptied = _carrier_sources(carrier)
+        for row in self.visible_carriers():
+            emptied.difference_update(_carrier_sources(row))
+            if not emptied:
+                break
         self.extra_sources = [
             source
             for source in self.extra_sources
-            if not _belongs_to(carrier, source) or self.has_visible_carrier(source)
+            if _source_key(source) not in emptied
         ]
         return True
 
-    def add_source(
-        self, source: str, *, folder: bool = False
-    ) -> Literal["restored", "duplicate", "added"]:
-        if folder:
-            self._folder_keys.add(_source_key(source))
-        else:
-            self._folder_keys.discard(_source_key(source))
-        matching = [row for row in self.all_carriers if _belongs_to(row, source)]
-        if self.excluded_carriers:
-            keys = {
+    def add_sources(self, paths: list[str], *, folder: bool = False) -> set[str]:
+        """Process one chooser result in order, rebuilding membership for each edit."""
+        sources = [text for path in paths if (text := str(path).strip())]
+        if not sources:
+            return set()
+        by_source = _carriers_by_source(self.all_carriers)
+        selected = {_source_key(path) for path in self.extra_sources} - {""}
+        parents = {key.rpartition("/")[0] for key in selected}
+        initial = {_source_key(path): path for path in reversed(self.initial_sources)}
+        excluded = {_source_key(path) for path in self.excluded_carriers}
+        outcomes: set[str] = set()
+        set_kind = self._folder_keys.add if folder else self._folder_keys.discard
+        for source in sources:
+            key = _source_key(source)
+            set_kind(key)
+
+            matching = by_source.get(key, [])
+            restored = {
                 _source_key(str(row["path"])) for row in matching if row.get("path")
             }
             if not folder:
-                keys.add(_source_key(source))
-            kept = [
-                path for path in self.excluded_carriers if _source_key(path) not in keys
+                restored.add(key)
+            covered = key in selected or key.rpartition("/")[0] in selected
+            selected_path = source
+            if not excluded.isdisjoint(restored):
+                outcomes.add("restored")
+                excluded.difference_update(restored)
+                # Restoring a nearby auto-discovered file needs no extra source.
+                discovered = matching and not any(
+                    row.get("source_kind") == "user_added" for row in matching
+                )
+                if covered or (key not in initial and discovered):
+                    continue
+                selected_path = initial.get(key, source)
+            elif (
+                covered
+                or (key and key in parents)
+                or any(
+                    _source_key(str(row.get("path") or "")) not in excluded
+                    for row in matching
+                )
+            ):
+                outcomes.add("duplicate")
+                continue
+            else:
+                outcomes.add("added")
+
+            self.extra_sources.append(selected_path)
+            if key:
+                selected.add(key)
+                parents.add(key.rpartition("/")[0])
+
+        if "restored" in outcomes:
+            self.excluded_carriers = [
+                path for path in self.excluded_carriers if _source_key(path) in excluded
             ]
-            if kept != self.excluded_carriers:
-                self.excluded_carriers = kept
-                if not any(_covers(path, source) for path in self.extra_sources):
-                    initial = next(
-                        (
-                            path
-                            for path in self.initial_sources
-                            if _source_key(path) == _source_key(source)
-                        ),
-                        "",
-                    )
-                    if initial:
-                        self.extra_sources.append(initial)
-                    elif not matching or any(
-                        row.get("source_kind") == "user_added" for row in matching
-                    ):
-                        self.extra_sources.append(source)
-                return "restored"
-        if self.has_visible_carrier(source) or any(
-            _covers(loaded, source) or _covers(source, loaded)
-            for loaded in self.extra_sources
-        ):
-            return "duplicate"
-        self.extra_sources.append(source)
-        return "added"
+        return outcomes
 
 
 class WizardStepHost:
@@ -191,5 +222,4 @@ class WizardStepHost:
         _label_sources: LabelSourceState
 
         def _set_skip_labels(self, skip: bool) -> None: ...
-        def _sync_steps_after_label_source_change(self) -> None: ...
         def __getattr__(self, name: str) -> Any: ...

@@ -27,19 +27,10 @@ class LoadLabelsStepMixin(WizardStepHost):
     """Render and mutation helpers for the Load Labels step."""
 
     def _add_label_source_rows(self, layout: QVBoxLayout) -> None:
-        carriers = self._label_sources.visible_carriers()
-        unmatched_file_sources = [
-            source
-            for source in self._label_sources.extra_sources
-            if not self._label_sources.is_folder(source)
-            and not self._label_sources.has_visible_carrier(source)
-        ]
+        folder_sources, carriers, unmatched_file_sources = (
+            self._label_sources.source_rows()
+        )
         dense_rows = len(carriers) + len(unmatched_file_sources) > 6
-        folder_sources = [
-            source
-            for source in self._label_sources.extra_sources
-            if self._label_sources.is_folder(source)
-        ]
         for source in folder_sources:
             layout.addWidget(self._source_scope_row(source))
         for carrier in carriers:
@@ -202,52 +193,31 @@ class LoadLabelsStepMixin(WizardStepHost):
 
     def _remove_label_source(self, source: str) -> None:
         if self._label_sources.remove_source(source):
-            self._refresh_after_label_removal("Removed label source.")
+            self._refresh_label_sources("Removed label source.")
 
     def _remove_label_carrier(self, carrier_path: str) -> None:
         if self._label_sources.remove_carrier(carrier_path):
-            self._refresh_after_label_removal("Removed label file.")
+            self._refresh_label_sources("Removed label file.")
 
-    def _refresh_after_label_removal(self, message: str) -> None:
+    def _refresh_label_sources(
+        self, message: str, *, select_loaded: bool = False
+    ) -> None:
         self._set_skip_labels(False)
         self._refresh_label_source_rows()
-        self._sync_steps_after_label_source_change()
+        self._refresh_label_detection()
+        self._sync_label_placement_after_label_sources_changed()
+        if select_loaded and self._carrier_plans:
+            self._set_combo_current_data(
+                self.label_source_mode_combo, "loaded_label_files"
+            )
         self.label_sources_label.setText(message)
-        self.label_sources_label.setVisible(True)
+        self.label_sources_label.setVisible(bool(message))
         self._sync_scroll_policy()
 
     def _refresh_label_detection(self) -> None:
         message = self._label_detection_text()
         self.label_detection_label.setText(message)
         self.label_detection_label.setVisible(bool(message))
-
-    def _refresh_load_labels_static_state(self) -> None:
-        is_bids_source = self._is_bids_source()
-        if hasattr(self, "label_sources_card_title_label"):
-            self.label_sources_card_title_label.setText(
-                "BIDS events.tsv" if is_bids_source else "Label files"
-            )
-        if hasattr(self, "label_detection_label"):
-            self._refresh_label_detection()
-        if hasattr(self, "add_label_file_btn"):
-            self.add_label_file_btn.setText("Load label file")
-            self.add_label_file_btn.setVisible(not is_bids_source)
-        if hasattr(self, "add_label_folder_btn"):
-            self.add_label_folder_btn.setText("Load label folder")
-            self.add_label_folder_btn.setVisible(not is_bids_source)
-        if hasattr(self, "label_source_mode_combo"):
-            loaded_label = "BIDS events.tsv" if is_bids_source else "Loaded label files"
-            for index in range(self.label_source_mode_combo.count()):
-                if self.label_source_mode_combo.itemData(index) == "loaded_label_files":
-                    self.label_source_mode_combo.setItemText(index, loaded_label)
-
-    def _select_loaded_label_source_if_available(self) -> None:
-        if not hasattr(self, "label_source_mode_combo") or not self._carrier_plans:
-            return
-        self._set_combo_current_data(
-            self.label_source_mode_combo,
-            "loaded_label_files",
-        )
 
     @staticmethod
     def _empty_state(text: str) -> QLabel:

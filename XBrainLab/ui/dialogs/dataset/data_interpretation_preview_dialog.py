@@ -335,10 +335,6 @@ class DataInterpretationPreviewDialog(
         label_sources_card, label_sources_layout = self._card(
             "BIDS events.tsv" if self._is_bids_source() else "Label files"
         )
-        self.label_sources_card_title_label = label_sources_card.findChild(
-            QLabel,
-            "DataImportCardTitle",
-        )
         label_button_layout = QHBoxLayout()
         label_button_layout.setContentsMargins(0, 0, 0, 0)
         label_button_layout.setSpacing(8)
@@ -1493,11 +1489,7 @@ class DataInterpretationPreviewDialog(
         self._add_label_sources([path] if path else [], folder=True)
 
     def _add_label_sources(self, paths: list[str], *, folder: bool = False) -> None:
-        outcomes = {
-            self._label_sources.add_source(text, folder=folder)
-            for path in paths
-            if (text := str(path).strip())
-        }
+        outcomes = self._label_sources.add_sources(paths, folder=folder)
         skipped_duplicate = "duplicate" in outcomes
         restored_source = "restored" in outcomes
         changed = (
@@ -1513,29 +1505,21 @@ class DataInterpretationPreviewDialog(
             ):
                 self._toggle_skip_labels()
                 return
-            self._set_skip_labels(False)
-            self._refresh_label_source_rows()
-            self._sync_steps_after_label_source_change()
-            self._select_loaded_label_source_if_available()
-            self.label_sources_label.setText(
+            self._refresh_label_sources(
                 "Label source restored."
                 if restored_source
                 else "Already included sources were skipped."
                 if skipped_duplicate
-                else ""
+                else "",
+                select_loaded=True,
             )
-            self.label_sources_label.setVisible(restored_source or skipped_duplicate)
-        elif skipped_duplicate:
+            return
+        if skipped_duplicate:
             self.label_sources_label.setText(
                 "Already included. No new label source added."
             )
             self.label_sources_label.setVisible(True)
         self._sync_scroll_policy()
-
-    def _sync_steps_after_label_source_change(self) -> None:
-        """Synchronize step views after the label-source set changes."""
-        self._refresh_load_labels_static_state()
-        self._sync_label_placement_after_label_sources_changed()
 
     def _toggle_skip_labels(self) -> None:
         self._set_skip_labels(not self._label_sources.skip_labels)
