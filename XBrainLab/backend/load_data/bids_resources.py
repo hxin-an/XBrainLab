@@ -59,71 +59,101 @@ def bids_events_json_candidates(
         if dataset_root is not None
         else _bids_inheritance_scope(path)[0]
     )
+    if indexed_sidecars is not None:
+        return _indexed_events(path, directories or [], _index_json(indexed_sidecars))
+    from .scan import _ScanBudget  # noqa: PLC0415
+
     return _bids_events_json_candidates_in_directories(
-        path, directories or [], indexed_sidecars=indexed_sidecars
+        path, directories or [], scan_budget=_ScanBudget()
     )
+
+
+_JsonIndex = dict[str, list[tuple[Path, dict[str, str]]]]
+
+
+def _index_json(paths: Iterable[Path], *, eeg: bool = False) -> _JsonIndex:
+    """Group an already bounded inventory once per selection, never across scans."""
+    result: _JsonIndex = {}
+    is_sidecar = _is_bids_eeg_json_sidecar if eeg else is_bids_events_json_sidecar
+    for path in paths:
+        if not is_sidecar(path):
+            continue
+        result.setdefault(lexical_path_identity(path.parent), []).append(
+            (path, _bids_filename_entities(path.name))
+        )
+    for entries in result.values():
+        entries.sort(
+            key=lambda row: (len(row[1]) if eeg else 0, row[0].name.casefold())
+        )
+    return result
+
+
+def _indexed_events(
+    path: Path, directories: list[Path], index: _JsonIndex
+) -> list[Path]:
+    entities = _bids_filename_entities(path.name)
+    candidates = (
+        candidate
+        for directory in directories
+        for candidate, required in index.get(lexical_path_identity(directory), [])
+        if required.items() <= entities.items()
+    )
+    return list(dict.fromkeys(candidates))
+
+
+def indexed_events_json_by_carrier(
+    root: Path, carriers: list[str], sidecars: list[str]
+) -> dict[str, tuple[str, ...]]:
+    root_key = lexical_path_identity(root)
+    index = _index_json(map(Path, sidecars))
+    result = {}
+    for carrier in carriers:
+        path = Path(carrier)
+        directories = _bids_inheritance_directories(path.parent, root_key)
+        result[carrier] = tuple(
+            map(str, _indexed_events(path, directories or [], index))
+        )
+    return result
 
 
 def _bids_events_json_candidates_in_directories(
     path: Path,
     directories: Iterable[Path],
     *,
-    indexed_sidecars: Iterable[Path] | None = None,
-    scan_budget: Any | None = None,
+    scan_budget: Any,
 ) -> list[Path]:
-    available: dict[str, list[Path]] = {}
-    if indexed_sidecars is not None:
-        for sidecar in indexed_sidecars:
-            available.setdefault(lexical_path_identity(sidecar.parent), []).append(
-                sidecar
-            )
-    else:
-        # Generic/external carriers have no retained BIDS index. Reuse bounded
-        # discovery only there; formal BIDS projection supplies its sealed inventory.
-        from .scan import _ScanBudget  # noqa: PLC0415
-
-        scan_budget = scan_budget or _ScanBudget()
     entities = _bids_filename_entities(path.name)
     candidates: list[Path] = []
     for directory in directories:
-        if indexed_sidecars is None and scan_budget is not None:
-            entries = scan_budget.directory_entries(directory)
-        else:
-            entries = available.get(lexical_path_identity(directory), [])
+        entries = scan_budget.directory_entries(directory)
         for candidate in sorted(entries, key=lambda item: item.name.casefold()):
             if not is_bids_events_json_sidecar(candidate) or not all(
                 entities.get(key) == value
                 for key, value in _bids_filename_entities(candidate.name).items()
             ):
                 continue
-            if indexed_sidecars is None:
-                try:
-                    if not stat.S_ISREG(candidate.stat().st_mode):
-                        continue
-                except OSError as exc:
-                    raise _resource_error(
-                        code="events_json_sidecar_unavailable",
-                        message=(
-                            f"BIDS events sidecar could not be inspected: {candidate}."
-                        ),
-                        path=candidate,
-                        parse_started=False,
-                        details={"os_error": str(exc)},
-                    ) from exc
+            try:
+                if not stat.S_ISREG(candidate.stat().st_mode):
+                    continue
+            except OSError as exc:
+                raise _resource_error(
+                    code="events_json_sidecar_unavailable",
+                    message=f"BIDS events sidecar could not be inspected: {candidate}.",
+                    path=candidate,
+                    parse_started=False,
+                    details={"os_error": str(exc)},
+                ) from exc
             if candidate not in candidates:
                 candidates.append(candidate)
-    if indexed_sidecars is None and scan_budget is not None:
-        scan_budget.revalidate_traversed_directories()
-        if scan_budget.warnings:
-            raise _resource_error(
-                code="events_json_discovery_incomplete",
-                message=(
-                    "BIDS events JSON discovery could not establish a complete scope."
-                ),
-                path=path,
-                parse_started=False,
-                details={"warnings": list(scan_budget.warnings)},
-            )
+    scan_budget.revalidate_traversed_directories()
+    if scan_budget.warnings:
+        raise _resource_error(
+            code="events_json_discovery_incomplete",
+            message="BIDS events JSON discovery could not establish a complete scope.",
+            path=path,
+            parse_started=False,
+            details={"warnings": list(scan_budget.warnings)},
+        )
     return candidates
 
 
@@ -215,16 +245,9 @@ def bids_eeg_json_resources_by_recording(
         return {}
     root = Path(root_text)
     root_key = lexical_path_identity(root)
-    available_by_directory: dict[str, list[tuple[str, str]]] = {}
-    for raw_path in bids.get("json_sidecar_files", []) or []:
-        path = Path(str(raw_path))
-        if not _is_bids_eeg_json_sidecar(path):
-            continue
-        path_key = lexical_path_identity(path)
-        directory_key = lexical_path_identity(path.parent)
-        available_by_directory.setdefault(directory_key, []).append(
-            (path_key, str(path))
-        )
+    available_by_directory = _index_json(
+        (Path(str(item)) for item in bids.get("json_sidecar_files", []) or []), eeg=True
+    )
     result: dict[str, tuple[str, ...]] = {}
     for eeg_file in selected_eeg_files:
         recording = Path(eeg_file)
@@ -233,25 +256,22 @@ def bids_eeg_json_resources_by_recording(
         directories = _bids_inheritance_directories(recording.parent, root_key)
         if directories is None:
             continue
+        entities = _bids_filename_entities(recording.name)
         candidates: list[str] = []
         seen: set[str] = set()
-        # BIDS inheritance applies broader sidecars first, then increasingly
-        # local/specific files override individual fields.
+        # Broader sidecars apply before the more specific overrides.
         for directory in reversed(directories):
             matching = [
-                (key, path)
-                for key, path in available_by_directory.get(
+                (path, required)
+                for path, required in available_by_directory.get(
                     lexical_path_identity(directory), []
                 )
-                if _eeg_sidecar_matches_recording(Path(path), recording)
-                and key not in seen
+                if required.items() <= entities.items()
+                and lexical_path_identity(path) not in seen
             ]
-            for key, sidecar in sorted(
-                matching,
-                key=lambda item: _eeg_sidecar_specificity(Path(item[1])),
-            ):
-                candidates.append(sidecar)
-                seen.add(key)
+            for sidecar, _ in matching:
+                candidates.append(str(sidecar))
+                seen.add(lexical_path_identity(sidecar))
         result[str(recording)] = tuple(candidates)
     return result
 
@@ -703,22 +723,6 @@ class BidsEventsJsonReader:
 def _is_bids_eeg_json_sidecar(path: Path) -> bool:
     name = path.name.casefold()
     return name == "eeg.json" or name.endswith("_eeg.json")
-
-
-def _eeg_sidecar_matches_recording(sidecar: Path, recording: Path) -> bool:
-    """Whether one indexed EEG sidecar may inherit onto this recording."""
-    if not _is_bids_eeg_json_sidecar(sidecar):
-        return False
-    recording_entities = _bids_filename_entities(recording.name)
-    sidecar_entities = _bids_filename_entities(sidecar.name)
-    return all(
-        recording_entities.get(key) == value for key, value in sidecar_entities.items()
-    )
-
-
-def _eeg_sidecar_specificity(path: Path) -> tuple[int, str]:
-    entities = _bids_filename_entities(path.name)
-    return (len(entities), path.name.casefold())
 
 
 def _bids_filename_entities(name: str) -> dict[str, str]:

@@ -18,9 +18,8 @@ from XBrainLab.backend.utils.filesystem_identity import filesystem_change_time_n
 
 from .bids_resources import (
     _bids_filename_entities,
-    bids_events_json_candidates,
+    indexed_events_json_by_carrier,
     is_bids_events_file,
-    is_bids_events_json_sidecar,
 )
 from .formats import SUPPORTED_EEG_EXTENSIONS
 from .metadata import extract_bids_entity, relative_text
@@ -313,50 +312,47 @@ class BidsDatasetIndex:
         else:
             selected = tuple(subject.subject for subject in self.subjects)
 
+        root = Path(self.root)
         files_by_subject = dict(self.subject_files)
         projected_subject_files = (
             file_path
             for subject in selected
             for file_path in files_by_subject.get(subject, ())
             if not self.looks_like_bids
-            or _is_projected_bids_eeg_resource(Path(file_path), Path(self.root))
+            or _is_projected_bids_eeg_resource(Path(file_path), root)
         )
-        selected_files = _unique_sorted(
-            [
-                *self.root_files,
-                *projected_subject_files,
-            ]
-        )
+        selected_files = _unique_sorted([*self.root_files, *projected_subject_files])
+        included = set(selected)
         recordings = tuple(
-            recording for recording in self.recordings if recording.subject in selected
+            recording for recording in self.recordings if recording.subject in included
         )
         eeg_files = tuple(recording.file for recording in recordings)
-        events_files = _unique_sorted(
-            path for path in selected_files if is_bids_events_file(Path(path))
-        )
+        events: list[str] = []
+        electrodes: list[str] = []
+        coordsystems: list[str] = []
+        sidecars: list[str] = []
+        for text in selected_files:
+            path = Path(text)
+            name = path.name.casefold()
+            kind = name.rsplit("_", 1)[-1]
+            if is_bids_events_file(path):
+                events.append(text)
+            if kind == "electrodes.tsv":
+                electrodes.append(text)
+            if kind == "coordsystem.json":
+                coordsystems.append(text)
+            if (
+                path.suffix.casefold() == ".json"
+                and path.name != "dataset_description.json"
+            ):
+                sidecars.append(text)
         channels_files = _unique_sorted(
             recording.channels_file
             for recording in recordings
             if recording.channels_file
         )
-        electrodes_files = _files_with_suffix(
-            selected_files,
-            names=("electrodes.tsv",),
-            suffixes=("_electrodes.tsv",),
-        )
-        coordsystem_files = _files_with_suffix(
-            selected_files,
-            names=("coordsystem.json",),
-            suffixes=("_coordsystem.json",),
-        )
-        json_sidecars = tuple(
-            path
-            for path in selected_files
-            if Path(path).suffix.casefold() == ".json"
-            and Path(path).name != "dataset_description.json"
-        )
-        dataset_description = str(Path(self.root) / "dataset_description.json")
-        participants = str(Path(self.root) / "participants.tsv")
+        dataset_description = str(root / "dataset_description.json")
+        participants = str(root / "participants.tsv")
         metadata_files = _unique_preserving_order(
             [
                 *(
@@ -365,39 +361,25 @@ class BidsDatasetIndex:
                     if path in selected_files
                 ),
                 *channels_files,
-                *electrodes_files,
-                *coordsystem_files,
-                *json_sidecars,
+                *electrodes,
+                *coordsystems,
+                *sidecars,
             ]
         )
-        indexed_json = tuple(
-            Path(path)
-            for path in json_sidecars
-            if is_bids_events_json_sidecar(Path(path))
-        )
-        events_json_by_carrier: list[tuple[str, tuple[str, ...]]] = []
-        for carrier in events_files:
-            sidecars = _unique_preserving_order(
-                str(candidate)
-                for candidate in bids_events_json_candidates(
-                    Path(carrier),
-                    indexed_sidecars=indexed_json,
-                    dataset_root=Path(self.root),
-                )
-            )
-            events_json_by_carrier.append((carrier, sidecars))
         return BidsDatasetProjection(
             root=self.root,
             selected_subjects=selected,
             all_files=selected_files,
             eeg_files=eeg_files,
-            events_files=events_files,
+            events_files=tuple(events),
             channels_files=channels_files,
-            electrodes_files=electrodes_files,
-            coordsystem_files=coordsystem_files,
-            json_sidecar_files=json_sidecars,
+            electrodes_files=tuple(electrodes),
+            coordsystem_files=tuple(coordsystems),
+            json_sidecar_files=tuple(sidecars),
             metadata_files=metadata_files,
-            _events_json_by_carrier=tuple(events_json_by_carrier),
+            _events_json_by_carrier=tuple(
+                indexed_events_json_by_carrier(root, events, sidecars).items()
+            ),
             recordings=recordings,
         )
 
@@ -411,8 +393,6 @@ def build_bids_dataset_index(
     from .scan import (  # noqa: PLC0415
         _admit_discovered_child,
         _candidate_files,
-        _has_supported_suffix,
-        _is_raw_bids_eeg_scope_path,
         _provisional_bids_root,
         _ScanBudget,
     )
@@ -486,60 +466,8 @@ def build_bids_dataset_index(
         completed=budget.files_collected,
         total=max(budget.files_collected, 1),
     )
-    files = _unique_sorted(str(path) for path in discovered)
-    root_files: list[str] = []
-    files_by_subject: dict[str, list[str]] = {}
-    for file_path in files:
-        relative = Path(file_path).relative_to(root)
-        if len(relative.parts) == 1:
-            root_files.append(file_path)
-            continue
-        first = relative.parts[0]
-        if first.startswith("sub-") and len(first) > 4:
-            files_by_subject.setdefault(first[4:], []).append(file_path)
-
-    subject_names: set[str] = set(files_by_subject)
-    for entry in budget.directory_entries(root):
-        admitted = _admit_discovered_child(
-            entry,
-            scan_root=root,
-            budget=budget,
-        )
-        if (
-            admitted is not None
-            and admitted.is_dir()
-            and admitted.name.startswith("sub-")
-            and len(admitted.name) > 4
-        ):
-            subject_names.add(admitted.name[4:])
-
-    recordings_paths = [
-        Path(path)
-        for path in files
-        if _is_raw_bids_eeg_scope_path(Path(path), root)
-        and _has_supported_suffix(Path(path), SUPPORTED_EEG_EXTENSIONS)
-    ]
-    files_by_directory: dict[str, list[str]] = {}
-    for file_path in files:
-        files_by_directory.setdefault(str(Path(file_path).parent), []).append(file_path)
-    recording_rows: list[BidsRecording] = []
-    for index, path in enumerate(sorted(recordings_paths), start=1):
-        owned_work_checkpoint(
-            "Indexing BIDS recordings",
-            completed=index,
-            total=max(len(recordings_paths), 1),
-        )
-        recording_rows.append(
-            _recording_from_path(
-                path,
-                root=root,
-                files_by_directory=files_by_directory,
-            )
-        )
-    recordings = tuple(recording_rows)
-    subjects = tuple(
-        _subject_entry(subject, recordings)
-        for subject in sorted(subject_names, key=_natural_key)
+    root_files, subject_files, subjects, recordings = _classify_inventory(
+        root, discovered, budget
     )
     warnings = list(budget.warnings)
     warnings.extend(
@@ -556,11 +484,7 @@ def build_bids_dataset_index(
             "BIDS dataset indexing stopped at a bounded traversal limit; choose a "
             "narrower or smaller explicit BIDS root."
         )
-    completeness = BidsDatasetCompleteness(
-        complete=not blocked,
-        traversal_complete=budget.traversal_complete,
-        blocked_reasons=tuple(dict.fromkeys(blocked)),
-    )
+    traversal_complete = budget.traversal_complete
     # Directory metadata can stay identical after an insertion or removal.
     # Keep the names actually enumerated; resource admission owns file contents.
     identity_paths = _unique_sorted(
@@ -576,43 +500,20 @@ def build_bids_dataset_index(
         try:
             identities.append(_IndexedPathIdentity.capture(Path(identity_path)))
         except OSError:
-            completeness = BidsDatasetCompleteness(
-                complete=False,
-                traversal_complete=completeness.traversal_complete,
-                blocked_reasons=tuple(
-                    dict.fromkeys(
-                        [
-                            *completeness.blocked_reasons,
-                            "Indexed BIDS path identity became unavailable: "
-                            f"{identity_path}.",
-                        ]
-                    )
-                ),
+            blocked.append(
+                f"Indexed BIDS path identity became unavailable: {identity_path}."
             )
     # A traversal cut short by its budget carries a blocking reason and has no
     # complete namespace to compare. Preserve that original bounded outcome.
-    directory_members = (
-        budget.directory_memberships() if budget.traversal_complete else {}
-    )
+    directory_members = budget.directory_memberships() if traversal_complete else {}
     if budget.revalidate_traversed_directories() or not all(
         _directory_members_match(Path(directory), names)
         for directory, names in directory_members.items()
     ):
-        completeness = BidsDatasetCompleteness(
-            complete=False,
-            traversal_complete=False,
-            blocked_reasons=tuple(
-                dict.fromkeys(
-                    [
-                        *completeness.blocked_reasons,
-                        (
-                            "One or more traversed BIDS directories changed while "
-                            "the BIDS index was being built; retry after filesystem "
-                            "changes stop."
-                        ),
-                    ]
-                )
-            ),
+        traversal_complete = False
+        blocked.append(
+            "One or more traversed BIDS directories changed while "
+            "the BIDS index was being built; retry after filesystem changes stop."
         )
         # Never let post-enumeration identities make a stale inventory appear
         # current. An empty seal also prevents registry reuse of this result.
@@ -622,20 +523,18 @@ def build_bids_dataset_index(
         selection_root=str(selection_root),
         nested_bids_candidates=tuple(str(path) for path in nested_candidates),
         root_validation_issue=root_issue,
-        root_files=_unique_sorted(root_files),
-        subject_files=tuple(
-            (subject, _unique_sorted(paths))
-            for subject, paths in sorted(
-                files_by_subject.items(),
-                key=lambda item: _natural_key(item[0]),
-            )
-        ),
+        root_files=root_files,
+        subject_files=subject_files,
         subjects=subjects,
         recordings=recordings,
         skipped_nested_bids_roots=tuple(str(path) for path in skipped_nested_roots),
         metadata_discovery=tuple(budget.metadata_discovery_diagnostics().items()),
         warnings=tuple(dict.fromkeys(warnings)),
-        completeness=completeness,
+        completeness=BidsDatasetCompleteness(
+            complete=not blocked,
+            traversal_complete=traversal_complete,
+            blocked_reasons=tuple(dict.fromkeys(blocked)),
+        ),
         _identities=tuple(identities),
         _directory_members=MappingProxyType(directory_members),
     )
@@ -751,19 +650,112 @@ def _discover_nested_bids_roots(
     return tuple(sorted(candidates, key=lambda path: _path_key(path)))
 
 
+def _classify_inventory(
+    root: Path, discovered: list[Path], budget: Any
+) -> tuple[
+    tuple[str, ...],
+    tuple[tuple[str, tuple[str, ...]], ...],
+    tuple[BidsSubjectEntry, ...],
+    tuple[BidsRecording, ...],
+]:
+    """Classify the bounded inventory once and bind inherited tables per recording."""
+    from .scan import (  # noqa: PLC0415
+        _admit_discovered_child,
+        _has_supported_suffix,
+        _is_raw_bids_eeg_scope_path,
+    )
+
+    root_files: list[str] = []
+    files_by_subject: dict[str, list[str]] = {}
+    recordings_paths: list[Path] = []
+    tables: _Tables = {}
+    for file_path in _unique_sorted(discovered):
+        path = Path(file_path)
+        parts = path.relative_to(root).parts
+        if len(parts) == 1:
+            root_files.append(file_path)
+        elif parts[0].startswith("sub-") and len(parts[0]) > 4:
+            files_by_subject.setdefault(parts[0][4:], []).append(file_path)
+        if _has_supported_suffix(
+            path, SUPPORTED_EEG_EXTENSIONS
+        ) and _is_raw_bids_eeg_scope_path(path, root):
+            recordings_paths.append(path)
+        kind = path.name.rsplit("_", 1)[-1]
+        if kind in ("events.tsv", "channels.tsv"):
+            tables.setdefault(str(path.parent), []).append(
+                (kind, file_path, _bids_filename_entities(path.name))
+            )
+
+    subject_names: set[str] = set(files_by_subject)
+    for entry in budget.directory_entries(root):
+        admitted = _admit_discovered_child(
+            entry,
+            scan_root=root,
+            budget=budget,
+        )
+        if (
+            admitted is not None
+            and admitted.is_dir()
+            and admitted.name.startswith("sub-")
+            and len(admitted.name) > 4
+        ):
+            subject_names.add(admitted.name[4:])
+
+    by_subject: dict[str, list[BidsRecording]] = {}
+    recording_rows: list[BidsRecording] = []
+    for index, path in enumerate(sorted(recordings_paths), start=1):
+        owned_work_checkpoint(
+            "Indexing BIDS recordings",
+            completed=index,
+            total=max(len(recordings_paths), 1),
+        )
+        row = _recording_from_path(path, root=root, tables=tables)
+        recording_rows.append(row)
+        by_subject.setdefault(row.subject, []).append(row)
+    recordings = tuple(recording_rows)
+    subjects = tuple(
+        _subject_entry(subject, by_subject.get(subject, []))
+        for subject in sorted(subject_names, key=_natural_key)
+    )
+    subject_files = tuple(
+        (subject, tuple(paths))
+        for subject, paths in sorted(
+            files_by_subject.items(), key=lambda item: _natural_key(item[0])
+        )
+    )
+    return tuple(root_files), subject_files, subjects, recordings
+
+
+_Tables = dict[str, list[tuple[str, str, dict[str, str]]]]
+
+
 def _recording_from_path(
     path: Path,
     *,
     root: Path,
-    files_by_directory: Mapping[str, list[str]],
+    tables: _Tables,
 ) -> BidsRecording:
+    """Resolve both whole TSVs nearest-first, retaining ambiguity at every level."""
     relative = relative_text(path, root)
-    events, event_issues = _inherited_tabular_sidecar(
-        path, root=root, files_by_directory=files_by_directory, suffix="events"
-    )
-    channels, channel_issues = _inherited_tabular_sidecar(
-        path, root=root, files_by_directory=files_by_directory, suffix="channels"
-    )
+    entities = _bids_filename_entities(path.name)
+    selected: dict[str, str] = {}
+    issues: dict[str, list[str]] = {"events.tsv": [], "channels.tsv": []}
+    for directory in path.parents:
+        matches: dict[str, list[str]] = {}
+        for kind, text, required in tables.get(str(directory), []):
+            if required.items() <= entities.items():
+                matches.setdefault(kind, []).append(text)
+        for kind, paths in matches.items():
+            if len(paths) > 1:
+                issues[kind].append(
+                    f"BIDS {kind} inheritance is ambiguous for {path.name}: "
+                    + ", ".join(str(Path(item).relative_to(root)) for item in paths)
+                    + ". Keep one applicable file per directory level."
+                )
+            else:
+                selected.setdefault(kind, paths[0])
+        if directory == root:
+            break
     return BidsRecording(
         file=str(path),
         relative_path=relative,
@@ -772,62 +764,16 @@ def _recording_from_path(
         task=extract_bids_entity(relative, "task") or "",
         run=extract_bids_entity(relative, "run") or "",
         datatype="eeg" if "/eeg/" in f"/{relative}/" else "",
-        events_file=events,
-        channels_file=channels,
-        events_issues=event_issues,
-        channels_issues=channel_issues,
+        events_file="" if issues["events.tsv"] else selected.get("events.tsv", ""),
+        channels_file=""
+        if issues["channels.tsv"]
+        else selected.get("channels.tsv", ""),
+        events_issues=tuple(issues["events.tsv"]),
+        channels_issues=tuple(issues["channels.tsv"]),
     )
 
 
-def _inherited_tabular_sidecar(
-    recording: Path,
-    *,
-    root: Path,
-    files_by_directory: Mapping[str, list[str]],
-    suffix: str,
-) -> tuple[str, tuple[str, ...]]:
-    """Select the nearest applicable TSV from the already bounded inventory.
-
-    BIDS inheritance replaces a TSV as a whole. Multiple applicable files at
-    the same level are ambiguous, not a reason to pick one by filename order.
-    Retain issues per recording so an unrelated subject remains selectable.
-    """
-    entities = _bids_filename_entities(recording.name)
-    selected = ""
-    issues: list[str] = []
-    directory = recording.parent
-    while directory.is_relative_to(root):
-        matches: list[str] = []
-        for text in files_by_directory.get(str(directory), []):
-            path = Path(text)
-            if path.name != f"{suffix}.tsv" and not path.name.endswith(
-                f"_{suffix}.tsv"
-            ):
-                continue
-            if all(
-                entities.get(key) == value
-                for key, value in _bids_filename_entities(path.name).items()
-            ):
-                matches.append(text)
-        if len(matches) > 1:
-            issues.append(
-                f"BIDS {suffix}.tsv inheritance is ambiguous for {recording.name}: "
-                + ", ".join(str(Path(path).relative_to(root)) for path in matches)
-                + ". Keep one applicable file per directory level."
-            )
-        elif matches and not selected:
-            selected = matches[0]
-        if directory == root:
-            break
-        directory = directory.parent
-    return ("" if issues else selected), tuple(issues)
-
-
-def _subject_entry(
-    subject: str,
-    recordings: tuple[BidsRecording, ...],
-) -> BidsSubjectEntry:
-    selected = tuple(row for row in recordings if row.subject == subject)
+def _subject_entry(subject: str, selected: list[BidsRecording]) -> BidsSubjectEntry:
     return BidsSubjectEntry(
         subject=subject,
         eeg_file_count=len(selected),
@@ -858,22 +804,6 @@ def _normalize_subjects(
         if value and value not in result:
             result.append(value)
     return result
-
-
-def _files_with_suffix(
-    files: Iterable[str],
-    *,
-    names: tuple[str, ...],
-    suffixes: tuple[str, ...],
-) -> tuple[str, ...]:
-    normalized_names = {name.casefold() for name in names}
-    normalized_suffixes = tuple(suffix.casefold() for suffix in suffixes)
-    return tuple(
-        path
-        for path in files
-        if Path(path).name.casefold() in normalized_names
-        or Path(path).name.casefold().endswith(normalized_suffixes)
-    )
 
 
 def _is_projected_bids_eeg_resource(path: Path, root: Path) -> bool:
