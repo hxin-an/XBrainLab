@@ -68,7 +68,7 @@ def build_internal_event_preview(
     if not event_files:
         return {}
 
-    file_identities = [_file_identity(item) for item in event_files]
+    file_identities = [resolved_path_identity(item) for item in event_files]
     file_names = [Path(item).name or str(item) for item in event_files]
     display_names = dict(zip(file_identities, file_names, strict=True))
     aggregates: dict[str, dict[str, Any]] = {}
@@ -95,10 +95,9 @@ def build_internal_event_preview(
             scan_warnings.append(_scan_warning(file_path, exc))
             continue
 
-        if isinstance(payload, dict) and payload.get("read_error"):
-            scan_warnings.append(str(payload["read_error"]))
-        for row in _normalize_file_event_rows(payload):
-            code = row["code"]
+        # Only the reader creates this mapping. Event names are data, even
+        # when they happen to match a preview diagnostic key.
+        for code, row in payload["events"].items():
             stats = aggregates.setdefault(
                 code,
                 {
@@ -225,23 +224,24 @@ def _add_annotation_events(rows: dict[str, dict[str, Any]], mne_object: Any, mne
         )
     except Exception:
         return
-    id_to_description = {int(value): str(key) for key, value in event_id.items()}
-    for event_value in events[:, 2].tolist():
-        description = id_to_description.get(int(event_value), str(event_value))
-        code = _event_code_from_description(description, fallback=str(event_value))
-        _increment_event_row(rows, code, description)
+    _add_named_events(rows, events[:, 2].tolist(), event_id)
 
 
 def _add_epoch_events(rows: dict[str, dict[str, Any]], mne_object: Any) -> None:
     events = getattr(mne_object, "events", None)
     if events is None:
         return
-    event_id = getattr(mne_object, "event_id", {}) or {}
-    id_to_description = {int(value): str(key) for key, value in event_id.items()}
     try:
         values = events[:, 2].tolist()
     except Exception:
         return
+    _add_named_events(rows, values, getattr(mne_object, "event_id", {}) or {})
+
+
+def _add_named_events(
+    rows: dict[str, dict[str, Any]], values: list[int], event_id: dict[str, int]
+) -> None:
+    id_to_description = {int(value): str(key) for key, value in event_id.items()}
     for event_value in values:
         description = id_to_description.get(int(event_value), str(event_value))
         code = _event_code_from_description(description, fallback=str(event_value))
@@ -273,72 +273,7 @@ def _increment_event_row(
         code,
         {"count": 0, "description": description or code},
     )
-    row["count"] = int(row.get("count", 0)) + 1
-    if description and not str(row.get("description") or "").strip():
-        row["description"] = description
-
-
-def _normalize_file_event_rows(payload: Any) -> list[dict[str, Any]]:
-    if not isinstance(payload, dict):
-        return []
-    source = payload.get("events", payload)
-    if isinstance(source, dict):
-        return _normalize_event_mapping(source)
-    if isinstance(source, list):
-        return _normalize_event_list(source)
-    return []
-
-
-def _normalize_event_mapping(source: dict[Any, Any]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for key, value in source.items():
-        if str(key) in {"read_error", "warnings", "scan_warnings"}:
-            continue
-        if isinstance(value, dict):
-            count = _positive_int(
-                value.get("count")
-                or value.get("event_count")
-                or value.get("occurrences")
-            )
-            description = str(value.get("description") or value.get("name") or key)
-        else:
-            count = _positive_int(value)
-            description = str(key)
-        code = _event_code_from_description(str(key), fallback=description)
-        if not count or not code:
-            continue
-        rows.append({"code": code, "count": count, "description": description})
-    return rows
-
-
-def _normalize_event_list(source: list[Any]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for item in source:
-        if not isinstance(item, dict):
-            continue
-        count = _positive_int(
-            item.get("count") or item.get("event_count") or item.get("occurrences")
-        )
-        code = _event_code_from_description(
-            str(
-                item.get("event_code")
-                or item.get("code")
-                or item.get("label")
-                or item.get("description")
-                or ""
-            ),
-            fallback=str(item.get("description") or ""),
-        )
-        if not count or not code:
-            continue
-        rows.append(
-            {
-                "code": code,
-                "count": count,
-                "description": str(item.get("description") or code),
-            }
-        )
-    return rows
+    row["count"] += 1
 
 
 def _event_code_from_description(description: str, *, fallback: str = "") -> str:
@@ -723,19 +658,9 @@ def _description_has_any(descriptions: Iterable[str], tokens: Iterable[str]) -> 
     )
 
 
-def _positive_int(value: Any) -> int:
-    if isinstance(value, int):
-        return value if value > 0 else 0
-    text = str(value or "").strip()
-    if text.isdigit():
-        parsed = int(text)
-        return parsed if parsed > 0 else 0
-    return 0
-
-
 def _has_internal_event_extension(path: str) -> bool:
     lower = str(path).lower()
-    return any(lower.endswith(extension) for extension in INTERNAL_EVENT_EXTENSIONS)
+    return lower.endswith(INTERNAL_EVENT_EXTENSIONS)
 
 
 def _file_suffix(path: str) -> str:
@@ -743,10 +668,6 @@ def _file_suffix(path: str) -> str:
     if lower.endswith(".fif.gz"):
         return ".fif.gz"
     return Path(lower).suffix
-
-
-def _file_identity(path: str) -> str:
-    return resolved_path_identity(path)
 
 
 def _event_sort_key(item: dict[str, Any]) -> tuple[int, int | str]:

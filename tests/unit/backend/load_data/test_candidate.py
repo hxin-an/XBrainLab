@@ -7,15 +7,12 @@ from tests.unit.backend.path_assertions import (
     assert_filesystem_paths_equal,
 )
 from tests.unit.backend.recording_fixtures import stub_internal_event_counts
-from XBrainLab.backend.application.data_interpretation_state import (
-    DataInterpretationSessionState,
-)
+from XBrainLab.backend.application.epoch_handoff import build_epoch_handoff
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.resource_guard import (
     ResourceChecker,
     check_import_resource_preflight,
 )
-from XBrainLab.backend.load_data import candidate as candidate_module
 from XBrainLab.backend.load_data import (
     internal_events as data_interpretation_internal_events,
 )
@@ -589,54 +586,95 @@ def test_explicit_empty_internal_label_selection_does_not_restore_suggestions(
     assert candidate.class_map == {}
 
 
-def test_complete_internal_event_decisions_clear_generic_mapping_confirmation(
-    monkeypatch,
-):
-    stub_internal_event_counts(monkeypatch, {"768": 36, "769": 18, "1023": 6})
+def test_recorded_event_names_are_not_preview_diagnostic_fields(tmp_path):
+    import mne
+    import numpy as np
 
+    path = tmp_path / "named_raw.fif"
+    raw = mne.io.RawArray(np.zeros((1, 100)), mne.create_info(["Cz"], 100, "eeg"))
+    names = ["warnings", "scan_warnings", "read_error", "warnings"]
+    raw.set_annotations(mne.Annotations([0.1, 0.2, 0.3, 0.4], [0] * 4, names))
+    raw.save(path)
     candidate = build_interpretation_candidate(
-        candidate_id="candidate-complete-internal-events",
-        scan=_scan(
-            source_kind="folder",
-            eeg_files=["/data/A01T.gdf"],
-            label_carriers=[],
-            label_carrier_sources={},
-            bids={"is_bids": False, "events_files": []},
-            metadata=[],
-        ),
+        candidate_id="named",
+        scan=ScanResult(scan_id="scan", source_path=str(path), eeg_files=[str(path)]),
         choices={
             "label_carrier": "embedded_events",
-            "class_map": {"769": "Left hand"},
-            "event_roles": {
-                "768": "not a label",
-                "769": "class label",
-                "1023": "not a label",
-            },
-            "internal_event_selection": {
-                "label_event_codes": ["769"],
-                "not_label_event_codes": ["768", "1023"],
-                "class_map": {"769": "Left hand"},
-            },
+            "internal_event_selection": {"label_event_codes": names},
         },
     )
-
-    assert candidate.confirmation_items == []
-    assert (
-        validate_interpretation_candidate(
-            candidate,
-            recheck_content_identity=False,
-        ).decision
-        == "safe"
-    )
+    assert candidate.internal_event_selection["label_event_counts"] == {
+        "warnings": 2,
+        "scan_warnings": 1,
+        "read_error": 1,
+    }
 
 
-def test_suggested_internal_events_without_explicit_selection_need_confirmation(
+@pytest.mark.parametrize(
+    ("selected", "excluded", "roles", "decision"),
+    [
+        pytest.param(
+            ["769"],
+            ["768", "1023"],
+            {"769": "class label", "768": "not a label", "1023": "not a label"},
+            "safe",
+            id="complete",
+        ),
+        pytest.param(None, None, None, "needs_confirmation", id="suggested"),
+        pytest.param(["769"], ["768"], None, "needs_confirmation", id="partial"),
+        pytest.param(
+            ["769"],
+            ["768", "1023"],
+            dict.fromkeys(["768", "769", "1023"], "not a label"),
+            "needs_confirmation",
+            id="role-conflict",
+        ),
+        pytest.param(
+            ["769"],
+            ["768", "769", "1023"],
+            {"769": "class label", "768": "not a label", "1023": "not a label"},
+            "needs_confirmation",
+            id="overlap",
+        ),
+        pytest.param(
+            ["769", "stale-removed"],
+            ["768", "1023"],
+            {
+                "769": "class label",
+                "768": "not a label",
+                "1023": "not a label",
+                "stale-removed": "class label",
+            },
+            "needs_confirmation",
+            id="stale",
+        ),
+    ],
+)
+def test_internal_event_confirmation_requires_complete_consistent_decisions(
     monkeypatch,
+    selected,
+    excluded,
+    roles,
+    decision,
 ):
     stub_internal_event_counts(monkeypatch, {"768": 36, "769": 18, "1023": 6})
+    choices = {"label_carrier": "embedded_events"}
+    if selected is not None:
+        names = {"769": "Left hand", "stale-removed": "Stale class"}
+        classes = {code: names[code] for code in selected}
+        choices.update(
+            class_map=classes,
+            internal_event_selection={
+                "label_event_codes": selected,
+                "not_label_event_codes": excluded,
+                "class_map": classes,
+            },
+        )
+    if roles is not None:
+        choices["event_roles"] = roles
 
     candidate = build_interpretation_candidate(
-        candidate_id="candidate-suggested-internal-events",
+        candidate_id="internal",
         scan=_scan(
             source_kind="folder",
             eeg_files=["/data/A01T.gdf"],
@@ -645,172 +683,42 @@ def test_suggested_internal_events_without_explicit_selection_need_confirmation(
             bids={"is_bids": False, "events_files": []},
             metadata=[],
         ),
-        choices={"label_carrier": "embedded_events"},
+        choices=choices,
     )
 
-    assert candidate.confirmation_items == [
-        "Confirm which events are trial anchors, class cues, responses, artifacts, "
-        "or boundaries."
-    ]
-    assert (
-        validate_interpretation_candidate(
-            candidate,
-            recheck_content_identity=False,
-        ).decision
-        == "needs_confirmation"
+    assert candidate.confirmation_items == (
+        []
+        if decision == "safe"
+        else [
+            "Confirm which events are trial anchors, class cues, responses, artifacts, or boundaries."
+        ]
     )
+    validation = validate_interpretation_candidate(
+        candidate, recheck_content_identity=False
+    )
+    assert validation.decision == decision
 
 
 def test_extension_only_internal_event_context_needs_confirmation(monkeypatch):
     stub_internal_event_counts(monkeypatch, {})
-
     candidate = build_interpretation_candidate(
         candidate_id="candidate-empty-edf-events",
-        scan=_scan(
+        scan=ScanResult(
+            scan_id="scan",
+            source_path="/data",
             source_kind="folder",
             eeg_files=["/data/no-events.edf"],
-            label_carriers=[],
-            label_carrier_sources={},
-            bids={"is_bids": False, "events_files": []},
-            metadata=[],
         ),
         choices={"label_carrier": "embedded_events"},
     )
-
     assert candidate.event_roles["internal_events"] == "event role candidates"
     assert candidate.confirmation_items == [
-        "Confirm which events are trial anchors, class cues, responses, artifacts, "
-        "or boundaries."
+        "Confirm which events are trial anchors, class cues, responses, artifacts, or boundaries."
     ]
-    assert (
-        validate_interpretation_candidate(
-            candidate,
-            recheck_content_identity=False,
-        ).decision
-        == "needs_confirmation"
+    validation = validate_interpretation_candidate(
+        candidate, recheck_content_identity=False
     )
-
-
-def test_partial_internal_event_decisions_keep_mapping_confirmation(monkeypatch):
-    stub_internal_event_counts(monkeypatch, {"768": 36, "769": 18, "1023": 6})
-    preview = {
-        "candidate_label_events": [{"event_code": "769"}],
-        "not_used_events": [{"event_code": "768"}],
-    }
-    complete_selection = {
-        "label_event_codes": ["769"],
-        "not_label_event_codes": ["768"],
-        "class_map": {"769": "Left hand"},
-    }
-
-    assert not candidate_module._internal_event_selection_is_complete(
-        preview,
-        complete_selection,
-        {"768": "not a label", "769": "not a label"},
-    )
-    assert not candidate_module._internal_event_selection_is_complete(
-        preview,
-        {
-            **complete_selection,
-            "not_label_event_codes": ["768", "769"],
-        },
-        {"768": "not a label", "769": "class label"},
-    )
-    assert not candidate_module._internal_event_selection_is_complete(
-        preview,
-        {
-            "label_event_codes": ["769", "stale-removed"],
-            "not_label_event_codes": ["768"],
-            "class_map": {
-                "769": "Left hand",
-                "stale-removed": "Stale class",
-            },
-        },
-        {
-            "768": "not a label",
-            "769": "class label",
-            "stale-removed": "class label",
-        },
-    )
-
-    candidate = build_interpretation_candidate(
-        candidate_id="candidate-partial-internal-events",
-        scan=_scan(
-            source_kind="folder",
-            eeg_files=["/data/A01T.gdf"],
-            label_carriers=[],
-            label_carrier_sources={},
-            bids={"is_bids": False, "events_files": []},
-            metadata=[],
-        ),
-        choices={
-            "label_carrier": "embedded_events",
-            "class_map": {"769": "Left hand"},
-            "internal_event_selection": {
-                "label_event_codes": ["769"],
-                "not_label_event_codes": ["768"],
-                "class_map": {"769": "Left hand"},
-            },
-        },
-    )
-
-    assert candidate.confirmation_items == [
-        "Confirm which events are trial anchors, class cues, responses, artifacts, "
-        "or boundaries."
-    ]
-    assert (
-        validate_interpretation_candidate(
-            candidate,
-            recheck_content_identity=False,
-        ).decision
-        == "needs_confirmation"
-    )
-
-
-def test_stale_internal_event_selection_keeps_mapping_confirmation(monkeypatch):
-    stub_internal_event_counts(monkeypatch, {"768": 36, "769": 18, "1023": 6})
-
-    candidate = build_interpretation_candidate(
-        candidate_id="candidate-stale-internal-events",
-        scan=_scan(
-            source_kind="folder",
-            eeg_files=["/data/A01T.gdf"],
-            label_carriers=[],
-            label_carrier_sources={},
-            bids={"is_bids": False, "events_files": []},
-            metadata=[],
-        ),
-        choices={
-            "label_carrier": "embedded_events",
-            "class_map": {"769": "Left hand", "stale-removed": "Stale class"},
-            "event_roles": {
-                "768": "not a label",
-                "769": "class label",
-                "1023": "not a label",
-                "stale-removed": "class label",
-            },
-            "internal_event_selection": {
-                "label_event_codes": ["769", "stale-removed"],
-                "not_label_event_codes": ["768", "1023"],
-                "class_map": {
-                    "769": "Left hand",
-                    "stale-removed": "Stale class",
-                },
-            },
-        },
-    )
-
-    assert candidate.confirmation_items == [
-        "Confirm which events are trial anchors, class cues, responses, artifacts, "
-        "or boundaries."
-    ]
-    assert (
-        validate_interpretation_candidate(
-            candidate,
-            recheck_content_identity=False,
-        ).decision
-        == "needs_confirmation"
-    )
+    assert validation.decision == "needs_confirmation"
 
 
 def test_build_interpretation_candidate_excludes_removed_label_carrier(tmp_path):
@@ -2322,16 +2230,7 @@ def test_brainvision_internal_event_spacing_survives_review_and_usable_class_cou
         "Stimulus/S  1": 240,
         "Stimulus/S  2": 60,
     }
-    monkeypatch.setattr(
-        data_interpretation_internal_events,
-        "_read_internal_events_for_file",
-        lambda _path: {
-            "events": {
-                marker: {"count": count, "description": marker}
-                for marker, count in marker_counts.items()
-            }
-        },
-    )
+    stub_internal_event_counts(monkeypatch, marker_counts)
     class_map = {
         "Stimulus/S  1": "NonTarget",
         "Stimulus/S  2": "Target",
@@ -2380,7 +2279,7 @@ def test_brainvision_internal_event_spacing_survives_review_and_usable_class_cou
         },
     )
 
-    handoff = DataInterpretationSessionState._epoch_handoff(None, applied)
+    handoff = build_epoch_handoff(None, applied)
 
     assert handoff["default_epoch_events"] == list(marker_counts)
     assert handoff["event_label_aliases"] == class_map

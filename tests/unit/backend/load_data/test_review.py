@@ -1,4 +1,4 @@
-from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -9,6 +9,7 @@ from XBrainLab.backend.load_data.metadata import (
     FileMetadataResolution,
     MetadataFieldResolution,
 )
+from XBrainLab.backend.load_data.recipe import ImportRecipe
 from XBrainLab.backend.load_data.review import (
     InterpretationPreview,
     ValidationDecision,
@@ -16,6 +17,7 @@ from XBrainLab.backend.load_data.review import (
     target_step_for_interpretation_text,
     validate_interpretation_candidate,
 )
+from XBrainLab.backend.load_data.scan import ScanResult
 
 
 def _field(name: str, value: str | None = None) -> MetadataFieldResolution:
@@ -28,8 +30,10 @@ def _field(name: str, value: str | None = None) -> MetadataFieldResolution:
     )
 
 
-def _candidate(**overrides):
-    data = {
+def _candidate(**overrides) -> InterpretationCandidate:
+    data: dict[str, Any] = {
+        "scan_id": "scan",
+        "source_path": "/data",
         "candidate_id": "candidate-1",
         "source_kind": "file",
         "selected_eeg_files": ["/data/sub-01.fif"],
@@ -72,7 +76,7 @@ def _candidate(**overrides):
         },
     }
     data.update(overrides)
-    return SimpleNamespace(**data)
+    return InterpretationCandidate(**data)
 
 
 def test_build_interpretation_preview_serializes_review_payload():
@@ -140,7 +144,9 @@ def test_build_interpretation_preview_describes_selected_file_scope():
 
 
 def test_build_interpretation_preview_summarizes_recipe_reload_diff():
-    recipe = SimpleNamespace(
+    recipe = ImportRecipe(
+        interpretation_id="review",
+        source_kind="folder",
         recipe_id="recipe-1",
         source_path="/data",
         selected_eeg_files=[
@@ -156,7 +162,8 @@ def test_build_interpretation_preview_summarizes_recipe_reload_diff():
         class_map={"1": "left"},
         content_identity={"scope_sha256": "saved-content"},
     )
-    scan = SimpleNamespace(
+    scan = ScanResult(
+        scan_id="scan",
         source_path="/data",
         eeg_files=[
             None,
@@ -234,13 +241,18 @@ def test_build_interpretation_preview_summarizes_recipe_reload_diff():
 def test_recipe_reload_duplicate_basename_preserves_full_identity_and_remap_options():
     saved = "/recipe/old/run_raw.fif"
     current = ["/scan/site-a/run_raw.fif", "/scan/site-b/run_raw.fif"]
-    recipe = SimpleNamespace(
+    recipe = ImportRecipe(
+        interpretation_id="review",
+        source_kind="folder",
         recipe_id="recipe-1",
+        source_path="/recipe",
         selected_eeg_files=[saved],
         label_carriers=[],
         content_identity={},
     )
-    scan = SimpleNamespace(
+    scan = ScanResult(
+        scan_id="scan",
+        source_path="/scan",
         eeg_files=current,
         label_carriers=[],
     )
@@ -282,15 +294,18 @@ def test_recipe_reload_duplicate_basename_preserves_full_identity_and_remap_opti
 
 
 def test_validate_interpretation_candidate_needs_confirmation_and_blocked():
-    needs_confirmation = validate_interpretation_candidate(_candidate())
+    needs_confirmation = validate_interpretation_candidate(
+        _candidate(), recheck_content_identity=False
+    )
     blocked = validate_interpretation_candidate(
         _candidate(
             confirmation_items=[],
             blocked_reasons=["XDF / LSL stream selection is not available."],
-        )
+        ),
+        recheck_content_identity=False,
     )
     safe = validate_interpretation_candidate(
-        _candidate(confirmation_items=[], warnings=[])
+        _candidate(confirmation_items=[], warnings=[]), recheck_content_identity=False
     )
 
     assert isinstance(needs_confirmation, ValidationDecision)
@@ -351,7 +366,8 @@ def test_confirmation_action_items_use_step_specific_guidance(
     action_fragment,
 ):
     decision = validate_interpretation_candidate(
-        _candidate(confirmation_items=[confirmation], warnings=[])
+        _candidate(confirmation_items=[confirmation], warnings=[]),
+        recheck_content_identity=False,
     )
 
     item = next(row for row in decision.action_items if row["issue"] == confirmation)

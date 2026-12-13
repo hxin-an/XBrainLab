@@ -8,6 +8,7 @@ from XBrainLab.backend.load_data.formats import (
     format_capabilities,
 )
 from XBrainLab.backend.load_data.label_carriers import review_label_carriers
+from XBrainLab.backend.load_data.metadata import bids_summary
 
 
 @pytest.mark.parametrize(
@@ -25,6 +26,8 @@ def test_events_detection_does_not_imply_bids_timing(
     path = tmp_path / filename
     path.write_text("onset\tsample\ttrial_type\n0.5\t50\tleft\n", encoding="utf-8")
     assert format_capabilities([path])[0]["format"] == report
+    summary = bids_summary(tmp_path, "folder", [], [str(path)])
+    assert summary["events_files"] == ([str(path)] if carrier == "BIDS events" else [])
     plan, _, _ = review_label_carriers([str(path)], {})
     row = plan[0]
     assert (row["format"], row["time_model"], row["granularity"]) == (

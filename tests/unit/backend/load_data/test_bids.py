@@ -902,25 +902,18 @@ def test_recording_metadata_cleanup_cannot_mask_original_error(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    raw = MagicMock()
-    raw.close.side_effect = RuntimeError("cleanup failed")
     wrapper = MagicMock()
-    wrapper.get_mne.return_value = raw
+    wrapper.is_raw.return_value = False
+    raw = wrapper.get_mne.return_value
+    raw.close.side_effect = RuntimeError("cleanup failed")
     monkeypatch.setattr(
-        data_interpretation_bids,
-        "load_raw_data",
-        lambda _path: wrapper,
-    )
-    monkeypatch.setattr(
-        data_interpretation_bids,
-        "_validated_recording_metadata",
-        lambda _wrapper: (_ for _ in ()).throw(ValueError("original metadata error")),
+        data_interpretation_bids, "load_raw_data", lambda _path: wrapper
     )
 
     result = data_interpretation_bids._recording_metadata(tmp_path / "run_eeg.fif")
 
     assert result["issue"]["code"] == "recording_metadata_unavailable"
-    assert "original metadata error" in result["issue"]["message"]
+    assert "not a continuous recording" in result["issue"]["message"]
     assert "cleanup failed" not in result["issue"]["message"]
     raw.close.assert_called_once_with()
 

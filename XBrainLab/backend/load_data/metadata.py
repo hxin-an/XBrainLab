@@ -12,6 +12,7 @@ from dataclasses import field as dc_field
 from pathlib import Path
 from typing import Any, cast
 
+from .bids_resources import is_bids_events_name
 from .parsed_cache import (
     ParsedContentTooLargeError,
     parsed_delimited_table,
@@ -159,48 +160,35 @@ def bids_summary(
     """Summarize BIDS entities discovered during source scan."""
     if materialize and on_metadata_checkpoint is not None:
         on_metadata_checkpoint()
-    discovered_values = None if discovered_files is None else list(discovered_files)
-    discovered = _canonical_path_keys(discovered_values)
+    discovered = _canonical_path_keys(discovered_files)
     admitted = _canonical_path_keys(admitted_metadata_files)
     available_metadata = _intersect_path_scopes(discovered, admitted)
-    containment_root = scan_root.expanduser().resolve(strict=False)
-    if containment_root.is_file():
-        containment_root = containment_root.parent
-    bids_root = resolve_bids_root(
-        scan_root,
-        admitted_files=available_metadata,
-        containment_root=containment_root,
-    )
+    # Formal BIDS discovery has already selected the root. Ancestors outside
+    # this scan are never eligible for metadata admission.
+    bids_root = scan_root.expanduser().resolve(strict=False)
+    if bids_root.is_file():
+        bids_root = bids_root.parent
     events_files = [
-        item for item in label_carriers if item.endswith(("_events.tsv", "events.tsv"))
+        item for item in label_carriers if is_bids_events_name(Path(item).name)
     ]
     dataset_description_candidate = bids_root / "dataset_description.json"
     dataset_description = _available_regular_file(
         dataset_description_candidate,
         available_metadata,
-        containment_root=containment_root,
+        containment_root=bids_root,
     )
-    layout = (
-        [dict(row) for row in layout]
-        if layout is not None
-        else bids_eeg_layout(
-            bids_root=bids_root,
-            eeg_files=eeg_files,
-            events_files=events_files,
-            admitted_files=discovered_values,
-            containment_root=containment_root,
-        )
-    )
+    if layout is None:
+        layout = _local_eeg_layout(bids_root, eeg_files, discovered)
     layout = _restrict_bids_layout_to_admitted_files(
         layout,
         events_files=events_files,
         admitted_metadata=available_metadata,
-        containment_root=containment_root,
+        containment_root=bids_root,
     )
     participants_file = _available_regular_file(
         bids_root / "participants.tsv",
         available_metadata,
-        containment_root=containment_root,
+        containment_root=bids_root,
     )
     channels_files = _unique_paths(
         row.get("channels_file") for row in layout if row.get("channels_file")
@@ -209,7 +197,7 @@ def bids_summary(
         on_metadata_checkpoint()
 
     def _is_admitted(path: Path) -> bool:
-        return admitted is None or _canonical_path_key(path) in admitted
+        return admitted is None or resolved_path_identity(path) in admitted
 
     def _guard(path: Path | None) -> AbstractContextManager[None]:
         return (
@@ -302,65 +290,27 @@ def bids_metadata_resource_paths(summary: dict[str, Any]) -> list[str]:
     )
 
 
-def resolve_bids_root(
-    scan_root: Path,
-    *,
-    admitted_files: set[str] | None = None,
-    containment_root: Path | None = None,
-) -> Path:
-    """Return the nearest ancestor that owns ``dataset_description.json``."""
-    root = scan_root.resolve()
-    if root.is_file():
-        root = root.parent
-    for candidate in [root, *root.parents]:
-        if (
-            _available_regular_file(
-                candidate / "dataset_description.json",
-                admitted_files,
-                containment_root=containment_root,
-            )
-            is not None
-        ):
-            return candidate
-    return root
-
-
-def bids_eeg_layout(
-    *,
+def _local_eeg_layout(
     bids_root: Path,
     eeg_files: list[str],
-    events_files: list[str],
-    admitted_files: Iterable[str | Path] | None = None,
-    containment_root: Path | None = None,
+    admitted: set[str] | None,
 ) -> list[dict[str, Any]]:
-    """Return per-raw-file BIDS EEG layout rows with effective local sidecars."""
-    admitted = _canonical_path_keys(admitted_files)
-    events_by_name = {
-        Path(item).name: str(Path(item).resolve())
-        for item in events_files
-        if admitted is None or _canonical_path_key(Path(item)) in admitted
-    }
+    """Outside an indexed BIDS root only sibling sidecars match a recording."""
     rows: list[dict[str, Any]] = []
     for file_path in sorted(eeg_files):
         path = Path(file_path).resolve()
         rel = relative_text(path, bids_root)
         datatype = _bids_datatype(rel)
         stem = _bids_raw_stem(path)
-        events_file = events_by_name.get(f"{stem}_events.tsv")
-        if events_file is None:
-            candidate = path.with_name(f"{stem}_events.tsv")
-            admitted_candidate = _available_regular_file(
-                candidate,
-                admitted,
-                containment_root=containment_root,
-            )
-            events_file = (
-                str(admitted_candidate) if admitted_candidate is not None else ""
-            )
+        events_file = _available_regular_file(
+            path.with_name(f"{stem}_events.tsv"),
+            admitted,
+            containment_root=bids_root,
+        )
         channels_file = _available_regular_file(
             path.with_name(f"{stem}_channels.tsv"),
             admitted,
-            containment_root=containment_root,
+            containment_root=bids_root,
         )
         rows.append(
             {
@@ -372,7 +322,7 @@ def bids_eeg_layout(
                 "task": extract_bids_entity(rel, "task") or "",
                 "run": extract_bids_entity(rel, "run") or "",
                 "datatype": datatype,
-                "events_file": events_file,
+                "events_file": str(events_file) if events_file else "",
                 "channels_file": (
                     str(channels_file) if channels_file is not None else ""
                 ),
@@ -535,16 +485,12 @@ def _channel_status_summary(
     return summary
 
 
-def _canonical_path_key(path: Path) -> str:
-    return resolved_path_identity(path)
-
-
 def _canonical_path_keys(
     values: Iterable[str | Path] | None,
 ) -> set[str] | None:
     if values is None:
         return None
-    return {_canonical_path_key(Path(value)) for value in values}
+    return {resolved_path_identity(Path(value)) for value in values}
 
 
 def _intersect_path_scopes(*scopes: set[str] | None) -> set[str] | None:
@@ -577,7 +523,7 @@ def _available_regular_file(
             resolved.relative_to(containment_root)
         except ValueError:
             return None
-    if admitted is not None and _canonical_path_key(resolved) not in admitted:
+    if admitted is not None and resolved_path_identity(resolved) not in admitted:
         return None
     return resolved if resolved.is_file() else None
 
@@ -596,7 +542,7 @@ def _restrict_bids_layout_to_admitted_files(
         events_file = str(row.get("events_file") or "")
         if admitted_metadata is not None and (
             events_file
-            and _canonical_path_key(Path(events_file)) not in admitted_events
+            and resolved_path_identity(Path(events_file)) not in admitted_events
         ):
             row["events_file"] = ""
         channels_file = str(row.get("channels_file") or "")

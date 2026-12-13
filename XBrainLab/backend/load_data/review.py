@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from dataclasses import field as dc_field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from XBrainLab.backend.application.errors import PreconditionError
 
@@ -22,6 +22,11 @@ from .public_projection import (
     project_label_carrier_plan,
 )
 from .recipe import required_label_carriers_from_recipe
+
+if TYPE_CHECKING:
+    from .candidate import InterpretationCandidate
+    from .recipe import ImportRecipe
+    from .scan import ScanPreflightScope, ScanResult
 
 
 @dataclass(frozen=True)
@@ -76,10 +81,10 @@ class ValidationDecision:
 def build_interpretation_preview(
     *,
     preview_id: str,
-    candidate: Any,
-    scan: Any | None = None,
-    remap_scan: Any | None = None,
-    recipe: Any | None = None,
+    candidate: InterpretationCandidate,
+    scan: ScanResult | None = None,
+    remap_scan: ScanPreflightScope | None = None,
+    recipe: ImportRecipe | None = None,
     resource_preflight: dict[str, Any] | None = None,
 ) -> InterpretationPreview:
     """Create a UI/agent-friendly preview for a candidate interpretation."""
@@ -118,35 +123,29 @@ def build_interpretation_preview(
             "invalidate downstream preprocessing, EEG epochs, datasets, training, "
             "and saliency for the current session.",
         ],
-        bids=project_bids_review(getattr(candidate, "bids", {}) or {}),
+        bids=project_bids_review(candidate.bids),
         event_roles=dict(candidate.event_roles),
         class_map=dict(candidate.class_map),
-        class_map_source=str(getattr(candidate, "class_map_source", "") or ""),
-        internal_event_preview=dict(
-            getattr(candidate, "internal_event_preview", {}) or {}
-        ),
+        class_map_source=str(candidate.class_map_source),
+        internal_event_preview=dict(candidate.internal_event_preview),
         recipe_reload_summary=_recipe_reload_summary(
-            getattr(candidate, "choices", {}),
+            candidate.choices,
             scan=scan,
             remap_scan=remap_scan,
             recipe=recipe,
             candidate=candidate,
         ),
         resource_preflight=dict(resource_preflight or {}),
-        content_identity=dict(getattr(candidate, "content_identity", {}) or {}),
+        content_identity=dict(candidate.content_identity),
     )
 
 
-def _source_selection_text(candidate: Any) -> str:
-    choices = getattr(candidate, "choices", {}) or {}
-    has_selected_files = bool(
-        isinstance(choices, dict)
-        and (choices.get("selected_eeg_files") or choices.get("eeg_files"))
-    )
-    file_count = len(getattr(candidate, "selected_eeg_files", []) or [])
-    if has_selected_files:
+def _source_selection_text(candidate: InterpretationCandidate) -> str:
+    choices = candidate.choices
+    file_count = len(candidate.selected_eeg_files)
+    if choices.get("selected_eeg_files") or choices.get("eeg_files"):
         return f"{file_count} selected file(s)"
-    source_kind = str(getattr(candidate, "source_kind", "") or "").lower()
+    source_kind = str(candidate.source_kind).lower()
     if source_kind == "file":
         return "Single file"
     if source_kind == "bids":
@@ -157,7 +156,7 @@ def _source_selection_text(candidate: Any) -> str:
 
 
 def validate_interpretation_candidate(
-    candidate: Any,
+    candidate: InterpretationCandidate,
     *,
     recheck_content_identity: bool = True,
 ) -> ValidationDecision:
@@ -222,35 +221,36 @@ def validate_interpretation_candidate(
     )
 
 
-def _review_content_identity_error(candidate: Any) -> PreconditionError | None:
-    has_identity_contract = hasattr(candidate, "content_identity")
-    expected = getattr(candidate, "content_identity", {}) or {}
-    selected_eeg_files = list(getattr(candidate, "selected_eeg_files", []) or [])
-    if not expected and (not has_identity_contract or not selected_eeg_files):
+def _review_content_identity_error(
+    candidate: InterpretationCandidate,
+) -> PreconditionError | None:
+    expected = candidate.content_identity
+    selected_eeg_files = list(candidate.selected_eeg_files)
+    if not expected and not selected_eeg_files:
         return None
     try:
         assert_review_content_unchanged(
             expected=expected,
-            label_carrier_plan=list(getattr(candidate, "label_carrier_plan", []) or []),
+            label_carrier_plan=list(candidate.label_carrier_plan),
             selected_eeg_files=selected_eeg_files,
-            class_map=getattr(candidate, "class_map", {}) or {},
-            event_roles=getattr(candidate, "event_roles", {}) or {},
-            run_event_mappings=getattr(candidate, "run_event_mappings", {}) or {},
-            candidate_id=str(getattr(candidate, "candidate_id", "") or "") or None,
+            class_map=candidate.class_map,
+            event_roles=candidate.event_roles,
+            run_event_mappings=candidate.run_event_mappings,
+            candidate_id=str(candidate.candidate_id) or None,
         )
     except PreconditionError as exc:
         return exc
     return None
 
 
-def _build_action_items(candidate: Any) -> list[dict[str, str]]:
+def _build_action_items(candidate: InterpretationCandidate) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
-    choices = getattr(candidate, "choices", {}) or {}
-    skip_labels = bool(isinstance(choices, dict) and choices.get("skip_labels"))
+    choices = candidate.choices
+    skip_labels = bool(choices.get("skip_labels"))
     event_value_items = _event_value_decision_action_items(candidate)
     items.extend(event_value_items)
-    blocked_reasons = choice_strings(getattr(candidate, "blocked_reasons", []))
-    confirmation_items = choice_strings(getattr(candidate, "confirmation_items", []))
+    blocked_reasons = choice_strings(candidate.blocked_reasons)
+    confirmation_items = choice_strings(candidate.confirmation_items)
     if event_value_items:
         blocked_reasons = [
             reason
@@ -291,11 +291,11 @@ def _build_action_items(candidate: Any) -> list[dict[str, str]]:
                 target_step=target_step_for_interpretation_text(warning),
                 severity="warning",
             )
-            for warning in choice_strings(getattr(candidate, "warnings", []))
+            for warning in choice_strings(candidate.warnings)
         ]
     )
 
-    label_carriers = list(getattr(candidate, "label_carriers", []) or [])
+    label_carriers = list(candidate.label_carriers)
     if not label_carriers and skip_labels:
         items.append(
             _action_item(
@@ -405,14 +405,11 @@ def _confirmation_guidance(
     )
 
 
-def _event_value_decision_action_items(candidate: Any) -> list[dict[str, str]]:
+def _event_value_decision_action_items(
+    candidate: InterpretationCandidate,
+) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
-    plans = getattr(candidate, "label_carrier_plan", []) or []
-    if not isinstance(plans, list):
-        return items
-    for plan in plans:
-        if not isinstance(plan, dict):
-            continue
+    for plan in candidate.label_carrier_plan:
         unresolved = choice_strings(plan.get("unresolved_values", []))
         if not unresolved:
             continue
@@ -451,16 +448,10 @@ def _is_event_value_consequence(text: str) -> bool:
     )
 
 
-def _uses_internal_event_labels(candidate: Any) -> bool:
-    choices = getattr(candidate, "choices", {}) or {}
-    if isinstance(choices, dict) and str(choices.get("label_carrier") or "") == (
-        "embedded_events"
-    ):
+def _uses_internal_event_labels(candidate: InterpretationCandidate) -> bool:
+    if candidate.choices.get("label_carrier") == "embedded_events":
         return True
-    selection = getattr(candidate, "internal_event_selection", {}) or {}
-    if not isinstance(selection, dict):
-        return False
-    label_event_codes = selection.get("label_event_codes", [])
+    label_event_codes = candidate.internal_event_selection.get("label_event_codes", [])
     return any(str(item).strip() for item in label_event_codes)
 
 
@@ -527,10 +518,10 @@ def _dedupe_action_items(items: list[dict[str, str]]) -> list[dict[str, str]]:
 def _recipe_reload_summary(
     choices: dict[str, Any],
     *,
-    scan: Any | None = None,
-    remap_scan: Any | None = None,
-    recipe: Any | None = None,
-    candidate: Any | None = None,
+    scan: ScanResult | None = None,
+    remap_scan: ScanPreflightScope | None = None,
+    recipe: ImportRecipe | None = None,
+    candidate: InterpretationCandidate,
 ) -> dict[str, Any]:
     recipe_id = str(choices.get("recipe_id") or "").strip()
     if not recipe_id:
@@ -553,8 +544,8 @@ def _recipe_reload_summary(
         message = "Saved recipe source was rescanned before validation."
     available = remap_scan or scan
     saved_carriers = required_label_carriers_from_recipe(recipe)
-    available_files = _raw_paths(getattr(available, "eeg_files", []))
-    available_carriers = _raw_paths(getattr(available, "label_carriers", []))
+    available_files = _raw_paths(available.eeg_files) if available else []
+    available_carriers = _raw_paths(available.label_carriers) if available else []
     diff_rows = _recipe_reload_diff_rows(
         recipe=recipe,
         available_carriers=available_carriers,
@@ -573,7 +564,7 @@ def _recipe_reload_summary(
         "diff_rows": diff_rows,
         "eeg_file_remap_options": _replacement_options(
             matches=resolve_required_paths(
-                _raw_paths(getattr(recipe, "selected_eeg_files", [])), available_files
+                _raw_paths(recipe.selected_eeg_files) if recipe else [], available_files
             ),
             current=available_files,
         ),
@@ -612,35 +603,25 @@ def _replacement_options(
     return options
 
 
-def _raw_paths(values: Any) -> list[str]:
-    result: list[str] = []
-    for value in values or []:
-        text = str(value or "").strip()
-        if text and text not in result:
-            result.append(text)
-    return result
+def _raw_paths(values: list[str]) -> list[str]:
+    paths = (str(value or "").strip() for value in values)
+    return list(dict.fromkeys(path for path in paths if path))
 
 
 def _recipe_reload_diff_rows(
     *,
-    recipe: Any | None,
+    recipe: ImportRecipe | None,
     available_carriers: list[str],
     available_files: list[str],
     saved_carriers: list[str],
-    scan: Any | None,
-    candidate: Any | None,
+    scan: ScanResult | None,
+    candidate: InterpretationCandidate,
     reapplied_choice_types: list[str],
 ) -> list[dict[str, str]]:
-    if recipe is None and scan is None and candidate is None:
-        return []
     rows: list[dict[str, str]] = []
-    saved_files = _raw_paths(
-        getattr(recipe, "selected_eeg_files", []) if recipe is not None else []
-    )
+    saved_files = _raw_paths(recipe.selected_eeg_files if recipe is not None else [])
     current_files = _raw_paths(
-        getattr(scan, "eeg_files", [])
-        if scan is not None
-        else getattr(candidate, "selected_eeg_files", [])
+        scan.eeg_files if scan is not None else candidate.selected_eeg_files
     )
     rows.append(
         _path_diff_row(
@@ -656,9 +637,7 @@ def _recipe_reload_diff_rows(
     )
 
     current_carriers = _raw_paths(
-        getattr(scan, "label_carriers", [])
-        if scan is not None
-        else getattr(candidate, "label_carriers", [])
+        scan.label_carriers if scan is not None else candidate.label_carriers
     )
     if saved_carriers or current_carriers:
         rows.append(
@@ -681,12 +660,8 @@ def _recipe_reload_diff_rows(
                 "detail": ", ".join(reapplied_choice_types) + ".",
             }
         )
-    saved_identity = (
-        getattr(recipe, "content_identity", {}) if recipe is not None else {}
-    )
-    current_identity = (
-        getattr(candidate, "content_identity", {}) if candidate is not None else {}
-    )
+    saved_identity = recipe.content_identity if recipe is not None else {}
+    current_identity = candidate.content_identity
     if saved_identity and current_identity:
         matched = saved_identity.get("scope_sha256") == current_identity.get(
             "scope_sha256"

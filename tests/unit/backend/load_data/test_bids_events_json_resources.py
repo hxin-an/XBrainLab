@@ -59,6 +59,16 @@ def _write_bids_run(
     return eeg_path.resolve(), events_path.resolve()
 
 
+def _allow_fixture_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        ResourceChecker,
+        "get_system_ram_status",
+        staticmethod(
+            lambda: {"available_bytes": 10**12, "total_bytes": 10**12, "used_bytes": 0}
+        ),
+    )
+
+
 def _safe_preflight(paths: list[str]) -> ResourcePreflightResult:
     return ResourcePreflightResult(
         (),
@@ -101,17 +111,7 @@ def _review_with_sidecar_tracking(
         "check_import_resource_preflight",
         _capture_preflight,
     )
-    monkeypatch.setattr(
-        ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 10**12,
-                "used_bytes": 0,
-            }
-        ),
-    )
+    _allow_fixture_memory(monkeypatch)
     monkeypatch.setattr(Path, "open", _observed_open)
 
     result = ApplicationService().execute(
@@ -495,6 +495,19 @@ def test_strict_bids_review_matches_equivalent_lexical_path_spellings(
     )
 
 
+def _preview_bids(
+    root: Path,
+) -> tuple[ApplicationService, PreviewInterpretationCommand]:
+    service = ApplicationService()
+    scan = service.execute(ScanSourceCommand(source_path=str(root), source_hint="bids"))
+    assert scan.ok
+    command = PreviewInterpretationCommand(
+        scan_id=scan.diagnostics["scan_result"]["scan_id"]
+    )
+    assert service.execute(command).ok
+    return service, command
+
+
 def test_repeated_bids_preview_bounds_canonicalization_and_freshness_calls(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -506,85 +519,28 @@ def test_repeated_bids_preview_bounds_canonicalization_and_freshness_calls(
         json.dumps({"trial_type": {"Levels": {"left": "Left hand"}}}),
         encoding="utf-8",
     )
-    monkeypatch.setattr(
-        ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 10**12,
-                "used_bytes": 0,
-            }
-        ),
-    )
-    service = ApplicationService()
-    scan = service.execute(ScanSourceCommand(source_path=str(root), source_hint="bids"))
-    scan_id = scan.diagnostics["scan_result"]["scan_id"]
-    command = PreviewInterpretationCommand(scan_id=scan_id)
-    first = service.execute(command)
-    assert first.ok
+    _allow_fixture_memory(monkeypatch)
+    service, command = _preview_bids(root)
 
-    root_text = str(root.absolute())
-    original_resolve = Path.resolve
-    original_stat = Path.stat
-    original_identity = data_interpretation_resource_reader._current_identity
-    original_fingerprint = data_interpretation_content_identity._stable_stream_sha256
-    resolve_calls = 0
-    stat_calls = 0
-    identity_calls = 0
-    fingerprint_calls = 0
-    identity_leases = 0
+    fixture_root = root.absolute()
+    # Delegate to real readers so the counters cover actual OS work.
+    calls: Counter[str] = Counter()
 
-    def _is_fixture_path(path: Path) -> bool:
-        value = str(path.absolute())
-        return value == root_text or value.startswith(root_text + os.sep)
+    def count_calls(owner, name, *, fixture_only=False):
+        original = getattr(owner, name)
 
-    def _counted_resolve(path: Path, *args, **kwargs):
-        nonlocal resolve_calls
-        if _is_fixture_path(path):
-            resolve_calls += 1
-        return original_resolve(path, *args, **kwargs)
+        def counted(*args, **kwargs):
+            if not fixture_only or args[0].absolute().is_relative_to(fixture_root):
+                calls[name] += 1
+            return original(*args, **kwargs)
 
-    def _counted_stat(path: Path, *args, **kwargs):
-        nonlocal stat_calls
-        if _is_fixture_path(path):
-            stat_calls += 1
-        return original_stat(path, *args, **kwargs)
+        monkeypatch.setattr(owner, name, counted)
 
-    def _counted_identity(path: Path):
-        nonlocal identity_calls
-        identity_calls += 1
-        return original_identity(path)
-
-    def _counted_fingerprint(path: Path):
-        nonlocal fingerprint_calls
-        fingerprint_calls += 1
-        return original_fingerprint(path)
-
-    original_retain = bids_resources.retain_directory_identity
-
-    def _counted_retain(*args, **kwargs):
-        nonlocal identity_leases
-        identity_leases += 1
-        return original_retain(*args, **kwargs)
-
-    monkeypatch.setattr(Path, "resolve", _counted_resolve)
-    monkeypatch.setattr(Path, "stat", _counted_stat)
-    monkeypatch.setattr(
-        data_interpretation_resource_reader,
-        "_current_identity",
-        _counted_identity,
-    )
-    monkeypatch.setattr(
-        data_interpretation_content_identity,
-        "_stable_stream_sha256",
-        _counted_fingerprint,
-    )
-    monkeypatch.setattr(
-        bids_resources,
-        "retain_directory_identity",
-        _counted_retain,
-    )
+    count_calls(Path, "resolve", fixture_only=True)
+    count_calls(Path, "stat", fixture_only=True)
+    count_calls(data_interpretation_resource_reader, "_current_identity")
+    count_calls(data_interpretation_content_identity, "_stable_stream_sha256")
+    count_calls(bids_resources, "retain_directory_identity")
 
     repeated = service.execute(command)
 
@@ -592,17 +548,17 @@ def test_repeated_bids_preview_bounds_canonicalization_and_freshness_calls(
     assert repeated.diagnostics["resource_preflight"]["admission_cache_reused"]
     # Sidecar existence is intentionally rediscovered for each command so a
     # newly added higher-precedence events.json cannot be hidden by the cache.
-    assert 0 < identity_leases <= 4
-    assert resolve_calls <= 12
-    assert stat_calls <= 120
+    assert 0 < calls["retain_directory_identity"] <= 4
+    assert calls["resolve"] <= 12
+    assert calls["stat"] <= 120
     admitted_path_count = repeated.diagnostics["resource_preflight"][
         "parser_admission"
     ]["admitted_path_count"]
-    assert identity_calls <= max(24, admitted_path_count * 16)
+    assert calls["_current_identity"] <= max(24, admitted_path_count * 16)
     if service_module._stat_change_time_is_reliable():
-        assert fingerprint_calls == 0
+        assert calls["_stable_stream_sha256"] == 0
     else:
-        assert fingerprint_calls > 0
+        assert calls["_stable_stream_sha256"] > 0
 
 
 def test_repeated_subset_preview_reuses_materialized_scan_scope(
@@ -612,17 +568,7 @@ def test_repeated_subset_preview_reuses_materialized_scan_scope(
     root = tmp_path / "bids"
     selected_eeg, _selected_events = _write_bids_run(root, run=1)
     _other_eeg, _other_events = _write_bids_run(root, run=2)
-    monkeypatch.setattr(
-        ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 10**12,
-                "used_bytes": 0,
-            }
-        ),
-    )
+    _allow_fixture_memory(monkeypatch)
     service = ApplicationService()
     scan = service.execute(ScanSourceCommand(source_path=str(root), source_hint="bids"))
     command = PreviewInterpretationCommand(
@@ -667,24 +613,8 @@ def test_new_run_sidecar_after_scan_is_discovered_before_repeated_preview(
 ) -> None:
     root = tmp_path / "bids"
     _eeg_path, events_path = _write_bids_run(root)
-    monkeypatch.setattr(
-        ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 10**12,
-                "used_bytes": 0,
-            }
-        ),
-    )
-    service = ApplicationService()
-    scan = service.execute(ScanSourceCommand(source_path=str(root), source_hint="bids"))
-    command = PreviewInterpretationCommand(
-        scan_id=scan.diagnostics["scan_result"]["scan_id"]
-    )
-    first = service.execute(command)
-    assert first.ok
+    _allow_fixture_memory(monkeypatch)
+    service, command = _preview_bids(root)
 
     sidecar = events_path.with_suffix(".json")
     sidecar.write_text(
@@ -733,23 +663,8 @@ def test_repeated_preview_rehashes_same_size_carrier_after_stat_identity_change(
 ) -> None:
     root = tmp_path / "bids"
     _eeg_path, events_path = _write_bids_run(root)
-    monkeypatch.setattr(
-        ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 10**12,
-                "used_bytes": 0,
-            }
-        ),
-    )
-    service = ApplicationService()
-    scan = service.execute(ScanSourceCommand(source_path=str(root), source_hint="bids"))
-    scan_id = scan.diagnostics["scan_result"]["scan_id"]
-    command = PreviewInterpretationCommand(scan_id=scan_id)
-    first = service.execute(command)
-    assert first.ok
+    _allow_fixture_memory(monkeypatch)
+    service, command = _preview_bids(root)
     interpretation = service.interpretation
     first_candidate = interpretation.state.resolve_candidate(None)
     first_row = next(

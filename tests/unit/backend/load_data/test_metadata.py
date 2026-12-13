@@ -150,3 +150,26 @@ def test_file_metadata_from_dict_round_trips_minimal_payload():
     assert metadata.session.value == "baseline"
     assert metadata.task.value is None
     assert metadata.run.field == "run"
+
+
+def test_nonindexed_layout_keeps_same_named_events_in_recording_directory(tmp_path):
+    recordings = []
+    carriers = []
+    for folder in ("first", "second", "missing"):
+        directory = tmp_path / folder
+        directory.mkdir()
+        recording = directory / "task-mi_eeg.fif"
+        recording.touch()
+        recordings.append(str(recording))
+        if folder != "missing":
+            events = directory / "task-mi_events.tsv"
+            events.touch()
+            carriers.append(str(events))
+
+    summary = bids_summary(tmp_path, "folder", recordings, carriers)
+
+    assert {row["file"]: row["events_file"] for row in summary["layout"]} == {
+        recordings[0]: carriers[0],
+        recordings[1]: carriers[1],
+        recordings[2]: "",
+    }

@@ -11,7 +11,6 @@ from typing import Any, Literal
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.event_semantics import (
     event_code_sort_key,
-    internal_event_code_from_row,
     sorted_event_codes,
 )
 
@@ -343,8 +342,8 @@ def build_interpretation_candidate(
             scan, bids, selected_files, external_labels=label_mode == "external"
         )
     )
-    label_carrier_choices, missing = _reviewable_carrier_choices(
-        choices.get("label_carrier_choices") if label_mode != "skip" else None,
+    label_carrier_choices, missing, had_carrier_choices = _reviewable_carrier_choices(
+        choices.get("label_carrier_choices"),
         remap=carrier_remap,
         required=required_carriers,
         active=active_label_carriers,
@@ -574,7 +573,7 @@ def build_interpretation_candidate(
         recipe_trace=[
             f"scan:{scan.scan_id}",
             f"candidate:{candidate_id}",
-            *_choice_recipe_trace(choices),
+            *_choice_recipe_trace(choices, had_carrier_choices),
             *content_trace,
         ],
     )
@@ -784,20 +783,18 @@ def _internal_event_selection(
     if not internal_event_preview:
         return {}
     explicit = payload if isinstance(payload, dict) else {}
-    candidates = internal_event_preview.get(
-        "candidate_label_events"
-    ) or internal_event_preview.get("candidate_events")
+    # Both buckets are rebuilt from the selected recordings on every preview.
+    candidates = internal_event_preview["candidate_label_events"]
+    unused = internal_event_preview["not_used_events"]
     selected = choice_strings(explicit.get("label_event_codes"))
     not_label = choice_strings(explicit.get("not_label_event_codes"))
     class_map = string_mapping(explicit.get("class_map"))
     if "label_event_codes" not in explicit:
-        selected = _internal_event_codes(candidates)
+        selected = [row["event_code"] for row in candidates]
     if "not_label_event_codes" not in explicit:
-        not_label = _internal_not_label_event_codes(
-            internal_event_preview.get("not_used_events")
-            or internal_event_preview.get("non_label_events")
-            or internal_event_preview.get("excluded_events")
-        )
+        not_label = [
+            row["event_code"] for row in sorted(unused, key=_not_label_event_sort_key)
+        ]
     # Preserve review order when roles move a code between buckets.
     labels = dict.fromkeys(selected)
     excluded = dict.fromkeys(not_label)
@@ -813,10 +810,16 @@ def _internal_event_selection(
             excluded[code_text] = None
             labels.pop(code_text, None)
     if "class_map" not in explicit:
-        class_map = _class_map_from_internal_event_rows(candidates)
+        class_map = {
+            row["event_code"]: label
+            for row in candidates
+            if (label := str(row.get("class_name") or "").strip())
+        }
     selected = sorted_event_codes(labels)
     not_label = [item for item in excluded if item not in labels]
-    event_counts = _internal_event_counts(internal_event_preview)
+    event_counts = {
+        row["event_code"]: row["event_count"] for row in candidates + unused
+    }
     result: dict[str, Any] = {
         "label_event_codes": selected,
         "label_event_counts": {code: event_counts.get(code, 0) for code in selected},
@@ -844,10 +847,11 @@ def _internal_event_selection_is_complete(
     }
     if not required_fields.issubset(explicit_selection):
         return False
-    observed = set(
-        _internal_event_codes(internal_event_preview.get("candidate_label_events"))
-        + _internal_event_codes(internal_event_preview.get("not_used_events"))
-    )
+    observed = {
+        row["event_code"]
+        for key in ("candidate_label_events", "not_used_events")
+        for row in internal_event_preview.get(key, [])
+    }
     selected = set(choice_strings(explicit_selection.get("label_event_codes")))
     not_selected = set(choice_strings(explicit_selection.get("not_label_event_codes")))
     if (
@@ -874,51 +878,6 @@ def _internal_event_selection_is_complete(
     )
 
 
-def _internal_event_counts(internal_event_preview: dict[str, Any]) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for row_key in (
-        "candidate_label_events",
-        "candidate_events",
-        "not_used_events",
-        "non_label_events",
-        "excluded_events",
-    ):
-        rows = internal_event_preview.get(row_key)
-        if not isinstance(rows, list):
-            continue
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            code = internal_event_code_from_row(row)
-            if not code:
-                continue
-            raw_count: Any = row.get(
-                "event_count",
-                row.get("total_count", row.get("count")),
-            )
-            try:
-                count = max(int(raw_count), 0)
-            except (TypeError, ValueError, OverflowError):
-                count = 0
-            counts[code] = max(counts.get(code, 0), count)
-    return counts
-
-
-def _internal_event_codes(rows: Any) -> list[str]:
-    if not isinstance(rows, list):
-        return []
-    codes = (internal_event_code_from_row(row) for row in rows if isinstance(row, dict))
-    return list(dict.fromkeys(code for code in codes if code))
-
-
-def _internal_not_label_event_codes(rows: Any) -> list[str]:
-    if not isinstance(rows, list):
-        return []
-    typed_rows = [row for row in rows if isinstance(row, dict)]
-    typed_rows.sort(key=_not_label_event_sort_key)
-    return _internal_event_codes(typed_rows)
-
-
 def _not_label_event_sort_key(row: dict[str, Any]) -> tuple[int, tuple[int, int | str]]:
     text = " ".join(
         str(row.get(key) or "").lower() for key in ("use_as", "reason", "evidence")
@@ -931,25 +890,7 @@ def _not_label_event_sort_key(row: dict[str, Any]) -> tuple[int, tuple[int, int 
         rank = 2
     else:
         rank = 3
-    return (rank, event_code_sort_key(internal_event_code_from_row(row)))
-
-
-def _class_map_from_internal_event_rows(rows: Any) -> dict[str, str]:
-    if not isinstance(rows, list):
-        return {}
-    result: dict[str, str] = {}
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        code = internal_event_code_from_row(row)
-        label = str(row.get("class_name") or row.get("name") or "").strip()
-        if code and label:
-            result[code] = label
-    return result
-
-
-def _path_key(path: str) -> str:
-    return str(Path(path).expanduser())
+    return (rank, event_code_sort_key(row["event_code"]))
 
 
 def _remapped_per_file_choices(
@@ -988,9 +929,12 @@ def _reviewable_carrier_choices(
     active: list[str],
     known: list[str],
     use_external: bool,
-) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """Bind saved choices without admitting missing paths or mutating the recipe."""
+) -> tuple[dict[str, dict[str, Any]], list[str], bool]:
+    """Retain trace of explicit choices even when a saved carrier is missing."""
+    if not use_external:
+        return {}, [], False
     choices = _normalize_label_carrier_choices(payload)
+    had_choices = bool(choices or required)
     chosen = (
         [str(key) for key in payload if str(key).strip()]
         if isinstance(payload, dict)
@@ -1005,8 +949,6 @@ def _reviewable_carrier_choices(
         if remap
         else {}
     )
-    if not use_external:
-        return choices, []
 
     # Optional choices can outlive their selection. Check collisions against
     # every saved identity, but require active membership only for required paths.
@@ -1025,7 +967,7 @@ def _reviewable_carrier_choices(
     for match in matches:
         if match.status == "missing":
             choices.pop(match.requested, None)
-    return choices, list(dict.fromkeys(missing))
+    return choices, list(dict.fromkeys(missing)), had_choices
 
 
 def _exclude_paths(paths: list[str], excluded: list[str]) -> list[str]:
@@ -1077,7 +1019,9 @@ def _mapped_path(path: str, remap: dict[str, str], *, known_paths: list[str]) ->
     return text
 
 
-def _choice_recipe_trace(choices: dict[str, Any]) -> list[str]:
+def _choice_recipe_trace(
+    choices: dict[str, Any], had_carrier_choices: bool
+) -> list[str]:
     traces: list[str] = []
     mode = _label_mode(choices)
     skip_labels = mode == "skip"
@@ -1088,10 +1032,7 @@ def _choice_recipe_trace(choices: dict[str, Any]) -> list[str]:
         traces.append("choices:class_map")
     if not skip_labels and string_mapping(choices.get("event_roles")):
         traces.append("choices:event_roles")
-    if mode == "external" and (
-        _normalize_label_carrier_choices(choices.get("label_carrier_choices"))
-        or choice_strings(choices.get("required_label_carriers"))
-    ):
+    if had_carrier_choices:
         traces.append("choices:label_carriers")
     if not skip_labels and str(choices.get("label_carrier") or "").strip():
         traces.append("choices:label_carrier")

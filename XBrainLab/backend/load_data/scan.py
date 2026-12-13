@@ -600,11 +600,9 @@ def discover_source_preflight_scope(
         or not active_bids_index.is_current()
     ):
         active_bids_index = None
-    if active_bids_index is not None:
-        looks_like_bids = active_bids_index.looks_like_bids
-        bids_root_issue = active_bids_index.root_validation_issue
-    elif normalized_hint == "bids":
+    if active_bids_index is None and normalized_hint == "bids":
         active_bids_index = bids_index_module.build_bids_dataset_index(scan_root)
+    if active_bids_index is not None:
         looks_like_bids = active_bids_index.looks_like_bids
         bids_root_issue = active_bids_index.root_validation_issue
     else:
@@ -637,19 +635,17 @@ def discover_source_preflight_scope(
     else:
         files = _candidate_files(
             resolved,
-            skip_nested_bids_roots=source_kind != "bids",
+            skip_nested_bids_roots=True,
             skipped_bids_roots=skipped_nested_bids_roots,
             budget=scan_budget,
         )
     if bids_projection is not None and looks_like_bids:
-        strict_bids_files = [Path(item) for item in bids_projection.all_files]
         eeg_files = list(bids_projection.eeg_files)
         auto_label_carriers = [Path(item) for item in bids_projection.events_files]
     else:
-        strict_bids_files = files
         eeg_files = sorted(
             str(item)
-            for item in strict_bids_files
+            for item in files
             if _has_supported_suffix(item, SUPPORTED_EEG_EXTENSIONS)
         )
         auto_label_carriers = _auto_label_carriers_for_source(
@@ -673,7 +669,7 @@ def discover_source_preflight_scope(
             label_carrier_sources.setdefault(str(carrier), str(source))
     label_carriers = sorted(label_carrier_sources)
     indexed_events_json = (
-        bids_projection.events_json_catalog if bids_projection is not None else {}
+        bids_projection.events_json_by_carrier if bids_projection is not None else {}
     )
     external_events_json = bids_events_json_resources_by_carrier(
         str(carrier)
@@ -691,7 +687,7 @@ def discover_source_preflight_scope(
     source_label_files = [
         carrier for carriers in source_label_carriers.values() for carrier in carriers
     ]
-    all_files = _dedupe_paths([*strict_bids_files, *source_label_files])
+    all_files = _dedupe_paths([*files, *source_label_files])
     bids = _bids_summary(
         scan_root,
         source_kind,
@@ -736,9 +732,9 @@ def discover_source_preflight_scope(
                 ),
             }
         )
-    indexed_metadata_files = (
-        list(bids_projection.metadata_files) if bids_projection is not None else []
-    )
+    metadata_files = (
+        bids_projection.metadata_files if bids_projection is not None else ()
+    ) or _bids_metadata_resource_paths(bids)
     return ScanPreflightScope(
         source_path=str(resolved),
         source_hint=source_hint,
@@ -751,12 +747,7 @@ def discover_source_preflight_scope(
         label_carrier_sources=label_carrier_sources,
         metadata_files=_dedupe_strings(
             [
-                *indexed_metadata_files,
-                *(
-                    []
-                    if indexed_metadata_files
-                    else _bids_metadata_resource_paths(bids)
-                ),
+                *metadata_files,
                 *(
                     path
                     for paths in bids_events_json_by_carrier.values()
@@ -1253,11 +1244,7 @@ def _dedupe_paths(paths: list[Path]) -> list[Path]:
 
 
 def _dedupe_strings(paths: list[str]) -> list[str]:
-    result: list[str] = []
-    for path in paths:
-        if path and path not in result:
-            result.append(path)
-    return result
+    return list(dict.fromkeys(path for path in paths if path))
 
 
 def _has_supported_suffix(path: Path, suffixes: tuple[str, ...]) -> bool:

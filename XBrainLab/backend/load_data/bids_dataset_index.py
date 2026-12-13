@@ -53,13 +53,9 @@ class BidsRecording:
     session: str
     task: str
     run: str
-    acquisition: str
     datatype: str
     events_file: str = ""
     channels_file: str = ""
-    electrodes_files: tuple[str, ...] = ()
-    coordsystem_files: tuple[str, ...] = ()
-    json_sidecar_files: tuple[str, ...] = ()
     events_issues: tuple[str, ...] = ()
     channels_issues: tuple[str, ...] = ()
 
@@ -174,10 +170,6 @@ class BidsDatasetProjection:
     @property
     def events_json_by_carrier(self) -> Mapping[str, tuple[str, ...]]:
         return MappingProxyType(dict(self._events_json_by_carrier))
-
-    @property
-    def events_json_catalog(self) -> dict[str, tuple[str, ...]]:
-        return dict(self._events_json_by_carrier)
 
 
 @dataclass(frozen=True)
@@ -766,28 +758,11 @@ def _recording_from_path(
     files_by_directory: Mapping[str, list[str]],
 ) -> BidsRecording:
     relative = relative_text(path, root)
-    directory_files = files_by_directory.get(str(path.parent), [])
     events, event_issues = _inherited_tabular_sidecar(
         path, root=root, files_by_directory=files_by_directory, suffix="events"
     )
     channels, channel_issues = _inherited_tabular_sidecar(
         path, root=root, files_by_directory=files_by_directory, suffix="channels"
-    )
-    electrodes = _files_with_suffix(
-        directory_files,
-        names=("electrodes.tsv",),
-        suffixes=("_electrodes.tsv",),
-    )
-    coordsystem = _files_with_suffix(
-        directory_files,
-        names=("coordsystem.json",),
-        suffixes=("_coordsystem.json",),
-    )
-    json_sidecars = tuple(
-        value
-        for value in directory_files
-        if Path(value).suffix.casefold() == ".json"
-        and Path(value).name != "dataset_description.json"
     )
     return BidsRecording(
         file=str(path),
@@ -796,13 +771,9 @@ def _recording_from_path(
         session=extract_bids_entity(relative, "ses") or "",
         task=extract_bids_entity(relative, "task") or "",
         run=extract_bids_entity(relative, "run") or "",
-        acquisition=extract_bids_entity(relative, "acq") or "",
         datatype="eeg" if "/eeg/" in f"/{relative}/" else "",
         events_file=events,
         channels_file=channels,
-        electrodes_files=electrodes,
-        coordsystem_files=coordsystem,
-        json_sidecar_files=json_sidecars,
         events_issues=event_issues,
         channels_issues=channel_issues,
     )
