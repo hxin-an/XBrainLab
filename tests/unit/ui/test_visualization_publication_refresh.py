@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from threading import Event
+from typing import Never
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -19,6 +20,7 @@ from XBrainLab.backend.application.results import ChangedState, CommandResult
 from XBrainLab.backend.application.state import (
     ApplicationStateSnapshot,
     ErrorSnapshot,
+    PreparedCommandBoundary,
     SaliencyClassCoverageSnapshot,
     SaliencyMethodCoverageSnapshot,
     SaliencyRunCoverageSnapshot,
@@ -96,7 +98,10 @@ class _VisualizationApplicationPort(PublicationPort):
         command: Command,
         *,
         expected_publication_generation: int | None = None,
+        reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
+        operation_id: str | None = None,
     ) -> CommandResult:
+        assert reviewed_preprocess_boundary is None and operation_id is None
         assert expected_publication_generation is None or isinstance(
             expected_publication_generation,
             int,
@@ -141,9 +146,13 @@ class _VisualizationApplicationPort(PublicationPort):
             diagnostics=diagnostics,
         )
 
-    def begin_saliency_render(self, request):
-        del request
+    def _unexpected_render(self, *args: object, **kwargs: object) -> Never:
         raise AssertionError("An empty run catalog must not request render data.")
+
+    begin_saliency_render = _unexpected_render
+    prepare_saliency_render_variants = _unexpected_render
+    finish_saliency_render = _unexpected_render
+    enter_saliency_render_commit = _unexpected_render
 
 
 def _panel(
@@ -235,10 +244,9 @@ def test_visualization_renders_once_for_one_new_application_revision(
     )
     assert panel._application_render_ledger.pending_publication is None
     assert not panel._application_render_ledger.timer.isActive()
-    assert (
-        panel.last_application_query.diagnostics["visualization_publication_generation"]
-        == 5
-    )
+    query = panel.last_application_query
+    assert query is not None
+    assert query.diagnostics["visualization_publication_generation"] == 5
     assert sum(isinstance(command, VisualizeCommand) for command in port.commands) == 1
     assert not any(isinstance(command, SaliencyCommand) for command in port.commands)
 
@@ -268,10 +276,9 @@ def test_visualization_discards_a_summary_crossed_by_terminal_publication(
     # cross-fold placeholder as an incomplete result that needs recomputation.
     panel._refresh_application_query(view="Saliency Map")
     qtbot.waitUntil(lambda: panel.last_application_query is not None)
-    assert (
-        panel.last_application_query.diagnostics["visualization_publication_generation"]
-        == 5
-    )
+    query = panel.last_application_query
+    assert query is not None
+    assert query.diagnostics["visualization_publication_generation"] == 5
 
 
 @pytest.mark.parametrize("has_results", [False, True])
@@ -354,10 +361,7 @@ def test_action_owned_summary_stale_result_never_starts_saliency(qtbot) -> None:
     qtbot.waitUntil(lambda: bool(terminals), timeout=3_000)
     assert terminals[-1].status is InteractionCompletionStatus.FAILED
     compute_after_catalog.assert_not_called()
-    assert not any(
-        isinstance(command, SaliencyCommand) and command.method is not None
-        for command in port.commands
-    )
+    assert not any(isinstance(command, SaliencyCommand) for command in port.commands)
     assert panel._application_view_publication is not None
     assert panel._application_view_publication.generation == 5
 

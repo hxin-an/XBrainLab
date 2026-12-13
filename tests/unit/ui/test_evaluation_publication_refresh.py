@@ -26,6 +26,7 @@ from XBrainLab.backend.application.results import ChangedState, CommandResult
 from XBrainLab.backend.application.state import (
     ApplicationStateSnapshot,
     ErrorSnapshot,
+    PreparedCommandBoundary,
 )
 from XBrainLab.backend.application.view_publication import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
@@ -127,7 +128,10 @@ class _EvaluationApplicationPort(PublicationPort):
         command: Command,
         *,
         expected_publication_generation: int | None = None,
+        reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
+        operation_id: str | None = None,
     ) -> CommandResult:
+        assert reviewed_preprocess_boundary is None and operation_id is None
         assert expected_publication_generation == self.publication.generation
         if (
             isinstance(command, EvaluateCommand)
@@ -554,7 +558,7 @@ def test_evaluation_keeps_transient_progress_out_of_render_refresh(qtbot) -> Non
 
     port.notify("training_updated")
 
-    assert not panel._application_refresh_timer.isActive()
+    assert not panel._application_render_ledger.timer.isActive()
     panel.update_panel.assert_not_called()
 
 
@@ -579,11 +583,11 @@ def test_evaluation_cleanup_cancels_queued_publication_refresh(qtbot) -> None:
     panel.matrix_widget.cleanup = MagicMock()
     panel.bar_chart.cleanup = MagicMock()
     port.publish(_publication(generation=5, revision=5))
-    assert panel._application_refresh_timer.isActive()
+    assert panel._application_render_ledger.timer.isActive()
     panel.cleanup()
     qtbot.wait(25)
 
-    assert not panel._application_refresh_timer.isActive()
+    assert not panel._application_render_ledger.timer.isActive()
     panel.update_panel.assert_not_called()
     panel.matrix_widget.cleanup.assert_called_once_with()
     panel.bar_chart.cleanup.assert_called_once_with()

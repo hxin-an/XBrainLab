@@ -167,7 +167,7 @@ def _completed_training_service(
 ]:
     target_study = study if study is not None else Study()
     option = _training_option()
-    model_holder = ModelHolder(type("EEGNet", (), {}), {})
+    model_holder = ModelHolder(EEGNet, {})
     initial_eval_record = _eval_record(with_saliency=False)
     epoch_data = _SaliencyEpochData()
     dataset = SimpleNamespace(
@@ -489,7 +489,10 @@ def test_real_mne_eegnet_all_finished_compute_republishes_coverage(
         for holder in trainer.get_training_plan_holders():
             for record in holder.get_plans():
                 if record.is_finished():
-                    context = record.get_saliency_eval_record().saliency_context
+                    result = record.get_saliency_eval_record()
+                    assert result is not None
+                    context = result.saliency_context
+                    assert context is not None
                     assert (
                         context.epoch_data_fingerprint
                         == expected_fingerprints[id(holder.dataset.get_epoch_data())]
@@ -548,6 +551,22 @@ def test_real_mne_eegnet_all_finished_compute_republishes_coverage(
     assert scanned_epochs == []
 
 
+def _observe_publications(
+    service: ApplicationService,
+) -> tuple[list[TrainingLifecycleEvent], list[str]]:
+    application_events: list[TrainingLifecycleEvent] = []
+    saliency_events: list[str] = []
+    service.training.subscribe(
+        "training_analysis_published",
+        application_events.append,
+    )
+    service.visualization.subscribe(
+        "saliency_changed",
+        lambda: saliency_events.append("saliency_changed"),
+    )
+    return application_events, saliency_events
+
+
 def _lock_available_from_another_thread(lock) -> bool:
     acquired: list[bool] = []
     completed = Event()
@@ -590,16 +609,7 @@ def test_cancelled_close_reconciles_retained_terminal_after_owned_saliency_quies
         },
     )
     operation = service.begin_owned_operation(command)
-    application_events: list[TrainingLifecycleEvent] = []
-    saliency_events: list[str] = []
-    service.training.subscribe(
-        "training_analysis_published",
-        application_events.append,
-    )
-    service.visualization.subscribe(
-        "saliency_changed",
-        lambda: saliency_events.append("saliency_changed"),
-    )
+    application_events, saliency_events = _observe_publications(service)
 
     with post_training_saliency_target(target):
         scheduled = service.execute(command, operation_id=operation.operation_id)
@@ -783,8 +793,6 @@ def test_scheduler_thread_start_failure_publishes_failed_view_and_events_once(
         run=outcome.run,
         finished_runs_after=1,
     )
-    application_events: list[TrainingLifecycleEvent] = []
-    saliency_events: list[str] = []
 
     class _ThreadStartFailure:
         def __init__(self, *args, **kwargs) -> None:
@@ -793,14 +801,7 @@ def test_scheduler_thread_start_failure_publishes_failed_view_and_events_once(
         def start(self) -> None:
             raise RuntimeError("thread start failed")
 
-    service.training.subscribe(
-        "training_analysis_published",
-        application_events.append,
-    )
-    service.visualization.subscribe(
-        "saliency_changed",
-        lambda: saliency_events.append("saliency_changed"),
-    )
+    application_events, saliency_events = _observe_publications(service)
     monkeypatch.setattr(
         "XBrainLab.backend.training.manager.Thread",
         _ThreadStartFailure,
@@ -1039,16 +1040,7 @@ def test_terminal_queue_handoff_failure_retries_once_after_shutdown_fence(
         return original_build(**kwargs)
 
     monkeypatch.setattr(service.state_snapshot, "build", fail_first_terminal_refresh)
-    application_events: list[TrainingLifecycleEvent] = []
-    saliency_events: list[str] = []
-    service.training.subscribe(
-        "training_analysis_published",
-        application_events.append,
-    )
-    service.visualization.subscribe(
-        "saliency_changed",
-        lambda: saliency_events.append("saliency_changed"),
-    )
+    application_events, saliency_events = _observe_publications(service)
 
     assert compute_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
     release_compute.set()
@@ -1327,16 +1319,7 @@ def test_shutdown_release_retries_real_ui_adapter_handoff_before_reopening(
 ) -> None:
     service, manager, terminal_status = _failed_terminal_before_notification()
 
-    application_events: list[TrainingLifecycleEvent] = []
-    saliency_events: list[str] = []
-    service.training.subscribe(
-        "training_analysis_published",
-        application_events.append,
-    )
-    service.visualization.subscribe(
-        "saliency_changed",
-        lambda: saliency_events.append("saliency_changed"),
-    )
+    application_events, saliency_events = _observe_publications(service)
     service.request_shutdown_fence()
     service.publication_lifecycle.publish_post_training_saliency_terminal_state(
         terminal_status
@@ -1441,16 +1424,7 @@ def test_shutdown_release_retries_unowned_manager_terminal_after_primitive_failu
         def __init__(self, *_args: object, **_kwargs: object) -> None:
             raise RuntimeError("retry primitive constructor failed")
 
-    application_events: list[TrainingLifecycleEvent] = []
-    saliency_events: list[str] = []
-    service.training.subscribe(
-        "training_analysis_published",
-        application_events.append,
-    )
-    service.visualization.subscribe(
-        "saliency_changed",
-        lambda: saliency_events.append("saliency_changed"),
-    )
+    application_events, saliency_events = _observe_publications(service)
     service.request_shutdown_fence()
     with monkeypatch.context() as retry_faults:
         retry_faults.setattr(
@@ -1510,16 +1484,7 @@ def test_shutdown_release_stays_fenced_when_refresh_fails_before_pending_exists(
     with manager._saliency_job_lock:
         manager._post_training_saliency_status = terminal_status
 
-    application_events: list[TrainingLifecycleEvent] = []
-    saliency_events: list[str] = []
-    service.training.subscribe(
-        "training_analysis_published",
-        application_events.append,
-    )
-    service.visualization.subscribe(
-        "saliency_changed",
-        lambda: saliency_events.append("saliency_changed"),
-    )
+    application_events, saliency_events = _observe_publications(service)
     original_build = service.state_snapshot.build
     refresh_attempts = 0
 
@@ -1592,16 +1557,7 @@ def test_close_discards_retryable_terminal_after_queue_handoff_failure(
     assert service.get_state().visualization.post_training_saliency == pending_status
     set_manager_status(terminal_status)
 
-    application_events: list[TrainingLifecycleEvent] = []
-    saliency_events: list[str] = []
-    service.training.subscribe(
-        "training_analysis_published",
-        application_events.append,
-    )
-    service.visualization.subscribe(
-        "saliency_changed",
-        lambda: saliency_events.append("saliency_changed"),
-    )
+    application_events, saliency_events = _observe_publications(service)
     boundary = service.publication_lifecycle.coordinator._saliency_boundary
 
     def fail_handoff(_notifications) -> None:
@@ -2340,7 +2296,9 @@ def test_sealed_saliency_renders_after_complete_montage_apply(tmp_path: Path) ->
         )
     )
     assert applied.ok is True, applied.message
-    assert epoch_data.get_montage_position() == [
+    positions = epoch_data.get_montage_position()
+    assert positions is not None
+    assert positions == [
         (-0.04, 0.0, 0.08),
         (0.0, 0.04, 0.08),
         (0.04, 0.0, 0.04),
@@ -2351,7 +2309,7 @@ def test_sealed_saliency_renders_after_complete_montage_apply(tmp_path: Path) ->
     render = service.get_saliency_render(_render_request(publication))
 
     assert render.data.channel_names == tuple(channel_names)
-    assert render.data.channel_positions == tuple(epoch_data.get_montage_position())
+    assert render.data.channel_positions == tuple(positions)
     np.testing.assert_array_equal(
         render.data.saliency_by_class[0],
         sealed.gradient[0],

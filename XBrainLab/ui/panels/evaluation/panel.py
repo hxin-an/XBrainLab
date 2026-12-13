@@ -207,7 +207,6 @@ class EvaluationPanel(BasePanel):
             commit_publication=self._record_application_revision,
             parent=self,
         )
-        self._application_refresh_timer = self._application_render_ledger.timer
         runtime = application_ui_runtime(self)
         self._query_port = query_port if query_port is not None else runtime
         self._publication_port = (

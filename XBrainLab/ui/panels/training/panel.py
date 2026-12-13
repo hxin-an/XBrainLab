@@ -145,7 +145,6 @@ class TrainingPanel(BasePanel):
             commit_publication=self._commit_application_publication,
             parent=self,
         )
-        self._application_refresh_timer = self._application_render_ledger.timer
         self._rendered_training_running: bool | None = None
         self._rendered_terminal_outcome: TrainingTerminalOutcome | None = None
 

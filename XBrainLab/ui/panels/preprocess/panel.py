@@ -66,7 +66,6 @@ class PreprocessPanel(BasePanel):
             commit_publication=self._commit_application_publication,
             parent=self,
         )
-        self._application_refresh_timer = self._application_render_ledger.timer
 
         self.preview_widget = PreviewWidget(self)
         self.history_widget = HistoryWidget(self)

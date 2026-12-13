@@ -89,6 +89,23 @@ EXPECTED_SYNTHETIC_SPLIT_20_20_SUMMARY = {
 }
 
 
+def _normalize() -> PreprocessCommand:
+    return PreprocessCommand(operation=PreprocessOperation.NORMALIZE, method="z-score")
+
+
+def _motor_epochs(*, t_max: float) -> CreateEpochCommand:
+    return CreateEpochCommand(t_min=0.0, t_max=t_max, event_ids=["left", "right"])
+
+
+def _individual_trial_split() -> SaveDatasetSplitCommand:
+    return SaveDatasetSplitCommand(
+        test_ratio=0.25,
+        val_ratio=0.25,
+        split_strategy="trial",
+        training_mode="individual",
+    )
+
+
 def _write_synthetic_raw_fif(tmp_path):
     return write_training_ready_raw_fif(
         tmp_path / "synthetic_raw.fif",
@@ -656,22 +673,11 @@ def test_application_service_load_epoch_saved_split_workflow(tmp_path, service_f
     assert load_result.state.preprocessed.available is True
     assert service.get_capabilities().get(CommandName.CREATE_EPOCH).available is True
 
-    preprocess_result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method="z-score",
-        ),
-    )
+    preprocess_result = service.execute(_normalize())
     assert preprocess_result.ok is True
     assert preprocess_result.changed_state.preprocessed_changed is True
 
-    epoch_result = service.execute(
-        CreateEpochCommand(
-            t_min=0.0,
-            t_max=1.3,
-            event_ids=["left", "right"],
-        ),
-    )
+    epoch_result = service.execute(_motor_epochs(t_max=1.3))
 
     assert epoch_result.ok is True
     assert epoch_result.changed_state.epoch_changed is True
@@ -691,14 +697,7 @@ def test_application_service_load_epoch_saved_split_workflow(tmp_path, service_f
         policy_after_epoch.get(CommandName.RESET_SESSION).confirmation_required is True
     )
 
-    dataset_result = service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.25,
-            val_ratio=0.25,
-            split_strategy="trial",
-            training_mode="individual",
-        ),
-    )
+    dataset_result = service.execute(_individual_trial_split())
 
     assert dataset_result.ok is True
     assert dataset_result.changed_state.datasets_changed is True
@@ -812,19 +811,8 @@ def test_reviewed_multiclass_epoch_unlocks_deferred_dataset_split(
         in blocked_before_epoch.reasons
     )
 
-    preprocess_result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method="z-score",
-        ),
-    )
-    epoch_result = service.execute(
-        CreateEpochCommand(
-            t_min=0.0,
-            t_max=1.3,
-            event_ids=["left", "right"],
-        ),
-    )
+    preprocess_result = service.execute(_normalize())
+    epoch_result = service.execute(_motor_epochs(t_max=1.3))
 
     assert preprocess_result.ok is True
     assert epoch_result.ok is True
@@ -838,14 +826,7 @@ def test_reviewed_multiclass_epoch_unlocks_deferred_dataset_split(
     assert dataset_capability.enabled is True
     assert dataset_capability.reasons == []
 
-    dataset_result = service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.25,
-            val_ratio=0.25,
-            split_strategy="trial",
-            training_mode="individual",
-        ),
-    )
+    dataset_result = service.execute(_individual_trial_split())
 
     assert dataset_result.ok is True
     assert dataset_result.state.dataset.available is False
@@ -861,16 +842,7 @@ def test_montage_preserves_real_epoch_channels_and_locks_replacement_afterward(
     fif_path = _write_synthetic_raw_fif(tmp_path)
 
     _apply_synthetic_internal_event_interpretation(service, fif_path)
-    assert (
-        service.execute(
-            CreateEpochCommand(
-                t_min=0.0,
-                t_max=1.3,
-                event_ids=["left", "right"],
-            )
-        ).ok
-        is True
-    )
+    assert service.execute(_motor_epochs(t_max=1.3)).ok is True
     split_context = service.get_dataset_split_context(
         DatasetSplitContextRequest(
             publication_generation=service.get_view_publication().generation,
@@ -900,14 +872,7 @@ def test_montage_preserves_real_epoch_channels_and_locks_replacement_afterward(
         [0.0, 0.04, 0.08],
         [0.04, 0.0, 0.04],
     ]
-    generated = service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.25,
-            val_ratio=0.25,
-            split_strategy="trial",
-            training_mode="individual",
-        )
-    )
+    generated = service.execute(_individual_trial_split())
     assert generated.ok is True
     assert generated.state.dataset.split_materialized is False
     assert service.execute(
@@ -955,25 +920,8 @@ def test_application_service_accepts_dialog_split_specification_and_updates_read
     fif_path = _write_synthetic_raw_fif(tmp_path)
 
     _apply_synthetic_internal_event_interpretation(service, fif_path)
-    assert (
-        service.execute(
-            PreprocessCommand(
-                operation=PreprocessOperation.NORMALIZE,
-                method="z-score",
-            ),
-        ).ok
-        is True
-    )
-    assert (
-        service.execute(
-            CreateEpochCommand(
-                t_min=0.0,
-                t_max=1.3,
-                event_ids=["left", "right"],
-            ),
-        ).ok
-        is True
-    )
+    assert service.execute(_normalize()).ok is True
+    assert service.execute(_motor_epochs(t_max=1.3)).ok is True
 
     dialog_like_config = {
         "train_type": "Full Data",
@@ -1027,27 +975,9 @@ def test_dataset_replacement_rejects_invalid_split_then_can_commit(
     fif_path = _write_synthetic_raw_fif(tmp_path)
 
     _apply_synthetic_internal_event_interpretation(service, fif_path)
-    assert service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method="z-score",
-        ),
-    ).ok
-    assert service.execute(
-        CreateEpochCommand(
-            t_min=0.0,
-            t_max=1.3,
-            event_ids=["left", "right"],
-        ),
-    ).ok
-    initial = service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.25,
-            val_ratio=0.25,
-            split_strategy="trial",
-            training_mode="individual",
-        ),
-    )
+    assert service.execute(_normalize()).ok
+    assert service.execute(_motor_epochs(t_max=1.3)).ok
+    initial = service.execute(_individual_trial_split())
     assert initial.ok is True
     assert service.execute(
         ConfigureTrainingCommand(
@@ -1130,27 +1060,9 @@ def test_dataset_replacement_fences_plan_generation_across_real_publication(
     fif_path = _write_synthetic_raw_fif(tmp_path)
 
     _apply_synthetic_internal_event_interpretation(service, fif_path)
-    assert service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method="z-score",
-        ),
-    ).ok
-    assert service.execute(
-        CreateEpochCommand(
-            t_min=0.0,
-            t_max=1.3,
-            event_ids=["left", "right"],
-        ),
-    ).ok
-    assert service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.25,
-            val_ratio=0.25,
-            split_strategy="trial",
-            training_mode="individual",
-        ),
-    ).ok
+    assert service.execute(_normalize()).ok
+    assert service.execute(_motor_epochs(t_max=1.3)).ok
+    assert service.execute(_individual_trial_split()).ok
     assert service.execute(ConfigureTrainingCommand(model_name="EEGNet")).ok
     assert service.execute(
         ConfigureTrainingCommand(
@@ -1370,27 +1282,9 @@ def test_data_interpretation_to_deferred_split_workflow_is_non_mocked(
         "loaded_files"
     ] == [str(fif_path)]
 
-    preprocess_result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method="z-score",
-        ),
-    )
-    epoch_result = service.execute(
-        CreateEpochCommand(
-            t_min=0.0,
-            t_max=0.25,
-            event_ids=["left", "right"],
-        ),
-    )
-    dataset_result = service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.25,
-            val_ratio=0.25,
-            split_strategy="trial",
-            training_mode="individual",
-        ),
-    )
+    preprocess_result = service.execute(_normalize())
+    epoch_result = service.execute(_motor_epochs(t_max=0.25))
+    dataset_result = service.execute(_individual_trial_split())
 
     assert preprocess_result.ok is True
     assert epoch_result.ok is True
@@ -1488,12 +1382,7 @@ def test_product_smoke_bids_import_apply_create_epoch(tmp_path, service_factory)
         bids_root.resolve()
     )
 
-    preprocess_result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method="z-score",
-        ),
-    )
+    preprocess_result = service.execute(_normalize())
     epoch_result = service.execute(CreateEpochCommand(t_min=-0.1, t_max=0.3))
 
     assert preprocess_result.ok is True
@@ -1906,13 +1795,7 @@ def test_application_service_failed_command_sets_and_clears_last_error(
     assert premature_dataset.changed_state.error_changed is True
     assert premature_dataset.changed_state.datasets_changed is False
 
-    epoch_result = service.execute(
-        CreateEpochCommand(
-            t_min=0.0,
-            t_max=0.25,
-            event_ids=["left", "right"],
-        ),
-    )
+    epoch_result = service.execute(_motor_epochs(t_max=0.25))
 
     assert epoch_result.ok is True
     assert epoch_result.state.epoch.available is True

@@ -179,7 +179,6 @@ class DatasetPanel(BasePanel):
             commit_publication=self._commit_application_publication,
             parent=self,
         )
-        self._application_refresh_timer = self._application_render_ledger.timer
 
     def _on_application_view_publication_changed(
         self,
