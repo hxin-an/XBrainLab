@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
 )
 
+from tests.assistant_runtime import ready_local_runtime
 from tests.unit.ui.chat.support import ControllerSignals, admit_turn
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
@@ -168,12 +169,7 @@ def agent_mgr(qtbot) -> Any:
     runtime = MagicMock(spec=AssistantRuntimeLifecycle)
     runtime.controller = MagicMock()
     runtime.initialized = False
-    runtime.current = AssistantRuntimeSnapshot(
-        phase=AssistantRuntimePhase.READY,
-        initialized=True,
-        backend_mode="local",
-        model_id="test-model",
-    )
+    runtime.current = ready_local_runtime("test-model")
     runtime.submit.return_value = RuntimeCommandAdmissionResult(
         "submit", RuntimeCommandAdmissionStatus.ACCEPTED, turn_id=1, generation=1
     )
@@ -2539,14 +2535,7 @@ class TestAgentManagerMethods:
             agent_mgr.open_settings_dialog()
 
         agent_mgr.retry_local_assistant()
-        agent_mgr._render_assistant_runtime(
-            AssistantRuntimeSnapshot(
-                phase=AssistantRuntimePhase.READY,
-                initialized=True,
-                backend_mode="local",
-                model_id="test-model",
-            )
-        )
+        agent_mgr._render_assistant_runtime(ready_local_runtime("test-model"))
 
         rendered_phases = [
             call_args.args[0]

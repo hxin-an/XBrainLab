@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from tests.assistant_runtime import ready_local_runtime
 from tests.qt_lifecycle import EmptyRagLifecycle, latest_visible_bubble
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assistant_activity import (
@@ -1172,12 +1173,7 @@ def test_model_switch_ignores_stale_ready_until_target_is_ready(
             assert harness.engine.load_calls == 1
             baseline = len(runtime_spy)
 
-            stale_ready = AssistantRuntimeSnapshot(
-                phase=AssistantRuntimePhase.READY,
-                initialized=True,
-                backend_mode="local",
-                model_id=old_model,
-            )
+            stale_ready = ready_local_runtime(old_model)
             publisher.request_snapshot.emit(stale_ready)
             _wait_for_event(qtbot, publisher.snapshot_sent)
             qtbot.waitUntil(lambda: len(runtime_spy) > baseline, timeout=WATCHDOG_MS)

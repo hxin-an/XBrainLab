@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 
+from tests.assistant_runtime import ready_local_runtime
 from XBrainLab.backend.application import (
     CommandName,
     ConfigureTrainingCommand,
@@ -47,10 +48,6 @@ from XBrainLab.llm.agent.response_presentation import (
     AssistantPanelTarget,
     AssistantResponseKind,
     AssistantResponsePresentation,
-)
-from XBrainLab.llm.agent.runtime_state import (
-    AssistantRuntimePhase,
-    AssistantRuntimeSnapshot,
 )
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
     ApplicationToolContextSource,
@@ -524,13 +521,7 @@ def _assert_terminal(ctrl, outcome):
 
 
 def test_runtime_snapshot_is_typed_and_republished(ctrl):
-    snapshot = AssistantRuntimeSnapshot(
-        phase=AssistantRuntimePhase.READY,
-        initialized=True,
-        backend_mode="local",
-        model_id="test-model",
-        activation_id=17,
-    )
+    snapshot = ready_local_runtime("test-model", activation_id=17)
 
     ctrl._on_runtime_snapshot_changed(snapshot)
 

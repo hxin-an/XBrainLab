@@ -10,6 +10,7 @@ from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtTest import QSignalSpy
 from PyQt6.QtWidgets import QPushButton
 
+from tests.assistant_runtime import ready_local_runtime
 from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
     AssistantRuntimeSnapshot,
@@ -199,15 +200,6 @@ def config():
     cfg.device = "cpu"
     cfg.local_model_enabled = True
     return cfg
-
-
-def _ready_snapshot(config):
-    return AssistantRuntimeSnapshot(
-        phase=AssistantRuntimePhase.READY,
-        initialized=True,
-        backend_mode="local",
-        model_id=config.model_name,
-    )
 
 
 def _loading_snapshot(config):
@@ -1020,7 +1012,9 @@ class TestLocalModelSection:
         assert not hasattr(dialog, "_cleanup_partial_files")
 
     def test_delete_model_aborts_when_agent_manager_blocks(self, qtbot, config):
-        dialog, _, _ = _runtime_dialog(qtbot, config, _ready_snapshot(config))
+        dialog, _, _ = _runtime_dialog(
+            qtbot, config, ready_local_runtime(config.model_name)
+        )
         dialog.local_downloaded = True
         with (
             patch("XBrainLab.ui.dialogs.model_settings_dialog.show_alert") as warning,
@@ -1090,7 +1084,7 @@ class TestLocalModelSection:
         assert created.local_action_btn.text() == "Loading…"
         assert not created.local_action_btn.isEnabled()
 
-        runtime.publish(_ready_snapshot(config))
+        runtime.publish(ready_local_runtime(config.model_name))
 
         assert created.local_action_btn.text() == "Delete"
         assert created.local_action_btn.isEnabled()
@@ -1103,7 +1097,7 @@ class TestLocalModelSection:
         created, lifecycle, _runtime = _runtime_dialog(
             qtbot,
             config,
-            _ready_snapshot(config),
+            ready_local_runtime(config.model_name),
         )
         created.local_downloaded = True
 
@@ -1127,7 +1121,7 @@ class TestLocalModelSection:
 
         def confirm_while_starting(*args, **kwargs):
             runtime.publish(_loading_snapshot(config))
-            runtime.publish(_ready_snapshot(config))
+            runtime.publish(ready_local_runtime(config.model_name))
             return True
 
         with (
@@ -1349,7 +1343,7 @@ class TestRejectAndClose:
         assert dialog.local_status_label.text() == "Before close"
 
     def test_reopen_waits_for_disable_before_reading_settings(self, qtbot, config):
-        runtime = _FakeRuntimeLifecycle(_ready_snapshot(config))
+        runtime = _FakeRuntimeLifecycle(ready_local_runtime(config.model_name))
         runtime.state = AssistantRuntimeLifecycleState.DEACTIVATING
         manager = _manager("deactivate", runtime)
         created = _settings(qtbot, manager=manager)
@@ -1367,7 +1361,7 @@ class TestRejectAndClose:
         created, lifecycle, runtime = _runtime_dialog(
             qtbot,
             config,
-            _ready_snapshot(config),
+            ready_local_runtime(config.model_name),
         )
         created.check_local_model_status()
         lifecycle.complete_inspection()

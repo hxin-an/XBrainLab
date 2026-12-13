@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 
+from tests.assistant_runtime import ready_local_runtime
 from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
     AssistantRuntimeSnapshot,
@@ -42,14 +43,7 @@ def test_runtime_coordinator_serializes_preflight_and_worker_transitions():
     spec = _launch_spec(TEST_ACTIVE_MODEL_ID)
 
     coordinator.begin_loading(spec)
-    coordinator.accept_worker_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=spec.model_id,
-        )
-    )
+    coordinator.accept_worker_snapshot(ready_local_runtime(spec.model_id))
 
     assert [snapshot.phase for snapshot in published] == [
         AssistantRuntimePhase.LOADING,
@@ -97,12 +91,7 @@ def test_runtime_coordinator_owns_preflight_failure_copy():
 def test_runtime_coordinator_rejects_untyped_payload_without_losing_truth():
     published: list[AssistantRuntimeSnapshot] = []
     coordinator = AssistantRuntimeCoordinator(published.append)
-    trusted = AssistantRuntimeSnapshot(
-        phase=AssistantRuntimePhase.READY,
-        initialized=True,
-        backend_mode="local",
-        model_id="trusted-model",
-    )
+    trusted = ready_local_runtime("trusted-model")
     assert coordinator.accept_worker_snapshot(trusted) is True
 
     accepted = coordinator.accept_worker_snapshot(object())
@@ -152,27 +141,13 @@ def test_runtime_coordinator_rejects_ready_snapshot_from_previous_model_request(
     target_spec = _launch_spec(target_model)
 
     coordinator.begin_loading(target_spec)
-    coordinator.accept_worker_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=stale_model,
-        )
-    )
+    coordinator.accept_worker_snapshot(ready_local_runtime(stale_model))
 
     assert coordinator.current.phase is AssistantRuntimePhase.LOADING
     assert coordinator.current.model_id == target_model
     assert len(published) == 1
 
-    coordinator.accept_worker_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=target_model,
-        )
-    )
+    coordinator.accept_worker_snapshot(ready_local_runtime(target_model))
 
     assert coordinator.current.phase is AssistantRuntimePhase.READY
     assert coordinator.current.model_id == target_model

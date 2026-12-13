@@ -6,6 +6,7 @@ import pytest
 from PyQt6 import sip
 from PyQt6.QtCore import QMetaObject, QObject, Qt, QThread, pyqtSignal, pyqtSlot
 
+from tests.assistant_runtime import ready_local_runtime
 from tests.unit.ui.components.assistant_resolutions import (
     cancelled_confirmation,
     cancelled_handoff,
@@ -90,12 +91,8 @@ def _publish_ready(lifecycle, *, activation_id=..., model_id=None):
         activation_id = lifecycle.expected_activation_id
     assert activation_id is not None
     lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=model_id or LLMConfig.default_local_model_id(),
-            activation_id=activation_id,
+        ready_local_runtime(
+            model_id or LLMConfig.default_local_model_id(), activation_id=activation_id
         )
     )
 
@@ -1712,12 +1709,8 @@ def test_failed_close_blocks_dispatch_and_late_ready_until_cleanup_succeeds() ->
     assert lifecycle.start() is True
     activation_id = lifecycle.expected_activation_id
     assert activation_id is not None
-    ready = AssistantRuntimeSnapshot(
-        phase=AssistantRuntimePhase.READY,
-        initialized=True,
-        backend_mode="local",
-        model_id=LLMConfig.default_local_model_id(),
-        activation_id=activation_id,
+    ready = ready_local_runtime(
+        LLMConfig.default_local_model_id(), activation_id=activation_id
     )
     lifecycle.accept_runtime_snapshot(ready)
     assert lifecycle.current.phase is AssistantRuntimePhase.READY

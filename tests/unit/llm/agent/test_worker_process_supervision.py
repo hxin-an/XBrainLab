@@ -11,10 +11,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
+from tests.assistant_runtime import ready_local_runtime
 from XBrainLab.llm.agent import worker as worker_module
 from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
-    AssistantRuntimeSnapshot,
 )
 from XBrainLab.llm.agent.turn import (
     AssistantGenerationRequest,
@@ -140,14 +140,7 @@ def test_failed_replacement_reports_unloaded_to_runtime_coordinator(qtbot, monke
     old_owner = _ReadyOwner(initial_spec.build_config())
     worker.engine = cast(Any, old_owner)
     worker._runtime_launch_spec = initial_spec
-    coordinator.accept_worker_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=initial_spec.model_id,
-        )
-    )
+    coordinator.accept_worker_snapshot(ready_local_runtime(initial_spec.model_id))
     target = replace(
         initial_spec,
         model_id="ibm-granite/granite-3.3-2b-instruct",

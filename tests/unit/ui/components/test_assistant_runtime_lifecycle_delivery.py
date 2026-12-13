@@ -7,6 +7,7 @@ from typing import Any, cast
 import pytest
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from tests.assistant_runtime import ready_local_runtime
 from tests.unit.ui.components.assistant_resolutions import (
     cancelled_confirmation,
     cancelled_handoff,
@@ -20,7 +21,6 @@ from XBrainLab.llm.agent.response_presentation import (
 )
 from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
-    AssistantRuntimeSnapshot,
 )
 from XBrainLab.llm.agent.turn import (
     AssistantDebugToolRequest,
@@ -197,13 +197,7 @@ def _ready_lifecycle(
     activation_id = lifecycle.expected_activation_id
     assert activation_id is not None
     lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=model_id,
-            activation_id=activation_id,
-        )
+        ready_local_runtime(model_id, activation_id=activation_id)
     )
     return lifecycle, controller
 
