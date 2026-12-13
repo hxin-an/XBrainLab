@@ -52,6 +52,7 @@ from scripts.validation.capture_artifacts import (
     collect_source_identity,
     image_is_nearly_black,
     qt_reference_image,
+    qt_widget_bounds,
     validate_source_identity,
     write_capture_manifest,
 )
@@ -1371,7 +1372,7 @@ def _transform_control_evidence(panel: Any) -> dict[str, Any]:
         "absolute": control_state(absolute),
         "normalize": control_state(normalize),
         "selector_geometry": {
-            name: _widget_rect_relative_to(
+            name: qt_widget_bounds(
                 getattr(panel, f"{name}_combo"),
                 panel.ctrl_bar,
             )
@@ -1379,11 +1380,6 @@ def _transform_control_evidence(panel: Any) -> dict[str, Any]:
         },
         "control_bar_size": [panel.ctrl_bar.width(), panel.ctrl_bar.height()],
     }
-
-
-def _widget_rect_relative_to(widget: Any, ancestor: Any) -> list[int]:
-    origin = widget.mapTo(ancestor, widget.rect().topLeft())
-    return list(QRect(origin, widget.size()).getRect())
 
 
 def _global_widget_rect(widget: Any) -> dict[str, int]:
@@ -1456,6 +1452,24 @@ def _blocked_message_evidence(widget: Any, label: QLabel | None) -> dict[str, An
     }
 
 
+def _tab_records(
+    records: object, specs: list[dict[str, str]]
+) -> tuple[dict[str, dict[str, Any]], str]:
+    """Index only unique expected tabs. A later success cannot erase a failure."""
+    if not isinstance(records, list):
+        return {}, "Invalid tab evidence list."
+    expected = {spec["tab"] for spec in specs}
+    indexed = {}
+    for record in records:
+        tab = record.get("tab") if isinstance(record, dict) else None
+        if not isinstance(tab, str) or tab not in expected:
+            return {}, "Unexpected tab in render evidence."
+        if tab in indexed:
+            return {}, f"Duplicate render evidence for {tab}."
+        indexed[tab] = record
+    return indexed, ""
+
+
 def validate_visualization_render_payload(
     payload: dict[str, Any],
 ) -> tuple[bool, str]:
@@ -1465,7 +1479,9 @@ def validate_visualization_render_payload(
         return False, source_reason
     if reason := _workflow_failure(payload):
         return False, reason
-    renders = {item.get("tab"): item for item in payload.get("renders", [])}
+    renders, reason = _tab_records(payload.get("renders", []), RENDER_TAB_SPECS)
+    if reason:
+        return False, reason
     transform_ok, transform_reason = _validate_transform_control_evidence(renders)
     if not transform_ok:
         return False, transform_reason
@@ -1592,7 +1608,7 @@ def _validate_exact_source_capture(payload: dict[str, Any]) -> tuple[bool, str]:
 
 
 def _validate_transform_control_evidence(
-    renders: dict[object, dict[str, Any]],
+    renders: dict[str, dict[str, Any]],
 ) -> tuple[bool, str]:
     states: dict[str, dict[str, Any]] = {}
     for tab in ("Saliency Map", "Spectrogram", "Topographic Map"):
@@ -1707,7 +1723,11 @@ def _validate_3d_evidence(payload: dict[str, Any]) -> tuple[bool, str]:
         return False, "3D was treated as blocked in an interactive runtime."
 
     kind = "blocked" if blocked else "interactive"
-    records = {item.get("tab"): item for item in payload.get(f"{kind}_renders", [])}
+    records, reason = _tab_records(
+        payload.get(f"{kind}_renders", []), THREE_D_TAB_SPECS
+    )
+    if reason:
+        return False, reason
     for spec in THREE_D_TAB_SPECS:
         tab = spec["tab"]
         render = records.get(tab)
