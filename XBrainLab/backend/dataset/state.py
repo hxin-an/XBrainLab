@@ -115,7 +115,6 @@ class DatasetDetachedReadPort(Protocol):
 
     def get_loaded_data_rows(self) -> list[dict[str, Any]]: ...
     def get_preprocessed_data_rows(self) -> list[dict[str, Any]]: ...
-    def get_active_data_rows(self) -> list[dict[str, Any]]: ...
     def get_label_import_target_rows(
         self,
         target_indices: Sequence[int],
@@ -127,8 +126,6 @@ class DatasetDetachedReadPort(Protocol):
 class DatasetStateReadPort(DatasetLoadedDataReadPort, Protocol):
     """Dataset state reads used while assembling application snapshots."""
 
-    def get_preprocessed_data_list(self) -> list[Any]: ...
-    def get_epoch_data(self) -> Any | None: ...
     def get_event_info(self) -> dict[str, Any]: ...
     def get_runtime_diagnostics(self) -> dict[str, Any]: ...
     def get_smart_filter_suggestions(
@@ -169,12 +166,6 @@ class DatasetStateService:
     def get_epoch_data(self) -> Any | None:
         """Return live epoch data only to application-owned domain services."""
         return getattr(self.study, "epoch_data", None)
-
-    def is_locked(self) -> bool:
-        return bool(self.study.is_locked())
-
-    def has_data(self) -> bool:
-        return bool(getattr(self.study, "loaded_data_list", []))
 
     def get_loaded_data_rows(self) -> list[dict[str, Any]]:
         """Return detached, JSON-safe rows for product Dataset readers."""

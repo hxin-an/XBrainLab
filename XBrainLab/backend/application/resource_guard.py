@@ -130,10 +130,6 @@ class ResourceCheckResult:
     details: dict[str, Any] = field(default_factory=dict)
 
     @property
-    def ok(self) -> bool:
-        return self.risk_level != RISK_BLOCKING
-
-    @property
     def blocking(self) -> bool:
         return self.risk_level == RISK_BLOCKING
 

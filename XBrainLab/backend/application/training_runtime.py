@@ -129,8 +129,6 @@ class TrainingCommandRuntimePort(Protocol):
         self, *, model_holder: Any | None, training_option: Any | None
     ) -> None: ...
 
-    def clear_configuration(self) -> None: ...
-
 
 class TrainingPipelineMutationPort(Protocol):
     """Compare-and-commit boundary for raw and downstream data replacement."""

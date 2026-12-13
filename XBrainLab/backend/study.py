@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from .dataset.recording import Raw
     from .splitting.allocation import DatasetGenerator
     from .splitting.config import DataSplittingConfig
-    from .training.model_holder import ModelHolder
     from .training.option import TrainingOption
     from .training.trainer import Trainer
 
@@ -74,10 +73,6 @@ class Study:
     @property
     def dataset_generator(self) -> DatasetGenerator | None:
         return self.data_manager.dataset_generator
-
-    @property
-    def model_holder(self) -> ModelHolder | None:
-        return self.training_manager.model_holder
 
     @property
     def training_option(self) -> TrainingOption | None:

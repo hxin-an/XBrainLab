@@ -341,14 +341,6 @@ class TrainingTerminalOutcome:
         """Return whether this run reached verified completion."""
         return self.state is TrainingOutcomeState.COMPLETED
 
-    def to_dict(self) -> dict[str, object]:
-        """Return JSON-safe diagnostics for command consumers."""
-        return {
-            "state": self.state.value,
-            "run": self.run.to_dict() if self.run is not None else None,
-            "detail": self.detail,
-        }
-
 
 def read_training_terminal_outcome(source: object | None) -> TrainingTerminalOutcome:
     """Read the typed contract from a trainer/adapter and fail closed to unknown."""

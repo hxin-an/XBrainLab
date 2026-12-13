@@ -55,13 +55,7 @@ class PreprocessStudyPort(Protocol):
         force_update: bool = False,
     ) -> None: ...
 
-    def reset_preprocess(self, force_update: bool = False) -> None: ...
     def lock_dataset(self) -> None: ...
-    def set_channels(
-        self,
-        chs: list[str],
-        positions: list[tuple],
-    ) -> None: ...
 
 
 class PreprocessStateReadPort(Protocol):
@@ -75,12 +69,6 @@ class PreprocessStateReadPort(Protocol):
 
 class PreprocessProductPort(PreprocessStateReadPort, Protocol):
     """Prepare captured sources and commit through the Study-owned service."""
-
-    def apply_montage(
-        self,
-        mapped_channels: list[str],
-        mapped_positions: list[tuple[float, float, float]],
-    ) -> bool: ...
 
     @staticmethod
     def prepare(
@@ -101,10 +89,6 @@ class PreprocessStateService(Observable):
 
     def get_preprocessed_data_list(self) -> list[Any]:
         return self.study.preprocessed_data_list
-
-    def reset_preprocess(self) -> None:
-        self.study.reset_preprocess(force_update=True)
-        self.publish_preprocess_changed()
 
     def is_epoched(self) -> bool:
         data_list = self.study.preprocessed_data_list
@@ -147,15 +131,6 @@ class PreprocessStateService(Observable):
             logger.error("Preprocessing failed: %s", exc)
             raise
         return PreparedPreprocessData(source_identity, tuple(rows), lock_dataset)
-
-    def apply_montage(
-        self,
-        mapped_channels: list[str],
-        mapped_positions: list[tuple[float, float, float]],
-    ) -> bool:
-        self.study.set_channels(mapped_channels, mapped_positions)
-        self.publish_preprocess_changed()
-        return True
 
     def publish_preprocess_changed(self) -> bool:
         return self.notify("preprocess_changed")
