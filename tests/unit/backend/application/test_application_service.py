@@ -221,13 +221,15 @@ def test_unexpected_handler_failure_is_logged_at_the_command_boundary() -> None:
     class InjectedTrainingFailure(Exception):
         pass
 
+    failure = InjectedTrainingFailure("injected training configuration failure")
+
     def fail(_command: ConfigureTrainingCommand) -> Any:
-        raise InjectedTrainingFailure("injected training configuration failure")
+        raise failure
 
     service._command_handlers[CommandName.CONFIGURE_TRAINING] = fail
 
     with patch(
-        "XBrainLab.backend.application.service.logger.exception",
+        "XBrainLab.backend.application.service.logger.error",
     ) as log_exception:
         result = service.execute(ConfigureTrainingCommand(model_name="EEGNet"))
 
@@ -236,6 +238,7 @@ def test_unexpected_handler_failure_is_logged_at_the_command_boundary() -> None:
     log_exception.assert_called_once_with(
         "%s command failed unexpectedly",
         CommandName.CONFIGURE_TRAINING.value,
+        exc_info=failure,
     )
 
 

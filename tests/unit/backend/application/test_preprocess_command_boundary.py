@@ -488,31 +488,33 @@ def test_prepared_epoch_ram_denial_precedes_eeg_copy_and_publication(
         service.close()
 
 
-def test_preprocess_heavy_prepare_releases_command_lock_and_cancel_can_retry() -> None:
+def _pause_processing(monkeypatch, processor, *, fail=False):
+    """Pause the real transform, leaving its input and output path intact."""
+    processing_started = Event()
+    release_processing = Event()
+    original = processor.data_preprocess
+
+    def paused(*args, **kwargs):
+        processing_started.set()
+        assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
+        if fail:
+            raise RuntimeError("detached preprocessing failed")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(processor, "data_preprocess", paused)
+    return processing_started, release_processing
+
+
+def test_preprocess_heavy_prepare_releases_command_lock_and_cancel_can_retry(
+    monkeypatch,
+) -> None:
     study = Study()
     rows = [_minimal_raw(Path(f"recording-{index}.fif")) for index in range(2)]
     study.set_loaded_data_list(rows, force_update=True)
     service = ApplicationService(study)
     original = study.preprocessed_data_list
     before = service.get_view_publication()
-    processing_started = Event()
-    release_processing = Event()
-    should_block = Event()
-    should_block.set()
-
-    class _BlockingNormalize(Normalize):
-        def data_preprocess(self, norm: str) -> list[Raw]:
-            if should_block.is_set():
-                processing_started.set()
-                assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
-            return super().data_preprocess(norm)
-
-    original_provider = service.preprocess._processor_provider
-    service.preprocess._processor_provider = (
-        lambda name: _BlockingNormalize
-        if name == "Normalize"
-        else original_provider(name)
-    )
+    processing_started, release_processing = _pause_processing(monkeypatch, Normalize)
     command = PreprocessCommand(
         operation=PreprocessOperation.NORMALIZE,
         method="z-score",
@@ -558,7 +560,6 @@ def test_preprocess_heavy_prepare_releases_command_lock_and_cancel_can_retry() -
     assert study.preprocessed_data_list is original
     assert all(not row.get_preprocess_history() for row in original)
 
-    should_block.clear()
     retry = service.begin_owned_operation(command)
     retried = service.execute(command, operation_id=retry.operation_id)
 
@@ -583,27 +584,14 @@ def test_preprocess_heavy_prepare_releases_command_lock_and_cancel_can_retry() -
 def test_preprocess_prepare_after_concurrent_mutation_preserves_current_truth(
     failure_mode: str,
     expected_error: ErrorType,
+    monkeypatch,
 ) -> None:
     study = Study()
     raw = _minimal_raw(Path("recording.fif"))
     study.set_loaded_data_list([raw], force_update=True)
     service = ApplicationService(study)
-    processing_started = Event()
-    release_processing = Event()
-
-    class _BlockingNormalize(Normalize):
-        def data_preprocess(self, norm: str) -> list[Raw]:
-            processing_started.set()
-            assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
-            if failure_mode == "error":
-                raise RuntimeError("detached preprocessing failed")
-            return super().data_preprocess(norm)
-
-    original_provider = service.preprocess._processor_provider
-    service.preprocess._processor_provider = (
-        lambda name: _BlockingNormalize
-        if name == "Normalize"
-        else original_provider(name)
+    processing_started, release_processing = _pause_processing(
+        monkeypatch, Normalize, fail=failure_mode == "error"
     )
     command = PreprocessCommand(
         operation=PreprocessOperation.NORMALIZE,
@@ -670,26 +658,14 @@ def test_preprocess_prepare_after_concurrent_mutation_preserves_current_truth(
     )
 
 
-def test_preprocess_allows_background_montage_status_to_settle_during_prepare() -> None:
+def test_preprocess_allows_background_montage_status_to_settle_during_prepare(
+    monkeypatch,
+) -> None:
     study = Study()
     raw = _minimal_raw(Path("recording.fif"))
     study.set_loaded_data_list([raw], force_update=True)
     service = ApplicationService(study)
-    processing_started = Event()
-    release_processing = Event()
-
-    class _BlockingNormalize(Normalize):
-        def data_preprocess(self, norm: str) -> list[Raw]:
-            processing_started.set()
-            assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
-            return super().data_preprocess(norm)
-
-    original_provider = service.preprocess._processor_provider
-    service.preprocess._processor_provider = (
-        lambda name: _BlockingNormalize
-        if name == "Normalize"
-        else original_provider(name)
-    )
+    processing_started, release_processing = _pause_processing(monkeypatch, Normalize)
     montage_status = [
         MontagePreparationSnapshot.pending(
             generation=1,
@@ -1063,21 +1039,8 @@ def test_channel_selection_heavy_prepare_cancel_preserves_and_can_retry(
     original_loaded = study.loaded_data_list
     original_preprocessed = study.preprocessed_data_list
     before = service.get_view_publication()
-    processing_started = Event()
-    release_processing = Event()
-    should_block = Event()
-    should_block.set()
-
-    class _BlockingChannelSelection(ChannelSelection):
-        def data_preprocess(self, selected_channels: list[str]) -> list[Raw]:
-            if should_block.is_set():
-                processing_started.set()
-                assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
-            return super().data_preprocess(selected_channels)
-
-    monkeypatch.setattr(
-        "XBrainLab.backend.preprocessor.channel_selection.ChannelSelection",
-        _BlockingChannelSelection,
+    processing_started, release_processing = _pause_processing(
+        monkeypatch, ChannelSelection
     )
     command = PreprocessCommand(
         operation=PreprocessOperation.CHANNEL_SELECTION,
@@ -1118,7 +1081,6 @@ def test_channel_selection_heavy_prepare_cancel_preserves_and_can_retry(
     assert study.loaded_data_list[0].get_mne().ch_names == ["C3", "C4"]
     assert study.is_locked() is False
 
-    should_block.clear()
     retry = service.begin_owned_operation(command)
     retried = service.execute(command, operation_id=retry.operation_id)
 
@@ -1142,18 +1104,8 @@ def test_channel_selection_rejects_prepare_staled_by_concurrent_metadata(
 ) -> None:
     study = _two_channel_study()
     service = ApplicationService(study)
-    processing_started = Event()
-    release_processing = Event()
-
-    class _BlockingChannelSelection(ChannelSelection):
-        def data_preprocess(self, selected_channels: list[str]) -> list[Raw]:
-            processing_started.set()
-            assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
-            return super().data_preprocess(selected_channels)
-
-    monkeypatch.setattr(
-        "XBrainLab.backend.preprocessor.channel_selection.ChannelSelection",
-        _BlockingChannelSelection,
+    processing_started, release_processing = _pause_processing(
+        monkeypatch, ChannelSelection
     )
     command = PreprocessCommand(
         operation=PreprocessOperation.SELECT_CHANNELS,
@@ -1232,6 +1184,7 @@ def test_channel_selection_commit_failure_restores_backup_and_pipeline(
 
 def test_epoch_heavy_prepare_releases_command_lock_and_cancel_can_retry(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
     path = tmp_path / "reviewed-epoch_raw.fif"
     _write_reviewed_epoch_fixture(path)
@@ -1239,40 +1192,7 @@ def test_epoch_heavy_prepare_releases_command_lock_and_cancel_can_retry(
     _apply_reviewed_epoch_fixture(service, path)
     original = service.study.preprocessed_data_list
     before = service.get_view_publication()
-    processing_started = Event()
-    release_processing = Event()
-    should_block = Event()
-    should_block.set()
-
-    class _BlockingTimeEpoch(TimeEpoch):
-        def data_preprocess(
-            self,
-            baseline,
-            selected_event_names,
-            tmin,
-            tmax,
-            allow_boundary_drop=False,
-            *,
-            event_label_aliases_by_source=None,
-        ) -> list[Raw]:
-            if should_block.is_set():
-                processing_started.set()
-                assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
-            return super().data_preprocess(
-                baseline,
-                selected_event_names,
-                tmin,
-                tmax,
-                allow_boundary_drop,
-                event_label_aliases_by_source=event_label_aliases_by_source,
-            )
-
-    original_provider = service.preprocess._processor_provider
-    service.preprocess._processor_provider = (
-        lambda name: _BlockingTimeEpoch
-        if name == "TimeEpoch"
-        else original_provider(name)
-    )
+    processing_started, release_processing = _pause_processing(monkeypatch, TimeEpoch)
     command = CreateEpochCommand(
         t_min=0.0,
         t_max=0.2,
@@ -1316,7 +1236,6 @@ def test_epoch_heavy_prepare_releases_command_lock_and_cancel_can_retry(
     assert service.study.epoch_data is None
     assert service.study.is_locked() is False
 
-    should_block.clear()
     retry = service.begin_owned_operation(command)
     retried = service.execute(command, operation_id=retry.operation_id)
 
@@ -1327,6 +1246,37 @@ def test_epoch_heavy_prepare_releases_command_lock_and_cancel_can_retry(
     assert service.study.preprocessed_data_list is not original
     assert service.study.epoch_data is not None
     assert service.study.is_locked() is True
+
+
+def test_epoch_projection_failure_restores_pipeline(
+    tmp_path: Path, monkeypatch
+) -> None:
+    path = tmp_path / "projection-failure_raw.fif"
+    _write_reviewed_epoch_fixture(path)
+    service = ApplicationService(Study())
+    _apply_reviewed_epoch_fixture(service, path)
+    before = service.pipeline_transaction.capture()
+
+    def fail_projection(epoch):
+        assert epoch is not None
+        raise RuntimeError("epoch layout projection failed")
+
+    monkeypatch.setattr(
+        service.bids_montage_preparation, "project_to_epoch", fail_projection
+    )
+    result = service.execute(
+        CreateEpochCommand(t_min=0.0, t_max=0.2, event_ids=["left", "right"])
+    )
+    assert result.failed
+    restored = service.pipeline_transaction.capture()
+    assert restored.epoch_data is before.epoch_data
+    assert restored.preprocessed_data == before.preprocessed_data
+    assert restored.dataset_locked == before.dataset_locked
+    publication = service.get_view_publication()
+    assert publication.usable
+    assert publication.state == result.state
+    assert not result.state.epoch.exists
+    service.close()
 
 
 def test_raw_layout_projects_after_prepared_epoch_commit_without_reordering(
@@ -1363,42 +1313,13 @@ def test_raw_layout_projects_after_prepared_epoch_commit_without_reordering(
 
 def test_epoch_rejects_prepare_staled_by_concurrent_mutation(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
     path = tmp_path / "stale-epoch_raw.fif"
     _write_reviewed_epoch_fixture(path)
     service = ApplicationService(Study())
     _apply_reviewed_epoch_fixture(service, path)
-    processing_started = Event()
-    release_processing = Event()
-
-    class _BlockingTimeEpoch(TimeEpoch):
-        def data_preprocess(
-            self,
-            baseline,
-            selected_event_names,
-            tmin,
-            tmax,
-            allow_boundary_drop=False,
-            *,
-            event_label_aliases_by_source=None,
-        ) -> list[Raw]:
-            processing_started.set()
-            assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
-            return super().data_preprocess(
-                baseline,
-                selected_event_names,
-                tmin,
-                tmax,
-                allow_boundary_drop,
-                event_label_aliases_by_source=event_label_aliases_by_source,
-            )
-
-    original_provider = service.preprocess._processor_provider
-    service.preprocess._processor_provider = (
-        lambda name: _BlockingTimeEpoch
-        if name == "TimeEpoch"
-        else original_provider(name)
-    )
+    processing_started, release_processing = _pause_processing(monkeypatch, TimeEpoch)
     command = CreateEpochCommand(
         t_min=0.0,
         t_max=0.2,

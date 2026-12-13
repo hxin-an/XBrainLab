@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hmac
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from math import isfinite
 from typing import Any
@@ -69,10 +69,12 @@ class PreprocessCommandService:
         preprocess: PreprocessProductPort,
         dataset: DatasetChannelSelectionPort,
         pipeline_transaction: PipelineStateTransaction | None = None,
+        project_epoch: Callable[[], None] | None = None,
     ) -> None:
         self.preprocess = preprocess
         self.dataset = dataset
         self._pipeline_transaction = pipeline_transaction
+        self._project_epoch = project_epoch
 
     def begin_prepared_command(
         self,
@@ -205,6 +207,8 @@ class PreprocessCommandService:
                 self.dataset.commit_prepared_channel_selection(prepared.prepared_data)
             else:
                 self.preprocess.commit_prepared(prepared.prepared_data)
+                if isinstance(plan.command, CreateEpochCommand) and self._project_epoch:
+                    self._project_epoch()
 
         trainer_retired = self._pipeline_transaction.commit_pipeline_replacement(
             plan.training,

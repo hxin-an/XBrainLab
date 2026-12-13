@@ -129,7 +129,13 @@ def test_clear_datasets_preserves_epoch_scoped_manual_montage() -> None:
     service.close()
 
 
-def test_bids_montage_refresh_failure_retains_candidate_until_view_recovers() -> None:
+@pytest.mark.parametrize("failure", ["refresh", "projection"])
+@pytest.mark.parametrize(
+    "recovery", ["view", "intervening_read", "script_wait", "still_failing"]
+)
+def test_bids_montage_failure_retains_candidate_until_view_recovers(
+    failure, recovery, monkeypatch
+) -> None:
     service = ApplicationService(Study())
     service.study.data_manager.epoch_data = _positive_epoch_data()
     service.get_state()
@@ -175,19 +181,25 @@ def test_bids_montage_refresh_failure_retains_candidate_until_view_recovers() ->
 
     service.bids_montage_preparation._admit = admit
     service.bids_montage_preparation._prepare = prepare
-    build_state = service.state_snapshot.build
+    epoch = service.study.epoch_data
+    assert epoch is not None
+    previous = [(0.0, 0.1, 0.0), (0.0, -0.1, 0.0)]
+    epoch.channel_position = previous
+    owner, method = (
+        (service.state_snapshot, "build")
+        if failure == "refresh"
+        else (epoch, "set_channel_positions")
+    )
+    original = getattr(owner, method)
     refresh_attempted = Event()
-    attempt_count = 0
 
     def fail_once(*args, **kwargs):
-        nonlocal attempt_count
-        attempt_count += 1
-        if attempt_count == 1:
+        if recovery == "still_failing" or not refresh_attempted.is_set():
             refresh_attempted.set()
-            raise RuntimeError("forced montage refresh failure")
-        return build_state(*args, **kwargs)
+            raise RuntimeError("forced montage failure")
+        return original(*args, **kwargs)
 
-    service.state_snapshot.build = fail_once
+    monkeypatch.setattr(owner, method, fail_once)
     pending = service.bids_montage_preparation.start((request,))
     assert pending.state == "pending"
     assert refresh_attempted.wait(timeout=2.0)
@@ -195,11 +207,26 @@ def test_bids_montage_refresh_failure_retains_candidate_until_view_recovers() ->
 
     failed_view = service._committed_view_publication()
     assert failed_view.usable is False
+    assert epoch.channel_position == previous
     assert service.bids_montage_preparation.snapshot().state == "pending"
 
+    if recovery == "intervening_read":
+        # An intervening read can publish the pending status again.
+        service.get_state()
+    if recovery == "still_failing":
+        assert not service.wait_for_background_tasks(timeout=2.0)
+        assert service.bids_montage_preparation.has_pending_promotion
+        assert not service._committed_view_publication().usable
+        assert epoch.channel_position == previous
+        service.close()
+        return
+    if recovery == "script_wait":
+        assert service.wait_for_background_tasks(timeout=2.0)
+        assert not service.bids_montage_preparation.has_pending_promotion
     recovered = service.get_view_publication()
 
     assert recovered.usable is True
+    assert epoch.channel_position == [(0.1, 0.0, 0.0), (-0.1, 0.0, 0.0)]
     assert recovered.state.visualization.montage_preparation_state == "ready"
     assert recovered.state.visualization.montage_source == "bids"
     assert service.bids_montage_preparation.snapshot().state == "ready"

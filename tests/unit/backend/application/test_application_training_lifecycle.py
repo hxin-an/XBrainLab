@@ -757,10 +757,6 @@ def test_close_stops_worker_blocking_synchronous_training_completion() -> None:
     service.training_runtime.stop_training = stop_worker  # type: ignore[method-assign]
     service.training.wait_for_terminal_notification = MagicMock(return_value=False)  # type: ignore[method-assign]
     service.training.cancel_terminal_notification_waits = MagicMock()  # type: ignore[attr-defined,method-assign]
-    service._retry_synchronous_training_terminal_delivery = MagicMock(  # type: ignore[method-assign]
-        return_value=False
-    )
-
     train_thread = Thread(
         target=lambda: train_results.append(
             service.execute(TrainCommand(interactive=False))

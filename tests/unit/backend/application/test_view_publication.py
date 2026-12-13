@@ -357,8 +357,15 @@ def test_stale_publication_read_does_not_wait_for_the_command_lock(
     build_state.assert_not_called()
 
 
-def test_published_state_query_does_not_wait_to_reconcile_pending_saliency() -> None:
+@pytest.mark.parametrize("stale", [False, True])
+def test_published_state_query_does_not_wait_to_reconcile_pending_saliency(
+    stale,
+) -> None:
     service = ApplicationService(Study())
+    if stale:
+        service._view_coordinator.mark_stale("pending saliency delivery")
+    publication = service._committed_view_publication()
+    results = []
     service.training_publications.remember_saliency_terminal(
         PostTrainingSaliencyStatus(
             phase=PostTrainingSaliencyPhase.CANCELLED,
@@ -378,12 +385,19 @@ def test_published_state_query_does_not_wait_to_reconcile_pending_saliency() -> 
             lock_acquired.set()
             release_lock.wait(timeout=THREAD_WATCHDOG_SECONDS)
 
-    def query_published_state() -> None:
-        service.query_published_state()
+    def read_state() -> None:
+        results.append(
+            service.execute(
+                QueryStateCommand(query="state"),
+                expected_publication_generation=None
+                if stale
+                else publication.generation,
+            )
+        )
         query_finished.set()
 
     holder = Thread(target=hold_command_lock)
-    query = Thread(target=query_published_state)
+    query = Thread(target=read_state)
     holder.start()
     assert lock_acquired.wait(timeout=THREAD_WATCHDOG_SECONDS)
     query.start()
@@ -396,6 +410,12 @@ def test_published_state_query_does_not_wait_to_reconcile_pending_saliency() -> 
     assert completed_without_unlock is True
     assert holder.is_alive() is False
     assert query.is_alive() is False
+    (result,) = results
+    assert result.failed is stale
+    assert result.state == publication.state
+    assert result.diagnostics["publication_revision"] == publication.revision
+    assert result.diagnostics["view_stale"] is stale
+    service.close()
 
 
 def test_unreliable_recovery_snapshot_remains_fail_closed() -> None:

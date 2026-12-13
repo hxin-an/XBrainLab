@@ -84,14 +84,13 @@ def _coordinator(
 
 def test_application_service_delegates_publication_lifecycle_ownership() -> None:
     service = ApplicationService(Study())
-    initialization = inspect.getsource(ApplicationService._initialize_components)
     service_source = inspect.getsource(ApplicationService)
 
     assert isinstance(
         service.publication_lifecycle,
         ApplicationPublicationLifecycle,
     )
-    assert "TrainingPublicationLifecycleCoordinator(" not in initialization
+    assert "TrainingPublicationLifecycleCoordinator(" not in service_source
     assert "self.training.subscribe(" not in service_source
     assert "subscribe_saliency_terminal(" not in service_source
     for forbidden_assignment in (
@@ -102,7 +101,7 @@ def test_application_service_delegates_publication_lifecycle_ownership() -> None
         "self._pending_saliency_terminal_status =",
         "self._saliency_terminal_delivery_progress =",
     ):
-        assert forbidden_assignment not in initialization
+        assert forbidden_assignment not in service_source
 
 
 def test_training_terminal_delivery_retries_once_before_acknowledgement() -> None:
