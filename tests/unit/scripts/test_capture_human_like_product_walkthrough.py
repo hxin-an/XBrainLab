@@ -16,21 +16,18 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from PIL import Image, ImageDraw
-from PyQt6.QtCore import QObject, QPoint, QRect, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, QPoint, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractSlider,
     QApplication,
     QComboBox,
     QDockWidget,
-    QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMainWindow,
     QPushButton,
     QScrollArea,
     QStyle,
-    QTableWidget,
     QTextBrowser,
     QToolButton,
     QVBoxLayout,
@@ -132,10 +129,7 @@ from XBrainLab.llm.agent.response_presentation import (
     AssistantPanelTarget,
     AssistantResponsePresentation,
 )
-from XBrainLab.llm.agent.turn import (
-    AssistantTurnCorrelation,
-    AssistantTurnRequest,
-)
+from XBrainLab.llm.agent.turn import AssistantTurnCorrelation, AssistantTurnRequest
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.model_catalog import PRIMARY_LOCAL_MODEL_ID
 from XBrainLab.ui.chat.controller import ChatController
@@ -167,18 +161,6 @@ def capture_cli_style(qapp):
 def source_identity_snapshot() -> Mapping[str, Any]:
     """Share one exact checkout snapshot across source-independent unit cases."""
     return collect_source_identity(walkthrough_module.ROOT, refresh=True)
-
-
-def _admit_walkthrough_turn(
-    controller: WalkthroughAssistantController,
-    text: str,
-) -> AssistantTurnRequest:
-    request = AssistantTurnRequest(
-        correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-        text=text,
-    )
-    controller.handle_user_turn(request)
-    return request
 
 
 @pytest.mark.parametrize("capture_fails", [False, True])
@@ -455,67 +437,23 @@ def test_evaluation_scroll_readability_rejects_unreachable_or_clipped_content(
     ) == before
 
 
-def test_rotated_x_tick_overlap_uses_anchor_spacing_not_axis_aligned_bounds() -> None:
-    rows = [
-        {
-            "text": "Left hand",
-            "x0": 100.0,
-            "x1": 160.0,
-            "anchor_x": 130.0,
-            "rotation": 45.0,
-        },
-        {
-            "text": "Right hand",
-            "x0": 145.0,
-            "x1": 215.0,
-            "anchor_x": 180.0,
-            "rotation": 45.0,
-        },
-    ]
+def _tick(text, x0, x1, anchor, rotation):
+    return {"text": text, "x0": x0, "x1": x1, "anchor_x": anchor, "rotation": rotation}
 
+
+def test_rotated_x_tick_overlap_uses_anchor_spacing_not_axis_aligned_bounds():
+    rows = [
+        _tick("Left hand", 100, 160, 130, 45),
+        _tick("Right hand", 145, 215, 180, 45),
+    ]
     assert _overlapping_x_tick_labels(rows) == []
-
-    rows[1]["anchor_x"] = 142.0
+    rows[1]["anchor_x"] = 142
     assert _overlapping_x_tick_labels(rows) == ["Left hand / Right hand"]
 
 
-def test_horizontal_x_ticks_require_visible_spacing() -> None:
-    rows = [
-        {
-            "text": "Left hand",
-            "x0": 100.0,
-            "x1": 150.0,
-            "anchor_x": 125.0,
-            "rotation": 0.0,
-        },
-        {
-            "text": "Right hand",
-            "x0": 154.0,
-            "x1": 214.0,
-            "anchor_x": 184.0,
-            "rotation": 0.0,
-        },
-    ]
-
+def test_horizontal_x_ticks_require_visible_spacing():
+    rows = [_tick("Left hand", 100, 150, 125, 0), _tick("Right hand", 154, 214, 184, 0)]
     assert _overlapping_x_tick_labels(rows) == ["Left hand / Right hand"]
-
-
-class _SidebarStub(QWidget):
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.info_panel = AggregateInfoPanel(None)
-
-
-class _DatasetPanelStub(QWidget):
-    def __init__(self) -> None:
-        super().__init__()
-        self.table = QTableWidget(1, 1, self)
-        self.sidebar = _SidebarStub(self)
-
-
-class _WindowStub:
-    def __init__(self) -> None:
-        self.dataset_panel = _DatasetPanelStub()
 
 
 @pytest.fixture
@@ -628,61 +566,69 @@ def test_aggregate_info_readability_gate_rejects_collapsed_key_column(qtbot) -> 
 
 def test_assistant_main_window_evidence_measures_visible_product_geometry(
     qtbot,
+    test_app,
 ) -> None:
-    window = QMainWindow()
-    window.resize(900, 700)
-    central = QWidget(window)
-    central_layout = QVBoxLayout(central)
-    nav_button = QPushButton("Dataset", central)
-    page = QWidget(central)
-    central_layout.addWidget(nav_button)
-    central_layout.addWidget(page, 1)
-    window.setCentralWidget(central)
-    window_state = cast(Any, window)
-    window_state.nav_btns = [nav_button]
-    window_state.stack = page
-    dock = QDockWidget(window)
-    title_bar = QWidget(dock)
-    title_layout = QHBoxLayout(title_bar)
-    title = QLabel("XBrainLab Assistant", title_bar)
-    title.setObjectName("AssistantDockTitle")
-    title_layout.addWidget(title)
-    dock.setTitleBarWidget(title_bar)
-    panel = ChatPanel()
-    panel.set_runtime_state("ready")
-    dock.setWidget(panel)
-    window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
-    qtbot.addWidget(window)
-    window.show()
-    qtbot.wait(0)
+    with _walkthrough_manager(qtbot, test_app) as (_, manager, controller):
+        test_app.resize(1500, 800)
+        controller.publish_runtime("ready")
+        qtbot.wait(20)
+        for button in test_app.nav_btns[1:]:
+            button.hide()
+        assert manager.chat_dock is not None
+        evidence = assistant_main_window_evidence(
+            test_app,
+            manager.chat_dock,
+            manager.chat_panel,
+            state="assistant_runtime_ready",
+            workflow_status="ready",
+        )
 
-    evidence = assistant_main_window_evidence(
-        window,
-        dock,
-        panel,
-        state="assistant_runtime_ready",
-        workflow_status="ready",
-    )
-
-    assert evidence["geometry_passed"] is True
-    assert evidence["title_text"] == "XBrainLab Assistant"
-    assert evidence["title_text_fits"] is True
-    assert evidence["composer_visible"] is True
-    assert evidence["primary_action_text"] == "Send"
-    assert evidence["main_content_visible"] is True
-    assert evidence["main_navigation_visible_count"] == 1
-    assert evidence["out_of_window_widgets"] == []
-    assert evidence["overlapping_widgets"] == []
+        assert evidence["geometry_passed"] is True
+        assert evidence["title_text"] == "XBrainLab Assistant"
+        assert evidence["title_text_fits"] is True
+        assert evidence["composer_visible"] is True
+        assert evidence["primary_action_text"] == "Send"
+        assert evidence["main_content_visible"] is True
+        assert evidence["main_navigation_visible_count"] == 1
+        assert evidence["out_of_window_widgets"] == []
+        assert evidence["overlapping_widgets"] == []
 
 
-def test_state_backed_assistant_response_only_claims_observed_backend_truth() -> None:
+def test_full_window_capture_checks_the_dock_after_the_last_frame(qtbot, test_app):
+    with _walkthrough_manager(qtbot, test_app) as (_, manager, controller):
+        controller.publish_runtime("ready")
+        qtbot.wait(20)
+
+        def capture(widget, key):
+            if widget is test_app:
+                title = widget.findChild(QLabel, "AssistantDockTitle")
+                assert title is not None
+                title.setText("Clipped title")
+            return key
+
+        notes = walkthrough_capture._capture_phase(
+            "assistant_runtime_ready",
+            {"assistant_runtime": {"phase": "ready"}},
+            manager=manager,
+            controller=controller,
+            capture_screenshot=capture,
+            record_phase=lambda phase, target, observations: observations,
+        )
+        assert notes["assistant_dock"]["title_text"] == "Clipped title"
+        assert not notes["assistant_main_window"]["geometry_passed"]
+
+
+def _analysis_state(*, visualization=False):
+    return {
+        "training": {"finished_run_count": 1},
+        "evaluation": {"available": True},
+        "visualization": {"available": visualization},
+    }
+
+
+def test_state_backed_assistant_response_only_claims_observed_backend_truth():
     response = build_state_backed_assistant_response(
-        SimpleNamespace(ok=True),
-        {
-            "training": {"finished_run_count": 1},
-            "evaluation": {"available": True},
-            "visualization": {"available": False},
-        },
+        SimpleNamespace(ok=True), _analysis_state()
     )
 
     assert response.command_ok is True
@@ -694,12 +640,7 @@ def test_state_backed_assistant_response_only_claims_observed_backend_truth() ->
 
 def test_failed_state_query_never_renders_success_language() -> None:
     response = build_state_backed_assistant_response(
-        SimpleNamespace(ok=False),
-        {
-            "training": {"finished_run_count": 1},
-            "evaluation": {"available": True},
-            "visualization": {"available": True},
-        },
+        SimpleNamespace(ok=False), _analysis_state(visualization=True)
     )
 
     assert response.command_ok is False
@@ -709,30 +650,26 @@ def test_failed_state_query_never_renders_success_language() -> None:
         assert forbidden not in lowered
 
 
-def test_assistant_claim_review_compares_claims_with_recorded_backend_state() -> None:
-    phase = {
+def _claim_phase(state, *, ok, text, claims):
+    evidence = {
+        "command_result": {"ok": ok, "command": "query_state"},
+        "claims": claims,
+        "response_text": text,
+    }
+    return {
         "phase": "assistant_successful_tool_result",
-        "visible_text": [
-            "Verified from the current workflow: training has finished; "
-            "evaluation results are available."
-        ],
-        "workflow_state": {
-            "training": {"finished_run_count": 1},
-            "evaluation": {"available": True},
-            "visualization": {"available": False},
-        },
-        "notes": {
-            "assistant_claims": {
-                "command_result": {"ok": True, "command": "query_state"},
-                "claims": ["training_complete", "evaluation_available"],
-                "response_text": (
-                    "Verified from the current workflow: training has finished; "
-                    "evaluation results are available."
-                ),
-            }
-        },
+        "visible_text": [text],
+        "workflow_state": state,
+        "notes": {"assistant_claims": evidence},
     }
 
+
+def test_assistant_claim_review_compares_claims_with_recorded_backend_state():
+    state = _analysis_state()
+    response = build_state_backed_assistant_response(SimpleNamespace(ok=True), state)
+    phase = _claim_phase(
+        state, ok=response.command_ok, text=response.text, claims=list(response.claims)
+    )
     assert build_assistant_claim_contract_review([phase])["passed"] is True
 
     phase["workflow_state"]["evaluation"]["available"] = False
@@ -742,20 +679,13 @@ def test_assistant_claim_review_compares_claims_with_recorded_backend_state() ->
     assert "evaluation_available" in "; ".join(review["findings"])
 
 
-def test_assistant_claim_review_rejects_failed_command_with_success_copy() -> None:
-    phase = {
-        "phase": "assistant_successful_tool_result",
-        "visible_text": ["Training is complete. Evaluation is ready."],
-        "workflow_state": {},
-        "notes": {
-            "assistant_claims": {
-                "command_result": {"ok": False, "command": "query_state"},
-                "claims": ["training_complete"],
-                "response_text": "Training is complete. Evaluation is ready.",
-            }
-        },
-    }
-
+def test_assistant_claim_review_rejects_failed_command_with_success_copy():
+    phase = _claim_phase(
+        {},
+        ok=False,
+        text="Training is complete. Evaluation is ready.",
+        claims=["training_complete"],
+    )
     review = build_assistant_claim_contract_review([phase])
 
     assert review["passed"] is False
@@ -809,19 +739,26 @@ def test_duplicate_runtime_phases_fail_and_preserve_signal_evidence_order():
     runtime = reviews["assistant_runtime_contract_review"]
     assert not runtime["passed"]
     assert "assistant runtime contract requires one ready phase" in runtime["findings"]
-    assert "ready" not in runtime["evidence"]
+    assert runtime["checked_phases"] == 1
     signals = reviews["assistant_signal_path_review"]
     assert signals["checked_phases"] == len(names)
     assert [issue.split()[0] for issue in signals["findings"]] == names
 
 
 @contextmanager
-def _walkthrough_manager(qtbot):
+def _walkthrough_manager(qtbot, window=None):
     """Close the runtime before pytest-qt starts tearing down its window."""
-    window = QMainWindow()
-    qtbot.addWidget(window)
-    manager = AgentManager(window, Study())
-    manager.init_ui()
+    if window is None:
+        window = QMainWindow()
+        qtbot.addWidget(window)
+        manager = AgentManager(window, Study())
+        manager.init_ui()
+    else:
+        window.init_agent()
+        manager = window.agent_manager
+        assert manager is not None
+        assert manager.chat_dock is not None
+        manager.chat_dock.show()
     try:
         yield window, manager, install_walkthrough_assistant(manager)
     finally:
@@ -829,123 +766,165 @@ def _walkthrough_manager(qtbot):
         qtbot.waitUntil(lambda: manager.assistant_runtime.state.value == "closed")
 
 
-def test_walkthrough_request_traverses_real_agent_manager_and_qt_signals(qtbot):
-    with _walkthrough_manager(qtbot) as (_, manager, controller):
-        controller.publish_runtime("ready")
-
-        drive_assistant_request(
-            manager,
+@pytest.mark.parametrize(
+    ("prompt", "expected"),
+    [
+        (
             ASSISTANT_NORMAL_REQUEST,
-        )
-
-        assert manager.chat_controller.messages == [
-            {"role": "user", "content": ASSISTANT_NORMAL_REQUEST},
-            {
-                "role": "assistant",
-                "content": (
-                    "I can help interpret EEG data and prepare a training-ready dataset."
-                ),
-            },
-        ]
-        assert f"request:{ASSISTANT_NORMAL_REQUEST}" in controller.events
-        assert "response:ready" in controller.events
-
-
-def test_walkthrough_navigation_reaches_real_main_window_once(qtbot, test_app):
-    test_app.init_agent()
-    manager = test_app.agent_manager
-    assert manager is not None
-    terminals = []
-    controller = install_walkthrough_assistant(manager)
-    controller.turn_finished.connect(terminals.append)
-    try:
+            "I can help interpret EEG data and prepare a training-ready dataset.",
+        ),
+        (ASSISTANT_CLARIFICATION_REQUEST, ASSISTANT_WORKFLOW_CLARIFICATION_MESSAGE),
+        (
+            ASSISTANT_BLOCKED_REQUEST,
+            "Start a new session before importing another dataset into this completed workflow.",
+        ),
+    ],
+)
+def test_walkthrough_request_traverses_real_agent_manager_and_qt_signals(
+    qtbot, prompt, expected
+):
+    with _walkthrough_manager(qtbot) as (_, manager, controller):
+        replies = []
+        controller.response_presentation_ready.connect(replies.append)
         controller.publish_runtime("ready")
-        test_app.show()
-        assert manager.chat_dock is not None
-        manager.chat_dock.show()
-        app = QApplication.instance()
-        assert isinstance(app, QApplication)
+        drive_assistant_request(manager, prompt)
+        assert manager.chat_controller.messages == [
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": expected},
+        ]
+        (response,) = replies
+        assert isinstance(response, AssistantResponsePresentation)
+        assert not hasattr(response, "actions")
+
+
+@pytest.mark.parametrize(
+    "text", [ASSISTANT_CONFIRM_CONFIRMATION_REQUEST, ASSISTANT_EXISTING_UI_REQUEST]
+)
+def test_walkthrough_controller_rejects_stale_and_duplicate_resolutions(text):
+    # Bypass the runtime's own stale-request filter to exercise the receiver.
+    controller = WalkthroughAssistantController()
+    requests, replies, terminals = [], [], []
+    controller.confirmation_requested.connect(requests.append)
+    controller.panel_navigation_requested.connect(requests.append)
+    controller.response_presentation_ready.connect(replies.append)
+    controller.turn_finished.connect(terminals.append)
+    turn = AssistantTurnCorrelation(generation=1, turn_id=1)
+    controller.handle_user_turn(AssistantTurnRequest(correlation=turn, text=text))
+    (request,) = requests
+    if text == ASSISTANT_CONFIRM_CONFIRMATION_REQUEST:
+        approved = AgentConfirmationResolution.for_request(
+            request, status=AgentConfirmationResolutionStatus.APPROVED
+        )
+        controller.on_user_confirmation_resolved(replace(approved, request_id="stale"))
+        assert not replies and not terminals
+        for _ in range(2):
+            controller.on_user_confirmation_resolved(approved)
+    else:
+        stale = replace(request, correlation=replace(turn, turn_id=2))
+        controller.on_panel_navigation_resolved(stale, True)
+        assert not replies and not terminals
+        for _ in range(2):
+            controller.on_panel_navigation_resolved(request, True)
+    assert len(replies) == len(terminals) == 1
+    assert terminals[0].correlation == turn
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_walkthrough_navigation_reaches_real_main_window_once(
+    qtbot, test_app, qapp, monkeypatch, accepted
+):
+    with _walkthrough_manager(qtbot, test_app) as (_, manager, controller):
+        terminals, requests, handoffs = [], [], []
+        controller.turn_finished.connect(terminals.append)
+        controller.panel_navigation_requested.connect(requests.append)
+        controller.workflow_ui_handoff_requested.connect(handoffs.append)
+        runtime = manager.assistant_runtime
+        resolve = runtime.resolve_panel_navigation
+
+        def acknowledge(request, *, success):
+            return resolve(request, success=success and accepted)
+
+        monkeypatch.setattr(runtime, "resolve_panel_navigation", acknowledge)
+        controller.publish_runtime("ready")
         drive_assistant_request(manager, ASSISTANT_EXISTING_UI_REQUEST)
         qtbot.waitUntil(lambda: len(terminals) == 1)
-
-        request = controller.last_panel_navigation
-        assert request is not None
+        assert not handoffs
+        (request,) = requests
+        assert isinstance(request, AssistantPanelNavigationRequest)
+        assert request.target is AssistantPanelTarget.EVALUATION
         assert test_app.stack.currentWidget() is test_app.evaluation_panel
         assert test_app.evaluation_panel.isVisible()
-        assert controller.last_navigation_resolution == (request, True)
         assert terminals[0].correlation == request.correlation
-        assert terminals[0].outcome == "completed"
-        assert (
-            manager.chat_controller.messages[-1]["content"]
-            == "Opened Evaluation panel."
+        assert terminals[0].outcome == (
+            "completed" if accepted else "panel_navigation_failed"
         )
-        assert not manager.assistant_runtime.resolve_panel_navigation(
-            request, success=True
-        ).accepted
-        app.processEvents()
+        assert manager.chat_controller.messages[-1]["content"] == (
+            "Opened Evaluation panel."
+            if accepted
+            else "The Evaluation view could not be opened."
+        )
+        assert not resolve(request, success=True).accepted
+        qapp.processEvents()
         assert len(terminals) == 1
-    finally:
-        manager.close()
-        qtbot.waitUntil(lambda: manager.assistant_runtime.state.value == "closed")
 
 
 def test_walkthrough_capture_records_actual_navigation_and_scripted_confirmation(
-    qtbot, test_app, monkeypatch
+    qtbot, test_app, qapp, monkeypatch
 ):
-    test_app.init_agent()
-    manager = test_app.agent_manager
-    assert manager is not None
-    controller = install_walkthrough_assistant(manager)
+    with _walkthrough_manager(qtbot, test_app) as (_, manager, controller):
+        # Deliver the typed acknowledgement on a later GUI event than the idle
+        # presentation. Both normally arrive over the real controller transport.
+        class DelayedTerminal(QObject):
+            received = pyqtSignal(object)
 
-    # Deliver the typed acknowledgement on a later GUI event than the idle
-    # presentation. Both normally arrive over the real controller transport.
-    class DelayedTerminal(QObject):
-        received = pyqtSignal(object)
+        relay = DelayedTerminal()
+        release_turn = controller.turn_finished.emit
+        idle_before_release = []
 
-    relay = DelayedTerminal()
-    release_turn = controller.turn_finished.emit
-    idle_before_release = []
+        def queue_release(terminal):
+            idle_before_release.append(
+                not manager.chat_controller.is_processing
+                and manager.assistant_runtime.turn_in_flight
+            )
+            QTimer.singleShot(0, lambda: release_turn(terminal))
 
-    def queue_release(terminal):
-        idle_before_release.append(
-            not manager.chat_controller.is_processing
-            and manager.assistant_runtime.turn_in_flight
-        )
-        QTimer.singleShot(0, lambda: release_turn(terminal))
+        # PyQt6 stubs omit the connection type. Queued delivery is what this case exercises.
+        relay.received.connect(queue_release, Qt.ConnectionType.QueuedConnection)  # pyright: ignore[reportCallIssue]
+        monkeypatch.setattr(controller, "turn_finished", relay.received)
+        confirmations = []
+        controller.confirmation_requested.connect(confirmations.append)
+        captured = {}
 
-    # PyQt6 stubs omit the connection type. Queued delivery is what this case exercises.
-    relay.received.connect(queue_release, Qt.ConnectionType.QueuedConnection)  # pyright: ignore[reportCallIssue]
-    monkeypatch.setattr(controller, "turn_finished", relay.received)
-    captured = {}
+        def record_phase(name: str, notes: walkthrough_capture.PhaseNotes):
+            phase_notes = notes() if callable(notes) else notes
+            captured[name] = phase_notes["assistant_interaction"]
+            return {"phase": name, "notes": phase_notes}
 
-    def record_phase(name: str, notes: walkthrough_capture.PhaseNotes):
-        phase_notes = notes() if callable(notes) else notes
-        captured[name] = phase_notes["assistant_interaction"]
-        return {"phase": name, "notes": phase_notes}
-
-    # Isolate artifact IO, not the real card, desktop, or terminal routing.
-    try:
         controller.publish_runtime("ready")
-        assert manager.chat_dock is not None
-        manager.chat_dock.show()
-        app = QApplication.instance()
-        assert isinstance(app, QApplication)
         walkthrough_capture._capture_confirmation_interactions(
-            app,
+            qapp,
             manager,
             controller,
             record_phase,
             lambda _target, _key: "card.png",
         )
 
-        for name in (
-            "assistant_confirmation_cancelled",
-            "assistant_confirmation_confirmed",
-        ):
-            confirmation = captured[name]
+        assert len(confirmations) == 2
+        for count, decision in enumerate(("cancelled", "confirmed")):
+            request = confirmations[count]
+            assert isinstance(request, AgentConfirmationRequest)
+            assert request.parameter_rows == ()
+            assert request.description == "Reset preprocessing to the loaded raw data."
+            assert request.destructive
+            confirmation = captured[f"assistant_confirmation_{decision}"]
+            assert confirmation["card_request_id"] == request.request_id
             assert confirmation["command_name"] == "reset_preprocessing"
             assert confirmation["execution_evidence"] == "scripted_presentation_only"
+            assert confirmation["confirmed_execution_count"] == count
             assert len(confirmation["terminal_messages"]) == 1
+        assert captured["assistant_confirmation_confirmed"]["terminal_messages"] == [
+            ASSISTANT_CONFIRMED_TERMINAL_MESSAGE
+        ]
         assert idle_before_release == [True, True, True]
         navigation = captured["assistant_existing_ui_handoff"]
         assert navigation["request_kind"] == "correlated_panel_navigation"
@@ -957,9 +936,6 @@ def test_walkthrough_capture_records_actual_navigation_and_scripted_confirmation
         assert navigation["main_window_handoff"]["active_page_visible"] is True
         assert navigation["terminal_messages"] == ["Opened Evaluation panel."]
         assert "product_copy" not in navigation
-    finally:
-        manager.close()
-        qtbot.waitUntil(lambda: manager.assistant_runtime.state.value == "closed")
 
 
 def test_runtime_semantics_traverse_agent_manager_qt_signals(qtbot):
@@ -1000,7 +976,11 @@ def test_runtime_semantics_traverse_agent_manager_qt_signals(qtbot):
         review = build_assistant_runtime_contract_review(phases)
 
         assert review["passed"] is True, review["findings"]
-        recovery = review["evidence"]["recovery"]
+        recovery = next(
+            row["notes"]["assistant_runtime"]
+            for row in phases
+            if row["phase"] == "assistant_runtime_recovery_loading"
+        )
         assert recovery["inline_state_title"] == "Retrying local assistant"
         assert recovery["setup_action_visible"] is False
         assert recovery["panel_processing"] is False
@@ -1031,8 +1011,12 @@ def test_walkthrough_processing_request_shows_workflow_feedback(qtbot):
         assert panel.send_btn.text() == "Stop"
         qtbot.mouseClick(panel.send_btn, Qt.MouseButton.LeftButton)
         qtbot.waitUntil(lambda: "processing:stop" in controller.events)
+        assert manager.assistant_runtime.turn_in_flight
+        assert len(manager.chat_controller.messages) == 1
         controller.complete_stop()
-        qtbot.waitUntil(lambda: not manager.chat_controller.is_processing)
+        qtbot.waitUntil(lambda: not manager.assistant_runtime.turn_in_flight)
+        assert not manager.chat_controller.is_processing
+        assert len(manager.chat_controller.messages) == 2
         assert (
             manager.chat_controller.messages[-1]["content"] == ASSISTANT_STOPPED_MESSAGE
         )
@@ -1225,235 +1209,52 @@ def test_capture_frame_readiness_requires_stable_consecutive_frames(tmp_path) ->
         _assert_consecutive_complete_frames(first, second)
 
 
-def test_docked_widget_capture_crops_composed_main_window_with_dpr(
-    qtbot, tmp_path, monkeypatch
-) -> None:
-    # Exercise the composed QWidget-grab path on every host. A native Windows
-    # screen grab would bypass the deliberately synthetic 2x-DPR pixmap below.
+@pytest.fixture
+def capture_dock(qtbot, monkeypatch, tmp_path):
+    # Control the backing stores independently of the host screen's scale.
     monkeypatch.setattr(
-        "scripts.validation.capture_human_like_product_walkthrough._use_native_window_capture",
-        lambda **_kwargs: False,
+        walkthrough_module, "_use_native_window_capture", lambda **_: False
     )
-
-    class BlackBackingStoreDock(QDockWidget):
-        def grab(self, rectangle: QRect | None = None) -> QPixmap:
-            del rectangle
-            pixmap = QPixmap(self.size())
-            pixmap.fill(QColor("#000000"))
-            return pixmap
-
-    class ComposedMainWindow(QMainWindow):
-        dock: QDockWidget
-
-        def grab(self, rectangle: QRect | None = None) -> QPixmap:
-            del rectangle
-            dpr = 2.0
-            pixmap = QPixmap(
-                round(self.width() * dpr),
-                round(self.height() * dpr),
-            )
-            pixmap.fill(QColor("#101418"))
-            dock_position = self.dock.mapTo(self, QPoint(0, 0))
-            painter = QPainter(pixmap)
-            painter.fillRect(
-                QRect(
-                    round(dock_position.x() * dpr),
-                    round(dock_position.y() * dpr),
-                    round(self.dock.width() * dpr),
-                    round(self.dock.height() * dpr),
-                ),
-                QColor("#2ac780"),
-            )
-            painter.end()
-            pixmap.setDevicePixelRatio(dpr)
-            return pixmap
-
-    window = ComposedMainWindow()
+    window = QMainWindow()
     qtbot.addWidget(window)
     window.resize(640, 420)
     window.setCentralWidget(QWidget(window))
-    dock = BlackBackingStoreDock("Assistant", window)
+    dock = QDockWidget("Assistant", window)
     dock.setWidget(QWidget(dock))
     dock.setMinimumWidth(180)
-    window.dock = dock
     window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
     window.show()
     qtbot.wait(0)
 
-    direct = dock.grab()
-    assert direct.toImage().pixelColor(0, 0) == QColor("#000000")
+    def capture(direct_color, *, composed_color=None, scale=1):
+        direct = QPixmap(dock.size())
+        direct.fill(QColor(direct_color))
+        composed = QPixmap()
+        if composed_color:
+            composed = QPixmap(window.size() * scale)
+            composed.setDevicePixelRatio(scale)
+            composed.fill(QColor("#101418"))
+            with QPainter(composed) as painter:
+                painter.fillRect(dock.geometry(), QColor(composed_color))
+        monkeypatch.setattr(window, "grab", lambda: composed)
+        monkeypatch.setattr(dock, "grab", lambda: direct)
+        assert dock.grab().toImage().pixelColor(0, 0) == QColor(direct_color)
+        output = tmp_path / "dock.png"
+        _grab_widget_to_path(dock, output)
+        with Image.open(output) as image:
+            assert image.size == (dock.width() * scale, dock.height() * scale)
+            return image.convert("RGB").getpixel((image.width // 2, image.height // 2))
 
-    output_path = tmp_path / "composed-dock.png"
-    _grab_widget_to_path(dock, output_path)
+    return capture
 
-    with Image.open(output_path) as image:
-        assert image.size == (dock.width() * 2, dock.height() * 2)
-        center = image.convert("RGB").getpixel((image.width // 2, image.height // 2))
+
+def test_docked_widget_capture_crops_composed_main_window_with_dpr(capture_dock):
+    center = capture_dock("#000000", composed_color="#2ac780", scale=2)
     assert center == QColor("#2ac780").getRgb()[:3]
 
 
-def test_docked_widget_capture_falls_back_when_composed_grab_is_null(
-    qtbot, tmp_path, monkeypatch
-) -> None:
-    # This fixture represents a failed QWidget grab, not a native screen grab.
-    monkeypatch.setattr(
-        "scripts.validation.capture_human_like_product_walkthrough._use_native_window_capture",
-        lambda **_kwargs: False,
-    )
-
-    class NullComposedMainWindow(QMainWindow):
-        def grab(self, rectangle: QRect | None = None) -> QPixmap:
-            del rectangle
-            return QPixmap()
-
-    class FallbackDock(QDockWidget):
-        def grab(self, rectangle: QRect | None = None) -> QPixmap:
-            del rectangle
-            pixmap = QPixmap(self.size())
-            pixmap.fill(QColor("#d34dba"))
-            return pixmap
-
-    window = NullComposedMainWindow()
-    qtbot.addWidget(window)
-    window.resize(640, 420)
-    window.setCentralWidget(QWidget(window))
-    dock = FallbackDock("Assistant", window)
-    dock.setWidget(QWidget(dock))
-    dock.setMinimumWidth(180)
-    window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
-    window.show()
-    qtbot.wait(0)
-
-    output_path = tmp_path / "fallback-dock.png"
-    _grab_widget_to_path(dock, output_path)
-
-    with Image.open(output_path) as image:
-        assert image.size == (dock.width(), dock.height())
-        center = image.convert("RGB").getpixel((image.width // 2, image.height // 2))
-    assert center == QColor("#d34dba").getRgb()[:3]
-
-
-def test_walkthrough_confirms_destructive_reset_and_publishes_one_terminal_result() -> (
-    None
-):
-    controller = WalkthroughAssistantController()
-    presentations: list[object] = []
-    controller.response_presentation_ready.connect(presentations.append)
-
-    requests = []
-    controller.confirmation_requested.connect(requests.append)
-    _admit_walkthrough_turn(controller, ASSISTANT_CONFIRM_CONFIRMATION_REQUEST)
-    (request,) = requests
-    assert isinstance(request, AgentConfirmationRequest)
-    assert request == controller.pending_confirmation
-    assert request.command_name == "reset_preprocessing"
-    assert request.parameter_rows == ()
-    assert request.description == "Reset preprocessing to the loaded raw data."
-    assert request.destructive is True
-    approved = AgentConfirmationResolution.for_request(
-        request, status=AgentConfirmationResolutionStatus.APPROVED
-    )
-    controller.on_user_confirmation_resolved(replace(approved, request_id="stale"))
-    assert controller.pending_confirmation == request
-    assert controller.confirmed_execution_count == 0
-    assert not presentations
-    controller.on_user_confirmation_resolved(approved)
-    controller.on_user_confirmation_resolved(approved)
-    assert controller.pending_confirmation is None
-
-    assert len(presentations) == 1
-    presentation = presentations[0]
-    assert isinstance(presentation, AssistantResponsePresentation)
-    assert presentation.text == ASSISTANT_CONFIRMED_TERMINAL_MESSAGE
-    assert controller.confirmed_execution_count == 1
-
-
-def test_walkthrough_stop_publishes_a_terminal_cancellation() -> None:
-    controller = WalkthroughAssistantController()
-    presentations: list[object] = []
-    controller.response_presentation_ready.connect(presentations.append)
-
-    _admit_walkthrough_turn(controller, ASSISTANT_PROCESSING_REQUEST)
-    controller.stop_generation()
-
-    assert presentations == []
-    assert controller.is_processing is True
-    controller.complete_stop()
-
-    assert len(presentations) == 1
-    presentation = presentations[0]
-    assert isinstance(presentation, AssistantResponsePresentation)
-    assert presentation.text == ASSISTANT_STOPPED_MESSAGE
-    assert controller.is_processing is False
-
-
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
-        (ASSISTANT_CLARIFICATION_REQUEST, ASSISTANT_WORKFLOW_CLARIFICATION_MESSAGE),
-        (ASSISTANT_BLOCKED_REQUEST, "Start a new session"),
-    ],
-)
-def test_walkthrough_transcript_copy_has_no_actions(text, expected):
-    controller = WalkthroughAssistantController()
-    responses = []
-    controller.response_presentation_ready.connect(responses.append)
-    _admit_walkthrough_turn(controller, text)
-    (response,) = responses
-    assert isinstance(response, AssistantResponsePresentation)
-    if text == ASSISTANT_CLARIFICATION_REQUEST:
-        assert response.text == expected
-    else:
-        assert expected in response.text
-    assert not hasattr(response, "actions")
-
-
-@pytest.mark.parametrize("success", [True, False])
-def test_walkthrough_navigation_accepts_one_current_terminal_only(success):
-    controller = WalkthroughAssistantController()
-    handoffs, requests, presentations, terminals = [], [], [], []
-    controller.workflow_ui_handoff_requested.connect(handoffs.append)
-    controller.panel_navigation_requested.connect(requests.append)
-    controller.response_presentation_ready.connect(presentations.append)
-    controller.turn_finished.connect(terminals.append)
-    turn = _admit_walkthrough_turn(controller, ASSISTANT_EXISTING_UI_REQUEST)
-
-    assert handoffs == []
-    (request,) = requests
-    assert isinstance(request, AssistantPanelNavigationRequest)
-    assert request.target is AssistantPanelTarget.EVALUATION
-    assert request == controller.last_panel_navigation
-    assert request.correlation == turn.correlation == controller._active_turn
-    assert request.correlation is not None
-    assert controller.is_processing
-    stale = AssistantPanelNavigationRequest(
-        AssistantPanelTarget.EVALUATION,
-        correlation=AssistantTurnCorrelation(
-            generation=request.correlation.generation,
-            turn_id=request.correlation.turn_id + 1,
-        ),
-    )
-    controller.on_panel_navigation_resolved(stale, success)
-    assert presentations == []
-    assert terminals == []
-    assert controller.is_processing
-
-    controller.on_panel_navigation_resolved(request, success)
-    controller.on_panel_navigation_resolved(request, success)
-
-    assert len(presentations) == len(terminals) == 1
-    assert presentations[0].text == (
-        "Opened Evaluation panel."
-        if success
-        else "The Evaluation view could not be opened."
-    )
-    assert terminals[0].correlation == request.correlation
-    assert terminals[0].outcome == (
-        "completed" if success else "panel_navigation_failed"
-    )
-    assert controller.last_navigation_resolution == (request, success)
-    assert controller.navigation_terminal_count == 1
-    assert not controller.is_processing
+def test_docked_widget_capture_falls_back_when_composed_grab_is_null(capture_dock):
+    assert capture_dock("#d34dba") == QColor("#d34dba").getRgb()[:3]
 
 
 def test_data_import_visual_evidence_requires_distinct_expected_steps(tmp_path) -> None:
@@ -1900,18 +1701,21 @@ def test_right_panel_guard_accepts_compact_main_window_layout(
     _assert_right_panels_rendered(window, screenshot)
 
 
+@pytest.fixture
+def ready_chat(qtbot, chat_panel):
+    chat_panel.set_runtime_state("ready")
+    chat_panel.resize(440, 680)
+    chat_panel.show()
+    qtbot.wait(20)
+    return chat_panel
+
+
 @pytest.mark.usefixtures("capture_cli_style")
 def test_assistant_loading_guard_requires_composer_and_send_to_be_painted(
-    qtbot,
+    ready_chat,
     tmp_path,
 ) -> None:
-    panel = ChatPanel()
-    qtbot.addWidget(panel)
-    panel.set_runtime_state("ready")
-    panel.resize(440, 680)
-    panel.show()
-    qtbot.wait(20)
-
+    panel = ready_chat
     complete = tmp_path / SCREENSHOT_NAMES["assistant_empty"]
     assert panel.grab().save(str(complete))
     with patch.object(Image, "open", wraps=Image.open) as decoded:
@@ -1936,85 +1740,59 @@ def test_assistant_loading_guard_requires_composer_and_send_to_be_painted(
         _assert_assistant_dock_rendered(panel, complete)
 
 
-@pytest.fixture
-def processing_panel(qtbot):
-    root = QWidget()
-    qtbot.addWidget(root)
-    root.resize(420, 180)
-    panel = QWidget(root)
-    panel.setObjectName("AssistantPanel")
-    panel.setGeometry(0, 0, 420, 180)
-    input_field = QLineEdit(panel)
-    input_field.setGeometry(10, 70, 290, 40)
-    send = QPushButton("Send", panel)
-    send.setGeometry(310, 120, 90, 34)
-    panel_state = cast(Any, panel)
-    panel_state.input_field = input_field
-    panel_state.send_btn = send
-    panel_state.is_processing = True
-    return root, panel_state
-
-
 @pytest.mark.usefixtures("capture_cli_style")
 def test_assistant_processing_guard_rejects_send_for_non_cancelable_work(
-    qtbot, tmp_path, processing_panel
+    qtbot, tmp_path, ready_chat
 ):
-    root, _ = processing_panel
-    root.show()
+    ready_chat.set_turn_activity(
+        ChatTurnPresentation(
+            phase=ChatTurnPresentationPhase.WORKING,
+            primary_status="Working",
+            step="Preparing the dataset",
+            cancelability=ChatTurnCancelability.NOT_CANCELLABLE,
+        )
+    )
+    assert ready_chat.send_btn.text() == "Working"
+    ready_chat.send_btn.setText("Send")
     qtbot.wait(20)
     screenshot = tmp_path / "assistant-processing-stale-send.png"
-    assert root.grab().save(str(screenshot))
+    assert ready_chat.grab().save(str(screenshot))
     with pytest.raises(RuntimeError, match="expected Working"):
-        _assert_assistant_dock_rendered(root, screenshot)
+        _assert_assistant_dock_rendered(ready_chat, screenshot)
 
 
 def test_assistant_processing_guard_accepts_typed_waiting_action(
-    qtbot, tmp_path, processing_panel
+    qtbot, tmp_path, ready_chat
 ):
-    root, panel_state = processing_panel
-    activity = QLabel("Waiting for your decision", panel_state)
-    activity.setGeometry(10, 10, 260, 40)
-    panel_state.send_btn.setText("Waiting")
-    panel_state.turn_activity_widget = activity
-    panel_state._turn_presentation = ChatTurnPresentation(
-        phase=ChatTurnPresentationPhase.WAITING,
-        primary_status="Waiting for your decision",
-        step="Use the open confirmation to continue or cancel",
-        cancelability=ChatTurnCancelability.NOT_CANCELLABLE,
-        cancelability_text="Use the open confirmation to continue or cancel.",
+    ready_chat.set_turn_activity(
+        ChatTurnPresentation(
+            phase=ChatTurnPresentationPhase.WAITING,
+            primary_status="Waiting for your decision",
+            step="Use the open confirmation to continue or cancel",
+            cancelability=ChatTurnCancelability.NOT_CANCELLABLE,
+            cancelability_text="Use the open confirmation to continue or cancel.",
+        )
     )
-    root.show()
     qtbot.wait(20)
+    assert ready_chat.send_btn.text() == "Waiting"
     screenshot = tmp_path / "assistant-processing-waiting.png"
-    assert root.grab().save(str(screenshot))
-
-    _assert_assistant_dock_rendered(root, screenshot)
+    assert ready_chat.grab().save(str(screenshot))
+    _assert_assistant_dock_rendered(ready_chat, screenshot)
 
 
 @pytest.mark.usefixtures("capture_cli_style")
-def test_assistant_empty_capture_requires_visible_suggestions(
-    qtbot,
-    tmp_path,
-) -> None:
+def test_assistant_empty_capture_requires_visible_suggestions(qtbot, tmp_path):
     dock = QDockWidget()
     qtbot.addWidget(dock)
-    panel = QWidget(dock)
-    panel.setObjectName("AssistantPanel")
-    layout = QVBoxLayout(panel)
-    input_field = QLineEdit(panel)
-    send = QPushButton("Send", panel)
-    for control in (input_field, send):
-        layout.addWidget(control)
-    state = cast(Any, panel)
-    state.input_field = input_field
-    state.send_btn = send
-    state.is_processing = False
+    panel = ChatPanel()
     dock.setWidget(panel)
-    dock.resize(420, 240)
+    panel.set_runtime_state("ready")
+    dock.resize(420, 680)
     dock.show()
+    for card in panel.suggestion_prompt_buttons:
+        card.hide()
     screenshot = tmp_path / SCREENSHOT_NAMES["assistant_empty"]
     assert dock.grab().save(str(screenshot))
-
     with pytest.raises(RuntimeError, match="visible suggestion cards"):
         _assert_assistant_dock_rendered(dock, screenshot)
 
@@ -2617,32 +2395,22 @@ def test_resource_snapshot_distinguishes_stale_dummy_wrapper_from_live_thread() 
     "platform_name",
     ["offscreen", "minimal", "xcb", " OFFSCREEN "],
 )
-def test_virtual_qt_platform_uses_widget_backing_store(platform_name: str) -> None:
+def test_virtual_qt_platform_uses_widget_backing_store(platform_name):
     assert not _use_native_window_capture(
-        is_window=True,
-        platform_name=platform_name,
-        screen_available=True,
+        is_window=True, platform_name=platform_name, screen_available=True
     )
 
 
-def test_real_qt_window_platform_uses_native_capture() -> None:
+def test_real_qt_window_platform_uses_native_capture():
     assert _use_native_window_capture(
-        is_window=True,
-        platform_name="windows",
-        screen_available=True,
+        is_window=True, platform_name="windows", screen_available=True
     )
 
 
-def test_child_widget_or_missing_screen_uses_widget_capture() -> None:
+@pytest.mark.parametrize(("window", "screen"), [(False, True), (True, False)])
+def test_child_widget_or_missing_screen_uses_widget_capture(window, screen):
     assert not _use_native_window_capture(
-        is_window=False,
-        platform_name="windows",
-        screen_available=True,
-    )
-    assert not _use_native_window_capture(
-        is_window=True,
-        platform_name="windows",
-        screen_available=False,
+        is_window=window, platform_name="windows", screen_available=screen
     )
 
 
@@ -2841,34 +2609,44 @@ def test_windows_after_close_waits_only_for_native_exit(initial, settled, wait):
     assert build_resource_smoke_summary([start, sample])["passed"] is settled
 
 
-def _linux_dormant_qt_resource_notes(
+def _pool_notes(
+    extra_count=6,
     *,
-    extra_count: int = 6,
-    wait_channel: str = "futex_do_wait",
-    qt_active_threads: int = 0,
-    thread_name: str = "Thread (pooled)",
-) -> list[dict[str, Any]]:
-    start_ids = list(range(10, 17))
-    extra_ids = list(range(21, 21 + extra_count))
-    return [
-        _resource_sample(
-            "start",
-            os_ids=start_ids,
-            platform_name="linux",
-            os_thread_records=[],
-            qt_max_threads=4,
-        ),
-        _resource_sample(
-            "after_close",
-            os_ids=[*start_ids, *extra_ids],
-            platform_name="linux",
-            os_threads=len(start_ids) + len(extra_ids),
+    platform="linux",
+    thread_name: str | None = "Thread (pooled)",
+    wait_channel="futex_do_wait",
+    active=0,
+    live=(),
+    limit=4,
+    baseline_count=7,
+    include_baseline=False,
+):
+    start_ids = range(10, 10 + baseline_count)
+    extra_ids = range(21, 21 + extra_count)
+    shared = {"platform_name": platform, "qt_max_threads": limit}
+
+    def sample(label, ids, records, **metrics):
+        if thread_name is None:
+            records = ()
+        return _resource_sample(
+            label,
+            os_ids=ids,
             os_thread_records=[
-                _native_thread(native_id, thread_name, wait_channel)
-                for native_id in extra_ids
+                _native_thread(i, thread_name, wait_channel) for i in records
             ],
-            qt_active_threads=qt_active_threads,
-            qt_max_threads=4,
+            **shared,
+            **metrics,
+        )
+
+    end_ids = [*start_ids, *extra_ids]
+    return [
+        sample("start", start_ids, start_ids if include_baseline else []),
+        sample(
+            "after_close",
+            end_ids,
+            end_ids if include_baseline else extra_ids,
+            live_ids=[10, *live],
+            qt_active_threads=active,
             max_rss_kb=120,
             current_rss_kb=120,
         ),
@@ -2887,9 +2665,7 @@ def test_resource_smoke_accepts_ci_observed_linux_dormant_qt_pool(
     thread_name, wait_channel
 ) -> None:
     summary = build_resource_smoke_summary(
-        _linux_dormant_qt_resource_notes(
-            thread_name=thread_name, wait_channel=wait_channel
-        )
+        _pool_notes(thread_name=thread_name, wait_channel=wait_channel)
     )
 
     assert summary["passed"] is True
@@ -2901,9 +2677,7 @@ def test_resource_smoke_accepts_ci_observed_linux_dormant_qt_pool(
 def test_resource_smoke_accepts_product_sized_dormant_qt_pool_with_dummy_wrapper() -> (
     None
 ):
-    notes = _linux_dormant_qt_resource_notes(extra_count=9)
-    notes[-1]["live_python_threads"] = 2
-    notes[-1]["live_python_thread_native_ids"] = [10, 29]
+    notes = _pool_notes(9, live=[29])
     notes[-1]["python_thread_records"] = [
         {"native_id": 29, "kind": "_DummyThread", "backed_by_os_thread": True}
     ]
@@ -2971,9 +2745,9 @@ def test_resource_smoke_rejects_unproven_linux_qt_pool_threads(
     thread_name: str,
 ) -> None:
     summary = build_resource_smoke_summary(
-        _linux_dormant_qt_resource_notes(
+        _pool_notes(
             wait_channel=wait_channel,
-            qt_active_threads=qt_active_threads,
+            active=qt_active_threads,
             thread_name=thread_name,
         )
     )
@@ -2984,9 +2758,7 @@ def test_resource_smoke_rejects_unproven_linux_qt_pool_threads(
 
 
 def test_resource_smoke_rejects_linux_dormant_qt_pool_above_cap() -> None:
-    summary = build_resource_smoke_summary(
-        _linux_dormant_qt_resource_notes(extra_count=17)
-    )
+    summary = build_resource_smoke_summary(_pool_notes(extra_count=17))
 
     assert summary["passed"] is False
     assert summary["persistent_runtime_os_thread_ids"] == []
@@ -2995,26 +2767,16 @@ def test_resource_smoke_rejects_linux_dormant_qt_pool_above_cap() -> None:
 
 @pytest.mark.parametrize("blank_records", [False, True], ids=["absent", "blank"])
 def test_resource_smoke_accepts_bounded_anonymous_qt_pool_on_darwin(blank_records):
-    start_ids = [10, 11, 12]
     retained = list(range(21, 29))
-
-    def sample(label, ids):
-        records = (
-            [_native_thread(native_id, "", "") for native_id in ids]
-            if blank_records
-            else []
-        )
-        return _resource_sample(
-            label,
-            os_ids=ids,
-            os_thread_records=records,
-            platform_name="darwin",
-            qt_max_threads=4,
-        )
-
-    summary = build_resource_smoke_summary(
-        [sample("start", start_ids), sample("after_close", start_ids + retained)]
+    notes = _pool_notes(
+        len(retained),
+        platform="darwin",
+        baseline_count=3,
+        thread_name="" if blank_records else None,
+        wait_channel="",
+        include_baseline=True,
     )
+    summary = build_resource_smoke_summary(notes)
     assert summary["passed"] is True
     assert summary["persistent_runtime_os_thread_ids"] == retained
     assert summary["limited_introspection_os_thread_ids"] == retained
@@ -3044,26 +2806,17 @@ def test_resource_smoke_rejects_unproven_anonymous_runtime_threads(
     platform_name, qt_active_threads, extra_live_ids, record_name, extra_count, limit
 ):
     extra_ids = list(range(21, 21 + extra_count))
-    start = _resource_sample(
-        "start",
-        os_ids=[10],
-        platform_name=platform_name,
-        os_thread_records=[],
-        qt_max_threads=limit,
+    notes = _pool_notes(
+        extra_count,
+        platform=platform_name,
+        baseline_count=1,
+        thread_name=record_name,
+        wait_channel="",
+        active=qt_active_threads,
+        live=extra_live_ids,
+        limit=limit,
     )
-    end = _resource_sample(
-        "after_close",
-        live_ids=[10, *extra_live_ids],
-        os_ids=[10, *extra_ids],
-        platform_name=platform_name,
-        os_thread_records=[_native_thread(i, record_name, "") for i in extra_ids],
-        qt_active_threads=qt_active_threads,
-        qt_max_threads=limit,
-        max_rss_kb=120,
-        current_rss_kb=120,
-    )
-    summary = build_resource_smoke_summary([start, end])
-
+    summary = build_resource_smoke_summary(notes)
     assert summary["passed"] is False
     assert summary["limited_introspection_os_thread_ids"] == []
     if extra_live_ids:
@@ -3072,16 +2825,10 @@ def test_resource_smoke_rejects_unproven_anonymous_runtime_threads(
 
 
 def test_resource_smoke_limited_introspection_is_visible_in_markdown() -> None:
-    payload = {"pass_fail_summary": {}}
-    payload["pass_fail_summary"]["resource_smoke"] = {
-        "checked": True,
-        "passed": True,
-        "limited_introspection_os_thread_ids": list(range(21, 30)),
-        "limited_introspection_os_thread_limit": 12,
-        "boundary": "macOS limited native-thread introspection",
-    }
-
-    rendered = render_markdown(payload)
+    notes = _pool_notes(9, platform="darwin", thread_name=None, wait_channel="")
+    smoke = build_resource_smoke_summary(notes)
+    assert smoke["passed"]
+    rendered = render_markdown({"pass_fail_summary": {"resource_smoke": smoke}})
 
     assert (
         "limited-introspection OS threads: `[21, 22, 23, 24, 25, 26, 27, 28, 29]` "
@@ -3139,16 +2886,18 @@ def test_cuda_runtime_does_not_hide_unattributed_or_unbounded_threads(
     assert summary["unexpected_extra_os_thread_ids"] == unexpected_ids
 
 
-def test_walkthrough_resource_finalization_samples_after_qt_cleanup(qapp) -> None:
-    payload: dict[str, Any] = {
-        "shutdown_snapshot": {
-            "application_closed": True,
-            "pre_close_application_idle": True,
-            "pre_close_remaining_workers": 0,
-            "pre_close_remaining_subprocesses": 0,
-            "close_attempt_id": "completed",
-        }
+def _shutdown_snapshot(attempt, workers=0):
+    return {
+        "application_closed": True,
+        "pre_close_application_idle": True,
+        "pre_close_remaining_workers": workers,
+        "pre_close_remaining_subprocesses": 0,
+        "close_attempt_id": attempt,
     }
+
+
+def test_walkthrough_resource_finalization_samples_after_qt_cleanup(qapp) -> None:
+    payload: dict[str, Any] = {"shutdown_snapshot": _shutdown_snapshot("completed")}
     payload["resource_notes"] = [
         _resource_sample("start", python_threads=1),
         _resource_sample(
@@ -3159,27 +2908,35 @@ def test_walkthrough_resource_finalization_samples_after_qt_cleanup(qapp) -> Non
         "after_close", python_threads=1, max_rss_kb=160, current_rss_kb=120
     )
 
+    # Require all three actual cleanup passes before sampling, including queued work.
+    completed = []
+    QTimer.singleShot(0, lambda: completed.append("timer"))
+
+    def sample(label):
+        assert label == "after_close"
+        assert completed == ["timer"]
+        assert (
+            send_posted.call_count
+            == process_events.call_count
+            == collect.call_count
+            == 3
+        )
+        return sampled
+
     with (
-        patch.object(qapp, "sendPostedEvents") as send_posted,
-        patch.object(qapp, "processEvents") as process_events,
-        patch(
-            "scripts.validation.capture_human_like_product_walkthrough.gc.collect"
+        patch.object(
+            qapp, "sendPostedEvents", wraps=qapp.sendPostedEvents
+        ) as send_posted,
+        patch.object(qapp, "processEvents", wraps=qapp.processEvents) as process_events,
+        patch.object(
+            walkthrough_module.gc, "collect", wraps=walkthrough_module.gc.collect
         ) as collect,
-        patch(
-            "scripts.validation.capture_human_like_product_walkthrough.resource_snapshot",
-            return_value=sampled,
-        ),
+        patch.object(walkthrough_module, "resource_snapshot", side_effect=sample),
     ):
         finalized = finalize_walkthrough_after_close(
-            qapp,
-            payload,
-            frame_readiness={},
-            started_at=0.0,
+            qapp, payload, frame_readiness={}, started_at=0.0
         )
 
-    assert send_posted.call_count == 3
-    assert process_events.call_count == 3
-    assert collect.call_count == 3
     after_close = finalized["resource_notes"][-1]
     assert after_close["label"] == "after_close"
     assert after_close["measurement_boundary"] == (
@@ -3205,13 +2962,7 @@ def test_hidden_window_needs_its_terminal_shutdown_before_resource_sampling(
         def complete_shutdown(self):
             delivered.append(True)
             self.shutdown_completed.emit(
-                {
-                    "application_closed": True,
-                    "pre_close_application_idle": True,
-                    "pre_close_remaining_workers": reported_workers,
-                    "pre_close_remaining_subprocesses": 0,
-                    "close_attempt_id": "delayed-close",
-                }
+                _shutdown_snapshot("delayed-close", reported_workers)
             )
 
     window = Window()
@@ -3230,13 +2981,7 @@ def test_terminal_delivered_after_close_deadline_cannot_pass(qapp, monkeypatch):
 
     window = Window()
     window.show()
-    snapshot = {
-        "application_closed": True,
-        "pre_close_application_idle": True,
-        "pre_close_remaining_workers": 0,
-        "pre_close_remaining_subprocesses": 0,
-        "close_attempt_id": "after-deadline",
-    }
+    snapshot = _shutdown_snapshot("after-deadline")
     process_events = qapp.processEvents
 
     def deliver_late_signal():
@@ -3261,21 +3006,9 @@ def test_walkthrough_finalization_preserves_the_root_capture_failure(qapp) -> No
         "pass_fail_summary": {"passed": False, "failed_checks": []},
     }
 
-    with patch(
-        "scripts.validation.capture_human_like_product_walkthrough.resource_snapshot",
-        return_value={
-            "label": "after_close",
-            "python_threads": 1,
-            "qt_active_threads": 0,
-            "max_rss_kb": 100,
-            "current_rss_kb": 100,
-        },
-    ) as sample_after_close:
+    with patch.object(walkthrough_module, "resource_snapshot") as sample_after_close:
         finalized = finalize_walkthrough_after_close(
-            qapp,
-            payload,
-            frame_readiness={},
-            started_at=0.0,
+            qapp, payload, frame_readiness={}, started_at=0.0
         )
 
     sample_after_close.assert_not_called()
@@ -3414,49 +3147,32 @@ def test_chat_geometry_measures_clearance_for_each_visible_conversation(
     check_failure(2)
 
 
-def test_chat_panel_geometry_reports_latest_bubble_clearance(qtbot) -> None:
-    widget = QWidget()
-    qtbot.addWidget(widget)
-    layout = QVBoxLayout(widget)
-    bubble = MessageBubble("Assistant response ready.", is_user=False)
-    layout.addWidget(bubble)
-    composer = QWidget()
-    composer.setObjectName("ControlPanel")
-    layout.addWidget(composer)
-    chat_widget = cast(Any, widget)
-    chat_widget.transcript_view = type(
-        "ScrollAreaStub",
-        (),
-        {"verticalScrollBar": lambda self: None},
-    )()
-    chat_widget.control_panel = composer
-    widget.resize(320, 160)
-    widget.show()
-    bubble.adjust_width(300)
-    qtbot.wait(0)
-
-    geometry = chat_panel_geometry(chat_widget)
+def test_chat_panel_geometry_reports_latest_bubble_clearance(qtbot, ready_chat) -> None:
+    history = ChatController()
+    ready_chat.connect_controller(history)
+    history.add_agent_message("Assistant response ready.")
+    qtbot.wait(30)
+    bubble = ready_chat.findChild(MessageBubble)
+    assert bubble is not None and bubble.isVisible()
+    geometry = chat_panel_geometry(ready_chat)
 
     assert geometry["visible_bubble_count"] == 1
     assert geometry["latest_message_clear_of_composer"] is True
-    assert geometry["panel_height"] == widget.height()
+    assert geometry["panel_height"] == ready_chat.height()
     notes = {
         "assistant_dock": {"visible_message_count": 1, "transcript_message_count": 1},
         "chat_geometry": geometry,
     }
     phases = [{"phase": "assistant_normal_message", "notes": notes}]
     assert build_chat_geometry_review(phases)["passed"]
-    composer.move(composer.x(), bubble.y())
-    notes["chat_geometry"] = chat_panel_geometry(chat_widget)
+    composer = ready_chat.control_panel
+    composer.move(composer.x(), bubble.mapTo(ready_chat, QPoint()).y())
+    notes["chat_geometry"] = chat_panel_geometry(ready_chat)
     assert not build_chat_geometry_review(phases)["passed"]
 
 
-def test_dataset_page_geometry_includes_aggregate_info_table(qtbot) -> None:
-    window = _WindowStub()
-    qtbot.addWidget(window.dataset_panel)
-    qtbot.addWidget(window.dataset_panel.sidebar.info_panel)
-
-    geometry = dataset_page_geometry(cast(Any, window))
+def test_dataset_page_geometry_includes_aggregate_info_table(test_app) -> None:
+    geometry = dataset_page_geometry(test_app)
 
     assert "dataset_table" in geometry
     assert "aggregate_info" in geometry

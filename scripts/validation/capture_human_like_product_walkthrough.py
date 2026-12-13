@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import gc
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -431,6 +432,16 @@ def _relocate_artifact_payload(
     return cast(dict[str, Any], relocated)
 
 
+def _phase_digest(payload: Mapping[str, Any]) -> str:
+    """Bind the original observations once, independently of publication location."""
+    screenshots = payload.get("screenshots") or {}
+    rows = {"phases": payload.get("phases", [])}
+    if screenshots:
+        directory = Path(next(iter(screenshots.values()))).parent
+        rows = _relocate_artifact_payload(rows, directory, Path("<capture>"))
+    return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+
+
 def _build_artifact_run_manifest(
     payload: dict[str, Any],
     *,
@@ -634,6 +645,7 @@ def finalize_walkthrough_after_close(
             else root_failure or "; ".join(pass_fail_summary["failed_checks"])
         ),
         "resource_notes": resource_notes,
+        "phase_sha256": _phase_digest(payload),
         "ui_quality_review": ui_quality_review,
         "pass_fail_summary": pass_fail_summary,
         "elapsed_seconds": round(time.monotonic() - started_at, 3),
@@ -698,7 +710,7 @@ def _run_walkthrough_steps(
         capture.epoch_and_split()
         capture.train_and_evaluate()
         resource_notes.append(resource_snapshot("after_analysis"))
-        chat_payload = run_assistant_walkthrough(
+        run_assistant_walkthrough(
             app,
             window,
             service,
@@ -706,11 +718,9 @@ def _run_walkthrough_steps(
             capture.tool_transcript,
             capture_screenshot=capture.capture_screenshot,
             record_phase=capture.record_phase,
-            current_state=lambda: compact_state(service.get_state()),
         )
         resource_notes.append(resource_snapshot("after_assistant"))
         capture.reset_and_recover()
-        final_state = compact_state(service.get_state())
         resource_notes.append(resource_snapshot("before_close"))
     finally:
         # Closing the main window is asynchronous even after a failed capture.
@@ -740,11 +750,8 @@ def _run_walkthrough_steps(
         "recipe_path": str(capture.recipe_path),
         "phases": capture.phases,
         "screenshots": capture.screenshots,
-        "command_results": capture.command_results,
         "tool_transcript": capture.tool_transcript,
         "user_facing_message_transcript": capture.user_transcript,
-        "chatpanel": chat_payload,
-        "final_state": final_state,
         "resource_notes": resource_notes,
     }
 
@@ -770,7 +777,6 @@ class _Walkthrough:
         self.frame_readiness = frame_readiness
         self.screenshots: dict[str, str] = {}
         self.phases: list[dict[str, Any]] = []
-        self.command_results: list[dict[str, Any]] = []
         self.tool_transcript: list[dict[str, Any]] = []
         self.user_transcript: list[dict[str, str]] = []
 
@@ -780,12 +786,11 @@ class _Walkthrough:
         *,
         expected_publication_generation: int | None = None,
     ) -> tuple[CommandResult, dict[str, Any]]:
-        """Record both artifact projections in execution order."""
+        """Keep one ordered command summary. Each phase records its own visible state."""
         result = self.service.execute(
             command,
             expected_publication_generation=expected_publication_generation,
         )
-        self.command_results.append(sanitize(result.to_dict()))
         summary = command_summary(result)
         self.tool_transcript.append(summary)
         return result, summary
@@ -3147,6 +3152,8 @@ def _validate_artifact_run_manifest(
     run = run_value if isinstance(run_value, Mapping) else {}
     if run.get("schema_version") != 2 or run.get("generator") != GENERATOR:
         return False, "artifact run generator/schema binding is missing"
+    if payload.get("phase_sha256") != _phase_digest(payload):
+        return False, "walkthrough phase observations changed after capture"
     source_ok, source_reason = validate_capture_source_binding(
         run,
         repo_root=ROOT,

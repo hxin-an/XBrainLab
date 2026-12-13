@@ -32,6 +32,9 @@ from scripts.validation.human_like_walkthrough.driver import (
     WalkthroughAssistantController,
 )
 from scripts.validation.human_like_walkthrough.readiness import open_frame
+from scripts.validation.human_like_walkthrough.validation import (
+    window_geometry_failures,
+)
 from XBrainLab.ui.chat.message_bubble import MessageBubble
 
 
@@ -109,56 +112,25 @@ def assistant_signal_path_evidence(
 
 
 def assistant_main_window_handoff_evidence(
-    window: Any,
-    dock: QWidget,
-    panel: Any,
-    *,
-    expected_panel: str,
+    window: Any, dock: QWidget
 ) -> dict[str, Any]:
-    """Record that a typed handoff opened a real main-window workflow panel."""
-    nav_buttons = list(getattr(window, "nav_btns", []))
-    expected_index = next(
-        (
-            index
-            for index, button in enumerate(nav_buttons)
-            if str(button.text()).strip() == expected_panel
-        ),
-        -1,
-    )
-    stack = getattr(window, "stack", None)
-    active_index = int(stack.currentIndex()) if stack is not None else -1
-    active_widget = stack.currentWidget() if stack is not None else None
-    active_panel = (
-        str(nav_buttons[active_index].text()).strip()
-        if 0 <= active_index < len(nav_buttons)
-        else ""
-    )
-    expected_button = (
-        nav_buttons[expected_index] if 0 <= expected_index < len(nav_buttons) else None
-    )
-    evidence = assistant_main_window_evidence(
-        window,
-        dock,
-        panel,
-        state="assistant_existing_ui_handoff",
-    )
-    evidence.update(
-        {
-            "active_panel": active_panel,
-            "active_index": active_index,
-            "evaluation_index": expected_index,
-            "evaluation_nav_checked": bool(
-                expected_button is not None and expected_button.isChecked()
-            ),
-            "active_page_visible": bool(
-                active_widget is not None and active_widget.isVisible()
-            ),
-            "assistant_dock_visible": bool(dock.isVisible()),
-            "expected_panel": expected_panel,
-            "evaluation_plot_readability": evaluation_plot_readability_evidence(window),
-        }
-    )
-    return evidence
+    """Record navigation at resolution. The subsequent capture measures layout."""
+    buttons = window.nav_btns
+    labels = [button.text().strip() for button in buttons]
+    active = window.stack.currentIndex()
+    page = window.stack.currentWidget()
+    expected = labels.index("Evaluation") if "Evaluation" in labels else -1
+    return {
+        "capture_target": "full_main_window",
+        "main_window_visible": window.isVisible(),
+        "active_panel": labels[active] if 0 <= active < len(labels) else "",
+        "active_index": active,
+        "evaluation_index": expected,
+        "evaluation_nav_checked": expected >= 0 and buttons[expected].isChecked(),
+        "active_page_visible": page is not None and page.isVisible(),
+        "assistant_dock_visible": dock.isVisible(),
+        "evaluation_plot_readability": evaluation_plot_readability_evidence(window),
+    }
 
 
 def _widget_rect_in(parent: QWidget, child: QWidget) -> QRect:
@@ -183,6 +155,7 @@ def assistant_main_window_evidence(
     *,
     state: str,
     workflow_status: str | None = None,
+    dock_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Measure whether an assistant state is readable in the complete product window."""
     candidates = {
@@ -203,7 +176,8 @@ def assistant_main_window_evidence(
     ]
     compact = getattr(window, "compact_nav_combo", None)
     compact_nav_widget = compact if isinstance(compact, QComboBox) else None
-    dock_state = assistant_dock_evidence(dock, panel)
+    if dock_state is None:
+        dock_state = assistant_dock_evidence(dock, panel)
     rects = {
         name: _widget_rect_in(window, widget)
         for name, widget in widgets.items()
@@ -270,28 +244,6 @@ def assistant_main_window_evidence(
     dock_is_floating = bool(getattr(dock, "isFloating", lambda: False)())
     title_text = str(dock_state.get("title_text") or "")
     title_text_fits = bool(dock_state.get("title_text_fits"))
-    geometry_passed = bool(
-        window.isVisible()
-        and dock.isVisible()
-        and not dock_is_floating
-        and "dock" not in out_of_window
-        and title_text == "XBrainLab Assistant"
-        and title_text_fits
-        and composer_visible
-        and composer_inside_dock
-        and "composer" not in out_of_window
-        and action_visible
-        and action_inside_dock
-        and "primary_action" not in out_of_window
-        and main_content_visible
-        and main_content_inside_window
-        and bool(visible_nav_buttons or compact_nav_visible)
-        and not nav_outside_window
-        and not nav_text_overflow
-        and compact_nav_inside_window
-        and compact_nav_text_fits
-        and not overlaps
-    )
     evidence = {
         "capture_target": "full_main_window",
         "state": state,
@@ -326,8 +278,8 @@ def assistant_main_window_evidence(
         "compact_navigation_text_fits": compact_nav_text_fits,
         "out_of_window_widgets": out_of_window,
         "overlapping_widgets": overlaps,
-        "geometry_passed": geometry_passed,
     }
+    evidence["geometry_passed"] = not any(window_geometry_failures(state, evidence))
     if workflow_status is not None:
         evidence["workflow_status"] = workflow_status
     return evidence
@@ -1163,7 +1115,11 @@ def _dock_action(
     result.update(
         inside_runtime_actions=actions is not None and parent is actions,
         inside_bounds=not visible
-        or (actions is not None and _widget_inside(actions, action)),
+        or (
+            action is not None
+            and actions is not None
+            and _widget_inside(actions, action)
+        ),
         text_width=required,
         available_width=available,
         fits_width=not visible or required <= available,

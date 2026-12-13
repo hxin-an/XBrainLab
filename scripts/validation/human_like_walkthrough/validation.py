@@ -99,17 +99,8 @@ def _observation(phase: _Row, key: str) -> _Row:
     return _record(_record(phase, "notes"), key)
 
 
-def _phase_review(
-    findings: list[str], count: int, evidence: _Row | None = None
-) -> _Row:
-    review: _Row = {
-        "passed": not findings,
-        "checked_phases": count,
-        "findings": findings,
-    }
-    if evidence is not None:
-        review["evidence"] = evidence
-    return review
+def _phase_review(findings: list[str], count: int) -> _Row:
+    return {"passed": not findings, "checked_phases": count, "findings": findings}
 
 
 def build_assistant_processing_contract_review(phases: _Phases) -> _Row:
@@ -122,7 +113,7 @@ def build_assistant_processing_contract_review(phases: _Phases) -> _Row:
             "assistant processing contract requires exactly one processing phase"
         )
     if not matches:
-        return _phase_review(findings, 0, {})
+        return _phase_review(findings, 0)
     idle_matches = grouped.get("assistant_idle_after_stop", [])
     if len(idle_matches) != 1:
         findings.append(
@@ -178,19 +169,7 @@ def build_assistant_processing_contract_review(phases: _Phases) -> _Row:
     ):
         findings.append("assistant terminal cancellation result is missing")
 
-    return _phase_review(
-        findings,
-        len(matches),
-        {
-            "turn_activity": dict(turn_activity),
-            "stopping_state": dict(stopping),
-            "stop_button": dict(stop_button),
-            "composer_input_enabled": processing.get("composer_input_enabled"),
-            "restored_state": dict(restored),
-            "idle_after_stop": dict(idle_evidence),
-            "cancelled_turn": dict(cancelled_turn),
-        },
-    )
+    return _phase_review(findings, len(matches))
 
 
 def _active_request(
@@ -279,7 +258,7 @@ def build_assistant_runtime_contract_review(phases: _Phases) -> _Row:
     findings.extend(_retrying_runtime(observed.get("recovery", {})))
     findings.extend(_ready_runtime(observed.get("ready", {})))
     findings.extend(_locked_composer("failed", observed.get("failed", {})))
-    return {"passed": not findings, "findings": findings, "evidence": observed}
+    return _phase_review(findings, len(observed))
 
 
 def _runtime_visibility(observed: dict[str, _Row]) -> Iterator[str]:
@@ -484,11 +463,9 @@ def _dock_action_fits(action: dict[str, Any], label: str | None) -> bool:
 def build_assistant_dock_contract_review(phases: _Phases) -> _Row:
     """Require every assistant phase to show a complete, non-overflowing dock."""
     findings: list[str] = []
-    evidence: dict[str, Any] = {"phases": {}}
     rows = _index(phases).ordered
     for phase_name, notes in rows:
         dock = _record(notes, "assistant_dock")
-        evidence["phases"][phase_name] = dock
         findings.extend(_dock_bounds(phase_name, dock))
         transcript_message_count = int(dock.get("transcript_message_count", 0) or 0)
         empty_state_visible = bool(dock.get("empty_state_visible"))
@@ -524,10 +501,7 @@ def build_assistant_dock_contract_review(phases: _Phases) -> _Row:
         findings.extend(_dock_runtime(phase_name, dock, notes))
     if not rows:
         findings.append("assistant dock review found no assistant phases")
-    by_name = evidence["phases"]
-    evidence["standard"] = by_name.get("assistant_empty_state", {})
-    evidence["narrow"] = by_name.get("assistant_narrow_panel", {})
-    return _phase_review(findings, len(rows), evidence)
+    return _phase_review(findings, len(rows))
 
 
 def _dock_bounds(phase_name: str, dock: _Row) -> Iterator[str]:
@@ -591,7 +565,7 @@ def build_assistant_full_window_contract_review(phases: _Phases) -> _Row:
         "assistant_existing_ui_handoff": "ready",
     }
     findings: list[str] = []
-    evidence: dict[str, Any] = {}
+    checked = 0
     grouped = _index(phases).by_name
     for (
         phase_name,
@@ -602,7 +576,7 @@ def build_assistant_full_window_contract_review(phases: _Phases) -> _Row:
             findings.append(f"{phase_name} requires one full-window assistant phase")
             continue
         state = _observation(matches[0], "assistant_main_window")
-        evidence[phase_name] = state
+        checked += 1
         if (
             state.get("capture_target") != "full_main_window"
             or state.get("screenshot_key") != screenshot_key
@@ -618,7 +592,9 @@ def build_assistant_full_window_contract_review(phases: _Phases) -> _Row:
                 f"{phase_name} records the wrong workflow status: "
                 f"{state.get('workflow_status')!r}"
             )
-        findings.extend(_window_geometry(phase_name, state))
+        findings.extend(window_geometry_failures(phase_name, state))
+        if not state.get("geometry_passed"):
+            findings.append(f"{phase_name} full-window geometry did not pass")
         if phase_name == "assistant_narrow_panel":
             plot = _record(state, "evaluation_plot_readability")
             if not plot.get("available") or not plot.get("readable_reachable"):
@@ -633,7 +609,7 @@ def build_assistant_full_window_contract_review(phases: _Phases) -> _Row:
                     f"{phase_name} narrow Evaluation plot is unreadable"
                     + (f": {detail}" if detail else "")
                 )
-    return _phase_review(findings, len(evidence), evidence)
+    return _phase_review(findings, checked)
 
 
 def _inside_dock_and_window(state: _Row, control: str) -> bool:
@@ -643,7 +619,7 @@ def _inside_dock_and_window(state: _Row, control: str) -> bool:
     )
 
 
-def _window_geometry(phase_name: str, state: _Row) -> Iterator[str]:
+def window_geometry_failures(phase_name: str, state: _Row) -> Iterator[str]:
     if (
         not state.get("main_window_visible")
         or int(state.get("window_width", 0) or 0) <= 0
@@ -691,8 +667,6 @@ def _window_geometry(phase_name: str, state: _Row) -> Iterator[str]:
         yield f"{phase_name} has an unreadable compact navigation selector"
     yield from report("out_of_window_widgets", "widgets outside the full window")
     yield from report("overlapping_widgets", "overlapping full-window widgets")
-    if not state.get("geometry_passed"):
-        yield f"{phase_name} full-window geometry did not pass"
 
 
 def build_assistant_error_contract_review(phases: _Phases) -> _Row:
@@ -701,7 +675,7 @@ def build_assistant_error_contract_review(phases: _Phases) -> _Row:
     findings: list[str] = []
     if len(matches) != 1:
         findings.append("assistant error contract requires one sanitized-error phase")
-        return {"passed": False, "findings": findings, "evidence": {}}
+        return _phase_review(findings, 0)
     evidence = _observation(matches[0], "assistant_error")
     if not evidence.get("raw_error_injected"):
         findings.append("assistant sanitized-error phase did not inject a raw error")
@@ -709,7 +683,7 @@ def build_assistant_error_contract_review(phases: _Phases) -> _Row:
         findings.append("assistant sanitized-error phase exposed a raw traceback")
     if not evidence.get("sanitized_message_visible"):
         findings.append("assistant sanitized-error phase lacks an actionable message")
-    return {"passed": not findings, "findings": findings, "evidence": evidence}
+    return _phase_review(findings, 1)
 
 
 def build_assistant_claim_contract_review(phases: _Phases) -> _Row:
@@ -718,7 +692,7 @@ def build_assistant_claim_contract_review(phases: _Phases) -> _Row:
     findings: list[str] = []
     if len(matches) != 1:
         findings.append("assistant claim contract requires one state-result phase")
-        return {"passed": False, "findings": findings, "evidence": {}}
+        return _phase_review(findings, 0)
 
     phase = matches[0]
     evidence = _observation(phase, "assistant_claims")
@@ -764,22 +738,13 @@ def build_assistant_claim_contract_review(phases: _Phases) -> _Row:
         if present and claim not in claims:
             findings.append(f"assistant copy lacks structured claim evidence: {claim}")
 
-    return {
-        "passed": not findings,
-        "findings": findings,
-        "evidence": {
-            "command_result": dict(command),
-            "claims": claims,
-            "supported": supported,
-            "response_text": response_text,
-        },
-    }
+    return _phase_review(findings, 1)
 
 
 def build_assistant_interaction_contract_review(phases: _Phases) -> _Row:
     """Require isolated confirmation and typed main-window handoff evidence."""
     findings: list[str] = []
-    evidence: dict[str, Any] = {}
+    checked = 0
     grouped = _index(phases).by_name
     confirmation = "production_confirmation_card"
     navigation = "correlated_panel_navigation"
@@ -793,7 +758,7 @@ def build_assistant_interaction_contract_review(phases: _Phases) -> _Row:
             findings.append(f"assistant interaction contract requires one {phase_name}")
             continue
         interaction = _observation(matches[0], "assistant_interaction")
-        evidence[phase_name] = interaction
+        checked += 1
         if interaction.get("request_kind") != request_kind:
             findings.append(f"{phase_name} did not use {request_kind} routing")
         if interaction.get("decision") != decision:
@@ -804,7 +769,7 @@ def build_assistant_interaction_contract_review(phases: _Phases) -> _Row:
             findings.extend(_navigation_handoff(phase_name, interaction))
         findings.extend(_terminal_result(phase_name, interaction, execution_count))
 
-    return _phase_review(findings, len(evidence), evidence)
+    return _phase_review(findings, checked)
 
 
 def _confirmation_card(phase_name: str, interaction: _Row) -> Iterator[str]:
@@ -924,7 +889,7 @@ def build_assistant_settings_recovery_review(phases: _Phases) -> _Row:
     findings: list[str] = []
     if len(ready) != 1:
         findings.append("assistant settings recovery requires one ready phase")
-        return {"passed": False, "findings": findings, "evidence": {}}
+        return _phase_review(findings, 0)
     evidence = _observation(ready[0], "assistant_settings_recovery")
     for key, label in (
         ("open_settings_clicked", "Open Assistant Settings click"),
@@ -951,7 +916,7 @@ def build_assistant_settings_recovery_review(phases: _Phases) -> _Row:
         findings.append("assistant recovery did not observe failed -> loading -> ready")
     if not str(evidence.get("settings_screenshot") or ""):
         findings.append("assistant recovery is missing the settings dialog screenshot")
-    return {"passed": not findings, "findings": findings, "evidence": evidence}
+    return _phase_review(findings, 1)
 
 
 def build_assistant_stage_copy_review(phases: _Phases) -> _Row:

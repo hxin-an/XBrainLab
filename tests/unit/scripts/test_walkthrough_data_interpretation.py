@@ -81,40 +81,50 @@ def test_source_projection_preserves_artifact_paths_and_scrubs_nested_fixture_ke
         assert "<walkthrough_recipe_bundle>" in clean["failure_reason"]
 
 
-@pytest.mark.parametrize("only_second_selected", [False, True])
-def test_apply_review_choices_only_changes_visible_matching_controls(
-    qtbot,
-    only_second_selected,
-) -> None:
+_LABEL_PATH = "/tmp/source/events.tsv"
+_RUN_1 = "/tmp/source/sub-01_task-mi_run-1_raw.fif"
+_RUN_2 = "/tmp/source/sub-01_task-mi_run-2_raw.fif"
+
+
+def _review_dialog(
+    qtbot, files, preview, *, label=_LABEL_PATH, decision="blocked", actions=None
+):
     dialog = DataInterpretationPreviewDialog(
         parent=None,
         scan_result={
             "source_path": "/tmp/source",
-            "eeg_files": [
-                "/tmp/source/sub-01_task-mi_run-1_raw.fif",
-                "/tmp/source/sub-01_task-mi_run-2_raw.fif",
-            ],
-            "label_carriers": ["/tmp/source/events.tsv"],
+            "eeg_files": files,
+            "label_carriers": [label],
         },
-        preview={
-            **(
-                {"selected_eeg_files": ["/tmp/source/sub-01_task-mi_run-2_raw.fif"]}
-                if only_second_selected
-                else {}
-            ),
-            "event_roles": {"trial_type": "class label candidate"},
+        preview=preview,
+        validation_decision={
+            "decision": decision,
+            **({"action_items": actions} if actions else {}),
         },
-        validation_decision={"decision": "needs_confirmation"},
     )
     qtbot.addWidget(dialog)
+    return dialog
 
-    role_item = None
-    for index in range(dialog.event_tree.topLevelItemCount()):
-        item = dialog.event_tree.topLevelItem(index)
-        if item is not None and source_event_field_matches(item, "trial_type"):
-            role_item = item
-            break
-    assert role_item is not None
+
+@pytest.mark.parametrize("only_second_selected", [False, True])
+def test_apply_review_choices_only_changes_visible_matching_controls(
+    qtbot, only_second_selected
+):
+    preview: dict[str, object] = {
+        "event_roles": {"trial_type": "class label candidate"}
+    }
+    if only_second_selected:
+        preview["selected_eeg_files"] = [_RUN_2]
+    dialog = _review_dialog(
+        qtbot, [_RUN_1, _RUN_2], preview, decision="needs_confirmation"
+    )
+    tree = dialog.event_tree
+    (role_item,) = (
+        item
+        for index in range(tree.topLevelItemCount())
+        if (item := tree.topLevelItem(index)) is not None
+        and source_event_field_matches(item, "trial_type")
+    )
     assert role_item.text(0) == "Trial type"
     role_selector = dialog.event_tree.itemWidget(role_item, 2)
     assert isinstance(role_selector, QComboBox)
@@ -122,32 +132,28 @@ def test_apply_review_choices_only_changes_visible_matching_controls(
 
     apply_review_choices(dialog)
 
-    visible_selector = dialog._eeg_label_widgets["sub-01_task-mi_run-2_raw.fif"]
+    visible_selector = dialog._eeg_label_widgets[Path(_RUN_2).name]
     assert isinstance(visible_selector, QComboBox)
-    assert visible_selector.currentData() == "/tmp/source/events.tsv"
+    assert visible_selector.currentData() == _LABEL_PATH
     expected_rows = [["sub-01_task-mi_run-2_raw.fif", "events.tsv", "Needs setup"]]
     if not only_second_selected:
         expected_rows.insert(
             0, ["sub-01_task-mi_run-1_raw.fif", "Choose label file", "Needs label"]
         )
     assert pairing_rows(dialog) == expected_rows
-    label_choice = dialog.get_result()["choices"]["label_carrier_choices"][
-        "/tmp/source/events.tsv"
-    ]
+    choices = dialog.get_result()["choices"]
+    label_choice = choices["label_carrier_choices"][_LABEL_PATH]
     if only_second_selected:
         assert "target_file" not in label_choice
     else:
-        assert Path(label_choice["target_file"]).name == "sub-01_task-mi_run-2_raw.fif"
-    assert dialog.get_result()["choices"].get("selected_eeg_files") is None
+        assert Path(label_choice["target_file"]).name == Path(_RUN_2).name
+    assert choices.get("selected_eeg_files") is None
     # Reapplying the fixture preserves the actual selection and submitted choices.
-    choices = dialog.get_result()["choices"]
     apply_review_choices(dialog)
     assert dialog.get_result()["choices"] == choices
     assert pairing_rows(dialog) == expected_rows
     if only_second_selected:
-        assert dialog.preview["selected_eeg_files"] == [
-            "/tmp/source/sub-01_task-mi_run-2_raw.fif"
-        ]
+        assert dialog.preview["selected_eeg_files"] == [_RUN_2]
     assert role_selector.currentData() == "class label candidate"
     assert ["Trial type", "event use", "Class label candidate"] in tree_rows(
         dialog.event_tree
@@ -155,12 +161,10 @@ def test_apply_review_choices_only_changes_visible_matching_controls(
     assert dialog.get_result()["choices"].get("event_roles", {}) == {}
 
 
-_LABEL_PATH = "/tmp/source/events.tsv"
 _CLASS_NAMES = {"left": "Left hand", "right": "Right hand"}
 
 
-def _event_review(qtbot, suggestions, *, count, run, carrier, selected=False):
-    raw_file = f"/tmp/source/sub-01_task-mi_run-{run}_raw.fif"
+def _event_review(qtbot, suggestions, *, count, raw_file, carrier, selected=False):
     decisions = {
         value: {
             "role": "unknown",
@@ -179,21 +183,10 @@ def _event_review(qtbot, suggestions, *, count, run, carrier, selected=False):
         "value_decisions": decisions,
         **carrier,
     }
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": [raw_file],
-            "label_carriers": [_LABEL_PATH],
-        },
-        preview={
-            "label_carrier_preview": [label],
-            **({"selected_eeg_files": [raw_file]} if selected else {}),
-        },
-        validation_decision={"decision": "blocked"},
-    )
-    qtbot.addWidget(dialog)
-    return dialog
+    preview = {"label_carrier_preview": [label]}
+    if selected:
+        preview["selected_eeg_files"] = [raw_file]
+    return _review_dialog(qtbot, [raw_file], preview)
 
 
 def _assert_resolved_classes(choices):
@@ -209,8 +202,8 @@ def _assert_resolved_classes(choices):
 
 
 def test_walkthrough_does_not_substitute_an_unrelated_label_file(qtbot):
-    dialog = _event_review(qtbot, _CLASS_NAMES, count=3, run=2, carrier={})
-    selector = dialog._eeg_label_widgets["sub-01_task-mi_run-2_raw.fif"]
+    dialog = _event_review(qtbot, _CLASS_NAMES, count=3, raw_file=_RUN_2, carrier={})
+    selector = dialog._eeg_label_widgets[Path(_RUN_2).name]
     selector.setItemData(selector.findData(_LABEL_PATH), "/tmp/source/other.tsv")
     with pytest.raises(RuntimeError, match=r"events\.tsv"):
         apply_review_choices(dialog)
@@ -221,7 +214,7 @@ def test_apply_review_choices_completes_observed_label_values(qtbot):
         qtbot,
         _CLASS_NAMES,
         count=3,
-        run=2,
+        raw_file=_RUN_2,
         selected=True,
         carrier={
             "format": "TSV",
@@ -239,7 +232,7 @@ def test_apply_review_choices_checks_walkthrough_event_values(qtbot, other_value
         qtbot,
         {"left": "left", other_value: other_value},
         count=5,
-        run=1,
+        raw_file=_RUN_1,
         carrier={
             "label_candidates": ["trial_type"],
             "anchor_candidates": ["onset"],
@@ -320,18 +313,16 @@ def test_table_state_records_main_panel_fill_gap(qtbot) -> None:
 
 
 def test_replay_records_visible_six_row_import_review(qtbot) -> None:
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_run-01.fif"],
-            "label_carriers": ["/tmp/source/sub-01_task-mi_run-01_events.tsv"],
-        },
+    label = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
+    dialog = _review_dialog(
+        qtbot,
+        ["/tmp/source/sub-01_task-mi_run-01.fif"],
+        label=label,
         preview={
             "label_carrier_preview": [
                 {
-                    "path": "/tmp/source/sub-01_task-mi_run-01_events.tsv",
-                    "name": "sub-01_task-mi_run-01_events.tsv",
+                    "path": label,
+                    "name": Path(label).name,
                     "format": "BIDS events",
                     "label_candidates": ["trial_type"],
                     "anchor_candidates": ["onset"],
@@ -345,20 +336,17 @@ def test_replay_records_visible_six_row_import_review(qtbot) -> None:
             "event_roles": {"trial_type": "class cue"},
             "recipe_trace": ["scan:scan-1", "candidate:candidate-1"],
         },
-        validation_decision={
-            "decision": "needs_confirmation",
-            "action_items": [
-                {
-                    "target_step": "Review and Import",
-                    "issue": "Import assumptions need review",
-                    "impact": "Check the inferred timing before applying.",
-                    "next_action": "Check the timing.",
-                    "severity": "needs_confirmation",
-                }
-            ],
-        },
+        decision="needs_confirmation",
+        actions=[
+            {
+                "target_step": "Review and Import",
+                "issue": "Import assumptions need review",
+                "impact": "Check the inferred timing before applying.",
+                "next_action": "Check the timing.",
+                "severity": "needs_confirmation",
+            }
+        ],
     )
-    qtbot.addWidget(dialog)
     dialog.resize(760, 720)
     dialog.show()
     qtbot.wait(0)

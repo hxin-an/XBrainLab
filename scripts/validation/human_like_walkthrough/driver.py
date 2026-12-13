@@ -6,7 +6,6 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from itertools import count
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -57,8 +56,6 @@ from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimeSnapshot,
 )
 from XBrainLab.llm.agent.turn import (
-    AssistantGenerationEvent,
-    AssistantGenerationEventPhase,
     AssistantTurnCorrelation,
     AssistantTurnRequest,
     AssistantTurnTerminal,
@@ -139,35 +136,24 @@ class WalkthroughAssistantController(QObject):
     """Deterministic controller double using the production Qt signal surface."""
 
     response_presentation_ready = pyqtSignal(object)
-    generation_event = pyqtSignal(object)
-    processing_finished = pyqtSignal()
     turn_finished = pyqtSignal(object)
     status_update = pyqtSignal(str)
-    error_occurred = pyqtSignal(str)
     panel_navigation_requested = pyqtSignal(object)
     workflow_ui_handoff_requested = pyqtSignal(object)
     application_command_completed = pyqtSignal(object)
     application_command_started = pyqtSignal()
     runtime_state_changed = pyqtSignal(object)
-    interaction_resolved = pyqtSignal(object)
     confirmation_requested = pyqtSignal(object)
     activity_changed = pyqtSignal(object)
 
     def __init__(self) -> None:
         super().__init__()
-        self.is_processing = False
         self._active_turn: AssistantTurnCorrelation | None = None
-        self._generation_ids = count(1)
-        self._walkthrough_generation_id: int | None = None
         self._stop_pending = False
         self.events: list[str] = []
-        self.confirmed_execution_count = 0
-        self.last_panel_navigation: AssistantPanelNavigationRequest | None = None
-        self.last_navigation_resolution: (
-            tuple[AssistantPanelNavigationRequest, bool] | None
+        self._pending: (
+            AgentConfirmationRequest | AssistantPanelNavigationRequest | None
         ) = None
-        self.navigation_terminal_count = 0
-        self.pending_confirmation: AgentConfirmationRequest | None = None
         self._active_launch_spec: AssistantRuntimeActivationRequest | None = None
         self._state_response = build_state_backed_assistant_response(None, {})
         self._responses: dict[str, tuple[str, str]] = {
@@ -224,33 +210,6 @@ class WalkthroughAssistantController(QObject):
             AssistantResponsePresentation(text=text, correlation=correlation, kind=kind)
         )
 
-    def _begin_generation(self) -> None:
-        self._walkthrough_generation_id = next(self._generation_ids)
-        self.generation_event.emit(
-            AssistantGenerationEvent(
-                generation_id=self._walkthrough_generation_id,
-                phase=AssistantGenerationEventPhase.STARTED,
-            )
-        )
-
-    def _finish_generation(
-        self,
-        phase: AssistantGenerationEventPhase = AssistantGenerationEventPhase.FINISHED,
-        *,
-        text: str = "",
-    ) -> None:
-        generation_id = self._walkthrough_generation_id
-        if generation_id is None:
-            return
-        self.generation_event.emit(
-            AssistantGenerationEvent(
-                generation_id=generation_id,
-                phase=phase,
-                text=text,
-            )
-        )
-        self._walkthrough_generation_id = None
-
     def initialize(self, spec: AssistantRuntimeActivationRequest) -> None:
         self._active_launch_spec = spec
         self.events.append("initialize")
@@ -285,7 +244,6 @@ class WalkthroughAssistantController(QObject):
 
     def publish_runtime_failure(self) -> None:
         self.publish_runtime("failed", "Model Load Error: deterministic failure")
-        self.error_occurred.emit("Model Load Error: deterministic failure")
         self.events.append("error:runtime_failed")
 
     def configure_state_response(
@@ -304,7 +262,7 @@ class WalkthroughAssistantController(QObject):
         """Accept the same correlated turn contract as the product controller."""
         if not isinstance(payload, AssistantTurnRequest):
             raise TypeError("Walkthrough turns require AssistantTurnRequest.")
-        if self._active_turn is not None or self.is_processing:
+        if self._active_turn is not None:
             self.turn_finished.emit(
                 AssistantTurnTerminal(
                     correlation=payload.correlation,
@@ -313,24 +271,15 @@ class WalkthroughAssistantController(QObject):
             )
             return
         self._active_turn = payload.correlation
-        self._handle_admitted_user_input(payload.text)
-
-    def _handle_admitted_user_input(self, text: str) -> None:
-        """Process text only after the product-shaped admission contract succeeds."""
-        if self._active_turn is None:
-            raise RuntimeError("Walkthrough request has no admitted turn correlation.")
-        request = str(text).strip()
+        request = payload.text.strip()
         self.events.append(f"request:{request}")
-        self.is_processing = True
         self._publish_activity(AssistantTurnActivityPhase.PREPARING)
-        self._begin_generation()
 
         if request == ASSISTANT_PROCESSING_REQUEST:
             self.status_update.emit("Checking data")
             self.events.append("processing:pending")
             return
         if request == ASSISTANT_ERROR_REQUEST:
-            self.error_occurred.emit(ASSISTANT_RAW_TRACEBACK)
             self.status_update.emit("Error")
             self._publish_activity(AssistantTurnActivityPhase.NEEDS_ATTENTION)
             self._respond(
@@ -338,10 +287,6 @@ class WalkthroughAssistantController(QObject):
                 AssistantResponseKind.ERROR,
             )
             self.events.append("error:traceback")
-            self._finish_generation(
-                AssistantGenerationEventPhase.ERROR,
-                text=ASSISTANT_RAW_TRACEBACK,
-            )
             self._finish()
             return
         if request in {
@@ -357,7 +302,7 @@ class WalkthroughAssistantController(QObject):
                 destructive=True,
                 publication_generation=1,
             )
-            self.pending_confirmation = confirmation
+            self._pending = confirmation
             self._publish_activity(
                 AssistantTurnActivityPhase.WAITING_FOR_DECISION,
                 command_name=confirmation.command_name,
@@ -366,7 +311,6 @@ class WalkthroughAssistantController(QObject):
             )
             self.confirmation_requested.emit(confirmation)
             self.events.append("interaction:confirmation_requested")
-            self._finish_generation()
             return
         if request == ASSISTANT_EXISTING_UI_REQUEST:
             self.status_update.emit("Opening Evaluation")
@@ -374,12 +318,11 @@ class WalkthroughAssistantController(QObject):
                 AssistantPanelTarget.EVALUATION,
                 correlation=self._active_turn,
             )
-            self.last_panel_navigation = navigation
+            self._pending = navigation
             self._publish_activity(
                 AssistantTurnActivityPhase.RUNNING_COMMAND,
                 command_name="switch_panel",
             )
-            self._finish_generation()
             self.events.append("navigation:typed_emitted:evaluation")
             self.panel_navigation_requested.emit(navigation)
             return
@@ -409,7 +352,7 @@ class WalkthroughAssistantController(QObject):
         self._finish()
 
     def stop_generation(self) -> None:
-        if not self.is_processing or self._stop_pending:
+        if self._active_turn is None or self._stop_pending:
             return
         self._stop_pending = True
         self.status_update.emit("Stopping...")
@@ -418,22 +361,19 @@ class WalkthroughAssistantController(QObject):
 
     def complete_stop(self) -> None:
         """Complete a previously accepted Stop after UI evidence is captured."""
-        if not self._stop_pending or not self.is_processing:
+        if not self._stop_pending or self._active_turn is None:
             raise RuntimeError("Walkthrough Stop was not pending completion.")
         self._respond(ASSISTANT_STOPPED_MESSAGE, AssistantResponseKind.CANCELLED)
         self.events.append("response:cancelled")
-        self._finish_generation(AssistantGenerationEventPhase.CANCELLED)
         self._finish()
 
     def _finish(self, outcome: str = "completed") -> None:
-        self._finish_generation()
         correlation = self._active_turn
-        self.is_processing = False
         self.status_update.emit("Ready")
         self._publish_activity(AssistantTurnActivityPhase.IDLE)
         self._active_turn = None
+        self._pending = None
         self._stop_pending = False
-        self.processing_finished.emit()
         if correlation is not None:
             self.turn_finished.emit(
                 AssistantTurnTerminal(correlation=correlation, outcome=outcome)
@@ -451,11 +391,13 @@ class WalkthroughAssistantController(QObject):
         if not isinstance(payload, AgentConfirmationResolution):
             self.events.append("confirmation:rejected:untyped")
             return
-        request = self.pending_confirmation
-        if request is None or not payload.matches(request):
+        request = self._pending
+        if not isinstance(request, AgentConfirmationRequest) or not payload.matches(
+            request
+        ):
             self.events.append("confirmation:rejected:stale")
             return
-        self.pending_confirmation = None
+        self._pending = None
         command_name = request.command_name
         self.events.append(f"confirmation:{payload.status.value}")
         if payload.approved:
@@ -464,19 +406,14 @@ class WalkthroughAssistantController(QObject):
                 command_name=command_name,
                 request_id=request.request_id,
             )
-            self.confirmed_execution_count += 1
-        outcome = AgentInteractionOutcome(
-            status=AgentInteractionStatus.CONFIRMED
-            if payload.approved
-            else AgentInteractionStatus.CANCELLED,
-            command_name=command_name,
-            request_id=request.request_id,
-        )
-        self.interaction_resolved.emit(outcome)
-        if payload.approved:
             self._respond(ASSISTANT_CONFIRMED_TERMINAL_MESSAGE)
             self.events.append("response:confirmed:completed")
         else:
+            outcome = AgentInteractionOutcome(
+                status=AgentInteractionStatus.CANCELLED,
+                command_name=command_name,
+                request_id=request.request_id,
+            )
             self._respond(
                 interaction_outcome_message(outcome), interaction_outcome_kind(outcome)
             )
@@ -492,14 +429,12 @@ class WalkthroughAssistantController(QObject):
         """Finish only the current navigation after the desktop callback."""
         if (
             not isinstance(payload, AssistantPanelNavigationRequest)
-            or payload != self.last_panel_navigation
+            or payload != self._pending
             or payload.correlation is None
             or payload.correlation != self._active_turn
         ):
             self.events.append("navigation:resolution_rejected:stale")
             return
-        self.last_navigation_resolution = (payload, success)
-        self.navigation_terminal_count += 1
         if success:
             self._respond("Opened Evaluation panel.", AssistantResponseKind.TOOL_RESULT)
         else:
@@ -541,7 +476,7 @@ def install_walkthrough_assistant(manager: Any) -> WalkthroughAssistantControlle
     # presentation driver. Do not publish a scripted phase ahead of that command.
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
-        QTest.qWait(5)
+        cast(Any, QTest.qWait)(5)
         if (
             "initialize" in controller.events
             and manager.assistant_runtime.current.phase is AssistantRuntimePhase.LOADING
@@ -593,7 +528,7 @@ def drive_assistant_request(
     click_assistant_control(cast(QWidget, panel.send_btn))
     deadline = time.monotonic() + 1.0
     while time.monotonic() < deadline:
-        QTest.qWait(5)
+        cast(Any, QTest.qWait)(5)
         controller = manager.agent_controller
         if (
             controller is not None

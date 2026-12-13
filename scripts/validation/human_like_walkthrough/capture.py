@@ -15,7 +15,7 @@ from typing import Any, cast
 from unittest.mock import patch
 
 from PyQt6.QtCore import QSize, Qt, QTimer
-from PyQt6.QtTest import QTest
+from PyQt6.QtTest import QSignalSpy
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from scripts.validation.human_like_walkthrough.contract import (
@@ -52,12 +52,12 @@ from scripts.validation.human_like_walkthrough.evidence import (
     assistant_runtime_evidence,
     assistant_signal_path_evidence,
     chat_panel_geometry,
-    collect_visible_messages,
     evaluation_plot_readability_evidence,
 )
 from scripts.validation.ui_navigation import set_window_geometry
 from XBrainLab.backend.application import NewSessionCommand, QueryStateCommand
 from XBrainLab.backend.application.results import CommandResult
+from XBrainLab.llm.agent.response_presentation import AssistantPanelNavigationRequest
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.model_catalog import model_snapshot_path
 from XBrainLab.ui.chat.action_card import AssistantConfirmationCard
@@ -231,8 +231,7 @@ def run_assistant_walkthrough(
     *,
     capture_screenshot: CaptureScreenshot,
     record_phase: RecordPhase,
-    current_state: Callable[[], dict[str, Any]],
-) -> dict[str, Any]:
+) -> None:
     """Drive loading, feedback, error, and dock-layout product states."""
     with isolated_assistant_settings() as settings_isolation:
         if window.agent_manager is None:
@@ -267,29 +266,16 @@ def run_assistant_walkthrough(
             capture_screenshot,
         )
     _capture_request_states(
-        app, manager, controller, service, tool_transcript, current_state, capture_phase
+        app, manager, controller, service, tool_transcript, capture_phase
     )
     _capture_confirmation_interactions(
         app, manager, controller, capture_phase, capture_screenshot
     )
     _capture_narrow_layout(app, window, controller, capture_phase)
 
-    visible_messages = [message.__dict__ for message in collect_visible_messages(panel)]
-    result = {
-        "open_close_states": open_close_states,
-        "visible_messages": visible_messages,
-        "send_button_text": panel.send_btn.text(),
-        "send_button_enabled": panel.send_btn.isEnabled(),
-        "input_enabled": panel.input_field.isEnabled(),
-        "processing": manager.chat_controller.is_processing,
-        "assistant_driver": "agent_manager_qt_signals",
-        "controller_events": list(controller.events),
-        "assistant_settings_recovery": dict(settings_isolation.evidence),
-    }
     append_chat_transcript(user_transcript, manager.chat_controller.messages)
     manager.start_new_conversation()
     app.processEvents()
-    return result
 
 
 def _exercise_open_close(
@@ -469,7 +455,8 @@ def _drive_settings_recovery(
         _runtime_sequence_since_failure(controller) == ["failed"]
         and time.monotonic() < deadline
     ):
-        QTest.qWait(5)
+        app.processEvents()
+        time.sleep(0.005)
     evidence["runtime_sequence"] = _runtime_sequence_since_failure(controller)
     if evidence["runtime_sequence"] != ["failed", "loading"]:
         raise RuntimeError("Settings save did not trigger assistant loading.")
@@ -496,7 +483,6 @@ def _capture_request_states(
     controller: WalkthroughAssistantController,
     service: Any,
     tool_transcript: list[dict[str, Any]],
-    current_state: Callable[[], dict[str, Any]],
     capture_phase: CapturePhase,
 ) -> None:
     panel = manager.chat_panel
@@ -526,7 +512,8 @@ def _capture_request_states(
     click_assistant_control(cast(QWidget, panel.send_btn))
     deadline = time.monotonic() + 2.0
     while "processing:stop" not in controller.events and time.monotonic() < deadline:
-        QTest.qWait(5)
+        app.processEvents()
+        time.sleep(0.005)
     app.processEvents()
     processing_phase["notes"]["stopping_state"] = assistant_processing_evidence(
         panel,
@@ -576,7 +563,7 @@ def _capture_request_states(
     tool_transcript.append(state_summary)
     state_response = controller.configure_state_response(
         query_state,
-        current_state(),
+        query_state.state.to_dict(),
     )
     drive_assistant_request(manager, ASSISTANT_SUCCESS_REQUEST)
     app.processEvents()
@@ -639,23 +626,26 @@ def _capture_confirmation_interactions(
     dock = manager.chat_dock
     panel = manager.chat_panel
 
-    def reset_scenario(name: str) -> int:
+    def reset_scenario(name: str) -> tuple[int, QSignalSpy]:
         manager.start_new_conversation()
         app.processEvents()
-        start_count = len(manager.chat_controller.messages)
-        if start_count != 0:
+        start = len(manager.chat_controller.messages)
+        if start:
             raise RuntimeError(f"Assistant {name} scenario did not start empty.")
         controller.events.append(f"scenario:{name}:started")
-        return start_count
+        return start, QSignalSpy(controller.activity_changed)
 
-    def terminal_evidence(start: int, executions: int) -> dict[str, Any]:
+    def terminal_evidence(start: int, activity: QSignalSpy) -> dict[str, Any]:
         messages = manager.chat_controller.messages
         terminal = _assistant_replies(messages, start)
         normalized = [" ".join(item.split()).lower() for item in terminal]
         return {
             "terminal_messages": terminal,
-            "confirmed_execution_count": controller.confirmed_execution_count
-            - executions,
+            "confirmed_execution_count": sum(
+                event.phase == "running_command"
+                and event.command_name == "reset_preprocessing"
+                for (event,) in activity
+            ),
             "duplicate_terminal_message": len(normalized) != len(set(normalized)),
             "scenario_start_message_count": start,
             "scenario_message_count": len(messages),
@@ -666,8 +656,8 @@ def _capture_confirmation_interactions(
         ("cancelled", ASSISTANT_CANCEL_CONFIRMATION_REQUEST),
         ("confirmed", ASSISTANT_CONFIRM_CONFIRMATION_REQUEST),
     ):
-        start = reset_scenario(decision)
-        execution_before = controller.confirmed_execution_count
+        start, activity = reset_scenario(decision)
+        confirmations = QSignalSpy(controller.confirmation_requested)
         approved = decision == "confirmed"
         panel.input_field.setText(prompt)
         click_assistant_control(cast(QWidget, panel.send_btn))
@@ -685,15 +675,14 @@ def _capture_confirmation_interactions(
         if not card.isVisibleTo(dock) or not card.request_id:
             raise RuntimeError("Expected one inline confirmation card.")
 
-        controller_request = controller.pending_confirmation
-        request_correlated = bool(
-            controller_request and controller_request.request_id == card.request_id
-        )
+        if len(confirmations) != 1:
+            raise RuntimeError("Expected one confirmation request.")
+        request = confirmations[0][0]
         card_state = {
             "card_opened": True,
             "card_title": card.title_label.text(),
             "card_request_id": card.request_id,
-            "request_correlated": request_correlated,
+            "request_correlated": request.request_id == card.request_id,
             "primary_action": card.primary_button.text(),
             "secondary_action": card.secondary_button.text(),
             "waiting_surface": assistant_processing_evidence(
@@ -713,47 +702,43 @@ def _capture_confirmation_interactions(
             )
         interaction = {
             **card_state,
-            **terminal_evidence(start, execution_before),
+            **terminal_evidence(start, activity),
             "request_kind": "production_confirmation_card",
-            "command_name": controller_request.command_name
-            if controller_request
-            else "",
+            "command_name": request.command_name,
             "execution_evidence": "scripted_presentation_only",
             "decision": decision,
-            "destructive": bool(controller_request and controller_request.destructive),
+            "destructive": request.destructive,
         }
         capture_phase(
             f"assistant_confirmation_{decision}", {"assistant_interaction": interaction}
         )
 
-    start = reset_scenario("handoff")
-    execution_before = controller.confirmed_execution_count
-    navigation_terminals_before = controller.navigation_terminal_count
-    drive_assistant_request(manager, ASSISTANT_EXISTING_UI_REQUEST)
-    app.processEvents()
-    handoff = terminal_evidence(start, execution_before)
-    handoff.update(
-        _navigation_evidence(manager, controller, navigation_terminals_before)
-    )
+    start, activity = reset_scenario("handoff")
+    handoff = _navigation_evidence(manager, controller)
     capture_phase(
         "assistant_existing_ui_handoff",
-        {"assistant_interaction": handoff},
+        {"assistant_interaction": {**terminal_evidence(start, activity), **handoff}},
     )
 
 
 def _navigation_evidence(
-    manager: Any,
-    controller: WalkthroughAssistantController,
-    navigation_terminals_before: int,
+    manager: Any, controller: WalkthroughAssistantController
 ) -> dict[str, Any]:
-    request = controller.last_panel_navigation
-    resolution = controller.last_navigation_resolution
+    runtime = manager.assistant_runtime
+    requests = QSignalSpy(controller.panel_navigation_requested)
+    resolutions = QSignalSpy(runtime.dispatcher.panel_navigation_resolved_requested)
+    terminals = QSignalSpy(runtime.turn_finished)
+    drive_assistant_request(manager, ASSISTANT_EXISTING_UI_REQUEST)
+    QApplication.processEvents()
+    if len(requests) != 1 or len(resolutions) != 1 or len(terminals) != 1:
+        raise RuntimeError("Expected one Evaluation request, resolution and terminal.")
+    request = requests[0][0]
+    resolved, success = resolutions[0]
+    terminal = terminals[0][0]
     main_window = manager.main_window
     main_window_handoff = assistant_main_window_handoff_evidence(
         main_window,
         manager.chat_dock,
-        manager.chat_panel,
-        expected_panel="Evaluation",
     )
     if (
         main_window_handoff["active_panel"] != "Evaluation"
@@ -762,32 +747,23 @@ def _navigation_evidence(
         or not main_window_handoff["evaluation_nav_checked"]
     ):
         raise RuntimeError("Typed assistant handoff did not activate Evaluation.")
-    correlation = request.correlation if request is not None else None
-    resolved_request = resolution[0] if resolution is not None else None
-    resolved_correlation = (
-        resolved_request.correlation if resolved_request is not None else None
-    )
+    if request.correlation is None or resolved.correlation is None:
+        raise RuntimeError("Evaluation navigation is missing turn correlation.")
     return {
         "request_kind": "correlated_panel_navigation",
         "decision": "ready_in_main_window",
-        "target": request.target.value if request is not None else "",
-        "correlation": asdict(correlation) if correlation is not None else {},
-        "resolution_target": (
-            resolved_request.target.value if resolved_request is not None else ""
+        "target": request.target.value,
+        "correlation": asdict(request.correlation),
+        "resolution_target": resolved.target.value,
+        "resolution_correlation": asdict(resolved.correlation),
+        "navigation_success": success and terminal.outcome == "completed",
+        "request_resolution_correlated": (
+            resolved == request and terminal.correlation == request.correlation
         ),
-        "resolution_correlation": asdict(resolved_correlation)
-        if resolved_correlation is not None
-        else {},
-        "navigation_success": resolution[1] if resolution is not None else False,
-        "request_resolution_correlated": bool(
-            request is not None
-            and resolved_request == request
-            and correlation is not None
+        "terminal_count": len(terminals),
+        "typed_navigation_emitted": isinstance(
+            request, AssistantPanelNavigationRequest
         ),
-        "terminal_count": controller.navigation_terminal_count
-        - navigation_terminals_before,
-        "typed_navigation_emitted": "navigation:typed_emitted:evaluation"
-        in controller.events,
         "main_window_handoff": main_window_handoff,
     }
 
@@ -813,24 +789,24 @@ def _capture_phase(
     target = main_window if full_window_key == screenshot_key else dock
     screenshot = capture_screenshot(target, screenshot_key)
     phase_notes = dict(notes() if callable(notes) else notes)
+    if full_window_key is not None and target is not main_window:
+        screenshot = capture_screenshot(main_window, full_window_key)
+    # Each grab pumps Qt events. Read layout only once the last frame has settled.
+    dock_state = assistant_dock_evidence(dock, panel)
     if full_window_key is not None:
-        full_window_screenshot = (
-            screenshot
-            if target is main_window
-            else capture_screenshot(main_window, full_window_key)
-        )
         workflow_status = _observed_full_window_status(phase_name, phase_notes)
         main_window_state = assistant_main_window_evidence(
             main_window,
             dock,
             panel,
             state=phase_name,
+            dock_state=dock_state,
             workflow_status=workflow_status,
         )
         main_window_state.update(
             {
                 "screenshot_key": full_window_key,
-                "screenshot": full_window_screenshot,
+                "screenshot": screenshot,
             }
         )
         if phase_name == "assistant_narrow_panel":
@@ -841,7 +817,7 @@ def _capture_phase(
     phase_notes.setdefault("evidence_scope", "agent_manager_qt_signal_product_evidence")
     phase_notes["assistant_signal_path"] = assistant_signal_path_evidence(controller)
     phase_notes["assistant_notice"] = assistant_notice_evidence(panel)
-    phase_notes["assistant_dock"] = assistant_dock_evidence(dock, panel)
+    phase_notes["assistant_dock"] = dock_state
     if geometry := chat_panel_geometry(panel):
         phase_notes["chat_geometry"] = geometry
     return record_phase(phase_name, dock, phase_notes)

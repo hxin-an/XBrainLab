@@ -48,8 +48,22 @@ def test_published_walkthrough_requires_clean_shutdown_evidence(captured_run, fi
     assert not ok and "terminal shutdown" in reason
 
 
+def test_capture_rejects_edited_observations_even_when_the_verdict_is_unchanged(
+    captured_run,
+):
+    run = deepcopy(captured_run)
+    assert "command_results" not in run and run["tool_transcript"]
+    phase = next(
+        row for row in run["phases"] if row["phase"] == "assistant_runtime_ready"
+    )
+    phase["notes"]["assistant_dock"]["dock_height"] += 1
+    ok, reason = validate_walkthrough_payload(run)
+    assert not ok and "observations changed" in reason
+
+
+@pytest.mark.parametrize("edited", [False, True])
 def test_verified_capture_atomically_replaces_previous_directory(
-    captured_run, tmp_path
+    captured_run, tmp_path, edited
 ):
     staging = tmp_path / "staging"
     latest = tmp_path / "latest"
@@ -58,6 +72,11 @@ def test_verified_capture_atomically_replaces_previous_directory(
     shutil.copytree(DEFAULT_OUTPUT_DIR, staging)
     recorded_directory = Path(next(iter(captured_run["screenshots"].values()))).parent
     record = _relocate_artifact_payload(captured_run, recorded_directory, staging)
+    if edited:
+        phase = next(
+            row for row in record["phases"] if row["phase"] == "assistant_runtime_ready"
+        )
+        phase["notes"]["assistant_dock"]["dock_height"] += 1
     run = captured_run["artifact_run"]
     published = publish_artifact_run(
         staging_dir=staging,
@@ -70,6 +89,12 @@ def test_verified_capture_atomically_replaces_previous_directory(
             run["capture_session"]["started_at_utc"]
         ),
     )
+    if edited:
+        assert (
+            published != latest and "observations changed" in record["failure_reason"]
+        )
+        assert (latest / "obsolete.png").read_bytes() == b"previous run"
+        return
     assert published == latest, record.get("failure_reason")
     assert not (latest / "obsolete.png").exists()
     (previous,) = tmp_path.glob(".latest-backup-*/previous/obsolete.png")
