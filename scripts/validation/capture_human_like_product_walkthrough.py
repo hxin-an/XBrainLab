@@ -396,7 +396,9 @@ def publish_artifact_run(
         destination_io.parent.mkdir(parents=True, exist_ok=True)
         published = _relocate_artifact_payload(candidate, publication_dir, destination)
         write_artifacts(publication_dir, published)
-        replace_capture_directory(publication_dir, destination_io)
+        replace_capture_directory(
+            publication_dir, destination_io, manifest=JSON_ARTIFACT, variable_files=True
+        )
     payload.clear()
     payload.update(published)
     shutil.rmtree(publication_io_path(staging_dir), ignore_errors=True)

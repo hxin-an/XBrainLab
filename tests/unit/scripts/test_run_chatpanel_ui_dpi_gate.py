@@ -142,9 +142,11 @@ def _source_identity() -> dict:
 def test_interrupted_publication_restores_the_last_capture(tmp_path, monkeypatch):
     destination = tmp_path / "current"
     destination.mkdir()
-    (destination / "evidence").write_bytes(b"last good")
+    previous = b'{"generator":"test","result":"last good"}'
+    (destination / "evidence").write_bytes(previous)
     staged = tmp_path / "staging"
     staged.mkdir()
+    (staged / "evidence").write_bytes(b'{"generator":"test","result":"fresh"}')
     rename = Path.replace
 
     def interrupt_install(path, target):
@@ -154,9 +156,25 @@ def test_interrupted_publication_restores_the_last_capture(tmp_path, monkeypatch
 
     monkeypatch.setattr(Path, "replace", interrupt_install)
     with pytest.raises(KeyboardInterrupt):
-        artifact_integrity.replace_capture_directory(staged, destination)
-    assert (destination / "evidence").read_bytes() == b"last good"
+        artifact_integrity.replace_capture_directory(
+            staged, destination, manifest="evidence"
+        )
+    assert (destination / "evidence").read_bytes() == previous
     assert set(tmp_path.iterdir()) == {staged, destination}
+
+
+def test_unknown_destination_is_not_a_capture_even_if_filenames_overlap(tmp_path):
+    output = tmp_path / "user"
+    staged = tmp_path / "new"
+    for directory in (output, staged):
+        directory.mkdir()
+        (directory / "README.md").write_text(directory.name)
+    (staged / "dpi-gate.json").write_text("{}")
+    with pytest.raises(ValueError, match="manifest"):
+        artifact_integrity.replace_capture_directory(
+            staged, output, manifest="dpi-gate.json"
+        )
+    assert (output / "README.md").read_text() == "user"
 
 
 def test_default_dpi_evidence_uses_dev_artifact_namespace() -> None:

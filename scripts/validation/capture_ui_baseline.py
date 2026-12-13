@@ -43,8 +43,8 @@ from PyQt6.QtWidgets import QApplication
 from scripts.validation.app_polish_capture_contract import FILTERING_SURFACES
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
-    inspect_screenshot_artifact,
     is_nearly_black,
+    screenshot_manifest,
     validate_source_identity,
     write_capture_manifest,
 )
@@ -178,49 +178,39 @@ def _is_default_environment(value: object) -> bool:
     )
 
 
-def _frame_comparisons(
-    output_dir: Path, reference_dir: Path
-) -> dict[str, dict[str, float | str]]:
-    comparisons: dict[str, dict[str, float | str]] = {}
-    for filename in EXPECTED_UI_ARTIFACTS:
-        status, metrics = compare_ui_images(
-            reference_dir / filename,
-            output_dir / filename,
-        )
-        comparisons[filename] = {"status": status, **metrics}
-    return comparisons
-
-
-def validate_ui_artifacts(
+def compare_ui_artifacts(
     artifacts_dir: Path,
     *,
-    reference_dir: Path = REFERENCE_UI_DIR,
-    expected_comparisons: Mapping[str, object] | None = None,
-) -> tuple[str, str]:
-    """Fail closed on missing, unusable, or visually drifted baseline frames."""
+    reference_dir: Path,
+) -> tuple[dict[str, dict[str, float | str]] | None, str]:
+    """Return measured comparisons only for a complete, passing frame set."""
     if reason := _capture_path_error(artifacts_dir, reference_dir):
-        return "fail", reason
+        return None, reason
     missing = [
         name for name in EXPECTED_UI_ARTIFACTS if not (artifacts_dir / name).is_file()
     ]
     if missing:
-        return "fail", f"Missing UI artifacts: {', '.join(missing)}"
+        return None, f"Missing UI artifacts: {', '.join(missing)}"
     unusable = [
         name for name in EXPECTED_UI_ARTIFACTS if is_nearly_black(artifacts_dir / name)
     ]
     if unusable:
-        return "fail", f"Nearly black UI artifacts: {', '.join(unusable)}"
+        return None, f"Nearly black UI artifacts: {', '.join(unusable)}"
     missing_references = [
         name for name in EXPECTED_UI_ARTIFACTS if not (reference_dir / name).is_file()
     ]
     if missing_references:
-        return "fail", f"Missing UI references: {', '.join(missing_references)}"
+        return None, f"Missing UI references: {', '.join(missing_references)}"
 
     mismatches: list[str] = []
     matched_metrics: list[tuple[float, float]] = []
-    comparisons = _frame_comparisons(artifacts_dir, reference_dir)
-    for filename, metrics in comparisons.items():
-        if metrics["status"] != "pass":
+    comparisons = {}
+    for filename in EXPECTED_UI_ARTIFACTS:
+        status, metrics = compare_ui_images(
+            reference_dir / filename, artifacts_dir / filename
+        )
+        comparisons[filename] = {"status": status, **metrics}
+        if status != "pass":
             if metrics.get("reason") == "size mismatch":
                 mismatches.append(
                     f"{filename} (size {metrics['candidate_size']} vs ref "
@@ -236,25 +226,14 @@ def validate_ui_artifacts(
             (float(metrics["mean_diff"]), float(metrics["changed_ratio"]))
         )
     if mismatches:
-        return "fail", f"UI baseline drift: {', '.join(mismatches[:3])}"
-    if expected_comparisons is not None and comparisons != expected_comparisons:
-        return "fail", "UI baseline comparison measurements disagree with the images."
+        return None, f"UI baseline drift: {', '.join(mismatches[:3])}"
     max_mean = max((mean for mean, _ratio in matched_metrics), default=0.0)
     max_changed = max((ratio for _mean, ratio in matched_metrics), default=0.0)
     return (
-        "pass",
+        comparisons,
         f"{len(EXPECTED_UI_ARTIFACTS)} UI artifacts match approved references "
         f"(max mean diff {max_mean:.3f}, max changed {max_changed:.2%}).",
     )
-
-
-def _artifact_manifest(root: Path) -> dict[str, dict[str, object]]:
-    records: dict[str, dict[str, object]] = {}
-    for filename in EXPECTED_UI_ARTIFACTS:
-        record = inspect_screenshot_artifact(root / filename)
-        record["path"] = filename
-        records[filename] = record
-    return records
 
 
 def build_ui_baseline_evidence(
@@ -266,9 +245,9 @@ def build_ui_baseline_evidence(
     qt_style: str,
     device_pixel_ratio: float,
     shutdown: Mapping[str, object],
+    comparisons: Mapping[str, Mapping[str, float | str]],
 ) -> dict[str, object]:
     """Build exact-source evidence only after candidate/reference comparison passes."""
-    comparisons = _frame_comparisons(output_dir, reference_dir)
     return {
         "schema_version": SCHEMA_VERSION,
         "artifact_type": ARTIFACT_TYPE,
@@ -283,10 +262,11 @@ def build_ui_baseline_evidence(
         },
         "shutdown": dict(shutdown),
         "expected_artifacts": list(EXPECTED_UI_ARTIFACTS),
-        "screenshots": _artifact_manifest(output_dir),
-        "references": _artifact_manifest(reference_dir),
+        "screenshots": screenshot_manifest(output_dir, EXPECTED_UI_ARTIFACTS),
+        "references": screenshot_manifest(reference_dir, EXPECTED_UI_ARTIFACTS),
         "comparisons": comparisons,
-        "passed": all(item.get("status") == "pass" for item in comparisons.values())
+        "passed": set(comparisons) == set(EXPECTED_UI_ARTIFACTS)
+        and all(item.get("status") == "pass" for item in comparisons.values())
         and shutdown_evidence_is_clean(shutdown),
         "claim_boundary": CLAIM_BOUNDARY,
     }
@@ -333,19 +313,18 @@ def validate_ui_baseline_evidence(
             EXPECTED_UI_ARTIFACTS
         ):
             return False, f"UI baseline {key} inventory is incomplete."
-        for filename, observed in _artifact_manifest(root).items():
+        for filename, observed in screenshot_manifest(
+            root, EXPECTED_UI_ARTIFACTS
+        ).items():
             if records[filename] != observed:
                 return False, f"UI baseline {key} changed: {filename}."
             if not observed["readable"] or observed["format"] != "PNG":
                 return False, f"UI baseline {key} requires a readable PNG: {filename}."
-    comparisons = payload.get("comparisons")
-    if not isinstance(comparisons, Mapping):
-        return False, "UI baseline comparison receipt is incomplete."
-    status, summary = validate_ui_artifacts(
-        output_dir, reference_dir=reference_dir, expected_comparisons=comparisons
-    )
-    if status != "pass":
+    measured, summary = compare_ui_artifacts(output_dir, reference_dir=reference_dir)
+    if measured is None:
         return False, summary
+    if measured != payload.get("comparisons"):
+        return False, "UI baseline comparison measurements disagree with the images."
     if payload.get("passed") is not True:
         return False, "UI baseline evidence is not marked passed."
     return True, summary
@@ -565,8 +544,10 @@ def main(argv: list[str] | None = None) -> int:
         if source_at_start.get("source_digest") != source_at_end.get("source_digest"):
             print("Product source changed during UI baseline capture.", file=sys.stderr)
             return 6
-        status, summary = validate_ui_artifacts(output_dir, reference_dir=reference_dir)
-        if status != "pass":
+        comparisons, summary = compare_ui_artifacts(
+            output_dir, reference_dir=reference_dir
+        )
+        if comparisons is None:
             print(summary, file=sys.stderr)
             return 7
         screen = app.primaryScreen()
@@ -580,6 +561,7 @@ def main(argv: list[str] | None = None) -> int:
                 screen.devicePixelRatio() if screen is not None else 0.0
             ),
             shutdown=shutdown,
+            comparisons=comparisons,
         )
         write_capture_manifest(output_dir / MANIFEST_NAME, evidence)
         ok, reason = validate_ui_baseline_evidence(

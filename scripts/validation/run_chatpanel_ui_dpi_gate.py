@@ -28,9 +28,9 @@ from scripts.validation.app_polish_capture_contract import (
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
     dpi_scale_label,
-    inspect_screenshot_artifact,
     qt_physical_dimension,
     replace_capture_directory,
+    screenshot_manifest,
     write_capture_manifest,
 )
 from scripts.validation.chatpanel_capture_contract import (
@@ -380,22 +380,13 @@ def _run_scale_capture(
     return completed, payload
 
 
-def _screenshot_manifest(output_dir: Path, filenames: Sequence[str]) -> dict[str, Any]:
-    manifest: dict[str, Any] = {}
-    for filename in filenames:
-        metadata = inspect_screenshot_artifact(output_dir / filename)
-        metadata["path"] = filename
-        manifest[filename] = metadata
-    return manifest
-
-
 def run_dpi_gate(
     output_dir: Path,
     *,
     scales: Sequence[float] = REQUIRED_QT_SCALE_FACTORS,
 ) -> dict[str, Any]:
     """Run all required scales and atomically publish one source-bound manifest."""
-    output_dir = output_dir.expanduser().resolve()
+    output_dir = output_dir.expanduser().absolute()
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     capture_started_at = datetime.now(UTC)
     source_identity_at_start = collect_source_identity(ROOT, refresh=True)
@@ -500,7 +491,7 @@ def run_dpi_gate(
             "limitations": list(LIMITATIONS),
             "claim_boundary": CLAIM_BOUNDARY,
             "records": records,
-            "screenshots": _screenshot_manifest(publication_dir, retained_filenames),
+            "screenshots": screenshot_manifest(publication_dir, retained_filenames),
             "failures": failures,
             "replay_command": (
                 "poetry run -- python scripts/validation/run_chatpanel_ui_dpi_gate.py"
@@ -518,7 +509,9 @@ def run_dpi_gate(
             _render_readme(payload),
             encoding="utf-8",
         )
-        replace_capture_directory(publication_dir, output_dir)
+        replace_capture_directory(
+            publication_dir, output_dir, manifest=MANIFEST_NAME, variable_files=True
+        )
     return payload
 
 

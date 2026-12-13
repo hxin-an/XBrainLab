@@ -6,10 +6,8 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
-import socket
 import subprocess
 import sys
-import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -24,6 +22,7 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(ROOT))
 
 from PIL import Image
+from PIL.ImageFile import ImageFile
 from PyQt6.QtCore import (
     QCoreApplication,
     QEvent,
@@ -41,24 +40,16 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from scripts.validation import data_import_capture_fixtures as fixtures
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
     inspect_screenshot_artifact,
     publish_capture_files,
+    qt_control_text,
     qt_reference_image,
     replace_capture_directory,
     save_capture_png,
     write_capture_manifest,
-)
-from scripts.validation.capture_data_import_match_label_placement_modes import (
-    DATA_ROOT,
-    EVENT_CLASSES,
-    SUBJECTS,
-    event,
-    external_events,
-)
-from scripts.validation.capture_data_import_match_label_placement_modes import (
-    build_dialog as build_placement_mode_dialog,
 )
 from scripts.validation.data_import_capture_contract import (
     DATA_IMPORT_STEP_TITLES,
@@ -71,16 +62,10 @@ from scripts.validation.data_import_capture_contract import (
     validate_data_import_capture_manifest,
 )
 from scripts.validation.human_like_walkthrough.readiness import (
-    assert_consecutive_complete_frames as _assert_consecutive_complete_frames,
-)
-from scripts.validation.human_like_walkthrough.readiness import (
-    assert_region_has_no_unpainted_block as _assert_region_has_no_unpainted_block,
-)
-from scripts.validation.human_like_walkthrough.readiness import (
-    assert_region_matches_reference as _assert_region_matches_reference,
-)
-from XBrainLab.ui.dialogs.dataset.converted_label_table_dialog import (
-    ConvertedLabelTableDialog,
+    assert_consecutive_complete_frames,
+    assert_region_has_no_unpainted_block,
+    assert_region_matches_reference,
+    open_frame,
 )
 from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
     DataInterpretationPreviewDialog,
@@ -92,7 +77,7 @@ DEFAULT_OUTPUT_DIR = Path(
         str(ROOT / "build" / "dev-artifacts" / "data-import-wizard-steps"),
     )
 )
-WINDOW_SIZE = QSize(1220, 1320)
+DEFAULT_SIZE = (1220, 1320)
 REVIEW_COMPACT_SIZE = (1220, 560)
 PLACEMENT_MODE_SCREENSHOTS = {
     "eeg_event": "match-label-placement-modes/eeg-event-order-full.png",
@@ -116,9 +101,7 @@ class CanonicalCaptureSpec:
     dialog_factory: Callable[[], QWidget]
     step_title: str | None
     expanded_advanced_details: bool = False
-    expected_size: tuple[int, int] = (1220, 1320)
-    label_carrier_count: int = 0
-    bids_events: bool = False
+    expected_size: tuple[int, int] = DEFAULT_SIZE
     placement_mode: str | None = None
 
     @property
@@ -138,9 +121,98 @@ class CanonicalCaptureSpec:
         return self.step_title is not None
 
 
+PLACEMENT_SPECS = tuple(
+    CanonicalCaptureSpec(
+        filename,
+        partial(fixtures.placement_dialog, mode),
+        "Match Labels",
+        placement_mode=mode,
+    )
+    for mode, filename in PLACEMENT_MODE_SCREENSHOTS.items()
+)
+# Each family gets a fresh interpreter and X server. The public inventory is in
+# numbered wizard order even though source and metadata use the same dialog.
+CAPTURE_FAMILIES = {
+    "source": (
+        CanonicalCaptureSpec(
+            "01-choose-eeg-data-760px.png",
+            fixtures.main_dialog,
+            "Choose EEG Data",
+            expected_size=(760, 900),
+        ),
+        CanonicalCaptureSpec(
+            "01-choose-eeg-data.png", fixtures.main_dialog, "Choose EEG Data"
+        ),
+        CanonicalCaptureSpec(
+            "03-review-metadata.png", fixtures.main_dialog, "Review Metadata"
+        ),
+    ),
+    "labels": (
+        CanonicalCaptureSpec(
+            "02-load-labels-many-1040px.png",
+            fixtures.many_labels_dialog,
+            "Load Labels",
+            expected_size=(1040, 1100),
+        ),
+        CanonicalCaptureSpec(
+            "02-load-labels-many.png", fixtures.many_labels_dialog, "Load Labels"
+        ),
+    ),
+    "match": (
+        CanonicalCaptureSpec(
+            "04-match-labels-bids-events.png",
+            fixtures.bids_events_dialog,
+            "Match Labels",
+        ),
+        CanonicalCaptureSpec(
+            "04-match-labels-conversion-fallback.png",
+            fixtures.conversion_fallback_dialog,
+            "Match Labels",
+        ),
+        CanonicalCaptureSpec(
+            "04-match-labels-conversion-table-format-dialog.png",
+            fixtures.converted_label_table_dialog,
+            None,
+            expected_size=(900, 720),
+        ),
+        CanonicalCaptureSpec(
+            "04-match-labels-final-loaded-label-files.png",
+            fixtures.loaded_label_files_dialog,
+            "Match Labels",
+        ),
+        CanonicalCaptureSpec(
+            "04-match-labels-internal-advanced-760px.png",
+            fixtures.internal_events_dialog,
+            "Match Labels",
+            expanded_advanced_details=True,
+            expected_size=(760, 900),
+        ),
+    ),
+    "review": (
+        CanonicalCaptureSpec(
+            "05-review-and-import.png",
+            fixtures.review_import_dialog,
+            "Review and Import",
+            expected_size=REVIEW_COMPACT_SIZE,
+        ),
+    ),
+    "placement": PLACEMENT_SPECS,
+}
+CANONICAL_SPECS = tuple(
+    sorted(
+        (
+            spec
+            for family in CAPTURE_FAMILIES.values()
+            for spec in family
+            if not spec.placement_mode
+        ),
+        key=lambda spec: spec.filename,
+    )
+)
+EXPECTED_SURFACES = tuple(spec.filename for spec in CANONICAL_SPECS)
+
+
 def main(argv: list[str] | None = None) -> int:
-    specs = _canonical_capture_specs()
-    placement_specs = _placement_mode_capture_specs()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--output-dir",
@@ -152,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument(
         "--only",
         action="append",
-        choices=[spec.filename for spec in specs],
+        choices=EXPECTED_SURFACES,
         help="Capture only this artifact; repeat for multiple artifacts.",
     )
     mode.add_argument(
@@ -161,43 +233,39 @@ def main(argv: list[str] | None = None) -> int:
         help="Validate the existing complete manifest without capturing.",
     )
     mode.add_argument(
-        "--placement-batch",
-        action="store_true",
+        "--capture-family",
+        choices=tuple(CAPTURE_FAMILIES),
         help=argparse.SUPPRESS,
     )
     args = parser.parse_args(argv)
-    expected_surfaces = [spec.filename for spec in specs]
-    selected_set = set(args.only or expected_surfaces)
-    output_dir = args.output_dir.expanduser().resolve()
+    output_dir = args.output_dir.expanduser().absolute()
     if output_dir.exists() and not output_dir.is_dir():
         parser.error("--output-dir must name a directory")
-    if args.placement_batch:
-        if os.environ.get("XBRAINLAB_PLACEMENT_CAPTURE_CHILD") != "1":
-            parser.error(
-                "placement capture options are reserved for isolated child capture"
-            )
-        _capture_specs_in_process(placement_specs, output_dir)
+    if args.capture_family:
+        expected = os.environ.get("XBRAINLAB_WIZARD_SOURCE_DIGEST")
+        if not expected:
+            parser.error("capture families are reserved for isolated child capture")
+        _check_family_source(expected)
+        _capture_specs_in_process(CAPTURE_FAMILIES[args.capture_family], output_dir)
+        _check_family_source(expected)
         return 0
     if args.validate_only:
         payload = load_data_import_capture_manifest(output_dir)
-        ok, reason = _validate_generator_manifest(
-            payload,
-            output_dir=output_dir,
-            canonical_specs=specs,
-            placement_specs=placement_specs,
-        )
+        ok, reason = _validate_generator_manifest(payload, output_dir=output_dir)
         if not ok:
             print(f"Data Import capture rejected: {reason}", file=sys.stderr)
             return 1
         print(f"Validated {output_dir / MANIFEST_NAME}")
         return 0
-    if args.only and output_dir == DEFAULT_OUTPUT_DIR.resolve():
+    if args.only and output_dir.resolve() == DEFAULT_OUTPUT_DIR.resolve():
         parser.error("--only requires an explicitly separate --output-dir")
 
-    selected_specs = [spec for spec in specs if spec.filename in selected_set]
+    selected_specs = [
+        spec for spec in CANONICAL_SPECS if not args.only or spec.filename in args.only
+    ]
     capture_started_at = datetime.now(UTC)
     source_identity_at_start = collect_source_identity(ROOT, refresh=True)
-    session_id = _new_capture_session_id()
+    session_id = f"{capture_started_at:%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(
         prefix=f".{output_dir.name}-capture-",
@@ -208,14 +276,14 @@ def main(argv: list[str] | None = None) -> int:
             _capture_specs_in_process(selected_specs, staging_dir)
         else:
             _capture_specs_in_isolated_processes(
-                selected_specs, staging_dir, placement_specs=placement_specs
+                staging_dir, source_identity_at_start["source_digest"]
             )
         selected_surfaces = [spec.filename for spec in selected_specs]
         qt_platform = QApplication.platformName() if args.only else "xcb"
         source_identity_at_completion = collect_source_identity(ROOT, refresh=True)
         manifest = build_data_import_capture_manifest(
             staging_dir,
-            expected_surfaces=expected_surfaces,
+            expected_surfaces=EXPECTED_SURFACES,
             selected_surfaces=selected_surfaces,
             source_identity=source_identity_at_completion,
             source_identity_at_start=source_identity_at_start,
@@ -225,17 +293,11 @@ def main(argv: list[str] | None = None) -> int:
             session_id=session_id,
         )
         _bind_generator_manifest(
-            manifest,
-            output_dir=staging_dir,
-            canonical_specs=selected_specs,
-            placement_specs=placement_specs if not args.only else (),
-            qt_platform=qt_platform,
+            manifest, staging_dir, selected_specs, () if args.only else PLACEMENT_SPECS
         )
         ok, reason = _validate_generator_manifest(
             manifest,
             output_dir=staging_dir,
-            canonical_specs=specs,
-            placement_specs=placement_specs if not args.only else (),
             require_complete=not bool(args.only),
         )
         if not ok:
@@ -246,26 +308,21 @@ def main(argv: list[str] | None = None) -> int:
                 staging_dir, output_dir, selected_surfaces, manifest=MANIFEST_NAME
             )
         else:
-            replace_capture_directory(staging_dir, output_dir)
+            replace_capture_directory(staging_dir, output_dir, manifest=MANIFEST_NAME)
     return 0
 
 
 def _bind_generator_manifest(
     manifest: dict[str, Any],
-    *,
     output_dir: Path,
     canonical_specs: Sequence[CanonicalCaptureSpec],
     placement_specs: Sequence[CanonicalCaptureSpec],
-    qt_platform: str,
 ) -> None:
     """Attach generator-specific viewport, claim, and placement evidence."""
     scale_factor = os.environ.get("QT_SCALE_FACTOR", "1")
-    environment_value = manifest.get("capture_environment")
-    environment = environment_value if isinstance(environment_value, dict) else {}
-    environment.update(
+    manifest["capture_environment"].update(
         {
             "platform": sys.platform,
-            "qt_platform": qt_platform,
             "virtual_screen": [1600, 1400],
             "scale_factor": scale_factor,
             "surface_viewports": {
@@ -274,7 +331,6 @@ def _bind_generator_manifest(
             },
         }
     )
-    manifest["capture_environment"] = environment
     manifest["claims"] = list(GENERATOR_CLAIMS)
     manifest["limitations"] = list(GENERATOR_LIMITATIONS)
     manifest["placement_mode_screenshots"] = {
@@ -299,21 +355,15 @@ def _validate_generator_manifest(
     payload: Mapping[str, Any],
     *,
     output_dir: Path,
-    canonical_specs: Sequence[CanonicalCaptureSpec],
-    placement_specs: Sequence[CanonicalCaptureSpec],
     require_complete: bool = True,
-    refresh_source_identity: bool = True,
-    current_source_identity: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Validate the base integrity contract plus generator-owned evidence."""
-    expected_surfaces = [spec.filename for spec in canonical_specs]
+    placement_specs = PLACEMENT_SPECS if require_complete else ()
     ok, reason = validate_data_import_capture_manifest(
         payload,
         output_dir=output_dir,
-        expected_surfaces=expected_surfaces,
+        expected_surfaces=EXPECTED_SURFACES,
         require_complete=require_complete,
-        refresh_source_identity=refresh_source_identity,
-        current_source_identity=current_source_identity,
     )
     if not ok:
         return ok, reason
@@ -327,7 +377,7 @@ def _validate_generator_manifest(
     screenshots = dict(payload["screenshots"])
     expected_viewports = {
         spec.filename: list(spec.expected_size)
-        for spec in (*canonical_specs, *placement_specs)
+        for spec in (*CANONICAL_SPECS, *placement_specs)
         if spec.filename in screenshots or spec.placement_mode
     }
     if (
@@ -368,59 +418,46 @@ def _validate_generator_manifest(
     return True, ""
 
 
-def _new_capture_session_id() -> str:
-    return f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+def _check_family_source(expected: str) -> None:
+    identity = collect_source_identity(ROOT, refresh=True)
+    if identity.get("error") or identity.get("source_digest") != expected:
+        raise RuntimeError("Product source changed during capture; discard this run.")
 
 
-def _capture_specs_in_isolated_processes(
-    specs: Sequence[CanonicalCaptureSpec],
-    staging_dir: Path,
-    *,
-    placement_specs: Sequence[CanonicalCaptureSpec],
-) -> None:
-    """Capture each scenario family and the placement batch in fresh Xvfb sessions."""
-    xvfb = shutil.which("Xvfb")
+def _capture_specs_in_isolated_processes(staging_dir: Path, source_digest: str) -> None:
+    """Children render into private staging. Only the parent publishes a manifest."""
+    xvfb = shutil.which("xvfb-run")
     if xvfb is None:
-        raise RuntimeError("Complete Data Import capture requires Xvfb.")
-    for batch in _canonical_capture_batches(specs):
-        _capture_batch(xvfb, staging_dir, batch, placement=False)
-    _capture_batch(xvfb, staging_dir, placement_specs, placement=True)
+        raise RuntimeError("Complete Data Import capture requires xvfb-run.")
+    for family in CAPTURE_FAMILIES:
+        _capture_batch(xvfb, staging_dir, family, source_digest)
 
 
 def _capture_batch(
-    xvfb: str,
-    staging_dir: Path,
-    batch: Sequence[CanonicalCaptureSpec],
-    *,
-    placement: bool,
+    xvfb: str, staging_dir: Path, family: str, source_digest: str
 ) -> None:
-    child_environment = dict(os.environ)
-    child_environment["QT_QPA_PLATFORM"] = "xcb"
-    if placement:
-        for spec in batch:
-            if not spec.placement_mode:
-                raise RuntimeError(f"Placement capture has no mode: {spec.filename}")
-        child_environment["XBRAINLAB_PLACEMENT_CAPTURE_CHILD"] = "1"
-        arguments = ["--placement-batch"]
-    else:
-        arguments = [arg for spec in batch for arg in ("--only", spec.filename)]
-    server, display = _start_xvfb(xvfb)
-    child_environment["DISPLAY"] = display
-    try:
-        completed = subprocess.run(  # noqa: S603 - current Python executable.
-            [
-                sys.executable,
-                str(Path(__file__).resolve()),
-                "--output-dir",
-                str(staging_dir),
-                *arguments,
-            ],
-            cwd=ROOT,
-            check=False,
-            env=child_environment,
-        )
-    finally:
-        _stop_xvfb(server)
+    batch = CAPTURE_FAMILIES[family]
+    completed = subprocess.run(  # noqa: S603 - resolved system runner and current Python.
+        [
+            xvfb,
+            "-a",
+            "-s",
+            "-screen 0 1600x1400x24",
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--output-dir",
+            str(staging_dir),
+            "--capture-family",
+            family,
+        ],
+        cwd=ROOT,
+        check=False,
+        env={
+            **os.environ,
+            "QT_QPA_PLATFORM": "xcb",
+            "XBRAINLAB_WIZARD_SOURCE_DIGEST": source_digest,
+        },
+    )
     if completed.returncode != 0:
         raise RuntimeError(
             "Data Import scenario-family capture failed: "
@@ -432,82 +469,6 @@ def _capture_batch(
             raise RuntimeError(
                 f"Data Import child capture did not publish: {spec.filename}."
             )
-
-
-def _canonical_capture_batches(
-    specs: Sequence[CanonicalCaptureSpec],
-) -> tuple[tuple[CanonicalCaptureSpec, ...], ...]:
-    """Return the four explicit canonical scenario-family process batches."""
-    prefix_families = (
-        ("01-", "03-"),
-        ("02-",),
-        ("04-",),
-        ("05-",),
-    )
-    batches = tuple(
-        tuple(spec for spec in specs if spec.filename.startswith(prefixes))
-        for prefixes in prefix_families
-    )
-    nonempty = tuple(batch for batch in batches if batch)
-    flattened = [spec.filename for batch in nonempty for spec in batch]
-    expected = [spec.filename for spec in specs]
-    if len(flattened) != len(set(flattened)) or set(flattened) != set(expected):
-        raise RuntimeError("Data Import scenario-family inventory is incomplete.")
-    return nonempty
-
-
-def _start_xvfb(executable: str) -> tuple[subprocess.Popen[str], str]:
-    display_number = _allocate_xvfb_display_number()
-    server = subprocess.Popen(  # noqa: S603 - resolved local Xvfb executable.
-        [
-            executable,
-            f":{display_number}",
-            "-screen",
-            "0",
-            "1600x1400x24",
-            "-listen",
-            "tcp",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
-    for _ in range(100):
-        if server.poll() is not None:
-            break
-        if _xvfb_tcp_ready(display_number):
-            return server, f"localhost:{display_number}"
-        time.sleep(0.05)
-    _stop_xvfb(server)
-    raise RuntimeError("Xvfb did not become ready within 5 seconds.")
-
-
-def _allocate_xvfb_display_number() -> int:
-    for _ in range(64):
-        # Keep the X11 TCP port (6000 + display number) below 65535.
-        number = 10_000 + int(uuid.uuid4().hex[:8], 16) % 40_000
-        if not _xvfb_tcp_ready(number):
-            return number
-    raise RuntimeError("Could not allocate an unused Xvfb TCP display number.")
-
-
-def _xvfb_tcp_ready(display_number: int) -> bool:
-    try:
-        with socket.create_connection(("127.0.0.1", 6000 + display_number), 0.1):
-            return True
-    except OSError:
-        return False
-
-
-def _stop_xvfb(server: subprocess.Popen[str]) -> None:
-    if server.poll() is not None:
-        return
-    server.terminate()
-    try:
-        server.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        server.kill()
-        server.wait(timeout=10)
 
 
 def _capture_specs_in_process(
@@ -532,156 +493,44 @@ def _capture_specs_in_process(
             app.processEvents()
 
 
-def _canonical_capture_specs() -> tuple[CanonicalCaptureSpec, ...]:
-    return (
-        CanonicalCaptureSpec(
-            filename="01-choose-eeg-data-760px.png",
-            dialog_factory=_main_dialog,
-            step_title="Choose EEG Data",
-            expected_size=(760, 900),
-            label_carrier_count=3,
-        ),
-        CanonicalCaptureSpec(
-            filename="01-choose-eeg-data.png",
-            dialog_factory=_main_dialog,
-            step_title="Choose EEG Data",
-            label_carrier_count=3,
-        ),
-        CanonicalCaptureSpec(
-            filename="02-load-labels-many-1040px.png",
-            dialog_factory=_many_labels_dialog,
-            step_title="Load Labels",
-            expected_size=(1040, 1100),
-            label_carrier_count=12,
-        ),
-        CanonicalCaptureSpec(
-            filename="02-load-labels-many.png",
-            dialog_factory=_many_labels_dialog,
-            step_title="Load Labels",
-            label_carrier_count=12,
-        ),
-        CanonicalCaptureSpec(
-            filename="03-review-metadata.png",
-            dialog_factory=_main_dialog,
-            step_title="Review Metadata",
-            label_carrier_count=3,
-        ),
-        CanonicalCaptureSpec(
-            filename="04-match-labels-bids-events.png",
-            dialog_factory=_bids_events_dialog,
-            step_title="Match Labels",
-            label_carrier_count=1,
-            bids_events=True,
-        ),
-        CanonicalCaptureSpec(
-            filename="04-match-labels-conversion-fallback.png",
-            dialog_factory=_conversion_fallback_dialog,
-            step_title="Match Labels",
-            label_carrier_count=1,
-        ),
-        CanonicalCaptureSpec(
-            filename="04-match-labels-conversion-table-format-dialog.png",
-            dialog_factory=_converted_label_table_dialog,
-            step_title=None,
-            expected_size=(900, 720),
-        ),
-        CanonicalCaptureSpec(
-            filename="04-match-labels-final-loaded-label-files.png",
-            dialog_factory=_loaded_label_files_dialog,
-            step_title="Match Labels",
-            label_carrier_count=1,
-        ),
-        CanonicalCaptureSpec(
-            filename="04-match-labels-internal-advanced-760px.png",
-            dialog_factory=_internal_events_dialog,
-            step_title="Match Labels",
-            expanded_advanced_details=True,
-            expected_size=(760, 900),
-        ),
-        CanonicalCaptureSpec(
-            filename="05-review-and-import.png",
-            dialog_factory=_review_import_dialog,
-            step_title="Review and Import",
-            expected_size=REVIEW_COMPACT_SIZE,
-            label_carrier_count=3,
-        ),
-    )
-
-
-def _placement_mode_capture_specs() -> tuple[CanonicalCaptureSpec, ...]:
-    return tuple(
-        CanonicalCaptureSpec(
-            filename=filename,
-            dialog_factory=partial(build_placement_mode_dialog, mode),
-            step_title="Match Labels",
-            label_carrier_count=1,
-            placement_mode=mode,
-        )
-        for mode, filename in PLACEMENT_MODE_SCREENSHOTS.items()
-    )
-
-
 def _prepare_capture(
     widget: QWidget,
     spec: CanonicalCaptureSpec,
     app: QApplication,
 ) -> None:
+    expected = QSize(*spec.expected_size)
+    widget.resize(expected)
+    widget.show()
+    app.processEvents()
     if spec.step_title is not None:
         if not isinstance(widget, DataInterpretationPreviewDialog):
             raise RuntimeError(f"Wizard capture has an invalid dialog: {spec.filename}")
-        _show_step(widget, spec.step_title, spec, app)
-        if spec.expanded_advanced_details:
-            widget.match_advanced_toggle.click()
-            app.processEvents()
-            _settle_window_for_capture(widget)
-        return
+        widget._go_to_step(widget._step_titles.index(spec.step_title))
+        app.processEvents()
 
-    widget.resize(QSize(*spec.expected_size))
-    widget.show()
+    # Showing the native dialog and switching pages can both fit it to its content.
+    # Recenter after restoring the capture size so a root-window grab includes the footer.
+    widget.resize(expected)
     app.processEvents()
-    _assert_capture_size(widget, spec)
-    _wait_for_paint(50)
-
-
-def _assert_capture_size(widget: QWidget, spec: CanonicalCaptureSpec) -> None:
-    expected = QSize(*spec.expected_size)
     if widget.size() != expected:
         raise RuntimeError(
             f"{spec.filename} needs a {expected.width()}x{expected.height()} "
             "virtual screen. Run it with QT_QPA_PLATFORM=xcb xvfb-run -a -s "
             "'-screen 0 1600x1400x24'."
         )
-
-
-def _show_step(
-    dialog: DataInterpretationPreviewDialog,
-    step_title: str,
-    spec: CanonicalCaptureSpec,
-    app: QApplication,
-) -> None:
-    expected_size = QSize(*spec.expected_size)
-    dialog.resize(expected_size)
-    dialog.show()
-    app.processEvents()
-    # Native window decoration/layout startup can transiently restore the
-    # dialog's construction width. Reapply the evidence viewport after show.
-    dialog.resize(expected_size)
-    app.processEvents()
-    if dialog.size() != expected_size:
-        raise RuntimeError(
-            f"Data Import capture needs a {expected_size.width()}x"
-            f"{expected_size.height()} virtual screen. "
-            "Run it with QT_QPA_PLATFORM=xcb xvfb-run -a -s "
-            "'-screen 0 1600x1400x24'."
-        )
+    screen = widget.screen() or app.primaryScreen()
+    if screen is not None:
+        frame = widget.frameGeometry()
+        frame.moveCenter(screen.geometry().center())
+        widget.move(frame.topLeft())
+    widget.repaint()
     _wait_for_paint(50)
-    dialog._go_to_step(dialog._step_titles.index(step_title))
-    app.processEvents()
-    # Navigation may fit or restore the working height. Capture the requested viewport.
-    dialog.resize(expected_size)
-    app.processEvents()
-    dialog.repaint()
-    _wait_for_paint(50)
+    if spec.expanded_advanced_details and isinstance(
+        widget, DataInterpretationPreviewDialog
+    ):
+        widget.match_advanced_toggle.click()
+        app.processEvents()
+        _settle_window_for_capture(widget)
 
 
 def _capture(
@@ -689,6 +538,10 @@ def _capture(
     output_path: Path,
     spec: CanonicalCaptureSpec,
 ) -> None:
+    if not output_path.match(spec.filename):
+        raise RuntimeError(
+            f"Capture spec {spec.filename} does not match {output_path.name}."
+        )
     last_error: RuntimeError | None = None
     first_frame = output_path.with_name(f".{output_path.stem}-frame-1.png")
     for _attempt in range(3):
@@ -696,10 +549,8 @@ def _capture(
             for frame in (first_frame, output_path):
                 _settle_window_for_capture(widget)
                 save_capture_png(_grab_window(widget), frame, optimize=True)
-                _assert_complete_capture_frame(
-                    widget, frame, spec, logical_name=spec.filename
-                )
-            _assert_consecutive_complete_frames(first_frame, output_path)
+                _assert_complete_capture_frame(widget, frame, spec)
+            assert_consecutive_complete_frames(first_frame, output_path)
         except RuntimeError as exc:
             last_error = exc
             widget.update()
@@ -716,21 +567,22 @@ def _assert_complete_capture_frame(
     widget: QWidget,
     screenshot: Path,
     spec: CanonicalCaptureSpec,
-    *,
-    logical_name: str,
 ) -> None:
     _assert_step_navigation_visible(widget, screenshot)
-    if spec.step_title == DATA_IMPORT_STEP_TITLES[-1]:
-        _assert_review_surface_rendered(widget, screenshot)
-    _assert_canonical_capture_artifact(
-        widget,
-        screenshot,
-        spec,
-        logical_name=logical_name,
-    )
+    with Image.open(screenshot) as frame:
+        if spec.step_title == DATA_IMPORT_STEP_TITLES[-1]:
+            _assert_review_surface_rendered(widget, frame)
+        _assert_canonical_png_artifact(frame, spec)
+        _assert_text_controls_rendered(
+            widget,
+            frame,
+            _canonical_text_controls(widget, spec),
+            surface_name="Canonical capture text",
+        )
+        if isinstance(widget, DataInterpretationPreviewDialog):
+            _assert_wizard_content(widget, frame)
     _assert_no_clipped_inline_actions(widget, screenshot)
     _assert_single_vertical_scroll_owner(widget, screenshot)
-    _assert_required_capture_regions(widget, screenshot)
 
 
 def _grab_window(widget: QWidget) -> QPixmap:
@@ -793,27 +645,19 @@ def _settle_window_for_capture(widget: QWidget) -> None:
 
 
 def _assert_step_navigation_visible(widget: QWidget, output_path: Path) -> None:
-    step_labels = getattr(widget, "step_labels", [])
-    for label in step_labels:
-        top_left = widget.mapFromGlobal(label.mapToGlobal(label.rect().topLeft()))
-        bottom_right = widget.mapFromGlobal(
-            label.mapToGlobal(label.rect().bottomRight())
-        )
-        if (
-            top_left.x() < 0
-            or top_left.y() < 0
-            or bottom_right.x() >= widget.width()
-            or bottom_right.y() >= widget.height()
-        ):
+    for label in getattr(widget, "step_labels", []):
+        rect = label.rect().translated(label.mapTo(widget, QPoint()))
+        if not widget.rect().contains(rect):
             raise RuntimeError(
                 "Step navigation appears clipped in "
                 f"{output_path.name}: {label.text()} at "
-                f"({top_left.x()}, {top_left.y()})-"
-                f"({bottom_right.x()}, {bottom_right.y()})"
+                f"({rect.left()}, {rect.top()})-({rect.right()}, {rect.bottom()})"
             )
 
 
-def _assert_review_surface_rendered(widget: QWidget, screenshot: Path) -> None:
+def _assert_review_surface_rendered(
+    widget: QWidget, screenshot: Path | ImageFile
+) -> None:
     """Verify all six decisions and the visible recipe action in the final frame."""
     items = widget.findChildren(QLabel, "DataImportReviewItem")
     visible_items = {label.text() for label in items if label.isVisibleTo(widget)}
@@ -853,109 +697,53 @@ def _assert_review_surface_rendered(widget: QWidget, screenshot: Path) -> None:
     )
 
 
-def _assert_canonical_capture_artifact(
-    widget: QWidget,
-    screenshot: Path,
-    spec: CanonicalCaptureSpec,
-    *,
-    logical_name: str | None = None,
-) -> None:
-    """Validate the semantic and painted text contract for one canonical PNG."""
-    if (logical_name or screenshot.name) != spec.filename:
-        raise RuntimeError(
-            f"Capture spec {spec.filename} does not match {screenshot.name}."
-        )
-    _assert_canonical_png_artifact(screenshot, spec)
-
-    _assert_text_controls_rendered(
-        widget,
-        screenshot,
-        _canonical_text_controls(widget, spec),
-        surface_name="Canonical capture text",
-    )
-
-
 def _assert_canonical_png_artifact(
-    screenshot: Path,
+    screenshot: Path | ImageFile,
     spec: CanonicalCaptureSpec,
 ) -> None:
     """Validate canonical encoding and fixed text coverage without Qt geometry."""
-    with Image.open(screenshot) as captured:
+    with open_frame(screenshot) as captured:
+        filename = Path(str(captured.filename)).name
         if captured.mode != "RGB" or captured.size != spec.expected_size:
             raise RuntimeError(
                 f"Canonical artifact must be a {spec.expected_size[0]}x"
                 f"{spec.expected_size[1]} RGB PNG; got {captured.size[0]}x"
-                f"{captured.size[1]} {captured.mode}: {screenshot.name}"
+                f"{captured.size[1]} {captured.mode}: {filename}"
             )
         if "dpi" in captured.info:
             raise RuntimeError(
                 "Canonical artifact retains Qt DPI metadata that can render "
-                f"unpainted regions: {screenshot.name}"
+                f"unpainted regions: {filename}"
             )
         grayscale = captured.convert("L")
 
+    def require_text(
+        bounds: tuple[int, int, int, int], minimum_bright_pixels: int, description: str
+    ) -> None:
+        if sum(grayscale.crop(bounds).histogram()[110:]) < minimum_bright_pixels:
+            raise RuntimeError(
+                f"Canonical artifact did not render {description}: {filename}"
+            )
+
+    primary = f"primary action {spec.primary_action!r}"
     if not spec.has_wizard_chrome:
-        _assert_bright_region(
-            grayscale,
-            (20, 24, 180, 49),
-            minimum_bright_pixels=100,
-            description=f"title {spec.title!r}",
-            screenshot=screenshot,
-        )
-        _assert_bright_region(
-            grayscale,
-            (815, 670, 880, 700),
-            minimum_bright_pixels=50,
-            description=f"primary action {spec.primary_action!r}",
-            screenshot=screenshot,
-        )
+        require_text((20, 24, 180, 49), 100, f"title {spec.title!r}")
+        require_text((815, 670, 880, 700), 50, primary)
         return
 
-    step_width = max((spec.expected_size[0] - 40 - 32) // 5, 1)
+    width, height = spec.expected_size
+    step_width = max((width - 40 - 32) // 5, 1)
     for index, expected_text in enumerate(WIZARD_STEP_TEXT):
         left = 20 + index * (step_width + 8)
-        _assert_bright_region(
-            grayscale,
-            (left + 4, 24, min(left + step_width - 4, spec.expected_size[0]), 47),
-            minimum_bright_pixels=35,
-            description=f"step label {expected_text!r}",
-            screenshot=screenshot,
+        require_text(
+            (left + 4, 24, min(left + step_width - 4, width), 47),
+            35,
+            f"step label {expected_text!r}",
         )
-
-    _assert_bright_region(
-        grayscale,
-        (25, spec.expected_size[1] - 45, 96, spec.expected_size[1] - 14),
-        minimum_bright_pixels=50,
-        description="Cancel action",
-        screenshot=screenshot,
+    require_text((25, height - 45, 96, height - 14), 50, "Cancel action")
+    require_text(
+        (max(width - 280, 0), height - 45, width - 20, height - 12), 180, primary
     )
-    _assert_bright_region(
-        grayscale,
-        (
-            max(spec.expected_size[0] - 280, 0),
-            spec.expected_size[1] - 45,
-            spec.expected_size[0] - 20,
-            spec.expected_size[1] - 12,
-        ),
-        minimum_bright_pixels=180,
-        description=f"primary action {spec.primary_action!r}",
-        screenshot=screenshot,
-    )
-
-
-def _assert_bright_region(
-    grayscale: Image.Image,
-    bounds: tuple[int, int, int, int],
-    *,
-    minimum_bright_pixels: int,
-    description: str,
-    screenshot: Path,
-) -> None:
-    histogram = grayscale.crop(bounds).histogram()
-    if sum(histogram[110:]) < minimum_bright_pixels:
-        raise RuntimeError(
-            f"Canonical artifact did not render {description}: {screenshot.name}"
-        )
 
 
 def _canonical_text_controls(
@@ -965,17 +753,20 @@ def _canonical_text_controls(
     title_label = _visible_label_with_text(widget, spec.title)
     if title_label.objectName() != "DataImportPanelTitle":
         raise RuntimeError(f"Missing active page title for {spec.filename}.")
-    controls: list[QWidget] = [title_label]
-    if not spec.has_wizard_chrome:
-        close_button = getattr(widget, "close_button", None)
-        if close_button is None or not isinstance(close_button, QPushButton):
-            raise RuntimeError(f"Missing Close action for {spec.filename}.")
-        if close_button.text() != spec.primary_action or not close_button.isVisibleTo(
-            widget
+
+    def action(attribute: str, text: str, name: str) -> QPushButton:
+        button = getattr(widget, attribute, None)
+        if (
+            button is None
+            or not isinstance(button, QPushButton)
+            or button.text() != text
+            or not button.isVisibleTo(widget)
         ):
-            raise RuntimeError(f"Close action contract changed for {spec.filename}.")
-        controls.append(close_button)
-        return controls
+            raise RuntimeError(f"{name} action contract changed for {spec.filename}.")
+        return button
+
+    if not spec.has_wizard_chrome:
+        return [title_label, action("close_button", spec.primary_action, "Close")]
 
     step_labels = getattr(widget, "step_labels", None)
     if not isinstance(step_labels, list):
@@ -996,36 +787,22 @@ def _canonical_text_controls(
         )
     if not all(label.isVisibleTo(widget) for label in step_labels):
         raise RuntimeError(f"Wizard steps are hidden in {spec.filename}.")
-    controls.extend(step_labels)
-
-    cancel_button = getattr(widget, "cancel_button", None)
-    if (
-        cancel_button is None
-        or not isinstance(cancel_button, QPushButton)
-        or cancel_button.text() != "Cancel"
-        or not cancel_button.isVisibleTo(widget)
-    ):
-        raise RuntimeError(f"Cancel action contract changed for {spec.filename}.")
-    controls.append(cancel_button)
-
-    primary_button = getattr(widget, "next_button", None)
-    other_button = getattr(widget, "apply_button", None)
+    primary, other = "next_button", "apply_button"
     if spec.step_title == DATA_IMPORT_STEP_TITLES[-1]:
-        primary_button, other_button = other_button, primary_button
+        primary, other = other, primary
+    inactive = getattr(widget, other, None)
     if (
-        primary_button is None
-        or not isinstance(primary_button, QPushButton)
-        or primary_button.text() != spec.primary_action
-        or not primary_button.isVisibleTo(widget)
-        or (
-            other_button is not None
-            and isinstance(other_button, QWidget)
-            and other_button.isVisibleTo(widget)
-        )
+        inactive is not None
+        and isinstance(inactive, QWidget)
+        and inactive.isVisibleTo(widget)
     ):
         raise RuntimeError(f"Primary action contract changed for {spec.filename}.")
-    controls.append(primary_button)
-    return controls
+    return [
+        title_label,
+        *step_labels,
+        action("cancel_button", "Cancel", "Cancel"),
+        action(primary, spec.primary_action, "Primary"),
+    ]
 
 
 def _visible_label_with_text(widget: QWidget, expected_text: str) -> QLabel:
@@ -1043,32 +820,37 @@ def _visible_label_with_text(widget: QWidget, expected_text: str) -> QLabel:
 
 def _assert_text_controls_rendered(
     widget: QWidget,
-    screenshot: Path,
+    screenshot: Path | ImageFile,
     controls: list[QWidget],
     *,
     surface_name: str,
 ) -> None:
-    with Image.open(screenshot) as captured:
-        rgb = captured.convert("RGB")
+    with open_frame(screenshot) as captured:
+        filename = Path(str(captured.filename)).name
         for control in controls:
             top_left = control.mapTo(widget, QPoint(0, 0))
             bounds = (
                 max(top_left.x(), 0),
                 max(top_left.y(), 0),
-                min(top_left.x() + control.width(), rgb.width),
-                min(top_left.y() + control.height(), rgb.height),
+                min(top_left.x() + control.width(), captured.width),
+                min(top_left.y() + control.height(), captured.height),
             )
-            region = rgb.crop(bounds)
-            _assert_region_has_no_unpainted_block(
+            name = (
+                qt_control_text(control)
+                or control.objectName()
+                or type(control).__name__
+            )
+            region = captured.crop(bounds).convert("RGB")
+            assert_region_has_no_unpainted_block(
                 captured,
                 bounds,
-                surface_name=f"{surface_name}: {_control_name(control)}",
+                surface_name=f"{surface_name}: {name}",
             )
-            _assert_region_matches_reference(
+            assert_region_matches_reference(
                 captured,
                 bounds,
                 qt_reference_image(control.grab()),
-                surface_name=f"{surface_name}: {_control_name(control)}",
+                surface_name=f"{surface_name}: {name}",
                 minimum_edge_recall=0.70,
                 maximum_changed_pixel_ratio=1.0,
             )
@@ -1093,15 +875,8 @@ def _assert_text_controls_rendered(
                 text_width = control.fontMetrics().horizontalAdvance(control.text())
                 pixel_count = min(pixel_count, text_width * region.height)
             if not pixel_count or glyph_pixels < pixel_count * 0.01:
-                text_getter = getattr(control, "text", None)
-                text = (
-                    str(text_getter())
-                    if callable(text_getter)
-                    else control.objectName()
-                )
                 raise RuntimeError(
-                    f"{surface_name} was not fully rendered in "
-                    f"{screenshot.name}: {text}"
+                    f"{surface_name} was not fully rendered in {filename}: {name}"
                 )
 
 
@@ -1112,14 +887,13 @@ def _assert_single_vertical_scroll_owner(
     """Reject nested vertical scrolling inside the wizard's content scroller."""
     if not isinstance(widget, DataInterpretationPreviewDialog):
         return
-    active: list[QAbstractScrollArea] = []
-    for area in [widget.scroll_area, *widget.findChildren(QAbstractScrollArea)]:
-        if area in active or not area.isVisibleTo(widget):
+    nested = []
+    for area in widget.findChildren(QAbstractScrollArea):
+        if area is widget.scroll_area or not area.isVisibleTo(widget):
             continue
         scrollbar = area.verticalScrollBar()
         if scrollbar is not None and scrollbar.maximum() > 0 and scrollbar.isVisible():
-            active.append(area)
-    nested = [area for area in active if area is not widget.scroll_area]
+            nested.append(area)
     if nested:
         names = [area.objectName() or type(area).__name__ for area in nested]
         raise RuntimeError(
@@ -1132,50 +906,23 @@ def _assert_single_vertical_scroll_owner(
         )
 
 
-def _assert_required_capture_regions(widget: QWidget, screenshot: Path) -> None:
-    if not isinstance(widget, DataInterpretationPreviewDialog):
-        return
-    required: dict[str, QWidget] = {
-        "Wizard content": widget.scroll_area,
-        "Wizard Cancel": widget.cancel_button,
-    }
-    primary = (
-        widget.apply_button if widget.apply_button.isVisible() else widget.next_button
+def _assert_wizard_content(
+    widget: DataInterpretationPreviewDialog, frame: ImageFile
+) -> None:
+    # Step labels, Cancel and the active action already receive the stricter
+    # text-control comparison. Only the content area has separate tolerances.
+    control = widget.scroll_area
+    rect = control.rect().translated(control.mapTo(widget, QPoint()))
+    bounds = (rect.left(), rect.top(), rect.right() + 1, rect.bottom() + 1)
+    assert_region_has_no_unpainted_block(frame, bounds, surface_name="Wizard content")
+    assert_region_matches_reference(
+        frame,
+        bounds,
+        qt_reference_image(control.grab()),
+        surface_name="Wizard content",
+        minimum_edge_recall=0.42,
+        maximum_changed_pixel_ratio=0.55,
     )
-    required["Wizard primary action"] = primary
-    for index, label in enumerate(widget.step_labels, start=1):
-        required[f"Wizard step {index}"] = label
-    with Image.open(screenshot) as captured:
-        for surface_name, control in required.items():
-            rect = _widget_bounds(widget, control)
-            bounds = (rect.left(), rect.top(), rect.right() + 1, rect.bottom() + 1)
-            _assert_region_has_no_unpainted_block(
-                captured, bounds, surface_name=surface_name
-            )
-            _assert_region_matches_reference(
-                captured,
-                bounds,
-                qt_reference_image(control.grab()),
-                surface_name=surface_name,
-                minimum_edge_recall=0.42 if control is widget.scroll_area else 0.70,
-                maximum_changed_pixel_ratio=0.55
-                if control is widget.scroll_area
-                else 1.0,
-            )
-
-
-def _widget_bounds(root: QWidget, control: QWidget):
-    top_left = control.mapTo(root, QPoint(0, 0))
-    return control.rect().translated(top_left)
-
-
-def _control_name(control: QWidget) -> str:
-    text_getter = getattr(control, "text", None)
-    if callable(text_getter):
-        text = " ".join(str(text_getter()).split())
-        if text:
-            return text
-    return control.objectName() or type(control).__name__
 
 
 def _assert_no_clipped_inline_actions(widget: QWidget, output_path: Path) -> None:
@@ -1189,370 +936,6 @@ def _assert_no_clipped_inline_actions(widget: QWidget, output_path: Path) -> Non
                 f"{output_path.name}: {button.text()} width={button.width()} "
                 f"needed={text_width}"
             )
-
-
-def _base_scan() -> dict[str, Any]:
-    paths = [f"{DATA_ROOT}/label/{subject}T.mat" for subject in SUBJECTS]
-    return {
-        "source_path": DATA_ROOT,
-        "source_kind": "file",
-        "eeg_files": [f"{DATA_ROOT}/{subject}T.gdf" for subject in SUBJECTS],
-        "label_carriers": paths,
-        "label_carrier_sources": dict.fromkeys(paths, "auto"),
-        "bids": {"is_bids": False, "events_files": []},
-    }
-
-
-def _converted_label_table_dialog() -> ConvertedLabelTableDialog:
-    style_source = _main_dialog()
-    dialog = ConvertedLabelTableDialog()
-    dialog.setStyleSheet(style_source.styleSheet())
-    style_source.close()
-    style_source.deleteLater()
-    return dialog
-
-
-def _main_dialog() -> DataInterpretationPreviewDialog:
-    return DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result=_base_scan(),
-        preview={
-            "summary": "Found 3 EEG file(s) and 3 label/event carrier(s).",
-            "source_selection": "3 selected file(s)",
-            "metadata_preview": _metadata_rows(),
-            "label_carrier_preview": _label_carriers(),
-            "confirmation_items": [
-                "Confirm session metadata for A01T.gdf.",
-                "Confirm label placement for A01T.mat: 6 selected EEG events have no label.",
-            ],
-        },
-        validation_decision={"decision": "needs_confirmation"},
-    )
-
-
-def _many_labels_dialog() -> DataInterpretationPreviewDialog:
-    scan = _base_scan()
-    carriers = []
-    paths = []
-    for index in range(1, 13):
-        path = f"{DATA_ROOT}/label/A{index:02d}T.mat"
-        paths.append(path)
-        carriers.append(
-            {
-                "path": path,
-                "name": Path(path).name,
-                "format": "MAT",
-                "source_kind": "auto_discovered" if index <= 6 else "user_added",
-                "source_location": (
-                    ""
-                    if index <= 6
-                    else "/mnt/d/workspace_v2/projects/lab/XBrainLab/external-labels"
-                ),
-                "selected_label_field": "classlabel",
-                "selected_anchor": "trial order",
-                "time_model": "trial_order",
-                "granularity": "trial",
-                "placement_method": "eeg_event",
-            }
-        )
-    scan["label_carriers"] = paths
-    scan["label_carrier_sources"] = {
-        path: "auto" if index <= 6 else "/external-labels"
-        for index, path in enumerate(paths, start=1)
-    }
-    return DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result=scan,
-        preview={
-            "summary": "Found 3 EEG file(s) and 12 label/event carrier(s).",
-            "source_selection": "3 selected file(s)",
-            "metadata_preview": _metadata_rows(),
-            "label_carrier_preview": carriers,
-        },
-        validation_decision={"decision": "needs_confirmation"},
-    )
-
-
-def _internal_events_dialog() -> DataInterpretationPreviewDialog:
-    return DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={**_base_scan(), "label_carriers": []},
-        preview={
-            "summary": "Found 3 EEG file(s).",
-            "source_selection": "3 selected file(s)",
-            "metadata_preview": _metadata_rows(),
-            "internal_event_preview": {
-                "pattern_status": "Shared event pattern detected",
-                "candidate_label_events": [
-                    event("769", "Class label", 216, "Repeats once per trial"),
-                    event("770", "Class label", 216, "Repeats once per trial"),
-                    event("771", "Class label", 216, "Repeats once per trial"),
-                    event(
-                        "772",
-                        "Class label",
-                        144,
-                        "Missing in A03T.gdf",
-                        coverage="2/3 files",
-                    ),
-                ],
-                "not_used_events": [
-                    event("768", "Trial timing", 864, "Trial start marker"),
-                    event("1023", "Exclude bad trials", 18, "Rejected trial marker"),
-                    event("32766", "Ignore", 3, "System / boundary marker"),
-                ],
-            },
-        },
-        validation_decision={"decision": "needs_confirmation"},
-    )
-
-
-def _loaded_label_files_dialog() -> DataInterpretationPreviewDialog:
-    return DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            **_base_scan(),
-            "eeg_files": [
-                f"{DATA_ROOT}/A01T.gdf",
-            ],
-            "label_carriers": [
-                f"{DATA_ROOT}/label/A01T.mat",
-            ],
-        },
-        preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
-            "source_selection": "1 selected file",
-            "metadata_preview": [_metadata_rows()[0]],
-            "label_carrier_preview": [_label_carriers()[0]],
-            "internal_event_preview": external_events(coverage="3/3 files"),
-        },
-        validation_decision={"decision": "needs_confirmation"},
-    )
-
-
-def _bids_events_dialog() -> DataInterpretationPreviewDialog:
-    events_path = f"{DATA_ROOT}/bids/sub-01_task-mi_run-01_events.tsv"
-    return DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": f"{DATA_ROOT}/bids",
-            "source_kind": "bids",
-            "eeg_files": [
-                f"{DATA_ROOT}/bids/sub-01_task-mi_run-01_raw.fif",
-            ],
-            "label_carriers": [events_path],
-            "bids": {
-                "is_bids": True,
-                "subjects": ["01"],
-                "sessions": [],
-                "tasks": ["mi"],
-                "runs": ["01"],
-                "events_files": [events_path],
-                "has_participants_tsv": False,
-            },
-        },
-        preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
-            "source_selection": "BIDS folder",
-            "metadata_preview": [_metadata_rows()[0]],
-            "label_carrier_preview": [
-                {
-                    "path": events_path,
-                    "name": "sub-01_task-mi_run-01_events.tsv",
-                    "format": "BIDS events",
-                    "bids_event_columns": ["onset", "duration", "trial_type"],
-                    "label_candidates": ["trial_type"],
-                    "anchor_candidates": ["onset"],
-                    "time_field_candidates": ["onset"],
-                    "duration_candidates": ["duration"],
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "selected_duration_field": "duration",
-                    "time_model": "seconds",
-                    "placement_method": "interval",
-                    "granularity": "trial",
-                    "label_value_counts": {
-                        "left_hand": 72,
-                        "right_hand": 72,
-                        "feet": 72,
-                        "tongue": 72,
-                    },
-                    "value_decisions": {
-                        value: {
-                            "role": "unknown",
-                            "keep_event": None,
-                            "use_as_class": None,
-                            "suggested_name": name,
-                            "decision": "unresolved",
-                            "decision_source": "unresolved",
-                            "provenance": "observed:BIDS events:trial_type",
-                            "count": 72,
-                        }
-                        for value, name in {
-                            "left_hand": "Left hand",
-                            "right_hand": "Right hand",
-                            "feet": "Feet",
-                            "tongue": "Tongue",
-                        }.items()
-                    },
-                    "placement_review": {
-                        "method": "interval",
-                        "status": "ready",
-                        "label_field": "trial_type",
-                        "time_field": "onset",
-                        "duration_field": "duration",
-                        "label_rows": 288,
-                        "numeric_rows": 288,
-                        "duration_numeric_rows": 288,
-                        "summary": (
-                            "288 labels have onset and duration fields from events.tsv."
-                        ),
-                    },
-                    "warnings": [
-                        "events.json sidecar is missing; class names need review."
-                    ],
-                },
-            ],
-        },
-        validation_decision={
-            "decision": "needs_confirmation",
-            "action_items": [
-                {
-                    "target_step": "Match Labels",
-                    "issue": "Confirm BIDS class names.",
-                    "impact": (
-                        "events.json was not found, so class descriptions come "
-                        "from raw trial_type values."
-                    ),
-                    "next_action": "Confirm class names in Match Labels.",
-                    "severity": "needs_confirmation",
-                }
-            ],
-        },
-    )
-
-
-def _conversion_fallback_dialog() -> DataInterpretationPreviewDialog:
-    label_path = f"{DATA_ROOT}/custom_labels.mat"
-    return DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            **_base_scan(),
-            "eeg_files": [
-                f"{DATA_ROOT}/A01T.gdf",
-            ],
-            "label_carriers": [label_path],
-        },
-        preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
-            "source_selection": "1 selected file",
-            "metadata_preview": [_metadata_rows()[0]],
-            "label_carrier_preview": [
-                {
-                    "path": label_path,
-                    "name": "custom_labels.mat",
-                    "format": "MAT",
-                    "label_candidates": [],
-                    "anchor_candidates": [],
-                    "selected_label_field": "",
-                    "selected_anchor": "",
-                    "time_model": "",
-                    "granularity": "",
-                    "placement_method": "eeg_event",
-                    "role": "external labels",
-                }
-            ],
-        },
-        validation_decision={"decision": "blocked"},
-    )
-
-
-def _review_import_dialog() -> DataInterpretationPreviewDialog:
-    metadata_rows = _metadata_rows()
-    for row in metadata_rows:
-        row["task"] = {"value": "", "decision": "needs_confirmation"}
-    return DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result=_base_scan(),
-        preview={
-            "summary": "Found 3 EEG file(s) and 3 label/event carrier(s).",
-            "source_selection": "3 selected file(s)",
-            "metadata_preview": metadata_rows,
-            "label_carrier_preview": _label_carriers(),
-            "resource_preflight": {
-                "risk_level": "safe",
-                "requires_confirmation": False,
-                "issues": [],
-                "warnings": [],
-                "unknowns": [],
-                "message": "Resource check: Safe",
-                "required_memory_bytes": 2 * 1024**3,
-                "available_memory_bytes": 24 * 1024**3,
-            },
-        },
-        validation_decision={
-            "decision": "safe",
-            "action_items": [
-                {
-                    "target_step": "Review and Import",
-                    "issue": "Optional session values were inferred",
-                    "impact": (
-                        "Session T was inferred from the selected file names for "
-                        "A01T.gdf, A02T.gdf, and A03T.gdf."
-                    ),
-                    "next_action": (
-                        "No action is required unless the import summary is unexpected."
-                    ),
-                    "severity": "warning",
-                },
-            ],
-        },
-    )
-
-
-def _metadata_rows() -> list[dict[str, Any]]:
-    return [
-        {
-            "file": f"{subject}T.gdf",
-            "subject": {"value": subject, "decision": "safe"},
-            "session": {"value": "T", "decision": "needs_confirmation"},
-            "task": {"value": "motor-imagery", "decision": "safe"},
-            "run": {"value": "01", "decision": "safe"},
-        }
-        for subject in SUBJECTS
-    ]
-
-
-def _label_carriers() -> list[dict[str, Any]]:
-    return [
-        {
-            "path": f"{DATA_ROOT}/label/{subject}T.mat",
-            "name": f"{subject}T.mat",
-            "format": "MAT",
-            "target_file": f"{subject}T.gdf",
-            "label_candidates": ["classlabel"],
-            "anchor_candidates": ["trial order"],
-            "event_code_candidates": ["event_code"],
-            "selected_label_field": "classlabel",
-            "selected_anchor": "trial order",
-            "selected_target_event_codes": list(EVENT_CLASSES),
-            "label_row_count": 282,
-            "label_value_counts": {"1": 72, "2": 70, "3": 70, "4": 70},
-            "time_model": "trial_order",
-            "granularity": "trial",
-            "placement_method": "eeg_event",
-            "role": "external labels",
-            "placement_review": {
-                "method": "eeg_event",
-                "status": "ready",
-                "label_field": "classlabel",
-                "label_rows": 282,
-                "selected_eeg_events": 282,
-                "matched": 282,
-                "summary": "282 label rows match 282 selected EEG events.",
-            },
-        }
-        for subject in SUBJECTS
-    ]
 
 
 if __name__ == "__main__":

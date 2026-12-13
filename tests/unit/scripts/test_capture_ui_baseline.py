@@ -17,9 +17,9 @@ from scripts.validation.capture_ui_baseline import (
     _prepare_capture_step,
     _validate_consecutive_frames,
     build_ui_baseline_evidence,
+    compare_ui_artifacts,
     compare_ui_images,
     is_nearly_black,
-    validate_ui_artifacts,
     validate_ui_baseline_evidence,
 )
 from scripts.validation.run_native_platform_product_smoke import (
@@ -140,7 +140,10 @@ def test_baseline_evidence_binds_candidate_references_and_source(tmp_path, monke
         Image.new("RGB", (24, 16), (32, 48, 64)).save(candidate_dir / filename)
         Image.new("RGB", (24, 16), (32, 48, 64)).save(reference_dir / filename)
     source_identity = collect_source_identity(refresh=True)
+    measured, summary = compare_ui_artifacts(candidate_dir, reference_dir=reference_dir)
+    assert measured is not None, summary
     payload = build_ui_baseline_evidence(
+        comparisons=measured,
         output_dir=candidate_dir,
         reference_dir=reference_dir,
         source_identity=source_identity,
@@ -172,6 +175,8 @@ def test_baseline_evidence_binds_candidate_references_and_source(tmp_path, monke
     ok, reason = verify(payload)
     assert ok, reason
     assert payload["passed"] is True
+    ok, reason = verify({**payload, "shutdown": {}})
+    assert not ok and reason == "UI baseline did not publish a clean terminal shutdown."
     environment = payload["capture_environment"]
     assert isinstance(environment, dict)
     for update in (
@@ -196,36 +201,6 @@ def test_baseline_evidence_binds_candidate_references_and_source(tmp_path, monke
     ok, reason = verify(payload)
     assert not ok
     assert "references changed" in reason
-
-
-def test_baseline_evidence_rejects_missing_clean_shutdown(tmp_path):
-    candidate_dir = tmp_path / "candidate"
-    reference_dir = tmp_path / "references"
-    candidate_dir.mkdir()
-    reference_dir.mkdir()
-    for filename in EXPECTED_UI_ARTIFACTS:
-        Image.new("RGB", (24, 16), (32, 48, 64)).save(candidate_dir / filename)
-        Image.new("RGB", (24, 16), (32, 48, 64)).save(reference_dir / filename)
-    source_identity = collect_source_identity(refresh=True)
-    payload = build_ui_baseline_evidence(
-        output_dir=candidate_dir,
-        reference_dir=reference_dir,
-        source_identity=source_identity,
-        qt_platform="offscreen",
-        qt_style="fusion",
-        device_pixel_ratio=1.0,
-        shutdown={},
-    )
-
-    ok, reason = validate_ui_baseline_evidence(
-        payload,
-        output_dir=candidate_dir,
-        reference_dir=reference_dir,
-        current_source_identity=source_identity,
-    )
-
-    assert ok is False
-    assert reason == "UI baseline did not publish a clean terminal shutdown."
 
 
 def test_shutdown_snapshot_requires_owned_work_to_be_idle():
@@ -291,39 +266,30 @@ def test_prepare_capture_step_opens_ai_dock_on_dataset_page(qapp):
     window.agent_manager.update_ai_btn_state.assert_called_once_with(True)
 
 
-def test_validate_ui_artifacts_detects_missing_files(tmp_path: Path):
-    status, summary = validate_ui_artifacts(tmp_path, reference_dir=tmp_path / "refs")
-
-    assert status == "fail"
-    assert "Missing UI artifacts" in summary
-
-
-def test_validate_ui_artifacts_accepts_visible_files(tmp_path: Path):
-    reference_dir = tmp_path / "refs"
-    reference_dir.mkdir()
-    for filename in EXPECTED_UI_ARTIFACTS:
-        Image.new("RGB", (20, 20), (255, 255, 255)).save(tmp_path / filename)
-        Image.new("RGB", (20, 20), (255, 255, 255)).save(reference_dir / filename)
-
-    status, summary = validate_ui_artifacts(tmp_path, reference_dir=reference_dir)
-
-    assert status == "pass"
-    assert "match approved references" in summary
-
-
-def test_validate_ui_artifacts_fails_when_reference_images_drift(tmp_path: Path):
-    reference_dir = tmp_path / "refs"
-    reference_dir.mkdir()
-    for filename in EXPECTED_UI_ARTIFACTS:
-        Image.new("RGB", (20, 20), (255, 255, 255)).save(reference_dir / filename)
-        Image.new("RGB", (20, 20), (255, 255, 255)).save(tmp_path / filename)
-
-    Image.new("RGB", (20, 20), (0, 0, 0)).save(tmp_path / EXPECTED_UI_ARTIFACTS[0])
-
-    status, summary = validate_ui_artifacts(tmp_path, reference_dir=reference_dir)
-
-    assert status == "fail"
-    assert "Nearly black UI artifacts" in summary
+@pytest.mark.parametrize(
+    ("color", "reason"),
+    [
+        (None, "Missing UI artifacts"),
+        (0, "Nearly black UI artifacts"),
+        (90, "UI baseline drift"),
+        (255, "match approved references"),
+    ],
+)
+def test_compare_ui_artifacts_requires_all_usable_matching_frames(
+    tmp_path, color, reason
+):
+    references = tmp_path / "refs"
+    references.mkdir()
+    for index, filename in enumerate(EXPECTED_UI_ARTIFACTS):
+        frame = Image.new("RGB", (20, 20), "white")
+        frame.save(references / filename)
+        if index:
+            frame.save(tmp_path / filename)
+        elif color is not None:
+            Image.new("RGB", frame.size, (color,) * 3).save(tmp_path / filename)
+    measured, summary = compare_ui_artifacts(tmp_path, reference_dir=references)
+    assert (measured is not None) == (color == 255)
+    assert reason in summary
 
 
 def test_compare_ui_images_detects_visual_drift(tmp_path: Path):

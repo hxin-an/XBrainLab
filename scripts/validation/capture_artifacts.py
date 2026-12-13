@@ -7,7 +7,9 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
@@ -150,28 +152,93 @@ def publication_io_path(path: Path) -> Path:
     return Path(_windows_extended_path(path)) if os.name == "nt" else path
 
 
-def replace_capture_directory(staged: Path, destination: Path) -> None:
-    """Install a complete capture and restore its predecessor on publication failure."""
-    if not destination.exists():
+def _capture_inventory(root: Path) -> set[Path]:
+    """Walk real directories only, including the root. Never follow junctions."""
+    paths: set[Path] = set()
+    pending = [root]
+    while pending:
+        entry = pending.pop()
+        info = entry.lstat()
+        if stat.S_ISLNK(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError(
+                f"Refusing to replace a linked capture entry: {entry.name}"
+            )
+        if stat.S_ISDIR(info.st_mode):
+            pending.extend(entry.iterdir())
+        elif stat.S_ISREG(info.st_mode):
+            paths.add(entry.relative_to(root))
+        else:
+            raise ValueError(f"Unexpected capture entry: {entry.name}")
+    return paths
+
+
+def _capture_generator(path: Path) -> str:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    run = data.get("artifact_run", data) if isinstance(data, dict) else None
+    generator = run.get("generator") if isinstance(run, dict) else None
+    if not isinstance(generator, str) or not generator:
+        raise ValueError(f"Unrecognized capture manifest {path.name}.")
+    return generator
+
+
+def replace_capture_directory(
+    staged: Path, destination: Path, *, manifest: str, variable_files: bool = False
+) -> None:
+    """Only replace an empty directory or a previous run of this generator."""
+    if not destination.exists() and not destination.is_symlink():
         staged.replace(destination)
         return
+    expected = _capture_inventory(staged)
+    original = _capture_inventory(destination)
+    if original and Path(manifest) not in original:
+        raise ValueError(f"Missing previous capture manifest {manifest}.")
+    extras = original - expected
+    if extras and not variable_files:
+        raise ValueError("Capture directory contains unrelated data.")
     backup_root = Path(
         tempfile.mkdtemp(prefix=f".{destination.name}-backup-", dir=destination.parent)
     )
     previous = backup_root / "previous"
+
+    def install() -> None:
+        # Recheck the actual tree we moved before it becomes disposable.
+        if _capture_inventory(previous) != original:
+            raise ValueError("Capture inventory changed during publication.")
+        if original and _capture_generator(previous / manifest) != _capture_generator(
+            staged / manifest
+        ):
+            raise ValueError("Previous capture belongs to a different generator.")
+        staged.replace(destination)
+
     try:
         destination.replace(previous)
         try:
-            staged.replace(destination)
+            install()
         except BaseException:
             if not destination.exists():
                 previous.replace(destination)
             raise
-        shutil.rmtree(previous)
+        if extras:
+            # A new training run has unique weights. A failed DPI run can have fewer images.
+            print(f"Previous capture retained at {previous}", file=sys.stderr)
+        else:
+            shutil.rmtree(previous)
     finally:
         # A failed restore leaves the previous capture intact for recovery.
         if not previous.exists():
             backup_root.rmdir()
+
+
+def screenshot_manifest(
+    root: Path, filenames: Sequence[str]
+) -> dict[str, dict[str, Any]]:
+    """Bind relative filenames to inspected bytes for portable evidence."""
+    return {
+        name: {**inspect_screenshot_artifact(root / name), "path": name}
+        for name in filenames
+    }
 
 
 def collect_screenshot_artifacts(

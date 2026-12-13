@@ -51,7 +51,7 @@ def test_verified_capture_atomically_replaces_previous_directory(
 ):
     staging = tmp_path / "staging"
     latest = tmp_path / "latest"
-    latest.mkdir()
+    shutil.copytree(DEFAULT_OUTPUT_DIR, latest)
     (latest / "obsolete.png").write_bytes(b"previous run")
     shutil.copytree(DEFAULT_OUTPUT_DIR, staging)
     recorded_directory = Path(next(iter(captured_run["screenshots"].values()))).parent
@@ -61,6 +61,8 @@ def test_verified_capture_atomically_replaces_previous_directory(
     )
     assert published == latest, record.get("failure_reason")
     assert not (latest / "obsolete.png").exists()
+    (previous,) = tmp_path.glob(".latest-backup-*/previous/obsolete.png")
+    assert previous.read_bytes() == b"previous run"
     saved = json.loads(
         (latest / "human-like-walkthrough.json").read_text(encoding="utf-8")
     )
