@@ -6,6 +6,7 @@ import hashlib
 import json
 import shutil
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from scripts.validation.capture_human_like_product_walkthrough import (
     DEFAULT_OUTPUT_DIR,
     _relocate_artifact_payload,
     build_table_geometry_review,
+    build_workflow_contract_failures,
     publish_artifact_run,
     validate_walkthrough_payload,
 )
@@ -56,8 +58,17 @@ def test_verified_capture_atomically_replaces_previous_directory(
     shutil.copytree(DEFAULT_OUTPUT_DIR, staging)
     recorded_directory = Path(next(iter(captured_run["screenshots"].values()))).parent
     record = _relocate_artifact_payload(captured_run, recorded_directory, staging)
+    run = captured_run["artifact_run"]
     published = publish_artifact_run(
-        staging_dir=staging, output_dir=latest, payload=record, run_id="republication"
+        staging_dir=staging,
+        output_dir=latest,
+        payload=record,
+        run_id="republication",
+        source_identity_at_start=run["source_identity"],
+        source_identity_at_completion=run["source_identity"],
+        capture_started_at=datetime.fromisoformat(
+            run["capture_session"]["started_at_utc"]
+        ),
     )
     assert published == latest, record.get("failure_reason")
     assert not (latest / "obsolete.png").exists()
@@ -474,6 +485,20 @@ def test_published_artifact_rejects_forged_claims(captured_run, mutation, reason
     assert not ok and reason in diagnostic, diagnostic
 
 
+def test_failed_epoch_and_split_report_both_commands_and_missing_epochs(captured_run):
+    phases = deepcopy(captured_run["phases"])
+    assert not build_workflow_contract_failures(phases)
+    epoch = next(row for row in phases if row["phase"] == "epoch_creation")
+    epoch["workflow_state"]["epoch"]["exists"] = False
+    for key in ("epoch", "dataset"):
+        epoch["notes"][key].update(ok=False, error_type="precondition")
+    failures = build_workflow_contract_failures(phases)
+    assert "epoch_creation command create_epoch did not succeed" in failures
+    split = epoch["notes"]["dataset"]["command"]
+    assert f"epoch_creation command {split} did not succeed" in failures
+    assert "epoch_creation did not produce epochs" in failures
+
+
 def test_published_phases_reject_exchanged_retained_screenshots(captured_run):
     run = deepcopy(captured_run)
     first, second = run["phases"][:2]
@@ -486,6 +511,7 @@ def test_published_phases_reject_exchanged_retained_screenshots(captured_run):
 
     valid, diagnostic = validate_walkthrough_payload(run)
     assert not valid
+    assert len(diagnostic.split("; ")) == 2
     assert "app_startup screenshot does not match main_initial" in diagnostic
     assert (
         "main_window_initial_state screenshot does not match dataset_page" in diagnostic

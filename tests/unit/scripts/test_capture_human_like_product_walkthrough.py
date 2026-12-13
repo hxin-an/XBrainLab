@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1291,14 +1292,23 @@ def test_docked_widget_capture_falls_back_when_composed_grab_is_null(
     assert center == QColor("#d34dba").getRgb()[:3]
 
 
-def test_walkthrough_confirmation_publishes_a_terminal_result() -> None:
+def test_walkthrough_confirms_destructive_reset_and_publishes_one_terminal_result() -> (
+    None
+):
     controller = WalkthroughAssistantController()
     presentations: list[object] = []
     controller.response_presentation_ready.connect(presentations.append)
 
+    requests = []
+    controller.confirmation_requested.connect(requests.append)
     _admit_walkthrough_turn(controller, ASSISTANT_CONFIRM_CONFIRMATION_REQUEST)
-    request = controller.last_confirmation_request
+    (request,) = requests
     assert isinstance(request, AgentConfirmationRequest)
+    assert request == controller.last_confirmation_request
+    assert request.command_name == "reset_preprocessing"
+    assert request.parameter_rows == ()
+    assert request.description == "Reset preprocessing to the loaded raw data."
+    assert request.destructive is True
     controller.on_user_confirmation_resolved(
         AgentConfirmationResolution.for_request(
             request,
@@ -1332,79 +1342,45 @@ def test_walkthrough_stop_publishes_a_terminal_cancellation() -> None:
     assert controller.is_processing is False
 
 
-def test_walkthrough_clarification_is_plain_transcript_copy() -> None:
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (ASSISTANT_CLARIFICATION_REQUEST, ASSISTANT_WORKFLOW_CLARIFICATION_MESSAGE),
+        (ASSISTANT_BLOCKED_REQUEST, "Start a new session"),
+    ],
+)
+def test_walkthrough_transcript_copy_has_no_actions(text, expected):
     controller = WalkthroughAssistantController()
-    presentations: list[object] = []
-    controller.response_presentation_ready.connect(presentations.append)
-
-    _admit_walkthrough_turn(controller, ASSISTANT_CLARIFICATION_REQUEST)
-
-    assert len(presentations) == 1
-    presentation = cast(AssistantResponsePresentation, presentations[0])
-    assert presentation.text == ASSISTANT_WORKFLOW_CLARIFICATION_MESSAGE
-    assert not hasattr(presentation, "actions")
-
-
-def test_walkthrough_blocked_copy_does_not_attach_actions() -> None:
-    controller = WalkthroughAssistantController()
-    presentations: list[object] = []
-    controller.response_presentation_ready.connect(presentations.append)
-
-    _admit_walkthrough_turn(controller, ASSISTANT_BLOCKED_REQUEST)
-
-    assert len(presentations) == 1
-    presentation = cast(AssistantResponsePresentation, presentations[0])
-    assert "Start a new session" in presentation.text
-    assert not hasattr(presentation, "actions")
-
-
-def test_walkthrough_confirmation_marks_preprocessing_reset_as_destructive() -> None:
-    controller = WalkthroughAssistantController()
-    requests: list[object] = []
-    controller.confirmation_requested.connect(requests.append)
-
-    _admit_walkthrough_turn(controller, ASSISTANT_CONFIRM_CONFIRMATION_REQUEST)
-
-    assert len(requests) == 1
-    request = requests[0]
-    assert isinstance(request, AgentConfirmationRequest)
-    assert request.command_name == "reset_preprocessing"
-    assert request.parameter_rows == ()
-    assert request.description == "Reset preprocessing to the loaded raw data."
-    assert request.destructive is True
-
-
-def test_walkthrough_evaluation_uses_correlated_navigation_not_workflow_handoff() -> (
-    None
-):
-    controller = WalkthroughAssistantController()
-    handoffs = []
-    panel_requests = []
-    controller.workflow_ui_handoff_requested.connect(handoffs.append)
-    controller.panel_navigation_requested.connect(panel_requests.append)
-
-    _admit_walkthrough_turn(controller, ASSISTANT_EXISTING_UI_REQUEST)
-
-    assert handoffs == []
-    assert len(panel_requests) == 1
-    request = panel_requests[0]
-    assert isinstance(request, AssistantPanelNavigationRequest)
-    assert request.target is AssistantPanelTarget.EVALUATION
-    assert request.correlation == controller._active_turn
-    assert request.correlation is not None
-    assert controller.is_processing
+    responses = []
+    controller.response_presentation_ready.connect(responses.append)
+    _admit_walkthrough_turn(controller, text)
+    (response,) = responses
+    assert isinstance(response, AssistantResponsePresentation)
+    if text == ASSISTANT_CLARIFICATION_REQUEST:
+        assert response.text == expected
+    else:
+        assert expected in response.text
+    assert not hasattr(response, "actions")
 
 
 @pytest.mark.parametrize("success", [True, False])
 def test_walkthrough_navigation_accepts_one_current_terminal_only(success):
     controller = WalkthroughAssistantController()
-    presentations = []
-    terminals = []
+    handoffs, requests, presentations, terminals = [], [], [], []
+    controller.workflow_ui_handoff_requested.connect(handoffs.append)
+    controller.panel_navigation_requested.connect(requests.append)
     controller.response_presentation_ready.connect(presentations.append)
     controller.turn_finished.connect(terminals.append)
-    _admit_walkthrough_turn(controller, ASSISTANT_EXISTING_UI_REQUEST)
-    request = controller.last_panel_navigation
-    assert request is not None and request.correlation is not None
+    turn = _admit_walkthrough_turn(controller, ASSISTANT_EXISTING_UI_REQUEST)
+
+    assert handoffs == []
+    (request,) = requests
+    assert isinstance(request, AssistantPanelNavigationRequest)
+    assert request.target is AssistantPanelTarget.EVALUATION
+    assert request == controller.last_panel_navigation
+    assert request.correlation == turn.correlation == controller._active_turn
+    assert request.correlation is not None
+    assert controller.is_processing
     stale = AssistantPanelNavigationRequest(
         AssistantPanelTarget.EVALUATION,
         correlation=AssistantTurnCorrelation(
@@ -1482,153 +1458,86 @@ def test_data_import_visual_evidence_rejects_duplicate_or_wrong_step(tmp_path) -
     assert "Data Import walkthrough step screenshots are duplicated" in failures
 
 
-def test_step_navigation_pixel_guard_rejects_unpainted_label(qtbot, tmp_path) -> None:
-    widget = QWidget()
-    qtbot.addWidget(widget)
-    full_titles = (
-        "Choose EEG Data",
-        "Load Labels",
-        "Review Metadata",
-        "Match Labels",
-        "Review and Import",
-    )
-    labels: list[QLabel] = []
-    label_left = 10
-    for index, title in enumerate(full_titles, start=1):
-        label = QLabel(f"{index}. {title}", widget)
-        label_width = label.fontMetrics().horizontalAdvance(label.text()) + 20
-        label.setGeometry(label_left, 8, label_width, 34)
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        labels.append(label)
-        label_left += label_width + 10
-    widget.resize(max(label_left + 220, 1160), 110)
-    cancel = QPushButton("Cancel", widget)
-    cancel.setGeometry(10, 60, 90, 34)
-    next_button = QPushButton("Next: Load Labels", widget)
-    next_button.setObjectName("DataImportNextButton")
-    primary_left = widget.width() - 220
-    next_button.setGeometry(primary_left, 60, 200, 34)
-    apply_button = QPushButton("Confirm and Import", widget)
-    apply_button.setObjectName("DataImportConfirmButton")
-    apply_button.setGeometry(primary_left, 60, 200, 34)
-    apply_button.hide()
-    title = QLabel("Choose EEG Data", widget)
-    title.setObjectName("DataImportPanelTitle")
-    title.setGeometry(300, 44, 150, 24)
-    state = cast(Any, widget)
-    state.step_labels = labels
-    state.cancel_button = cancel
-    state.next_button = next_button
-    state.apply_button = apply_button
-    widget.show()
-    qtbot.wait(20)
+@pytest.fixture
+def import_wizard(qtbot):
+    from scripts.validation.data_import_capture_fixtures import main_dialog
 
-    empty = tmp_path / "empty.png"
-    Image.new("RGB", (widget.width(), widget.height()), "#1e1e1e").save(empty)
-    with pytest.raises(RuntimeError, match="not fully rendered"):
-        _assert_step_navigation_rendered(widget, empty)
+    wizard = main_dialog()
+    qtbot.addWidget(wizard)
+    with qtbot.waitExposed(wizard):
+        wizard.show()
+    return wizard
 
-    painted = tmp_path / "painted.png"
-    image = Image.new("RGB", (widget.width(), widget.height()), "#1e1e1e")
-    first = labels[0].geometry()
-    ImageDraw.Draw(image).rectangle(
-        (first.left(), first.top(), first.right(), first.bottom()),
-        fill="#23303a",
-    )
-    image.save(painted)
-    with pytest.raises(RuntimeError, match="not fully rendered"):
-        _assert_step_navigation_rendered(widget, painted)
 
-    styled_blank = tmp_path / "styled-blank.png"
-    image = Image.new("RGB", (widget.width(), widget.height()), "#1e1e1e")
-    draw = ImageDraw.Draw(image)
-    draw.rectangle(
-        (first.left(), first.top(), first.right(), first.bottom()),
-        fill="#23303a",
-        outline="#5b7db1",
-        width=1,
-    )
-    image.save(styled_blank)
-    with pytest.raises(RuntimeError, match="not fully rendered"):
-        _assert_step_navigation_rendered(widget, styled_blank)
+def test_step_navigation_pixel_guard_rejects_unpainted_label(import_wizard, tmp_path):
+    wizard = import_wizard
+    path = tmp_path / "stepper.png"
+    assert wizard.grab().save(str(path))
+    _assert_step_navigation_rendered(wizard, path)
 
-    text_painted = tmp_path / "text-painted.png"
-    assert widget.grab().save(str(text_painted))
-    _assert_step_navigation_rendered(widget, text_painted)
+    first = wizard.step_labels[0]
+    origin = first.mapTo(wizard, QPoint())
+    with Image.open(path) as frame:
+        scale = frame.width / wizard.width()
+        bounds = (
+            int(origin.x() * scale),
+            int(origin.y() * scale),
+            int((origin.x() + first.width()) * scale),
+            int((origin.y() + first.height()) * scale),
+        )
+        painted = frame.convert("RGB")
+    for fill, outline in (("#1e1e1e", None), ("#23303a", None), ("#23303a", "#5b7db1")):
+        damaged = painted.copy()
+        ImageDraw.Draw(damaged).rectangle(bounds, fill=fill, outline=outline)
+        damaged.save(path)
+        with pytest.raises(RuntimeError, match="not fully rendered"):
+            _assert_step_navigation_rendered(wizard, path)
 
-    next_button.setText("Next: Match Labels")
-    assert widget.grab().save(str(text_painted))
+
+def test_import_review_primary_must_match_active_step(import_wizard, qapp, tmp_path):
+    wizard = import_wizard
+    path = tmp_path / "footer.png"
+
+    def check():
+        assert wizard.grab().save(str(path))
+        _assert_step_navigation_rendered(wizard, path)
+
+    wizard.next_button.setText("Next: Match Labels")
     with pytest.raises(RuntimeError, match="stale primary action"):
-        _assert_step_navigation_rendered(widget, text_painted)
-
-    next_button.hide()
-    apply_button.show()
-    assert widget.grab().save(str(text_painted))
+        check()
+    wizard.next_button.hide()
+    wizard.apply_button.show()
     with pytest.raises(RuntimeError, match="stale primary action"):
-        _assert_step_navigation_rendered(widget, text_painted)
+        check()
 
-    title.setText("Review and Import")
-    title.resize(240, 24)
+    walkthrough_module.show_dialog_step(wizard, "Review and Import", qapp)
     for action in ("Import EEG Data", "Confirm and Import", "Apply Remap"):
-        apply_button.setText(action)
-        assert widget.grab().save(str(text_painted))
-        _assert_step_navigation_rendered(widget, text_painted)
+        wizard.apply_button.setText(action)
+        check()
 
 
 @pytest.mark.parametrize("missing", ["step", "title", "cancel", "primary"])
 def test_step_navigation_contract_rejects_missing_expected_controls(
-    qtbot,
-    tmp_path,
-    missing: str,
-) -> None:
-    widget = QWidget()
-    qtbot.addWidget(widget)
-    widget.resize(980, 110)
-    labels = [
-        QLabel(f"{index}. {title}", widget)
-        for index, title in enumerate(
-            (
-                "Choose EEG Data",
-                "Load Labels",
-                "Review Metadata",
-                "Match Labels",
-                "Review and Import",
-            ),
-            start=1,
+    import_wizard, tmp_path, missing
+):
+    wizard = import_wizard
+    if missing == "step":
+        wizard.step_labels = wizard.step_labels[:-1]
+    elif missing == "title":
+        (title,) = (
+            label
+            for label in wizard.findChildren(QLabel, "DataImportPanelTitle")
+            if label.isVisibleTo(wizard)
         )
-    ]
-    for index, label in enumerate(labels):
-        label.setGeometry(10 + index * 190, 8, 180, 34)
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    cancel = QPushButton("Cancel", widget)
-    cancel.setGeometry(10, 60, 90, 34)
-    primary = QPushButton("Next: Load Labels", widget)
-    primary.setObjectName("DataImportNextButton")
-    primary.setGeometry(770, 60, 190, 34)
-    hidden_apply = QPushButton("Confirm and Import", widget)
-    hidden_apply.setObjectName("DataImportConfirmButton")
-    hidden_apply.hide()
-    title = QLabel("Choose EEG Data", widget)
-    title.setObjectName("DataImportPanelTitle")
-    title.setGeometry(300, 44, 150, 24)
-    state = cast(Any, widget)
-    state.step_labels = labels[:-1] if missing == "step" else labels
-    state.cancel_button = cancel
-    state.next_button = primary
-    state.apply_button = hidden_apply
-    widget.show()
-    qtbot.wait(20)
-    if missing == "title":
         title.hide()
     elif missing == "cancel":
-        cancel.hide()
-    elif missing == "primary":
-        primary.hide()
-    screenshot = tmp_path / f"missing-{missing}.png"
-    assert widget.grab().save(str(screenshot))
-
+        wizard.cancel_button.hide()
+    else:
+        wizard.next_button.hide()
+    path = tmp_path / f"missing-{missing}.png"
+    assert wizard.grab().save(str(path))
     with pytest.raises(RuntimeError):
-        _assert_step_navigation_rendered(widget, screenshot)
+        _assert_step_navigation_rendered(wizard, path)
 
 
 def test_import_review_rejects_missing_step_navigation_owner(qtbot, tmp_path) -> None:
@@ -2087,27 +1996,39 @@ def test_publishing_preserves_references_to_a_sibling_capture(tmp_path):
         ("human-like-walkthrough-runs/current", "human-like-walkthrough-runs"),
     ],
 )
-def test_failed_artifact_run_does_not_mix_with_latest_success(
-    tmp_path,
-    latest_path,
-    retained_dir,
-    source_identity_snapshot: Mapping[str, Any],
-) -> None:
+@pytest.mark.parametrize("status", ["passed", "failed"])
+def test_unverified_run_keeps_previous_success_and_publishes_failure(
+    tmp_path, latest_path, retained_dir, status, source_identity_snapshot, monkeypatch
+):
     latest = tmp_path / latest_path
     latest.mkdir(parents=True)
     (latest / "old.png").write_bytes(b"old-screenshot")
     (latest / "human-like-walkthrough.md").write_text("old report", encoding="utf-8")
-    staging = tmp_path / ".walkthrough-staging-run-failed"
+    staging = tmp_path / ".walkthrough-staging"
     staging.mkdir()
-    new_image = staging / "new.png"
-    new_image.write_bytes(b"new-screenshot")
+    current = staging / "new.png"
+    current.write_bytes(b"new-screenshot")
     payload = {
-        "status": "failed",
-        "screenshots": {"new": str(new_image)},
+        "status": status,
+        "screenshots": {"new": str(current)},
+        "shutdown_snapshot": {
+            "close_attempt_id": "test-close",
+            "application_closed": True,
+            "pre_close_application_idle": True,
+            "pre_close_remaining_workers": 0,
+            "pre_close_remaining_subprocesses": 0,
+        },
         "phases": [],
-        "pass_fail_summary": {"passed": False},
+        "pass_fail_summary": {"passed": status == "passed", "failed_checks": []},
     }
+    rename = Path.replace
 
+    def reject_live_staging_rename(path, target):
+        if path == staging:
+            raise PermissionError("live staging directory is still open")
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "replace", reject_live_staging_rename)
     published = publish_artifact_run(
         staging_dir=staging,
         output_dir=latest,
@@ -2115,23 +2036,28 @@ def test_failed_artifact_run_does_not_mix_with_latest_success(
         run_id="run-failed",
         source_identity_at_start=source_identity_snapshot,
         source_identity_at_completion=source_identity_snapshot,
+        capture_started_at=datetime.now(UTC),
     )
 
     assert published == tmp_path / retained_dir / "run-failed"
+    assert not staging.exists()
     assert (latest / "old.png").read_bytes() == b"old-screenshot"
-    assert (latest / "human-like-walkthrough.md").read_text(encoding="utf-8") == (
-        "old report"
-    )
+    assert (latest / "human-like-walkthrough.md").read_text(
+        encoding="utf-8"
+    ) == "old report"
     assert (published / "new.png").read_bytes() == b"new-screenshot"
     assert not (published / "old.png").exists()
     assert payload["screenshots"]["new"] == str(published / "new.png")
     assert payload["artifact_run"]["screenshot_sha256"]["new"]
+    assert payload["artifact_run"]["status"] == payload["status"] == "failed"
+    if status == "passed":
+        assert "phase sequence" in payload["failure_reason"]
 
 
 @pytest.fixture
 def scan_command():
     return SimpleNamespace(
-        success=True,
+        ok=True,
         command_name="scan_source",
         message="Scan ready.",
         error_type=SimpleNamespace(value="none"),
@@ -2177,74 +2103,38 @@ def test_required_command_payload_rejects_missing_or_wrong_diagnostics(
         )
 
 
-def test_main_returns_nonzero_when_walkthrough_artifact_fails(
-    monkeypatch,
-    tmp_path,
-    source_identity_snapshot: Mapping[str, Any],
-) -> None:
-    class FakeApplication:
-        def setStyle(self, _style: str) -> None:
-            return None
-
-    failed_payload = {
-        "status": "failed",
-        "failure_reason": "walkthrough failed",
-        "screenshots": {},
-        "phases": [],
-        "pass_fail_summary": {"passed": False},
-    }
+def test_failed_walkthrough_cli_publishes_diagnostic_and_source_fingerprint(
+    monkeypatch, tmp_path, qapp, capture_cli_style, source_identity_snapshot
+):
     output_dir = tmp_path / "walkthrough-runs" / "current"
-    monkeypatch.setattr(
-        walkthrough_module, "QApplication", lambda _argv: FakeApplication()
-    )
-    monkeypatch.setattr(
-        walkthrough_module,
-        "capture_walkthrough",
-        lambda _app, _staging: failed_payload,
-    )
-    monkeypatch.setattr(
-        walkthrough_module,
-        "publish_artifact_run",
-        lambda **_kwargs: output_dir,
-    )
-    monkeypatch.setattr(
-        walkthrough_module,
-        "collect_source_identity",
-        lambda *_args, **_kwargs: source_identity_snapshot,
-    )
-    monkeypatch.setattr(
-        walkthrough_module.sys,
-        "argv",
-        ["capture_human_like_product_walkthrough.py", "--output-dir", str(output_dir)],
-    )
-
-    assert walkthrough_module.main() == 1
-
-
-def test_failed_markdown_surfaces_manifest_fingerprint_and_dirty_evidence() -> None:
-    payload = {
+    source = {**source_identity_snapshot, "dirty": True}
+    failed = {
         "status": "failed",
         "failure_reason": "scan contract failed",
-        "claim_boundary": claim_boundary(),
-        "artifact_run": {
-            "run_id": "run-failed",
-            "generated_at_utc": "2026-07-16T00:00:00+00:00",
-            "source_identity": {
-                "commit_sha": "abc123",
-                "dirty": True,
-                "source_digest": "source-sha256",
-            },
-            "screenshot_sha256": {},
-        },
-        "phases": [],
         "screenshots": {},
+        "phases": [],
         "pass_fail_summary": {"passed": False},
     }
-
-    rendered = render_markdown(payload)
-
+    monkeypatch.setattr(walkthrough_module, "capture_walkthrough", lambda *_: failed)
+    monkeypatch.setattr(
+        walkthrough_module, "collect_source_identity", lambda *_, **__: source
+    )
+    monkeypatch.setattr(
+        walkthrough_module.sys, "argv", ["walkthrough", "--output-dir", str(output_dir)]
+    )
+    with patch.object(
+        walkthrough_module,
+        "QApplication",
+        return_value=qapp,
+        platformName=qapp.platformName,
+    ):
+        assert walkthrough_module.main() == 1
+    assert not output_dir.exists()
+    (report,) = output_dir.parent.glob("*/human-like-walkthrough.md")
+    rendered = report.read_text(encoding="utf-8")
+    assert "scan contract failed" in rendered
     assert "working tree dirty: `True`" in rendered
-    assert "source fingerprint: `source-sha256`" in rendered
+    assert f"source fingerprint: `{source['source_digest']}`" in rendered
 
 
 def test_publication_keeps_nested_training_artifacts(
@@ -2262,6 +2152,7 @@ def test_publication_keeps_nested_training_artifacts(
             staging_dir=staging,
             output_dir=root / "current",
             run_id="deep-training",
+            capture_started_at=datetime.now(UTC),
             payload={"status": "failed", "screenshots": {}, "phases": []},
             source_identity_at_start=source_identity_snapshot,
             source_identity_at_completion=source_identity_snapshot,
@@ -2270,88 +2161,6 @@ def test_publication_keeps_nested_training_artifacts(
             publication_io_path(published / relative).read_bytes() == b"training-result"
         )
         assert not staging.exists()
-
-
-def test_self_reported_success_cannot_replace_verified_latest(
-    tmp_path,
-    source_identity_snapshot: Mapping[str, Any],
-) -> None:
-    latest = tmp_path / "walkthrough"
-    latest.mkdir()
-    (latest / "stale.png").write_bytes(b"stale")
-    staging = tmp_path / ".walkthrough-staging-run-passed"
-    staging.mkdir()
-    current = staging / "current.png"
-    current.write_bytes(b"current")
-    payload = {
-        "status": "passed",
-        "screenshots": {"current": str(current)},
-        "shutdown_snapshot": {
-            "close_attempt_id": "test-close",
-            "application_closed": True,
-            "pre_close_application_idle": True,
-            "pre_close_remaining_workers": 0,
-            "pre_close_remaining_subprocesses": 0,
-        },
-        "phases": [],
-        "pass_fail_summary": {"passed": True, "failed_checks": []},
-    }
-
-    published = publish_artifact_run(
-        staging_dir=staging,
-        output_dir=latest,
-        payload=payload,
-        run_id="run-passed",
-        source_identity_at_start=source_identity_snapshot,
-        source_identity_at_completion=source_identity_snapshot,
-    )
-
-    assert published != latest
-    assert (latest / "stale.png").read_bytes() == b"stale"
-    assert (published / "current.png").read_bytes() == b"current"
-    assert payload["artifact_run"]["status"] == payload["status"] == "failed"
-    assert "phase sequence" in payload["failure_reason"]
-
-
-@pytest.mark.parametrize("status", ["passed", "failed"])
-def test_artifact_publication_does_not_rename_live_staging_directory(
-    monkeypatch,
-    tmp_path,
-    status,
-    source_identity_snapshot: Mapping[str, Any],
-) -> None:
-    output_dir = tmp_path / "walkthrough"
-    staging = tmp_path / f".walkthrough-staging-{status}"
-    staging.mkdir()
-    screenshot = staging / "screen.png"
-    screenshot.write_bytes(b"screen")
-    payload = {
-        "status": status,
-        "screenshots": {"screen": str(screenshot)},
-        "phases": [],
-        "pass_fail_summary": {"passed": status == "passed"},
-    }
-    original_replace = Path.replace
-
-    def reject_live_staging_rename(path: Path, target: Path) -> Path:
-        if path == staging:
-            raise PermissionError("live staging directory is still open")
-        return original_replace(path, target)
-
-    monkeypatch.setattr(Path, "replace", reject_live_staging_rename)
-
-    published = publish_artifact_run(
-        staging_dir=staging,
-        output_dir=output_dir,
-        payload=payload,
-        run_id=f"run-{status}",
-        source_identity_at_start=source_identity_snapshot,
-        source_identity_at_completion=source_identity_snapshot,
-    )
-
-    assert published.is_dir()
-    assert (published / "screen.png").read_bytes() == b"screen"
-    assert not staging.exists()
 
 
 def test_settle_window_geometry_reapplies_target_after_startup_timer(qtbot) -> None:
@@ -2429,43 +2238,8 @@ def test_visible_widget_snapshot_collects_chat_and_button_state(qtbot) -> None:
     )
 
 
-def test_phase_screenshot_cannot_be_exchanged_for_another_retained_frame(tmp_path):
-    screenshots = {}
-    for key, color in (("main_initial", "red"), ("dataset_page", "blue")):
-        path = tmp_path / SCREENSHOT_NAMES[key]
-        Image.new("RGB", (24, 24), color).save(path)
-        screenshots[key] = str(path)
-    phases = [
-        {"phase": "app_startup", "screenshot": screenshots["main_initial"]},
-        {
-            "phase": "main_window_initial_state",
-            "screenshot": screenshots["dataset_page"],
-        },
-    ]
-    review = build_ui_quality_review(phases, screenshots, {})
-
-    def issues():
-        return build_pass_fail_summary(phases, screenshots, review)["failed_checks"]
-
-    before = issues()
-    phases[0]["screenshot"], phases[1]["screenshot"] = (
-        phases[1]["screenshot"],
-        phases[0]["screenshot"],
-    )
-    assert set(issues()) - set(before) == {
-        "app_startup screenshot does not match main_initial",
-        "main_window_initial_state screenshot does not match dataset_page",
-    }
-
-
 def test_build_pass_fail_summary_requires_all_phases() -> None:
-    phases = [
-        {
-            "phase": REQUIRED_PHASES[0],
-            "visible_text": [],
-        }
-    ]
-
+    phases = [{"phase": REQUIRED_PHASES[0], "visible_text": []}]
     summary = build_pass_fail_summary(
         phases, {}, build_ui_quality_review(phases, {}, {})
     )
@@ -2474,52 +2248,21 @@ def test_build_pass_fail_summary_requires_all_phases() -> None:
     assert "missing phase" in "; ".join(summary["failed_checks"])
 
 
-def test_workflow_contract_rejects_failed_happy_path_command() -> None:
-    phases = [
-        {
-            "phase": "epoch_creation",
-            "workflow_state": {
-                "epoch": {"exists": False},
-                "dataset": {"available": False},
-            },
-            "notes": {
-                "epoch": {
-                    "command": "create_epoch",
-                    "ok": False,
-                    "error_type": "precondition",
-                },
-                "dataset": {
-                    "command": "configure_dataset_split",
-                    "ok": False,
-                    "error_type": "precondition",
-                },
-            },
-        },
-    ]
-
-    failures = build_workflow_contract_failures(phases)
-
-    assert "epoch_creation command create_epoch did not succeed" in failures
-    assert "epoch_creation did not produce epochs" in failures
-
-
-def test_workflow_contract_requires_reapply_after_recipe_reload() -> None:
-    phases = [
-        {
-            "phase": "data_interpretation_reapply_recipe",
-            "workflow_state": {},
-            "notes": {
-                "reapply": {"command": "apply_interpretation", "ok": False},
-            },
-        }
-    ]
-
-    failures = build_workflow_contract_failures(phases)
-
-    assert (
-        "data_interpretation_reapply_recipe command apply_interpretation did not succeed"
-        in failures
-    )
+@pytest.mark.parametrize(
+    ("phase", "key", "command"),
+    [
+        ("data_interpretation_reapply_recipe", "reapply", "apply_interpretation"),
+        ("error_recovery", "recovery_preview", "preview_interpretation"),
+    ],
+)
+def test_workflow_contract_requires_successful_replay_and_recovery(phase, key, command):
+    notes = {
+        key: {"command": command, "ok": False},
+        "blocked_preview": {"ok": False, "error_type": "precondition"},
+        "recovery_scan": {"ok": True},
+    }
+    failures = build_workflow_contract_failures([{"phase": phase, "notes": notes}])
+    assert f"{phase} command {command} did not succeed" in failures
 
 
 @pytest.mark.parametrize("retained", [None, "raw_loaded", "has_applied_interpretation"])
@@ -2635,31 +2378,6 @@ def test_workflow_contract_requires_observed_training_completion() -> None:
     failures = build_workflow_contract_failures(phases)
 
     assert "training_readiness did not observe training completion" in failures
-
-
-def test_workflow_contract_requires_recovery_preview_after_source_scan() -> None:
-    phases = [
-        {
-            "phase": "error_recovery",
-            "workflow_state": {},
-            "notes": {
-                "blocked_preview": {
-                    "command": "preview_interpretation",
-                    "ok": False,
-                    "error_type": "precondition",
-                },
-                "recovery_scan": {"command": "scan_source", "ok": True},
-                "recovery_preview": {
-                    "command": "preview_interpretation",
-                    "ok": False,
-                },
-            },
-        }
-    ]
-
-    failures = build_workflow_contract_failures(phases)
-
-    assert "error_recovery command preview_interpretation did not succeed" in failures
 
 
 def test_walkthrough_claim_marks_deterministic_manager_signal_boundary() -> None:
@@ -2879,17 +2597,7 @@ def _resource_sample(
 
 
 def test_build_pass_fail_summary_flags_unsettled_threads() -> None:
-    phases = [
-        {
-            "phase": phase,
-            "visible_text": [],
-            "button_state": [],
-            "workflow_state": {},
-            "screenshot": "",
-        }
-        for phase in REQUIRED_PHASES
-    ]
-
+    phases = [{"phase": phase} for phase in REQUIRED_PHASES]
     summary = build_pass_fail_summary(
         phases,
         {},

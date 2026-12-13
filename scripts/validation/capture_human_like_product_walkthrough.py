@@ -311,8 +311,8 @@ def main() -> int:
 
     with isolated_capture_config():
         output_dir = Path(args.output_dir)
-        run_id = _new_artifact_run_id()
-        staging_dir = _artifact_staging_dir(output_dir, run_id)
+        run_id = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
+        staging_dir = output_dir.parent / f".{output_dir.name}-staging-{run_id}"
         staging_dir.mkdir(parents=True, exist_ok=False)
         capture_started_at = datetime.now(UTC)
         source_identity_at_start = collect_source_identity(ROOT, refresh=True)
@@ -334,25 +334,15 @@ def main() -> int:
         return 0 if payload["status"] == "passed" else 1
 
 
-def _new_artifact_run_id() -> str:
-    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    return f"{timestamp}-{uuid.uuid4().hex[:8]}"
-
-
-def _artifact_staging_dir(output_dir: Path, run_id: str) -> Path:
-    output_dir.parent.mkdir(parents=True, exist_ok=True)
-    return output_dir.parent / f".{output_dir.name}-staging-{run_id}"
-
-
 def publish_artifact_run(
     *,
     staging_dir: Path,
     output_dir: Path,
     payload: dict[str, Any],
     run_id: str,
-    source_identity_at_start: Mapping[str, Any] | None = None,
-    source_identity_at_completion: Mapping[str, Any] | None = None,
-    capture_started_at: datetime | None = None,
+    source_identity_at_start: Mapping[str, Any],
+    source_identity_at_completion: Mapping[str, Any],
+    capture_started_at: datetime,
 ) -> Path:
     """Publish one internally consistent walkthrough run.
 
@@ -439,10 +429,9 @@ def _build_artifact_run_manifest(
     *,
     staging_dir: Path,
     run_id: str,
-    source_identity_at_start: Mapping[str, Any] | None = None,
-    source_identity_at_completion: Mapping[str, Any] | None = None,
-    capture_started_at: datetime | None = None,
-    generated_at: datetime | None = None,
+    source_identity_at_start: Mapping[str, Any],
+    source_identity_at_completion: Mapping[str, Any],
+    capture_started_at: datetime,
 ) -> dict[str, Any]:
     screenshots: dict[str, dict[str, Any]] = {}
     for key, path_value in payload.get("screenshots", {}).items():
@@ -453,25 +442,18 @@ def _build_artifact_run_manifest(
     hashes = {
         key: str(metadata.get("sha256") or "") for key, metadata in screenshots.items()
     }
-    completion_identity = dict(
-        source_identity_at_completion
-        if source_identity_at_completion is not None
-        else collect_source_identity(ROOT, refresh=True)
-    )
-    starting_identity = dict(source_identity_at_start or completion_identity)
-    completed_at = (generated_at or datetime.now(UTC)).astimezone(UTC)
-    started_at = (capture_started_at or completed_at).astimezone(UTC)
+    completed_at = datetime.now(UTC)
     return {
         "schema_version": 2,
         "run_id": run_id,
         "generated_at_utc": completed_at.isoformat(),
         "status": payload.get("status"),
         "generator": GENERATOR,
-        "source_identity": completion_identity,
+        "source_identity": dict(source_identity_at_completion),
         "capture_session": build_source_bound_capture_session(
-            source_identity=completion_identity,
-            source_identity_at_start=starting_identity,
-            capture_started_at=started_at,
+            source_identity=source_identity_at_completion,
+            source_identity_at_start=source_identity_at_start,
+            capture_started_at=capture_started_at,
             completed_at=completed_at,
             session_id=run_id,
         ),
@@ -514,26 +496,23 @@ def capture_walkthrough(app: QApplication, output_dir: Path) -> dict[str, Any]:
     """Run the walkthrough and return the artifact payload."""
     started_at = time.monotonic()
     frame_readiness: dict[Path, dict[str, object]] = {}
-    result: dict[str, Any] = {"payload": None}
+    payload: dict[str, Any] | None = None
     capture_loop = QEventLoop()
     existing_windows = set(app.topLevelWidgets())
 
     def run() -> None:
+        nonlocal payload
         try:
-            result["payload"] = _run_walkthrough_steps(
+            payload = _run_walkthrough_steps(
                 app, output_dir, source_dir, frame_readiness
             )
         except Exception as exc:  # pragma: no cover - artifact failure path
-            result["payload"] = {
+            payload = {
                 "status": "failed",
                 "failure_reason": str(exc),
                 "claim_boundary": claim_boundary(),
                 "phases": [],
                 "screenshots": {},
-                "pass_fail_summary": {
-                    "passed": False,
-                    "failed_checks": [str(exc)],
-                },
             }
         finally:
             try:
@@ -559,7 +538,7 @@ def capture_walkthrough(app: QApplication, output_dir: Path) -> dict[str, Any]:
     with walkthrough_recipe_source(output_dir) as source_dir:
         QTimer.singleShot(1000, run)
         capture_loop.exec()
-        payload = _redact_capture_source(result["payload"], source_dir)
+        payload = _redact_capture_source(payload, source_dir)
     if not isinstance(payload, dict):
         return {
             "status": "failed",
@@ -701,10 +680,7 @@ def _apply_candidate(
             probe, _ = execute_current(
                 ApplyInterpretationCommand(candidate_id=candidate_id)
             )
-            if (
-                probe.ok
-                or getattr(probe.error_type, "value", "") != "confirmation_required"
-            ):
+            if probe.ok or probe.error_type.value != "confirmation_required":
                 raise RuntimeError(
                     "Unconfirmed Apply did not preserve the confirmation_required boundary."
                 )
@@ -859,19 +835,21 @@ def _run_walkthrough_steps(
         command: Any,
         *,
         expected_publication_generation: int | None = None,
-    ) -> CommandResult:
+    ) -> tuple[CommandResult, dict[str, Any]]:
         """Record both artifact projections in execution order."""
         result = service.execute(
             command,
             expected_publication_generation=expected_publication_generation,
         )
         command_results.append(sanitize(result.to_dict()))
-        tool_transcript.append(command_summary(result))
-        return result
+        summary = command_summary(result)
+        tool_transcript.append(summary)
+        return result, summary
 
     def execute_current(command: Any) -> tuple[CommandResult, int]:
         generation = service.get_view_publication().generation
-        return execute(command, expected_publication_generation=generation), generation
+        result, _ = execute(command, expected_publication_generation=generation)
+        return result, generation
 
     def capture_screenshot(target: QWidget, key: str) -> str:
         path = capture_named(target, output_dir, key, frame_readiness=frame_readiness)
@@ -895,32 +873,29 @@ def _run_walkthrough_steps(
         phase: str,
         *,
         widget: QWidget | None = None,
+        panel: int | None = None,
         notes: dict[str, Any] | Callable[[], dict[str, Any]],
     ) -> None:
+        if panel is not None:
+            _show_workflow_panel(app, window, panel)
         target = widget or window
         capture_screenshot(target, PHASE_SCREENSHOTS[phase])
         record_phase(phase, target, notes() if callable(notes) else notes)
-
-    def capture_panel(
-        index: int, phase: str, notes: dict[str, Any] | Callable[[], dict[str, Any]]
-    ) -> None:
-        _show_workflow_panel(app, window, index)
-        capture_step(phase, notes=notes)
 
     capture_step(
         "app_startup",
         notes={"window_title": window.windowTitle(), "startup": "MainWindow shown"},
     )
-    capture_panel(
-        0,
+    capture_step(
         "main_window_initial_state",
-        lambda: {
+        panel=0,
+        notes=lambda: {
             "current_panel": "Dataset",
             "ui_geometry": dataset_page_geometry(window),
         },
     )
-    scan = execute(
-        ScanSourceCommand(source_path=str(source_path), source_hint="file"),
+    scan, _ = execute(
+        ScanSourceCommand(source_path=str(source_path), source_hint="file")
     )
     preview, _ = execute_current(PreviewInterpretationCommand())
     scan_payload = _required_command_payload(
@@ -956,8 +931,8 @@ def _run_walkthrough_steps(
     )
     _, reviewed_candidate_id = _preview_candidate(reviewed_preview, "reviewed")
     reviewed = _apply_candidate(reviewed_candidate_id, execute_current, replay=False)
-    save_recipe = execute(
-        SaveInterpretationRecipeCommand(recipe_path=str(recipe_path)),
+    save_recipe, recipe = execute(
+        SaveInterpretationRecipeCommand(recipe_path=str(recipe_path))
     )
     if save_recipe.ok:
         recipe_copy = source_dir.parent / "recipe.tmp"
@@ -969,16 +944,14 @@ def _run_walkthrough_steps(
         "data_interpretation_apply",
         notes={
             **reviewed,
-            "recipe": command_summary(save_recipe),
+            "recipe": recipe,
             "ui_geometry": dataset_page_geometry(window),
         },
     )
-    recipe_replay_reset = execute(
-        NewSessionCommand(confirmed=True),
-    )
+    recipe_replay_reset, session_reset = execute(NewSessionCommand(confirmed=True))
     recipe_replay_fresh_session = _fresh_session_after_reset(recipe_replay_reset)
-    reload_recipe = execute(
-        ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path)),
+    reload_recipe, reload_note = execute(
+        ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path))
     )
     reload_payload, reload_candidate_id = _preview_candidate(
         reload_recipe, "reloaded", reload=True
@@ -994,7 +967,7 @@ def _run_walkthrough_steps(
     reload_dialog.show()
     app.processEvents()
     replay_notes = {
-        "session_reset": command_summary(recipe_replay_reset),
+        "session_reset": session_reset,
         "fresh_session": recipe_replay_fresh_session,
         **replay,
     }
@@ -1002,7 +975,7 @@ def _run_walkthrough_steps(
         "data_interpretation_reload_recipe",
         widget=reload_dialog,
         notes=lambda: {
-            "reload": command_summary(reload_recipe),
+            "reload": reload_note,
             **replay_notes,
             "review_summary_rows": review_summary_rows(reload_dialog),
             "ui_geometry": sanitize(wizard_tables(reload_dialog, app)),
@@ -1030,7 +1003,7 @@ def _run_walkthrough_steps(
             "time_curve_samples": len(samples) if samples is not None else 0,
         },
     )
-    preprocess = execute(
+    _, preprocess = execute(
         PreprocessCommand(
             operation=PreprocessOperation.STANDARD,
             low_freq=4.0,
@@ -1038,14 +1011,14 @@ def _run_walkthrough_steps(
             method="z-score",
         ),
     )
-    capture_panel(
-        1,
+    capture_step(
         "preprocessing",
-        {"preprocess": command_summary(preprocess)},
+        panel=1,
+        notes={"preprocess": preprocess},
     )
 
-    epoch = execute(
-        CreateEpochCommand(t_min=0.0, t_max=0.51, event_ids=None),
+    epoch, epoch_note = execute(
+        CreateEpochCommand(t_min=0.0, t_max=0.51, event_ids=None)
     )
     if not epoch.ok:
         raise RuntimeError(f"Epoch creation failed: {epoch.message}")
@@ -1071,7 +1044,7 @@ def _run_walkthrough_steps(
             specification=split_specification,
         )
     )
-    dataset = execute(
+    dataset, dataset_note = execute(
         SaveDatasetSplitCommand(
             split_config=split_specification.to_payload(),
             preview_receipt=split_preview.receipt,
@@ -1083,24 +1056,24 @@ def _run_walkthrough_steps(
         specification=split_specification,
         preview_summary=split_preview.receipt.summary_payload(),
     )
-    capture_panel(
-        1,
+    capture_step(
         "preprocessing_locked",
-        {
-            "epoch": command_summary(epoch),
+        panel=1,
+        notes={
+            "epoch": epoch_note,
             "preview_state": "locked",
         },
     )
-    capture_panel(
-        2,
+    capture_step(
         "epoch_creation",
-        {
-            "epoch": command_summary(epoch),
-            "dataset": command_summary(dataset),
+        panel=2,
+        notes={
+            "epoch": epoch_note,
+            "dataset": dataset_note,
             "split_handoff": split_handoff,
         },
     )
-    configure_training = execute(
+    _, training = execute(
         ConfigureTrainingCommand(
             model_name="SCCNet",
             epoch=1,
@@ -1110,7 +1083,7 @@ def _run_walkthrough_steps(
             output_dir=str(output_dir / "training-smoke-output"),
         ),
     )
-    train = execute(
+    train, train_note = execute(
         # This is a GUI-observable walkthrough. Keep the command non-blocking and
         # let ``wait_for_training_completion`` pump Qt events until publication is
         # visible. A synchronous command here can wait on a terminal acknowledgement
@@ -1122,28 +1095,28 @@ def _run_walkthrough_steps(
         if train.ok
         else {"completed": False, "reason": "training command failed"}
     )
-    evaluate = execute(EvaluateCommand())
-    visualize = execute(VisualizeCommand())
-    saliency = execute(SaliencyCommand())
-    capture_panel(
-        2,
+    _, evaluate = execute(EvaluateCommand())
+    _, visualize = execute(VisualizeCommand())
+    _, saliency = execute(SaliencyCommand())
+    capture_step(
         "training_readiness",
-        {
-            "training": command_summary(configure_training),
-            "train": command_summary(train),
+        panel=2,
+        notes={
+            "training": training,
+            "train": train_note,
             "training_wait": training_wait,
         },
     )
     visualization = {
-        "visualize": command_summary(visualize),
-        "saliency": command_summary(saliency),
+        "visualize": visualize,
+        "saliency": saliency,
     }
-    capture_panel(
-        3,
+    capture_step(
         "evaluation_visualization_saliency_readiness",
-        {"evaluate": command_summary(evaluate), **visualization},
+        panel=3,
+        notes={"evaluate": evaluate, **visualization},
     )
-    capture_panel(4, "visualization_readiness", visualization)
+    capture_step("visualization_readiness", panel=4, notes=visualization)
     resource_notes.append(resource_snapshot("after_analysis"))
 
     chat_payload = run_assistant_walkthrough(
@@ -1158,32 +1131,22 @@ def _run_walkthrough_steps(
     )
     resource_notes.append(resource_snapshot("after_assistant"))
 
-    new_session_blocked = execute(
-        NewSessionCommand(),
-    )
-    new_session_confirmed = execute(
-        NewSessionCommand(confirmed=True),
-    )
+    _, new_session_blocked = execute(NewSessionCommand())
+    _, new_session_confirmed = execute(NewSessionCommand(confirmed=True))
     window.dataset_panel.update_panel()
     window.agent_manager.refresh_backend_status()
-    capture_panel(
-        0,
+    capture_step(
         "reset_new_session_boundary",
-        {
-            "unconfirmed": command_summary(new_session_blocked),
-            "confirmed": command_summary(new_session_confirmed),
+        panel=0,
+        notes={
+            "unconfirmed": new_session_blocked,
+            "confirmed": new_session_confirmed,
         },
     )
 
-    preview_missing_scan = execute(
-        PreviewInterpretationCommand(),
-    )
-    recovery_scan = execute(
-        ScanSourceCommand(source_path=str(source_path.parent)),
-    )
-    recovery_preview = execute(
-        PreviewInterpretationCommand(),
-    )
+    _, preview_missing_scan = execute(PreviewInterpretationCommand())
+    _, recovery_scan = execute(ScanSourceCommand(source_path=str(source_path.parent)))
+    _, recovery_preview = execute(PreviewInterpretationCommand())
     window.agent_manager.refresh_backend_status()
     drive_assistant_request(
         window.agent_manager,
@@ -1197,9 +1160,9 @@ def _run_walkthrough_steps(
     capture_step(
         "error_recovery",
         notes={
-            "blocked_preview": command_summary(preview_missing_scan),
-            "recovery_scan": command_summary(recovery_scan),
-            "recovery_preview": command_summary(recovery_preview),
+            "blocked_preview": preview_missing_scan,
+            "recovery_scan": recovery_scan,
+            "recovery_preview": recovery_preview,
         },
     )
 
@@ -1256,20 +1219,17 @@ def dataset_page_geometry(window: Any) -> dict[str, Any]:
 
 
 def _required_command_payload(
-    result: Any,
+    result: CommandResult,
     *,
     expected_payload_type: str,
     required_fields: tuple[str, ...],
 ) -> dict[str, Any]:
     """Read and validate one command's detached serializable diagnostics."""
-    diagnostics = getattr(result, "diagnostics", {})
-    payload = dict(diagnostics) if isinstance(diagnostics, Mapping) else {}
-    command_name = str(getattr(result, "command_name", "command") or "command")
-    if not bool(getattr(result, "success", False)):
-        error_type = getattr(getattr(result, "error_type", None), "value", "unknown")
-        message = str(
-            getattr(result, "error_message", None) or getattr(result, "message", "")
-        )
+    payload = result.diagnostics
+    command_name = result.command_name or "command"
+    if not result.ok:
+        error_type = result.error_type.value
+        message = result.error_message or result.message
         raise RuntimeError(
             f"{command_name} failed ({error_type}) before walkthrough payload "
             f"'{expected_payload_type}' was available: {message}"
@@ -2672,16 +2632,14 @@ def build_ui_quality_review(
     for key, path_text in screenshots.items():
         path = Path(path_text)
         exists = path.exists()
-        nearly_black = is_nearly_black(path) if exists else True
+        nonblank = exists and not is_nearly_black(path)
         screenshot_rows.append(
             {
                 "screenshot": key,
                 "path": path_text,
                 "exists": exists,
-                "nonblank": exists and not nearly_black,
-                "automated_review": "nonblank"
-                if exists and not nearly_black
-                else "failed",
+                "nonblank": nonblank,
+                "automated_review": "nonblank" if nonblank else "failed",
                 "frame_readiness": frame_readiness.get(path, {}),
             }
         )
