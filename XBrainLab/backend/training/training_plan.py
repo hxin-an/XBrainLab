@@ -137,60 +137,17 @@ def publish_prepared_saliency_updates(
 
 
 class SharedMemoryDataset(torch_data.Dataset):
-    """A PyTorch Dataset that references shared numpy arrays to save RAM/VRAM.
+    """Index shared CPU arrays. Only the runner transfers full batches to GPU."""
 
-    Data is transferred to the target device only when accessed via
-    ``__getitem__``, avoiding upfront copies of the full dataset.
-
-    Attributes:
-        data: Full data array shared across all splits.
-        labels: Full label array shared across all splits.
-        indices: Array of indices into ``data`` and ``labels`` for this split.
-        device: Preferred training device string. Samples stay on CPU here;
-            full batches are moved by the trainer to avoid many tiny GPU copies.
-
-    """
-
-    def __init__(
-        self,
-        data: np.ndarray,
-        labels: np.ndarray,
-        indices: np.ndarray,
-        device: str,
-    ):
-        """Initialize the shared memory dataset.
-
-        Args:
-            data: Full data array of shape ``(N, ...)``, shared across splits.
-            labels: Full label array of shape ``(N,)``.
-            indices: Integer array of sample indices for this split.
-            device: Target PyTorch device string.
-
-        """
+    def __init__(self, data: np.ndarray, labels: np.ndarray, indices: np.ndarray):
         self.data = data
         self.labels = labels
         self.indices = indices
-        self.device = device
 
     def __len__(self):
-        """Return the number of samples in this split.
-
-        Returns:
-            The number of indices in this dataset split.
-
-        """
         return len(self.indices)
 
     def __getitem__(self, idx):
-        """Retrieve a single sample and transfer it to the target device.
-
-        Args:
-            idx: Index into :attr:`indices`.
-
-        Returns:
-            A tuple of ``(input_tensor, label_tensor)`` on the target device.
-
-        """
         real_idx = self.indices[idx]
         x = torch.from_numpy(self.data[real_idx]).float()  # pyright: ignore[reportPrivateImportUsage]
         y = torch.tensor(self.labels[real_idx]).long()  # pyright: ignore[reportPrivateImportUsage]
@@ -230,16 +187,15 @@ def to_holder(
 
     # Use SharedMemoryDataset to avoid copying numpy arrays (saves RAM)
     # and to load to GPU on-the-fly (saves VRAM).
-    dataset = SharedMemoryDataset(data, labels, indices, dev)
+    dataset = SharedMemoryDataset(data, labels, indices)
 
-    dataloader = torch_data.DataLoader(
+    return torch_data.DataLoader(
         dataset,
         batch_size=bs,
         shuffle=shuffle,
         pin_memory=dev.startswith("cuda"),
         generator=torch.Generator().manual_seed(seed),  # pyright: ignore[reportPrivateImportUsage]
     )
-    return dataloader
 
 
 def _read_model_args_for_identity(
@@ -650,44 +606,26 @@ class TrainingPlanHolder:
             train_record.repeat,
             train_record=train_record,
         )
-        bs = self.option.bs
-        dev = self.option.get_device()
+        epochs = self.dataset.get_epoch_data()
+        data, labels = epochs.get_data(), epochs.get_label_list()
+        device = self.option.get_device()
 
-        # Access full data once (Reference)
-        full_data = self.dataset.get_epoch_data().get_data()
-        full_labels = self.dataset.get_epoch_data().get_label_list()
+        def loader(mask: np.ndarray, *, shuffle: bool = False):
+            return to_holder(
+                data,
+                labels,
+                np.flatnonzero(mask),
+                device,
+                self.option.bs,
+                shuffle=shuffle,
+                seed=effective_seed,
+            )
 
-        # Get indices from masks
-        train_idx = np.where(self.dataset.train_mask)[0]
-        val_idx = np.where(self.dataset.val_mask)[0]
-        test_idx = np.where(self.dataset.test_mask)[0]
-
-        train_holder: torch_data.DataLoader | None = to_holder(
-            full_data,
-            full_labels,
-            train_idx,
-            dev,
-            bs,
-            True,
-            seed=effective_seed,
+        return (
+            loader(self.dataset.train_mask, shuffle=True),
+            loader(self.dataset.val_mask),
+            loader(self.dataset.test_mask),
         )
-        val_holder: torch_data.DataLoader | None = to_holder(
-            full_data,
-            full_labels,
-            val_idx,
-            dev,
-            bs,
-            seed=effective_seed,
-        )
-        test_holder: torch_data.DataLoader | None = to_holder(
-            full_data,
-            full_labels,
-            test_idx,
-            dev,
-            bs,
-            seed=effective_seed,
-        )
-        return train_holder, val_holder, test_holder
 
     def get_eval_pair(
         self,

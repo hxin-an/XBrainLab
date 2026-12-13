@@ -39,12 +39,18 @@ from XBrainLab.backend.application.training_resource_preview_coordinator import 
     TrainingResourcePreviewCoordinator,
 )
 from XBrainLab.backend.application.training_submission import (
+    model_configuration,
+    training_configuration,
     training_submission_resource_preview_receipt,
 )
 from XBrainLab.backend.model_base.model_catalog import get_model_spec
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.model_holder import ModelHolder
-from XBrainLab.backend.training.option import class_map_fingerprint
+from XBrainLab.backend.training.option import (
+    TrainingEvaluation,
+    TrainingOption,
+    class_map_fingerprint,
+)
 from XBrainLab.ui.application_capabilities import (
     CommandReviewContext,
     application_ui_runtime,
@@ -348,30 +354,37 @@ def test_configure_training_command_preserves_catalog_model_id() -> None:
         display_name=spec.display_name,
     )
 
-    command = TrainingSidebar._configure_training_command(model_holder=holder)
+    command = model_configuration(holder)
 
     assert command.model_name == "braindecode.eegnet"
 
 
-def test_configure_training_command_preserves_auto_and_exact_edited_fields() -> None:
-    option = SimpleNamespace(
+@pytest.fixture
+def selected_option():
+    import torch
+
+    return TrainingOption(
+        output_dir="./output",
+        optim=torch.optim.Adam,
+        optim_params={"weight_decay": 0.01},
+        use_cpu=True,
+        gpu_idx=None,
         epoch=50,
         bs=8,
         lr=0.001,
-        repeat_num=1,
-        optim=SimpleNamespace(__name__="Adam"),
-        optim_params={"weight_decay": 0.01},
         checkpoint_epoch=0,
-        output_dir="./output",
-        evaluation_option=SimpleNamespace(value="Best validation loss"),
-        use_cpu=True,
-        gpu_idx=None,
+        evaluation_option=TrainingEvaluation.VAL_LOSS,
+        repeat_num=1,
     )
 
-    command = TrainingSidebar._configure_training_command(
-        training_option=option,
+
+def test_configure_training_command_preserves_auto_and_exact_edited_fields(
+    selected_option,
+):
+    command = training_configuration(
+        selected_option,
         device="auto",
-        edited_recommendation_fields=frozenset(
+        edited_fields=frozenset(
             {
                 TrainingRecommendationField.EPOCHS,
                 TrainingRecommendationField.OPTIMIZER,
@@ -466,20 +479,9 @@ def test_training_settings_fail_closed_for_an_unsaved_split_preview(sidebar):
     assert initial["validation_sample_count"] == 0
 
 
-def test_configure_training_command_carries_exact_applied_preview_receipt() -> None:
-    option = SimpleNamespace(
-        epoch=50,
-        bs=8,
-        lr=0.001,
-        repeat_num=1,
-        optim=SimpleNamespace(__name__="Adam"),
-        optim_params={},
-        checkpoint_epoch=0,
-        output_dir="./output",
-        evaluation_option=SimpleNamespace(value="Best validation loss"),
-        use_cpu=False,
-        gpu_idx=0,
-    )
+def test_configure_training_command_carries_exact_applied_preview_receipt(
+    selected_option,
+):
     receipt = TrainingResourcePreviewReceipt(
         token="accepted-preview",  # noqa: S106 - opaque test receipt, not a secret
         request_generation=3,
@@ -488,8 +490,8 @@ def test_configure_training_command_carries_exact_applied_preview_receipt() -> N
         suggested_batch_size=8,
     )
 
-    command = TrainingSidebar._configure_training_command(
-        training_option=option,
+    command = training_configuration(
+        selected_option,
         device="cuda:0",
         resource_preview_receipt=receipt,
     )
@@ -842,6 +844,7 @@ def test_start_training_confirmation_keeps_the_reviewed_publication_generation(
 
 
 def test_training_settings_bind_snapshot_and_apply_to_one_reviewed_generation(
+    selected_option,
     sidebar,
 ):
     capability = CommandCapability(
@@ -853,19 +856,6 @@ def test_training_settings_bind_snapshot_and_apply_to_one_reviewed_generation(
         diagnostics={"state": {"training": {"training_option": {}}}},
     )
     save_result = SimpleNamespace(failed=False, message="saved")
-    option = SimpleNamespace(
-        epoch=10,
-        bs=32,
-        lr=0.001,
-        repeat_num=1,
-        use_cpu=True,
-        gpu_idx=None,
-        optim=None,
-        optim_params={},
-        checkpoint_epoch=0,
-        output_dir="./output",
-        evaluation_option=SimpleNamespace(value="last"),
-    )
     with (
         patch(
             "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
@@ -886,7 +876,10 @@ def test_training_settings_bind_snapshot_and_apply_to_one_reviewed_generation(
         ) as execute,
     ):
         dialog.return_value.exec.return_value = True
-        dialog.return_value.get_result.return_value = option
+        dialog.return_value.get_result.return_value = selected_option
+        dialog.return_value.get_device_value.return_value = "cpu"
+        dialog.return_value.get_edited_recommendation_fields.return_value = frozenset()
+        dialog.return_value.get_applied_resource_preview_receipt.return_value = None
 
         sidebar.training_setting()
 
@@ -939,7 +932,6 @@ def test_training_setting_prefills_backend_recommendation_then_explicit_proposal
     sidebar.panel._query_port = query_port
     sidebar.panel._publication_port = MagicMock()
     captured: dict[str, Any] = {}
-    selected_option = SimpleNamespace()
     completed = SimpleNamespace(status="completed")
 
     def _capture_visible_fields(dialog):
@@ -953,7 +945,8 @@ def test_training_setting_prefills_backend_recommendation_then_explicit_proposal
             use_cpu=dialog.use_cpu,
             manual_fields=dialog.get_recommendation().manual_fields,
         )
-        return True
+        dialog.accept()
+        return dialog.result()
 
     with (
         patch(
@@ -969,10 +962,6 @@ def test_training_setting_prefills_backend_recommendation_then_explicit_proposal
         patch(
             "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog.exec",
             new=_capture_visible_fields,
-        ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog.get_result",
-            new=lambda _dialog: selected_option,
         ),
         patch.object(
             sidebar,
@@ -1072,12 +1061,12 @@ def test_device_recommendation_uses_same_detached_publication_context(sidebar):
     sidebar.panel._typed_port_mode = True
     sidebar.panel._query_port = query_port
 
-    cpu_result = sidebar._training_device_recommendation(
-        "cpu",
+    cpu_result = sidebar._training_setting_recommendation(
+        prospective_device="cpu",
         expected_publication_generation=74,
     )
-    gpu_result = sidebar._training_device_recommendation(
-        "cuda:0",
+    gpu_result = sidebar._training_setting_recommendation(
+        prospective_device="cuda:0",
         expected_publication_generation=74,
     )
 
@@ -1130,7 +1119,6 @@ def test_configure_training_previews_selected_model_recommendation_before_commit
     model_holder.model_params_map = {"n_filters_time": 40}
     model_holder.pretrained_weight_path = None
     model_holder.target_model.__name__ = "EEGConformer"
-    selected_option = SimpleNamespace()
     completed = SimpleNamespace(status="completed")
     committed = False
     captured: dict[str, str] = {}
@@ -1143,7 +1131,8 @@ def test_configure_training_previews_selected_model_recommendation_before_commit
             learning_rate=dialog.lr_entry.text(),
             optimizer=dialog.optim.__name__,
         )
-        return True
+        dialog.accept()
+        return dialog.result()
 
     def _commit(*_args, **_kwargs):
         nonlocal committed
@@ -1167,10 +1156,6 @@ def test_configure_training_previews_selected_model_recommendation_before_commit
         patch(
             "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog.exec",
             new=_capture_visible_fields,
-        ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog.get_result",
-            new=lambda _dialog: selected_option,
         ),
         patch.object(
             sidebar,

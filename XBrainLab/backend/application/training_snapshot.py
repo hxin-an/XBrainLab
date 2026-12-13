@@ -24,14 +24,11 @@ def model_params_snapshot(model_holder: Any) -> dict[str, Any]:
     return dict(params)
 
 
-def training_option_snapshot(option: Any) -> dict[str, Any]:
-    """Return every user-editable training option needed to reopen the dialog."""
-    if option is None:
-        return {}
+def editable_training_fields(option: Any) -> dict[str, Any]:
+    """Shared values for command submission and reopening the settings dialog."""
     evaluation_option = getattr(option, "evaluation_option", None)
     evaluation_value = getattr(evaluation_option, "value", evaluation_option)
     optimizer_params = getattr(option, "optim_params", None)
-    repeat_seed_getter = getattr(option, "get_configured_repeat_seeds", None)
     class_weight_mode = getattr(option, "class_weight_mode", "off")
     return {
         "epoch": getattr(option, "epoch", None),
@@ -39,13 +36,6 @@ def training_option_snapshot(option: Any) -> dict[str, Any]:
         "learning_rate": getattr(option, "lr", None),
         "repeat": getattr(option, "repeat_num", None),
         "seed": getattr(option, "seed", None),
-        "repeat_seeds": (
-            repeat_seed_getter() if callable(repeat_seed_getter) else None
-        ),
-        "device": option.get_device() if hasattr(option, "get_device") else None,
-        "optimizer": option.get_optim_name()
-        if hasattr(option, "get_optim_name")
-        else None,
         "optimizer_params": dict(optimizer_params)
         if isinstance(optimizer_params, dict)
         else {},
@@ -56,10 +46,27 @@ def training_option_snapshot(option: Any) -> dict[str, Any]:
             getattr(class_weight_mode, "value", class_weight_mode)
         ),
         "custom_class_weights": dict(getattr(option, "custom_class_weights", {}) or {}),
-        "class_map_fingerprint": getattr(option, "class_map_fingerprint", None),
         "early_stopping_enabled": getattr(option, "early_stopping_enabled", False),
         "early_stopping_patience": getattr(option, "early_stopping_patience", 3),
         "early_stopping_min_delta": getattr(option, "early_stopping_min_delta", 0.0),
+    }
+
+
+def training_option_snapshot(option: Any) -> dict[str, Any]:
+    """Return every user-editable training option needed to reopen the dialog."""
+    if option is None:
+        return {}
+    repeat_seed_getter = getattr(option, "get_configured_repeat_seeds", None)
+    return {
+        **editable_training_fields(option),
+        "repeat_seeds": (
+            repeat_seed_getter() if callable(repeat_seed_getter) else None
+        ),
+        "device": option.get_device() if hasattr(option, "get_device") else None,
+        "optimizer": option.get_optim_name()
+        if hasattr(option, "get_optim_name")
+        else None,
+        "class_map_fingerprint": getattr(option, "class_map_fingerprint", None),
     }
 
 

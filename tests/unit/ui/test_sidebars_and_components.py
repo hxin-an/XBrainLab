@@ -1086,25 +1086,20 @@ class TestTrainingSidebar:
             == existing_model.model_params_map
         )
 
-    def test_configure_training_handoff_commits_both_choices_once(self, sidebar):
+    def test_configure_training_handoff_commits_both_choices_once(
+        self, sidebar, training_option
+    ):
         from XBrainLab.backend.application import ConfigureTrainingCommand
         from XBrainLab.backend.model_base.EEGNet import EEGNet
         from XBrainLab.backend.training.model_holder import ModelHolder
 
         model_holder = ModelHolder(EEGNet, {"dropout": 0.25}, "/tmp/eegnet.pt")
-        option = SimpleNamespace(
-            epoch=12,
-            bs=32,
-            lr=0.001,
-            repeat_num=2,
-            use_cpu=False,
-            gpu_idx=1,
-            optim=type("Adam", (), {}),
-            optim_params={"weight_decay": 0.01},
-            checkpoint_epoch=3,
-            output_dir="./atomic-output",
-            evaluation_option=SimpleNamespace(value="val_acc"),
-        )
+        option = training_option
+        option.epoch, option.bs, option.lr = 12, 32, 0.001
+        option.repeat_num, option.checkpoint_epoch = 2, 3
+        option.optim_params = {"weight_decay": 0.01}
+        option.output_dir = "./atomic-output"
+        option.evaluation_option = SimpleNamespace(value="val_acc")
 
         with (
             patch(
@@ -1122,6 +1117,8 @@ class TestTrainingSidebar:
             model_dialog.return_value.get_result.return_value = model_holder
             setting_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
             setting_dialog.return_value.get_result.return_value = option
+            setting_dialog.return_value.get_device_value.return_value = "cuda:1"
+            setting_dialog.return_value.get_applied_resource_preview_receipt.return_value = None
 
             outcome = sidebar.configure_training(
                 suggested_model="EEGNet",
@@ -1229,6 +1226,8 @@ class TestTrainingSidebar:
                 )
             dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
             dialog.return_value.get_result.return_value = selection
+            dialog.return_value.get_device_value.return_value = "cpu"
+            dialog.return_value.get_applied_resource_preview_receipt.return_value = None
             outcome = getattr(sidebar, action)()
 
         execute.assert_called_once()

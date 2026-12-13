@@ -10,7 +10,6 @@ from unittest.mock import patch
 import mne
 import numpy as np
 import pytest
-import torch
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QAbstractButton,
@@ -51,7 +50,7 @@ from XBrainLab.backend.splitting.options import (
     ValSplitByType,
 )
 from XBrainLab.backend.training.model_holder import ModelHolder
-from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.option import TrainingEvaluation
 from XBrainLab.backend.training.record import EvalRecord, RecordKey, TrainRecordKey
 from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import TrainingPlanHolder
@@ -930,7 +929,6 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         ),
     )
     fif_path = _write_synthetic_raw_fif(tmp_path)
-    training_option_holder: dict[str, TrainingOption] = {}
     fake_train_calls: list[TrainCommand] = []
 
     def fake_start_train_after_preflight(
@@ -966,7 +964,8 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
             vargrad={},
         )
         model_holder = ModelHolder(EEGNet, {}, None)
-        option = training_option_holder["option"]
+        option = test_app.study.training_manager.training_option
+        assert option is not None
         admitted_datasets = (
             _training_commands.training_runtime.resource_context().datasets
         )
@@ -1220,29 +1219,23 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         def get_result(self):
             return ModelHolder(EEGNet, {}, None)
 
-    class FakeTrainingSettingDialog:
-        def __init__(self, _parent, **_dialog_context):
-            pass
-
-        def exec(self):
-            return True
-
-        def get_result(self):
-            option = TrainingOption(
-                output_dir=str(tmp_path / "training-output"),
-                optim=torch.optim.Adam,
-                optim_params={},
-                use_cpu=True,
-                gpu_idx=None,
-                epoch=1,
-                bs=2,
-                lr=0.001,
-                checkpoint_epoch=0,
-                evaluation_option=TrainingEvaluation.VAL_ACC,
-                repeat_num=1,
-            )
-            training_option_holder["option"] = option
-            return option
+    def accept_settings(dialog):
+        dialog.device_combo.setCurrentIndex(dialog.device_combo.findData("cpu"))
+        for entry, value in (
+            (dialog.epoch_entry, "1"),
+            (dialog.bs_entry, "2"),
+            (dialog.lr_entry, "0.001"),
+            (dialog.repeat_entry, "1"),
+            (dialog.checkpoint_entry, "0"),
+        ):
+            entry.selectAll()
+            qtbot.keyClicks(entry, value)
+        dialog.evaluation_combo.setCurrentIndex(
+            dialog.evaluation_combo.findData(TrainingEvaluation.VAL_ACC)
+        )
+        dialog.output_dir = str(tmp_path / "training-output")
+        dialog.accept()
+        return dialog.result()
 
     with patch(
         "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog", FakeSplitDialog
@@ -1279,8 +1272,8 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
     assert training_state["model_name"] == "EEGNet (XBrainLab)"
 
     with patch(
-        "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog",
-        FakeTrainingSettingDialog,
+        "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog.exec",
+        accept_settings,
     ):
         _click(qtbot, test_app.training_panel.sidebar.btn_setting)
     training_state = _application_state(test_app.study)["training"]

@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
+from typing import TYPE_CHECKING
 
 from .commands import ConfigureTrainingCommand
 from .resource_guard import TrainingResourcePreviewReceipt
 from .training_recommendation import TrainingRecommendationField
+from .training_snapshot import editable_training_fields
+
+if TYPE_CHECKING:
+    from ..training.model_holder import ModelHolder
+    from ..training.option import TrainingOption
 
 
 @dataclass(frozen=True)
@@ -63,3 +69,37 @@ def training_submission_resource_preview_receipt(
     if not isinstance(command, _HostConfigureTrainingCommand):
         return None
     return command.resource_preview_receipt
+
+
+def model_configuration(holder: ModelHolder) -> ConfigureTrainingCommand:
+    """Keep the catalog ID even if multiple providers share the class name."""
+    name = (holder.model_id or "").strip() or holder.target_model.__name__
+    return ConfigureTrainingCommand(
+        model_name=name,
+        model_params=dict(holder.model_params_map),
+        pretrained_weight_path=holder.pretrained_weight_path,
+    )
+
+
+def training_configuration(
+    option: TrainingOption,
+    *,
+    device: str,
+    model: ConfigureTrainingCommand | None = None,
+    edited_fields: frozenset[TrainingRecommendationField] = frozenset(),
+    resource_preview_receipt: TrainingResourcePreviewReceipt | None = None,
+) -> ConfigureTrainingCommand:
+    """Submit only editable values. Preserve the device requested before resolution."""
+    values = editable_training_fields(option)
+    values["save_checkpoints_every"] = values.pop("checkpoint_epoch")
+    command = replace(
+        model or ConfigureTrainingCommand(),
+        device=device,
+        optimizer=option.optim.__name__ if option.optim else "adam",
+        **values,
+    )
+    return attach_training_submission_provenance(
+        command,
+        edited_fields,
+        resource_preview_receipt=resource_preview_receipt,
+    )

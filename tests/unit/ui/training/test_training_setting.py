@@ -30,6 +30,7 @@ from XBrainLab.backend.application.training_recommendation import (
     TrainingRecommendationValues,
     TrainingSettingProvenance,
 )
+from XBrainLab.backend.application.training_submission import training_configuration
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.option import TrainingEvaluation
 from XBrainLab.backend.training.utils import (
@@ -40,7 +41,6 @@ from XBrainLab.ui.dialogs.training import (
     OptimizerSettingDialog,
     TrainingSettingDialog,
 )
-from XBrainLab.ui.panels.training.sidebar import TrainingSidebar
 
 
 def _recommendation(
@@ -108,9 +108,7 @@ class TestTrainingSetting:
             else:
                 assert type(option.seed) is int
                 assert 0 <= option.seed <= 4294967295
-            command = TrainingSidebar._configure_training_command(
-                training_option=option, device="cpu"
-            )
+            command = training_configuration(option, device="cpu")
             assert command.seed == option.seed
             saved = service.execute(command)
             assert saved.ok, saved.message
@@ -1231,57 +1229,8 @@ class TestTrainingSetting:
         assert dialog.apply_training_resource_preview(current_result) is False
         assert dialog.bs_entry.text() == "12"
 
-    def test_optimizer_change_invalidates_in_flight_resource_preview(self, qtbot):
-        request = TrainingResourcePreviewRequest(
-            request_generation=0,
-            publication_generation=25,
-            model_name="EEGNet",
-            model_params={},
-            device="cuda:0",
-            batch_size=32,
-            optimizer="Adam",
-        )
-        dialog = TrainingSettingDialog(
-            None,
-            initial_option={"optimizer": "Adam", "batch_size": 32},
-            resource_preview_request=request,
-        )
-        qtbot.addWidget(dialog)
-
-        in_flight = dialog.build_training_resource_preview_request()
-        assert in_flight is not None
-        with patch(
-            "XBrainLab.ui.dialogs.training.training_setting_dialog."
-            "OptimizerSettingDialog"
-        ) as optimizer_dialog:
-            optimizer_dialog.return_value.exec.return_value = True
-            optimizer_dialog.return_value.get_result.return_value = (
-                torch.optim.SGD,
-                {"momentum": 0.9},
-            )
-            dialog.set_optimizer()
-
-        assert optimizer_dialog.call_args.kwargs["optimizer"] is torch.optim.Adam
-        assert optimizer_dialog.call_args.kwargs["optimizer_params"] == {}
-        assert (
-            dialog.apply_training_resource_preview(
-                TrainingResourcePreviewResult(
-                    request_generation=in_flight.request_generation,
-                    publication_generation=25,
-                    requested_batch_size=32,
-                    suggested_batch_size=8,
-                    estimated_vram_bytes=128 * 1024**2,
-                    available_vram_bytes=512 * 1024**2,
-                    risk_level=RISK_WARNING,
-                    vram_known=True,
-                    warning="Batch size was reduced for available GPU memory.",
-                )
-            )
-            is False
-        )
-        assert dialog.bs_entry.text() == "32"
-
-    def test_device_change_invalidates_in_flight_resource_preview(self, qtbot):
+    @pytest.mark.parametrize("change", ["device", "optimizer"])
+    def test_edit_invalidates_in_flight_resource_preview(self, qtbot, change):
         request = TrainingResourcePreviewRequest(
             request_generation=0,
             publication_generation=26,
@@ -1293,7 +1242,7 @@ class TestTrainingSetting:
         )
         dialog = TrainingSettingDialog(
             None,
-            initial_option={"device": "cuda:0", "batch_size": 32},
+            initial_option={"device": "cuda:0", "batch_size": 32, "optimizer": "Adam"},
             resource_preview_request=request,
             device_recommendation_provider=lambda _device: _recommendation(
                 "cpu-preview",
@@ -1306,8 +1255,22 @@ class TestTrainingSetting:
 
         in_flight = dialog.build_training_resource_preview_request()
         assert in_flight is not None
-        dialog.device_combo.setCurrentIndex(dialog.device_combo.findData("cpu"))
+        if change == "device":
+            dialog.device_combo.setCurrentIndex(dialog.device_combo.findData("cpu"))
+        else:
+            with patch(
+                "XBrainLab.ui.dialogs.training.training_setting_dialog."
+                "OptimizerSettingDialog"
+            ) as optimizer_dialog:
+                optimizer_dialog.return_value.exec.return_value = True
+                optimizer_dialog.return_value.get_result.return_value = (
+                    torch.optim.SGD,
+                    {"momentum": 0.9},
+                )
+                dialog.set_optimizer()
 
+            assert optimizer_dialog.call_args.kwargs["optimizer"] is torch.optim.Adam
+            assert optimizer_dialog.call_args.kwargs["optimizer_params"] == {}
         assert (
             dialog.apply_training_resource_preview(
                 TrainingResourcePreviewResult(
