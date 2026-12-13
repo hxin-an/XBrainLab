@@ -158,6 +158,7 @@ from scripts.validation.ui_navigation import (
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
+    Command,
     ConfigureTrainingCommand,
     CreateEpochCommand,
     DatasetSplitPreviewRequest,
@@ -515,7 +516,7 @@ def capture_walkthrough(app: QApplication, output_dir: Path) -> dict[str, Any]:
         except Exception as exc:  # pragma: no cover - artifact failure path
             payload = {
                 "status": "failed",
-                "failure_reason": str(exc),
+                "failure_reason": "\n".join([str(exc), *getattr(exc, "__notes__", ())]),
                 "claim_boundary": claim_boundary(),
                 "phases": [],
                 "screenshots": {},
@@ -639,79 +640,7 @@ def finalize_walkthrough_after_close(
     }
 
 
-def _checked_candidate(
-    execute_current: Callable[[Any], tuple[CommandResult, int]],
-    command: ValidateInterpretationCommand | ApplyInterpretationCommand,
-) -> tuple[CommandResult, dict[str, Any], int]:
-    """Observe one generation and verify the candidate before the next command."""
-    result, generation = execute_current(command)
-    payload_type = (
-        "validation_decision"
-        if isinstance(command, ValidateInterpretationCommand)
-        else "applied_interpretation"
-    )
-    payload = _required_command_payload(
-        result, expected_payload_type=payload_type, required_fields=(payload_type,)
-    )
-    detail = payload[payload_type]
-    identity = _required_payload_id(detail, "candidate_id", context=payload_type)
-    if identity != command.candidate_id:
-        raise RuntimeError(
-            f"{payload_type} returned candidate_id={identity!r}; expected {command.candidate_id!r}."
-        )
-    return result, detail, generation
-
-
 _SKIPPED_PROBE = {"executed": False, "status": "not_applicable"}
-
-
-def _apply_candidate(
-    candidate_id: str,
-    execute_current: Callable[[Any], tuple[CommandResult, int]],
-    *,
-    replay: bool,
-) -> dict[str, Any]:
-    """Validate and apply one generation-bound candidate, probing consent only on first review."""
-    validation, detail, validation_generation = _checked_candidate(
-        execute_current, ValidateInterpretationCommand(candidate_id=candidate_id)
-    )
-    notes = {"validation": command_summary(validation)}
-    if not replay:
-        decision = str(detail.get("decision") or "")
-        if decision == "blocked":
-            raise RuntimeError(
-                "Reviewed interpretation validation is blocked; do not apply the candidate."
-            )
-        if decision == "needs_confirmation":
-            probe, _ = execute_current(
-                ApplyInterpretationCommand(candidate_id=candidate_id)
-            )
-            if probe.ok or probe.error_type.value != "confirmation_required":
-                raise RuntimeError(
-                    "Unconfirmed Apply did not preserve the confirmation_required boundary."
-                )
-            notes["unconfirmed_apply"] = {"executed": True, **command_summary(probe)}
-        elif decision == "safe":
-            notes["unconfirmed_apply"] = _SKIPPED_PROBE.copy()
-        else:
-            raise RuntimeError(
-                "Reviewed interpretation validation returned an unsupported decision: "
-                f"{decision or 'missing'}."
-            )
-        notes["reviewed_validation"] = detail
-    applied, applied_detail, apply_generation = _checked_candidate(
-        execute_current,
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True),
-    )
-    notes["reapply" if replay else "applied"] = command_summary(applied)
-    notes["strict_review_handoff"] = {
-        "candidate_id": candidate_id,
-        "validation_candidate_id": detail["candidate_id"],
-        "applied_candidate_id": applied_detail["candidate_id"],
-        "validation_publication_generation": validation_generation,
-        "apply_publication_generation": apply_generation,
-    }
-    return notes
 
 
 def _preview_candidate(
@@ -733,81 +662,6 @@ def _preview_candidate(
     return payload, candidate_id
 
 
-def _review_import_choices(
-    app: QApplication,
-    dialog: DataInterpretationPreviewDialog,
-    source_path: Path,
-    scan_result: dict[str, Any],
-    validation: dict[str, Any],
-    capture_step: Callable[..., None],
-) -> dict[str, Any]:
-    """Observe each import page before explicitly opting in to save its recipe."""
-    dialog.show()
-    app.processEvents()
-
-    def capture_wizard(phase: str, details: Callable[[], dict[str, Any]]) -> None:
-        capture_step(
-            phase,
-            widget=dialog,
-            notes=lambda: {
-                "active_step": active_dialog_step(dialog),
-                **details(),
-                "ui_geometry": sanitize(wizard_tables(dialog)),
-            },
-        )
-
-    counts = {key: len(scan_result[key]) for key in ("eeg_files", "label_carriers")}
-    capture_wizard(
-        "data_source_selection",
-        lambda: {
-            "selected_source": sanitize_path(str(source_path)),
-            "input_mode": "file",
-            **counts,
-        },
-    )
-    show_dialog_step(dialog, "Load Labels")
-    capture_wizard(
-        "data_interpretation_scan_result",
-        lambda: {
-            "decision": validation["decision"],
-            **counts,
-        },
-    )
-
-    apply_review_choices(dialog)
-    app.processEvents()
-    review_choices = dialog.get_result().get("choices", {})
-    show_dialog_step(dialog, "Review Metadata")
-    capture_wizard(
-        "data_interpretation_preview",
-        lambda: {
-            "review_choices": sanitize(review_choices),
-            "metadata_rows": tree_rows(dialog.file_tree),
-        },
-    )
-    show_dialog_step(dialog, "Match Labels")
-    capture_wizard(
-        "data_interpretation_confirm_metadata_labels",
-        lambda: {"file_pairing_rows": pairing_rows(dialog)},
-    )
-    show_dialog_step(dialog, "Review and Import")
-    capture_wizard(
-        "data_interpretation_review_and_import",
-        lambda: {
-            "apply_enabled": dialog.apply_button.isEnabled(),
-            "save_recipe_selected": dialog.save_recipe_check.isChecked(),
-            "review_summary_rows": review_summary_rows(dialog),
-        },
-    )
-    if dialog.save_recipe_check.isChecked():
-        raise RuntimeError("Save recipe must remain optional by default.")
-    dialog.save_recipe_check.click()
-    if not dialog.get_result().get("save_recipe"):
-        raise RuntimeError("Step 5 did not preserve the explicit Save recipe choice.")
-    dialog.close()
-    return review_choices if isinstance(review_choices, dict) else {}
-
-
 def _show_workflow_panel(app: QApplication, window: Any, index: int) -> None:
     open_workflow_panel(window, index)
     if index == 1:
@@ -821,366 +675,58 @@ def _run_walkthrough_steps(
     source_dir: Path,
     frame_readiness: dict[Path, dict[str, object]],
 ) -> dict[str, Any]:
-    screenshots: dict[str, str] = {}
-    phases: list[dict[str, Any]] = []
-    command_results: list[dict[str, Any]] = []
-    tool_transcript: list[dict[str, Any]] = []
-    user_transcript: list[dict[str, str]] = []
-    resource_notes: list[dict[str, Any]] = [resource_snapshot("start")]
-    recipe_path = output_dir / RECIPE_ARTIFACT
-
+    resource_notes = [resource_snapshot("start")]
     source_path = write_synthetic_raw_fif(source_dir, WALKTHROUGH_EVENT_ROWS)
     study = Study()
     service = get_application_service(study)
     window = cast(Any, MainWindow(study))
-    set_window_geometry(window, WINDOW_SIZE)
-    window.show()
-    settle_window_geometry_for_capture(app, window, WINDOW_SIZE)
-
-    def execute(
-        command: Any,
-        *,
-        expected_publication_generation: int | None = None,
-    ) -> tuple[CommandResult, dict[str, Any]]:
-        """Record both artifact projections in execution order."""
-        result = service.execute(
-            command,
-            expected_publication_generation=expected_publication_generation,
-        )
-        command_results.append(sanitize(result.to_dict()))
-        summary = command_summary(result)
-        tool_transcript.append(summary)
-        return result, summary
-
-    def execute_current(command: Any) -> tuple[CommandResult, int]:
-        generation = service.get_view_publication().generation
-        result, _ = execute(command, expected_publication_generation=generation)
-        return result, generation
-
-    def capture_screenshot(target: QWidget, key: str) -> str:
-        path = capture_named(target, output_dir, key, frame_readiness=frame_readiness)
-        screenshots[key] = path
-        return path
-
-    def record_phase(
-        phase: str, target: QWidget, notes: dict[str, Any]
-    ) -> dict[str, Any]:
-        row = {
-            "phase": phase,
-            "screenshot": screenshots[PHASE_SCREENSHOTS[phase]],
-            **visible_widget_snapshot(target),
-            "workflow_state": compact_state(service.get_state()),
-            "notes": notes,
-        }
-        phases.append(row)
-        return row
-
-    def capture_step(
-        phase: str,
-        *,
-        widget: QWidget | None = None,
-        panel: int | None = None,
-        notes: dict[str, Any] | Callable[[], dict[str, Any]],
-    ) -> None:
-        if panel is not None:
-            _show_workflow_panel(app, window, panel)
-        target = widget or window
-        capture_screenshot(target, PHASE_SCREENSHOTS[phase])
-        record_phase(phase, target, notes() if callable(notes) else notes)
-
-    capture_step(
-        "app_startup",
-        notes={"window_title": window.windowTitle(), "startup": "MainWindow shown"},
-    )
-    capture_step(
-        "main_window_initial_state",
-        panel=0,
-        notes=lambda: {
-            "current_panel": "Dataset",
-            "ui_geometry": dataset_page_geometry(window),
-        },
-    )
-    scan, _ = execute(
-        ScanSourceCommand(source_path=str(source_path), source_hint="file")
-    )
-    preview, _ = execute_current(PreviewInterpretationCommand())
-    scan_payload = _required_command_payload(
-        scan,
-        expected_payload_type="scan_result",
-        required_fields=("scan_result",),
-    )
-    preview_payload, preview_candidate_id = _preview_candidate(preview, "initial")
-    _, validation_detail, _ = _checked_candidate(
-        execute_current,
-        ValidateInterpretationCommand(candidate_id=preview_candidate_id),
-    )
-
-    dialog = DataInterpretationPreviewDialog(
-        window.dataset_panel,
-        scan_result=scan_payload["scan_result"],
-        preview=preview_payload["preview"],
-        validation_decision=validation_detail,
-    )
-    review_choices = _review_import_choices(
-        app,
-        dialog,
-        source_path,
-        scan_payload["scan_result"],
-        validation_detail,
-        capture_step,
-    )
-    reviewed_preview, _ = execute_current(
-        PreviewInterpretationCommand(
-            scan_id=scan_payload["scan_result"]["scan_id"],
-            choices=review_choices,
-        ),
-    )
-    _, reviewed_candidate_id = _preview_candidate(reviewed_preview, "reviewed")
-    reviewed = _apply_candidate(reviewed_candidate_id, execute_current, replay=False)
-    save_recipe, recipe = execute(
-        SaveInterpretationRecipeCommand(recipe_path=str(recipe_path))
-    )
-    if save_recipe.ok:
-        recipe_copy = source_dir.parent / "recipe.tmp"
-        shutil.copyfile(recipe_path, recipe_copy)
-        recipe_copy.replace(source_dir.parent / RECIPE_ARTIFACT)
-    window.dataset_panel.update_panel()
-    _show_workflow_panel(app, window, 0)
-    capture_step(
-        "data_interpretation_apply",
-        notes={
-            **reviewed,
-            "recipe": recipe,
-            "ui_geometry": dataset_page_geometry(window),
-        },
-    )
-    recipe_replay_reset, session_reset = execute(NewSessionCommand(confirmed=True))
-    recipe_replay_fresh_session = _fresh_session_after_reset(recipe_replay_reset)
-    reload_recipe, reload_note = execute(
-        ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path))
-    )
-    reload_payload, reload_candidate_id = _preview_candidate(
-        reload_recipe, "reloaded", reload=True
-    )
-    replay = _apply_candidate(reload_candidate_id, execute_current, replay=True)
-    reload_dialog = DataInterpretationPreviewDialog(
-        window.dataset_panel,
-        scan_result=reload_payload["scan_result"],
-        preview=reload_payload["preview"],
-        validation_decision=reload_payload["validation_decision"],
-        initial_step="Review and Import",
-    )
-    reload_dialog.show()
-    app.processEvents()
-    replay_notes = {
-        "session_reset": session_reset,
-        "fresh_session": recipe_replay_fresh_session,
-        **replay,
-    }
-    capture_step(
-        "data_interpretation_reload_recipe",
-        widget=reload_dialog,
-        notes=lambda: {
-            "reload": reload_note,
-            **replay_notes,
-            "review_summary_rows": review_summary_rows(reload_dialog),
-            "ui_geometry": sanitize(wizard_tables(reload_dialog)),
-        },
-    )
-    reload_dialog.close()
-    app.processEvents()
-    window.dataset_panel.update_panel()
-    capture_step(
-        "data_interpretation_reapply_recipe",
-        notes={
-            **replay_notes,
-            "ui_geometry": dataset_page_geometry(window),
-        },
-    )
-
-    _show_workflow_panel(app, window, 1)
-    preview_widget = window.preprocess_panel.preview_widget
-    samples = preview_widget.time_current_curve.xData
-    capture_step(
-        "preprocessing_loaded",
-        notes={
-            "preview_state": "loaded",
-            "channel_count": preview_widget.chan_combo.count(),
-            "time_curve_samples": len(samples) if samples is not None else 0,
-        },
-    )
-    _, preprocess = execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.STANDARD,
-            low_freq=4.0,
-            high_freq=40.0,
-            method="z-score",
-        ),
-    )
-    capture_step(
-        "preprocessing",
-        panel=1,
-        notes={"preprocess": preprocess},
-    )
-
-    epoch, epoch_note = execute(
-        CreateEpochCommand(t_min=0.0, t_max=0.51, event_ids=None)
-    )
-    if not epoch.ok:
-        raise RuntimeError(f"Epoch creation failed: {epoch.message}")
-    split = {
-        "split_type": "By Trial",
-        "split_unit": "Ratio",
-        "value": "0.25",
-        "is_option": True,
-    }
-    split_specification = DatasetSplitSpecification.from_payload(
-        {
-            "train_type": "Individual",
-            "is_cross_validation": False,
-            "val_splitters": [split],
-            "test_splitters": [split.copy()],
-        }
-    )
-    split_publication_generation = service.get_view_publication().generation
-    split_preview = service.get_dataset_split_preview(
-        DatasetSplitPreviewRequest(
-            request_id="human-like-product-split-preview",
-            publication_generation=split_publication_generation,
-            specification=split_specification,
-        )
-    )
-    dataset, dataset_note = execute(
-        SaveDatasetSplitCommand(
-            split_config=split_specification.to_payload(),
-            preview_receipt=split_preview.receipt,
-        ),
-        expected_publication_generation=split_publication_generation,
-    )
-    split_handoff = _require_deferred_split_handoff(
-        dataset,
-        specification=split_specification,
-        preview_summary=split_preview.receipt.summary_payload(),
-    )
-    capture_step(
-        "preprocessing_locked",
-        panel=1,
-        notes={
-            "epoch": epoch_note,
-            "preview_state": "locked",
-        },
-    )
-    capture_step(
-        "epoch_creation",
-        panel=2,
-        notes={
-            "epoch": epoch_note,
-            "dataset": dataset_note,
-            "split_handoff": split_handoff,
-        },
-    )
-    _, training = execute(
-        ConfigureTrainingCommand(
-            model_name="SCCNet",
-            epoch=1,
-            batch_size=2,
-            learning_rate=0.001,
-            device="cpu",
-            output_dir=str(output_dir / "training-smoke-output"),
-        ),
-    )
-    train, train_note = execute(
-        # This is a GUI-observable walkthrough. Keep the command non-blocking and
-        # let ``wait_for_training_completion`` pump Qt events until publication is
-        # visible. A synchronous command here can wait on a terminal acknowledgement
-        # that itself requires the GUI event loop.
-        TrainCommand(confirmed=True, interactive=True),
-    )
-    training_wait = (
-        wait_for_training_completion(app, service)
-        if train.ok
-        else {"completed": False, "reason": "training command failed"}
-    )
-    _, evaluate = execute(EvaluateCommand())
-    _, visualize = execute(VisualizeCommand())
-    _, saliency = execute(SaliencyCommand())
-    capture_step(
-        "training_readiness",
-        panel=2,
-        notes={
-            "training": training,
-            "train": train_note,
-            "training_wait": training_wait,
-        },
-    )
-    visualization = {
-        "visualize": visualize,
-        "saliency": saliency,
-    }
-    capture_step(
-        "evaluation_visualization_saliency_readiness",
-        panel=3,
-        notes={"evaluate": evaluate, **visualization},
-    )
-    capture_step("visualization_readiness", panel=4, notes=visualization)
-    resource_notes.append(resource_snapshot("after_analysis"))
-
-    chat_payload = run_assistant_walkthrough(
+    capture = _Walkthrough(
         app,
         window,
         service,
-        user_transcript,
-        tool_transcript,
-        capture_screenshot=capture_screenshot,
-        record_phase=record_phase,
-        current_state=lambda: compact_state(service.get_state()),
+        source_path,
+        output_dir,
+        frame_readiness,
     )
-    resource_notes.append(resource_snapshot("after_assistant"))
-
-    _, new_session_blocked = execute(NewSessionCommand())
-    _, new_session_confirmed = execute(NewSessionCommand(confirmed=True))
-    window.dataset_panel.update_panel()
-    window.agent_manager.refresh_backend_status()
-    capture_step(
-        "reset_new_session_boundary",
-        panel=0,
-        notes={
-            "unconfirmed": new_session_blocked,
-            "confirmed": new_session_confirmed,
-        },
-    )
-
-    _, preview_missing_scan = execute(PreviewInterpretationCommand())
-    _, recovery_scan = execute(ScanSourceCommand(source_path=str(source_path.parent)))
-    _, recovery_preview = execute(PreviewInterpretationCommand())
-    window.agent_manager.refresh_backend_status()
-    drive_assistant_request(
-        window.agent_manager,
-        ASSISTANT_RECOVERY_REQUEST,
-    )
-    app.processEvents()
-    append_chat_transcript(
-        user_transcript,
-        window.agent_manager.chat_controller.messages,
-    )
-    capture_step(
-        "error_recovery",
-        notes={
-            "blocked_preview": preview_missing_scan,
-            "recovery_scan": recovery_scan,
-            "recovery_preview": recovery_preview,
-        },
-    )
-
-    # MainWindow shutdown closes the service and intentionally fences later reads.
-    final_state = compact_state(service.get_state())
-    resource_notes.append(resource_snapshot("before_close"))
-    shutdown = observe_window_close(app, window, timeout_ms=12_000)
-    if not shutdown["ok"]:
-        raise RuntimeError(
-            "MainWindow did not complete its fenced shutdown before the "
-            "walkthrough resource snapshot."
+    try:
+        set_window_geometry(window, WINDOW_SIZE)
+        window.show()
+        settle_window_geometry_for_capture(app, window, WINDOW_SIZE)
+        capture.review_import()
+        capture.replay_recipe()
+        capture.preprocess()
+        capture.epoch_and_split()
+        capture.train_and_evaluate()
+        resource_notes.append(resource_snapshot("after_analysis"))
+        chat_payload = run_assistant_walkthrough(
+            app,
+            window,
+            service,
+            capture.user_transcript,
+            capture.tool_transcript,
+            capture_screenshot=capture.capture_screenshot,
+            record_phase=capture.record_phase,
+            current_state=lambda: compact_state(service.get_state()),
         )
+        resource_notes.append(resource_snapshot("after_assistant"))
+        capture.reset_and_recover()
+        final_state = compact_state(service.get_state())
+        resource_notes.append(resource_snapshot("before_close"))
+    finally:
+        # Closing the main window is asynchronous even after a failed capture.
+        primary = sys.exception()
+        try:
+            shutdown = observe_window_close(app, window, timeout_ms=12_000)
+        except Exception as error:
+            if primary is None:
+                raise
+            primary.add_note(f"MainWindow shutdown failed: {error}")
+            raise primary from error
+        if not shutdown["ok"]:
+            message = "MainWindow did not complete its fenced shutdown before the walkthrough resource snapshot."
+            if primary is None:
+                raise RuntimeError(message)
+            primary.add_note(message)
 
     return {
         "shutdown_snapshot": shutdown["snapshot"],
@@ -1191,16 +737,532 @@ def _run_walkthrough_steps(
         "claim_boundary": claim_boundary(),
         "artifact_contract": build_artifact_contract(),
         "source_path": sanitize_path(str(source_path.parent)),
-        "recipe_path": str(recipe_path),
-        "phases": phases,
-        "screenshots": screenshots,
-        "command_results": command_results,
-        "tool_transcript": tool_transcript,
-        "user_facing_message_transcript": user_transcript,
+        "recipe_path": str(capture.recipe_path),
+        "phases": capture.phases,
+        "screenshots": capture.screenshots,
+        "command_results": capture.command_results,
+        "tool_transcript": capture.tool_transcript,
+        "user_facing_message_transcript": capture.user_transcript,
         "chatpanel": chat_payload,
         "final_state": final_state,
         "resource_notes": resource_notes,
     }
+
+
+class _Walkthrough:
+    """Record commands and screenshots for one window. Study owns all product state."""
+
+    def __init__(
+        self,
+        app: QApplication,
+        window: Any,
+        service: ApplicationService,
+        source_path: Path,
+        output_dir: Path,
+        frame_readiness: dict[Path, dict[str, object]],
+    ) -> None:
+        self.app = app
+        self.window = window
+        self.service = service
+        self.source_path = source_path
+        self.output_dir = output_dir
+        self.recipe_path = output_dir / RECIPE_ARTIFACT
+        self.frame_readiness = frame_readiness
+        self.screenshots: dict[str, str] = {}
+        self.phases: list[dict[str, Any]] = []
+        self.command_results: list[dict[str, Any]] = []
+        self.tool_transcript: list[dict[str, Any]] = []
+        self.user_transcript: list[dict[str, str]] = []
+
+    def execute(
+        self,
+        command: Command,
+        *,
+        expected_publication_generation: int | None = None,
+    ) -> tuple[CommandResult, dict[str, Any]]:
+        """Record both artifact projections in execution order."""
+        result = self.service.execute(
+            command,
+            expected_publication_generation=expected_publication_generation,
+        )
+        self.command_results.append(sanitize(result.to_dict()))
+        summary = command_summary(result)
+        self.tool_transcript.append(summary)
+        return result, summary
+
+    def execute_current(
+        self, command: Command
+    ) -> tuple[CommandResult, dict[str, Any], int]:
+        generation = self.service.get_view_publication().generation
+        result, summary = self.execute(
+            command, expected_publication_generation=generation
+        )
+        return result, summary, generation
+
+    def capture_screenshot(self, target: QWidget, key: str) -> str:
+        path = capture_named(
+            target, self.output_dir, key, frame_readiness=self.frame_readiness
+        )
+        self.screenshots[key] = path
+        return path
+
+    def record_phase(
+        self, phase: str, target: QWidget, notes: dict[str, Any]
+    ) -> dict[str, Any]:
+        row = {
+            "phase": phase,
+            "screenshot": self.screenshots[PHASE_SCREENSHOTS[phase]],
+            **visible_widget_snapshot(target),
+            "workflow_state": compact_state(self.service.get_state()),
+            "notes": notes,
+        }
+        self.phases.append(row)
+        return row
+
+    def capture_step(
+        self,
+        phase: str,
+        *,
+        widget: QWidget | None = None,
+        panel: int | None = None,
+        notes: dict[str, Any] | Callable[[], dict[str, Any]],
+    ) -> None:
+        if panel is not None:
+            _show_workflow_panel(self.app, self.window, panel)
+        target = widget or self.window
+        self.capture_screenshot(target, PHASE_SCREENSHOTS[phase])
+        self.record_phase(phase, target, notes() if callable(notes) else notes)
+
+    def _checked_candidate(
+        self,
+        command: ValidateInterpretationCommand | ApplyInterpretationCommand,
+    ) -> tuple[dict[str, Any], dict[str, Any], int]:
+        """Observe one generation and verify the candidate before the next command."""
+        result, summary, generation = self.execute_current(command)
+        payload_type = (
+            "validation_decision"
+            if isinstance(command, ValidateInterpretationCommand)
+            else "applied_interpretation"
+        )
+        payload = _required_command_payload(
+            result, expected_payload_type=payload_type, required_fields=(payload_type,)
+        )
+        detail = payload[payload_type]
+        identity = _required_payload_id(detail, "candidate_id", context=payload_type)
+        if identity != command.candidate_id:
+            raise RuntimeError(
+                f"{payload_type} returned candidate_id={identity!r}; expected {command.candidate_id!r}."
+            )
+        return summary, detail, generation
+
+    def _apply_candidate(
+        self,
+        candidate_id: str,
+        *,
+        replay: bool,
+    ) -> dict[str, Any]:
+        """Validate and apply one generation-bound candidate, probing consent only on first review."""
+        validation, detail, validation_generation = self._checked_candidate(
+            ValidateInterpretationCommand(candidate_id=candidate_id)
+        )
+        notes: dict[str, Any] = {"validation": validation}
+        if not replay:
+            decision = str(detail.get("decision") or "")
+            if decision == "blocked":
+                raise RuntimeError(
+                    "Reviewed interpretation validation is blocked; do not apply the candidate."
+                )
+            if decision == "needs_confirmation":
+                probe, summary, _ = self.execute_current(
+                    ApplyInterpretationCommand(candidate_id=candidate_id)
+                )
+                if probe.ok or probe.error_type.value != "confirmation_required":
+                    raise RuntimeError(
+                        "Unconfirmed Apply did not preserve the confirmation_required boundary."
+                    )
+                notes["unconfirmed_apply"] = {"executed": True, **summary}
+            elif decision == "safe":
+                notes["unconfirmed_apply"] = _SKIPPED_PROBE.copy()
+            else:
+                raise RuntimeError(
+                    "Reviewed interpretation validation returned an unsupported decision: "
+                    f"{decision or 'missing'}."
+                )
+            notes["reviewed_validation"] = detail
+        applied, applied_detail, apply_generation = self._checked_candidate(
+            ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True),
+        )
+        notes["reapply" if replay else "applied"] = applied
+        notes["strict_review_handoff"] = {
+            "candidate_id": candidate_id,
+            "validation_candidate_id": detail["candidate_id"],
+            "applied_candidate_id": applied_detail["candidate_id"],
+            "validation_publication_generation": validation_generation,
+            "apply_publication_generation": apply_generation,
+        }
+        return notes
+
+    def _review_import_choices(
+        self,
+        dialog: DataInterpretationPreviewDialog,
+        scan_result: dict[str, Any],
+        validation: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Observe each import page before explicitly opting in to save its recipe."""
+        dialog.show()
+        self.app.processEvents()
+
+        def capture_wizard(phase: str, details: Callable[[], dict[str, Any]]) -> None:
+            self.capture_step(
+                phase,
+                widget=dialog,
+                notes=lambda: {
+                    "active_step": active_dialog_step(dialog),
+                    **details(),
+                    "ui_geometry": sanitize(wizard_tables(dialog)),
+                },
+            )
+
+        counts = {key: len(scan_result[key]) for key in ("eeg_files", "label_carriers")}
+        capture_wizard(
+            "data_source_selection",
+            lambda: {
+                "selected_source": sanitize_path(str(self.source_path)),
+                "input_mode": "file",
+                **counts,
+            },
+        )
+        show_dialog_step(dialog, "Load Labels")
+        capture_wizard(
+            "data_interpretation_scan_result",
+            lambda: {
+                "decision": validation["decision"],
+                **counts,
+            },
+        )
+
+        apply_review_choices(dialog)
+        self.app.processEvents()
+        review_choices = dialog.get_result().get("choices", {})
+        show_dialog_step(dialog, "Review Metadata")
+        capture_wizard(
+            "data_interpretation_preview",
+            lambda: {
+                "review_choices": sanitize(review_choices),
+                "metadata_rows": tree_rows(dialog.file_tree),
+            },
+        )
+        show_dialog_step(dialog, "Match Labels")
+        capture_wizard(
+            "data_interpretation_confirm_metadata_labels",
+            lambda: {"file_pairing_rows": pairing_rows(dialog)},
+        )
+        show_dialog_step(dialog, "Review and Import")
+        capture_wizard(
+            "data_interpretation_review_and_import",
+            lambda: {
+                "apply_enabled": dialog.apply_button.isEnabled(),
+                "save_recipe_selected": dialog.save_recipe_check.isChecked(),
+                "review_summary_rows": review_summary_rows(dialog),
+            },
+        )
+        if dialog.save_recipe_check.isChecked():
+            raise RuntimeError("Save recipe must remain optional by default.")
+        dialog.save_recipe_check.click()
+        if not dialog.get_result().get("save_recipe"):
+            raise RuntimeError(
+                "Step 5 did not preserve the explicit Save recipe choice."
+            )
+        dialog.close()
+        return review_choices if isinstance(review_choices, dict) else {}
+
+    def review_import(self) -> None:
+        self.capture_step(
+            "app_startup",
+            notes={
+                "window_title": self.window.windowTitle(),
+                "startup": "MainWindow shown",
+            },
+        )
+        self.capture_step(
+            "main_window_initial_state",
+            panel=0,
+            notes=lambda: {
+                "current_panel": "Dataset",
+                "ui_geometry": dataset_page_geometry(self.window),
+            },
+        )
+        scan, _ = self.execute(
+            ScanSourceCommand(source_path=str(self.source_path), source_hint="file")
+        )
+        preview, _, _ = self.execute_current(PreviewInterpretationCommand())
+        scan_payload = _required_command_payload(
+            scan,
+            expected_payload_type="scan_result",
+            required_fields=("scan_result",),
+        )
+        preview_payload, preview_candidate_id = _preview_candidate(preview, "initial")
+        _, validation_detail, _ = self._checked_candidate(
+            ValidateInterpretationCommand(candidate_id=preview_candidate_id),
+        )
+
+        dialog = DataInterpretationPreviewDialog(
+            self.window.dataset_panel,
+            scan_result=scan_payload["scan_result"],
+            preview=preview_payload["preview"],
+            validation_decision=validation_detail,
+        )
+        review_choices = self._review_import_choices(
+            dialog, scan_payload["scan_result"], validation_detail
+        )
+        reviewed_preview, _, _ = self.execute_current(
+            PreviewInterpretationCommand(
+                scan_id=scan_payload["scan_result"]["scan_id"],
+                choices=review_choices,
+            ),
+        )
+        _, reviewed_candidate_id = _preview_candidate(reviewed_preview, "reviewed")
+        reviewed = self._apply_candidate(reviewed_candidate_id, replay=False)
+        self._save_reviewed_recipe(reviewed)
+
+    def _save_reviewed_recipe(self, reviewed: dict[str, Any]) -> None:
+        save_recipe, recipe = self.execute(
+            SaveInterpretationRecipeCommand(recipe_path=str(self.recipe_path))
+        )
+        if save_recipe.ok:
+            destination = self.source_path.parent.parent / RECIPE_ARTIFACT
+            temporary = destination.with_suffix(".tmp")
+            shutil.copyfile(self.recipe_path, temporary)
+            temporary.replace(destination)
+        self.window.dataset_panel.update_panel()
+        _show_workflow_panel(self.app, self.window, 0)
+        self.capture_step(
+            "data_interpretation_apply",
+            notes={
+                **reviewed,
+                "recipe": recipe,
+                "ui_geometry": dataset_page_geometry(self.window),
+            },
+        )
+
+    def replay_recipe(self) -> None:
+        recipe_replay_reset, session_reset = self.execute(
+            NewSessionCommand(confirmed=True)
+        )
+        recipe_replay_fresh_session = _fresh_session_after_reset(recipe_replay_reset)
+        reload_recipe, reload_note = self.execute(
+            ReloadInterpretationRecipeCommand(recipe_path=str(self.recipe_path))
+        )
+        reload_payload, reload_candidate_id = _preview_candidate(
+            reload_recipe, "reloaded", reload=True
+        )
+        replay = self._apply_candidate(reload_candidate_id, replay=True)
+        reload_dialog = DataInterpretationPreviewDialog(
+            self.window.dataset_panel,
+            scan_result=reload_payload["scan_result"],
+            preview=reload_payload["preview"],
+            validation_decision=reload_payload["validation_decision"],
+            initial_step="Review and Import",
+        )
+        reload_dialog.show()
+        self.app.processEvents()
+        replay_notes = {
+            "session_reset": session_reset,
+            "fresh_session": recipe_replay_fresh_session,
+            **replay,
+        }
+        self.capture_step(
+            "data_interpretation_reload_recipe",
+            widget=reload_dialog,
+            notes=lambda: {
+                "reload": reload_note,
+                **replay_notes,
+                "review_summary_rows": review_summary_rows(reload_dialog),
+                "ui_geometry": sanitize(wizard_tables(reload_dialog)),
+            },
+        )
+        reload_dialog.close()
+        self.app.processEvents()
+        self.window.dataset_panel.update_panel()
+        self.capture_step(
+            "data_interpretation_reapply_recipe",
+            notes={
+                **replay_notes,
+                "ui_geometry": dataset_page_geometry(self.window),
+            },
+        )
+
+    def preprocess(self) -> None:
+        _show_workflow_panel(self.app, self.window, 1)
+        preview_widget = self.window.preprocess_panel.preview_widget
+        samples = preview_widget.time_current_curve.xData
+        self.capture_step(
+            "preprocessing_loaded",
+            notes={
+                "preview_state": "loaded",
+                "channel_count": preview_widget.chan_combo.count(),
+                "time_curve_samples": len(samples) if samples is not None else 0,
+            },
+        )
+        _, preprocess = self.execute(
+            PreprocessCommand(
+                operation=PreprocessOperation.STANDARD,
+                low_freq=4.0,
+                high_freq=40.0,
+                method="z-score",
+            ),
+        )
+        self.capture_step(
+            "preprocessing",
+            panel=1,
+            notes={"preprocess": preprocess},
+        )
+
+    def epoch_and_split(self) -> None:
+        epoch, epoch_note = self.execute(
+            CreateEpochCommand(t_min=0.0, t_max=0.51, event_ids=None)
+        )
+        if not epoch.ok:
+            raise RuntimeError(f"Epoch creation failed: {epoch.message}")
+        dataset_note, split_handoff = self._save_split()
+        self.capture_step(
+            "preprocessing_locked",
+            panel=1,
+            notes={
+                "epoch": epoch_note,
+                "preview_state": "locked",
+            },
+        )
+        self.capture_step(
+            "epoch_creation",
+            panel=2,
+            notes={
+                "epoch": epoch_note,
+                "dataset": dataset_note,
+                "split_handoff": split_handoff,
+            },
+        )
+
+    def _save_split(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        split = {
+            "split_type": "By Trial",
+            "split_unit": "Ratio",
+            "value": "0.25",
+            "is_option": True,
+        }
+        split_specification = DatasetSplitSpecification.from_payload(
+            {
+                "train_type": "Individual",
+                "is_cross_validation": False,
+                "val_splitters": [split],
+                "test_splitters": [split.copy()],
+            }
+        )
+        split_publication_generation = self.service.get_view_publication().generation
+        split_preview = self.service.get_dataset_split_preview(
+            DatasetSplitPreviewRequest(
+                request_id="human-like-product-split-preview",
+                publication_generation=split_publication_generation,
+                specification=split_specification,
+            )
+        )
+        dataset, dataset_note = self.execute(
+            SaveDatasetSplitCommand(
+                split_config=split_specification.to_payload(),
+                preview_receipt=split_preview.receipt,
+            ),
+            expected_publication_generation=split_publication_generation,
+        )
+        split_handoff = _require_deferred_split_handoff(
+            dataset,
+            specification=split_specification,
+            preview_summary=split_preview.receipt.summary_payload(),
+        )
+        return dataset_note, split_handoff
+
+    def train_and_evaluate(self) -> None:
+        _, training = self.execute(
+            ConfigureTrainingCommand(
+                model_name="SCCNet",
+                epoch=1,
+                batch_size=2,
+                learning_rate=0.001,
+                device="cpu",
+                output_dir=str(self.output_dir / "training-smoke-output"),
+            ),
+        )
+        train, train_note = self.execute(
+            # This is a GUI-observable walkthrough. Keep the command non-blocking and
+            # let ``wait_for_training_completion`` pump Qt events until publication is
+            # visible. A synchronous command here can wait on a terminal acknowledgement
+            # that itself requires the GUI event loop.
+            TrainCommand(confirmed=True, interactive=True),
+        )
+        training_wait = (
+            wait_for_training_completion(self.app, self.service)
+            if train.ok
+            else {"completed": False, "reason": "training command failed"}
+        )
+        _, evaluate = self.execute(EvaluateCommand())
+        _, visualize = self.execute(VisualizeCommand())
+        _, saliency = self.execute(SaliencyCommand())
+        self.capture_step(
+            "training_readiness",
+            panel=2,
+            notes={
+                "training": training,
+                "train": train_note,
+                "training_wait": training_wait,
+            },
+        )
+        visualization = {
+            "visualize": visualize,
+            "saliency": saliency,
+        }
+        self.capture_step(
+            "evaluation_visualization_saliency_readiness",
+            panel=3,
+            notes={"evaluate": evaluate, **visualization},
+        )
+        self.capture_step("visualization_readiness", panel=4, notes=visualization)
+
+    def reset_and_recover(self) -> None:
+        _, new_session_blocked = self.execute(NewSessionCommand())
+        _, new_session_confirmed = self.execute(NewSessionCommand(confirmed=True))
+        self.window.dataset_panel.update_panel()
+        self.window.agent_manager.refresh_backend_status()
+        self.capture_step(
+            "reset_new_session_boundary",
+            panel=0,
+            notes={
+                "unconfirmed": new_session_blocked,
+                "confirmed": new_session_confirmed,
+            },
+        )
+
+        _, preview_missing_scan = self.execute(PreviewInterpretationCommand())
+        _, recovery_scan = self.execute(
+            ScanSourceCommand(source_path=str(self.source_path.parent))
+        )
+        _, recovery_preview = self.execute(PreviewInterpretationCommand())
+        self.window.agent_manager.refresh_backend_status()
+        drive_assistant_request(
+            self.window.agent_manager,
+            ASSISTANT_RECOVERY_REQUEST,
+        )
+        self.app.processEvents()
+        append_chat_transcript(
+            self.user_transcript,
+            self.window.agent_manager.chat_controller.messages,
+        )
+        self.capture_step(
+            "error_recovery",
+            notes={
+                "blocked_preview": preview_missing_scan,
+                "recovery_scan": recovery_scan,
+                "recovery_preview": recovery_preview,
+            },
+        )
 
 
 def active_dialog_step(dialog: DataInterpretationPreviewDialog) -> str:

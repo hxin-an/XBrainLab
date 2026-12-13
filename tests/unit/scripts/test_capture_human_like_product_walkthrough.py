@@ -262,6 +262,12 @@ def _show_evaluation_readability_panel(qtbot, class_count):
     return panel
 
 
+def _scrollbars(scroll: QScrollArea):
+    horizontal, vertical = scroll.horizontalScrollBar(), scroll.verticalScrollBar()
+    assert horizontal is not None and vertical is not None
+    return horizontal, vertical
+
+
 def test_narrow_evaluation_scroll_endpoint_survives_queued_control_reflow(qtbot):
     panel = _show_evaluation_readability_panel(qtbot, 2)
     panel.matrix_widget.update_plot(
@@ -281,7 +287,7 @@ def test_narrow_evaluation_scroll_endpoint_survives_queued_control_reflow(qtbot)
     canvas = panel.matrix_widget.canvas
     assert canvas is not None
     scroll = panel.matrix_widget.findChild(QScrollArea)
-    bars = (scroll.horizontalScrollBar(), scroll.verticalScrollBar())
+    bars = _scrollbars(scroll)
     assert all(bar.maximum() > 0 for bar in bars)
     assert panel._charts_are_tabbed
     assert panel._details_in_chart_tabs
@@ -311,40 +317,42 @@ def test_evaluation_readability_measures_visible_viewport(qtbot, class_count):
     panel = _show_evaluation_readability_panel(qtbot, class_count)
     window = SimpleNamespace(evaluation_panel=panel)
     scroll = panel.matrix_widget.findChild(QScrollArea)
-    scroll.horizontalScrollBar().setValue(scroll.horizontalScrollBar().maximum() // 2)
+    hbar, vbar = _scrollbars(scroll)
+    hbar.setValue(hbar.maximum() // 2)
     original = (
-        scroll.horizontalScrollBar().value(),
-        scroll.verticalScrollBar().value(),
+        hbar.value(),
+        vbar.value(),
     )
     evidence = evaluation_plot_readability_evidence(window)
     assert (
-        scroll.horizontalScrollBar().value(),
-        scroll.verticalScrollBar().value(),
+        hbar.value(),
+        vbar.value(),
     ) == original
-    assert evidence["readable_reachable"]
-    scroll = panel.matrix_widget.findChild(QScrollArea)
+
     if class_count == 20:
-        assert scroll.horizontalScrollBar().maximum() > 0
+        assert hbar.maximum() > 0
         assert not evidence["fully_visible"]
         assert evidence["content_readable"]
         assert evidence["requires_scrolling"]
-        scroll.horizontalScrollBar().setValue(scroll.horizontalScrollBar().maximum())
-        scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
+        hbar.setValue(hbar.maximum())
+        vbar.setValue(vbar.maximum())
         QApplication.processEvents()
-        assert scroll.widget().geometry().right() <= scroll.viewport().width()
-        assert scroll.widget().geometry().bottom() <= scroll.viewport().height()
+        content, viewport = scroll.widget(), scroll.viewport()
+        assert content is not None and viewport is not None
+        assert content.geometry().right() <= viewport.width()
+        assert content.geometry().bottom() <= viewport.height()
         assert not evaluation_plot_readability_evidence(window)["fully_visible"]
     else:
-        assert scroll.horizontalScrollBar().maximum() == 0
-        assert scroll.verticalScrollBar().maximum() == 0
+        assert hbar.maximum() == 0
+        assert vbar.maximum() == 0
         assert evidence["fully_visible"]
         assert not evidence["requires_scrolling"]
     assert evidence["readable_reachable"]
     assert evidence["scroll_reachability"]["reachable"]
     panel.matrix_widget.hide()
     QApplication.processEvents()
-    assert not evaluation_plot_readability_evidence(window)["fully_visible"]
-    assert not evaluation_plot_readability_evidence(window)["readable_reachable"]
+    hidden = evaluation_plot_readability_evidence(window)
+    assert not hidden["fully_visible"] and not hidden["readable_reachable"]
 
 
 @pytest.mark.parametrize("fault", ["initial_layout", "covered_at_one_endpoint"])
@@ -357,7 +365,7 @@ def test_scrollbar_evidence_matches_the_canvas_at_each_endpoint(qtbot, fault) ->
     scroll.setWidget(canvas)
     with qtbot.waitExposed(scroll):
         scroll.show()
-    hbar, vbar = scroll.horizontalScrollBar(), scroll.verticalScrollBar()
+    hbar, vbar = _scrollbars(scroll)
     assert hbar.maximum() > 0 and vbar.maximum() > 0
 
     if fault == "initial_layout":
@@ -409,7 +417,8 @@ def test_evaluation_scroll_readability_rejects_unreachable_or_clipped_content(
     canvas = panel.matrix_widget.canvas
     assert canvas is not None
     scroll = panel.matrix_widget.findChild(QScrollArea)
-    assert scroll.horizontalScrollBar().maximum() > 0
+    hbar, vbar = _scrollbars(scroll)
+    assert hbar.maximum() > 0
     if fault == "covered":
         cover = QWidget(scroll.viewport())
         cover.setGeometry(5, 5, 40, 40)
@@ -417,32 +426,32 @@ def test_evaluation_scroll_readability_rejects_unreachable_or_clipped_content(
         cover.show()
         cover.raise_()
     elif fault == "covered_bar":
-        bar = scroll.horizontalScrollBar()
-        cover = QWidget(bar.parentWidget())
-        cover.setGeometry(bar.geometry())
+        cover = QWidget(hbar.parentWidget())
+        cover.setGeometry(hbar.geometry())
         cover.setStyleSheet("background: red")
         cover.show()
         cover.raise_()
     elif fault == "disabled_bar":
-        scroll.horizontalScrollBar().setEnabled(False)
+        hbar.setEnabled(False)
     elif fault == "hidden_bar":
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     elif fault == "short_range":
-        scroll.horizontalScrollBar().setMaximum(1)
+        hbar.setMaximum(1)
     else:
         axis = canvas.figure.axes[0]
         axis.set_title("Outside the figure", y=100)
     QApplication.processEvents()
     if fault == "covered_bar":
-        assert bar.parentWidget().childAt(bar.geometry().center()) is cover
-    before = (scroll.horizontalScrollBar().value(), scroll.verticalScrollBar().value())
+        parent = hbar.parentWidget()
+        assert parent is not None and parent.childAt(hbar.geometry().center()) is cover
+    before = (hbar.value(), vbar.value())
     evidence = evaluation_plot_readability_evidence(
         SimpleNamespace(evaluation_panel=panel)
     )
     assert not evidence["readable_reachable"]
     assert (
-        scroll.horizontalScrollBar().value(),
-        scroll.verticalScrollBar().value(),
+        hbar.value(),
+        vbar.value(),
     ) == before
 
 
@@ -904,7 +913,8 @@ def test_walkthrough_capture_records_actual_navigation_and_scripted_confirmation
         )
         QTimer.singleShot(0, lambda: release_turn(terminal))
 
-    relay.received.connect(queue_release, Qt.ConnectionType.QueuedConnection)
+    # PyQt6 stubs omit the connection type. Queued delivery is what this case exercises.
+    relay.received.connect(queue_release, Qt.ConnectionType.QueuedConnection)  # pyright: ignore[reportCallIssue]
     monkeypatch.setattr(controller, "turn_finished", relay.received)
     captured = {}
 
@@ -1050,6 +1060,33 @@ def test_capture_named_settles_layout_before_recording(qtbot, tmp_path) -> None:
 
     assert calls == ["settle", "capture"]
     assert result.endswith(SCREENSHOT_NAMES["assistant_failed"])
+
+
+@pytest.mark.parametrize("raises", [True, False])
+def test_shutdown_during_walkthrough_failure_preserves_both_causes(
+    qapp, tmp_path, monkeypatch, raises
+):
+    close = walkthrough_module.observe_window_close
+
+    def fail_capture(*args):
+        raise RuntimeError("first paint failed")
+
+    def report_close_failure(*args, **kwargs):
+        close(*args, **kwargs)
+        if raises:
+            raise RuntimeError("close hook failed")
+        return {"ok": False}
+
+    monkeypatch.setattr(
+        walkthrough_module, "settle_window_geometry_for_capture", fail_capture
+    )
+    monkeypatch.setattr(
+        walkthrough_module, "observe_window_close", report_close_failure
+    )
+    payload = walkthrough_module.capture_walkthrough(qapp, tmp_path)
+    assert payload["status"] == "failed"
+    assert "first paint failed" in payload["failure_reason"]
+    assert ("close hook failed" if raises else "shutdown") in payload["failure_reason"]
 
 
 def test_only_current_run_captures_supply_frame_readiness(
