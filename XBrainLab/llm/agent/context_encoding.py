@@ -163,7 +163,7 @@ def sanitize_untrusted_text(
     """Redact paths, neutralize role syntax, remove controls, and bound text."""
     bounded_max_chars = _exact_int(max_chars, name="max_chars", minimum=0)
     if type(value) is not str:
-        return _bounded_marker(_UNSUPPORTED_VALUE_MARKER, max_chars=bounded_max_chars)
+        return _UNSUPPORTED_VALUE_MARKER[:bounded_max_chars]
     text = _redact_public_text_preserving_context_separators(value)
     text = "".join(
         " " if unicodedata.category(character).startswith("C") else character
@@ -186,10 +186,6 @@ def _exact_int(value: object, *, name: str, minimum: int) -> int:
     if value < minimum:
         raise ValueError(f"{name} is too small; minimum is {minimum}.")
     return value
-
-
-def _bounded_marker(marker: str, *, max_chars: int) -> str:
-    return marker[: max(max_chars, 0)]
 
 
 def _redact_public_text_preserving_context_separators(text: str) -> str:

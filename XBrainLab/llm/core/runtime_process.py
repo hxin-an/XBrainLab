@@ -84,10 +84,6 @@ class _RuntimeEvent:
     recoverable: bool = False
 
 
-def _default_engine_factory(config: LLMConfig) -> _LocalEngine:
-    return LLMEngine(config)
-
-
 def _exception_label(exc: BaseException) -> str:
     """Return a non-sensitive child-process failure label."""
     return type(exc).__name__
@@ -282,7 +278,7 @@ class LocalRuntimeProcessOwner:
         self,
         config: LLMConfig,
         *,
-        engine_factory: EngineFactory = _default_engine_factory,
+        engine_factory: EngineFactory = LLMEngine,
         startup_timeout: float = DEFAULT_PROCESS_STARTUP_TIMEOUT_SECONDS,
         termination_timeout: float = DEFAULT_PROCESS_TERMINATION_TIMEOUT_SECONDS,
     ) -> None:

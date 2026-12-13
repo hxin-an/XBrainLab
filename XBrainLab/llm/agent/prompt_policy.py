@@ -130,10 +130,6 @@ class PromptPolicyReadResult:
     policy_applies: bool = True
 
     @classmethod
-    def not_applicable(cls) -> PromptPolicyReadResult:
-        return cls(publication=None, policy_applies=False)
-
-    @classmethod
     def failed(cls) -> PromptPolicyReadResult:
         return cls(
             publication=None,
@@ -155,7 +151,7 @@ def read_prompt_policy(
 ) -> PromptPolicyReadResult:
     """Read one publication and project its existing agent capability policy."""
     if runtime is None:
-        return PromptPolicyReadResult.not_applicable()
+        return PromptPolicyReadResult(publication=None, policy_applies=False)
     try:
         publication = runtime.get_view_publication()
     except Exception:
