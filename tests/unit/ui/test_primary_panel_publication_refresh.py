@@ -503,17 +503,15 @@ def test_training_state_render_uses_publication_while_progress_stays_transient(
     )
     qtbot.addWidget(panel)
     renders: list[int] = []
-    progress_ticks: list[bool] = []
+    port.publication = replace(port.publication, training_history=())
     cast(Any, panel).update_panel = lambda: renders.append(port.publication.revision)
-    cast(Any, panel).update_loop = lambda **kwargs: progress_ticks.append(
-        bool(kwargs.get("log_epochs"))
-    )
+    panel.history_table.setRowCount(1)
     initial_revision = panel._last_application_revision
     initial_start_enabled = panel.sidebar.btn_start.isEnabled()
     initial_stop_enabled = panel.sidebar.btn_stop.isEnabled()
 
     transient_port.notify("training_updated")
-    qtbot.waitUntil(lambda: progress_ticks == [True])
+    qtbot.waitUntil(lambda: panel.history_table.rowCount() == 0)
     assert renders == []
     assert panel._rendered_training_running is None
     assert panel._last_application_revision == initial_revision

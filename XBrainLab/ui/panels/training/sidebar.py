@@ -266,20 +266,18 @@ class TrainingSidebar(QWidget):
         config_layout.setContentsMargins(0, 10, 0, 0)
         config_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        self.btn_split = QPushButton("Dataset Splitting")
-        self.btn_split.setStyleSheet(Stylesheets.SIDEBAR_BTN)
-        self.btn_split.clicked.connect(self.split_data)
-        config_layout.addWidget(self.btn_split)
+        def add_button(group, label, action, style=Stylesheets.SIDEBAR_BTN):
+            button = QPushButton(label)
+            button.setStyleSheet(style)
+            button.clicked.connect(action)
+            group.addWidget(button)
+            return button
 
-        self.btn_model = QPushButton("Model Selection")
-        self.btn_model.setStyleSheet(Stylesheets.SIDEBAR_BTN)
-        self.btn_model.clicked.connect(self.select_model)
-        config_layout.addWidget(self.btn_model)
-
-        self.btn_setting = QPushButton("Training Settings")
-        self.btn_setting.setStyleSheet(Stylesheets.SIDEBAR_BTN)
-        self.btn_setting.clicked.connect(self.training_setting)
-        config_layout.addWidget(self.btn_setting)
+        self.btn_split = add_button(config_layout, "Dataset Splitting", self.split_data)
+        self.btn_model = add_button(config_layout, "Model Selection", self.select_model)
+        self.btn_setting = add_button(
+            config_layout, "Training Settings", self.training_setting
+        )
 
         layout.addWidget(config_group)
         layout.addSpacing(Stylesheets.SIDEBAR_GROUP_GAP)
@@ -291,19 +289,19 @@ class TrainingSidebar(QWidget):
         exec_layout.setContentsMargins(0, 10, 0, 0)
         exec_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        self.btn_start = QPushButton("Start Training")
+        self.btn_start = add_button(
+            exec_layout,
+            "Start Training",
+            self.start_training_ui_action,
+            Stylesheets.BTN_PRIMARY,
+        )
         self.btn_start.setObjectName("TrainingStartButton")
-        self.btn_start.setStyleSheet(Stylesheets.BTN_PRIMARY)
-        self.btn_start.clicked.connect(self.start_training_ui_action)
         self.btn_start.setEnabled(False)
-        exec_layout.addWidget(self.btn_start)
-
-        self.btn_stop = QPushButton("Stop Training")
+        self.btn_stop = add_button(
+            exec_layout, "Stop Training", self.stop_training, Stylesheets.BTN_WARNING
+        )
         self.btn_stop.setObjectName("TrainingStopButton")
-        self.btn_stop.setStyleSheet(Stylesheets.BTN_WARNING)
         self.btn_stop.setEnabled(False)
-        self.btn_stop.clicked.connect(self.stop_training)
-        exec_layout.addWidget(self.btn_stop)
 
         self._training_operation_presenter = OwnedOperationPresenter(
             self,
@@ -320,10 +318,9 @@ class TrainingSidebar(QWidget):
             hide_when_idle=False,
         )
 
-        self.btn_clear = QPushButton("Clear History")
-        self.btn_clear.setStyleSheet(Stylesheets.BTN_DANGER)
-        self.btn_clear.clicked.connect(self.clear_history)
-        exec_layout.addWidget(self.btn_clear)
+        self.btn_clear = add_button(
+            exec_layout, "Clear History", self.clear_history, Stylesheets.BTN_DANGER
+        )
 
         layout.addWidget(exec_group)
         layout.addStretch()
@@ -516,29 +513,24 @@ class TrainingSidebar(QWidget):
 
     # --- Actions ---
 
-    def _configuration_blocked(
-        self,
-        fallback_message: str,
-        *,
-        review_context: Any | None,
-    ) -> bool:
-        """Return whether training configuration edits should be blocked."""
-        configure_capability = getattr(review_context, "capability", None)
-        if configure_capability is not None and not configure_capability.enabled:
-            show_warning(
-                self,
-                "Training Configuration Blocked",
-                blocked_reason(configure_capability, fallback_message),
+    def _configuration_generation(self, target: str) -> int | InteractionOutcome:
+        """Capture one reviewed generation before opening any configuration dialog."""
+        context = self._command_review_context(CommandName.CONFIGURE_TRAINING)
+        capability = getattr(context, "capability", None)
+        if context is not None and capability is not None and capability.enabled:
+            return context.publication_generation
+        message = (
+            CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
+            if capability is None
+            else blocked_reason(
+                capability, f"Cannot change {target} while training is running."
             )
-            return True
-        if configure_capability is None:
-            show_warning(
-                self,
-                "Training Configuration Blocked",
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-            )
-            return True
-        return False
+        )
+        show_warning(self, "Training Configuration Blocked", message)
+        subject = "The model" if target == "model" else target.capitalize()
+        return InteractionOutcome.blocked(
+            f"{subject} cannot be changed while training is running."
+        )
 
     def split_data(
         self,
@@ -785,17 +777,9 @@ class TrainingSidebar(QWidget):
 
         Blocked while training is running.
         """
-        if not isinstance(suggested_model, str):
-            suggested_model = None
-        review_context = self._command_review_context(CommandName.CONFIGURE_TRAINING)
-        if self._configuration_blocked(
-            "Cannot change model while training is running.",
-            review_context=review_context,
-        ):
-            return InteractionOutcome.blocked(
-                "The model cannot be changed while training is running."
-            )
-
+        generation = self._configuration_generation("model")
+        if isinstance(generation, InteractionOutcome):
+            return generation
         model_holder = self._collect_model_selection(suggested_model)
         if isinstance(model_holder, InteractionOutcome):
             return model_holder
@@ -805,11 +789,7 @@ class TrainingSidebar(QWidget):
             blocked_title="Model Selection Blocked",
             failed_title="Model Selection Failed",
             success_status=f"Model selected: {command.model_name}.",
-            expected_publication_generation=(
-                review_context.publication_generation
-                if review_context is not None
-                else None
-            ),
+            expected_publication_generation=generation,
         )
 
     def configure_training(
@@ -819,49 +799,49 @@ class TrainingSidebar(QWidget):
         suggested_values: dict[str, str] | None = None,
     ) -> InteractionOutcome:
         """Collect model and option choices, then commit one atomic command."""
-        if not isinstance(suggested_model, str):
-            suggested_model = None
+        return self._edit_training(
+            suggested_values, select_model=True, suggested_model=suggested_model
+        )
+
+    def training_setting(
+        self, suggested_values: dict[str, str] | None = None
+    ) -> InteractionOutcome:
+        return self._edit_training(suggested_values, select_model=False)
+
+    def _edit_training(
+        self, suggested_values, *, select_model: bool, suggested_model=None
+    ) -> InteractionOutcome:
+        target = "training configuration" if select_model else "training settings"
+        generation = self._configuration_generation(target)
+        if isinstance(generation, InteractionOutcome):
+            return generation
         if not isinstance(suggested_values, dict):
             suggested_values = None
-        review_context = self._command_review_context(CommandName.CONFIGURE_TRAINING)
-        expected_generation = (
-            review_context.publication_generation
-            if review_context is not None
-            else None
-        )
-        if self._configuration_blocked(
-            "Cannot change training configuration while training is running.",
-            review_context=review_context,
-        ):
-            return InteractionOutcome.blocked(
-                "Training configuration cannot be changed while training is running."
-            )
-
         initial_option = self._training_setting_initial_option(
-            suggested_values,
-            expected_publication_generation=expected_generation,
+            suggested_values, expected_publication_generation=generation
         )
         if isinstance(initial_option, InteractionOutcome):
             return initial_option
-        model_holder = self._collect_model_selection(suggested_model)
-        if isinstance(model_holder, InteractionOutcome):
-            return model_holder
-        prospective_model = model_configuration(model_holder)
-        selection = self._collect_training_draft(
+        model = None
+        if select_model:
+            holder = self._collect_model_selection(suggested_model)
+            if isinstance(holder, InteractionOutcome):
+                return holder
+            model = model_configuration(holder)
+        command = self._collect_training_draft(
             initial_option,
             suggested_values=suggested_values,
-            expected_publication_generation=expected_generation,
-            model=prospective_model,
+            expected_publication_generation=generation,
+            model=model,
         )
-        if isinstance(selection, InteractionOutcome):
-            return selection
-
+        if isinstance(command, InteractionOutcome):
+            return command
         return self._apply_training_configuration(
-            selection,
-            blocked_title="Training Configuration Blocked",
-            failed_title="Training Configuration Failed",
-            success_status="Training configuration saved",
-            expected_publication_generation=expected_generation,
+            command,
+            blocked_title=f"{target.title()} Blocked",
+            failed_title=f"{target.title()} Failed",
+            success_status=f"{target.capitalize()} saved",
+            expected_publication_generation=generation,
         )
 
     def _collect_model_selection(
@@ -870,7 +850,9 @@ class TrainingSidebar(QWidget):
     ) -> Any | InteractionOutcome:
         query_port = self._panel_port("_query_port")
         dialog_kwargs: dict[str, Any] = {
-            "initial_model_name": suggested_model,
+            "initial_model_name": suggested_model
+            if isinstance(suggested_model, str)
+            else None,
         }
         if query_port is not None:
             dialog_kwargs["query_port"] = query_port
@@ -887,51 +869,6 @@ class TrainingSidebar(QWidget):
             show_warning(self, "Model Selection", message)
             return InteractionOutcome.failed(message)
         return model_holder
-
-    def training_setting(
-        self,
-        suggested_values: dict[str, str] | None = None,
-    ) -> InteractionOutcome:
-        """Open the training-settings dialog and store the configuration.
-
-        Blocked while training is running.
-        """
-        if not isinstance(suggested_values, dict):
-            suggested_values = None
-        review_context = self._command_review_context(CommandName.CONFIGURE_TRAINING)
-        expected_generation = (
-            review_context.publication_generation
-            if review_context is not None
-            else None
-        )
-        if self._configuration_blocked(
-            "Cannot change training settings while training is running.",
-            review_context=review_context,
-        ):
-            return InteractionOutcome.blocked(
-                "Training settings cannot be changed while training is running."
-            )
-
-        initial_option = self._training_setting_initial_option(
-            suggested_values,
-            expected_publication_generation=expected_generation,
-        )
-        if isinstance(initial_option, InteractionOutcome):
-            return initial_option
-        selection = self._collect_training_draft(
-            initial_option,
-            suggested_values=suggested_values,
-            expected_publication_generation=expected_generation,
-        )
-        if isinstance(selection, InteractionOutcome):
-            return selection
-        return self._apply_training_configuration(
-            selection,
-            blocked_title="Training Settings Blocked",
-            failed_title="Training Settings Failed",
-            success_status="Training settings saved",
-            expected_publication_generation=expected_generation,
-        )
 
     def _collect_training_draft(
         self,

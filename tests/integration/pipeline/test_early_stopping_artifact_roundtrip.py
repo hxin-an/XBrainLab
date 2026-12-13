@@ -312,7 +312,7 @@ def test_training_panel_preserves_real_early_stop_status(
     panel._publication_port = ports
     qtbot.addWidget(panel)
     panel.update_panel()
-    panel.update_loop(log_epochs=True)
+    panel.update_loop()
 
     assert [panel.history_table.item(index, 3).text() for index in range(2)] == [
         "Completed early",

@@ -284,8 +284,7 @@ class VisualizationPanel(BasePanel):
             _VisualizationPublicationSignature | None
         ) = None
         self._application_summary_dirty = True
-        self._application_summary_request_sequence = 0
-        self._active_application_summary_request: tuple[int, int] | None = None
+        self._active_application_summary_request: object | None = None
         self._saliency_summary_dirty = True
         self._saliency_compute_in_progress = False
         self._saliency_command_busy = False
@@ -3142,15 +3141,11 @@ class VisualizationPanel(BasePanel):
             return False
         # A user action supersedes an uncorrelated background catalog read.
         # The existing request identity rejects that older callback.
-        self._application_summary_request_sequence += 1
-        request = (
-            self._application_summary_request_sequence,
-            publication.generation,
-        )
+        request = object()
         self._active_application_summary_request = request
 
         def accept_result(result: CommandResult) -> InteractionOutcome | None:
-            if self._active_application_summary_request != request:
+            if self._active_application_summary_request is not request:
                 if on_ready is not None:
                     return InteractionOutcome.cancelled(
                         _SALIENCY_RESULTS_CHANGED_DETAIL
@@ -3176,7 +3171,7 @@ class VisualizationPanel(BasePanel):
             return None
 
         def accept_error(error: tuple) -> None:
-            if self._active_application_summary_request != request:
+            if self._active_application_summary_request is not request:
                 return
             self._active_application_summary_request = None
             self._settle_application_query_failure(publication)
@@ -3192,7 +3187,7 @@ class VisualizationPanel(BasePanel):
             expected_publication_generation=publication.generation,
             runtime=cast("ApplicationUiRuntime", action_port),
         )
-        if not started and self._active_application_summary_request == request:
+        if not started and self._active_application_summary_request is request:
             self._active_application_summary_request = None
             self._settle_application_query_failure(publication)
         return started

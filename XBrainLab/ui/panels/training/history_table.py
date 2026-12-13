@@ -17,6 +17,29 @@ from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.styles.theme import Theme
 
 
+def history_metrics(row) -> tuple[dict, dict, dict]:
+    """Read the same detached metric series for the table, plots and log."""
+    metrics = row.get("metrics") if isinstance(row, dict) else None
+    if not isinstance(metrics, dict):
+        return {}, {}, {}
+
+    def split(name):
+        series = metrics.get(name)
+        return series if isinstance(series, dict) else {}
+
+    return split("train"), split("validation"), split("test")
+
+
+def metric_value(source, key, index):
+    values = source.get(key, [])
+    if not values or index >= len(values):
+        return None
+    try:
+        return float(values[index])
+    except (ValueError, TypeError):
+        return None
+
+
 class TrainingHistoryTable(QTableWidget):
     """Table widget displaying real-time training history.
 
@@ -276,7 +299,9 @@ class TrainingHistoryTable(QTableWidget):
                     self.setItem(r, col, item)
                 if item.text() != text:
                     item.setText(text)
-                item.setToolTip(tooltip if tooltip is not None else text)
+                tip = tooltip if tooltip is not None else text
+                if item.toolTip() != tip:
+                    item.setToolTip(tip)
 
             set_item(0, group_name)
             set_item(1, run_name)
@@ -293,55 +318,19 @@ class TrainingHistoryTable(QTableWidget):
             )
             set_item(4, f"{epoch}/{max_epochs}")
 
-            metrics = data.get("metrics", {})
-            train_metrics = (
-                metrics.get("train", {}) if isinstance(metrics, dict) else {}
-            )
-            validation_metrics = (
-                metrics.get("validation", {}) if isinstance(metrics, dict) else {}
-            )
-            test_metrics = metrics.get("test", {}) if isinstance(metrics, dict) else {}
+            train, validation, test = history_metrics(data)
 
-            def get_last(key, source):
-                values = source.get(key, []) if hasattr(source, "get") else []
-                if values:
-                    val = values[-1]
-                    try:
-                        return float(val)
-                    except (ValueError, TypeError):
-                        return 0.0
-                return 0.0
+            def latest(source, key, fmt, missing="N/A", suffix=""):
+                value = metric_value(source, key, -1)
+                return f"{value:{fmt}}{suffix}" if value is not None else missing
 
-            def get_last_optional(key, source):
-                values = source.get(key, []) if hasattr(source, "get") else []
-                if not values:
-                    return None
-                try:
-                    return float(values[-1])
-                except (ValueError, TypeError):
-                    return None
-
-            train_loss = get_last(TrainRecordKey.LOSS, train_metrics)
-            train_acc = get_last(TrainRecordKey.ACC, train_metrics)
-            val_loss = get_last_optional(RecordKey.LOSS, validation_metrics)
-            val_acc = get_last_optional(RecordKey.ACC, validation_metrics)
-            test_acc = get_last_optional(RecordKey.ACC, test_metrics)
-            lr = get_last(TrainRecordKey.LR, train_metrics)
-
-            val_loss_str = f"{val_loss:.4f}" if val_loss is not None else "N/A"
-            val_acc_str = f"{val_acc:.2f}%" if val_acc is not None else "N/A"
-            test_acc_str = (
-                f"{test_acc:.2f}%"
-                if test_acc is not None
-                else ("N/A" if status in {"Completed", "Completed early"} else "—")
-            )
-
-            set_item(5, f"{train_loss:.4f}")
-            set_item(6, f"{train_acc:.2f}%")
-            set_item(7, val_loss_str)
-            set_item(8, val_acc_str)
-            set_item(9, test_acc_str)
-            set_item(10, f"{lr:.4g}")
+            missing_test = "N/A" if status in {"Completed", "Completed early"} else "—"
+            set_item(5, latest(train, TrainRecordKey.LOSS, ".4f", "0.0000"))
+            set_item(6, latest(train, TrainRecordKey.ACC, ".2f", "0.00%", "%"))
+            set_item(7, latest(validation, RecordKey.LOSS, ".4f"))
+            set_item(8, latest(validation, RecordKey.ACC, ".2f", suffix="%"))
+            set_item(9, latest(test, RecordKey.ACC, ".2f", missing_test, "%"))
+            set_item(10, latest(train, TrainRecordKey.LR, ".4g", "0"))
 
             time_str = "-"
             start_ts = data.get("start_timestamp")

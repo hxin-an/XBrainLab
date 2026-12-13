@@ -53,7 +53,7 @@ from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.styles.theme import Theme
 
 from .components import MetricTab
-from .history_table import TrainingHistoryTable
+from .history_table import TrainingHistoryTable, history_metrics, metric_value
 from .sidebar import TrainingSidebar
 
 
@@ -151,12 +151,8 @@ class TrainingPanel(BasePanel):
 
         self.current_plotting_identity: tuple[int, int] | None = None
         self.current_plotting_row: dict | None = None
-        self._last_epoch_count: int = -1
         self._last_plot_signature = None
-        self._logged_epoch_signatures_by_identity: dict[
-            tuple[int, int],
-            dict[int, tuple],
-        ] = {}
+        self._last_log_signature: tuple | None = None
         self._selection_pinned_by_user = False
         self._history_query_unavailable_shown = False
         self._has_verified_history_render = False
@@ -181,7 +177,7 @@ class TrainingPanel(BasePanel):
         self._create_bridge(
             cast("Observable | None", self._transient_port),
             TRAINING_PROGRESS_UPDATED_EVENT,
-            self._on_training_updated,
+            self.update_loop,
         )
 
     def _on_application_view_publication_changed(
@@ -262,8 +258,7 @@ class TrainingPanel(BasePanel):
             return None
         signatures: list[tuple[object, ...]] = []
         for row in rows:
-            train_metrics, validation_metrics = cls._history_metrics(row)
-            test_metrics = cls._history_test_metrics(row)
+            train_metrics, validation_metrics, test_metrics = history_metrics(row)
             signatures.append(
                 (
                     cls._history_identity(row),
@@ -412,66 +407,31 @@ class TrainingPanel(BasePanel):
         if hasattr(self, "sidebar"):
             self.sidebar.on_training_started(refresh_ready=False)
 
-    def _on_training_updated(self):
-        """Render the transient progress tick without republishing workflow state."""
-        self.update_loop(log_epochs=True)
-
     def _clear_training_display(self):
         """Clear plot selection state when no valid training history remains."""
         self.tab_acc.clear(redraw=False)
         self.tab_loss.clear(redraw=False)
         self.current_plotting_identity = None
         self.current_plotting_row = None
-        self._last_epoch_count = -1
         self._last_plot_signature = None
         self._selection_pinned_by_user = False
-        self._logged_epoch_signatures_by_identity.clear()
+        self._last_log_signature = None
         self._last_verified_history_rows = []
         self._rendered_history_rows = []
         self.history_table.clear_history()
 
-    def _select_preferred_plot_row(self, rows, force_active=False):
-        """Choose which detached history row the plots should track.
-
-        Args:
-            rows: Detached history rows from the application query.
-            force_active: When ``True``, prefer the currently running row
-                even if an older row is still selected.
-
-        Returns:
-            The selected row or ``None`` when no rows exist.
-
-        """
-        if not rows:
-            return None
-
-        if (
-            not force_active
-            and self._selection_pinned_by_user
-            and self.current_plotting_identity is not None
-        ):
+    def _select_preferred_plot_row(self, rows):
+        """Prefer pinned history, then the current run, then the last selection."""
+        selected = None
+        if self.current_plotting_identity is not None:
             selected = self._history_row_for_identity(
-                rows,
-                self.current_plotting_identity,
+                rows, self.current_plotting_identity
             )
-            if selected is not None:
+            if selected is not None and self._selection_pinned_by_user:
                 return selected
-
-        for row in rows:
-            if row.get("is_current_run"):
-                return row
-
-        if not force_active and self.current_plotting_identity is not None:
-            selected = self._history_row_for_identity(
-                rows,
-                self.current_plotting_identity,
-            )
-            if selected is not None:
-                return selected
-
-        return rows[-1]
-
-    # Clear history method moved to Sidebar
+        return next(
+            (row for row in rows if row.get("is_current_run")), selected or rows[-1]
+        )
 
     def on_history_selection_changed(self, identity):
         """Handle history-table selection change.
@@ -496,7 +456,7 @@ class TrainingPanel(BasePanel):
         self._selection_pinned_by_user = True
         self._last_plot_signature = None
         self.refresh_plot(row)
-        self._render_epoch_logs_for_row(row)
+        self._render_epoch_logs_for_row(row, force=True)
 
     def refresh_plot(self, row):
         """Re-draw accuracy and loss plots from one detached history row.
@@ -507,46 +467,24 @@ class TrainingPanel(BasePanel):
         """
         self.tab_acc.clear()
         self.tab_loss.clear()
-        train_metrics, validation_metrics = self._history_metrics(row)
-        test_metrics = self._history_test_metrics(row)
+        train, validation, test = history_metrics(row)
+        count = len(train.get(TrainRecordKey.ACC, []))
+        epochs = list(range(1, count + 1))
 
-        def get_val(key, source, idx):
-            values = source.get(key, [])
-            if idx < len(values):
-                val = values[idx]
-                try:
-                    return float(val)
-                except (ValueError, TypeError):
-                    return None
-            return None
+        def series(source, key, length=count):
+            return [metric_value(source, key, i) for i in range(length)]
 
-        # Re-populate data
-        epochs = len(train_metrics.get(TrainRecordKey.ACC, []))
-        epoch_values = []
-        train_acc_values = []
-        val_acc_values = []
-        train_loss_values = []
-        val_loss_values = []
-        for i in range(epochs):
-            epoch = i + 1
-
-            epoch_values.append(epoch)
-            train_acc_values.append(get_val(TrainRecordKey.ACC, train_metrics, i))
-            val_acc_values.append(get_val(RecordKey.ACC, validation_metrics, i))
-            train_loss_values.append(get_val(TrainRecordKey.LOSS, train_metrics, i))
-            val_loss_values.append(get_val(RecordKey.LOSS, validation_metrics, i))
-
-        test_acc_values = [
-            get_val(RecordKey.ACC, test_metrics, index)
-            for index in range(len(test_metrics.get(RecordKey.ACC, [])))
-        ]
         self.tab_acc.set_series(
-            epoch_values,
-            train_acc_values,
-            val_acc_values,
-            test_acc_values,
+            epochs,
+            series(train, TrainRecordKey.ACC),
+            series(validation, RecordKey.ACC),
+            series(test, RecordKey.ACC, len(test.get(RecordKey.ACC, []))),
         )
-        self.tab_loss.set_series(epoch_values, train_loss_values, val_loss_values)
+        self.tab_loss.set_series(
+            epochs,
+            series(train, TrainRecordKey.LOSS),
+            series(validation, RecordKey.LOSS),
+        )
 
     def training_finished(
         self,
@@ -573,11 +511,12 @@ class TrainingPanel(BasePanel):
             terminal_state, terminal_detail = self._training_terminal_outcome()
         else:
             terminal_state, terminal_detail = outcome.state, outcome.detail
-        if terminal_state not in {
-            TrainingOutcomeState.COMPLETED,
-            TrainingOutcomeState.FAILED,
-            TrainingOutcomeState.CANCELLED,
-        }:
+        messages = {
+            TrainingOutcomeState.FAILED: "Training failed · Adjust settings",
+            TrainingOutcomeState.CANCELLED: "Training stopped",
+            TrainingOutcomeState.COMPLETED: "Training complete · Review results",
+        }
+        if terminal_state is None or terminal_state not in messages:
             if report_unverified and not self._training_outcome_unverified_shown:
                 self._training_outcome_unverified_shown = True
                 self.log_text.append(
@@ -590,22 +529,8 @@ class TrainingPanel(BasePanel):
             return False
 
         self.training_completed_shown = True
-        if terminal_state is TrainingOutcomeState.FAILED:
-            detail = terminal_detail or "Training stopped unexpectedly."
-            self._ensure_terminal_log_visible(terminal_state, detail)
-            self.show_status_message("Training failed · Adjust settings")
-            return True
-        if terminal_state is TrainingOutcomeState.CANCELLED:
-            self._ensure_terminal_log_visible(terminal_state, terminal_detail)
-            self.show_status_message("Training stopped")
-            return True
-        if terminal_state is not TrainingOutcomeState.COMPLETED:
-            return False
-        self._ensure_terminal_log_visible(
-            TrainingOutcomeState.COMPLETED,
-            terminal_detail,
-        )
-        self.show_status_message("Training complete · Review results")
+        self._ensure_terminal_log_visible(terminal_state, terminal_detail)
+        self.show_status_message(messages[terminal_state])
         return True
 
     def _ensure_terminal_log_visible(
@@ -661,7 +586,7 @@ class TrainingPanel(BasePanel):
         ):
             self.update_loop()
 
-    def update_loop(self, force_active=False, log_epochs=False):
+    def update_loop(self):
         """Handle real-time training updates."""
         # 1. Update History Table
         rows = self._history_for_render()
@@ -679,55 +604,27 @@ class TrainingPanel(BasePanel):
             self._has_verified_history_render = False
             self._clear_training_display()
             return
-        previous_log_signature = self._history_log_signature(
-            self.current_plotting_row,
-        )
         self._rendered_history_rows = list(rows)
         self.history_table.update_history(rows)
-        preferred_row = self._select_preferred_plot_row(
-            rows,
-            force_active=force_active,
-        )
-        preferred_identity = self._history_identity(preferred_row)
-        selection_changed = preferred_identity != self.current_plotting_identity
-        self.current_plotting_identity = preferred_identity
-        self.current_plotting_row = preferred_row
-        if selection_changed:
-            self._last_epoch_count = -1
+        row = self._select_preferred_plot_row(rows)
+        identity = self._history_identity(row)
+        changed = identity != self.current_plotting_identity
+        self.current_plotting_identity = identity
+        self.current_plotting_row = row
+        if changed:
             self._last_plot_signature = None
             self._selection_pinned_by_user = False
-            self._render_epoch_logs_for_row(preferred_row)
-        elif previous_log_signature != self._history_log_signature(preferred_row):
-            self._render_epoch_logs_for_row(preferred_row)
-
-        # 3. Update plots if the selected row has new copied data.
-        if self.current_plotting_row:
-            try:
-                train_metrics, _validation_metrics = self._history_metrics(
-                    self.current_plotting_row,
-                )
-                current_epochs = len(
-                    train_metrics.get(TrainRecordKey.ACC, []),
-                )
-                current_signature = self._row_plot_signature(
-                    self.current_plotting_row,
-                )
-                last_count = getattr(self, "_last_epoch_count", -1)
-                if (
-                    last_count != current_epochs
-                    or self._last_plot_signature != current_signature
-                ):
-                    self._last_epoch_count = current_epochs
-                    self._last_plot_signature = current_signature
-                    self.refresh_plot(self.current_plotting_row)
-                if log_epochs:
-                    self._append_epoch_logs(self.current_plotting_row)
-            except Exception:
-                logger.warning(
-                    "Error reading training epoch data, refreshing plot",
-                    exc_info=True,
-                )
-                self.refresh_plot(self.current_plotting_row)
+        self._render_epoch_logs_for_row(row, force=changed)
+        try:
+            signature = self._row_plot_signature(row)
+            if self._last_plot_signature != signature:
+                self._last_plot_signature = signature
+                self.refresh_plot(row)
+        except Exception:
+            logger.warning(
+                "Error reading training epoch data, refreshing plot", exc_info=True
+            )
+            self.refresh_plot(row)
 
     def _rows_with_terminal_status(self, rows):
         """Apply an accepted terminal event to a detached busy-query fallback."""
@@ -741,34 +638,20 @@ class TrainingPanel(BasePanel):
         copied_rows = [dict(row) for row in rows]
         if status is None or not copied_rows:
             return copied_rows
-        target_index = next(
-            (
-                index
-                for index, row in enumerate(copied_rows)
-                if row.get("is_current_run")
-                and row.get("status") in {"Running", "Pending"}
-            ),
-            None,
-        )
-        if target_index is None:
-            return copied_rows
-        copied_rows[target_index] = {
-            **copied_rows[target_index],
-            "status": status,
-            "status_detail": (
-                outcome.detail
-                if outcome is not None and outcome.state is TrainingOutcomeState.FAILED
-                else copied_rows[target_index].get("status_detail")
-            ),
-            "is_active": False,
-            "is_current_run": False,
-        }
+        for row in copied_rows:
+            if row.get("is_current_run") and row.get("status") in {
+                "Running",
+                "Pending",
+            }:
+                row.update(status=status, is_active=False, is_current_run=False)
+                if outcome is not None and outcome.state is TrainingOutcomeState.FAILED:
+                    row["status_detail"] = outcome.detail
+                break
         return copied_rows
 
     def _row_plot_signature(self, row):
         """Return a compact signature for every series rendered in the plots."""
-        train_metrics, validation_metrics = self._history_metrics(row)
-        test_metrics = self._history_test_metrics(row)
+        train_metrics, validation_metrics, test_metrics = history_metrics(row)
         return (
             self._series_signature(train_metrics, TrainRecordKey.ACC),
             self._series_signature(train_metrics, TrainRecordKey.LOSS),
@@ -782,59 +665,44 @@ class TrainingPanel(BasePanel):
         values = source.get(key, []) if hasattr(source, "get") else []
         return tuple(repr(value) for value in values)
 
-    def _append_epoch_logs(self, row) -> None:
-        completed_epochs = self._completed_epoch_count(row)
-        if completed_epochs <= 0:
-            return
-        identity = self._history_identity(row)
-        if identity is None:
-            return
-        row_logs = self._logged_epoch_signatures_by_identity.setdefault(identity, {})
-        for epoch_index in range(completed_epochs):
-            signature = self._epoch_log_signature(row, epoch_index)
-            if row_logs.get(epoch_index) == signature:
-                continue
-            row_logs[epoch_index] = signature
-            self.log_text.append(self._format_epoch_log_line(row, epoch_index))
-
-    def _history_log_signature(self, row) -> tuple | None:
-        """Return every value currently represented in the selected-row log."""
+    def _render_epoch_logs_for_row(self, row, *, force: bool) -> None:
+        """Cache only the displayed log. Rebuild it on selection or metric changes."""
         if self._history_identity(row) is None:
-            return None
-        completed_epochs = self._completed_epoch_count(row)
-        return (
-            row.get("status"),
-            row.get("status_detail"),
-            tuple(
-                self._epoch_log_signature(row, epoch_index)
-                for epoch_index in range(completed_epochs)
-            ),
+            if force or self._last_log_signature is not None:
+                self.log_text.clear()
+                self._last_log_signature = None
+            return
+        train, validation, _ = history_metrics(row)
+        keys = (RecordKey.LOSS, RecordKey.ACC, RecordKey.AUC)
+        series = (
+            *(train.get(key, []) for key in keys),
+            *(validation.get(key, []) for key in keys),
+            train.get(TrainRecordKey.LR, []),
+            train.get(TrainRecordKey.TIME, []),
         )
-
-    def _render_epoch_logs_for_row(self, row) -> None:
-        """Replace the log tab with epoch logs for the selected history row."""
+        epochs = tuple(
+            tuple(values[i] if i < len(values) else None for values in series)
+            for i in range(self._completed_epoch_count(row))
+        )
+        signature = (row.get("status"), row.get("status_detail"), epochs)
+        if not force and self._last_log_signature == signature:
+            return
         self.log_text.clear()
-        if row is None:
-            return
-        identity = self._history_identity(row)
-        if identity is None:
-            return
-        completed_epochs = self._completed_epoch_count(row)
-        if completed_epochs <= 0:
+        if not epochs:
             self.log_text.setPlaceholderText(
                 "No training epoch logs for the selected run yet."
             )
-            self._logged_epoch_signatures_by_identity[identity] = {}
-            self._append_history_terminal_log(row)
-            return
-
-        row_logs: dict[int, tuple] = {}
-        for epoch_index in range(completed_epochs):
-            signature = self._epoch_log_signature(row, epoch_index)
-            row_logs[epoch_index] = signature
-            self.log_text.append(self._format_epoch_log_line(row, epoch_index))
-        self._logged_epoch_signatures_by_identity[identity] = row_logs
+        for index, values in enumerate(epochs, start=1):
+            loss, acc, auc, val_loss, val_acc, val_auc, lr, elapsed = map(
+                self._format_metric, values
+            )
+            self.log_text.append(
+                f"Training epoch {index}: train loss={loss} acc={acc} auc={auc}; "
+                f"val loss={val_loss} acc={val_acc} auc={val_auc}; "
+                f"lr={lr} time={elapsed}"
+            )
         self._append_history_terminal_log(row)
+        self._last_log_signature = signature
 
     def _append_history_terminal_log(self, row) -> None:
         """Render terminal copy owned by the selected detached history row."""
@@ -868,7 +736,7 @@ class TrainingPanel(BasePanel):
 
     @staticmethod
     def _completed_epoch_count(row) -> int:
-        train_metrics, _validation_metrics = TrainingPanel._history_metrics(row)
+        train_metrics, _, _ = history_metrics(row)
         train_values = train_metrics.get(TrainRecordKey.ACC, [])
         if not train_values:
             train_values = train_metrics.get(TrainRecordKey.LOSS, [])
@@ -884,75 +752,6 @@ class TrainingPanel(BasePanel):
             return train_count
         return min(train_count, row_epoch)
 
-    def _epoch_log_signature(self, row, epoch_index: int) -> tuple:
-        train_metrics, validation_metrics = self._history_metrics(row)
-        return (
-            self._metric_at(train_metrics, TrainRecordKey.LOSS, epoch_index),
-            self._metric_at(train_metrics, TrainRecordKey.ACC, epoch_index),
-            self._metric_at(train_metrics, TrainRecordKey.AUC, epoch_index),
-            self._metric_at(validation_metrics, RecordKey.LOSS, epoch_index),
-            self._metric_at(validation_metrics, RecordKey.ACC, epoch_index),
-            self._metric_at(validation_metrics, RecordKey.AUC, epoch_index),
-            self._metric_at(train_metrics, TrainRecordKey.LR, epoch_index),
-            self._metric_at(train_metrics, TrainRecordKey.TIME, epoch_index),
-        )
-
-    def _format_epoch_log_line(self, row, epoch_index: int) -> str:
-        train_metrics, validation_metrics = self._history_metrics(row)
-        values = {
-            "train_loss": self._metric_at(
-                train_metrics,
-                TrainRecordKey.LOSS,
-                epoch_index,
-            ),
-            "train_acc": self._metric_at(
-                train_metrics,
-                TrainRecordKey.ACC,
-                epoch_index,
-            ),
-            "train_auc": self._metric_at(
-                train_metrics,
-                TrainRecordKey.AUC,
-                epoch_index,
-            ),
-            "val_loss": self._metric_at(
-                validation_metrics,
-                RecordKey.LOSS,
-                epoch_index,
-            ),
-            "val_acc": self._metric_at(
-                validation_metrics,
-                RecordKey.ACC,
-                epoch_index,
-            ),
-            "val_auc": self._metric_at(
-                validation_metrics,
-                RecordKey.AUC,
-                epoch_index,
-            ),
-            "lr": self._metric_at(train_metrics, TrainRecordKey.LR, epoch_index),
-            "time": self._metric_at(train_metrics, TrainRecordKey.TIME, epoch_index),
-        }
-        epoch = epoch_index + 1
-        return (
-            f"Training epoch {epoch}: "
-            f"train loss={self._format_metric(values['train_loss'])} "
-            f"acc={self._format_metric(values['train_acc'])} "
-            f"auc={self._format_metric(values['train_auc'])}; "
-            f"val loss={self._format_metric(values['val_loss'])} "
-            f"acc={self._format_metric(values['val_acc'])} "
-            f"auc={self._format_metric(values['val_auc'])}; "
-            f"lr={self._format_metric(values['lr'])} "
-            f"time={self._format_metric(values['time'])}"
-        )
-
-    @staticmethod
-    def _metric_at(source, key, epoch_index: int):
-        values = source.get(key, []) if hasattr(source, "get") else []
-        if epoch_index >= len(values):
-            return None
-        return values[epoch_index]
-
     @staticmethod
     def _format_metric(value) -> str:
         if value is None:
@@ -961,26 +760,6 @@ class TrainingPanel(BasePanel):
             return f"{float(value):.4g}"
         except (TypeError, ValueError):
             return str(value)
-
-    @staticmethod
-    def _history_metrics(row) -> tuple[dict, dict]:
-        metrics = row.get("metrics", {}) if isinstance(row, dict) else {}
-        if not isinstance(metrics, dict):
-            return {}, {}
-        train_metrics = metrics.get("train", {})
-        validation_metrics = metrics.get("validation", {})
-        return (
-            train_metrics if isinstance(train_metrics, dict) else {},
-            validation_metrics if isinstance(validation_metrics, dict) else {},
-        )
-
-    @staticmethod
-    def _history_test_metrics(row) -> dict:
-        metrics = row.get("metrics", {}) if isinstance(row, dict) else {}
-        if not isinstance(metrics, dict):
-            return {}
-        test_metrics = metrics.get("test", {})
-        return test_metrics if isinstance(test_metrics, dict) else {}
 
     @staticmethod
     def _history_identity(row_or_identity) -> tuple[int, int] | None:

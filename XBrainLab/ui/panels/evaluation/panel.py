@@ -129,13 +129,6 @@ class _EvaluationPublicationSignature:
     evaluation_state: EvaluationStateSnapshot
 
 
-@dataclass(frozen=True, slots=True)
-class _ModelSummaryRequest:
-    sequence: int
-    identity: EvaluationSummaryIdentity
-    publication_generation: int | None
-
-
 class EvaluationPanel(BasePanel):
     """Panel for analysing trained-model performance.
 
@@ -185,8 +178,7 @@ class EvaluationPanel(BasePanel):
         self._model_summary_identity: EvaluationSummaryIdentity | None = None
         self._model_summary_text = ""
         self._model_summary_status: str | None = None
-        self._model_summary_request_sequence = 0
-        self._active_model_summary_request: _ModelSummaryRequest | None = None
+        self._active_model_summary_request: object | None = None
         self._application_summary_dirty = True
         self._evaluation_render_worker: PythonThreadWorker | None = None
         self._evaluation_render_active_request: EvaluationRenderRequest | None = None
@@ -471,16 +463,11 @@ class EvaluationPanel(BasePanel):
         on_ready=None,
     ) -> bool:
         """Load one model summary off the UI thread."""
-        self._model_summary_request_sequence += 1
-        request = _ModelSummaryRequest(
-            sequence=self._model_summary_request_sequence,
-            identity=summary_identity,
-            publication_generation=self._application_generation,
-        )
+        request = object()
         self._active_model_summary_request = request
 
         def _handle_result(result) -> None:
-            if self._active_model_summary_request != request:
+            if self._active_model_summary_request is not request:
                 return
             if not isinstance(result, CommandResult):
                 logger.error(
@@ -509,7 +496,7 @@ class EvaluationPanel(BasePanel):
                 on_ready()
 
         def _handle_error(error: tuple) -> None:
-            if self._active_model_summary_request != request:
+            if self._active_model_summary_request is not request:
                 return
             value = error[1] if len(error) > 1 else error
             formatted_traceback = error[2] if len(error) > 2 else ""
@@ -527,10 +514,10 @@ class EvaluationPanel(BasePanel):
             on_result=_handle_result,
             on_error=_handle_error,
             busy_target=self,
-            expected_publication_generation=request.publication_generation,
+            expected_publication_generation=self._application_generation,
             runtime=cast(ApplicationUiRuntime, self._action_port),
         )
-        if not started and self._active_model_summary_request == request:
+        if not started and self._active_model_summary_request is request:
             self._active_model_summary_request = None
         return started
 

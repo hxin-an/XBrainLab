@@ -218,7 +218,7 @@ class Saliency3DPlotWidget(QWidget):
         ) = None
         self._engine_worker: Worker | None = None
         self._pending_worker_start: Callable[[], None] | None = None
-        self._consumed_worker_callbacks: set[int] = set()
+        self._worker_result_seen = False
         self._engine_request_id = 0
         self._render_commit_guard: Callable[[int, int], bool] | None = None
         # PyQt's bundled signal stub omits connect's connection-type argument.
@@ -748,7 +748,7 @@ class Saliency3DPlotWidget(QWidget):
             ),
             thread_pool_factory=lambda: self._worker_pool_owner.thread_pool,
             retain_worker=self._retain_engine_worker,
-            release_worker=self._release_engine_worker,
+            release_worker=self._release_worker,
         )
         if start_error is not None and self._is_current_request(
             request_id,
@@ -794,14 +794,18 @@ class Saliency3DPlotWidget(QWidget):
     def _retain_engine_worker(self, worker: Worker) -> None:
         self._engine_worker = worker
 
-    def _release_engine_worker(self, worker: Worker) -> bool:
-        retained_by_view = self._engine_worker is worker
+    def _release_worker(self, worker: Worker) -> bool:
+        """Probe and engine share one serial slot until the finished signal."""
         self._worker_pool_owner.release(worker)
-        if retained_by_view:
+        if self._engine_worker is worker:
             self._engine_worker = None
-            self._consumed_worker_callbacks.discard(id(worker))
-            self._disconnect_worker_callbacks(worker)
-        return retained_by_view
+        elif self._runtime_probe_worker is worker:
+            self._runtime_probe_worker = None
+        else:
+            return False
+        self._worker_result_seen = False
+        self._disconnect_worker_callbacks(worker)
+        return True
 
     def _on_3d_engine_ready(
         self,
@@ -813,9 +817,9 @@ class Saliency3DPlotWidget(QWidget):
         publication: SaliencyRenderPublication | None = None,
         prepared_cache_key: tuple[object, ...] | None = None,
     ) -> None:
-        if not self._claim_worker_callback(worker, kind="engine"):
-            return
-        if not self._is_current_request(request_id, publication_generation):
+        if not self._claim_worker_callback(
+            worker, self._engine_worker, request_id, publication_generation
+        ):
             return
         self._show_prepared_engine(
             request_id,
@@ -894,9 +898,9 @@ class Saliency3DPlotWidget(QWidget):
         *,
         publication_generation: int | None = None,
     ) -> None:
-        if not self._claim_worker_callback(worker, kind="engine"):
-            return
-        if not self._is_current_request(request_id, publication_generation):
+        if not self._claim_worker_callback(
+            worker, self._engine_worker, request_id, publication_generation
+        ):
             return
         diagnostic = error[1] if len(error) > 1 else error
         formatted_traceback = error[2] if len(error) > 2 else ""
@@ -909,7 +913,7 @@ class Saliency3DPlotWidget(QWidget):
         self.show_error(SALIENCY_RENDER_FAILED_TEXT)
 
     def _on_engine_worker_finished(self, worker: Worker) -> None:
-        if not self._release_engine_worker(worker):
+        if not self._release_worker(worker):
             return
         self._start_pending_worker()
 
@@ -1167,7 +1171,7 @@ class Saliency3DPlotWidget(QWidget):
             ),
             thread_pool_factory=lambda: self._worker_pool_owner.thread_pool,
             retain_worker=self._retain_runtime_probe_worker,
-            release_worker=self._release_runtime_probe_worker,
+            release_worker=self._release_worker,
         )
         if start_error is not None and self._is_current_request(
             request_id,
@@ -1184,15 +1188,6 @@ class Saliency3DPlotWidget(QWidget):
     def _retain_runtime_probe_worker(self, worker: Worker) -> None:
         self._runtime_probe_worker = worker
 
-    def _release_runtime_probe_worker(self, worker: Worker) -> bool:
-        retained_by_view = self._runtime_probe_worker is worker
-        self._worker_pool_owner.release(worker)
-        if retained_by_view:
-            self._runtime_probe_worker = None
-            self._consumed_worker_callbacks.discard(id(worker))
-            self._disconnect_worker_callbacks(worker)
-        return retained_by_view
-
     def _on_interactive_3d_runtime_probe_result(
         self,
         worker: Worker,
@@ -1201,9 +1196,9 @@ class Saliency3DPlotWidget(QWidget):
         *,
         publication_generation: int | None = None,
     ) -> None:
-        if not self._claim_worker_callback(worker, kind="probe"):
-            return
-        if not self._is_current_request(request_id, publication_generation):
+        if not self._claim_worker_callback(
+            worker, self._runtime_probe_worker, request_id, publication_generation
+        ):
             return
         available, reason = result
         pending = self._pending_3d_request
@@ -1223,9 +1218,9 @@ class Saliency3DPlotWidget(QWidget):
         *,
         publication_generation: int | None = None,
     ) -> None:
-        if not self._claim_worker_callback(worker, kind="probe"):
-            return
-        if not self._is_current_request(request_id, publication_generation):
+        if not self._claim_worker_callback(
+            worker, self._runtime_probe_worker, request_id, publication_generation
+        ):
             return
         self._pending_3d_request = None
         diagnostic = error[1] if len(error) > 1 else error
@@ -1238,22 +1233,25 @@ class Saliency3DPlotWidget(QWidget):
         self.show_message(_RUNTIME_PROBE_FAILED_TEXT)
 
     def _on_runtime_probe_worker_finished(self, worker: Worker) -> None:
-        if not self._release_runtime_probe_worker(worker):
+        if not self._release_worker(worker):
             return
         self._start_pending_worker()
 
     def _has_active_background_worker(self) -> bool:
         return self._engine_worker is not None or self._runtime_probe_worker is not None
 
-    def _claim_worker_callback(self, worker: Worker, *, kind: str) -> bool:
-        expected = (
-            self._engine_worker if kind == "engine" else self._runtime_probe_worker
-        )
-        identity = id(worker)
-        if expected is not worker or identity in self._consumed_worker_callbacks:
+    def _claim_worker_callback(
+        self,
+        worker: Worker,
+        expected: Worker | None,
+        request_id: int,
+        publication_generation: int | None,
+    ) -> bool:
+        """Consume a worker's first outcome even when its request has expired."""
+        if expected is not worker or self._worker_result_seen:
             return False
-        self._consumed_worker_callbacks.add(identity)
-        return True
+        self._worker_result_seen = True
+        return self._is_current_request(request_id, publication_generation)
 
     def _start_pending_worker(self) -> None:
         if self._has_active_background_worker():

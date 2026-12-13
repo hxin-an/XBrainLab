@@ -43,21 +43,25 @@ class _PreparedSpectrogram:
     diagnostics: tuple[dict[str, object], ...]
 
 
-@dataclass
+@dataclass(frozen=True)
 class _SpectrogramPreparationVariants:
-    raw: _PreparedSpectrogram | None = None
+    raw: _PreparedSpectrogram
     normalized: _PreparedSpectrogram | None = None
 
 
 @dataclass
 class _SpectrogramPreparationFlight:
-    generation: int
     completed: threading.Event = field(default_factory=threading.Event)
-    raw: _PreparedSpectrogram | None = None
-    normalized: _PreparedSpectrogram | None = None
+    variants: _SpectrogramPreparationVariants | None = None
     error: BaseException | None = None
-    invalidated: bool = False
     waiter_count: int = 0
+
+    def result(self) -> _SpectrogramPreparationVariants:
+        if self.error is not None:
+            raise self.error
+        if self.variants is None:
+            raise RuntimeError("Spectrogram preparation completed without a result")
+        return self.variants
 
 
 class SaliencySpectrogramPreparationCache:
@@ -81,33 +85,31 @@ class SaliencySpectrogramPreparationCache:
         raw: _PreparedSpectrogram,
         normalized: _PreparedSpectrogram | None,
     ) -> _SpectrogramPreparationVariants:
-        variants = self._entries.setdefault(
-            key,
-            _SpectrogramPreparationVariants(),
-        )
-        if variants.raw is None:
-            variants.raw = raw
-        if normalized is not None and variants.normalized is None:
-            variants.normalized = normalized
+        # Readers may still hold this snapshot outside the cache lock.
+        variants = self._entries.get(key)
+        if variants is None or variants.normalized is None:
+            source = variants.raw if variants is not None else raw
+            variants = _SpectrogramPreparationVariants(source, normalized)
+            self._entries[key] = variants
         self._entries.move_to_end(key)
         while len(self._entries) > self._max_lineages:
             self._entries.popitem(last=False)
         return variants
 
-    def _release_waiter(
-        self,
-        *,
-        key: Hashable,
-        flight: _SpectrogramPreparationFlight,
+    def _finish_flight(
+        self, key: Hashable, flight: _SpectrogramPreparationFlight, *, owner: bool
     ) -> None:
-        with self._lock:
+        """Caller holds the cache lock. Keep failures until all waiters see them."""
+        if owner:
+            flight.completed.set()
+        else:
             flight.waiter_count -= 1
-            if (
-                flight.waiter_count == 0
-                and flight.completed.is_set()
-                and self._in_flight.get(key) is flight
-            ):
-                del self._in_flight[key]
+        if (
+            flight.completed.is_set()
+            and not flight.waiter_count
+            and self._in_flight.get(key) is flight
+        ):
+            del self._in_flight[key]
 
     def get_or_prepare(
         self,
@@ -117,127 +119,64 @@ class SaliencySpectrogramPreparationCache:
         raw_sources: tuple[np.ndarray, ...],
         prepare: Callable[[], _PreparedSpectrogram],
     ) -> _PreparedSpectrogram:
-        """Return one display variant while preparing the raw STFT at most once."""
-        hash(key)
-        joined_flight: _SpectrogramPreparationFlight | None = None
-        prepared: _PreparedSpectrogram | None = None
+        """Share the raw STFT, doing preparation and normalization outside the lock."""
         while True:
             with self._lock:
-                cache_generation = self._generation
+                generation = self._generation
                 variants = self._entries.get(key)
-                cached = (
-                    (variants.normalized if normalized else variants.raw)
-                    if variants is not None
-                    else None
-                )
-                if cached is not None:
-                    self._entries.move_to_end(key)
-                    return cached
+                if variants is not None:
+                    cached = variants.normalized if normalized else variants.raw
+                    if cached is not None:
+                        self._entries.move_to_end(key)
+                        return cached
 
-                raw_prepared = variants.raw if variants is not None else None
-                if raw_prepared is not None:
-                    break
-
-                flight = self._in_flight.get(key)
-                if flight is None:
-                    owns_flight = True
-                    flight = _SpectrogramPreparationFlight(
-                        generation=cache_generation,
-                    )
+                flight = self._in_flight.get(key) if variants is None else None
+                owner = variants is None and flight is None
+                if owner:
+                    flight = _SpectrogramPreparationFlight()
                     self._in_flight[key] = flight
-                else:
-                    owns_flight = False
+                elif flight is not None:
                     flight.waiter_count += 1
 
-            if owns_flight:
-                try:
-                    # STFT and diagnostics can be expensive. Keeping this outside
-                    # the lock lets clear() invalidate a generation immediately.
-                    raw_prepared = prepare()
-                    prepared = (
-                        _normalize_prepared_spectrogram(
-                            raw_prepared,
-                            scale=_shared_normalization_scale(raw_sources),
-                        )
-                        if normalized
-                        else raw_prepared
+            try:
+                if variants is None and not owner and flight is not None:
+                    flight.completed.wait()
+                    with self._lock:
+                        if generation != self._generation:
+                            continue
+                        variants = flight.result()
+                if variants is None:
+                    variants = _SpectrogramPreparationVariants(prepare())
+
+                prepared = variants.raw
+                if normalized:
+                    prepared = variants.normalized or _normalize_prepared_spectrogram(
+                        variants.raw, scale=_shared_normalization_scale(raw_sources)
                     )
-                except BaseException as error:
+                with self._lock:
+                    if generation != self._generation:
+                        return prepared
+                    variants = self._store_locked(
+                        key=key,
+                        raw=variants.raw,
+                        normalized=prepared if normalized else None,
+                    )
+                    if owner and flight is not None:
+                        flight.variants = variants
+                    return (
+                        variants.normalized
+                        if normalized and variants.normalized is not None
+                        else variants.raw
+                    )
+            except BaseException as error:
+                if owner and flight is not None:
                     with self._lock:
                         flight.error = error
-                        flight.completed.set()
-                        if (
-                            flight.waiter_count == 0
-                            and self._in_flight.get(key) is flight
-                        ):
-                            del self._in_flight[key]
-                    raise
-
-                with self._lock:
-                    flight.raw = raw_prepared
-                    if normalized:
-                        flight.normalized = prepared
-                    if (
-                        not flight.invalidated
-                        and flight.generation == self._generation
-                        and self._in_flight.get(key) is flight
-                    ):
-                        variants = self._store_locked(
-                            key=key,
-                            raw=raw_prepared,
-                            normalized=prepared if normalized else None,
-                        )
-                        cached = variants.normalized if normalized else variants.raw
-                    else:
-                        cached = None
-                    flight.completed.set()
-                    if flight.waiter_count == 0 and self._in_flight.get(key) is flight:
-                        del self._in_flight[key]
-                return cached if cached is not None else prepared
-
-            flight.completed.wait()
-            with self._lock:
-                invalidated = flight.invalidated
-                preparation_error = flight.error
-                raw_prepared = flight.raw
-                prepared = flight.normalized if normalized else raw_prepared
-            if invalidated:
-                self._release_waiter(key=key, flight=flight)
-                prepared = None
-                continue
-            if preparation_error is not None:
-                self._release_waiter(key=key, flight=flight)
-                raise preparation_error
-            if raw_prepared is None:
-                self._release_waiter(key=key, flight=flight)
-                raise RuntimeError("Spectrogram preparation completed without a result")
-            joined_flight = flight
-            break
-
-        try:
-            if prepared is None:
-                prepared = (
-                    _normalize_prepared_spectrogram(
-                        raw_prepared,
-                        scale=_shared_normalization_scale(raw_sources),
-                    )
-                    if normalized
-                    else raw_prepared
-                )
-
-            with self._lock:
-                if cache_generation != self._generation:
-                    return prepared
-                variants = self._store_locked(
-                    key=key,
-                    raw=raw_prepared,
-                    normalized=prepared if normalized else None,
-                )
-                cached = variants.normalized if normalized else variants.raw
-                return cached if cached is not None else prepared
-        finally:
-            if joined_flight is not None:
-                self._release_waiter(key=key, flight=joined_flight)
+                raise
+            finally:
+                if flight is not None:
+                    with self._lock:
+                        self._finish_flight(key, flight, owner=owner)
 
     def clear(self) -> None:
         """Release prepared display arrays without waiting for active STFT work."""
@@ -247,7 +186,6 @@ class SaliencySpectrogramPreparationCache:
             flights = tuple(self._in_flight.values())
             self._in_flight.clear()
             for flight in flights:
-                flight.invalidated = True
                 flight.completed.set()
 
 

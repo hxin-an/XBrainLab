@@ -208,12 +208,15 @@ def test_training_panel_progress_event_refreshes_without_controller(qtbot):
     ports = _typed_training_ports()
     panel = _panel(ports)
     qtbot.addWidget(panel)
-    panel.update_loop = MagicMock()
+    ports.get_view_publication.return_value = replace(
+        ports.get_view_publication(),
+        training_history=(_history_row(epochs=(0.7, 0.8)),),
+    )
 
     ports.notify(TRAINING_PROGRESS_UPDATED_EVENT)
-    qtbot.waitUntil(lambda: panel.update_loop.called)
-
-    panel.update_loop.assert_called_once_with(log_epochs=True)
+    qtbot.waitUntil(lambda: "Training epoch 2:" in panel.log_text.toPlainText())
+    assert panel.tab_acc.train_vals == [0.7, 0.8]
+    assert panel.log_text.toPlainText().count("Training epoch 1:") == 1
 
 
 def test_training_panel_renders_running_and_terminal_publication(qtbot):
@@ -258,7 +261,7 @@ def test_training_panel_preserves_rendered_history_plots_and_logs_until_query_re
     published = replace(initial, training_history=(deepcopy(row),))
     ports.get_view_publication.return_value = published
     panel._application_view_publication = published
-    panel.update_loop(log_epochs=True)
+    panel.update_loop()
     before_log = panel.log_text.toPlainText()
     assert panel.history_table.rowCount() == 1
     assert panel.tab_acc.train_vals == [0.7, 0.8]
@@ -276,7 +279,7 @@ def test_training_panel_preserves_rendered_history_plots_and_logs_until_query_re
             True,
         )
     )
-    panel.update_loop(log_epochs=True)
+    panel.update_loop()
     assert panel.history_table.rowCount() == 1
     assert panel.tab_acc.train_vals == [0.7, 0.8]
     assert panel.log_text.toPlainText() == before_log
@@ -289,7 +292,7 @@ def test_training_panel_preserves_rendered_history_plots_and_logs_until_query_re
         ChangedState(),
         diagnostics={"payload_type": "training_history", "rows": [recovered_row]},
     )
-    panel.update_loop(log_epochs=True)
+    panel.update_loop()
     assert panel.history_table.item(0, 3).text() == "Completed"
     assert panel.tab_acc.train_vals == [0.7, 0.8, 0.9]
 
@@ -360,7 +363,7 @@ def test_training_panel_preserves_manual_history_selection_across_publication_up
     )
     ports.get_view_publication.return_value = refreshed
     panel._application_view_publication = refreshed
-    panel.update_loop(log_epochs=True)
+    panel.update_loop()
     assert panel.current_plotting_identity == (0, 0)
     assert panel.tab_acc.train_vals == [0.7, 0.8]
 
@@ -407,7 +410,7 @@ def test_training_panel_delayed_transient_tick_keeps_terminal_render_idempotent(
     ports.get_view_publication.return_value = terminal
     panel._application_view_publication = terminal
     panel._render_training_publication(terminal)
-    panel.update_loop(log_epochs=True)
+    panel.update_loop()
     before_log = panel.log_text.toPlainText()
     before_identity = panel.current_plotting_identity
 
@@ -558,7 +561,7 @@ def test_zero_epoch_terminal_log_preserves_row_truth_and_historical_selection(
     panel.update_panel()
     if not pinned_history:
         assert message in panel.log_text.toPlainText()
-    panel.update_loop(log_epochs=True)
+    panel.update_loop()
     assert (message in panel.log_text.toPlainText()) is (not pinned_history)
     # Repainting the terminal publication must preserve the selected history.
     panel.update_panel()
@@ -574,7 +577,7 @@ def test_zero_epoch_terminal_log_preserves_row_truth_and_historical_selection(
         assert log.count(message) == 1
         assert panel.tab_acc.train_vals == []
         panel.on_history_selection_changed(old["identity"])
-        panel.update_loop(log_epochs=True)
+        panel.update_loop()
         assert old["status_detail"] in panel.log_text.toPlainText()
         assert message not in panel.log_text.toPlainText()
     panel.close()
