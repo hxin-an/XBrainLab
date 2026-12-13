@@ -12,9 +12,9 @@ from scripts.validation import capture_artifacts, capture_ui_polish_surfaces
 from scripts.validation.app_polish_capture_contract import (
     APP_POLISH_SURFACES,
     MANIFEST_NAME,
+    POLISH_MANIFEST,
     _validate_training_history_visual_pair,
     build_app_polish_evidence,
-    load_app_polish_evidence,
     validate_app_polish_evidence,
 )
 from scripts.validation.capture_artifacts import (
@@ -686,16 +686,20 @@ def test_training_history_pixel_gate_rejects_each_erased_surface(
     if surface == "cell":
         table = panel.history_table
         owner = table.viewport()
-        rect = table.visualRect(table.model().index(0, 0))
+        model = table.model()
+        assert model is not None
+        rect = table.visualRect(model.index(0, 0))
         expected = "cell row 1:"
     elif surface == "tab":
         owner = panel.tabs.tabBar()
+        assert owner is not None
         rect = owner.tabRect(0)
         expected = "chrome tab:"
     else:
         owner = panel.plots_group if surface == "plots" else panel.history_title
         rect = owner.rect()
         expected = "chrome title:"
+    assert owner is not None
     top_left = owner.mapTo(panel, rect.topLeft())
     scale_x = damaged.width / panel.width()
     scale_y = damaged.height / panel.height()
@@ -852,7 +856,7 @@ def test_partial_capture_publishes_selected_pngs_and_readme_before_manifest(
     assert [line for line in before_manifest if line.startswith("- ")] == [
         f"- [{name}]({name})" for name in selected
     ]
-    assert list(load_app_polish_evidence(tmp_path)["screenshots"]) == selected
+    assert list(POLISH_MANIFEST.load(tmp_path)["screenshots"]) == selected
     assert sentinel.read_bytes() == b"unrelated"
 
 
@@ -1186,6 +1190,12 @@ def test_app_polish_validator_rejects_missing_surface(
     ("mutation", "expected_reason"),
     [
         (lambda payload: payload.pop("schema_version"), "schema version"),
+        (
+            lambda payload: payload["screenshots"]["surface-a.png"].update(
+                dimensions=[20.0, 12]
+            ),
+            "dimensions",
+        ),
         (
             lambda payload: payload["capture_session"].update(
                 source_digest_at_completion="0" * 64

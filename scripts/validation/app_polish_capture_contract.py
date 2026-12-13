@@ -2,24 +2,27 @@
 
 from __future__ import annotations
 
-import json
-import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from scripts.validation.capture_artifacts import (
-    ROOT,
-    collect_source_identity,
-    inspect_screenshot_artifact,
-    validate_source_identity,
-)
+from scripts.validation.capture_artifacts import ROOT, collect_source_identity
+from scripts.validation.capture_manifest import DEFAULT_MAX_AGE, SurfaceManifest
 
-SCHEMA_VERSION = 5
-ARTIFACT_TYPE = "xbrainlab.app_polish_ui_surfaces"
 MANIFEST_NAME = "app-polish-evidence.json"
-GENERATOR = "scripts/validation/capture_ui_polish_surfaces.py"
+POLISH_MANIFEST = SurfaceManifest(
+    name="App-polish",
+    filename=MANIFEST_NAME,
+    artifact_type="xbrainlab.app_polish_ui_surfaces",
+    generator="scripts/validation/capture_ui_polish_surfaces.py",
+    environment={
+        "capture_kind": "deterministic_qt_widget",
+        "qt_style": "Fusion",
+        "application_stylesheet": "Stylesheets.MAIN_WINDOW",
+    },
+    claim="Automated Qt capture evidence",
+)
 FILTERING_SURFACES = (
     "preprocess-filtering-default.png",
     "preprocess-filtering-notch-only.png",
@@ -86,43 +89,11 @@ APP_POLISH_SURFACES = (
     "training-history-few-rows.png",
     "training-history-many-rows.png",
 )
-DEFAULT_MAX_AGE = timedelta(hours=24)
-_FUTURE_TOLERANCE = timedelta(minutes=5)
-_HEX_SHA256 = re.compile(r"^[0-9a-f]{64}$")
-SCREENSHOT_FIELDS = (
-    "path",
-    "exists",
-    "readable",
-    "byte_size",
-    "sha256",
-    "dimensions",
-    "format",
-)
-
 
 TRAINING_HISTORY_SCENARIOS = {
     "training-history-few-rows.png": (2, False),
     "training-history-many-rows.png": (9, True),
 }
-
-
-def capture_inventory(
-    output_dir: Path, expected_surfaces: Sequence[str], selected_surfaces: Sequence[str]
-) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    """Bind scope and screenshot metadata to the same ordered paths."""
-    root = output_dir.expanduser().resolve()
-    expected = list(dict.fromkeys(map(str, expected_surfaces)))
-    selected = list(dict.fromkeys(map(str, selected_surfaces)))
-    screenshots: dict[str, dict[str, Any]] = {}
-    for filename in selected:
-        metadata = inspect_screenshot_artifact(root / filename)
-        metadata["path"] = filename
-        screenshots[filename] = metadata
-    return {
-        "expected_surfaces": expected,
-        "selected_surfaces": selected,
-        "complete": selected == expected,
-    }, screenshots
 
 
 def build_app_polish_evidence(
@@ -135,63 +106,36 @@ def build_app_polish_evidence(
     capture_started_at: datetime | None = None,
     source_identity: Mapping[str, Any] | None = None,
     source_identity_at_start: Mapping[str, Any] | None = None,
-    qt_platform: str = "",
+    qt_platform: str,
     platform_system: str = "",
     requested_scale_factor: float = 1.0,
     observed_device_pixel_ratio: float = 1.0,
 ) -> dict[str, Any]:
     """Build a content-addressed manifest after every capture has settled."""
-    scope, screenshots = capture_inventory(
-        output_dir, expected_surfaces, selected_surfaces
-    )
-
-    captured_at = (generated_at or datetime.now(UTC)).astimezone(UTC)
-    identity = dict(
-        source_identity
+    completed = generated_at or datetime.now(UTC)
+    evidence = POLISH_MANIFEST.build(
+        output_dir,
+        expected_surfaces=expected_surfaces,
+        selected_surfaces=selected_surfaces,
+        source_identity=source_identity
         if source_identity is not None
-        else collect_source_identity(ROOT, refresh=True)
+        else collect_source_identity(ROOT, refresh=True),
+        source_identity_at_start=source_identity_at_start,
+        capture_started_at=capture_started_at or completed,
+        generated_at=completed,
+        qt_platform=qt_platform,
     )
-    started_at = (capture_started_at or captured_at).astimezone(UTC)
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "artifact_type": ARTIFACT_TYPE,
-        "generated_at_utc": captured_at.isoformat(),
-        "generator": GENERATOR,
-        "capture_environment": {
-            "qt_platform": str(qt_platform),
-            "platform_system": str(platform_system),
-            "requested_scale_factor": float(requested_scale_factor),
-            "observed_device_pixel_ratio": float(observed_device_pixel_ratio),
-            "capture_kind": "deterministic_qt_widget",
-            "qt_style": "Fusion",
-            "application_stylesheet": "Stylesheets.MAIN_WINDOW",
-        },
-        "capture_session": build_source_bound_capture_session(
-            source_identity=identity,
-            source_identity_at_start=source_identity_at_start,
-            capture_started_at=started_at,
-            completed_at=captured_at,
-        ),
-        "capture_scope": scope,
-        "source_identity": identity,
-        "screenshots": screenshots,
-        "surface_contracts": {
-            str(name): dict(contract)
-            for name, contract in surface_contracts.items()
-            if str(name) in screenshots
-        },
-        "claim_boundary": (
-            "Automated Qt capture evidence; not human Windows desktop acceptance."
-        ),
+    evidence["capture_environment"].update(
+        platform_system=platform_system,
+        requested_scale_factor=float(requested_scale_factor),
+        observed_device_pixel_ratio=float(observed_device_pixel_ratio),
+    )
+    evidence["surface_contracts"] = {
+        name: dict(contract)
+        for name, contract in surface_contracts.items()
+        if name in evidence["screenshots"]
     }
-
-
-def load_app_polish_evidence(output_dir: Path) -> dict[str, Any]:
-    """Read the canonical app-polish manifest as a mapping."""
-    value = json.loads((output_dir / MANIFEST_NAME).read_text(encoding="utf-8"))
-    if not isinstance(value, dict):
-        raise ValueError("App-polish evidence root must be a JSON object.")
-    return value
+    return evidence
 
 
 def validate_app_polish_evidence(
@@ -206,288 +150,26 @@ def validate_app_polish_evidence(
     expected_surfaces: Sequence[str] = APP_POLISH_SURFACES,
 ) -> tuple[bool, str]:
     """Reject missing, stale, tampered, or semantically inconsistent evidence."""
-    if payload.get("schema_version") != SCHEMA_VERSION:
-        return False, "App-polish schema version is missing or unsupported."
-    if payload.get("artifact_type") != ARTIFACT_TYPE:
-        return False, "Artifact is not app-polish UI evidence."
-    if payload.get("generator") != GENERATOR:
-        return False, "App-polish generator identity is missing or unsupported."
-    capture_environment = _mapping(payload.get("capture_environment"))
-    if (
-        capture_environment.get("capture_kind") != "deterministic_qt_widget"
-        or capture_environment.get("qt_style") != "Fusion"
-        or capture_environment.get("application_stylesheet")
-        != "Stylesheets.MAIN_WINDOW"
-    ):
-        return False, "App-polish capture did not use the formal application theme."
-
-    ok, reason = validate_capture_provenance(
+    ok, reason = POLISH_MANIFEST.validate(
         payload,
-        artifact_name="App-polish",
-        now=now,
-        max_age=max_age,
-        refresh_source_identity=refresh_source_identity,
-        current_source_identity=current_source_identity,
-    )
-    if not ok:
-        return ok, reason
-    selected, reason = selected_capture_surfaces(
-        payload.get("capture_scope"),
-        expected_surfaces,
+        output_dir=output_dir,
+        expected_surfaces=expected_surfaces,
         require_complete=require_complete,
-        artifact_name="App-polish",
-    )
-    if reason:
-        return False, reason
-
-    screenshots = _mapping(payload.get("screenshots"))
-    contracts = _mapping(payload.get("surface_contracts"))
-    if set(screenshots) != set(selected):
-        return False, "App-polish screenshot manifest does not match selected surfaces."
-    if set(contracts) != set(selected):
-        return False, "App-polish surface contracts do not match selected surfaces."
-    root = output_dir.expanduser().resolve()
-    for filename in selected:
-        ok, reason = validate_source_bound_screenshot(
-            root, filename, screenshots.get(filename), artifact_name="App-polish"
-        )
-        if not ok:
-            return ok, reason
-        ok, reason = _validate_surface_contract(filename, contracts.get(filename))
-        if not ok:
-            return ok, reason
-    ok, reason = _validate_training_history_visual_pair(contracts)
-    if not ok:
-        return ok, reason
-
-    claim_boundary = str(payload.get("claim_boundary") or "")
-    if "not human Windows desktop acceptance" not in claim_boundary:
-        return False, "App-polish claim boundary does not exclude human acceptance."
-    return True, ""
-
-
-def selected_capture_surfaces(
-    scope: object,
-    expected_surfaces: Sequence[str],
-    *,
-    require_complete: bool,
-    artifact_name: str,
-) -> tuple[list[str], str]:
-    declaration = _mapping(scope)
-    expected = _string_list(declaration.get("expected_surfaces"))
-    selected = _string_list(declaration.get("selected_surfaces"))
-    if expected != list(dict.fromkeys(map(str, expected_surfaces))):
-        return (
-            [],
-            f"{artifact_name} expected surfaces do not match the canonical surface inventory.",
-        )
-    if not expected:
-        return [], f"{artifact_name} expected surface list is missing."
-    if not selected or len(selected) != len(set(selected)):
-        return [], f"{artifact_name} selected surface list is missing or duplicated."
-    if any(name not in expected for name in selected):
-        return (
-            [],
-            f"{artifact_name} selected surfaces are outside the capture contract.",
-        )
-    complete = selected == expected
-    if declaration.get("complete") is not complete:
-        return [], f"{artifact_name} capture completeness flag is inconsistent."
-    if require_complete and not complete:
-        return (
-            [],
-            f"{artifact_name} evidence is a partial capture, not current evidence.",
-        )
-    return selected, ""
-
-
-def validate_capture_provenance(
-    payload: Mapping[str, Any],
-    *,
-    artifact_name: str,
-    now: datetime | None,
-    max_age: timedelta | None,
-    refresh_source_identity: bool,
-    current_source_identity: Mapping[str, Any] | None,
-) -> tuple[bool, str]:
-    if refresh_source_identity and current_source_identity is not None:
-        return False, "Current source identity override cannot bypass refresh."
-    if not refresh_source_identity and current_source_identity is None:
-        return False, "Disabled source refresh requires an explicit current identity."
-    timestamp = str(payload.get("generated_at_utc") or "")
-    if not timestamp:
-        return False, f"{artifact_name} UTC timestamp is missing."
-    try:
-        generated_at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-    except ValueError:
-        return False, f"{artifact_name} UTC timestamp is invalid."
-    if generated_at.tzinfo is None or generated_at.utcoffset() != timedelta(0):
-        return False, f"{artifact_name} timestamp is not UTC."
-    current = (now or datetime.now(UTC)).astimezone(UTC)
-    if generated_at > current + _FUTURE_TOLERANCE:
-        return False, f"{artifact_name} timestamp is implausibly in the future."
-    if max_age is not None and current - generated_at > max_age:
-        return False, f"{artifact_name} evidence timestamp is stale."
-    return validate_capture_source_binding(
-        payload,
-        repo_root=ROOT,
-        artifact_name=artifact_name,
+        max_age=max_age,
+        now=now,
         refresh_source_identity=refresh_source_identity,
         current_source_identity=current_source_identity,
     )
-
-
-def validate_capture_source_binding(
-    payload: Mapping[str, Any],
-    *,
-    repo_root: Path,
-    artifact_name: str,
-    refresh_source_identity: bool,
-    current_source_identity: Mapping[str, Any] | None,
-) -> tuple[bool, str]:
-    """Check the recorded checkout and capture interval independently of age policy."""
-    ok, reason = validate_source_identity(
-        payload.get("source_identity"),
-        expected_repo_root=repo_root,
-        refresh=refresh_source_identity,
-        current_identity=current_source_identity,
-        artifact_name=artifact_name,
-    )
     if not ok:
-        return ok, reason
-    return validate_source_bound_capture_session(
-        payload.get("capture_session"),
-        generated_at=payload.get("generated_at_utc"),
-        source_identity=payload.get("source_identity"),
-        artifact_name=artifact_name,
-    )
-
-
-def build_source_bound_capture_session(
-    *,
-    source_identity: Mapping[str, Any],
-    source_identity_at_start: Mapping[str, Any] | None,
-    capture_started_at: datetime,
-    completed_at: datetime,
-    session_id: str | None = None,
-) -> dict[str, Any]:
-    """Build the shared source-stability binding used by capture manifests."""
-    starting_identity = dict(source_identity_at_start or source_identity)
-    starting_digest = str(starting_identity.get("source_digest") or "")
-    completion_digest = str(source_identity.get("source_digest") or "")
-    if not starting_digest or starting_digest != completion_digest:
-        raise RuntimeError("Product source changed during capture; discard this run.")
-    session: dict[str, Any] = {
-        "started_at_utc": capture_started_at.astimezone(UTC).isoformat(),
-        "completed_at_utc": completed_at.astimezone(UTC).isoformat(),
-        "source_digest_at_start": starting_digest,
-        "source_digest_at_completion": completion_digest,
-        "source_identity_stable": True,
-    }
-    if session_id:
-        session["session_id"] = session_id
-    return session
-
-
-def validate_source_bound_capture_session(
-    value: object,
-    *,
-    generated_at: object,
-    source_identity: object,
-    artifact_name: str,
-) -> tuple[bool, str]:
-    session = _mapping(value)
-    required = {
-        "started_at_utc",
-        "completed_at_utc",
-        "source_digest_at_start",
-        "source_digest_at_completion",
-        "source_identity_stable",
-    }
-    if not required <= set(session):
-        return False, f"{artifact_name} capture completion binding is incomplete."
-    try:
-        started = datetime.fromisoformat(
-            str(session.get("started_at_utc") or "").replace("Z", "+00:00")
-        )
-        completed = datetime.fromisoformat(
-            str(session.get("completed_at_utc") or "").replace("Z", "+00:00")
-        )
-        generated = datetime.fromisoformat(
-            str(generated_at or "").replace("Z", "+00:00")
-        )
-    except ValueError:
-        return False, f"{artifact_name} capture completion timestamps are invalid."
-    if (
-        started.tzinfo is None
-        or completed.tzinfo is None
-        or generated.tzinfo is None
-        or started.utcoffset() != timedelta(0)
-        or completed.utcoffset() != timedelta(0)
-        or generated.utcoffset() != timedelta(0)
-        or started > completed
-        or completed != generated
-    ):
-        return False, f"{artifact_name} capture completion timestamps are inconsistent."
-
-    identity_digest = str(_mapping(source_identity).get("source_digest") or "")
-    start_digest = str(session.get("source_digest_at_start") or "")
-    completion_digest = str(session.get("source_digest_at_completion") or "")
-    if (
-        session.get("source_identity_stable") is not True
-        or not _HEX_SHA256.fullmatch(start_digest)
-        or start_digest != completion_digest
-        or completion_digest != identity_digest
-    ):
-        return (
-            False,
-            f"{artifact_name} capture completion is not bound to one source identity.",
-        )
-    return True, ""
-
-
-def validate_source_bound_screenshot(
-    root: Path,
-    filename: str,
-    value: object,
-    *,
-    artifact_name: str,
-) -> tuple[bool, str]:
-    metadata = _mapping(value)
-    if not metadata:
-        return False, f"{artifact_name} screenshot metadata is missing: {filename}."
-    missing = [field for field in SCREENSHOT_FIELDS if field not in metadata]
-    if missing:
-        return False, f"{artifact_name} screenshot metadata is incomplete: {filename}."
-    relative = Path(str(metadata.get("path") or ""))
-    if (
-        relative.is_absolute()
-        or relative != Path(filename)
-        or relative.name != filename
-    ):
-        return False, f"{artifact_name} screenshot path is not canonical: {filename}."
-    observed = inspect_screenshot_artifact(root / relative)
-    observed["path"] = filename
-    for field in SCREENSHOT_FIELDS:
-        if metadata.get(field) != observed.get(field):
-            return (
-                False,
-                f"{artifact_name} screenshot metadata/hash mismatch: {filename} ({field}).",
-            )
-    if not observed["readable"] or observed["format"] != "PNG":
-        return False, f"{artifact_name} screenshot must be a readable PNG: {filename}."
-    dimensions = metadata.get("dimensions")
-    if not (
-        isinstance(dimensions, list)
-        and len(dimensions) == 2
-        and all(isinstance(item, int) and item > 0 for item in dimensions)
-    ):
-        return False, f"{artifact_name} screenshot dimensions are invalid: {filename}."
-    if int(metadata.get("byte_size") or 0) <= 0:
-        return False, f"{artifact_name} screenshot byte size is invalid: {filename}."
-    if not _HEX_SHA256.fullmatch(str(metadata.get("sha256") or "")):
-        return False, f"{artifact_name} screenshot hash is invalid: {filename}."
-    return True, ""
+        return False, reason
+    contracts = _mapping(payload.get("surface_contracts"))
+    if contracts.keys() != payload["screenshots"].keys():
+        return False, "App-polish surface contracts do not match selected surfaces."
+    for filename in payload["capture_scope"]["selected_surfaces"]:
+        ok, reason = _validate_surface_contract(filename, contracts[filename])
+        if not ok:
+            return False, reason
+    return _validate_training_history_visual_pair(contracts)
 
 
 def _validated_frame_regions(

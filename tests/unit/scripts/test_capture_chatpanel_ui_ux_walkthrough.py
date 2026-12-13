@@ -19,10 +19,10 @@ from scripts.validation.capture_chatpanel_ui_ux_walkthrough import (
     README_ARTIFACT,
     SCENARIOS,
     capture_walkthrough,
-    image_content_evidence,
 )
 from scripts.validation.chatpanel_capture_contract import (
     capture_passed,
+    image_content_evidence,
     render_content_passed,
 )
 from scripts.validation.human_like_walkthrough import evidence as human_evidence
@@ -330,6 +330,13 @@ def _assert_mutations_fail(report, tmp_path, source_identity):
             "different source root",
         ),
         (first_paint, "text_overflow", ["lost line"], first_failure),
+        (
+            screen["state_labels"],
+            "tool_result",
+            "Needs attention",
+            "state label 'tool_result'",
+        ),
+        (screen, "state_labels", {}, "state label 'attention'"),
         (screen, "text_overflow", ["lost line"], "visible_text_fits"),
         (screen, "outside_buttons", ["Stop"], "visible_buttons_inside_panel"),
         (screen["composer_placeholder"], "fits", False, "composer_placeholder_fits"),
@@ -525,6 +532,31 @@ def panel(qapp):
     widget.close()
     widget.deleteLater()
     qapp.processEvents()
+
+
+@pytest.mark.parametrize(
+    ("name", "check"),
+    [
+        ("narrow_cancellable_progress", "expected_activity_visibility_present"),
+        ("responsive_760_runtime_unavailable", "expected_runtime_visibility_present"),
+        ("ordinary_confirmation_420", "expected_confirmation_visibility_present"),
+    ],
+)
+def test_capture_rejects_missing_expected_surface(qapp, panel, name, check):
+    spec = next(spec for spec in SCENARIOS if spec.name == name)
+    panel.resize(spec.logical_width, spec.logical_height)
+    spec.prepare(panel)
+    panel.show()
+    qapp.processEvents()
+    bubbles = walkthrough_module._layout_bubbles(panel)
+    assert walkthrough_module._screen_evidence(panel, spec, bubbles)["checks"][check]
+
+    panel.turn_activity_widget.hide()
+    panel.runtime_state_widget.hide()
+    panel.confirmation_card_widget.hide()
+    assert not walkthrough_module._screen_evidence(panel, spec, bubbles)["checks"][
+        check
+    ]
 
 
 def test_scaled_child_regions_maps_logical_geometry_to_physical_pixels(

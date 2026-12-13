@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import shlex
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
 from PIL import Image
 
 from scripts.dev import verify_required_ci_artifacts as verifier
-from scripts.validation import app_polish_capture_contract
+from scripts.validation import capture_manifest
 from scripts.validation import run_app_polish_ui_dpi_gate as dpi
 from scripts.validation.app_polish_capture_contract import (
     APP_POLISH_SURFACES,
@@ -76,7 +77,7 @@ def verify(tmp_path, source_provenance):
     provenance.write_text(json.dumps(source_provenance), encoding="utf-8")
 
     def verify_files(files, **expected):
-        arguments = {
+        arguments: dict[str, Any] = {
             "expected_job_key": "public-dataset-gate",
             "expected_github_job": "public-dataset-gate",
             "expected_runner_os": "Linux",
@@ -184,7 +185,7 @@ def _dpi_payload(identity):
 def dpi_checkout(tmp_path, monkeypatch, isolated_handoff_git_environment):
     repo, _, _ = make_handoff_checkout(tmp_path)
     monkeypatch.setattr(dpi, "ROOT", repo)
-    monkeypatch.setattr(app_polish_capture_contract, "ROOT", repo)
+    monkeypatch.setattr(capture_manifest, "ROOT", repo)
     return repo
 
 
@@ -423,6 +424,19 @@ def dpi_artifacts(tmp_path, monkeypatch, dpi_checkout):
     return result
 
 
+@pytest.mark.parametrize(
+    "field", ["requested_scale_factor", "observed_device_pixel_ratio"]
+)
+def test_windows_dpi_rejects_boolean_in_child_capture(verify, dpi_artifacts, field):
+    manifest = dpi_artifacts.parent / "scale-100" / "app-polish-evidence.json"
+    evidence = json.loads(manifest.read_bytes())
+    evidence["capture_environment"][field] = True
+    manifest.write_text(json.dumps(evidence), encoding="utf-8")
+
+    failures = verify([("windows-dpi", dpi_artifacts)])
+    assert len(failures) == 1 and "at 1x" in failures[0]
+
+
 def test_windows_dpi_artifact_requires_current_source(
     verify, dpi_artifacts, dpi_checkout
 ):
@@ -459,7 +473,7 @@ def test_dataset_evidence_requires_rows_beyond_the_success_flag(contract):
     assert verifier._ARTIFACT_VALIDATORS[contract]({"strict_validation": {"ok": True}})
 
 
-def _native_observations(mode):
+def _native_observations(mode: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     if mode == "startup":
         startup = {
             "timed_out": False,

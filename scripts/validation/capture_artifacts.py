@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -71,6 +72,28 @@ def qt_physical_dimension(logical_size: int, device_pixel_ratio: float) -> int:
     return max(int(logical_size * device_pixel_ratio + 0.5), 1)
 
 
+def dpi_scale(value: Any) -> float:
+    """Read a Qt scale from an environment string or JSON number."""
+    if isinstance(value, bool):
+        raise ValueError("Boolean is not a scale.")
+    try:
+        scale = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Invalid Qt scale.") from exc
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError("Expected a finite, positive Qt scale.")
+    return scale
+
+
+def matches_dpi_scales(values: object, expected: Sequence[float]) -> bool:
+    if not isinstance(values, list) or len(values) != len(expected):
+        return False
+    return all(
+        type(value) in (int, float) and value == scale
+        for value, scale in zip(values, expected, strict=True)
+    )
+
+
 def dpi_scale_label(scale: float) -> str:
     """Return the percentage used in retained DPI artifact names."""
     return f"{round(scale * 100):03d}"
@@ -86,6 +109,12 @@ def qt_control_text(control: QWidget) -> str:
     if isinstance(control, QComboBox):
         return " ".join(control.currentText().split())
     return ""
+
+
+def qt_widget_bounds(widget: QWidget, ancestor: QWidget) -> list[int]:
+    """Return logical x, y, width and height in ancestor coordinates."""
+    origin = widget.mapTo(ancestor, widget.rect().topLeft())
+    return [origin.x(), origin.y(), widget.width(), widget.height()]
 
 
 def qt_control_bounds(

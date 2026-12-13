@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from typing import Any
+from typing import Any, cast
+
+from PIL import Image
 
 RESPONSE_SCREEN = "main-window-dock-420-response-visible.png"
 DPI_CONTENT_REGIONS = {"message_content", "warning_or_error", "confirmation_card"}
@@ -92,6 +94,74 @@ def painted_region(
         and channel_range >= 16
         and dominant_ratio < 0.995
     )
+
+
+def _region_content_evidence(
+    image: Image.Image,
+    box: tuple[int, int, int, int],
+    *,
+    minimum_color_count: int = 8,
+) -> dict[str, Any]:
+    """Measure whether one required image region contains painted UI detail."""
+    x, y, width, height = box
+    left = max(0, x)
+    top = max(0, y)
+    right = min(image.width, x + max(0, width))
+    bottom = min(image.height, y + max(0, height))
+    pixel_count = color_count = channel_range = 0
+    dominant_ratio = 1.0
+    if right > left and bottom > top:
+        bounds = (left, top, right, bottom)
+        crop = image if bounds == (0, 0, *image.size) else image.crop(bounds)
+        pixel_count = crop.width * crop.height
+        colors = crop.getcolors(maxcolors=pixel_count) or []
+        color_count = len(colors)
+        dominant = max((count for count, _color in colors), default=pixel_count)
+        extrema = cast(tuple[tuple[int, int], ...], crop.getextrema())
+        channel_range = max(high - low for low, high in extrema)
+        dominant_ratio = dominant / pixel_count
+    passed = painted_region(
+        pixel_count, color_count, minimum_color_count, channel_range, dominant_ratio
+    )
+    return {
+        "passed": passed,
+        "box": [left, top, right, bottom],
+        "pixel_count": pixel_count,
+        "color_count": color_count,
+        "minimum_color_count": minimum_color_count,
+        "dominant_color_ratio": dominant_ratio,
+        "channel_range": channel_range,
+    }
+
+
+def image_content_evidence(
+    image: Image.Image,
+    *,
+    required_regions: Mapping[str, tuple[int, int, int, int]] | None = None,
+    text_region_names: Collection[str] = (),
+) -> dict[str, Any]:
+    """Reject blank frames and blank required shell/transcript/action regions."""
+    full_frame = _region_content_evidence(
+        image,
+        (0, 0, image.width, image.height),
+        minimum_color_count=2 if text_region_names else 8,
+    )
+    regions = {
+        name: _region_content_evidence(
+            image,
+            box,
+            minimum_color_count=2 if name in text_region_names else 8,
+        )
+        for name, box in (required_regions or {}).items()
+    }
+    return {
+        "passed": bool(
+            full_frame["passed"]
+            and all(region["passed"] for region in regions.values())
+        ),
+        "full_frame": full_frame,
+        "regions": regions,
+    }
 
 
 def _region_passed(region: object) -> bool:

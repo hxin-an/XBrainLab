@@ -15,6 +15,7 @@ import scripts.validation.capture_data_import_wizard_steps as capture_script
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_consecutive_complete_frames,
     assert_region_matches_reference,
+    capture_stable_pair,
 )
 
 
@@ -63,6 +64,22 @@ def test_compact_wizard_controls_preserve_step_names_and_next_action(qtbot, qapp
     dialog.next_button.setText("Next: Match Labels")
     with pytest.raises(RuntimeError, match="Primary action"):
         capture_script._canonical_text_controls(dialog, spec)
+
+
+def test_unstable_pair_restarts_both_frames_and_keeps_only_the_last_observation(
+    tmp_path,
+):
+    output = tmp_path / "selected.png"
+    frames = iter(("white", "black", "red", "red"))
+
+    def capture(path, attempt):
+        color = next(frames)
+        Image.new("RGB", (16, 12), color).save(path)
+        return path, attempt, color
+
+    ratio, final = capture_stable_pair(output, capture)
+    assert ratio == 0 and final == (output, 1, "red")
+    assert list(tmp_path.iterdir()) == [output]
 
 
 def test_nested_placement_capture_keeps_full_logical_artifact_name(

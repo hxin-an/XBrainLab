@@ -44,13 +44,17 @@ def test_dpi_gate_requires_exact_windows_100_125_150_matrix():
 @pytest.mark.parametrize(
     "field", ["requested_scale_factor", "observed_device_pixel_ratio"]
 )
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), "NaN"])
-def test_dpi_gate_rejects_nonfinite_scale_from_json(field, value):
+@pytest.mark.parametrize(
+    "value", [float("nan"), float("inf"), float("-inf"), "NaN", True, 10**400]
+)
+def test_dpi_gate_rejects_invalid_scale_from_json(field, value):
     payload = build_dpi_gate_manifest(
         captures=[_capture(scale) for scale in REQUIRED_SCALE_FACTORS],
         source_identity={"source_digest": "a" * 64},
     )
-    payload["captures"][0][field] = value
+    captures = payload["captures"]
+    assert isinstance(captures, list)
+    captures[0][field] = value
     loaded = json.loads(json.dumps(payload))
 
     ok, reason = validate_dpi_gate_manifest(loaded, expected_source_digest="a" * 64)
@@ -59,9 +63,21 @@ def test_dpi_gate_rejects_nonfinite_scale_from_json(field, value):
     assert reason
 
 
-def test_dpi_gate_rejects_missing_scale_and_non_windows_capture():
-    captures = [_capture(1.0), _capture(1.25)]
-    captures[0]["platform_system"] = "Linux"
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        {"platform_system": "Linux"},
+        {"qt_platform": "offscreen"},
+        {"selected_surfaces": []},
+    ],
+)
+def test_dpi_gate_requires_all_native_windows_surfaces(change):
+    captures = [_capture(scale) for scale in REQUIRED_SCALE_FACTORS]
+    if change is None:
+        captures.pop()
+    else:
+        captures[0].update(change)
     payload = build_dpi_gate_manifest(
         captures=captures,
         source_identity={"source_digest": "a" * 64},
@@ -88,24 +104,21 @@ def test_capture_scale_forces_native_windows_qt_and_exact_scale(monkeypatch, tmp
         "scripts.validation.run_app_polish_ui_dpi_gate.subprocess.run",
         fake_run,
     )
-    monkeypatch.setattr(
-        "scripts.validation.run_app_polish_ui_dpi_gate.load_app_polish_evidence",
-        lambda _path: {
-            "source_identity": {"source_digest": "a" * 64},
-            "capture_scope": {"selected_surfaces": [DPI_APP_POLISH_SURFACES[0]]},
-            "capture_environment": {
-                "requested_scale_factor": 1.25,
-                "observed_device_pixel_ratio": 1.25,
-                "platform_system": "Windows",
-                "qt_platform": "windows",
-            },
+    scale_dir = tmp_path / "scale-125"
+    scale_dir.mkdir()
+    evidence = {
+        "source_identity": {"source_digest": "a" * 64},
+        "capture_scope": {"selected_surfaces": [DPI_APP_POLISH_SURFACES[0]]},
+        "capture_environment": {
+            "requested_scale_factor": 1.25,
+            "observed_device_pixel_ratio": 1.25,
+            "platform_system": "Windows",
+            "qt_platform": "windows",
         },
+    }
+    (scale_dir / "app-polish-evidence.json").write_text(
+        json.dumps(evidence), encoding="utf-8"
     )
-    monkeypatch.setattr(
-        "scripts.validation.run_app_polish_ui_dpi_gate.validate_app_polish_evidence",
-        lambda *_args, **_kwargs: (True, ""),
-    )
-
     record = _capture_scale(
         scale=1.25,
         output_dir=tmp_path,
@@ -117,7 +130,8 @@ def test_capture_scale_forces_native_windows_qt_and_exact_scale(monkeypatch, tmp
     assert observed["env"]["QT_SCALE_FACTOR"] == "1.25"
     assert observed["command"].count("--only") == len(DPI_APP_POLISH_SURFACES)
     assert record["qt_platform"] == "windows"
-    assert record["evidence_valid"] is True
+    assert record["evidence_valid"] is False
+    assert "schema" in str(record["validation_reason"])
 
     payload = build_dpi_gate_manifest(
         captures=[_capture(1.0), record, _capture(1.5)],
@@ -125,4 +139,4 @@ def test_capture_scale_forces_native_windows_qt_and_exact_scale(monkeypatch, tmp
     )
     ok, reason = validate_dpi_gate_manifest(payload, expected_source_digest="a" * 64)
     assert not ok
-    assert "incomplete" in reason
+    assert "failed" in reason

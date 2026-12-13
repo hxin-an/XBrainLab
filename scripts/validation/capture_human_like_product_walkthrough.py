@@ -67,10 +67,6 @@ from PyQt6.QtWidgets import (
 )
 from scipy import ndimage
 
-from scripts.validation.app_polish_capture_contract import (
-    build_source_bound_capture_session,
-    validate_capture_source_binding,
-)
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
     inspect_screenshot_artifact,
@@ -81,6 +77,10 @@ from scripts.validation.capture_artifacts import (
     write_capture_manifest,
 )
 from scripts.validation.capture_config import isolated_capture_config
+from scripts.validation.capture_manifest import (
+    build_source_bound_capture_session,
+    validate_capture_source_binding,
+)
 from scripts.validation.data_import_capture_contract import (
     DATA_IMPORT_STEP_TITLES,
     WIZARD_COMPACT_STEP_TEXT,
@@ -120,13 +120,11 @@ from scripts.validation.human_like_walkthrough.evidence import (
 )
 from scripts.validation.human_like_walkthrough.readiness import (
     MAX_CHANGED_PIXEL_RATIO,
+    capture_stable_pair,
     frame_readiness_payload,
     is_nearly_black,
     open_frame,
     png_frame_is_nonblank,
-)
-from scripts.validation.human_like_walkthrough.readiness import (
-    assert_consecutive_complete_frames as _assert_consecutive_complete_frames,
 )
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_region_has_no_unpainted_block as _assert_region_has_no_unpainted_block,
@@ -1418,29 +1416,15 @@ def capture_widget(widget: QWidget, output_path: Path) -> dict[str, object]:
     """Capture a stable pair of complete widget frames and publish the second."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     app = QApplication.instance()
-    first_frame = output_path.with_name(f".{output_path.stem}-frame-1.png")
-    for attempt in range(3):
-        try:
-            for frame, delay in (
-                (first_frame, 180 if attempt else 100),
-                (output_path, 80),
-            ):
-                if isinstance(app, QApplication):
-                    settle_widget_for_capture(app, widget, wait_ms=delay)
-                _grab_widget_to_path(widget, frame)
-                _assert_capture_frame_rendered(
-                    widget, frame, logical_name=output_path.name
-                )
-            changed_ratio = _assert_consecutive_complete_frames(
-                first_frame, output_path
-            )
-        except RuntimeError:
-            if attempt == 2:
-                raise
-        else:
-            break
-        finally:
-            first_frame.unlink(missing_ok=True)
+
+    def capture(frame: Path, attempt: int) -> None:
+        if isinstance(app, QApplication):
+            delay = 80 if frame == output_path else (180 if attempt else 100)
+            settle_widget_for_capture(app, widget, wait_ms=delay)
+        _grab_widget_to_path(widget, frame)
+        _assert_capture_frame_rendered(widget, frame, logical_name=output_path.name)
+
+    changed_ratio, _ = capture_stable_pair(output_path, capture)
     return frame_readiness_payload(
         changed_pixel_ratio=changed_ratio,
         required_regions=_required_capture_region_names(widget),

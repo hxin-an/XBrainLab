@@ -13,6 +13,7 @@ from scripts.validation import capture_artifacts as artifact_integrity
 from scripts.validation.capture_artifacts import (
     source_identity_digest,
 )
+from scripts.validation.chatpanel_capture_contract import image_content_evidence
 from scripts.validation.run_chatpanel_ui_dpi_gate import (
     DPI_CONTENT_SCREENSHOTS,
     FULL_WINDOW_DOCK_SCREENSHOTS,
@@ -24,14 +25,28 @@ from scripts.validation.run_chatpanel_ui_dpi_gate import (
 )
 
 
+def _gradient(size):
+    return Image.linear_gradient("L").resize(size).convert("RGB")
+
+
 def _payload(scale: float = 1.25) -> dict:
     """Selected subprocess output only. Full widget evidence is tested on real Qt."""
 
     def screen(filename, width, height=720, **values):
+        size = [int(n * scale + 0.5) for n in (width, height)]
+        if filename in DPI_CONTENT_SCREENSHOTS:
+            values["render_content"] = image_content_evidence(
+                _gradient(tuple(size)),
+                required_regions={
+                    "message_content": (0, 0, 200, 100),
+                    "warning_or_error": (0, 110, 200, 100),
+                    "confirmation_card": (0, 220, 200, 100),
+                },
+            )
         return {
             "file": filename,
             "logical_size": [width, height],
-            "pixel_size": [int(n * scale + 0.5) for n in (width, height)],
+            "pixel_size": size,
             "failures": [],
             **values,
         }
@@ -53,16 +68,6 @@ def _payload(scale: float = 1.25) -> dict:
                 "visible": True,
                 "title": "Start training",
                 "impact": "Starts a potentially long GPU or CPU job.",
-            },
-            render_content={
-                "regions": {
-                    key: {"passed": True}
-                    for key in (
-                        "message_content",
-                        "warning_or_error",
-                        "confirmation_card",
-                    )
-                }
             },
         )
         for width, filename in zip(
@@ -285,7 +290,12 @@ def test_dpi_manifest_binds_source_environment_roles_and_hashes(
             size = tuple(screen["pixel_size"])
             color = (35 + round(scale * 20), 70 + index, 105)
             path = output_dir / filename
-            Image.new("RGB", size, color).save(path)
+            image = (
+                _gradient(size)
+                if filename in DPI_CONTENT_SCREENSHOTS
+                else Image.new("RGB", size, color)
+            )
+            image.save(path)
             screen["image_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
         return subprocess.CompletedProcess([], 0, "", ""), payload
 
@@ -343,6 +353,10 @@ def test_dpi_manifest_binds_source_environment_roles_and_hashes(
 
     for field, replacement, reason_text in (
         ("status", "failed", "status"),
+        ("subprocess_returncode", False, "status"),
+        ("subprocess_returncode", 0.0, "status"),
+        ("scale", True, "scale"),
+        ("observed_screen_device_pixel_ratio", True, "scale"),
         ("source_fingerprint", "0" * 64, "source"),
         ("configured_qt_scale_factor", "nan", "scale"),
         ("dpi_content", [{}] * len(DPI_CONTENT_SCREENSHOTS), "inventory"),
@@ -363,16 +377,26 @@ def test_dpi_manifest_binds_source_environment_roles_and_hashes(
         ok, reason = verify(tampered)
         assert not ok and "fingerprint" in reason.lower(), (role, index)
 
-    for field, replacement, reason_text in (
-        ("pixel_size", [1, 1], "dimensions"),
-        ("message_kinds", [], "message"),
+    for role, field, replacement, reason_text in (
+        ("dpi_content", "pixel_size", [1, 1], "dimensions"),
+        ("dpi_content", "message_kinds", [], "message"),
+        ("narrow_crops", "logical_size", [999, 99], "viewport"),
+        ("narrow_crops", "logical_size", [320, True], "viewport"),
+        ("full_window_dock", "logical_size", [], "logical size"),
     ):
         tampered = copy.deepcopy(result)
-        tampered["records"][0]["dpi_content"][0][field] = replacement
+        tampered["records"][0][role][-1][field] = replacement
         ok, reason = verify(tampered)
-        assert not ok and reason_text in reason.lower()
+        assert not ok and reason_text in reason.lower(), (role, field, reason)
+
+    tampered = copy.deepcopy(result)
+    content = tampered["records"][0]["dpi_content"][0]["render_content"]
+    content["regions"]["message_content"]["pixel_count"] = 0
+    ok, reason = verify(tampered)
+    assert not ok and "not painted" in reason
 
     for key, field, value in (
+        ("capture_scope", "selected_scales", [True, 1.25, 1.5]),
         ("capture_environment", "platform", "win32"),
         ("capture_environment", "selected_scales", [1.0]),
         ("capture_scope", "required_scales", []),
@@ -384,6 +408,27 @@ def test_dpi_manifest_binds_source_environment_roles_and_hashes(
         target[field] = value
         ok, _ = verify(tampered)
         assert not ok, field
+
+    # A plausible region count still has to match the actual pixels.
+    tampered = copy.deepcopy(result)
+    content = tampered["records"][1]["dpi_content"][1]["render_content"]
+    content["regions"]["confirmation_card"]["color_count"] += 1
+    ok, reason = verify(tampered)
+    assert not ok and "pixel evidence mismatch" in reason, reason
+
+    # A matching hash and dimensions do not prove the retained pixels were measured.
+    tampered = copy.deepcopy(result)
+    entry = tampered["records"][-1]["dpi_content"][-1]
+    filename = f"scale-150-{entry['source_file']}"
+    path = output_dir / filename
+    original = path.read_bytes()
+    Image.new("RGB", tuple(entry["pixel_size"]), "white").save(path)
+    metadata = artifact_integrity.screenshot_manifest(output_dir, [filename])[filename]
+    tampered["screenshots"][filename] = metadata
+    entry["image_sha256"] = metadata["sha256"]
+    ok, reason = verify(tampered)
+    assert not ok and "pixel evidence mismatch" in reason and filename in reason, reason
+    path.write_bytes(original)
 
     first = output_dir / next(iter(result["screenshots"]))
     first.write_bytes(b"tampered")

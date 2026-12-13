@@ -55,9 +55,9 @@ from scripts.validation.app_polish_capture_contract import (
     FILTERING_SURFACES,
     INTERNAL_EPOCH_SCREENSHOT,
     MANIFEST_NAME,
+    POLISH_MANIFEST,
     build_app_polish_evidence,
     data_split_state_error,
-    load_app_polish_evidence,
     training_history_state_error,
     validate_app_polish_evidence,
 )
@@ -72,9 +72,9 @@ from scripts.validation.capture_artifacts import (
 )
 from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.human_like_walkthrough.readiness import (
-    assert_consecutive_complete_frames,
     assert_region_has_no_unpainted_block,
     assert_region_matches_reference,
+    capture_stable_pair,
     frame_readiness_payload,
 )
 from scripts.validation.training_evidence_fixture import (
@@ -167,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.validate_only:
         if args.only:
             parser.error("--validate-only cannot be combined with --only")
-        payload = load_app_polish_evidence(output_dir)
+        payload = POLISH_MANIFEST.load(output_dir)
         ok, reason = validate_app_polish_evidence(payload, output_dir=output_dir)
         if not ok:
             print(f"App-polish evidence rejected: {reason}", file=sys.stderr)
@@ -777,32 +777,24 @@ def _capture(widget: QWidget, output_path: Path) -> dict[str, object]:
     if instance is None:
         raise RuntimeError("App-polish capture requires a QApplication instance.")
     app = cast(QApplication, instance)
-    first_frame = output_path.with_name(f".{output_path.stem}-frame-1.png")
-    for attempt in range(3):
-        try:
-            for frame in (first_frame, output_path):
-                _settle_capture_widget(app, widget)
-                if isinstance(widget, FilteringDialog):
-                    _assert_capture_geometry(output_path.name, widget)
-                save_capture_png(widget.grab(), frame, optimize=False)
-                required_regions, reference_matches = _assert_surface_pixels(
-                    widget, frame
-                )
-            changed_ratio = assert_consecutive_complete_frames(first_frame, output_path)
-        except RuntimeError:
-            if attempt == 2:
-                raise
-            continue
-        finally:
-            first_frame.unlink(missing_ok=True)
-        payload = frame_readiness_payload(
-            changed_pixel_ratio=changed_ratio,
-            required_regions=required_regions,
-            reference_matches=reference_matches,
-        )
-        payload["capture_method"] = "QWidget.grab"
-        return payload
-    raise RuntimeError(f"Could not capture {output_path}.")
+
+    def capture(
+        frame: Path, _attempt: int
+    ) -> tuple[list[str], list[dict[str, object]]]:
+        _settle_capture_widget(app, widget)
+        if isinstance(widget, FilteringDialog):
+            _assert_capture_geometry(output_path.name, widget)
+        save_capture_png(widget.grab(), frame, optimize=False)
+        return _assert_surface_pixels(widget, frame)
+
+    ratio, (regions, matches) = capture_stable_pair(output_path, capture)
+    payload = frame_readiness_payload(
+        changed_pixel_ratio=ratio,
+        required_regions=regions,
+        reference_matches=matches,
+    )
+    payload["capture_method"] = "QWidget.grab"
+    return payload
 
 
 def _settle_capture_widget(app: QApplication, widget: QWidget) -> None:

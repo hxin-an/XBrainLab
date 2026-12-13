@@ -55,16 +55,14 @@ from scripts.validation.data_import_capture_contract import (
     DATA_IMPORT_STEP_TITLES,
     MANIFEST_NAME,
     WIZARD_COMPACT_STEP_TEXT,
+    WIZARD_MANIFEST,
     WIZARD_STEP_TEXT,
-    build_data_import_capture_manifest,
-    load_data_import_capture_manifest,
     next_step_action,
-    validate_data_import_capture_manifest,
 )
 from scripts.validation.human_like_walkthrough.readiness import (
-    assert_consecutive_complete_frames,
     assert_region_has_no_unpainted_block,
     assert_region_matches_reference,
+    capture_stable_pair,
     open_frame,
 )
 from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
@@ -250,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
         _check_family_source(expected)
         return 0
     if args.validate_only:
-        payload = load_data_import_capture_manifest(output_dir)
+        payload = WIZARD_MANIFEST.load(output_dir)
         ok, reason = _validate_generator_manifest(payload, output_dir=output_dir)
         if not ok:
             print(f"Data Import capture rejected: {reason}", file=sys.stderr)
@@ -281,7 +279,7 @@ def main(argv: list[str] | None = None) -> int:
         selected_surfaces = [spec.filename for spec in selected_specs]
         qt_platform = QApplication.platformName() if args.only else "xcb"
         source_identity_at_completion = collect_source_identity(ROOT, refresh=True)
-        manifest = build_data_import_capture_manifest(
+        manifest = WIZARD_MANIFEST.build(
             staging_dir,
             expected_surfaces=EXPECTED_SURFACES,
             selected_surfaces=selected_surfaces,
@@ -359,7 +357,7 @@ def _validate_generator_manifest(
 ) -> tuple[bool, str]:
     """Validate the base integrity contract plus generator-owned evidence."""
     placement_specs = PLACEMENT_SPECS if require_complete else ()
-    ok, reason = validate_data_import_capture_manifest(
+    ok, reason = WIZARD_MANIFEST.validate(
         payload,
         output_dir=output_dir,
         expected_surfaces=EXPECTED_SURFACES,
@@ -542,25 +540,18 @@ def _capture(
         raise RuntimeError(
             f"Capture spec {spec.filename} does not match {output_path.name}."
         )
-    last_error: RuntimeError | None = None
-    first_frame = output_path.with_name(f".{output_path.stem}-frame-1.png")
-    for _attempt in range(3):
-        try:
-            for frame in (first_frame, output_path):
-                _settle_window_for_capture(widget)
-                save_capture_png(_grab_window(widget), frame, optimize=True)
-                _assert_complete_capture_frame(widget, frame, spec)
-            assert_consecutive_complete_frames(first_frame, output_path)
-        except RuntimeError as exc:
-            last_error = exc
-            widget.update()
-            continue
-        finally:
-            first_frame.unlink(missing_ok=True)
-        return
-    raise RuntimeError(
-        f"Window capture did not fully repaint after 3 attempts: {output_path.name}"
-    ) from last_error
+
+    def capture(frame: Path, _attempt: int) -> None:
+        _settle_window_for_capture(widget)
+        save_capture_png(_grab_window(widget), frame, optimize=True)
+        _assert_complete_capture_frame(widget, frame, spec)
+
+    try:
+        capture_stable_pair(output_path, capture, on_failure=widget.update)
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"Window capture did not fully repaint after 3 attempts: {output_path.name}"
+        ) from exc
 
 
 def _assert_complete_capture_frame(

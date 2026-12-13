@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import math
 import os
 import platform
 import subprocess
@@ -20,7 +19,7 @@ if __name__ == "__main__" and not __package__:
 
 from scripts.validation.app_polish_capture_contract import (
     APP_POLISH_SURFACES,
-    load_app_polish_evidence,
+    POLISH_MANIFEST,
     validate_app_polish_evidence,
 )
 from scripts.validation.app_polish_capture_contract import (
@@ -28,7 +27,9 @@ from scripts.validation.app_polish_capture_contract import (
 )
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
+    dpi_scale,
     dpi_scale_label,
+    matches_dpi_scales,
     write_capture_manifest,
 )
 
@@ -71,7 +72,10 @@ def validate_dpi_gate_manifest(
     expected_source_digest: str,
 ) -> tuple[bool, str]:
     """Reject missing scales, non-Windows runs, stale source, or DPR mismatch."""
-    if payload.get("schema_version") != SCHEMA_VERSION:
+    if (
+        type(payload.get("schema_version")) is not int
+        or payload["schema_version"] != SCHEMA_VERSION
+    ):
         return False, "Windows DPI schema version is missing or unsupported."
     if payload.get("artifact_type") != ARTIFACT_TYPE:
         return False, "Artifact is not Windows DPI evidence."
@@ -83,25 +87,26 @@ def validate_dpi_gate_manifest(
         or source_identity.get("source_digest") != expected_source_digest
     ):
         return False, "Windows DPI evidence is stale for the current source."
-    if payload.get("required_scale_factors") != list(REQUIRED_SCALE_FACTORS):
+    if not matches_dpi_scales(
+        payload.get("required_scale_factors"), REQUIRED_SCALE_FACTORS
+    ):
         return False, "Windows DPI required scale inventory is inconsistent."
     if payload.get("required_surfaces") != list(DPI_APP_POLISH_SURFACES):
         return False, "Windows DPI required surface inventory is inconsistent."
     captures = payload.get("captures")
     if not isinstance(captures, list):
         return False, "Windows DPI capture inventory is missing."
-    observed_scales: list[float] = []
-    for value in captures:
+    if len(captures) != len(REQUIRED_SCALE_FACTORS):
+        return False, "Windows DPI scale matrix must be exactly 1.0, 1.25, and 1.5."
+    for requested, value in zip(REQUIRED_SCALE_FACTORS, captures, strict=True):
         if not isinstance(value, Mapping):
             return False, "Windows DPI capture entry is invalid."
         try:
-            requested = float(value.get("requested_scale_factor", 0.0))
-            observed = float(value.get("observed_device_pixel_ratio", 0.0))
-        except (TypeError, ValueError):
-            return False, "Windows DPI scale observation is invalid."
-        if not math.isfinite(requested) or not math.isfinite(observed):
-            return False, "Windows DPI scale observation must be finite."
-        observed_scales.append(requested)
+            if dpi_scale(value.get("requested_scale_factor")) != requested:
+                return False, "Windows DPI scales are out of order or missing."
+            observed = dpi_scale(value.get("observed_device_pixel_ratio"))
+        except ValueError:
+            return False, "Windows DPI scale observation must be finite and positive."
         if value.get("platform_system") != "Windows":
             return False, "Windows DPI evidence was not captured on Windows."
         if str(value.get("qt_platform") or "").lower() != "windows":
@@ -127,8 +132,6 @@ def validate_dpi_gate_manifest(
                 f"Windows DPI observed DPR {observed:g} does not match requested "
                 f"scale {requested:g}."
             )
-    if observed_scales != list(REQUIRED_SCALE_FACTORS):
-        return False, "Windows DPI scale matrix must be exactly 1.0, 1.25, and 1.5."
     boundary = str(payload.get("claim_boundary") or "")
     if "not interactive human Windows DPI" not in boundary:
         return False, "Windows DPI claim boundary is missing."
@@ -181,7 +184,7 @@ def read_scale_capture(
 ) -> dict[str, object]:
     """Rebuild the scale record from its app-polish manifest and retained PNGs."""
     scale_dir = output_dir / f"scale-{dpi_scale_label(scale)}"
-    evidence = load_app_polish_evidence(scale_dir)
+    evidence = POLISH_MANIFEST.load(scale_dir)
     valid, reason = validate_app_polish_evidence(
         evidence,
         output_dir=scale_dir,
@@ -196,11 +199,9 @@ def read_scale_capture(
         environment_record = {}
     scope = evidence.get("capture_scope")
     return {
-        "requested_scale_factor": float(
-            environment_record.get("requested_scale_factor", 0.0)
-        ),
-        "observed_device_pixel_ratio": float(
-            environment_record.get("observed_device_pixel_ratio", 0.0)
+        "requested_scale_factor": environment_record.get("requested_scale_factor", 0.0),
+        "observed_device_pixel_ratio": environment_record.get(
+            "observed_device_pixel_ratio", 0.0
         ),
         "platform_system": str(environment_record.get("platform_system") or ""),
         "qt_platform": str(environment_record.get("qt_platform") or ""),

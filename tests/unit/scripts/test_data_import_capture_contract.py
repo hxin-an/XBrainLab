@@ -8,17 +8,15 @@ from PIL import Image
 
 import scripts.validation.capture_data_import_wizard_steps as capture_script
 from scripts.validation import capture_artifacts
-from scripts.validation.app_polish_capture_contract import SCHEMA_VERSION
 from scripts.validation.capture_artifacts import (
     ROOT,
     source_identity_digest,
     write_capture_manifest,
 )
+from scripts.validation.capture_manifest import SCHEMA_VERSION
 from scripts.validation.data_import_capture_contract import (
     MANIFEST_NAME,
-    build_data_import_capture_manifest,
-    load_data_import_capture_manifest,
-    validate_data_import_capture_manifest,
+    WIZARD_MANIFEST,
 )
 
 
@@ -47,7 +45,7 @@ def _payload(tmp_path):
     for index, filename in enumerate(filenames):
         Image.new("RGB", (80 + index, 60), (35, 70, 105)).save(tmp_path / filename)
     identity = _source_identity()
-    payload = build_data_import_capture_manifest(
+    payload = WIZARD_MANIFEST.build(
         tmp_path,
         expected_surfaces=filenames,
         selected_surfaces=filenames,
@@ -66,7 +64,7 @@ def test_data_import_manifest_binds_complete_capture_to_source_and_environment(
 ) -> None:
     payload, identity, filenames = _payload(tmp_path)
 
-    ok, reason = validate_data_import_capture_manifest(
+    ok, reason = WIZARD_MANIFEST.validate(
         payload,
         output_dir=tmp_path,
         expected_surfaces=filenames,
@@ -96,7 +94,7 @@ def test_data_import_rejects_invalid_capture_claims(tmp_path, damage, diagnostic
         now = now.replace(day=17)
     else:
         payload["capture_scope"]["complete"] = "false"
-    ok, reason = validate_data_import_capture_manifest(
+    ok, reason = WIZARD_MANIFEST.validate(
         payload,
         output_dir=tmp_path,
         expected_surfaces=filenames,
@@ -120,7 +118,7 @@ def test_data_import_manifest_uses_content_freshness_and_rejects_tampered_comple
     same_content["dirty_digest"] = "c" * 64
     same_content["source_digest"] = "d" * 64
 
-    ok, reason = validate_data_import_capture_manifest(
+    ok, reason = WIZARD_MANIFEST.validate(
         payload,
         output_dir=tmp_path,
         expected_surfaces=filenames,
@@ -132,7 +130,7 @@ def test_data_import_manifest_uses_content_freshness_and_rejects_tampered_comple
 
     stale_content = deepcopy(identity)
     stale_content["source_content_digest"] = "0" * 64
-    ok, reason = validate_data_import_capture_manifest(
+    ok, reason = WIZARD_MANIFEST.validate(
         payload,
         output_dir=tmp_path,
         expected_surfaces=filenames,
@@ -144,7 +142,7 @@ def test_data_import_manifest_uses_content_freshness_and_rejects_tampered_comple
     assert "stale (source_content_digest)" in reason.lower()
 
     payload["capture_session"]["source_digest_at_completion"] = "0" * 64
-    ok, reason = validate_data_import_capture_manifest(
+    ok, reason = WIZARD_MANIFEST.validate(
         payload,
         output_dir=tmp_path,
         expected_surfaces=filenames,
@@ -165,7 +163,7 @@ def test_data_import_manifest_writer_publishes_manifest_atomically(tmp_path) -> 
     with pytest.raises(TypeError):
         write_capture_manifest(tmp_path / MANIFEST_NAME, {"bad": object()})
     assert not list(tmp_path.glob(f".{MANIFEST_NAME}.*"))
-    assert load_data_import_capture_manifest(tmp_path) == payload
+    assert WIZARD_MANIFEST.load(tmp_path) == payload
 
 
 def test_data_import_manifest_rejects_source_mutation_during_capture(tmp_path) -> None:
@@ -174,7 +172,7 @@ def test_data_import_manifest_rejects_source_mutation_during_capture(tmp_path) -
     changed_at_start["source_digest"] = "0" * 64
 
     with pytest.raises(RuntimeError, match="source changed"):
-        build_data_import_capture_manifest(
+        WIZARD_MANIFEST.build(
             tmp_path,
             expected_surfaces=filenames,
             selected_surfaces=filenames,
@@ -287,7 +285,7 @@ def test_only_preserves_earlier_batches_and_publishes_manifest_last(
     assert capture_script.main([*args, "--only", first, "--only", last]) == 0
     assert published == [{first, last, earlier.name}]
     assert earlier.read_bytes() == b"previous batch"
-    assert set(load_data_import_capture_manifest(output)["screenshots"]) == {
+    assert set(WIZARD_MANIFEST.load(output)["screenshots"]) == {
         first,
         last,
     }
@@ -363,7 +361,7 @@ def test_complete_capture_preserves_siblings_and_recovers_previous_output(
     else:
         assert capture_script.main(args) == 0
         assert capture_script.main([*args, "--validate-only"]) == 0
-        manifest = load_data_import_capture_manifest(output)
+        manifest = WIZARD_MANIFEST.load(output)
         assert {
             p.relative_to(output).as_posix() for p in output.rglob("*") if p.is_file()
         } == {
@@ -404,7 +402,7 @@ def test_validate_only_rejects_evidence_inconsistent_with_the_capture(
     output, _identity = wizard_capture
     args = ["--output-dir", str(output)]
     assert capture_script.main(args) == 0
-    manifest = load_data_import_capture_manifest(output)
+    manifest = WIZARD_MANIFEST.load(output)
     if change == "offscreen":
         manifest["capture_environment"]["qt_platform"] = "offscreen"
     else:
@@ -466,7 +464,7 @@ def test_placement_evidence_is_bound_and_verified_by_both_commands(
         assert not output.exists()
         return
     assert capture_script.main(args) == 0
-    manifest = load_data_import_capture_manifest(output)
+    manifest = WIZARD_MANIFEST.load(output)
     assert (
         manifest["generator"]
         == "scripts/validation/capture_data_import_wizard_steps.py"

@@ -64,6 +64,7 @@ from scripts.validation.capture_artifacts import (
     inspect_screenshot_artifact,
     qt_physical_dimension,
     qt_reference_image,
+    qt_widget_bounds,
     validate_source_identity,
     write_capture_manifest,
 )
@@ -79,8 +80,8 @@ from scripts.validation.chatpanel_capture_contract import (
     first_paint_dock_checks,
     first_paint_panel_checks,
     frame_geometry_checks,
+    image_content_evidence,
     machine_checks_passed,
-    painted_region,
     panel_layout_checks,
     render_content_passed,
     screen_observation_failures,
@@ -177,12 +178,10 @@ class ScenarioSpec:
     expected_send_enabled: bool = False
     expected_input_enabled: bool = True
     expected_action_labels: tuple[str, ...] = ()
-    runtime_state_visible: bool = False
+    # A surface must be visible exactly when the scenario specifies its title.
     expected_runtime_title: str = ""
-    activity_visible: bool = False
     expected_activity_title: str = ""
     expected_cancelability: ChatTurnCancelability = ChatTurnCancelability.NONE
-    confirmation_visible: bool = False
     expected_confirmation_title: str = ""
     expected_confirmation_values: tuple[str, ...] = ()
     expected_confirmation_actions: tuple[str, ...] = ()
@@ -342,104 +341,26 @@ class _AssistantSettingsCaptureRuntime(QObject):
         self.runtime_snapshot_changed.emit(snapshot)
 
 
-def _start_conversation(
-    panel: ChatPanel,
+def _conversation(
     message: str,
     *responses: tuple[ChatMessagePresentationKind, str],
-) -> None:
-    panel.set_runtime_state("ready")
-    controller = ChatController()
-    # ChatPanel retains only a weak reference. Keep this fixture for its lifetime.
-    controller.setParent(panel)
-    panel.connect_controller(controller)
-    controller.add_user_message(message)
-    for kind, text in responses:
-        controller.add_agent_message(text, presentation_kind=kind)
+    then: Callable[[ChatPanel], None] | None = None,
+) -> Callable[[ChatPanel], None]:
+    """Replay fixed inputs through a fresh controller for every size."""
 
+    def prepare(panel: ChatPanel) -> None:
+        panel.set_runtime_state("ready")
+        controller = ChatController()
+        # ChatPanel retains only a weak reference.
+        controller.setParent(panel)
+        panel.connect_controller(controller)
+        controller.add_user_message(message)
+        for kind, text in responses:
+            controller.add_agent_message(text, presentation_kind=kind)
+        if then is not None:
+            then(panel)
 
-def _prepare_desktop_conversation(panel: ChatPanel) -> None:
-    _start_conversation(
-        panel,
-        "Review the imported EEG data and continue only when the next step is safe.",
-        (
-            ChatMessagePresentationKind.ASSISTANT,
-            "The data is ready for preprocessing. I will keep decisions in the "
-            "existing XBrainLab dialogs.",
-        ),
-        (
-            ChatMessagePresentationKind.TOOL_RESULT,
-            "Preprocessing completed. The updated data is ready for epoch settings.",
-        ),
-        (
-            ChatMessagePresentationKind.ATTENTION,
-            (
-                "Training can't start yet.\n\n**Required first:** Review the dataset split."
-            ),
-        ),
-        (
-            ChatMessagePresentationKind.CLARIFICATION,
-            "Choose the event source in Data Import before continuing.",
-        ),
-        (
-            ChatMessagePresentationKind.CANCELLED,
-            "Session reset cancelled. Your current workflow is unchanged.",
-        ),
-    )
-
-
-def _prepare_narrow_conversation(panel: ChatPanel) -> None:
-    _start_conversation(
-        panel,
-        "Check this very_long_unbroken_dataset_identifier_that_must_wrap_without_"
-        "clipping before training.",
-        (
-            ChatMessagePresentationKind.TOOL_RESULT,
-            "The dataset check completed. Labels and epochs are aligned.",
-        ),
-        (
-            ChatMessagePresentationKind.ATTENTION,
-            (
-                "Training can't start yet.\n\n**Required first:** Review the dataset split."
-            ),
-        ),
-        (
-            ChatMessagePresentationKind.CANCELLED,
-            "Request cancelled. You can revise it or ask something else.",
-        ),
-    )
-
-
-def _prepare_message_content_boundaries(panel: ChatPanel) -> None:
-    _start_conversation(
-        panel,
-        "請檢查 EEG workflow 與這個長路徑: "
-        "/mnt/d/workspace_v2/projects/lab/xbrainlab/tests/fixtures/data/"
-        "subject_01_session_02_recording_without_spaces.edf",
-        (
-            ChatMessagePresentationKind.ASSISTANT,
-            (
-                "The path and URL remain inside the transcript.\n\n"
-                "https://example.com/reference/"
-                "a_very_long_resource_identifier_without_break_points\n\n"
-                "```python\n"
-                "資料\t欄位\t值\n"
-                'selected_files = ["' + ("subject_session_task_run_" * 10) + '.edf"]\n'
-                "```"
-            ),
-        ),
-    )
-
-
-def _prepare_loading(panel: ChatPanel) -> None:
-    panel.set_runtime_state("loading")
-
-
-def _prepare_runtime_unavailable(panel: ChatPanel) -> None:
-    panel.set_runtime_state(
-        "failed",
-        "The selected local model could not start. Review assistant settings and "
-        "try again.",
-    )
+    return prepare
 
 
 def _prepare_restored_audit(panel: ChatPanel) -> None:
@@ -455,11 +376,7 @@ def _prepare_restored_audit(panel: ChatPanel) -> None:
     panel.connect_controller(restored)
 
 
-def _prepare_cancellable_progress(
-    panel: ChatPanel,
-    message: str = "Check the selected EEG data before choosing the next step.",
-) -> None:
-    _start_conversation(panel, message)
+def _working(panel: ChatPanel) -> None:
     panel.set_turn_activity(
         ChatTurnPresentation(
             phase=ChatTurnPresentationPhase.WORKING,
@@ -471,46 +388,12 @@ def _prepare_cancellable_progress(
     )
 
 
-def _prepare_stopping_progress(panel: ChatPanel) -> None:
-    _prepare_cancellable_progress(panel)
+def _stopping(panel: ChatPanel) -> None:
+    _working(panel)
     panel.set_turn_activity(ChatTurnPresentation.stopping())
 
 
-def _prepare_command_progress(panel: ChatPanel) -> None:
-    _start_conversation(
-        panel, "Prepare the selected EEG data for the next workflow step."
-    )
-    panel.set_turn_activity(
-        ChatTurnPresentation.application_command("Prepare EEG data")
-    )
-
-
-def _prepare_error_action(panel: ChatPanel) -> None:
-    _start_conversation(
-        panel,
-        "Continue the previous request.",
-        (
-            ChatMessagePresentationKind.ERROR,
-            "The assistant could not complete the request. Technical details were "
-            "written to the application log.",
-        ),
-    )
-
-
-def _prepare_dpi_evidence(panel: ChatPanel) -> None:
-    """Compose the same message, error, and confirmation state at each width."""
-    _start_conversation(
-        panel,
-        "Start training with the reviewed configuration.",
-        (
-            ChatMessagePresentationKind.ERROR,
-            "Training can take time and use significant compute resources.",
-        ),
-    )
-    impact = (
-        "Starts a potentially long GPU or CPU job using the configured resources. "
-        "You can stop it after it starts."
-    )
+def _confirm_training(panel: ChatPanel) -> None:
     request = AgentConfirmationRequest.for_action(
         command_name="start_training",
         params={},
@@ -522,17 +405,16 @@ def _prepare_dpi_evidence(panel: ChatPanel) -> None:
         risk=AgentConfirmationRisk(
             long_running=True,
             decision_boundary="long_running",
-            impact_text=impact,
+            impact_text=(
+                "Starts a potentially long GPU or CPU job using the configured resources. "
+                "You can stop it after it starts."
+            ),
         ),
     )
     panel.show_confirmation_request(request)
 
 
-def _prepare_ordinary_confirmation(panel: ChatPanel) -> None:
-    """Render the minimal action-first confirmation approved for ordinary actions."""
-    _start_conversation(
-        panel, "Compute saliency with the current Visualization settings."
-    )
+def _confirm_saliency(panel: ChatPanel) -> None:
     request = AgentConfirmationRequest.for_action(
         command_name="compute_saliency",
         params={},
@@ -545,62 +427,39 @@ def _prepare_ordinary_confirmation(panel: ChatPanel) -> None:
     panel.show_confirmation_request(request)
 
 
-def _prepare_responsive_idle(panel: ChatPanel) -> None:
-    panel.set_runtime_state("ready")
-
-
+_SPLIT_WARNING = (
+    ChatMessagePresentationKind.ATTENTION,
+    "Training can't start yet.\n\n**Required first:** Review the dataset split.",
+)
+_WORK_REQUEST = "Check the selected EEG data before choosing the next step."
 _MULTILINE_COMPOSER_TEXT = (
     "Review the current EEG workflow.\n"
     "Explain the unresolved label mapping.\n"
     "Do not change settings yet."
 )
-
-
-def _prepare_responsive_multiline_composer(panel: ChatPanel) -> None:
-    panel.set_runtime_state("ready")
-    panel.input_field.setText(_MULTILINE_COMPOSER_TEXT)
-
-
-def _prepare_responsive_long_clarification(panel: ChatPanel) -> None:
-    repeated_context = "\n\n".join(
-        (
-            "Keep the imported data unchanged while this clarification is pending. "
-            "Use the existing Data Import workflow for the final decision."
-        )
-        for _ in range(8)
-    )
-    _start_conversation(
-        panel,
-        "Check the unresolved event source before importing this EEG recording.",
-        (
-            ChatMessagePresentationKind.CLARIFICATION,
-            (
-                "The selected EEG source needs one decision before import can continue. "
-                "Review "
-                "subject_01_session_02_task_motor_run_000000000000000000000000000001 "
-                "and confirm which event stream supplies labels.\n\n"
-                f"{repeated_context}"
-            ),
-        ),
-    )
-
-
-def _prepare_responsive_processing(panel: ChatPanel) -> None:
-    _prepare_cancellable_progress(
-        panel, "Check the current EEG workflow before taking the next action."
-    )
-
-
+_CLARIFICATION_CONTEXT = (
+    "Keep the imported data unchanged while this clarification is pending. "
+    "Use the existing Data Import workflow for the final decision."
+)
+_LONG_CLARIFICATION = _conversation(
+    "Check the unresolved event source before importing this EEG recording.",
+    (
+        ChatMessagePresentationKind.CLARIFICATION,
+        "The selected EEG source needs one decision before import can continue. "
+        "Review subject_01_session_02_task_motor_run_000000000000000000000000000001 "
+        "and confirm which event stream supplies labels.\n\n"
+        + "\n\n".join([_CLARIFICATION_CONTEXT] * 8),
+    ),
+)
 _CANCELLABLE = ScenarioSpec(
     "narrow_cancellable_progress",
     320,
     680,
-    _prepare_cancellable_progress,
+    _conversation(_WORK_REQUEST, then=_working),
     required_kinds=("user",),
     expected_send_text="Stop",
     expected_send_enabled=True,
     expected_input_enabled=False,
-    activity_visible=True,
     expected_activity_title="Working on your request",
     expected_cancelability=ChatTurnCancelability.CANCELLABLE,
 )
@@ -608,49 +467,61 @@ _UNAVAILABLE = ScenarioSpec(
     "narrow_runtime_unavailable",
     320,
     680,
-    _prepare_runtime_unavailable,
+    lambda panel: panel.set_runtime_state(
+        "failed",
+        "The selected local model could not start. Review assistant settings and try again.",
+    ),
     expected_input_enabled=False,
     expected_action_labels=("Retry local assistant", "Settings"),
-    runtime_state_visible=True,
     expected_runtime_title="Assistant unavailable",
 )
+
+
+def _prepare_multiline(panel: ChatPanel) -> None:
+    panel.set_runtime_state("ready")
+    panel.input_field.setText(_MULTILINE_COMPOSER_TEXT)
 
 
 def _responsive_scenarios(width: int) -> Iterable[ScenarioSpec]:
     prefix = f"responsive_{width}_"
     yield ScenarioSpec(
-        prefix + "idle", width, 650, _prepare_responsive_idle, review_state="idle"
-    )
-    clarification = ScenarioSpec(
-        prefix + "long_clarification_action",
+        prefix + "idle",
         width,
         650,
-        _prepare_responsive_long_clarification,
-        required_kinds=("user", "clarification"),
-        review_state="long_clarification_action",
+        lambda panel: panel.set_runtime_state("ready"),
+        review_state="idle",
     )
     if width == 320:
         yield ScenarioSpec(
             prefix + "multiline_composer",
             width,
             650,
-            _prepare_responsive_multiline_composer,
+            _prepare_multiline,
             expected_send_enabled=True,
             expected_composer_text=_MULTILINE_COMPOSER_TEXT,
             minimum_composer_height=68,
             review_state="multiline_composer",
         )
-        yield replace(
-            clarification, name=clarification.name + "_520", logical_height=520
+    heights = (520, 650) if width == 320 else (650,)
+    for height in heights:
+        suffix = f"_{height}" if width == 320 else ""
+        yield ScenarioSpec(
+            prefix + "long_clarification_action" + suffix,
+            width,
+            height,
+            _LONG_CLARIFICATION,
+            required_kinds=("user", "clarification"),
+            review_state="long_clarification_action",
         )
-        clarification = replace(clarification, name=clarification.name + "_650")
-    yield clarification
     yield replace(
         _CANCELLABLE,
         name=prefix + "processing_stop",
         logical_width=width,
         logical_height=650,
-        prepare=_prepare_responsive_processing,
+        prepare=_conversation(
+            "Check the current EEG workflow before taking the next action.",
+            then=_working,
+        ),
         review_state="processing_stop",
     )
     yield replace(
@@ -667,7 +538,27 @@ SCENARIOS = (
         "desktop_conversation_states",
         460,
         900,
-        _prepare_desktop_conversation,
+        _conversation(
+            "Review the imported EEG data and continue only when the next step is safe.",
+            (
+                ChatMessagePresentationKind.ASSISTANT,
+                "The data is ready for preprocessing. I will keep decisions in the "
+                "existing XBrainLab dialogs.",
+            ),
+            (
+                ChatMessagePresentationKind.TOOL_RESULT,
+                "Preprocessing completed. The updated data is ready for epoch settings.",
+            ),
+            _SPLIT_WARNING,
+            (
+                ChatMessagePresentationKind.CLARIFICATION,
+                "Choose the event source in Data Import before continuing.",
+            ),
+            (
+                ChatMessagePresentationKind.CANCELLED,
+                "Session reset cancelled. Your current workflow is unchanged.",
+            ),
+        ),
         required_kinds=(
             "user",
             "assistant",
@@ -681,14 +572,40 @@ SCENARIOS = (
         "narrow_conversation_states",
         320,
         760,
-        _prepare_narrow_conversation,
+        _conversation(
+            "Check this very_long_unbroken_dataset_identifier_that_must_wrap_without_"
+            "clipping before training.",
+            (
+                ChatMessagePresentationKind.TOOL_RESULT,
+                "The dataset check completed. Labels and epochs are aligned.",
+            ),
+            _SPLIT_WARNING,
+            (
+                ChatMessagePresentationKind.CANCELLED,
+                "Request cancelled. You can revise it or ask something else.",
+            ),
+        ),
         required_kinds=("user", "tool_result", "attention", "cancelled"),
     ),
     ScenarioSpec(
         "narrow_message_content_boundaries",
         320,
         760,
-        _prepare_message_content_boundaries,
+        _conversation(
+            "請檢查 EEG workflow 與這個長路徑: "
+            "/mnt/d/workspace_v2/projects/lab/xbrainlab/tests/fixtures/data/"
+            "subject_01_session_02_recording_without_spaces.edf",
+            (
+                ChatMessagePresentationKind.ASSISTANT,
+                "The path and URL remain inside the transcript.\n\n"
+                "https://example.com/reference/"
+                "a_very_long_resource_identifier_without_break_points\n\n"
+                "```python\n"
+                "資料\t欄位\t值\n"
+                'selected_files = ["' + ("subject_session_task_run_" * 10) + '.edf"]\n'
+                "```",
+            ),
+        ),
         required_kinds=("user", "assistant"),
         review_state="message_content_boundaries",
         scroll_to_bottom=True,
@@ -697,9 +614,8 @@ SCENARIOS = (
         "desktop_runtime_loading",
         460,
         680,
-        _prepare_loading,
+        lambda panel: panel.set_runtime_state("loading"),
         expected_input_enabled=False,
-        runtime_state_visible=True,
         expected_runtime_title="Loading local assistant",
     ),
     _UNAVAILABLE,
@@ -715,11 +631,10 @@ SCENARIOS = (
         "narrow_stopping_progress",
         320,
         680,
-        _prepare_stopping_progress,
+        _conversation(_WORK_REQUEST, then=_stopping),
         required_kinds=("user",),
         expected_send_text="Stopping",
         expected_input_enabled=False,
-        activity_visible=True,
         expected_activity_title="Stopping request",
         expected_cancelability=ChatTurnCancelability.STOPPING,
     ),
@@ -727,11 +642,15 @@ SCENARIOS = (
         "narrow_command_progress",
         320,
         680,
-        _prepare_command_progress,
+        _conversation(
+            "Prepare the selected EEG data for the next workflow step.",
+            then=lambda panel: panel.set_turn_activity(
+                ChatTurnPresentation.application_command("Prepare EEG data")
+            ),
+        ),
         required_kinds=("user",),
         expected_send_text="Working",
         expected_input_enabled=False,
-        activity_visible=True,
         expected_activity_title="XBrainLab action in progress",
         expected_cancelability=ChatTurnCancelability.NOT_CANCELLABLE,
     ),
@@ -739,7 +658,14 @@ SCENARIOS = (
         "narrow_error_action",
         320,
         680,
-        _prepare_error_action,
+        _conversation(
+            "Continue the previous request.",
+            (
+                ChatMessagePresentationKind.ERROR,
+                "The assistant could not complete the request. Technical details were "
+                "written to the application log.",
+            ),
+        ),
         required_kinds=("user", "error"),
     ),
     *(
@@ -747,9 +673,15 @@ SCENARIOS = (
             f"dpi_{width}_message_error_confirmation",
             width,
             720,
-            _prepare_dpi_evidence,
+            _conversation(
+                "Start training with the reviewed configuration.",
+                (
+                    ChatMessagePresentationKind.ERROR,
+                    "Training can take time and use significant compute resources.",
+                ),
+                then=_confirm_training,
+            ),
             required_kinds=("user", "error"),
-            confirmation_visible=True,
             expected_confirmation_title="Start training",
             expected_confirmation_actions=("Cancel", "Confirm"),
             review_state="dpi_evidence",
@@ -761,9 +693,11 @@ SCENARIOS = (
             f"ordinary_confirmation_{width}",
             width,
             520,
-            _prepare_ordinary_confirmation,
+            _conversation(
+                "Compute saliency with the current Visualization settings.",
+                then=_confirm_saliency,
+            ),
             required_kinds=("user",),
-            confirmation_visible=True,
             expected_confirmation_title="Compute saliency",
             expected_confirmation_actions=("Cancel", "Compute saliency"),
             review_state="ordinary_confirmation",
@@ -774,6 +708,9 @@ SCENARIOS = (
     *_responsive_scenarios(760),
     *_responsive_scenarios(1280),
 )
+
+
+_REQUIRED_KINDS = {spec.filename: spec.required_kinds for spec in SCENARIOS}
 
 
 def runtime_import_provenance() -> dict[str, Any]:
@@ -874,7 +811,7 @@ def _panel_relative_geometry(panel: ChatPanel) -> dict[str, Any]:
     }
     return {
         name: widget_geometry(
-            list(QRect(widget.mapTo(panel, QPoint()), widget.size()).getRect()),
+            qt_widget_bounds(widget, panel),
             [panel.width(), panel.height()],
             visible=widget.isVisibleTo(panel),
         )
@@ -1055,25 +992,26 @@ def _screen_evidence(
             or evidence["composer_height"] >= spec.minimum_composer_height
         ),
         "expected_runtime_visibility_present": (
-            panel.runtime_state_widget.isVisibleTo(panel) is spec.runtime_state_visible
+            panel.runtime_state_widget.isVisibleTo(panel)
+            is bool(spec.expected_runtime_title)
         ),
         "expected_runtime_title_present": (
             not spec.expected_runtime_title
             or panel.runtime_state_title.text() == spec.expected_runtime_title
         ),
         "expected_activity_visibility_present": (
-            activity["visible"] is spec.activity_visible
+            activity["visible"] is bool(spec.expected_activity_title)
         ),
         "expected_activity_title_present": (
             not spec.expected_activity_title
             or activity["primary_status"] == spec.expected_activity_title
         ),
         "expected_cancelability_present": (
-            not spec.activity_visible
+            not spec.expected_activity_title
             or activity["cancelability"] == spec.expected_cancelability.value
         ),
         "expected_confirmation_visibility_present": (
-            confirmation["visible"] is spec.confirmation_visible
+            confirmation["visible"] is bool(spec.expected_confirmation_title)
         ),
         "expected_confirmation_title_present": (
             not spec.expected_confirmation_title
@@ -1172,74 +1110,6 @@ def _capture_widget(
         f"Captured screenshot did not become content-ready ({detail}): "
         f"{output_path}. Regions: {content['regions']!r}"
     )
-
-
-def _region_content_evidence(
-    image: Image.Image,
-    box: tuple[int, int, int, int],
-    *,
-    minimum_color_count: int = 8,
-) -> dict[str, Any]:
-    """Measure whether one required image region contains painted UI detail."""
-    x, y, width, height = box
-    left = max(0, x)
-    top = max(0, y)
-    right = min(image.width, x + max(0, width))
-    bottom = min(image.height, y + max(0, height))
-    pixel_count = color_count = channel_range = 0
-    dominant_ratio = 1.0
-    if right > left and bottom > top:
-        bounds = (left, top, right, bottom)
-        crop = image if bounds == (0, 0, *image.size) else image.crop(bounds)
-        pixel_count = crop.width * crop.height
-        colors = crop.getcolors(maxcolors=pixel_count) or []
-        color_count = len(colors)
-        dominant = max((count for count, _color in colors), default=pixel_count)
-        extrema = cast(tuple[tuple[int, int], ...], crop.getextrema())
-        channel_range = max(high - low for low, high in extrema)
-        dominant_ratio = dominant / pixel_count
-    passed = painted_region(
-        pixel_count, color_count, minimum_color_count, channel_range, dominant_ratio
-    )
-    return {
-        "passed": passed,
-        "box": [left, top, right, bottom],
-        "pixel_count": pixel_count,
-        "color_count": color_count,
-        "minimum_color_count": minimum_color_count,
-        "dominant_color_ratio": dominant_ratio,
-        "channel_range": channel_range,
-    }
-
-
-def image_content_evidence(
-    image: Image.Image,
-    *,
-    required_regions: Mapping[str, tuple[int, int, int, int]] | None = None,
-    text_region_names: Collection[str] = (),
-) -> dict[str, Any]:
-    """Reject blank frames and blank required shell/transcript/action regions."""
-    full_frame = _region_content_evidence(
-        image,
-        (0, 0, image.width, image.height),
-        minimum_color_count=2 if text_region_names else 8,
-    )
-    regions = {
-        name: _region_content_evidence(
-            image,
-            box,
-            minimum_color_count=2 if name in text_region_names else 8,
-        )
-        for name, box in (required_regions or {}).items()
-    }
-    return {
-        "passed": bool(
-            full_frame["passed"]
-            and all(region["passed"] for region in regions.values())
-        ),
-        "full_frame": full_frame,
-        "regions": regions,
-    }
 
 
 def _scaled_child_regions(
@@ -2465,15 +2335,20 @@ def _validate_observations(
         observed_dpr = float(payload.get("observed_screen_device_pixel_ratio", 0.0))
     except (TypeError, ValueError):
         observed_dpr = 0.0
-    observed_labels: dict[str, str] = {}
+    observed_labels: set[str] = set()
     for screen in screens:
         name = str(screen.get("name") or screen.get("file") or "unknown")
         failures.extend(screen_observation_failures(screen, name))
         labels = screen.get("state_labels")
-        if isinstance(labels, dict):
-            observed_labels.update(
-                {str(kind): str(label) for kind, label in labels.items()}
-            )
+        labels = labels if isinstance(labels, dict) else {}
+        required = _REQUIRED_KINDS.get(str(screen.get("file")), ())
+        for kind, expected_label in EXPECTED_STATE_LABELS.items():
+            if kind not in required and kind not in labels:
+                continue
+            if labels.get(kind) != expected_label:
+                failures.append(f"{name}: state label {kind!r} is missing or changed")
+            else:
+                observed_labels.add(expected_label)
         failures.extend(_display_scale_failures(screen, name, observed_dpr))
         failures.extend(_screenshot_failures(artifact_directory, screen, name))
     first_paint = payload.get("first_paint_320_contract")
@@ -2488,16 +2363,48 @@ def _validate_observations(
             failures.append(f"{label}: screenshot record is missing")
             continue
         failures.extend(_screenshot_failures(artifact_directory, record, label))
-    for kind, expected_label in EXPECTED_STATE_LABELS.items():
-        if observed_labels.get(kind) != expected_label:
-            failures.append(f"state label {kind!r} is missing or changed")
-    labels = [observed_labels.get(kind, "") for kind in EXPECTED_STATE_LABELS]
-    if len(set(labels)) != len(labels):
-        failures.append("semantic state labels are not distinct")
+    if len(observed_labels) != len(EXPECTED_STATE_LABELS):
+        failures.append("semantic state labels are missing or not distinct")
 
     failures.extend(_dock_failures(payload, screens))
     failures.extend(_source_failures(payload, current_source_identity))
     return failures
+
+
+def _capture_scenario(
+    app: QApplication, output_dir: Path, spec: ScenarioSpec
+) -> dict[str, Any]:
+    panel = ChatPanel()
+    try:
+        panel.resize(spec.logical_width, spec.logical_height)
+        spec.prepare(panel)
+        panel.show()
+        _settle_layout(app, panel)
+        if spec.scroll_to_bottom:
+            scrollbar = panel.transcript_view.verticalScrollBar()
+            if scrollbar is not None:
+                scrollbar.setValue(scrollbar.maximum())
+                app.processEvents()
+        bubbles = _layout_bubbles(panel)
+        evidence = _screen_evidence(panel, spec, bubbles)
+        path = output_dir / spec.filename
+        capture = _capture_widget(
+            panel,
+            path,
+            required_content_widgets=_dpi_content_widgets(panel, spec, bubbles),
+        )
+        send_contrast = human_evidence.icon_only_control_contrast_evidence(
+            panel, path, panel.send_btn
+        )
+        evidence["send_icon_contrast"] = send_contrast
+        evidence["checks"]["send_visual_present"] = bool(
+            evidence["checks"]["send_visual_present"] and send_contrast["passed"]
+        )
+        return _finish_screen(evidence, capture)
+    finally:
+        panel.close()
+        panel.deleteLater()
+        app.processEvents()
 
 
 def capture_walkthrough(
@@ -2511,39 +2418,7 @@ def capture_walkthrough(
     app.setStyle("Fusion")
     standalone_first_paint = _capture_standalone_first_paint(app, output_dir)
     metric_tab_transition = _capture_metric_tab_transition(app, output_dir)
-    screens: list[dict[str, Any]] = []
-    for spec in SCENARIOS:
-        panel = ChatPanel()
-        panel.resize(spec.logical_width, spec.logical_height)
-        spec.prepare(panel)
-        panel.show()
-        _settle_layout(app, panel)
-        if spec.scroll_to_bottom:
-            scrollbar = panel.transcript_view.verticalScrollBar()
-            if scrollbar is not None:
-                scrollbar.setValue(scrollbar.maximum())
-                app.processEvents()
-        bubbles = _layout_bubbles(panel)
-        evidence = _screen_evidence(panel, spec, bubbles)
-        capture = _capture_widget(
-            panel,
-            output_dir / spec.filename,
-            required_content_widgets=_dpi_content_widgets(panel, spec, bubbles),
-        )
-        send_contrast = human_evidence.icon_only_control_contrast_evidence(
-            panel,
-            output_dir / spec.filename,
-            panel.send_btn,
-        )
-        evidence["send_icon_contrast"] = send_contrast
-        evidence["checks"]["send_visual_present"] = bool(
-            evidence["checks"]["send_visual_present"] and send_contrast["passed"]
-        )
-        screens.append(_finish_screen(evidence, capture))
-        panel.close()
-        panel.deleteLater()
-        app.processEvents()
-
+    screens = [_capture_scenario(app, output_dir, spec) for spec in SCENARIOS]
     (
         dock_walkthrough,
         dock_screens,

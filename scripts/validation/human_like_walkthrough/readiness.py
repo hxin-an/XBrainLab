@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
 from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat
@@ -81,6 +81,33 @@ def assert_region_has_no_unpainted_block(
             f"{surface_name} contains an unpainted block in {filename} "
             f"({black_ratio:.1%} pure black)."
         )
+
+
+_Observation = TypeVar("_Observation")
+
+
+def capture_stable_pair(
+    output: Path,
+    capture: Callable[[Path, int], _Observation],
+    *,
+    on_failure: Callable[[], None] | None = None,
+) -> tuple[float, _Observation]:
+    """Retry the whole pair and return only the retained frame's observations."""
+    first = output.with_name(f".{output.stem}-frame-1.png")
+    attempt = 0
+    while True:
+        try:
+            capture(first, attempt)
+            observed = capture(output, attempt)
+            return assert_consecutive_complete_frames(first, output), observed
+        except RuntimeError:
+            if on_failure is not None:
+                on_failure()
+            attempt += 1
+            if attempt == 3:
+                raise
+        finally:
+            first.unlink(missing_ok=True)
 
 
 def assert_consecutive_complete_frames(

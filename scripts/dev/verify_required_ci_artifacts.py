@@ -134,7 +134,10 @@ def _dpi_gate_failure(payload: Mapping[str, Any], *, directory: Path) -> str | N
         if not observed["evidence_valid"]:
             return f"Windows DPI evidence failed at {scale:g}x: {observed['validation_reason']}"
         for key, value in observed.items():
-            if key != "validation_reason" and declared.get(key) != value:
+            if key != "validation_reason" and (
+                declared.get(key) != value
+                or isinstance(value, bool) != isinstance(declared.get(key), bool)
+            ):
                 return f"Windows DPI {key} disagrees with evidence at {scale:g}x"
     return None
 
