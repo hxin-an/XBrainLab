@@ -20,7 +20,7 @@ def _observer_count(observable, event: str) -> int:
     return len(observable._observers.get(event, ()))
 
 
-def test_direct_services_share_one_lifecycle_observer_owner() -> None:
+def test_cached_service_owns_exactly_one_set_of_observers() -> None:
     study = Study()
     first = get_application_service(study)
     second = get_application_service(study)
@@ -93,26 +93,19 @@ def test_failed_saliency_subscription_rolls_back_all_registered_callbacks(monkey
         subscribe(event_name, callback)
         raise RuntimeError("registration interrupted")
 
-    monkeypatch.setattr(saliency_events, "subscribe", fail_after_registration)
-    with pytest.raises(RuntimeError, match="registration interrupted"):
-        get_application_service(study)
+    with monkeypatch.context() as failure:
+        failure.setattr(saliency_events, "subscribe", fail_after_registration)
+        with pytest.raises(RuntimeError, match="registration interrupted"):
+            get_application_service(study)
 
     assert _observer_count(saliency_events, _SALIENCY_TERMINAL_EVENT) == 0
     for event in ("training_started", "training_updated", "training_stopped"):
         assert _observer_count(study.training_state_service, event) == 0
     assert not application_service_initialized(study)
-
-
-def test_close_releases_runtime_cache_for_a_fresh_service() -> None:
-    study = Study()
-    service = get_application_service(study)
-
-    service.close()
-
-    assert application_service_initialized(study) is False
+    assert study._application_service is None
     replacement = get_application_service(study)
-    assert replacement is not service
-    assert replacement.study is study
+    assert get_application_service(study) is replacement
+    assert _observer_count(saliency_events, _SALIENCY_TERMINAL_EVENT) == 1
     replacement.close()
 
 

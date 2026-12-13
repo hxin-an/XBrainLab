@@ -7,6 +7,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import partial
 from typing import Any, NoReturn, cast
 
 from XBrainLab.backend.splitting.audit import (
@@ -37,6 +38,7 @@ from .errors import ApplicationError, PreconditionError, map_exception
 from .pipeline_transaction import (
     DatasetPublicationSnapshot,
     PipelineStateTransaction,
+    restore_after_failure,
 )
 from .results import ErrorType, HandlerResult
 from .state import DatasetSplitLifecycle, DatasetStateSnapshot
@@ -402,43 +404,20 @@ class DatasetGenerationCommandService:
                 expected=candidate.training_boundary,
             )
         except Exception as exc:
-            rollback_errors: list[str] = []
-            stale_boundary = is_stale_pipeline_boundary_error(exc)
-            if not stale_boundary:
-                try:
-                    self._pipeline_transaction.restore_training_startup_snapshot(
-                        candidate.previous_trainer_startup_snapshot,
-                    )
-                except Exception as rollback_exc:
-                    logger.error(
-                        "Failed to restore training state after split commit failure.",
-                        exc_info=True,
-                    )
-                    rollback_errors.append(str(map_exception(rollback_exc).message))
-                try:
-                    self._pipeline_transaction.restore_dataset_publication(
-                        candidate.previous_publication
-                    )
-                except Exception as rollback_exc:
-                    logger.error(
-                        "Failed to restore dataset state after split commit failure.",
-                        exc_info=True,
-                    )
-                    rollback_errors.append(str(map_exception(rollback_exc).message))
             self._prepared_candidate = None
-            if rollback_errors:
-                mapped = map_exception(exc)
-                raise ApplicationError(
-                    message=mapped.message,
-                    error_type=mapped.error_type,
-                    recoverable=mapped.recoverable,
-                    diagnostics={
-                        **mapped.diagnostics,
-                        "state_preserved": False,
-                        "rollback_failed": True,
-                        "rollback_errors": rollback_errors,
-                    },
-                ) from exc
+            if not is_stale_pipeline_boundary_error(exc):
+                transaction = self._pipeline_transaction
+                restore_after_failure(
+                    exc,
+                    partial(
+                        transaction.restore_training_startup_snapshot,
+                        candidate.previous_trainer_startup_snapshot,
+                    ),
+                    partial(
+                        transaction.restore_dataset_publication,
+                        candidate.previous_publication,
+                    ),
+                )
             self._raise_preserved_generation_error(
                 exc,
                 replacement_mode=_DatasetReplacementMode.REPLACE_EXISTING,

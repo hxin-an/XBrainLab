@@ -25,22 +25,6 @@ REMOTE_RUNTIME_TOKENS = {
     "GEMINI_API_KEY",
     "XBRAINLAB_SHOW_LEGACY_REMOTE_LLM",
 }
-STUDY_STATE = {
-    "loaded_data_list",
-    "preprocessed_data_list",
-    "epoch_data",
-    "datasets",
-    "dataset_generator",
-    "model_holder",
-    "training_option",
-    "trainer",
-    "data_manager",
-    "training_manager",
-    "dataset_state_service",
-    "preprocess_state_service",
-    "training_state_service",
-    "visualization_state_service",
-}
 LIVE_PAYLOAD_FIELDS = {"local_payload", "local_result_payload", "include_objects"}
 
 
@@ -194,7 +178,7 @@ def _access_violation(module: str, node: ast.AST) -> str | None:
             "XBrainLab.scripting",
         )
         and receiver.lstrip("_") == "study"
-        and field in STUDY_STATE
+        and field  # Clients pass the Study handle without dereferencing it.
         and (
             module != "XBrainLab.ui.application_capabilities"
             or field != "training_state_service"

@@ -57,6 +57,13 @@ from tests.architecture_compliance import _check_file, check_architecture
             "from ...backend.load_data import label_resource_reader as reader",
             "label materialization",
         ),
+        ("ui/panels/new.py", "self.study.train()", "access train"),
+        (
+            "session.py",
+            "self.study.set_loaded_data_list([])",
+            "access set_loaded_data_list",
+        ),
+        ("llm/new.py", 'getattr(study, "stop_training")()', "access stop_training"),
         ("ui/panels/new.py", "data = reply.get('local_payload')", "detached data"),
         (
             "ui/panels/new.py",

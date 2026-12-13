@@ -6,9 +6,10 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from XBrainLab.backend.training.state import TrainingPipelineMutationBoundary
+from XBrainLab.backend.utils.logger import logger
 
 from .errors import ApplicationError, map_exception
 from .training_runtime import (
@@ -16,6 +17,39 @@ from .training_runtime import (
     TrainingPipelineMutationPort,
     is_stale_pipeline_boundary_error,
 )
+
+if TYPE_CHECKING:
+    from XBrainLab.backend.study import Study
+
+
+def restore_after_failure(cause: BaseException, *restores: Callable[[], None]) -> None:
+    """Try every owner in order. Never hide cancellation or the primary error."""
+    if not isinstance(cause, Exception):
+        for restore in restores:
+            with suppress(BaseException):
+                restore()
+        return
+
+    errors = []
+    for restore in restores:
+        try:
+            restore()
+        except Exception as exc:
+            logger.error("Failed to restore pipeline state.", exc_info=True)
+            errors.append(map_exception(exc).message)
+    if errors:
+        mapped = map_exception(cause)
+        raise ApplicationError(
+            message=mapped.message,
+            error_type=mapped.error_type,
+            recoverable=mapped.recoverable,
+            diagnostics={
+                **mapped.diagnostics,
+                "state_preserved": False,
+                "rollback_failed": True,
+                "rollback_errors": errors,
+            },
+        ) from cause
 
 
 @dataclass(frozen=True)
@@ -79,7 +113,7 @@ class PipelineStateTransaction:
 
     def __init__(
         self,
-        study: Any,
+        study: Study,
         *,
         training_runtime: TrainingPipelineMutationPort | None = None,
     ) -> None:
@@ -88,19 +122,17 @@ class PipelineStateTransaction:
 
     def capture(self) -> PipelineStateSnapshot:
         data_manager = self._study.data_manager
-        backup = getattr(data_manager, "backup_loaded_data_list", None)
-        epoch_data = getattr(data_manager, "epoch_data", None)
+        backup = data_manager.backup_loaded_data_list
+        epoch_data = data_manager.epoch_data
 
         return PipelineStateSnapshot(
-            loaded_data=tuple(getattr(data_manager, "loaded_data_list", []) or []),
+            loaded_data=tuple(data_manager.loaded_data_list),
             backup_loaded_data=None if backup is None else tuple(backup),
-            preprocessed_data=tuple(
-                getattr(data_manager, "preprocessed_data_list", []) or []
-            ),
+            preprocessed_data=tuple(data_manager.preprocessed_data_list),
             epoch_data=epoch_data,
-            datasets=tuple(getattr(data_manager, "datasets", []) or []),
-            dataset_generator=getattr(data_manager, "dataset_generator", None),
-            dataset_locked=bool(getattr(data_manager, "dataset_locked", False)),
+            datasets=tuple(data_manager.datasets),
+            dataset_generator=data_manager.dataset_generator,
+            dataset_locked=data_manager.dataset_locked,
         )
 
     def restore(self, snapshot: PipelineStateSnapshot) -> None:
@@ -124,7 +156,7 @@ class PipelineStateTransaction:
     ) -> None:
         """Publish the prepared split for its original epoch data."""
         data_manager = self._study.data_manager
-        if getattr(data_manager, "epoch_data", None) is not snapshot.epoch_data:
+        if data_manager.epoch_data is not snapshot.epoch_data:
             raise RuntimeError(
                 "Epoch data changed before the prepared dataset split was published."
             )
@@ -135,12 +167,12 @@ class PipelineStateTransaction:
     def capture_dataset_publication(self) -> DatasetPublicationSnapshot:
         """Capture dataset identities without copying epochs, masks, or history."""
         data_manager = self._study.data_manager
-        epoch_data = getattr(data_manager, "epoch_data", None)
+        epoch_data = data_manager.epoch_data
 
         return DatasetPublicationSnapshot(
-            datasets=tuple(getattr(data_manager, "datasets", []) or []),
-            dataset_generator=getattr(data_manager, "dataset_generator", None),
-            dataset_locked=bool(getattr(data_manager, "dataset_locked", False)),
+            datasets=tuple(data_manager.datasets),
+            dataset_generator=data_manager.dataset_generator,
+            dataset_locked=data_manager.dataset_locked,
             epoch_data=epoch_data,
         )
 
@@ -150,7 +182,7 @@ class PipelineStateTransaction:
     ) -> None:
         """Restore one failed dataset publish while leaving epochs untouched."""
         data_manager = self._study.data_manager
-        if getattr(data_manager, "epoch_data", None) is not snapshot.epoch_data:
+        if data_manager.epoch_data is not snapshot.epoch_data:
             raise RuntimeError(
                 "Epoch data changed before dataset publication could be restored."
             )
@@ -217,29 +249,5 @@ class PipelineStateTransaction:
             if restore_session is not None:
                 restores.append(restore_session)
             restores.append(partial(self.restore, pipeline_snapshot))
-            if not isinstance(exc, Exception):
-                for restore in restores:
-                    with suppress(BaseException):
-                        restore()
-                raise
-
-            errors = []
-            for restore in restores:
-                try:
-                    restore()
-                except Exception as rollback_exc:
-                    errors.append(map_exception(rollback_exc).message)
-            if errors:
-                mapped = map_exception(exc)
-                raise ApplicationError(
-                    message=mapped.message,
-                    error_type=mapped.error_type,
-                    recoverable=mapped.recoverable,
-                    diagnostics={
-                        **mapped.diagnostics,
-                        "state_preserved": False,
-                        "rollback_failed": True,
-                        "rollback_errors": errors,
-                    },
-                ) from exc
+            restore_after_failure(exc, *restores)
             raise

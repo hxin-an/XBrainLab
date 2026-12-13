@@ -12,8 +12,7 @@ from .commands import (
     ResetPreprocessCommand,
     ResetSessionCommand,
 )
-from .errors import ApplicationError, map_exception
-from .pipeline_transaction import PipelineStateTransaction
+from .pipeline_transaction import PipelineStateTransaction, restore_after_failure
 from .results import HandlerResult
 from .state import ApplicationStateSnapshot
 
@@ -48,21 +47,9 @@ class LifecycleCommandService:
                 training_boundary,
             )
         except Exception as exc:
-            try:
-                self._pipeline_transaction.restore(snapshot)
-            except Exception as rollback_exc:
-                mapped = map_exception(exc)
-                raise ApplicationError(
-                    message=mapped.message,
-                    error_type=mapped.error_type,
-                    recoverable=mapped.recoverable,
-                    diagnostics={
-                        **mapped.diagnostics,
-                        "state_preserved": False,
-                        "rollback_failed": True,
-                        "rollback_errors": [map_exception(rollback_exc).message],
-                    },
-                ) from exc
+            restore_after_failure(
+                exc, lambda: self._pipeline_transaction.restore(snapshot)
+            )
             raise
         return (
             "Preprocessing reset to loaded raw data.",
@@ -74,18 +61,19 @@ class LifecycleCommandService:
             },
         )
 
-    def handle_reset_session(self, command: Command) -> HandlerResult:
-        if not isinstance(command, ResetSessionCommand):
-            raise TypeError("Invalid command for reset_session")
+    def _clear_session(self) -> None:
         self.dataset.clean_dataset()
         self._clear_training_configuration()
         self._clear_interpretation()
+
+    def handle_reset_session(self, command: Command) -> HandlerResult:
+        if not isinstance(command, ResetSessionCommand):
+            raise TypeError("Invalid command for reset_session")
+        self._clear_session()
         return "Session reset."
 
     def handle_new_session(self, command: Command) -> HandlerResult:
         if not isinstance(command, NewSessionCommand):
             raise TypeError("Invalid command for new_session")
-        self.dataset.clean_dataset()
-        self._clear_training_configuration()
-        self._clear_interpretation()
+        self._clear_session()
         return "New session started.", {"single_session_backend": True}

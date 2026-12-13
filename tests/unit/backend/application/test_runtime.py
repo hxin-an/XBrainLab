@@ -23,7 +23,11 @@ def test_get_application_service_caches_service_on_study():
     assert first is second
     assert first.study is study
     assert study._application_service is first
-    assert application_service_initialized(study) is True
+    first.close()
+    assert not application_service_initialized(study)
+    replacement = get_application_service(study)
+    assert replacement is not first and replacement.study is study
+    replacement.close()
 
 
 def test_get_initialized_application_service_never_constructs_runtime():
@@ -35,6 +39,8 @@ def test_get_initialized_application_service_never_constructs_runtime():
     service = get_application_service(study)
 
     assert get_initialized_application_service(study) is service
+    service.close()
+    assert get_initialized_application_service(study) is None
 
 
 def test_direct_construction_is_initialization_only_and_not_cached():
@@ -103,31 +109,6 @@ def test_get_application_service_is_atomic_per_study(monkeypatch):
         services = [future.result(timeout=2.0) for future in futures]
 
     assert services[0] is services[1]
-
-
-def test_failed_runtime_initialization_is_not_cached_and_can_retry(monkeypatch):
-    study = Study()
-    original_initialize = ApplicationService._initialize_components
-    attempts = 0
-
-    def fail_once(self, current_study, command_lock):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise RuntimeError("initialization failed")
-        original_initialize(self, current_study, command_lock)
-
-    monkeypatch.setattr(ApplicationService, "_initialize_components", fail_once)
-
-    with pytest.raises(RuntimeError, match="initialization failed"):
-        get_application_service(study)
-
-    assert study._application_service is None
-    assert application_service_initialized(study) is False
-    service = get_application_service(study)
-    assert service.study is study
-    assert get_application_service(study) is service
-    assert application_service_initialized(study) is True
 
 
 def test_close_and_concurrent_lookup_publish_one_open_replacement(monkeypatch) -> None:
