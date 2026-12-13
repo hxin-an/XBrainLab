@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from PyQt6.QtCore import QPoint, Qt, QTimer
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QFrame, QLabel, QPushButton
+from PyQt6.QtWidgets import QApplication, QFrame, QLabel, QPushButton, QWidget
 
 from XBrainLab.ui.components.modal_presentation import (
     AlertSeverity,
@@ -391,114 +391,65 @@ def test_destructive_confirmation_click_accepts(qtbot):
     assert dialog.result() == dialog.DialogCode.Accepted
 
 
-def test_public_destructive_confirmation_returns_true_after_real_click(
-    qtbot,
-    allow_real_modals,
+@pytest.mark.parametrize("approve", [False, True])
+def test_public_confirmation_releases_dialog_and_returns_decision(
+    qtbot, allow_real_modals, approve
 ):
-    del allow_real_modals
+    parent = QWidget()
+    qtbot.addWidget(parent)
 
-    def _confirm_active_dialog() -> None:
+    def decide():
         dialog = QApplication.activeModalWidget()
         assert isinstance(dialog, ModalAlertDialog)
-        button = dialog.findChild(QPushButton, "ModalDestructiveConfirmButton")
-        assert button is not None
-        button.click()
+        assert dialog.confirm_button.text() == "Delete"
+        assert dialog.confirm_button.objectName() == "ModalDestructiveConfirmButton"
+        (dialog.confirm_button if approve else dialog.cancel_button).click()
 
-    QTimer.singleShot(0, _confirm_active_dialog)
-
-    assert ask_confirmation(
-        None,
-        severity=AlertSeverity.WARNING,
-        title="Delete",
-        message="Delete this item?",
-        confirm_text="Delete",
-        destructive=True,
-    )
-
-
-def test_public_functions_preserve_exec_result_mapping(monkeypatch):
-    constructed: list[dict[str, object]] = []
-
-    class _FakeDialog:
-        DialogCode = ModalAlertDialog.DialogCode
-
-        def __init__(self, **kwargs):
-            constructed.append(kwargs)
-
-        def exec(self):
-            return self.DialogCode.Accepted
-
-    monkeypatch.setattr(
-        "XBrainLab.ui.components.modal_presentation.ModalAlertDialog",
-        _FakeDialog,
-    )
-
-    show_alert(
-        None,
-        severity=AlertSeverity.INFORMATION,
-        title="Success",
-        message="Saved.",
-    )
-    assert ask_confirmation(
-        None,
-        severity=AlertSeverity.WARNING,
-        title="Delete",
-        message="Delete this item?",
-        confirm_text="Delete",
-        destructive=True,
-    )
-    assert constructed[0].get("confirm_text") is None
-    assert constructed[1]["confirm_text"] == "Delete"
-    assert constructed[1]["destructive"] is True
-
-
-def test_severity_facades_delegate_to_shared_modal(monkeypatch):
-    calls: list[dict[str, object]] = []
-
-    def _show_alert(parent, *, severity, title, message):
-        calls.append(
-            {
-                "parent": parent,
-                "severity": severity,
-                "title": title,
-                "message": message,
-            }
+    QTimer.singleShot(0, decide)
+    assert (
+        ask_confirmation(
+            parent,
+            severity=AlertSeverity.WARNING,
+            title="Delete",
+            message="Delete this item?",
+            confirm_text="Delete",
+            destructive=True,
         )
-
-    monkeypatch.setattr(
-        "XBrainLab.ui.components.modal_presentation.show_alert",
-        _show_alert,
+        is approve
     )
-
-    show_warning(None, "Review", "Review the selected values.")
-    show_error(None, "Failed", "The operation failed.")
-
-    assert [call["severity"] for call in calls] == [
-        AlertSeverity.WARNING,
-        AlertSeverity.CRITICAL,
-    ]
+    qtbot.waitUntil(lambda: not parent.findChildren(ModalAlertDialog), timeout=500)
 
 
-def test_public_confirmation_maps_rejected_result_to_false(monkeypatch):
-    class _RejectedDialog:
-        DialogCode = ModalAlertDialog.DialogCode
+@pytest.mark.parametrize(
+    ("severity", "label"),
+    [
+        (AlertSeverity.INFORMATION, "Information"),
+        (AlertSeverity.WARNING, "Warning"),
+        (AlertSeverity.CRITICAL, "Error"),
+    ],
+)
+def test_public_alert_releases_dialog_and_preserves_severity(
+    qtbot, allow_real_modals, severity, label
+):
+    parent = QWidget()
+    qtbot.addWidget(parent)
 
-        def __init__(self, **_kwargs):
-            pass
+    def acknowledge():
+        dialog = QApplication.activeModalWidget()
+        assert isinstance(dialog, ModalAlertDialog)
+        assert dialog.severity_label.text() == label
+        assert dialog.windowTitle() == "Review"
+        assert dialog.message_label.text() == "Selected values."
+        assert dialog.confirm_button is None
+        dialog.acknowledge_button.click()
 
-        def exec(self):
-            return self.DialogCode.Rejected
-
-    monkeypatch.setattr(
-        "XBrainLab.ui.components.modal_presentation.ModalAlertDialog",
-        _RejectedDialog,
-    )
-
-    assert not ask_confirmation(
-        None,
-        severity=AlertSeverity.WARNING,
-        title="Delete",
-        message="Delete this item?",
-        confirm_text="Delete",
-        destructive=True,
-    )
+    QTimer.singleShot(0, acknowledge)
+    if severity == AlertSeverity.INFORMATION:
+        show_alert(
+            parent, severity=severity, title="Review", message="Selected values."
+        )
+    elif severity == AlertSeverity.WARNING:
+        show_warning(parent, "Review", "Selected values.")
+    else:
+        show_error(parent, "Review", "Selected values.")
+    qtbot.waitUntil(lambda: not parent.findChildren(ModalAlertDialog), timeout=500)

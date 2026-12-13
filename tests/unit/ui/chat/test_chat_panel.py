@@ -81,6 +81,35 @@ def chat_controller(chat_panel):
     return controller
 
 
+def _show_panel(qtbot, panel, width, height):
+    panel.resize(width, height)
+    panel.show()
+    qtbot.wait(20)
+
+
+def _wait_for_rows(qtbot, panel, expected):
+    view = panel.transcript_view
+    qtbot.waitUntil(
+        lambda: [bubble.property("chatMessageId") for bubble in view.message_bubbles()]
+        == [row.message_id for row in expected],
+        timeout=3000,
+    )
+    assert [bubble.get_text() for bubble in view.message_bubbles()] == [
+        row.content for row in expected
+    ]
+
+
+def _seed_history(panel, qtbot, count):
+    controller = ChatController()
+    for index in range(count):
+        controller.add_user_message(f"Snapshot message {index}")
+    panel.connect_controller(controller)
+    qtbot.waitUntil(
+        lambda: len(panel.transcript_view.message_bubbles()) == count, timeout=3000
+    )
+    return controller
+
+
 def _advance_to_history_reflow(view):
     for _ in range(20):
         if view._history_rebuild_phase == "reflow":
@@ -179,9 +208,7 @@ class TestChatPanelInit:
         chat_panel,
         qtbot,
     ) -> None:
-        chat_panel.resize(420, 760)
-        chat_panel.show()
-        qtbot.wait(20)
+        _show_panel(qtbot, chat_panel, 420, 760)
         initial_control_geometry = chat_panel.control_panel.geometry()
 
         chat_panel.set_turn_activity(
@@ -273,9 +300,7 @@ class TestChatPanelInit:
         qtbot,
         width,
     ) -> None:
-        chat_panel.resize(width, 900)
-        chat_panel.show()
-        qtbot.wait(20)
+        _show_panel(qtbot, chat_panel, width, 900)
         layout = chat_panel.suggestion_prompt_layout
         buttons = chat_panel.suggestion_prompt_buttons
         before = [button.geometry().getRect() for button in buttons]
@@ -303,9 +328,7 @@ class TestChatPanelInit:
         stage,
     ) -> None:
         chat_panel.set_product_status(stage, "Ready", tooltip="Current study status")
-        chat_panel.resize(420, 680)
-        chat_panel.show()
-        qtbot.wait(20)
+        _show_panel(qtbot, chat_panel, 420, 680)
 
         assert "Current study status" in chat_panel.empty_state_widget.toolTip()
         assert all(
@@ -393,9 +416,7 @@ class TestChatPanelInit:
         chat_panel.confirmation_decision_requested.connect(decisions.append)
 
         chat_panel.show_confirmation_request(request)
-        chat_panel.resize(420, 680)
-        chat_panel.show()
-        qtbot.wait(20)
+        _show_panel(qtbot, chat_panel, 420, 680)
 
         card = chat_panel.confirmation_card_widget
         assert card.isVisibleTo(chat_panel)
@@ -429,9 +450,7 @@ class TestChatPanelInit:
         )
 
         chat_panel.show_confirmation_request(request)
-        chat_panel.resize(420, 680)
-        chat_panel.show()
-        qtbot.wait(20)
+        _show_panel(qtbot, chat_panel, 420, 680)
 
         card = chat_panel.confirmation_card_widget
         assert card.title_label.text() == "Compute saliency"
@@ -744,14 +763,7 @@ class TestChatPanelInit:
         )
         qtbot.wait(10)
 
-        bubbles = [
-            chat_panel.transcript_view.content_layout.itemAt(index).widget()
-            for index in range(chat_panel.transcript_view.content_layout.count())
-            if isinstance(
-                chat_panel.transcript_view.content_layout.itemAt(index).widget(),
-                MessageBubble,
-            )
-        ]
+        bubbles = chat_panel.transcript_view.message_bubbles()
 
         assert bubbles[-1].get_text() == (
             "Request cancelled. You can revise it or ask something else."
@@ -1167,14 +1179,7 @@ class TestChatPanelInit:
         chat_panel.connect_controller(controller)
         qtbot.waitUntil(lambda: len(chat_panel.transcript_view.message_bubbles()) == 2)
 
-        bubbles = [
-            chat_panel.transcript_view.content_layout.itemAt(index).widget()
-            for index in range(chat_panel.transcript_view.content_layout.count())
-            if isinstance(
-                chat_panel.transcript_view.content_layout.itemAt(index).widget(),
-                MessageBubble,
-            )
-        ]
+        bubbles = chat_panel.transcript_view.message_bubbles()
         assert [bubble.get_text() for bubble in bubbles] == [
             "Review the imported EEG files.",
             "I am checking the current workflow.",
@@ -1187,14 +1192,7 @@ class TestChatPanelInit:
 
         controller.add_agent_message("The workflow check is complete.")
         qtbot.wait(10)
-        bubbles = [
-            chat_panel.transcript_view.content_layout.itemAt(index).widget()
-            for index in range(chat_panel.transcript_view.content_layout.count())
-            if isinstance(
-                chat_panel.transcript_view.content_layout.itemAt(index).widget(),
-                MessageBubble,
-            )
-        ]
+        bubbles = chat_panel.transcript_view.message_bubbles()
         assert [bubble.get_text() for bubble in bubbles].count(
             "The workflow check is complete."
         ) == 1
@@ -1316,6 +1314,30 @@ class TestChatPanelInit:
         ]
         assert bubbles[0] is retained_bubble
 
+    def test_restore_reorders_rows_and_rebuilds_changed_sender(
+        self, chat_panel, chat_controller, qtbot
+    ):
+        first = chat_controller.add_user_message("Old request")
+        second = chat_controller.add_agent_message("Keep this answer")
+        view = chat_panel.transcript_view
+        retained = view.message_bubbles()[1]
+        revised = dict(
+            first.to_history_dict(),
+            role="assistant",
+            presentation_kind="error",
+            content="Corrected error",
+        )
+        assert chat_controller.restore_history([second.to_history_dict(), revised]) == 2
+        qtbot.waitUntil(lambda: not view._history_rebuild_active)
+        kept, changed = view.message_bubbles()
+        assert kept is retained
+        assert not changed.is_user
+        assert changed.presentation_kind is ChatMessagePresentationKind.ERROR
+        assert changed.get_text() == "Corrected error"
+        assert view.content_layout.indexOf(changed) < view.content_layout.indexOf(
+            chat_panel.runtime_state_widget
+        )
+
     def test_deleting_panel_during_history_rebuild_releases_pending_qt_work(
         self,
         qapp,
@@ -1379,14 +1401,7 @@ class TestChatPanelInit:
         qtbot,
         monkeypatch,
     ) -> None:
-        controller = ChatController()
-        for index in range(48):
-            controller.add_user_message(f"Snapshot message {index}")
-        chat_panel.connect_controller(controller)
-        qtbot.waitUntil(
-            lambda: len(chat_panel.transcript_view.message_bubbles()) == 48,
-            timeout=3_000,
-        )
+        controller = _seed_history(chat_panel, qtbot, 48)
 
         retained = controller.get_typed_history()[12:]
         replacement = ChatHistoryReplacement(
@@ -1400,73 +1415,38 @@ class TestChatPanelInit:
         )
 
         controller.history_replaced.emit(replacement)
-        qtbot.waitUntil(
-            lambda: [
-                bubble.property("chatMessageId")
-                for bubble in chat_panel.transcript_view.message_bubbles()
-            ]
-            == [record.message_id for record in retained],
-            timeout=3_000,
-        )
+        _wait_for_rows(qtbot, chat_panel, retained)
 
+    @pytest.mark.parametrize("during_reflow", [False, True])
     def test_history_replacement_queues_live_adds_in_signal_order(
-        self,
-        chat_panel,
-        qtbot,
-    ) -> None:
+        self, chat_panel, qtbot, during_reflow
+    ):
         controller = ChatController()
         for index in range(48):
             controller.add_user_message(f"Snapshot message {index}")
+        if during_reflow:
+            controller.add_agent_message("Working on the current step.")
         chat_panel.connect_controller(controller)
-        qtbot.waitUntil(
-            lambda: len(chat_panel.transcript_view.message_bubbles()) == 48,
-            timeout=3_000,
-        )
+        _wait_for_rows(qtbot, chat_panel, controller.get_typed_history())
 
         retained = controller.get_typed_history()[8:]
         controller.history_replaced.emit(
             ChatHistoryReplacement(
-                kind=ChatHistoryReplacementKind.PRUNE,
-                records=retained,
+                kind=ChatHistoryReplacementKind.PRUNE, records=retained
             )
         )
-        appended = controller.add_agent_message("Live tail after replacement.")
-        next_record = controller.add_agent_message("Next live tail after replacement.")
-
-        expected_ids = [record.message_id for record in retained] + [
-            appended.message_id,
-            next_record.message_id,
-        ]
-        qtbot.waitUntil(
-            lambda: [
-                bubble.property("chatMessageId")
-                for bubble in chat_panel.transcript_view.message_bubbles()
-            ]
-            == expected_ids,
-            timeout=3_000,
-        )
-        assert (
-            chat_panel.transcript_view.message_bubbles()[-2].get_text()
-            == appended.content
-        )
-        assert (
-            chat_panel.transcript_view.message_bubbles()[-1].get_text()
-            == next_record.content
-        )
+        if during_reflow:
+            _advance_to_history_reflow(chat_panel.transcript_view)
+        first = controller.add_agent_message("Current step completed.")
+        second = controller.add_agent_message("Ready for the next step.")
+        _wait_for_rows(qtbot, chat_panel, (*retained, first, second))
 
     def test_history_replacement_is_incremental_during_prune_teardown(
         self,
         chat_panel,
         qtbot,
     ) -> None:
-        controller = ChatController()
-        for index in range(96):
-            controller.add_user_message(f"Existing message {index}")
-        chat_panel.connect_controller(controller)
-        qtbot.waitUntil(
-            lambda: len(chat_panel.transcript_view.message_bubbles()) == 96,
-            timeout=3_000,
-        )
+        controller = _seed_history(chat_panel, qtbot, 96)
 
         retained = controller.get_typed_history()[-24:]
         controller.history_replaced.emit(
@@ -1481,14 +1461,7 @@ class TestChatPanelInit:
         assert chat_panel.transcript_view._history_rebuild_active is True
         assert len(chat_panel.transcript_view.message_bubbles()) > len(retained)
 
-        qtbot.waitUntil(
-            lambda: [
-                bubble.property("chatMessageId")
-                for bubble in chat_panel.transcript_view.message_bubbles()
-            ]
-            == [record.message_id for record in retained],
-            timeout=3_000,
-        )
+        _wait_for_rows(qtbot, chat_panel, retained)
 
     def test_connected_panel_clear_and_restore_use_typed_replacements(
         self,
@@ -1665,49 +1638,6 @@ class TestChatPanelInit:
             (record.message_id, record.content)
             for record in chat_controller.get_typed_history()
         ]
-
-    def test_connected_replacement_applies_adds_during_reflow_fifo(
-        self,
-        chat_panel,
-        qtbot,
-    ) -> None:
-        controller = ChatController()
-        for index in range(48):
-            controller.add_user_message(f"Snapshot message {index}")
-        active = controller.add_agent_message("Working on the current step.")
-        chat_panel.connect_controller(controller)
-        qtbot.waitUntil(
-            lambda: len(chat_panel.transcript_view.message_bubbles()) == 49,
-            timeout=3_000,
-        )
-
-        retained = controller.get_typed_history()[8:]
-        controller.history_replaced.emit(
-            ChatHistoryReplacement(
-                kind=ChatHistoryReplacementKind.PRUNE,
-                records=retained,
-            )
-        )
-        _advance_to_history_reflow(chat_panel.transcript_view)
-        completed = controller.add_agent_message("Current step completed.")
-        appended = controller.add_agent_message("Ready for the next step.")
-
-        expected_ids = [record.message_id for record in retained] + [
-            completed.message_id,
-            appended.message_id,
-        ]
-        qtbot.waitUntil(
-            lambda: [
-                bubble.property("chatMessageId")
-                for bubble in chat_panel.transcript_view.message_bubbles()
-            ]
-            == expected_ids,
-            timeout=3_000,
-        )
-        bubbles = chat_panel.transcript_view.message_bubbles()
-        assert bubbles[-3].get_text() == active.content
-        assert bubbles[-2].get_text() == completed.content
-        assert bubbles[-1].get_text() == appended.content
 
     @pytest.mark.parametrize(
         ("kind", "expected_kind", "expected_label"),
@@ -1924,9 +1854,7 @@ class TestChatPanelInit:
         chat_panel,
         qtbot,
     ) -> None:
-        chat_panel.resize(360, 680)
-        chat_panel.show()
-        qtbot.wait(20)
+        _show_panel(qtbot, chat_panel, 360, 680)
 
         assert chat_panel.send_btn.text() == "Send"
         assert chat_panel.send_btn.accessibleName() == "Send request"
@@ -1954,9 +1882,7 @@ class TestChatPanelInit:
         qtbot,
         width,
     ) -> None:
-        chat_panel.resize(width, 680)
-        chat_panel.show()
-        qtbot.wait(20)
+        _show_panel(qtbot, chat_panel, width, 680)
 
         assert chat_panel.input_layout.direction() == QBoxLayout.Direction.LeftToRight
         assert 52 <= chat_panel.input_field.height() <= 58
@@ -1977,9 +1903,7 @@ class TestChatPanelInit:
         chat_panel,
         qtbot,
     ) -> None:
-        chat_panel.resize(420, 680)
-        chat_panel.show()
-        qtbot.wait(20)
+        _show_panel(qtbot, chat_panel, 420, 680)
 
         for button in chat_panel.suggestion_prompt_buttons:
             title_rect = QRect(
@@ -2122,15 +2046,7 @@ class TestChatPanelInit:
         self,
         chat_panel,
     ) -> None:
-        chat_panel.set_turn_activity(
-            ChatTurnPresentation(
-                phase=ChatTurnPresentationPhase.STOPPING,
-                primary_status="Stopping request",
-                step="Waiting for the local assistant to stop",
-                cancelability=ChatTurnCancelability.STOPPING,
-                cancelability_text="No new action will start.",
-            )
-        )
+        chat_panel.set_turn_activity(ChatTurnPresentation.stopping())
 
         assert chat_panel.turn_activity_widget.isHidden() is False
         assert chat_panel.send_btn.text() == "Stopping"
@@ -2143,15 +2059,7 @@ class TestChatPanelInit:
         chat_panel,
     ) -> None:
         chat_panel.set_turn_activity(
-            ChatTurnPresentation(
-                phase=ChatTurnPresentationPhase.APPLICATION_COMMAND,
-                primary_status="XBrainLab action in progress",
-                step="Prepare EEG data",
-                cancelability=ChatTurnCancelability.NOT_CANCELLABLE,
-                cancelability_text=(
-                    "This action has already started and cannot be stopped safely."
-                ),
-            )
+            ChatTurnPresentation.application_command("Prepare EEG data")
         )
 
         assert chat_panel.turn_activity_widget.isHidden() is False
@@ -2574,24 +2482,18 @@ def _populate_conversation(chat_controller, process_events=None):
 
 
 class TestChatPanelCallbacks:
-    def test_typed_user_record_renders_once(self, chat_controller, chat_panel):
-        record = chat_controller.add_user_message("hi there")
-        bubbles = chat_panel.transcript_view.message_bubbles()
-        assert len(bubbles) == 1
-        assert bubbles[0].property("chatMessageId") == record.message_id
-        assert bubbles[0].get_text() == record.content
-        assert bubbles[0].is_user is True
-        assert bubbles[0].presentation_kind is record.presentation_kind
-        assert chat_panel.empty_state_widget.isHidden()
-
-    def test_typed_assistant_record_renders_once(self, chat_controller, chat_panel):
-        record = chat_controller.add_agent_message("response")
-        bubbles = chat_panel.transcript_view.message_bubbles()
-        assert len(bubbles) == 1
-        assert bubbles[0].property("chatMessageId") == record.message_id
-        assert bubbles[0].get_text() == record.content
-        assert bubbles[0].is_user is False
-        assert bubbles[0].presentation_kind is record.presentation_kind
+    @pytest.mark.parametrize("is_user", [False, True])
+    def test_typed_record_renders_once(self, chat_controller, chat_panel, is_user):
+        record = (
+            chat_controller.add_user_message("hi there")
+            if is_user
+            else chat_controller.add_agent_message("response")
+        )
+        [bubble] = chat_panel.transcript_view.message_bubbles()
+        assert bubble.property("chatMessageId") == record.message_id
+        assert bubble.get_text() == record.content
+        assert bubble.is_user is is_user
+        assert bubble.presentation_kind is record.presentation_kind
         assert chat_panel.empty_state_widget.isHidden()
 
     def test_resize_keeps_latest_bubble_above_composer(
@@ -2683,9 +2585,7 @@ class TestChatPanelCallbacks:
         record = controller.add_agent_message(
             "Result:\n\n```python\nvalue = '" + ("x" * 180) + "'",
         )
-        chat_panel.resize(320, 650)
-        chat_panel.show()
-        qtbot.wait(20)
+        _show_panel(qtbot, chat_panel, 320, 650)
         bubble = latest_visible_bubble(chat_panel.transcript_view)
         assert bubble is not None
         code = bubble.code_blocks[0]
@@ -3081,14 +2981,7 @@ class TestChatPanelCallbacks:
         )
         qtbot.wait(20)
 
-        bubbles = [
-            chat_panel.transcript_view.content_layout.itemAt(index).widget()
-            for index in range(chat_panel.transcript_view.content_layout.count())
-            if isinstance(
-                chat_panel.transcript_view.content_layout.itemAt(index).widget(),
-                MessageBubble,
-            )
-        ]
+        bubbles = chat_panel.transcript_view.message_bubbles()
         assert len(bubbles) == 2
         first_bottom = bubbles[0].geometry().bottom()
         second_top = bubbles[1].geometry().top()

@@ -120,50 +120,30 @@ class ChatMessageRecord:
             role = ChatMessageRole(role_value)
         except ValueError:
             return None
-        default_kind = (
-            ChatMessagePresentationKind.USER
-            if role is ChatMessageRole.USER
-            else ChatMessagePresentationKind.ASSISTANT
-        )
         if raw_schema is None:
-            try:
-                return cls(
-                    role=role,
-                    content=content,
-                    presentation_kind=default_kind,
-                    message_id=uuid4().hex,
-                )
-            except (TypeError, ValueError):
+            message_id_value = uuid4().hex
+        else:
+            if (
+                isinstance(raw_schema, bool)
+                or not isinstance(raw_schema, int)
+                or raw_schema != CHAT_HISTORY_SCHEMA_VERSION
+            ):
                 return None
-        if (
-            isinstance(raw_schema, bool)
-            or not isinstance(raw_schema, int)
-            or raw_schema != CHAT_HISTORY_SCHEMA_VERSION
-        ):
-            return None
-        kind_value = value.get("presentation_kind", default_kind.value)
+            message_id_value = value.get("message_id")
+            if not isinstance(message_id_value, str):
+                return None
+        kind_value = (
+            role.value
+            if raw_schema is None
+            else value.get("presentation_kind", role.value)
+        )
         if not isinstance(kind_value, str):
-            return None
-        try:
-            presentation_kind = ChatMessagePresentationKind(kind_value)
-        except ValueError:
-            return None
-        if (
-            role is ChatMessageRole.USER
-            and presentation_kind is not ChatMessagePresentationKind.USER
-        ):
-            return None
-
-        message_id_value = value.get("message_id", "")
-        if not isinstance(message_id_value, str):
-            return None
-        if not message_id_value:
             return None
         try:
             return cls(
                 role=role,
                 content=content,
-                presentation_kind=presentation_kind,
+                presentation_kind=ChatMessagePresentationKind(kind_value),
                 message_id=message_id_value,
             )
         except (TypeError, ValueError):
@@ -249,41 +229,8 @@ class ChatController(QObject):
             presentation_kind=presentation_kind,
             message_id=uuid4().hex,
         )
-        reserved = self._reserve_prepared_presentation_capacity()
-        try:
-            self._append_record_transaction(record)
-        except Exception:
-            if reserved and not any(item is record for item in self._messages):
-                self._rollback_prepared_presentation_reservation()
-            raise
+        self._append_record_transaction(record)
         return record
-
-    def _require_history_capacity(self) -> None:
-        if len(self._messages) >= MAX_CHAT_HISTORY_ROWS:
-            raise ValueError(
-                f"Chat history may contain at most {MAX_CHAT_HISTORY_ROWS} rows."
-            )
-
-    def _require_prepared_presentation_capacity(self) -> None:
-        remaining = self._remaining_prepared_presentation_rows
-        if remaining is not None and remaining <= 0:
-            raise ValueError(
-                "An admitted chat turn may contain at most "
-                f"{MAX_CHAT_PRESENTATION_ROWS_PER_TURN} presentation rows."
-            )
-
-    def _reserve_prepared_presentation_capacity(self) -> bool:
-        """Reserve one row before any synchronous transcript signal can re-enter."""
-        self._require_prepared_presentation_capacity()
-        if self._remaining_prepared_presentation_rows is None:
-            return False
-        self._remaining_prepared_presentation_rows -= 1
-        return True
-
-    def _rollback_prepared_presentation_reservation(self) -> None:
-        """Return one reservation when its record never reached live history."""
-        if self._remaining_prepared_presentation_rows is not None:
-            self._remaining_prepared_presentation_rows += 1
 
     def can_accept_turn(self) -> bool:
         """Return whether one full admitted turn can be stored without pruning."""
@@ -324,16 +271,24 @@ class ChatController(QObject):
         )
         return prune_count
 
-    def _require_record_appendable(self, record: ChatMessageRecord) -> None:
-        """Validate an append before canonical history is mutated."""
-        self._require_history_capacity()
-        if any(item.message_id == record.message_id for item in self._messages):
-            raise ValueError("Chat message ids must be unique.")
-
     def _append_record_transaction(self, message: ChatMessageRecord) -> None:
-        """Commit one append before publishing UI signals."""
-        self._require_record_appendable(message)
+        """Validate and commit before synchronous listeners can append again."""
+        remaining = self._remaining_prepared_presentation_rows
+        consumes_row = message.role is ChatMessageRole.ASSISTANT
+        if consumes_row and remaining is not None and remaining <= 0:
+            raise ValueError(
+                "An admitted chat turn may contain at most "
+                f"{MAX_CHAT_PRESENTATION_ROWS_PER_TURN} presentation rows."
+            )
+        if len(self._messages) >= MAX_CHAT_HISTORY_ROWS:
+            raise ValueError(
+                f"Chat history may contain at most {MAX_CHAT_HISTORY_ROWS} rows."
+            )
+        if any(item.message_id == message.message_id for item in self._messages):
+            raise ValueError("Chat message ids must be unique.")
         self._messages.append(message)
+        if consumes_row and remaining is not None:
+            self._remaining_prepared_presentation_rows = remaining - 1
         if self._history_replacement_depth:
             self._deferred_history_notifications.append(message)
         else:

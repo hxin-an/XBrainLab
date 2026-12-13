@@ -63,6 +63,11 @@ from scripts.validation.training_evidence_fixture import (
 )
 from tests.unit.scripts.app_polish_evidence import stable_frame_readiness
 from XBrainLab.backend.model_base.model_catalog import BraindecodeProviderStatus
+from XBrainLab.llm.agent.assistant_activity import (
+    AssistantTurnActivity,
+    AssistantTurnActivityPhase,
+)
+from XBrainLab.ui.chat.presentation import present_assistant_activity
 from XBrainLab.ui.dialogs.training.model_selection_dialog import ModelSelectionDialog
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 
@@ -460,8 +465,14 @@ def test_assistant_standard_runtime_captures_are_semantically_valid(
 def test_assistant_capture_rejects_setup_required_with_stop(qtbot) -> None:
     panel = _assistant_setup_required_narrow()
     qtbot.addWidget(panel)
-    panel.is_processing = True
-    panel.send_btn.setText("Stop")
+    panel.set_turn_activity(
+        present_assistant_activity(
+            AssistantTurnActivity(
+                AssistantTurnActivityPhase.PREPARING, turn_id=1, generation=1
+            )
+        )
+    )
+    assert panel.is_processing and panel.send_btn.text() == "Stop"
 
     with pytest.raises(RuntimeError, match=r"setup-required.*Stop"):
         _assert_capture_geometry("assistant-impossible.png", panel)
@@ -1014,10 +1025,16 @@ def test_app_polish_validator_rejects_machine_pass_without_stable_frames(
     assert "frame readiness" in reason.lower()
 
 
-def test_app_polish_validator_rejects_incomplete_epoch_control_contract(
-    qtbot,
-    tmp_path,
-) -> None:
+@pytest.mark.parametrize(
+    ("invalid", "expected"),
+    [
+        ("missing cancel", "visible-control contract is incomplete"),
+        ("toggle", "baseline toggle"),
+    ],
+)
+def test_app_polish_validator_rejects_incorrect_epoch_controls(
+    qtbot, tmp_path, invalid, expected
+):
     now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
     dialog = _epoching_internal_events_dialog()
     qtbot.addWidget(dialog)
@@ -1027,10 +1044,11 @@ def test_app_polish_validator_rejects_incomplete_epoch_control_contract(
         widget=dialog,
         generated_at=now,
     )
-    payload["surface_contracts"][INTERNAL_EPOCH_SCREENSHOT]["verified_controls"].remove(
-        "Cancel"
-    )
-
+    contract = payload["surface_contracts"][INTERNAL_EPOCH_SCREENSHOT]
+    if invalid == "toggle":
+        contract["baseline_toggle_state"] = "Off"
+    else:
+        contract["verified_controls"].remove("Cancel")
     ok, reason = _validate_test_evidence(
         payload,
         tmp_path,
@@ -1038,38 +1056,8 @@ def test_app_polish_validator_rejects_incomplete_epoch_control_contract(
         now=now,
         expected_surfaces=(INTERNAL_EPOCH_SCREENSHOT,),
     )
-
     assert ok is False
-    assert "visible-control contract is incomplete" in reason
-
-
-def test_app_polish_validator_rejects_wrong_epoch_baseline_toggle_state(
-    qtbot,
-    tmp_path,
-) -> None:
-    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
-    dialog = _epoching_internal_events_dialog()
-    qtbot.addWidget(dialog)
-    payload, identity = _single_surface_payload(
-        tmp_path,
-        filename=INTERNAL_EPOCH_SCREENSHOT,
-        widget=dialog,
-        generated_at=now,
-    )
-    payload["surface_contracts"][INTERNAL_EPOCH_SCREENSHOT]["baseline_toggle_state"] = (
-        "Off"
-    )
-
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-        expected_surfaces=(INTERNAL_EPOCH_SCREENSHOT,),
-    )
-
-    assert ok is False
-    assert "baseline toggle" in reason.lower()
+    assert expected in reason.lower()
 
 
 def test_app_polish_validator_checks_allocations_against_recorded_total(

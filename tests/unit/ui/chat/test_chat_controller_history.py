@@ -230,15 +230,23 @@ def test_prepare_for_turn_prunes_to_live_window_and_preserves_order() -> None:
     )
 
 
-def test_prepared_turn_allows_only_bounded_assistant_rows() -> None:
+def test_prepared_turn_reserves_capacity_before_reentrant_signal():
     controller = ChatController()
     controller.prepare_for_turn()
     controller.add_user_message("One admitted turn.")
-    controller.add_agent_message("First assistant row.")
-    controller.add_agent_message("Second assistant row.")
+    observed = []
 
-    with pytest.raises(ValueError, match="at most"):
-        controller.add_agent_message("Third assistant row.")
+    def append_response(record):
+        observed.append(record.content)
+        if len(observed) == 1:
+            controller.add_agent_message("Second assistant row.")
+        elif len(observed) == 2:
+            with pytest.raises(ValueError, match="at most"):
+                controller.add_agent_message("Third assistant row.")
+
+    controller.message_record_added.connect(append_response)
+    controller.add_agent_message("First assistant row.")
+    assert observed == ["First assistant row.", "Second assistant row."]
 
 
 def test_clear_publishes_typed_empty_replacement(qtbot) -> None:
