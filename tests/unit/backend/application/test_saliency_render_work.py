@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
-from typing import Any
 
 import numpy as np
 import pytest
 
+from XBrainLab.backend.application import saliency_render
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
     OwnedOperationClaimError,
@@ -82,7 +82,7 @@ def test_native_commit_is_the_cancellation_boundary(cancel):
     assert normalized is None
 
     if cancel == "before_commit":
-        assert controller.cancel(scheduled.operation_id) is True
+        assert registry.cancel(scheduled.operation_id) is True
         assert controller.enter_commit(scheduled.operation_id) is False
         controller.finish(scheduled.operation_id, "completed")
         assert (
@@ -95,7 +95,7 @@ def test_native_commit_is_the_cancellation_boundary(cancel):
         )
     assert controller.enter_commit(scheduled.operation_id) is True
     if cancel == "after_commit":
-        assert controller.cancel(scheduled.operation_id) is False
+        assert registry.cancel(scheduled.operation_id) is False
     controller.finish(scheduled.operation_id, "completed")
     assert registry.snapshot(scheduled.operation_id).phase is OwnedWorkPhase.COMPLETED
 
@@ -139,7 +139,7 @@ def test_saliency_render_cancel_during_normalization_terminalizes_and_retries(
     worker = threading.Thread(target=prepare)
     worker.start()
     assert entered.wait(timeout=2.0)
-    assert controller.cancel(scheduled.operation_id) is True
+    assert registry.cancel(scheduled.operation_id) is True
     release.set()
     worker.join(timeout=2.0)
 
@@ -165,135 +165,101 @@ def test_saliency_render_cancel_during_normalization_terminalizes_and_retries(
     assert normalized.request.normalize is True
 
 
-def test_cross_fold_pool_cancel_after_store_read_discards_partial_result() -> None:
-    registry = OwnedWorkRegistry()
+def _cancel_during_render(
+    registry: OwnedWorkRegistry,
+    render: Callable[[], object],
+    entered: threading.Event,
+    release: threading.Event,
+) -> None:
     scheduled = registry.begin(OwnedWorkKind.RENDER, cancellable=True)
     registry.claim_start(scheduled.operation_id)
-    entered = threading.Event()
-    release = threading.Event()
-
-    class _BlockingStore(Mapping[object, Any]):
-        def __getitem__(self, key: object) -> Any:
-            assert key == 0
-            entered.set()
-            assert release.wait(timeout=2.0)
-            return np.full((1, 1, 2), 2.0)
-
-        def __iter__(self) -> Iterator[object]:
-            return iter((0,))
-
-        def __len__(self) -> int:
-            return 1
-
-    results: list[dict[object, np.ndarray]] = []
+    publications: list[object] = []
     failures: list[BaseException] = []
 
-    def pool() -> None:
+    def run() -> None:
         try:
             with registry.bind(scheduled.operation_id):
-                results.append(
-                    _pool_cross_fold_saliency(
-                        (
-                            {0: np.ones((1, 1, 2))},
-                            _BlockingStore(),
-                        ),
-                        (
-                            SaliencyCrossFoldClass(
-                                class_index=0,
-                                display_name="Left",
-                                event_code=769,
-                                store_key=0,
-                            ),
-                        ),
-                        normalize=False,
-                    )
-                )
+                publications.append(render())
         except BaseException as exc:
             failures.append(exc)
 
-    worker = threading.Thread(target=pool)
+    worker = threading.Thread(target=run)
     worker.start()
-    assert entered.wait(timeout=2.0)
-    assert registry.cancel(scheduled.operation_id) is True
-    release.set()
-    worker.join(timeout=2.0)
-
-    assert not worker.is_alive()
-    assert results == []
-    assert len(failures) == 1
-    assert isinstance(failures[0], OwnedOperationCancelledError)
-    assert registry.snapshot(scheduled.operation_id).phase is OwnedWorkPhase.CANCELLED
-
-    retry = registry.begin(OwnedWorkKind.RENDER, cancellable=True)
-    registry.claim_start(retry.operation_id)
-    with registry.bind(retry.operation_id):
-        pooled = _pool_cross_fold_saliency(
-            (
-                {0: np.ones((1, 1, 2))},
-                {0: np.full((1, 1, 2), 2.0)},
-            ),
-            (
-                SaliencyCrossFoldClass(
-                    class_index=0,
-                    display_name="Left",
-                    event_code=769,
-                    store_key=0,
-                ),
-            ),
-            normalize=False,
-        )
-    registry.complete(retry.operation_id)
-    np.testing.assert_array_equal(pooled[0][:, 0, 0], [1.0, 2.0])
-    assert registry.snapshot(retry.operation_id).phase is OwnedWorkPhase.COMPLETED
-
-
-def test_single_fold_class_copy_observes_cancel_after_array_copy() -> None:
-    registry = OwnedWorkRegistry()
-    scheduled = registry.begin(OwnedWorkKind.RENDER, cancellable=True)
-    registry.claim_start(scheduled.operation_id)
-    entered = threading.Event()
-    release = threading.Event()
-
-    class _BlockingArray:
-        def __array__(self, dtype=None, copy=None) -> np.ndarray:
-            del copy
-            entered.set()
-            assert release.wait(timeout=2.0)
-            return np.ones((1, 2, 3), dtype=dtype or np.float32)
-
-    publications: list[SaliencyRenderData] = []
-    failures: list[BaseException] = []
-
-    def copy_single_fold() -> None:
-        try:
-            with registry.bind(scheduled.operation_id):
-                publications.append(
-                    SaliencyRenderData(
-                        method="Gradient",
-                        saliency_by_class={0: _BlockingArray()},
-                        class_map=((0, "Left"),),
-                        event_ids={"Left": 769},
-                        channel_names=("C3", "C4"),
-                        channel_positions=(),
-                        sfreq=128.0,
-                        tmin=-0.2,
-                    )
-                )
-        except BaseException as exc:
-            failures.append(exc)
-
-    worker = threading.Thread(target=copy_single_fold)
-    worker.start()
-    assert entered.wait(timeout=2.0)
-    assert registry.cancel(scheduled.operation_id) is True
-    release.set()
-    worker.join(timeout=2.0)
-
+    try:
+        assert entered.wait(timeout=2.0)
+        assert registry.cancel(scheduled.operation_id) is True
+    finally:
+        release.set()
+        worker.join(timeout=2.0)
     assert not worker.is_alive()
     assert publications == []
     assert len(failures) == 1
     assert isinstance(failures[0], OwnedOperationCancelledError)
     assert registry.snapshot(scheduled.operation_id).phase is OwnedWorkPhase.CANCELLED
+
+
+def test_cross_fold_pool_cancel_after_store_read_discards_partial_result() -> None:
+    registry = OwnedWorkRegistry()
+    entered = threading.Event()
+    release = threading.Event()
+    second = np.full((1, 1, 2), 2.0)
+
+    class BlockingStore(dict[object, np.ndarray]):
+        def __getitem__(self, key: object) -> np.ndarray:
+            assert key == 0
+            entered.set()
+            assert release.wait(timeout=2.0)
+            return super().__getitem__(key)
+
+    def pool(store: Mapping[object, np.ndarray]):
+        return _pool_cross_fold_saliency(
+            ({0: np.ones((1, 1, 2))}, store),
+            (
+                SaliencyCrossFoldClass(
+                    class_index=0, display_name="Left", event_code=769, store_key=0
+                ),
+            ),
+            normalize=False,
+        )
+
+    _cancel_during_render(
+        registry, lambda: pool(BlockingStore({0: second})), entered, release
+    )
+    retry = registry.begin(OwnedWorkKind.RENDER, cancellable=True)
+    registry.claim_start(retry.operation_id)
+    with registry.bind(retry.operation_id):
+        pooled = pool({0: second})
+    registry.complete(retry.operation_id)
+    np.testing.assert_array_equal(pooled[0][:, 0, 0], [1.0, 2.0])
+    assert registry.snapshot(retry.operation_id).phase is OwnedWorkPhase.COMPLETED
+
+
+def test_single_fold_class_copy_observes_cancel_after_array_copy(monkeypatch) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    copy_array = saliency_render.readonly_array
+
+    def block_after_copy(value: np.ndarray) -> np.ndarray:
+        copied = copy_array(value)
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return copied
+
+    monkeypatch.setattr(saliency_render, "readonly_array", block_after_copy)
+
+    def copy_single_fold():
+        return SaliencyRenderData(
+            method="Gradient",
+            saliency_by_class={0: np.ones((1, 2, 3), dtype=np.float32)},
+            class_map=((0, "Left"),),
+            event_ids={"Left": 769},
+            channel_names=("C3", "C4"),
+            channel_positions=(),
+            sfreq=128.0,
+            tmin=-0.2,
+        )
+
+    _cancel_during_render(OwnedWorkRegistry(), copy_single_fold, entered, release)
 
 
 def test_saliency_work_cannot_prepare_a_different_subject_than_admitted():

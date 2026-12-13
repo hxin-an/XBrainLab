@@ -113,12 +113,8 @@ def _is_sha256_fingerprint(value: object) -> bool:
     )
 
 
-def _bounded_indices(
-    element_count: int,
-    *,
-    limit: int = _IDENTITY_SAMPLE_LIMIT,
-) -> tuple[int, ...]:
-    sample_count = min(max(element_count, 0), max(int(limit), 0))
+def _bounded_indices(element_count: int) -> tuple[int, ...]:
+    sample_count = min(element_count, _IDENTITY_SAMPLE_LIMIT)
     if sample_count <= 0:
         return ()
     if sample_count == 1:
