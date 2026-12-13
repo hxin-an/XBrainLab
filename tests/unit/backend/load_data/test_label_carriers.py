@@ -417,36 +417,73 @@ def test_bids_events_json_levels_are_suggestions_not_classes(tmp_path):
     assert plan[0]["value_decisions"]["right"]["suggested_name"] == "Right hand"
 
 
-def _p300_events(tmp_path, run, extra_rows=""):
-    events = tmp_path / f"sub-01_task-P300_run-{run}_events.tsv"
-    events.write_text(
+_AUDITORY_TRIALS = {"stimulus": "Auditory stimulus", "response": "Behavioral response"}
+_AUDITORY_VALUES = {
+    "standard": "Standard tone",
+    "oddball": "Oddball tone",
+    "response": "Button response",
+}
+_P300_ROWS = [
+    ("stimulus", "standard"),
+    ("stimulus", "oddball"),
+    ("response", "response"),
+]
+
+
+def _described_events(path, rows, *, trials=_AUDITORY_TRIALS, values=_AUDITORY_VALUES):
+    path.write_text(
         "onset\tduration\ttrial_type\tvalue\n"
-        "0\t0\tstimulus\tstandard\n"
-        "1\t0\tstimulus\toddball\n"
-        "2\t0\tresponse\tresponse\n" + extra_rows,
+        + "".join(
+            f"{index}\t0\t{trial}\t{value}\n"
+            for index, (trial, value) in enumerate(rows)
+        ),
         encoding="utf-8",
     )
-    events.with_suffix(".json").write_text(
-        "{"
-        '"trial_type":{"Levels":{"stimulus":"Auditory stimulus",'
-        '"response":"Behavioral response"}},'
-        '"value":{"Levels":{"standard":"Standard tone",'
-        '"oddball":"Oddball tone","response":"Button response"}}'
-        "}",
-        encoding="utf-8",
+    _write_levels(path, trials, values)
+    return path
+
+
+def _write_levels(path, trials, values):
+    sidecar = {"trial_type": {"Levels": trials}, "value": {"Levels": values}}
+    path.with_suffix(".json").write_text(json.dumps(sidecar), encoding="utf-8")
+
+
+def _recommended_plan(paths, choices=None):
+    plan, _, _ = review_label_carriers(
+        list(map(str, paths)),
+        choices or {},
+        recommend_bids_label_field=True,
     )
-    return events
+    return plan
+
+
+def _oddball_events(path, count):
+    codes = {
+        f"stimulus_{i:02d}": f"Stimulus identifier {i}" for i in range(1, count + 1)
+    }
+    return _described_events(
+        path,
+        [
+            ("target" if i % 2 == 0 else "nontarget", code)
+            for i, code in enumerate(codes)
+        ],
+        trials={"target": "Target trial", "nontarget": "Non-target trial"},
+        values=codes,
+    )
+
+
+def _p300_path(tmp_path, run):
+    return tmp_path / f"sub-01_task-P300_run-{run}_events.tsv"
 
 
 def test_bids_multi_run_recommendation_prefers_described_value_refinement(tmp_path):
-    events_files = [
-        str(_p300_events(tmp_path, run, "3\t0\tstimulus\tstandard\n")) for run in (1, 2)
-    ]
-
-    plan, _, _ = review_label_carriers(
-        events_files,
-        {},
-        recommend_bids_label_field=True,
+    plan = _recommended_plan(
+        [
+            _described_events(
+                _p300_path(tmp_path, run), [*_P300_ROWS, ("stimulus", "standard")]
+            )
+            for run in (1, 2)
+        ]
     )
 
     assert {row["selected_label_field"] for row in plan} == {"value"}
@@ -466,26 +503,30 @@ def test_bids_multi_run_recommendation_prefers_described_value_refinement(tmp_pa
     assert details["evidence"]["sidecar_level_run_coverage"]["value"] == 1.0
 
 
-def test_bids_recommendation_requires_observed_rows_for_described_value(tmp_path):
-    events = tmp_path / "sub-01_task-P300_events.tsv"
-    events.write_text(
-        "onset\tduration\ttrial_type\tvalue\n0\t0\tstimulus\t\n1\t0\tresponse\t\n",
-        encoding="utf-8",
+@pytest.mark.parametrize(
+    "rows,trials,values",
+    [
+        pytest.param(
+            [("stimulus", ""), ("response", "")],
+            _AUDITORY_TRIALS,
+            {"1": "Target", "2": "Non-target"},
+            id="empty-values",
+        ),
+        pytest.param(
+            [("stimulus", "3"), ("stimulus", "4")],
+            {"stimulus": "Stimulus"},
+            {"1": "Left hand", "2": "Right hand"},
+            id="wrong-levels",
+        ),
+    ],
+)
+def test_bids_recommendation_requires_described_values_observed_in_rows(
+    tmp_path, rows, trials, values
+):
+    events = _described_events(
+        tmp_path / "sub-01_task-P300_events.tsv", rows, trials=trials, values=values
     )
-    events.with_suffix(".json").write_text(
-        "{"
-        '"trial_type":{"Levels":{"stimulus":"Auditory stimulus",'
-        '"response":"Behavioral response"}},'
-        '"value":{"Levels":{"1":"Target", "2":"Non-target"}}'
-        "}",
-        encoding="utf-8",
-    )
-
-    plan, _, _ = review_label_carriers(
-        [str(events)],
-        {},
-        recommend_bids_label_field=True,
-    )
+    plan = _recommended_plan([events])
 
     assert plan[0]["selected_label_field"] != "value"
     recommendation = plan[0].get("label_field_recommendation", {})
@@ -495,28 +536,13 @@ def test_bids_recommendation_requires_observed_rows_for_described_value(tmp_path
 def test_bids_recommendation_accepts_numeric_codes_with_semantic_descriptions(
     tmp_path,
 ):
-    events = tmp_path / "sub-01_task-P300_events.tsv"
-    events.write_text(
-        "onset\tduration\ttrial_type\tvalue\n"
-        "0\t0\tstimulus\t1\n"
-        "1\t0\tstimulus\t2\n"
-        "2\t0\tstimulus\t1\n"
-        "3\t0\tstimulus\t2\n",
-        encoding="utf-8",
+    events = _described_events(
+        tmp_path / "sub-01_task-P300_events.tsv",
+        [("stimulus", "1"), ("stimulus", "2")] * 2,
+        trials={"stimulus": "Stimulus"},
+        values={"1": "Left hand", "2": "Right hand"},
     )
-    events.with_suffix(".json").write_text(
-        "{"
-        '"trial_type":{"Levels":{"stimulus":"Stimulus"}},'
-        '"value":{"Levels":{"1":"Left hand", "2":"Right hand"}}'
-        "}",
-        encoding="utf-8",
-    )
-
-    plan, _, _ = review_label_carriers(
-        [str(events)],
-        {},
-        recommend_bids_label_field=True,
-    )
+    plan = _recommended_plan([events])
 
     assert plan[0]["selected_label_field"] == "value"
     assert plan[0]["label_field_recommendation"]["reason_code"] == (
@@ -525,27 +551,13 @@ def test_bids_recommendation_accepts_numeric_codes_with_semantic_descriptions(
 
 
 def test_bids_recommendation_keeps_complete_trial_type_over_sparse_value(tmp_path):
-    events = tmp_path / "sub-01_task-condition_events.tsv"
-    rows = [
-        "onset\tduration\ttrial_type\tvalue",
-        "0\t0\tstimulus\t1",
-        "1\t0\tstimulus\t2",
-    ]
-    rows.extend(f"{index}\t0\tstimulus\t" for index in range(2, 10))
-    events.write_text("\n".join(rows) + "\n", encoding="utf-8")
-    events.with_suffix(".json").write_text(
-        "{"
-        '"trial_type":{"Levels":{"stimulus":"Stimulus"}},'
-        '"value":{"Levels":{"1":"Condition A", "2":"Condition B"}}'
-        "}",
-        encoding="utf-8",
+    events = _described_events(
+        tmp_path / "sub-01_task-condition_events.tsv",
+        [("stimulus", "1"), ("stimulus", "2")] + [("stimulus", "")] * 8,
+        trials={"stimulus": "Stimulus"},
+        values={"1": "Condition A", "2": "Condition B"},
     )
-
-    plan, _, _ = review_label_carriers(
-        [str(events)],
-        {},
-        recommend_bids_label_field=True,
-    )
+    plan = _recommended_plan([events])
 
     assert plan[0]["selected_label_field"] == "trial_type"
     recommendation = plan[0]["label_field_recommendation"]
@@ -556,31 +568,6 @@ def test_bids_recommendation_keeps_complete_trial_type_over_sparse_value(tmp_pat
         "value": 0.2,
     }
     assert recommendation["facts"]["minimum_refinement_row_coverage"] == 1.0
-
-
-def test_bids_recommendation_rejects_sidecar_levels_that_do_not_match_rows(tmp_path):
-    events = tmp_path / "sub-01_task-P300_events.tsv"
-    events.write_text(
-        "onset\tduration\ttrial_type\tvalue\n0\t0\tstimulus\t3\n1\t0\tstimulus\t4\n",
-        encoding="utf-8",
-    )
-    events.with_suffix(".json").write_text(
-        "{"
-        '"trial_type":{"Levels":{"stimulus":"Stimulus"}},'
-        '"value":{"Levels":{"1":"Left hand", "2":"Right hand"}}'
-        "}",
-        encoding="utf-8",
-    )
-
-    plan, _, _ = review_label_carriers(
-        [str(events)],
-        {},
-        recommend_bids_label_field=True,
-    )
-
-    assert plan[0]["selected_label_field"] != "value"
-    recommendation = plan[0].get("label_field_recommendation", {})
-    assert recommendation.get("field") != "value"
 
 
 def test_bids_multi_run_recommendation_keeps_meaningful_trial_type(tmp_path):
@@ -605,11 +592,7 @@ def test_bids_multi_run_recommendation_keeps_meaningful_trial_type(tmp_path):
         )
         events_files.append(str(events))
 
-    plan, _, _ = review_label_carriers(
-        events_files,
-        {},
-        recommend_bids_label_field=True,
-    )
+    plan = _recommended_plan(events_files)
 
     assert {row["selected_label_field"] for row in plan} == {"trial_type"}
     recommendation = plan[0]["label_field_recommendation"]
@@ -625,33 +608,22 @@ def test_bids_multi_run_recommendation_keeps_meaningful_trial_type(tmp_path):
 
 
 def test_bids_explicit_label_field_precedes_multi_run_recommendation(tmp_path):
-    events_files = []
-    choices = {}
-    for run in (1, 2):
-        events = tmp_path / f"sub-01_task-P300_run-{run}_events.tsv"
-        events.write_text(
-            "onset\tduration\ttrial_type\tvalue\n"
-            "0\t0\tstimulus\tstandard\n"
-            "1\t0\tstimulus\toddball\n"
-            "2\t0\tresponse\tresponse\n",
-            encoding="utf-8",
+    events_files = [
+        _described_events(
+            _p300_path(tmp_path, run),
+            _P300_ROWS,
+            trials={"stimulus": "Stimulus", "response": "Response"},
+            values={
+                "standard": "Standard",
+                "oddball": "Oddball",
+                "response": "Response",
+            },
         )
-        events.with_suffix(".json").write_text(
-            "{"
-            '"trial_type":{"Levels":{"stimulus":"Stimulus",'
-            '"response":"Response"}},'
-            '"value":{"Levels":{"standard":"Standard",'
-            '"oddball":"Oddball","response":"Response"}}'
-            "}",
-            encoding="utf-8",
-        )
-        events_files.append(str(events))
-        choices[events.name] = {"label_field": "trial_type"}
-
-    plan, _, _ = review_label_carriers(
+        for run in (1, 2)
+    ]
+    plan = _recommended_plan(
         events_files,
-        choices,
-        recommend_bids_label_field=True,
+        {events.name: {"label_field": "trial_type"} for events in events_files},
     )
 
     assert {row["selected_label_field"] for row in plan} == {"trial_type"}
@@ -662,12 +634,11 @@ def test_bids_explicit_label_field_precedes_multi_run_recommendation(tmp_path):
 
 
 def test_bids_partial_explicit_label_field_does_not_leak_to_other_runs(tmp_path):
-    events_files = [str(_p300_events(tmp_path, run)) for run in (1, 2)]
-
-    plan, _, _ = review_label_carriers(
-        events_files,
-        {Path(events_files[0]).name: {"label_field": "trial_type"}},
-        recommend_bids_label_field=True,
+    events_files = [
+        _described_events(_p300_path(tmp_path, run), _P300_ROWS) for run in (1, 2)
+    ]
+    plan = _recommended_plan(
+        events_files, {events_files[0].name: {"label_field": "trial_type"}}
     )
 
     assert [row["selected_label_field"] for row in plan] == ["trial_type", "value"]
@@ -680,28 +651,13 @@ def test_bids_partial_explicit_label_field_does_not_leak_to_other_runs(tmp_path)
 def test_bids_explicit_heterogeneous_run_is_excluded_from_automatic_evidence(
     tmp_path,
 ):
-    explicit_events = tmp_path / "sub-01_task-oddball_run-1_events.tsv"
-    explicit_events.write_text(
-        "onset\tduration\ttrial_type\tvalue\n"
-        "0\t0\ttarget\tstimulus_01\n"
-        "1\t0\tnontarget\tstimulus_02\n",
-        encoding="utf-8",
+    explicit_events = _oddball_events(
+        tmp_path / "sub-01_task-oddball_run-1_events.tsv", 2
     )
-    explicit_events.with_suffix(".json").write_text(
-        "{"
-        '"trial_type":{"Levels":{"target":"Target trial",'
-        '"nontarget":"Non-target trial"}},'
-        '"value":{"Levels":{"stimulus_01":"Stimulus identifier 1",'
-        '"stimulus_02":"Stimulus identifier 2"}}'
-        "}",
-        encoding="utf-8",
-    )
-    automatic_events = _p300_events(tmp_path, 2)
-
-    plan, _, _ = review_label_carriers(
-        [str(explicit_events), str(automatic_events)],
+    automatic_events = _described_events(_p300_path(tmp_path, 2), _P300_ROWS)
+    plan = _recommended_plan(
+        [explicit_events, automatic_events],
         {explicit_events.name: {"label_field": "trial_type"}},
-        recommend_bids_label_field=True,
     )
 
     assert [row["selected_label_field"] for row in plan] == ["trial_type", "value"]
@@ -714,30 +670,8 @@ def test_bids_explicit_heterogeneous_run_is_excluded_from_automatic_evidence(
 def test_bids_recommendation_keeps_target_nontarget_trial_type_over_stimulus_ids(
     tmp_path,
 ):
-    events = tmp_path / "sub-01_task-oddball_events.tsv"
-    events.write_text(
-        "onset\tduration\ttrial_type\tvalue\n"
-        "0\t0\ttarget\tstimulus_01\n"
-        "1\t0\tnontarget\tstimulus_02\n"
-        "2\t0\ttarget\tstimulus_03\n",
-        encoding="utf-8",
-    )
-    events.with_suffix(".json").write_text(
-        "{"
-        '"trial_type":{"Levels":{"target":"Target trial",'
-        '"nontarget":"Non-target trial"}},'
-        '"value":{"Levels":{"stimulus_01":"Stimulus identifier 1",'
-        '"stimulus_02":"Stimulus identifier 2",'
-        '"stimulus_03":"Stimulus identifier 3"}}'
-        "}",
-        encoding="utf-8",
-    )
-
-    plan, _, _ = review_label_carriers(
-        [str(events)],
-        {},
-        recommend_bids_label_field=True,
-    )
+    events = _oddball_events(tmp_path / "sub-01_task-oddball_events.tsv", 3)
+    plan = _recommended_plan([events])
 
     assert plan[0]["selected_label_field"] == "trial_type"
     recommendation = plan[0]["label_field_recommendation"]
@@ -765,20 +699,8 @@ def test_bids_recommendation_requires_review_when_row_sample_is_truncated(tmp_pa
             "onset\tduration\ttrial_type\tvalue\n" + "\n".join(body) + "\n",
             encoding="utf-8",
         )
-        events.with_suffix(".json").write_text(
-            "{"
-            '"trial_type":{"Levels":{"stimulus":"Auditory stimulus",'
-            '"response":"Behavioral response"}},'
-            '"value":{"Levels":{"standard":"Standard tone",'
-            '"oddball":"Oddball tone","response":"Button response"}}'
-            "}",
-            encoding="utf-8",
-        )
-        plan, _, _ = review_label_carriers(
-            [str(events)],
-            {},
-            recommend_bids_label_field=True,
-        )
+        _write_levels(events, _AUDITORY_TRIALS, _AUDITORY_VALUES)
+        plan = _recommended_plan([events])
         plans.append(plan[0])
 
     assert [row["selected_label_field"] for row in plans] == [
@@ -854,18 +776,23 @@ def test_bids_label_field_profile_bounds_bytes_for_wide_rows(tmp_path):
     assert "late_value" not in profile["counts"]["value"]
 
 
-def test_bids_multi_run_recommendation_is_computed_once_per_preview(
-    tmp_path,
-    monkeypatch,
-):
+def _movement_runs(tmp_path, count):
     events_files = []
-    for run in (1, 2, 3):
+    for run in range(1, count + 1):
         events = tmp_path / f"sub-01_task-mi_run-{run}_events.tsv"
         events.write_text(
             "onset\tduration\ttrial_type\n0\t0\tleft\n1\t0\tright\n",
             encoding="utf-8",
         )
         events_files.append(str(events))
+    return events_files
+
+
+def test_bids_multi_run_recommendation_is_computed_once_per_preview(
+    tmp_path,
+    monkeypatch,
+):
+    events_files = _movement_runs(tmp_path, 3)
 
     observed = []
     profile = label_carriers._bids_label_field_profile
@@ -875,25 +802,14 @@ def test_bids_multi_run_recommendation_is_computed_once_per_preview(
         return profile(path, **kwargs)
 
     monkeypatch.setattr(label_carriers, "_bids_label_field_profile", count_profile)
-    plan, _, _ = review_label_carriers(
-        events_files,
-        {},
-        recommend_bids_label_field=True,
-    )
+    plan = _recommended_plan(events_files)
 
     assert observed == events_files
     assert {row["selected_label_field"] for row in plan} == {"trial_type"}
 
 
 def test_bids_recommendation_tsv_reads_enter_admitted_resource_guard(tmp_path):
-    events_files = []
-    for run in (1, 2):
-        events = tmp_path / f"sub-01_task-mi_run-{run}_events.tsv"
-        events.write_text(
-            "onset\tduration\ttrial_type\n0\t0\tleft\n1\t0\tright\n",
-            encoding="utf-8",
-        )
-        events_files.append(str(events))
+    events_files = _movement_runs(tmp_path, 2)
 
     reader = AdmittedResourceReader.from_resource_preflight(
         events_files, check_import_resource_preflight(events_files)
@@ -923,9 +839,7 @@ def test_bids_recommendation_declines_truncated_total_sample(tmp_path):
         events.write_text("\n".join(rows) + "\n", encoding="utf-8")
         events_files.append(str(events))
 
-    plan, _, _ = review_label_carriers(
-        events_files, {}, recommend_bids_label_field=True
-    )
+    plan = _recommended_plan(events_files)
     assert len(plan) == len(events_files)
     assert all(not row.get("label_field_recommendation") for row in plan)
 
@@ -933,30 +847,17 @@ def test_bids_recommendation_declines_truncated_total_sample(tmp_path):
 def test_bids_recommendation_publication_is_linear_and_run_samples_are_bounded(
     tmp_path,
 ):
-    events_files = []
     run_count = 40
-    for run in range(run_count):
-        events = tmp_path / f"sub-01_task-P300_run-{run:02d}_events.tsv"
-        events.write_text(
-            "onset\tduration\ttrial_type\tvalue\n"
-            "0\t0\tstimulus\tstandard\n"
-            "1\t0\tstimulus\toddball\n",
-            encoding="utf-8",
-        )
-        events.with_suffix(".json").write_text(
-            "{"
-            '"trial_type":{"Levels":{"stimulus":"Auditory stimulus"}},'
-            '"value":{"Levels":{"standard":"Standard tone",'
-            '"oddball":"Oddball tone"}}'
-            "}",
-            encoding="utf-8",
-        )
-        events_files.append(str(events))
-
-    plan, _, _ = review_label_carriers(
-        events_files,
-        {},
-        recommend_bids_label_field=True,
+    plan = _recommended_plan(
+        [
+            _described_events(
+                _p300_path(tmp_path, f"{run:02d}"),
+                _P300_ROWS[:2],
+                trials={"stimulus": "Auditory stimulus"},
+                values={"standard": "Standard tone", "oddball": "Oddball tone"},
+            )
+            for run in range(run_count)
+        ]
     )
     serialized = json.dumps(plan, sort_keys=True)
 

@@ -7,10 +7,9 @@ from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
-import mne
-import numpy as np
 import pytest
 
+from tests.unit.backend.load_data.interpretation_fixtures import write_bids_run
 from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -37,26 +36,21 @@ from XBrainLab.backend.load_data import (
 def _write_bids_run(
     root: Path, *, run: int = 1, session: str | None = None
 ) -> tuple[Path, Path]:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "dataset_description.json").write_text(
-        json.dumps({"Name": "events-sidecar-test", "BIDSVersion": "1.11.1"}),
+    return write_bids_run(
+        root,
+        run=run,
+        session=session,
+        n_times=200,
+        event_rows=[("0", "1", "left", "1")],
+        dataset_name="events-sidecar-test",
+    )
+
+
+def _write_left_level(sidecar: Path) -> None:
+    sidecar.write_text(
+        json.dumps({"trial_type": {"Levels": {"left": "Left hand"}}}),
         encoding="utf-8",
     )
-    subject_dir = root / "sub-01"
-    eeg_dir = (subject_dir / f"ses-{session}" if session else subject_dir) / "eeg"
-    eeg_dir.mkdir(parents=True, exist_ok=True)
-    session_entity = f"_ses-{session}" if session else ""
-    stem = f"sub-01{session_entity}_task-mi_run-{run}"
-    eeg_path = eeg_dir / f"{stem}_eeg.fif"
-    events_path = eeg_dir / f"{stem}_events.tsv"
-    info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
-    raw = mne.io.RawArray(np.zeros((1, 200)), info, verbose="ERROR")
-    raw.save(eeg_path, overwrite=True, verbose="ERROR")
-    events_path.write_text(
-        "onset\tduration\ttrial_type\tvalue\n0\t1\tleft\t1\n",
-        encoding="utf-8",
-    )
-    return eeg_path.resolve(), events_path.resolve()
 
 
 def _safe_preflight(paths: list[str]) -> ResourcePreflightResult:
@@ -390,10 +384,7 @@ def test_review_admits_parses_and_rechecks_each_materializable_events_json(
         json.dumps({"trial_type": {"Description": "Movement class"}}),
         encoding="utf-8",
     )
-    inherited_sidecar.write_text(
-        json.dumps({"trial_type": {"Levels": {"left": "Left hand"}}}),
-        encoding="utf-8",
-    )
+    _write_left_level(inherited_sidecar)
     sidecars = {local_sidecar.resolve(), inherited_sidecar.resolve()}
     result, admitted, opened = _review_with_sidecar_tracking(
         root, sidecars, monkeypatch
@@ -505,10 +496,7 @@ def test_repeated_bids_preview_bounds_canonicalization_and_freshness_calls(
     root = tmp_path / "bids"
     _eeg_path, events_path = _write_bids_run(root)
     sidecar = events_path.with_suffix(".json")
-    sidecar.write_text(
-        json.dumps({"trial_type": {"Levels": {"left": "Left hand"}}}),
-        encoding="utf-8",
-    )
+    _write_left_level(sidecar)
     stub_system_ram(monkeypatch)
     service, command = _preview_bids(root)
 
@@ -607,10 +595,7 @@ def test_new_run_sidecar_after_scan_is_discovered_before_repeated_preview(
     service, command = _preview_bids(root)
 
     sidecar = events_path.with_suffix(".json")
-    sidecar.write_text(
-        json.dumps({"trial_type": {"Levels": {"left": "Left hand"}}}),
-        encoding="utf-8",
-    )
+    _write_left_level(sidecar)
 
     repeated = service.execute(command)
 
@@ -630,10 +615,7 @@ def test_cached_events_json_rechecks_same_size_content_for_each_command(
     root = tmp_path / "bids"
     _eeg_path, events_path = _write_bids_run(root)
     sidecar = events_path.with_suffix(".json")
-    sidecar.write_text(
-        json.dumps({"trial_type": {"Levels": {"left": "Left hand"}}}),
-        encoding="utf-8",
-    )
+    _write_left_level(sidecar)
     reader = bids_resources.BidsEventsJsonReader.from_paths([str(sidecar)])
     assert reader.read_object(sidecar)["trial_type"]["Levels"]["left"] == ("Left hand")
     reader = reader.for_command()
@@ -812,10 +794,7 @@ def test_events_json_growth_after_admission_fails_closed_before_parse(
     root = tmp_path / "bids"
     _eeg_path, events_path = _write_bids_run(root)
     sidecar = events_path.with_suffix(".json")
-    sidecar.write_text(
-        json.dumps({"trial_type": {"Levels": {"left": "Left hand"}}}),
-        encoding="utf-8",
-    )
+    _write_left_level(sidecar)
     admitted_bytes = sidecar.stat().st_size
 
     def _admit_then_grow(paths: list[str]) -> ResourcePreflightResult:
@@ -854,10 +833,7 @@ def test_events_json_is_accounted_as_scan_metadata_by_ram_preflight(
     tmp_path: Path,
 ) -> None:
     sidecar = tmp_path / "task-mi_events.json"
-    sidecar.write_text(
-        json.dumps({"trial_type": {"Levels": {"left": "Left hand"}}}),
-        encoding="utf-8",
-    )
+    _write_left_level(sidecar)
 
     estimate = import_resource_estimation.estimate_dataset_ram([str(sidecar)])
 
@@ -872,10 +848,7 @@ def test_admitted_events_json_disappearance_does_not_fall_back_silently(
     tmp_path: Path,
 ) -> None:
     sidecar = tmp_path / "task-mi_events.json"
-    sidecar.write_text(
-        json.dumps({"trial_type": {"Levels": {"left": "Left hand"}}}),
-        encoding="utf-8",
-    )
+    _write_left_level(sidecar)
     admitted_bytes = sidecar.stat().st_size
     reader = bids_resources.BidsEventsJsonReader.from_paths([str(sidecar)])
     sidecar.unlink()
@@ -900,10 +873,7 @@ def test_standalone_level_lookup_rejects_disappeared_admitted_json(
     carrier = tmp_path / "task-mi_events.tsv"
     carrier.write_text("onset\tduration\ttrial_type\n0\t1\tleft\n", encoding="utf-8")
     sidecar = carrier.with_suffix(".json")
-    sidecar.write_text(
-        json.dumps({"trial_type": {"Levels": {"left": "Left hand"}}}),
-        encoding="utf-8",
-    )
+    _write_left_level(sidecar)
     reader = bids_resources.BidsEventsJsonReader.from_paths([str(sidecar)])
     assert _bids_event_level_labels(carrier, "trial_type", sidecar_reader=reader) == {
         "left": "Left hand"
@@ -918,45 +888,30 @@ def test_standalone_level_lookup_rejects_disappeared_admitted_json(
     assert diagnostics["json_parsing_started"] is False
 
 
-def test_reader_rejects_same_size_atomic_replacement_after_admission(
+@pytest.mark.parametrize("mutation", ["atomic", "in_place"])
+def test_reader_rejects_same_size_replacement_after_admission(
     tmp_path: Path,
-) -> None:
-    sidecar = tmp_path / "task-mi_events.json"
-    sidecar.write_bytes(b'{"a":1}')
-    reader = bids_resources.BidsEventsJsonReader.from_paths([str(sidecar)])
-    replacement = tmp_path / "replacement.json"
-    replacement.write_bytes(b'{"b":2}')
-    assert replacement.stat().st_size == sidecar.stat().st_size
-    replacement.replace(sidecar)
-
-    with pytest.raises(PreconditionError) as raised:
-        reader.read_object(sidecar)
-
-    diagnostics = raised.value.diagnostics["bids_events_json"]
-    assert diagnostics["code"] == "events_json_sidecar_changed_after_admission"
-    assert diagnostics["admitted_bytes"] == len(b'{"a":1}')
-    assert diagnostics["observed_bytes"] == len(b'{"b":2}')
-    assert diagnostics["bytes_read"] == 0
-    assert diagnostics["json_parsing_started"] is False
-
-
-def test_reader_rejects_same_size_in_place_replacement_after_admission(
-    tmp_path: Path,
+    mutation: str,
 ) -> None:
     sidecar = tmp_path / "task-mi_events.json"
     sidecar.write_bytes(b'{"a":1}')
     admitted_stat = sidecar.stat()
     reader = bids_resources.BidsEventsJsonReader.from_paths([str(sidecar)])
-
-    with sidecar.open("r+b") as handle:
-        handle.write(b'{"b":2}')
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.utime(
-        sidecar,
-        ns=(admitted_stat.st_atime_ns, admitted_stat.st_mtime_ns + 1_000_000_000),
-    )
-    assert sidecar.stat().st_size == admitted_stat.st_size
+    if mutation == "atomic":
+        replacement = tmp_path / "replacement.json"
+        replacement.write_bytes(b'{"b":2}')
+        assert replacement.stat().st_size == sidecar.stat().st_size
+        replacement.replace(sidecar)
+    else:
+        with sidecar.open("r+b") as handle:
+            handle.write(b'{"b":2}')
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.utime(
+            sidecar,
+            ns=(admitted_stat.st_atime_ns, admitted_stat.st_mtime_ns + 1_000_000_000),
+        )
+        assert sidecar.stat().st_size == admitted_stat.st_size
 
     with pytest.raises(PreconditionError) as raised:
         reader.read_object(sidecar)

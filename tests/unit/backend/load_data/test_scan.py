@@ -3,18 +3,13 @@ from pathlib import Path
 
 import pytest
 
+from tests.unit.backend.load_data.interpretation_fixtures import admitted_reader
 from XBrainLab.backend.application.errors import PreconditionError
-from XBrainLab.backend.application.resource_guard import (
-    check_import_resource_preflight,
-)
 from XBrainLab.backend.load_data import metadata as data_interpretation_metadata
 from XBrainLab.backend.load_data import scan as scan_module
 from XBrainLab.backend.load_data.candidate import (
     build_interpretation_candidate,
     resolve_interpretation_resource_scope,
-)
-from XBrainLab.backend.load_data.resource_reader import (
-    AdmittedResourceReader,
 )
 from XBrainLab.backend.load_data.scan import (
     ScanResult,
@@ -68,10 +63,7 @@ def _scan_folder_with_admitted_resources(root: Path) -> ScanResult:
         source_path=str(root),
         source_hint="folder",
     )
-    reader = AdmittedResourceReader.from_resource_preflight(
-        scope.paths,
-        check_import_resource_preflight(scope.paths),
-    )
+    reader = admitted_reader(scope.paths)
     return scan_source_path(
         scan_id="scan-1",
         source_path=str(root),
@@ -81,32 +73,24 @@ def _scan_folder_with_admitted_resources(root: Path) -> ScanResult:
     )
 
 
+def _bids_session(root: Path, *, run: str = ""):
+    _write_valid_bids_description(root)
+    directory = root / "sub-01" / "ses-01" / "eeg"
+    directory.mkdir(parents=True)
+    stem = "sub-01_ses-01_task-mi" + (f"_run-{run}" if run else "")
+    eeg_file = directory / f"{stem}_raw.fif"
+    events_file = directory / f"{stem}_events.tsv"
+    eeg_file.touch()
+    events_file.write_text("onset\tduration\ttrial_type\n", encoding="utf-8")
+    return eeg_file, events_file, directory / f"{stem}_channels.tsv"
+
+
 def test_scan_source_path_collects_bids_files_labels_and_metadata(tmp_path: Path):
-    _write_valid_bids_description(tmp_path)
-    eeg_file = (
-        tmp_path / "sub-01" / "ses-01" / "eeg" / "sub-01_ses-01_task-mi_run-1_raw.fif"
-    )
-    events_file = (
-        tmp_path
-        / "sub-01"
-        / "ses-01"
-        / "eeg"
-        / "sub-01_ses-01_task-mi_run-1_events.tsv"
-    )
-    channels_file = (
-        tmp_path
-        / "sub-01"
-        / "ses-01"
-        / "eeg"
-        / "sub-01_ses-01_task-mi_run-1_channels.tsv"
-    )
-    eeg_file.parent.mkdir(parents=True)
+    eeg_file, events_file, channels_file = _bids_session(tmp_path, run="1")
     (tmp_path / "participants.tsv").write_text(
         "participant_id\nsub-01\n",
         encoding="utf-8",
     )
-    eeg_file.write_text("", encoding="utf-8")
-    events_file.write_text("onset\tduration\ttrial_type\n", encoding="utf-8")
     channels_file.write_text("name\tstatus\nC3\tgood\n", encoding="utf-8")
 
     scan = scan_source_path(scan_id="scan-1", source_path=str(tmp_path))
@@ -377,10 +361,7 @@ def test_bids_preflight_rejects_metadata_symlinks_outside_selected_root(
         source_path=str(selected_root),
         source_hint="bids",
     )
-    reader = AdmittedResourceReader.from_resource_preflight(
-        scope.paths,
-        check_import_resource_preflight(scope.paths),
-    )
+    reader = admitted_reader(scope.paths)
     scan = scan_source_path(
         scan_id="scan-external-metadata",
         source_path=str(selected_root),
@@ -419,10 +400,7 @@ def test_bids_metadata_materialization_rejects_changed_admitted_file(
         source_path=str(tmp_path),
         source_hint="bids",
     )
-    reader = AdmittedResourceReader.from_resource_preflight(
-        scope.paths,
-        check_import_resource_preflight(scope.paths),
-    )
+    reader = admitted_reader(scope.paths)
     participants_file.write_text("participant_id\nsub-02\n", encoding="utf-8")
 
     with pytest.raises(PreconditionError) as raised:
@@ -550,14 +528,7 @@ def test_nested_bids_roots_share_one_metadata_budget_without_payload_reads(
 
 
 def test_scan_explicit_folder_on_bids_root_does_not_enter_bids_mode(tmp_path: Path):
-    _write_valid_bids_description(tmp_path)
-    eeg_file = tmp_path / "sub-01" / "ses-01" / "eeg" / "sub-01_ses-01_task-mi_raw.fif"
-    events_file = (
-        tmp_path / "sub-01" / "ses-01" / "eeg" / "sub-01_ses-01_task-mi_events.tsv"
-    )
-    eeg_file.parent.mkdir(parents=True)
-    eeg_file.write_text("", encoding="utf-8")
-    events_file.write_text("onset\tduration\ttrial_type\n", encoding="utf-8")
+    _, events_file, _ = _bids_session(tmp_path)
 
     scan = scan_source_path(
         scan_id="scan-1",
@@ -611,37 +582,11 @@ def test_scan_regular_folder_with_sub_prefixed_file_is_not_bids(tmp_path: Path):
     [None, "{not-json", "{}"],
     ids=["missing", "malformed", "missing-required-fields"],
 )
-def test_bids_shaped_folder_without_valid_description_stays_regular_folder(
+@pytest.mark.parametrize("hint", ["auto", "bids"])
+def test_invalid_bids_description_warns_in_auto_and_blocks_explicit_import(
     tmp_path: Path,
     dataset_description: str | None,
-) -> None:
-    eeg_file = tmp_path / "sub-01" / "eeg" / "sub-01_task-mi_eeg.fif"
-    eeg_file.parent.mkdir(parents=True)
-    eeg_file.write_bytes(b"not loaded during scan")
-    if dataset_description is not None:
-        (tmp_path / "dataset_description.json").write_text(
-            dataset_description,
-            encoding="utf-8",
-        )
-
-    scan = scan_source_path(scan_id="scan-1", source_path=str(tmp_path))
-
-    assert scan.source_kind == "folder"
-    assert scan.bids["looks_like_bids"] is False
-    assert scan.bids["is_bids"] is False
-    assert scan.eeg_files == [str(eeg_file.resolve())]
-    assert scan.blocked_reasons == []
-    assert any("dataset_description.json" in warning for warning in scan.warnings)
-
-
-@pytest.mark.parametrize(
-    "dataset_description",
-    [None, "{not-json", "{}"],
-    ids=["missing", "malformed", "missing-required-fields"],
-)
-def test_explicit_bids_import_blocks_invalid_dataset_root(
-    tmp_path: Path,
-    dataset_description: str | None,
+    hint: str,
 ) -> None:
     eeg_file = tmp_path / "sub-01" / "eeg" / "sub-01_task-mi_eeg.fif"
     eeg_file.parent.mkdir(parents=True)
@@ -653,16 +598,20 @@ def test_explicit_bids_import_blocks_invalid_dataset_root(
         )
 
     scan = scan_source_path(
-        scan_id="scan-1",
-        source_path=str(tmp_path),
-        source_hint="bids",
+        scan_id="scan-1", source_path=str(tmp_path), source_hint=hint
     )
-
-    assert scan.source_kind == "bids"
     assert scan.bids["is_bids"] is False
-    assert len(scan.blocked_reasons) == 1
-    assert "dataset_description.json" in scan.blocked_reasons[0]
-    assert "Return to Import Data" in scan.blocked_reasons[0]
+    if hint == "auto":
+        assert scan.source_kind == "folder"
+        assert scan.bids["looks_like_bids"] is False
+        assert scan.eeg_files == [str(eeg_file.resolve())]
+        assert scan.blocked_reasons == []
+        assert any("dataset_description.json" in warning for warning in scan.warnings)
+    else:
+        assert scan.source_kind == "bids"
+        assert len(scan.blocked_reasons) == 1
+        assert "dataset_description.json" in scan.blocked_reasons[0]
+        assert "Return to Import Data" in scan.blocked_reasons[0]
 
 
 def test_scan_regular_folder_skips_nested_bids_dataset(tmp_path: Path):
@@ -782,10 +731,7 @@ def test_discovery_scan_classifies_admitted_annotation_only_edf_from_header(
         source_path=str(tmp_path),
         source_hint="folder",
     )
-    reader = AdmittedResourceReader.from_resource_preflight(
-        scope.paths,
-        check_import_resource_preflight(scope.paths),
-    )
+    reader = admitted_reader(scope.paths)
 
     scan = scan_source_path(
         scan_id="scan-discovery",
@@ -1018,10 +964,7 @@ def test_single_file_nearby_label_scan_rejects_windows_directory_reparse_point(
     monkeypatch.setattr(Path, "resolve", _resolve_junction_child)
 
     scope = discover_source_preflight_scope(source_path=str(selected_eeg))
-    reader = AdmittedResourceReader.from_resource_preflight(
-        scope.paths,
-        check_import_resource_preflight(scope.paths),
-    )
+    reader = admitted_reader(scope.paths)
 
     escaped_path = str(original_resolve(escaped_label))
     assert junction not in enumerated_directories

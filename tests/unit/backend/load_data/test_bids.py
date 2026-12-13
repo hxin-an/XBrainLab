@@ -6,10 +6,13 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import mne
-import numpy as np
 import pytest
 
+from tests.interpretation_choices import class_value_decisions
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    eeg_signal,
+    write_bids_run,
+)
 from tests.unit.backend.path_assertions import assert_filesystem_path_lists_equal
 from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import (
@@ -37,37 +40,6 @@ from XBrainLab.backend.load_data.candidate import (
 from XBrainLab.backend.load_data.label_resource_reader import LabelResourceSpec
 from XBrainLab.backend.load_data.review import validate_interpretation_candidate
 from XBrainLab.backend.load_data.scan import scan_source_path
-
-
-def _write_bids_run(
-    root: Path,
-    *,
-    run: str = "1",
-    event_rows: list[tuple[str, str, str, str]],
-    sfreq: float = 100.0,
-    n_times: int = 1000,
-) -> tuple[Path, Path]:
-    root.mkdir(parents=True, exist_ok=True)
-    description = root / "dataset_description.json"
-    if not description.exists():
-        description.write_text(
-            json.dumps({"Name": "strict-bids-test", "BIDSVersion": "1.11.1"}),
-            encoding="utf-8",
-        )
-    eeg_dir = root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"sub-01_task-mi_run-{run}"
-    eeg_path = eeg_dir / f"{stem}_eeg.fif"
-    events_path = eeg_dir / f"{stem}_events.tsv"
-    info = mne.create_info(["Cz"], sfreq=sfreq, ch_types="eeg")
-    raw = mne.io.RawArray(np.zeros((1, n_times)), info, verbose="ERROR")
-    raw.save(eeg_path, overwrite=True, verbose="ERROR")
-    events_path.write_text(
-        "onset\tduration\ttrial_type\tvalue\n"
-        + "".join("\t".join(row) + "\n" for row in event_rows),
-        encoding="utf-8",
-    )
-    return eeg_path.resolve(), events_path.resolve()
 
 
 def _candidate_for_bids(
@@ -115,15 +87,7 @@ def _value_decisions_from_events(path: Path) -> dict[str, dict[str, object]]:
             if str(row.get("trial_type") or "").strip().casefold()
             not in {"", "n/a", "na", "nan", "null"}
         }
-    return {
-        value: {
-            "role": "stimulus",
-            "keep_event": True,
-            "use_as_class": True,
-            "class_name": value,
-        }
-        for value in values
-    }
+    return class_value_decisions({value: value for value in values})
 
 
 def _interval_choices(events: Path) -> dict[str, object]:
@@ -167,7 +131,7 @@ def test_bids_label_field_recommendation_ignores_unselected_run_carriers(
             oversized_table,
         )
     root = tmp_path / "bids"
-    selected_eeg, selected_events = _write_bids_run(
+    selected_eeg, selected_events = write_bids_run(
         root,
         event_rows=[
             ("0", "0", "stimulus", "standard"),
@@ -195,7 +159,7 @@ def test_bids_label_field_recommendation_ignores_unselected_run_carriers(
         ),
         encoding="utf-8",
     )
-    unselected_eeg, unselected_events = _write_bids_run(
+    unselected_eeg, unselected_events = write_bids_run(
         root,
         run="2",
         event_rows=[
@@ -334,7 +298,7 @@ def test_bids_preview_blocks_before_events_tsv_materialization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = tmp_path / "bids"
-    _eeg_path, events_path = _write_bids_run(
+    _eeg_path, events_path = write_bids_run(
         root,
         event_rows=[("0", "1", "left", "1")],
     )
@@ -364,6 +328,34 @@ def test_bids_preview_blocks_before_events_tsv_materialization(
     )
 
 
+def _blocked_bids_intervals(root, rows):
+    eeg_path, events_path = write_bids_run(root, event_rows=rows)
+    service = ApplicationService()
+    try:
+        assert (
+            service.execute(
+                ScanSourceCommand(source_path=str(root), source_hint="bids")
+            ).ok
+            is True
+        )
+        preview = _preview_intervals(service, events_path, eeg=eeg_path)
+        validation = service.execute(ValidateInterpretationCommand())
+        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+        assert preview.ok is True
+        assert validation.ok is True
+        decision = validation.diagnostics["validation_decision"]
+        assert decision["decision"] == "blocked"
+        assert applied.ok is False
+        assert applied.state.raw.count == 0
+        return (
+            preview.diagnostics["preview"]["bids"]["event_validation"]["runs"][0],
+            decision,
+            applied.message,
+        )
+    finally:
+        service.close()
+
+
 @pytest.mark.parametrize(
     ("invalid_row", "issue_code"),
     [
@@ -378,31 +370,18 @@ def test_strict_bids_blocks_partial_timestamp_placement_before_apply(
     invalid_row: tuple[str, str, str, str],
     issue_code: str,
 ) -> None:
-    root = tmp_path / "bids"
-    eeg_path, events_path = _write_bids_run(
-        root,
-        event_rows=[("1", "0", "left", "1"), invalid_row],
+    run, _, _ = _blocked_bids_intervals(
+        tmp_path / "bids", [("1", "0", "left", "1"), invalid_row]
     )
-    service = ApplicationService()
-    service.execute(ScanSourceCommand(source_path=str(root), source_hint="bids"))
-    preview = _preview_intervals(service, events_path, eeg=eeg_path)
-    validation = service.execute(ValidateInterpretationCommand())
-    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-    assert preview.ok is True
-    run = preview.diagnostics["preview"]["bids"]["event_validation"]["runs"][0]
     assert run["placement"]["status"] == "blocked"
     assert issue_code in {issue["code"] for issue in run["issues"]}
-    assert validation.diagnostics["validation_decision"]["decision"] == "blocked"
-    assert applied.ok is False
-    assert applied.state.raw.count == 0
 
 
 def test_strict_bids_excludes_missing_selected_labels_without_blocking_import(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "bids"
-    eeg_path, events_path = _write_bids_run(
+    eeg_path, events_path = write_bids_run(
         root,
         event_rows=[
             ("1", "0", "stimulus", "standard"),
@@ -461,7 +440,7 @@ def test_strict_bids_legal_special_values_remain_schema_evidence_but_block_apply
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "bids"
-    eeg_path, events_path = _write_bids_run(
+    eeg_path, events_path = write_bids_run(
         root,
         event_rows=[
             ("-0.01", "0", "negative-onset", "1"),
@@ -533,27 +512,15 @@ def test_strict_bids_legal_special_values_remain_schema_evidence_but_block_apply
 def test_application_rejects_non_placeable_bids_rows_before_loading_raw(
     tmp_path: Path,
 ) -> None:
-    root = tmp_path / "bids"
-    eeg_path, events_path = _write_bids_run(
-        root,
-        event_rows=[
+    _blocked_bids_intervals(
+        tmp_path / "bids",
+        [
             ("-0.1", "0", "negative-onset", "1"),
             ("n/a", "0", "unknown-onset", "2"),
             ("1", "n/a", "unknown-duration", "3"),
             ("2", "0", "point", "4"),
         ],
     )
-    service = ApplicationService()
-
-    service.execute(ScanSourceCommand(source_path=str(root), source_hint="bids"))
-    preview = _preview_intervals(service, events_path, eeg=eeg_path)
-    validation = service.execute(ValidateInterpretationCommand())
-    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-    assert preview.ok is True
-    assert validation.diagnostics["validation_decision"]["decision"] == "blocked"
-    assert applied.ok is False
-    assert applied.state.raw.count == 0
 
 
 @pytest.mark.parametrize(
@@ -571,7 +538,7 @@ def test_apply_fails_closed_when_reviewed_bids_event_content_changes(
     changed_field: str,
 ) -> None:
     root = tmp_path / "bids"
-    eeg_path, events_path = _write_bids_run(
+    eeg_path, events_path = write_bids_run(
         root,
         event_rows=[("1", "0", "left", "1")],
     )
@@ -617,7 +584,7 @@ def test_validate_fails_closed_when_reviewed_bids_events_sidecar_changes(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "bids"
-    eeg_path, events_path = _write_bids_run(
+    eeg_path, events_path = write_bids_run(
         root,
         event_rows=[("1", "0", "left", "1")],
     )
@@ -665,7 +632,7 @@ def test_strict_bids_rejects_ambiguous_event_columns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, duplicate: str, oversized: bool
 ) -> None:
     root = tmp_path / "bids"
-    _eeg, events = _write_bids_run(root, event_rows=[])
+    _eeg, events = write_bids_run(root, event_rows=[])
     events.write_text(
         f"onset\tduration\ttrial_type\t{duplicate}\n"
         "0\t0\tleft\tright\n1\t0\tright\tleft\n",
@@ -702,7 +669,7 @@ def test_strict_bids_blocks_malformed_required_numeric_values(
     issue_code: str,
 ) -> None:
     root = tmp_path / issue_code / onset.replace("/", "-")
-    _write_bids_run(
+    write_bids_run(
         root,
         event_rows=[(onset, duration, "bad", "1"), ("1", "0", "usable", "2")],
     )
@@ -718,7 +685,7 @@ def test_strict_bids_blocks_malformed_required_numeric_values(
 
 def test_strict_bids_blocks_known_negative_duration(tmp_path: Path) -> None:
     root = tmp_path / "bids"
-    _write_bids_run(
+    write_bids_run(
         root,
         event_rows=[("1", "-0.1", "negative-duration", "1")],
     )
@@ -741,7 +708,7 @@ def test_strict_bids_blocks_when_no_selected_label_event_is_placeable(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "bids"
-    eeg_path, events_path = _write_bids_run(
+    eeg_path, events_path = write_bids_run(
         root,
         event_rows=[
             ("-0.01", "0", "negative-onset", "1"),
@@ -786,30 +753,12 @@ def test_strict_bids_blocks_when_no_selected_label_event_is_placeable(
 def test_strict_bids_zero_usable_rows_block_application_before_loading_raw(
     tmp_path: Path,
 ) -> None:
-    root = tmp_path / "bids"
-    eeg_path, events_path = _write_bids_run(
-        root,
-        event_rows=[("-0.01", "0", "negative-onset", "1")],
+    _, decision, message = _blocked_bids_intervals(
+        tmp_path / "bids", [("-0.01", "0", "negative-onset", "1")]
     )
-    service = ApplicationService()
-
-    scan_result = service.execute(
-        ScanSourceCommand(source_path=str(root), source_hint="bids")
-    )
-    preview_result = _preview_intervals(service, events_path, eeg=eeg_path)
-    validation_result = service.execute(ValidateInterpretationCommand())
-    apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-    assert scan_result.ok is True
-    assert preview_result.ok is True
-    assert validation_result.ok is True
-    decision = validation_result.diagnostics["validation_decision"]
-    assert decision["decision"] == "blocked"
     assert decision["action_items"][0]["severity"] == "blocked"
-    assert eeg_path.name in decision["action_items"][0]["issue"]
-    assert apply_result.ok is False
-    assert "no usable selected-label BIDS events" in apply_result.message
-    assert apply_result.state.raw.count == 0
+    assert "sub-01_task-mi_run-1_eeg.fif" in decision["action_items"][0]["issue"]
+    assert "no usable selected-label BIDS events" in message
 
 
 def test_recording_metadata_cleanup_cannot_mask_original_error(
@@ -836,7 +785,7 @@ def test_strict_bids_accepts_zero_duration_and_interval_ending_at_recording_end(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "bids"
-    eeg_path, events_path = _write_bids_run(
+    eeg_path, events_path = write_bids_run(
         root,
         event_rows=[
             ("9.99", "0", "point", "1"),
@@ -870,63 +819,32 @@ def test_strict_bids_accepts_zero_duration_and_interval_ending_at_recording_end(
 
 
 @pytest.mark.parametrize(
-    ("duration", "allowed"),
-    [("4.417969", True), ("4.417972", False), ("4.419922", False)],
-)
-def test_interval_end_respects_annotation_precision_without_admitting_overruns(
-    tmp_path: Path, duration: str, allowed: bool
-) -> None:
-    root = tmp_path / "bids"
-    eeg, events = _write_bids_run(
-        root,
-        sfreq=512.0,
-        n_times=186 * 512,
-        event_rows=[("181.58203125", duration, "right_hand", "2")],
-    )
-    original = events.read_bytes()
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = _preview_intervals(service, events)
-        assert preview.ok
-        assert service.execute(ValidateInterpretationCommand()).ok
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-        assert applied.ok is allowed
-        assert applied.state.raw.count == int(allowed)
-        if allowed:
-            loaded = service.study.loaded_data_list[0]
-            assert loaded.get_filepath() == str(eeg)
-            event_rows, event_id = loaded.get_event_list()
-            assert event_id == {"right_hand": 1}
-            assert event_rows.tolist() == [[92970, 0, 1]]
-            assert loaded.get_mne().n_times == 186 * 512
-        else:
-            assert "exceeds the stored EEG end" in " ".join(
-                applied.state.interpretation.blocked_reasons
-            )
-        assert events.read_bytes() == original
-    finally:
-        service.close()
-
-
-@pytest.mark.parametrize(
-    ("sfreq", "duration", "allowed"),
+    "sfreq,n_times,onset,duration,expected_sample",
     [
-        (3.0, "0.3333343333333333333333333333", False),
-        (7.0, "0.1428581428571428571428571429", False),
-        (3.0, "0.3333333333333333", True),
-        (7.0, "0.14285714285714285", True),
+        (512, 186 * 512, "181.58203125", "4.417969", 92970),
+        (512, 186 * 512, "181.58203125", "4.417972", None),
+        (512, 186 * 512, "181.58203125", "4.419922", None),
+        (3, 1, "0", "0.3333343333333333333333333333", None),
+        (7, 1, "0", "0.1428581428571428571428571429", None),
+        (3, 1, "0", "0.3333333333333333", 0),
+        (7, 1, "0", "0.14285714285714285", 0),
     ],
 )
 def test_interval_precision_edge_agrees_between_preview_and_apply(
-    tmp_path: Path, sfreq: float, duration: str, allowed: bool
-) -> None:
+    tmp_path: Path,
+    sfreq: float,
+    n_times: int,
+    onset: str,
+    duration: str,
+    expected_sample: int | None,
+):
+    allowed = expected_sample is not None
     root = tmp_path / "bids"
-    _eeg, events = _write_bids_run(
+    eeg, events = write_bids_run(
         root,
         sfreq=sfreq,
-        n_times=1,
-        event_rows=[("0", duration, "right_hand", "2")],
+        n_times=n_times,
+        event_rows=[(onset, duration, "right_hand", "2")],
     )
     original = events.read_bytes()
     service = ApplicationService()
@@ -939,18 +857,18 @@ def test_interval_precision_edge_agrees_between_preview_and_apply(
         assert bool(validated.state.interpretation.blocked_reasons) is not allowed
         applied = service.execute(ApplyInterpretationCommand(confirmed=True))
         assert applied.ok is allowed, applied.message
-        if not allowed:
-            assert applied.state.raw.count == 0
+        assert applied.state.raw.count == int(allowed)
+        if allowed:
+            loaded = service.study.loaded_data_list[0]
+            assert loaded.get_filepath() == str(eeg)
+            event_rows, event_id = loaded.get_event_list()
+            assert event_id == {"right_hand": 1}
+            assert event_rows.tolist() == [[expected_sample, 0, 1]]
+            assert loaded.get_mne().n_times == n_times
+        else:
             assert "exceeds the stored EEG end" in " ".join(
                 applied.state.interpretation.blocked_reasons
             )
-            assert events.read_bytes() == original
-            return
-        loaded = service.study.loaded_data_list[0]
-        rows, labels = loaded.get_event_list()
-        assert rows.tolist() == [[0, 0, 1]]
-        assert labels == {"right_hand": 1}
-        assert loaded.get_mne().n_times == 1
         assert events.read_bytes() == original
     finally:
         service.close()
@@ -958,7 +876,7 @@ def test_interval_precision_edge_agrees_between_preview_and_apply(
 
 def test_interval_end_precision_cannot_admit_an_extra_sample(tmp_path: Path) -> None:
     root = tmp_path / "bids"
-    _write_bids_run(
+    write_bids_run(
         root,
         sfreq=2_000_000.0,
         n_times=1_000,
@@ -973,7 +891,7 @@ def test_strict_bids_preview_uses_admitted_header_bounds_without_loading_raw(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = tmp_path / "bids"
-    eeg_path, events_path = _write_bids_run(
+    eeg_path, events_path = write_bids_run(
         root,
         event_rows=[
             ("9.99", "0", "point", "1"),
@@ -1005,11 +923,11 @@ def test_strict_bids_rejects_events_carriers_swapped_between_runs(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "bids"
-    eeg_1, events_1 = _write_bids_run(
+    eeg_1, events_1 = write_bids_run(
         root,
         event_rows=[("1", "0", "left", "1")],
     )
-    eeg_2, events_2 = _write_bids_run(
+    eeg_2, events_2 = write_bids_run(
         root,
         run="2",
         event_rows=[("2", "0", "right", "2")],
@@ -1042,11 +960,11 @@ def test_strict_bids_namespaces_same_event_code_by_selected_run(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "bids"
-    eeg_1, _events_1 = _write_bids_run(
+    eeg_1, _events_1 = write_bids_run(
         root,
         event_rows=[("1", "0", "left", "1")],
     )
-    eeg_2, _events_2 = _write_bids_run(
+    eeg_2, _events_2 = write_bids_run(
         root,
         run="2",
         event_rows=[("1", "0", "right", "1")],
@@ -1073,7 +991,7 @@ def test_shared_bids_events_preserve_each_run_review_and_any_blocker(
 ) -> None:
     recordings = []
     for run in ("1", "2"):
-        eeg, events = _write_bids_run(
+        eeg, events = write_bids_run(
             tmp_path / "bids",
             run=run,
             n_times=50 if run == short_run else 1000,
@@ -1128,11 +1046,11 @@ def test_strict_bids_keeps_run_specific_events_json_levels_as_suggestions(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "bids"
-    eeg_1, events_1 = _write_bids_run(
+    eeg_1, events_1 = write_bids_run(
         root,
         event_rows=[("1", "0", "1", "1")],
     )
-    eeg_2, events_2 = _write_bids_run(
+    eeg_2, events_2 = write_bids_run(
         root,
         run="2",
         event_rows=[("1", "0", "1", "1")],
@@ -1164,7 +1082,7 @@ def test_strict_bids_preserves_numeric_category_lexemes(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "bids"
-    _eeg, _events = _write_bids_run(
+    _eeg, _events = write_bids_run(
         root,
         event_rows=[
             ("1", "0", "0.0", "1"),
@@ -1197,15 +1115,8 @@ def test_timestamp_label_apply_uses_per_run_mapping_instead_of_global_mapping(
         )
     eeg_1 = tmp_path / "sub-01_task-mi_run-1_eeg.fif"
     eeg_2 = tmp_path / "sub-01_task-mi_run-2_eeg.fif"
-    info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
-    raw_1 = Raw(
-        str(eeg_1),
-        mne.io.RawArray(np.zeros((1, 300)), info, verbose=False),
-    )
-    raw_2 = Raw(
-        str(eeg_2),
-        mne.io.RawArray(np.zeros((1, 300)), info, verbose=False),
-    )
+    raw_1 = Raw(str(eeg_1), eeg_signal(300))
+    raw_2 = Raw(str(eeg_2), eeg_signal(300))
     service = DataInterpretationApplyService(
         [raw_1, raw_2],
         data_filepath=lambda raw: str(raw.get_filepath()),
@@ -1355,7 +1266,7 @@ def test_missing_first_sample_only_blocks_absolute_sample_review(
     origin: str,
     blocked: bool,
 ) -> None:
-    eeg, events = _write_bids_run(
+    eeg, events = write_bids_run(
         tmp_path / "bids", event_rows=[("1", "0", "left", "1")]
     )
     monkeypatch.setattr(

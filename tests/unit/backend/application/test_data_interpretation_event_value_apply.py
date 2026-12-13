@@ -1,10 +1,14 @@
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
-import mne
 import numpy as np
 import pytest
 
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    eeg_signal,
+    reviewed_decision,
+)
 from XBrainLab.backend.application.data_interpretation_apply import (
     DataInterpretationApplyService,
 )
@@ -34,6 +38,8 @@ from XBrainLab.backend.load_data.recipe import (
 )
 from XBrainLab.backend.load_data.review import build_interpretation_preview
 
+_decision = partial(reviewed_decision, provenance="test")
+
 
 @pytest.mark.parametrize(
     "reviewed_file, expected",
@@ -47,9 +53,7 @@ def test_apply_metadata_never_crosses_recordings_with_the_same_basename(
     tmp_path: Path, reviewed_file: str, expected: list[str]
 ) -> None:
     paths = [tmp_path / folder / "recording.fif" for folder in ("sub-01", "sub-02")]
-    signals = mne.io.RawArray(
-        np.zeros((1, 16)), mne.create_info(["Cz"], 100, "eeg"), verbose=False
-    )
+    signals = eeg_signal(16)
     recordings = [Raw(str(path), signals) for path in paths]
     metadata = metadata_for_file(paths[1], tmp_path, "bids")
     metadata = replace(
@@ -87,12 +91,7 @@ def test_per_run_sequence_mapping_applies_as_one_batch(tmp_path, short_second):
                 path=str(carrier), label_field="classlabel", sequence_only=True
             )
         )
-        raw = Raw(
-            path,
-            mne.io.RawArray(
-                np.zeros((1, 100)), mne.create_info(["Cz"], 100, "eeg"), verbose=False
-            ),
-        )
+        raw = Raw(path, eeg_signal(100))
         events = np.array([[10, 0, 7], [20, 0, 7]])
         raw.set_event(
             events[:1] if short_second and name == "right" else events, {name: 7}
@@ -225,11 +224,7 @@ def test_generic_timestamp_apply_keeps_semantic_annotations_and_class_only_event
         label_carrier_plan=[plan],
         class_map={"left": "legacy global", "bad_segment": "legacy artifact"},
     )
-    info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
-    raw = Raw(
-        str(eeg),
-        mne.io.RawArray(np.zeros((1, 300)), info, verbose=False),
-    )
+    raw = Raw(str(eeg), eeg_signal(300))
     service = DataInterpretationApplyService(
         [raw],
         data_filepath=lambda item: item.get_filepath(),
@@ -265,15 +260,31 @@ def test_generic_timestamp_apply_keeps_semantic_annotations_and_class_only_event
     assert raw.is_labels_imported() is True
 
 
-def test_numeric_bids_preview_decisions_apply_through_admitted_pandas_reader(
-    tmp_path: Path,
-) -> None:
-    eeg = tmp_path / "sub-1_task-cvep_eeg.fif"
-    events = tmp_path / "sub-1_task-cvep_events.tsv"
-    events.write_text(
-        "onset\tduration\ttrial_type\tvalue\n0.5\t0.3\t0.0\t1\n1.0\t0.3\t1.0\t2\n",
-        encoding="utf-8",
-    )
+@pytest.mark.parametrize(
+    "task,rows,class_names,expected_labels",
+    [
+        pytest.param(
+            "cvep",
+            "onset\tduration\ttrial_type\tvalue\n0.5\t0.3\t0.0\t1\n1.0\t0.3\t1.0\t2\n",
+            {"0.0": "Class 0.0", "1.0": "Class 1.0"},
+            None,
+            id="numeric-bids",
+        ),
+        pytest.param(
+            "categories",
+            "onset\tduration\ttrial_type\n0.5\t0.1\tNone\n1.0\t0.1\t#N/A\n1.5\t0.1\tn/a\n",
+            {"None": "None category", "#N/A": "Hash N/A category"},
+            ["None", "#N/A", "n/a"],
+            id="na-like",
+        ),
+    ],
+)
+def test_bids_preview_decisions_apply_through_admitted_pandas_reader(
+    tmp_path: Path, task, rows, class_names, expected_labels
+):
+    eeg = tmp_path / f"sub-1_task-{task}_eeg.fif"
+    events = tmp_path / f"sub-1_task-{task}_events.tsv"
+    events.write_text(rows, encoding="utf-8")
     carrier_choices = {
         "label_field": "trial_type",
         "anchor": "onset",
@@ -288,27 +299,27 @@ def test_numeric_bids_preview_decisions_apply_through_admitted_pandas_reader(
         {str(events): carrier_choices},
     )
     observed_values = list(preview_plan["value_decisions"])
-    assert observed_values == ["0.0", "1.0"]
+    if expected_labels is None:
+        assert observed_values == list(class_names)
+    else:
+        assert set(observed_values) == set(class_names)
     (reviewed_plan,), _, _ = review_label_carriers(
         [str(events)],
         {
             str(events): {
                 **carrier_choices,
                 "value_decisions": {
-                    value: _decision("stimulus", True, f"Class {value}")
-                    for value in observed_values
+                    value: _decision("stimulus", True, name)
+                    for value, name in class_names.items()
                 },
             }
         },
     )
-    assert reviewed_plan["run_class_map"] == {
-        "0.0": "Class 0.0",
-        "1.0": "Class 1.0",
-    }
+    assert reviewed_plan["run_class_map"] == class_names
     reviewed_plan["placement_review"] = {"status": "ready"}
     candidate = InterpretationCandidate(
-        candidate_id="candidate-numeric-bids",
-        scan_id="scan-numeric-bids",
+        candidate_id=f"candidate-{task}",
+        scan_id=f"scan-{task}",
         source_path=str(tmp_path),
         source_kind="bids",
         selected_eeg_files=[str(eeg)],
@@ -316,11 +327,7 @@ def test_numeric_bids_preview_decisions_apply_through_admitted_pandas_reader(
         label_carrier_plan=[reviewed_plan],
         class_map=dict(reviewed_plan["run_class_map"]),
     )
-    info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
-    raw = Raw(
-        str(eeg),
-        mne.io.RawArray(np.zeros((1, 300)), info, verbose=False),
-    )
+    raw = Raw(str(eeg), eeg_signal(300))
     service = DataInterpretationApplyService(
         [raw],
         data_filepath=lambda item: item.get_filepath(),
@@ -338,93 +345,16 @@ def test_numeric_bids_preview_decisions_apply_through_admitted_pandas_reader(
         check_import_resource_preflight([str(events)]),
     )
 
+    if expected_labels is not None:
+        loaded_rows = label_resources.load(str(events))
+        assert [row["label"] for row in loaded_rows] == expected_labels
     result = service.apply_label_carriers(candidate, label_resources)
 
     assert result["status"] == "applied"
     assert result["success_count"] == 1
     applied_events, event_id = raw.get_event_list()
     assert applied_events[:, 0].tolist() == [50, 100]
-    assert set(event_id) == {f"Class {value}" for value in observed_values}
-
-
-def test_bids_apply_preserves_na_like_categories_and_excludes_canonical_na(
-    tmp_path: Path,
-) -> None:
-    eeg = tmp_path / "sub-1_task-categories_eeg.fif"
-    events = tmp_path / "sub-1_task-categories_events.tsv"
-    events.write_text(
-        "onset\tduration\ttrial_type\n0.5\t0.1\tNone\n1.0\t0.1\t#N/A\n1.5\t0.1\tn/a\n",
-        encoding="utf-8",
-    )
-    carrier_choices = {
-        "label_field": "trial_type",
-        "anchor": "onset",
-        "duration_field": "duration",
-        "time_model": "seconds",
-        "placement_method": "interval",
-        "granularity": "event",
-        "target_file": str(eeg),
-    }
-    (preview_plan,), _, _ = review_label_carriers(
-        [str(events)],
-        {str(events): carrier_choices},
-    )
-    assert set(preview_plan["value_decisions"]) == {"None", "#N/A"}
-    (reviewed_plan,), _, _ = review_label_carriers(
-        [str(events)],
-        {
-            str(events): {
-                **carrier_choices,
-                "value_decisions": {
-                    "None": _decision("stimulus", True, "None category"),
-                    "#N/A": _decision("stimulus", True, "Hash N/A category"),
-                },
-            }
-        },
-    )
-    reviewed_plan["placement_review"] = {"status": "ready"}
-    candidate = InterpretationCandidate(
-        candidate_id="candidate-na-like",
-        scan_id="scan-na-like",
-        source_path=str(tmp_path),
-        source_kind="bids",
-        selected_eeg_files=[str(eeg)],
-        label_carriers=[str(events)],
-        label_carrier_plan=[reviewed_plan],
-        class_map=dict(reviewed_plan["run_class_map"]),
-    )
-    info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
-    raw = Raw(
-        str(eeg),
-        mne.io.RawArray(np.zeros((1, 300)), info, verbose=False),
-    )
-    service = DataInterpretationApplyService(
-        [raw],
-        data_filepath=lambda item: item.get_filepath(),
-        record_label_import=lambda **_kwargs: None,
-    )
-    label_resources = admit_label_resources(
-        [
-            LabelResourceSpec(
-                path=str(events),
-                label_field="trial_type",
-                anchor="onset",
-                duration_field="duration",
-            )
-        ],
-        check_import_resource_preflight([str(events)]),
-    )
-
-    loaded_rows = label_resources.load(str(events))
-    assert [row["label"] for row in loaded_rows] == ["None", "#N/A", "n/a"]
-
-    result = service.apply_label_carriers(candidate, label_resources)
-
-    assert result["status"] == "applied"
-    assert result["success_count"] == 1
-    applied_events, event_id = raw.get_event_list()
-    assert applied_events[:, 0].tolist() == [50, 100]
-    assert set(event_id) == {"None category", "Hash N/A category"}
+    assert set(event_id) == set(class_names.values())
     assert raw.is_labels_imported() is True
 
 
@@ -552,25 +482,3 @@ def test_sequence_label_application_requires_eeg_event_placement_and_target(
         result = service.apply_label_carriers(candidate)
         assert result["status"] == "failed"
         assert reason in result["reason"]
-
-
-def _decision(
-    role: str,
-    use_as_class: bool,
-    class_name: str = "",
-    *,
-    keep_event: bool = True,
-) -> dict[str, object]:
-    result: dict[str, object] = {
-        "role": role,
-        "keep_event": keep_event,
-        "use_as_class": use_as_class,
-        "decision": "resolved",
-        "decision_source": "user_choice",
-        "provenance": "test",
-        "suggested_name": class_name or role,
-        "count": 1,
-    }
-    if use_as_class:
-        result["class_name"] = class_name
-    return result

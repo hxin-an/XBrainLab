@@ -1,18 +1,19 @@
+import json
 from pathlib import Path
 
 import pytest
 
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    admitted_reader,
+    eeg_signal,
+)
 from tests.unit.backend.path_assertions import (
     assert_filesystem_path_lists_equal,
     assert_filesystem_paths_equal,
 )
 from tests.unit.backend.recording_fixtures import stub_internal_event_counts
-from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application.epoch_handoff import build_epoch_handoff
 from XBrainLab.backend.application.errors import PreconditionError
-from XBrainLab.backend.application.resource_guard import (
-    check_import_resource_preflight,
-)
 from XBrainLab.backend.load_data import (
     internal_events as data_interpretation_internal_events,
 )
@@ -25,9 +26,6 @@ from XBrainLab.backend.load_data.candidate import (
 from XBrainLab.backend.load_data.metadata import (
     FileMetadataResolution,
     MetadataFieldResolution,
-)
-from XBrainLab.backend.load_data.resource_reader import (
-    AdmittedResourceReader,
 )
 from XBrainLab.backend.load_data.review import (
     build_interpretation_preview,
@@ -55,6 +53,16 @@ def _class_value_decision(class_name: str) -> dict[str, object]:
     }
 
 
+def _mi_metadata(file: str, subject: str | None = None) -> FileMetadataResolution:
+    return FileMetadataResolution(
+        file=file,
+        subject=_field("subject", subject),
+        session=_field("session", "01"),
+        task=_field("task", "mi"),
+        run=_field("run", "1"),
+    )
+
+
 def _scan(**overrides) -> ScanResult:
     data = {
         "scan_id": "scan-1",
@@ -64,15 +72,7 @@ def _scan(**overrides) -> ScanResult:
         "label_carriers": ["/data/sub-01_task-mi_events.tsv"],
         "label_sources": [],
         "label_carrier_sources": {"/data/sub-01_task-mi_events.tsv": "auto"},
-        "metadata": [
-            FileMetadataResolution(
-                file="/data/sub-01_task-mi_raw.fif",
-                subject=_field("subject"),
-                session=_field("session", "01"),
-                task=_field("task", "mi"),
-                run=_field("run", "1"),
-            )
-        ],
+        "metadata": [_mi_metadata("/data/sub-01_task-mi_raw.fif")],
         "bids": {"is_bids": True, "events_files": ["/data/sub-01_task-mi_events.tsv"]},
         "format_capabilities": [{"format": "MNE FIF", "status": "supported"}],
         "warnings": ["Review external labels."],
@@ -80,14 +80,6 @@ def _scan(**overrides) -> ScanResult:
     }
     data.update(overrides)
     return ScanResult(**data)
-
-
-def _admitted_reader(paths: list[str], monkeypatch) -> AdmittedResourceReader:
-    stub_system_ram(monkeypatch)
-    return AdmittedResourceReader.from_resource_preflight(
-        paths,
-        check_import_resource_preflight(paths),
-    )
 
 
 def _unlabelled_folder(*files: str, **overrides) -> ScanResult:
@@ -125,7 +117,7 @@ def test_candidate_rejects_label_carrier_changed_after_resource_admission(
     eeg_path.write_bytes(b"eeg")
     label_path.write_text("label\nleft\n", encoding="utf-8")
     paths = [str(eeg_path), str(label_path)]
-    reader = _admitted_reader(paths, monkeypatch)
+    reader = admitted_reader(paths, monkeypatch)
     label_path.write_text("label\nchanged\n", encoding="utf-8")
 
     with pytest.raises(PreconditionError) as raised:
@@ -157,7 +149,7 @@ def test_bids_review_rejects_eeg_changed_after_resource_admission(
         encoding="utf-8",
     )
     paths = [str(eeg_path), str(events_path)]
-    reader = _admitted_reader(paths, monkeypatch)
+    reader = admitted_reader(paths, monkeypatch)
     eeg_path.write_bytes(b"changed-after-admission")
 
     with pytest.raises(PreconditionError) as raised:
@@ -202,7 +194,7 @@ def test_internal_event_preview_rejects_eeg_changed_after_resource_admission(
 ) -> None:
     eeg_path = tmp_path / "embedded-events.gdf"
     eeg_path.write_bytes(b"original-header")
-    reader = _admitted_reader([str(eeg_path)], monkeypatch)
+    reader = admitted_reader([str(eeg_path)], monkeypatch)
     eeg_path.write_bytes(b"changed-header!")
 
     with pytest.raises(PreconditionError) as raised:
@@ -421,67 +413,39 @@ def test_candidate_blocks_partial_manual_label_pairing(tmp_path):
     )
 
 
-def test_bids_candidate_blocks_when_one_selected_run_has_no_events_tsv(tmp_path):
-    eeg_1 = tmp_path / "sub-01_task-mi_run-1_raw.fif"
-    eeg_2 = tmp_path / "sub-01_task-mi_run-2_raw.fif"
-    events_1 = tmp_path / "sub-01_task-mi_run-1_events.tsv"
-    events_1.write_text("onset\ttrial_type\n0.5\tleft\n", encoding="utf-8")
+@pytest.mark.parametrize(
+    "complete", [False, True], ids=["missing-second-events", "both-paired"]
+)
+def test_bids_candidate_requires_an_events_file_per_selected_run(tmp_path, complete):
+    recordings = [str(tmp_path / f"sub-01_task-mi_run-{run}_raw.fif") for run in (1, 2)]
+    events = []
+    layout = []
+    for run, recording in enumerate(recordings, start=1):
+        path = tmp_path / f"sub-01_task-mi_run-{run}_events.tsv"
+        if run == 1 or complete:
+            path.write_text("onset\ttrial_type\n0.5\tleft\n", encoding="utf-8")
+            events.append(str(path))
+        layout.append(
+            {"file": recording, "events_file": str(path) if path.exists() else ""}
+        )
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
         scan=_scan(
-            source_kind="bids",
-            eeg_files=[str(eeg_1), str(eeg_2)],
-            label_carriers=[str(events_1)],
-            label_carrier_sources={str(events_1): "auto"},
-            bids={
-                "is_bids": True,
-                "events_files": [str(events_1)],
-                "layout": [
-                    {"file": str(eeg_1), "events_file": str(events_1)},
-                    {"file": str(eeg_2), "events_file": ""},
-                ],
-            },
+            eeg_files=recordings,
+            label_carriers=events,
+            label_carrier_sources=dict.fromkeys(events, "auto"),
+            bids={"is_bids": True, "events_files": events, "layout": layout},
         ),
     )
-
-    assert any(
-        "Label carrier pairing is incomplete" in reason and eeg_2.name in reason
+    errors = [
+        reason
         for reason in candidate.blocked_reasons
-    )
-
-
-def test_bids_candidate_accepts_unique_events_tsv_for_each_selected_run(tmp_path):
-    eeg_1 = tmp_path / "sub-01_task-mi_run-1_raw.fif"
-    eeg_2 = tmp_path / "sub-01_task-mi_run-2_raw.fif"
-    events_1 = tmp_path / "sub-01_task-mi_run-1_events.tsv"
-    events_2 = tmp_path / "sub-01_task-mi_run-2_events.tsv"
-    for events in (events_1, events_2):
-        events.write_text("onset\ttrial_type\n0.5\tleft\n", encoding="utf-8")
-    candidate = build_interpretation_candidate(
-        candidate_id="candidate-1",
-        scan=_scan(
-            source_kind="bids",
-            eeg_files=[str(eeg_1), str(eeg_2)],
-            label_carriers=[str(events_1), str(events_2)],
-            label_carrier_sources={
-                str(events_1): "auto",
-                str(events_2): "auto",
-            },
-            bids={
-                "is_bids": True,
-                "events_files": [str(events_1), str(events_2)],
-                "layout": [
-                    {"file": str(eeg_1), "events_file": str(events_1)},
-                    {"file": str(eeg_2), "events_file": str(events_2)},
-                ],
-            },
-        ),
-    )
-
-    assert not any(
-        "Label carrier pairing is incomplete" in reason
-        for reason in candidate.blocked_reasons
-    )
+        if "Label carrier pairing is incomplete" in reason
+    ]
+    if complete:
+        assert not errors
+    else:
+        assert any(Path(recordings[1]).name in reason for reason in errors)
 
 
 def test_build_interpretation_candidate_blocks_unresolved_bids_label_values(tmp_path):
@@ -599,15 +563,23 @@ def test_explicit_empty_internal_label_selection_does_not_restore_suggestions(
     assert candidate.class_map == {}
 
 
-def test_recorded_event_names_are_not_preview_diagnostic_fields(tmp_path):
+def _annotated_fif(tmp_path, names):
     import mne
-    import numpy as np
 
     path = tmp_path / "named_raw.fif"
-    raw = mne.io.RawArray(np.zeros((1, 100)), mne.create_info(["Cz"], 100, "eeg"))
-    names = ["warnings", "scan_warnings", "read_error", "warnings"]
-    raw.set_annotations(mne.Annotations([0.1, 0.2, 0.3, 0.4], [0] * 4, names))
+    raw = eeg_signal(100)
+    raw.set_annotations(
+        mne.Annotations(
+            [(i + 1) / 10 for i in range(len(names))], [0] * len(names), names
+        )
+    )
     raw.save(path)
+    return path
+
+
+def test_recorded_event_names_are_not_preview_diagnostic_fields(tmp_path):
+    names = ["warnings", "scan_warnings", "read_error", "warnings"]
+    path = _annotated_fif(tmp_path, names)
     candidate = build_interpretation_candidate(
         candidate_id="named",
         scan=ScanResult(scan_id="scan", source_path=str(path), eeg_files=[str(path)]),
@@ -970,15 +942,15 @@ def test_external_mat_decisions_do_not_require_internal_event_roles(
     )
 
 
-def test_build_interpretation_candidate_reviews_bids_interval_placement(tmp_path):
+def _interval_candidate(tmp_path, second_onset, candidate_id):
     events = tmp_path / "sub-01_task-mi_events.tsv"
     events.write_text(
-        "onset\tduration\ttrial_type\n0.0\t1.0\tleft\n2.0\t1.0\tright\n",
+        f"onset\tduration\ttrial_type\n0.0\t1.0\tleft\n{second_onset}\t1.0\tright\n",
         encoding="utf-8",
     )
 
-    candidate = build_interpretation_candidate(
-        candidate_id="candidate-1",
+    return build_interpretation_candidate(
+        candidate_id=candidate_id,
         scan=_events_scan(events),
         choices={
             "label_carrier_choices": {
@@ -991,6 +963,10 @@ def test_build_interpretation_candidate_reviews_bids_interval_placement(tmp_path
             }
         },
     )
+
+
+def test_build_interpretation_candidate_reviews_bids_interval_placement(tmp_path):
+    candidate = _interval_candidate(tmp_path, "2.0", "candidate-1")
 
     review = candidate.label_carrier_plan[0]["placement_review"]
 
@@ -1003,25 +979,8 @@ def test_build_interpretation_candidate_reviews_bids_interval_placement(tmp_path
 
 
 def test_bids_interval_preview_keeps_partial_nonnumeric_onset_under_review(tmp_path):
-    events = tmp_path / "sub-01_task-mi_events.tsv"
-    events.write_text(
-        "onset\tduration\ttrial_type\n0.0\t1.0\tleft\nnot-a-number\t1.0\tright\n",
-        encoding="utf-8",
-    )
-
-    candidate = build_interpretation_candidate(
-        candidate_id="candidate-partial-interval-onset",
-        scan=_events_scan(events),
-        choices={
-            "label_carrier_choices": {
-                str(events): {
-                    "label_field": "trial_type",
-                    "anchor": "onset",
-                    "duration_field": "duration",
-                    "placement_method": "interval",
-                }
-            }
-        },
+    candidate = _interval_candidate(
+        tmp_path, "not-a-number", "candidate-partial-interval-onset"
     )
 
     preview = build_interpretation_preview(
@@ -1256,19 +1215,11 @@ def test_resource_scope_includes_all_brainvision_parser_dependencies_without_ope
     assert opened_paths == [vhdr_path.resolve()]
 
 
-def test_bids_brainvision_dependency_resolution_uses_index_without_directory_walk(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from XBrainLab.backend.load_data.bids_dataset_index import (
-        build_bids_dataset_index,
-    )
-
-    eeg_dir = tmp_path / "sub-01" / "eeg"
+def _brainvision_run(root: Path, name: str):
+    eeg_dir = root / "sub-01" / "eeg"
     eeg_dir.mkdir(parents=True)
-    (tmp_path / "dataset_description.json").write_text(
-        '{"Name":"brainvision","BIDSVersion":"1.11.0"}',
-        encoding="utf-8",
+    (root / "dataset_description.json").write_text(
+        json.dumps({"Name": name, "BIDSVersion": "1.11.0"}), encoding="utf-8"
     )
     vhdr_path = eeg_dir / "sub-01_task-rest_eeg.vhdr"
     eeg_path = eeg_dir / "sub-01_task-rest_eeg.eeg"
@@ -1279,6 +1230,18 @@ def test_bids_brainvision_dependency_resolution_uses_index_without_directory_wal
         f"[Common Infos]\nDataFile={eeg_path.name}\nMarkerFile={vmrk_path.name}\n",
         encoding="utf-8",
     )
+    return vhdr_path, eeg_path, vmrk_path
+
+
+def test_bids_brainvision_dependency_resolution_uses_index_without_directory_walk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from XBrainLab.backend.load_data.bids_dataset_index import (
+        build_bids_dataset_index,
+    )
+
+    vhdr_path, eeg_path, vmrk_path = _brainvision_run(tmp_path, "brainvision")
     build_bids_dataset_index(tmp_path)
 
     def _forbid_rewalk(_path: Path):
@@ -1302,23 +1265,9 @@ def test_nested_bids_brainvision_falls_back_when_parent_index_does_not_own_recor
 
     parent_root = tmp_path / "parent-bids"
     nested_root = parent_root / "sourcedata" / "nested-bids"
-    eeg_dir = nested_root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True)
+    vhdr_path, eeg_path, vmrk_path = _brainvision_run(nested_root, "nested")
     (parent_root / "dataset_description.json").write_text(
         '{"Name":"parent","BIDSVersion":"1.11.0"}',
-        encoding="utf-8",
-    )
-    (nested_root / "dataset_description.json").write_text(
-        '{"Name":"nested","BIDSVersion":"1.11.0"}',
-        encoding="utf-8",
-    )
-    vhdr_path = eeg_dir / "sub-01_task-rest_eeg.vhdr"
-    eeg_path = eeg_dir / "sub-01_task-rest_eeg.eeg"
-    vmrk_path = eeg_dir / "sub-01_task-rest_eeg.vmrk"
-    eeg_path.write_bytes(b"signal")
-    vmrk_path.write_text("marker", encoding="utf-8")
-    vhdr_path.write_text(
-        f"[Common Infos]\nDataFile={eeg_path.name}\nMarkerFile={vmrk_path.name}\n",
         encoding="utf-8",
     )
     parent_index = build_bids_dataset_index(parent_root)
@@ -1352,7 +1301,7 @@ def test_candidate_rebinds_changed_brainvision_reference_to_admitted_scope(
     vhdr_path = tmp_path / f"{stem}.vhdr"
     changed_eeg_path = tmp_path / "changed.eeg"
     changed_eeg_path.write_bytes((tmp_path / f"{stem}.eeg").read_bytes())
-    reader = _admitted_reader(copied_paths, monkeypatch)
+    reader = admitted_reader(copied_paths, monkeypatch)
     vhdr_path.write_text(
         vhdr_path.read_text(encoding="utf-8").replace(
             f"DataFile={stem}.eeg",
@@ -1467,20 +1416,8 @@ def test_build_interpretation_candidate_resolves_relative_selected_file_to_scan_
             str(sibling_eeg),
             source_path=str(source_dir),
             metadata=[
-                FileMetadataResolution(
-                    file=str(selected_eeg),
-                    subject=_field("subject", "01"),
-                    session=_field("session", "01"),
-                    task=_field("task", "mi"),
-                    run=_field("run", "1"),
-                ),
-                FileMetadataResolution(
-                    file=str(sibling_eeg),
-                    subject=_field("subject", "02"),
-                    session=_field("session", "01"),
-                    task=_field("task", "mi"),
-                    run=_field("run", "1"),
-                ),
+                _mi_metadata(str(selected_eeg), "01"),
+                _mi_metadata(str(sibling_eeg), "02"),
             ],
         ),
         choices={"selected_eeg_files": ["selected.fif"]},
@@ -1504,13 +1441,7 @@ def test_build_interpretation_candidate_remaps_saved_selected_eeg_file_choices(
             label_carrier_sources={},
             bids={"is_bids": False, "events_files": []},
             metadata=[
-                FileMetadataResolution(
-                    file="/data/renamed_raw.fif",
-                    subject=_field("subject"),
-                    session=_field("session", "01"),
-                    task=_field("task", "mi"),
-                    run=_field("run", "1"),
-                )
+                _mi_metadata("/data/renamed_raw.fif"),
             ],
         ),
         choices={
@@ -1577,13 +1508,7 @@ def test_build_interpretation_candidate_skip_labels_suppresses_external_carriers
         scan=_scan(
             label_carriers=["/data/sub-01_task-mi_events.tsv"],
             metadata=[
-                FileMetadataResolution(
-                    file="/data/sub-01_task-mi_raw.fif",
-                    subject=_field("subject", "01"),
-                    session=_field("session", "01"),
-                    task=_field("task", "mi"),
-                    run=_field("run", "1"),
-                )
+                _mi_metadata("/data/sub-01_task-mi_raw.fif", "01"),
             ],
         ),
         choices={
@@ -1701,56 +1626,46 @@ def test_build_interpretation_candidate_preserves_user_added_label_sources(tmp_p
     assert plans[str(external_labels)]["source_location"] == str(external_dir)
 
 
-def test_build_interpretation_candidate_uses_real_internal_event_evidence(
+def test_build_interpretation_candidate_uses_per_file_internal_event_evidence(
     monkeypatch,
 ):
-    def fake_read(path: str):
-        name = Path(path).name
-        counts_by_file = {
-            "A01T.gdf": {
+    files = ["/data/A01T.gdf", "/data/A02T.gdf", "/data/A03T.gdf"]
+    observed = set()
+
+    def read_events(path):
+        observed.add(Path(path).name)
+        counts = {"768": 72, "769": 36, "770": 36, "1023": 2, "32766": 1}
+        if Path(path).name != "A03T.gdf":
+            counts = {
                 "768": 108,
                 "769": 36,
                 "770": 36,
                 "772": 36,
                 "1023": 2,
                 "32766": 1,
-            },
-            "A02T.gdf": {
-                "768": 108,
-                "769": 36,
-                "770": 36,
-                "772": 36,
-                "1023": 2,
-                "32766": 1,
-            },
-            "A03T.gdf": {"768": 72, "769": 36, "770": 36, "1023": 2, "32766": 1},
-        }
+            }
         return {
             "events": {
                 code: {"count": count, "description": code}
-                for code, count in counts_by_file[name].items()
+                for code, count in counts.items()
             }
         }
 
     monkeypatch.setattr(
         data_interpretation_internal_events,
         "_read_internal_events_for_file",
-        fake_read,
+        read_events,
     )
-
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
-        scan=_unlabelled_folder("/data/A01T.gdf", "/data/A02T.gdf", "/data/A03T.gdf"),
+        scan=_unlabelled_folder(*files),
         choices={
-            "selected_eeg_files": [
-                "/data/A01T.gdf",
-                "/data/A02T.gdf",
-                "/data/A03T.gdf",
-            ],
+            "selected_eeg_files": files.copy(),
             "label_carrier": "embedded_events",
         },
     )
 
+    assert observed == {Path(path).name for path in files}
     preview = candidate.internal_event_preview
     rows_by_code = {row["event_code"]: row for row in preview["candidate_label_events"]}
     other_by_code = {row["event_code"]: row for row in preview["not_used_events"]}
@@ -1773,39 +1688,46 @@ def test_build_interpretation_candidate_uses_real_internal_event_evidence(
     assert candidate.class_map_source == ""
 
 
-def test_build_interpretation_candidate_reviews_external_event_order_placement(
-    tmp_path,
-    monkeypatch,
+def _event_order_candidate(
+    tmp_path, monkeypatch, counts, *, labels=(1, 2, 1, 2), **selection
 ):
     from scipy.io import savemat
 
     label_path = tmp_path / "A01T.mat"
-    savemat(label_path, {"classlabel": [1, 2, 1, 2]})
+    savemat(label_path, {"classlabel": list(labels)})
+    descriptions = {
+        "1023": "artifact",
+        "768": "768" if "anchor" in selection else "trial start",
+    }
+
+    def read_events(_path):
+        return {
+            "events": {
+                code: {"count": count, "description": descriptions.get(code, code)}
+                for code, count in counts.items()
+            }
+        }
+
     monkeypatch.setattr(
         data_interpretation_internal_events,
         "_read_internal_events_for_file",
-        lambda _path: {
-            "events": {
-                "768": {"count": 4, "description": "768"},
-                "1023": {"count": 1, "description": "artifact"},
-            }
-        },
+        read_events,
     )
-
-    candidate = build_interpretation_candidate(
+    choice = {"label_field": "classlabel", "placement_method": "eeg_event", **selection}
+    return build_interpretation_candidate(
         candidate_id="candidate-1",
         scan=_gdf_scan(label_path),
-        choices={
-            "label_carrier_choices": {
-                str(label_path): {
-                    "label_field": "classlabel",
-                    "anchor": "768",
-                    "placement_method": "eeg_event",
-                }
-            }
-        },
+        choices={"label_carrier_choices": {str(label_path): choice}},
     )
 
+
+def test_build_interpretation_candidate_reviews_external_event_order_placement(
+    tmp_path,
+    monkeypatch,
+):
+    candidate = _event_order_candidate(
+        tmp_path, monkeypatch, {"768": 4, "1023": 1}, anchor="768"
+    )
     review = candidate.label_carrier_plan[0]["placement_review"]
 
     assert review["method"] == "eeg_event"
@@ -1820,35 +1742,11 @@ def test_build_interpretation_candidate_reviews_multiple_event_order_targets(
     tmp_path,
     monkeypatch,
 ):
-    from scipy.io import savemat
-
-    label_path = tmp_path / "A01T.mat"
-    savemat(label_path, {"classlabel": [1, 2, 1, 2]})
-    monkeypatch.setattr(
-        data_interpretation_internal_events,
-        "_read_internal_events_for_file",
-        lambda _path: {
-            "events": {
-                "768": {"count": 4, "description": "trial start"},
-                "769": {"count": 2, "description": "769"},
-                "770": {"count": 2, "description": "770"},
-                "1023": {"count": 1, "description": "artifact"},
-            }
-        },
-    )
-
-    candidate = build_interpretation_candidate(
-        candidate_id="candidate-1",
-        scan=_gdf_scan(label_path),
-        choices={
-            "label_carrier_choices": {
-                str(label_path): {
-                    "label_field": "classlabel",
-                    "target_event_codes": ["769", "770"],
-                    "placement_method": "eeg_event",
-                }
-            }
-        },
+    candidate = _event_order_candidate(
+        tmp_path,
+        monkeypatch,
+        {"768": 4, "769": 2, "770": 2, "1023": 1},
+        target_event_codes=["769", "770"],
     )
 
     plan = candidate.label_carrier_plan[0]
@@ -1868,34 +1766,11 @@ def test_build_interpretation_candidate_explains_event_order_count_mismatch(
     tmp_path,
     monkeypatch,
 ):
-    from scipy.io import savemat
-
-    label_path = tmp_path / "A01T.mat"
-    savemat(label_path, {"classlabel": [1, 2, 1, 2]})
-    monkeypatch.setattr(
-        data_interpretation_internal_events,
-        "_read_internal_events_for_file",
-        lambda _path: {
-            "events": {
-                "768": {"count": 5, "description": "trial start"},
-                "769": {"count": 2, "description": "769"},
-                "770": {"count": 2, "description": "770"},
-            }
-        },
-    )
-
-    candidate = build_interpretation_candidate(
-        candidate_id="candidate-1",
-        scan=_gdf_scan(label_path),
-        choices={
-            "label_carrier_choices": {
-                str(label_path): {
-                    "label_field": "classlabel",
-                    "target_event_codes": ["768"],
-                    "placement_method": "eeg_event",
-                }
-            }
-        },
+    candidate = _event_order_candidate(
+        tmp_path,
+        monkeypatch,
+        {"768": 5, "769": 2, "770": 2},
+        target_event_codes=["768"],
     )
 
     review = candidate.label_carrier_plan[0]["placement_review"]
@@ -1919,32 +1794,8 @@ def test_build_interpretation_candidate_blocks_missing_event_order_target(
     tmp_path,
     monkeypatch,
 ):
-    from scipy.io import savemat
-
-    label_path = tmp_path / "A01T.mat"
-    savemat(label_path, {"classlabel": [1, 2]})
-    monkeypatch.setattr(
-        data_interpretation_internal_events,
-        "_read_internal_events_for_file",
-        lambda _path: {
-            "events": {
-                "768": {"count": 2, "description": "trial start"},
-            }
-        },
-    )
-
-    candidate = build_interpretation_candidate(
-        candidate_id="candidate-1",
-        scan=_gdf_scan(label_path),
-        choices={
-            "label_carrier_choices": {
-                str(label_path): {
-                    "label_field": "classlabel",
-                    "target_event_codes": ["769"],
-                    "placement_method": "eeg_event",
-                }
-            }
-        },
+    candidate = _event_order_candidate(
+        tmp_path, monkeypatch, {"768": 2}, labels=(1, 2), target_event_codes=["769"]
     )
 
     review = candidate.label_carrier_plan[0]["placement_review"]
@@ -1955,14 +1806,14 @@ def test_build_interpretation_candidate_blocks_missing_event_order_target(
     )
 
 
-def _review_event_code_table(tmp_path, monkeypatch, *, rows, counts):
+def _review_event_code_table(tmp_path, *, rows, codes):
     labels = tmp_path / "labels.tsv"
     labels.write_text("event_code\tcondition\n" + rows, encoding="utf-8")
-    stub_internal_event_counts(monkeypatch, counts)
+    eeg = _annotated_fif(tmp_path, codes)
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
         scan=_scan(
-            eeg_files=["/data/session.edf"],
+            eeg_files=[str(eeg)],
             label_carriers=[str(labels)],
             bids={"is_bids": False, "events_files": []},
         ),
@@ -1982,13 +1833,11 @@ def _review_event_code_table(tmp_path, monkeypatch, *, rows, counts):
 
 def test_build_interpretation_candidate_reviews_event_code_placement(
     tmp_path,
-    monkeypatch,
 ):
     review = _review_event_code_table(
         tmp_path,
-        monkeypatch,
         rows="11\tleft\n12\tright\n",
-        counts={"11": 2, "12": 1},
+        codes=["11", "11", "12"],
     )
 
     assert review["method"] == "event_code"
@@ -2022,13 +1871,11 @@ def test_build_interpretation_candidate_reviews_event_code_placement(
 
 def test_build_interpretation_candidate_flags_repeated_event_code_rows(
     tmp_path,
-    monkeypatch,
 ):
     review = _review_event_code_table(
         tmp_path,
-        monkeypatch,
         rows="11\tleft\n12\tright\n11\tleft\n",
-        counts={"11": 2, "12": 1},
+        codes=["11", "11", "12"],
     )
 
     assert review["status"] == "needs_review"
@@ -2041,13 +1888,11 @@ def test_build_interpretation_candidate_flags_repeated_event_code_rows(
 
 def test_build_interpretation_candidate_flags_conflicting_event_code_labels(
     tmp_path,
-    monkeypatch,
 ):
     review = _review_event_code_table(
         tmp_path,
-        monkeypatch,
         rows="11\tleft\n11\tright\n",
-        counts={"11": 2},
+        codes=["11", "11"],
     )
 
     assert review["status"] == "needs_review"

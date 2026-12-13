@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.unit.backend.load_data.interpretation_fixtures import admitted_reader
 from tests.unit.backend.path_assertions import (
     assert_filesystem_path_lists_equal,
     assert_filesystem_paths_equal,
@@ -42,39 +43,17 @@ def _identity_stat(*, ctime_ns: int, inode: int = 101) -> SimpleNamespace:
     )
 
 
-def test_current_identity_allows_stable_path_and_descriptor_channels_with_distinct_ctime(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """NTFS may report different ctime values for path and descriptor channels."""
-    monkeypatch.setattr(filesystem_identity, "_is_wsl_share_drive", lambda drive: False)
-    path = tmp_path / "recording.set"
-    path.write_bytes(b"x" * 32)
-    path_stats = iter([_identity_stat(ctime_ns=100), _identity_stat(ctime_ns=100)])
-    descriptor_stats = iter(
-        [_identity_stat(ctime_ns=200), _identity_stat(ctime_ns=200)]
-    )
-    monkeypatch.setattr(Path, "lstat", lambda _path: next(path_stats))
-    monkeypatch.setattr(os, "fstat", lambda _descriptor: next(descriptor_stats))
-
-    identity = data_interpretation_resource_reader._current_identity(path)
-
-    assert identity.device == 11
-    assert identity.inode == 101
-    assert identity.ctime_ns == 200
-
-
 @pytest.mark.parametrize(
-    ("path_ctimes", "descriptor_ctimes"),
-    [((100, 101), (200, 200)), ((100, 100), (200, 201))],
+    "path_ctimes, descriptor_ctimes, stable",
+    [
+        pytest.param((100, 100), (200, 200), True, id="distinct-stable-ntfs-channels"),
+        pytest.param((100, 101), (200, 200), False, id="path-changed"),
+        pytest.param((100, 100), (200, 201), False, id="handle-changed"),
+    ],
 )
-def test_current_identity_rejects_metadata_change_within_either_observation_channel(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    path_ctimes: tuple[int, int],
-    descriptor_ctimes: tuple[int, int],
-) -> None:
-    """A real ctime transition still fails even though channel ctimes may differ."""
+def test_current_identity_checks_changes_within_each_observation_channel(
+    tmp_path, monkeypatch, path_ctimes, descriptor_ctimes, stable
+):
     monkeypatch.setattr(filesystem_identity, "_is_wsl_share_drive", lambda drive: False)
     path = tmp_path / "recording.set"
     path.write_bytes(b"x" * 32)
@@ -84,6 +63,13 @@ def test_current_identity_rejects_metadata_change_within_either_observation_chan
     )
     monkeypatch.setattr(Path, "lstat", lambda _path: next(path_stats))
     monkeypatch.setattr(os, "fstat", lambda _descriptor: next(descriptor_stats))
+
+    if stable:
+        identity = data_interpretation_resource_reader._current_identity(path)
+        assert identity.device == 11
+        assert identity.inode == 101
+        assert identity.ctime_ns == 200
+        return
 
     with pytest.raises(PreconditionError) as raised:
         data_interpretation_resource_reader._current_identity(path)
@@ -125,9 +111,7 @@ def test_windows_share_first_read_keeps_original_file_and_rejects_replacement(
         original = data_interpretation_resource_reader._current_identity(path)
     assert not first
     assert data_interpretation_resource_reader._current_identity(path) == original
-    reader = AdmittedResourceReader.from_resource_preflight(
-        [str(path)], _preflight([str(path)], monkeypatch)
-    )
+    reader = admitted_reader([str(path)], monkeypatch)
 
     replacement = tmp_path / "replacement.tsv"
     replacement.write_bytes(path.read_bytes())
@@ -150,10 +134,7 @@ def test_reader_rejects_same_size_replacement_after_admission(
 ) -> None:
     path = tmp_path / "events.tsv"
     path.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
-    reader = AdmittedResourceReader.from_resource_preflight(
-        [str(path)],
-        _preflight([str(path)], monkeypatch),
-    )
+    reader = admitted_reader([str(path)], monkeypatch)
     admitted_stat = path.stat()
 
     path.write_text("onset\ttrial_type\n0\trght\n", encoding="utf-8")
@@ -177,10 +158,7 @@ def test_guard_rejects_a_file_changed_during_parser_materialization(
 ) -> None:
     path = tmp_path / "labels.csv"
     path.write_text("label\nleft\n", encoding="utf-8")
-    reader = AdmittedResourceReader.from_resource_preflight(
-        [str(path)],
-        _preflight([str(path)], monkeypatch),
-    )
+    reader = admitted_reader([str(path)], monkeypatch)
 
     with (
         pytest.raises(PreconditionError) as raised,
@@ -197,10 +175,7 @@ def test_reader_content_probe_rejects_same_size_change_without_timestamp_assumpt
 ) -> None:
     path = tmp_path / "participants.tsv"
     path.write_text("participant_id\nsub-01\n", encoding="utf-8")
-    reader = AdmittedResourceReader.from_resource_preflight(
-        [str(path)],
-        _preflight([str(path)], monkeypatch),
-    )
+    reader = admitted_reader([str(path)], monkeypatch)
 
     path.write_text("participant_id\nsub-02\n", encoding="utf-8")
 
@@ -250,10 +225,7 @@ def test_guard_expands_eeglab_set_to_its_admitted_external_data_file(
         do_compression=True,
     )
     paths = [str(set_path), str(fdt_path)]
-    reader = AdmittedResourceReader.from_resource_preflight(
-        paths,
-        _preflight(paths, monkeypatch),
-    )
+    reader = admitted_reader(paths, monkeypatch)
 
     fdt_path.write_bytes(b"1" * fdt_path.stat().st_size)
 
@@ -284,10 +256,7 @@ def test_reader_exposes_admitted_recording_bounds_without_loading_signal_data(
     raw.save(fif_path, overwrite=True, verbose="ERROR")
     paths = [str(fif_path)]
 
-    reader = AdmittedResourceReader.from_resource_preflight(
-        paths,
-        _preflight(paths, monkeypatch),
-    )
+    reader = admitted_reader(paths, monkeypatch)
     bounds = reader.recording_bounds_for(fif_path)
 
     assert bounds is not None
@@ -304,10 +273,7 @@ def test_reader_reuses_an_admitted_canonical_path_without_resolving_again(
 ) -> None:
     path = (tmp_path / "events.tsv").resolve()
     path.write_text("onset\tvalue\n0\tleft\n", encoding="utf-8")
-    reader = AdmittedResourceReader.from_resource_preflight(
-        [str(path)],
-        _preflight([str(path)], monkeypatch),
-    )
+    reader = admitted_reader([str(path)], monkeypatch)
     original_resolve = Path.resolve
     resolve_calls = 0
 
@@ -332,10 +298,7 @@ def test_reader_rejects_symlink_replacement_without_opening_its_target(
     outside = (tmp_path / "outside.tsv").resolve()
     path.write_text("onset\tvalue\n0\tleft\n", encoding="utf-8")
     outside.write_text("onset\tvalue\n0\tEVIL\n", encoding="utf-8")
-    reader = AdmittedResourceReader.from_resource_preflight(
-        [str(path)],
-        _preflight([str(path)], monkeypatch),
-    )
+    reader = admitted_reader([str(path)], monkeypatch)
     path.unlink()
     try:
         path.symlink_to(outside)
@@ -369,10 +332,7 @@ def test_reader_rejects_open_race_before_reading_replacement_target(
     outside = (tmp_path / "outside.tsv").resolve()
     path.write_text("onset\tvalue\n0\tleft\n", encoding="utf-8")
     outside.write_text("onset\tvalue\n0\tEVIL\n", encoding="utf-8")
-    reader = AdmittedResourceReader.from_resource_preflight(
-        [str(path)],
-        _preflight([str(path)], monkeypatch),
-    )
+    reader = admitted_reader([str(path)], monkeypatch)
     original_open = os.open
 
     def _raced_open(candidate, flags, *args, **kwargs):

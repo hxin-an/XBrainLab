@@ -231,6 +231,34 @@ def test_recipe_preserves_reviewed_label_content_identity(tmp_path):
     ]
 
 
+def _interval_plan(target, **evidence):
+    return {
+        "path": "/data/events.tsv",
+        "selected_target_file": target,
+        "selected_label_field": "trial_type",
+        "selected_anchor": "onset",
+        "selected_duration_field": "duration",
+        "time_model": "seconds",
+        "placement_method": "interval",
+        **evidence,
+    }
+
+
+def _interval_recipe(name, source_kind, plan, **kwargs):
+    return ImportRecipe(
+        recipe_id=name,
+        interpretation_id=f"interpretation-{name}",
+        source_path="/data",
+        source_kind=source_kind,
+        selected_eeg_files=["/data/recording.vhdr"],
+        label_sources=["/data/events.tsv"],
+        label_carriers=["/data/events.tsv"],
+        label_carrier="external_files",
+        label_carrier_plan=[plan],
+        **kwargs,
+    )
+
+
 def test_recipe_bounds_derived_placement_evidence_but_replays_literal_values(
     tmp_path,
 ) -> None:
@@ -245,59 +273,36 @@ def test_recipe_bounds_derived_placement_evidence_but_replays_literal_values(
         "decision_source": "user_choice",
         "provenance": "label_carrier_choice",
     }
-    recipe = ImportRecipe(
-        recipe_id="large-preview",
-        interpretation_id="interpretation-large-preview",
-        source_path="/data",
-        source_kind="folder",
-        selected_eeg_files=["/data/recording.vhdr"],
-        label_sources=["/data/events.tsv"],
-        label_carriers=["/data/events.tsv"],
-        label_carrier="external_files",
+
+    def evidence_rows():
+        return [{"source_row": i, "detail": "x" * 100} for i in range(mapping_count)]
+
+    plan = _interval_plan(
+        "/data/recording.vhdr",
+        value_decisions={literal_value: decision},
+        run_class_map={literal_value: "Context"},
+        event_code_label_counts={literal_value: {"Context": mapping_count}},
+        placement_reviews={
+            "event_code": {
+                "code_mappings": evidence_rows(),
+                "missing_codes": [str(i) for i in range(mapping_count)],
+            }
+        },
+        bids_event_review={"row_evidence": evidence_rows()},
+    )
+    recipe = _interval_recipe(
+        "large-preview",
+        "folder",
+        plan,
         bids={
             "root": "/data",
             "event_validation": {
                 "runs": [
-                    {
-                        "events_file": "/data/events.tsv",
-                        "row_evidence": [
-                            {"source_row": index, "detail": "x" * 100}
-                            for index in range(mapping_count)
-                        ],
-                    }
+                    {"events_file": "/data/events.tsv", "row_evidence": evidence_rows()}
                 ]
             },
         },
         run_event_mappings={"/data/recording.vhdr": {literal_value: "Context"}},
-        label_carrier_plan=[
-            {
-                "path": "/data/events.tsv",
-                "selected_target_file": "/data/recording.vhdr",
-                "selected_label_field": "trial_type",
-                "selected_anchor": "onset",
-                "selected_duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "interval",
-                "value_decisions": {literal_value: decision},
-                "run_class_map": {literal_value: "Context"},
-                "event_code_label_counts": {literal_value: {"Context": mapping_count}},
-                "placement_reviews": {
-                    "event_code": {
-                        "code_mappings": [
-                            {"source_row": index, "detail": "x" * 100}
-                            for index in range(mapping_count)
-                        ],
-                        "missing_codes": [str(index) for index in range(mapping_count)],
-                    }
-                },
-                "bids_event_review": {
-                    "row_evidence": [
-                        {"source_row": index, "detail": "x" * 100}
-                        for index in range(mapping_count)
-                    ]
-                },
-            }
-        ],
     )
     target = tmp_path / "large-preview.json"
 
@@ -351,28 +356,12 @@ def test_recipe_dense_timing_stats_roundtrip_preserves_choices(tmp_path, stats_k
         "decision_source": "user_choice",
         "provenance": "label_carrier_choice",
     }
-    recipe = ImportRecipe(
-        recipe_id="dense-timing",
-        interpretation_id="interpretation-dense-timing",
-        source_path="/data",
-        source_kind="bids",
-        selected_eeg_files=["/data/recording.vhdr"],
-        label_carrier="external_files",
-        label_sources=["/data/events.tsv"],
-        label_carriers=["/data/events.tsv"],
-        label_carrier_plan=[
-            {
-                "path": "/data/events.tsv",
-                "selected_target_file": "/data/recording.vhdr",
-                "selected_label_field": "trial_type",
-                "selected_anchor": "onset",
-                "selected_duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "interval",
-                "value_decisions": {stats_key: decision},
-                stats_key: stats,
-            }
-        ],
+    plan = _interval_plan("/data/recording.vhdr", value_decisions={stats_key: decision})
+    plan[stats_key] = stats
+    recipe = _interval_recipe(
+        "dense-timing",
+        "bids",
+        plan,
         content_identity={"source": {"sha256": "a" * 64}},
     )
     original_choices = choices_from_import_recipe(recipe)
@@ -490,37 +479,34 @@ def _metadata(path: str, *, task: str | None, explicit: bool) -> FileMetadataRes
     )
 
 
-def test_choices_from_import_recipe_recreates_review_choices():
-    recipe = ImportRecipe(
+def _review_recipe(*, skip_labels, source_kind, task, plan):
+    return ImportRecipe(
         recipe_id="recipe-1",
         interpretation_id="interp-1",
         source_path="/data",
-        source_kind="bids",
+        source_kind=source_kind,
         selected_eeg_files=["/data/sub-01.fif"],
         label_sources=["/external-labels"],
         label_carriers=["/data/events.tsv"],
-        label_carrier_plan=[
-            {
-                "path": "/data/events.tsv",
-                "selected_target_file": "sub-01.fif",
-                "selected_label_field": "trial_type",
-                "selected_anchor": "onset",
-                "selected_duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "interval",
-                "granularity": "trial",
-                "role": "class cue labels",
-            }
-        ],
-        metadata=[_metadata("/data/sub-01.fif", task="motor-imagery", explicit=True)],
+        label_carrier_plan=[plan],
+        metadata=[_metadata("/data/sub-01.fif", task=task, explicit=True)],
         event_roles={"trial_type": "class cue"},
         class_map={"1": "left", "2": "right"},
         run_event_mappings={
             "S001R04.edf": {"T1": "left fist", "T2": "right fist"},
         },
-        skip_labels=False,
+        skip_labels=skip_labels,
         label_carrier="external_files",
         excluded_label_carriers=["/data/rejected_events.tsv"],
+    )
+
+
+def test_choices_from_import_recipe_recreates_review_choices():
+    recipe = _review_recipe(
+        skip_labels=False,
+        source_kind="bids",
+        task="motor-imagery",
+        plan=_interval_plan("sub-01.fif", granularity="trial", role="class cue labels"),
     )
 
     choices = choices_from_import_recipe(recipe)
@@ -593,24 +579,11 @@ def test_recipe_roundtrip_retains_sample_coordinate_contract(tmp_path, base, ori
 
 
 def test_choices_from_import_recipe_skip_labels_suppresses_label_choices():
-    recipe = ImportRecipe(
-        recipe_id="recipe-1",
-        interpretation_id="interp-1",
-        source_path="/data",
-        source_kind="folder",
-        selected_eeg_files=["/data/sub-01.fif"],
-        label_sources=["/external-labels"],
-        label_carriers=["/data/events.tsv"],
-        label_carrier_plan=[{"path": "/data/events.tsv"}],
-        metadata=[_metadata("/data/sub-01.fif", task=None, explicit=True)],
-        event_roles={"trial_type": "class cue"},
-        class_map={"1": "left", "2": "right"},
-        run_event_mappings={
-            "S001R04.edf": {"T1": "left fist", "T2": "right fist"},
-        },
+    recipe = _review_recipe(
         skip_labels=True,
-        label_carrier="external_files",
-        excluded_label_carriers=["/data/rejected_events.tsv"],
+        source_kind="folder",
+        task=None,
+        plan={"path": "/data/events.tsv"},
     )
 
     choices = choices_from_import_recipe(recipe)
