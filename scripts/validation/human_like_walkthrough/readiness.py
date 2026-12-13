@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat
 from PIL.ImageFile import ImageFile
 
@@ -69,12 +70,13 @@ def assert_region_has_no_unpainted_block(
     if region.width <= 0 or region.height <= 0:
         raise RuntimeError(f"{surface_name} required region is outside {filename}.")
 
-    dark = _brightest_channel(region).point(
-        lambda level: 255 if level <= black_threshold else 0
-    )
-    black_pixels = _white_pixel_count(dark)
-    black_ratio = black_pixels / (region.width * region.height)
-    if black_ratio > max_black_ratio or _contains_black_tile(dark):
+    dark = np.asarray(_brightest_channel(region)) <= black_threshold
+    size = max(min(24, region.width, region.height), 8)
+    counts = _tile_counts(dark, size)
+    black_ratio = int(counts.sum()) / (region.width * region.height)
+    # Only complete tiles count as backing-store gaps. Include the fringe in the ratio.
+    full = counts[: region.height // size, : region.width // size]
+    if black_ratio > max_black_ratio or np.any(full >= size * size * 0.98):
         raise RuntimeError(
             f"{surface_name} contains an unpainted block in {filename} "
             f"({black_ratio:.1%} pure black)."
@@ -218,19 +220,11 @@ def frame_readiness_payload(
     }
 
 
-def _contains_black_tile(region: Image.Image) -> bool:
-    tile_size = max(min(24, region.width, region.height), 8)
-    if region.width < tile_size or region.height < tile_size:
-        return False
-    for top in range(0, region.height - tile_size + 1, tile_size):
-        for left in range(0, region.width - tile_size + 1, tile_size):
-            tile = region.crop(
-                (left, top, left + tile_size, top + tile_size),
-            )
-            black = _white_pixel_count(tile)
-            if black >= tile.width * tile.height * 0.98:
-                return True
-    return False
+def _tile_counts(mask: np.ndarray, size: int) -> np.ndarray:
+    """Count white mask pixels per tile, retaining partial rows and columns."""
+    height, width = mask.shape
+    rows = np.add.reduceat(mask, np.arange(0, width, size), axis=1, dtype=np.int32)
+    return np.add.reduceat(rows, np.arange(0, height, size), axis=0)
 
 
 def _clamped_bounds(
@@ -251,7 +245,7 @@ def _reference_image(reference: Path | Image.Image) -> Image.Image:
     if isinstance(reference, Path):
         with Image.open(reference) as source:
             return source.convert("RGB")
-    return reference.convert("RGB").copy()
+    return reference if reference.mode == "RGB" else reference.convert("RGB")
 
 
 def _reference_match_metrics(
@@ -264,38 +258,24 @@ def _reference_match_metrics(
     observed_gray = ImageOps.grayscale(observed)
     expected_edges = _edge_mask(expected_gray, threshold=edge_threshold)
     observed_edges = _edge_mask(observed_gray, threshold=edge_threshold)
-    observed_nearby = observed_edges.filter(ImageFilter.MaxFilter(5))
-
-    reference_edge_pixels = _white_pixel_count(expected_edges)
-    matching_edges = _white_pixel_count(
-        ImageChops.multiply(expected_edges, observed_nearby)
+    observed_nearby = np.asarray(
+        Image.fromarray(observed_edges).filter(ImageFilter.MaxFilter(5))
     )
-    edge_recall = matching_edges / max(reference_edge_pixels, 1)
+
+    size = max(min(48, expected.width, expected.height), 12)
+    reference = _tile_counts(expected_edges, size)
+    matched = _tile_counts(expected_edges & observed_nearby, size)
+    reference_edge_pixels = int(reference.sum())
+    edge_recall = int(matched.sum()) / max(reference_edge_pixels, 1)
+    detailed = reference >= 8
+    detail_tiles = np.count_nonzero(detailed)
+    missing_tiles = np.count_nonzero(detailed & (matched * 4 < reference))
 
     difference = ImageChops.difference(expected, observed).convert("L")
     changed_pixels = sum(difference.histogram()[25:])
     pixel_count = max(expected.width * expected.height, 1)
     changed_ratio = changed_pixels / pixel_count
 
-    detail_tiles = 0
-    missing_tiles = 0
-    tile_size = max(min(48, expected.width, expected.height), 12)
-    for top in range(0, expected.height, tile_size):
-        for left in range(0, expected.width, tile_size):
-            right = min(left + tile_size, expected.width)
-            bottom = min(top + tile_size, expected.height)
-            expected_tile = expected_edges.crop((left, top, right, bottom))
-            edge_pixels = _white_pixel_count(expected_tile)
-            if edge_pixels < 8:
-                continue
-            detail_tiles += 1
-            matching_tile = ImageChops.multiply(
-                expected_tile,
-                observed_nearby.crop((left, top, right, bottom)),
-            )
-            tile_recall = _white_pixel_count(matching_tile) / edge_pixels
-            if tile_recall < 0.25:
-                missing_tiles += 1
     if detail_tiles == 0 and reference_edge_pixels:
         # A compact glyph (for example a Windows-rendered em dash) can have
         # fewer than eight edge pixels. Check its whole region as one detail
@@ -313,20 +293,12 @@ def _reference_match_metrics(
     }
 
 
-def _edge_mask(image: Image.Image, *, threshold: int) -> Image.Image:
-    edges = image.filter(ImageFilter.FIND_EDGES)
-    threshold_table = [255 if value >= threshold else 0 for value in range(256)]
-    mask = edges.point(threshold_table, mode="1").convert("L")
-    if mask.width > 4 and mask.height > 4:
-        inner = mask.crop((2, 2, mask.width - 2, mask.height - 2))
-        mask = Image.new("L", mask.size)
-        mask.paste(inner, (2, 2))
+def _edge_mask(image: Image.Image, *, threshold: int) -> np.ndarray:
+    mask = np.asarray(image.filter(ImageFilter.FIND_EDGES)) >= threshold
+    if image.width > 4 and image.height > 4:
+        mask[:2, :] = mask[-2:, :] = False
+        mask[:, :2] = mask[:, -2:] = False
     return mask
-
-
-def _white_pixel_count(image: Image.Image) -> int:
-    histogram = image.histogram()
-    return int(histogram[255]) if len(histogram) > 255 else 0
 
 
 def _brightest_channel(rgb: Image.Image) -> Image.Image:
