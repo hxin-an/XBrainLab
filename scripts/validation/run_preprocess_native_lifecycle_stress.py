@@ -191,8 +191,10 @@ def run_stress(fixture: Path, cycles: int) -> dict[str, Any]:
             widget = PreviewWidget()
             widget.resize(920, 620)
             widget.show()
-            widget.chan_combo.addItems(list(render_publication.data.channels))
-            widget._set_preview_interactive(True, state="loaded")
+            widget.update_channels(
+                render_publication.data.channels,
+                render_publication.data.selected_channel_index,
+            )
             widget.request_plot_update.connect(_count_plot_update)
             plotter = PreprocessPlotter(widget)
 

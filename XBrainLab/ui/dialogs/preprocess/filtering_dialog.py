@@ -6,20 +6,17 @@ import math
 
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
-    QCheckBox,
     QComboBox,
-    QDialogButtonBox,
     QDoubleSpinBox,
     QHBoxLayout,
     QLabel,
-    QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
 from XBrainLab.ui.core.base_dialog import BaseDialog
-from XBrainLab.ui.dialogs.common import normalize_dialog_button_box
 from XBrainLab.ui.dialogs.preprocess.common import (
+    add_preprocess_buttons,
     configure_preprocess_dialog_layout,
     create_preprocess_section,
     create_preprocess_switch,
@@ -32,17 +29,6 @@ class FilteringDialog(BaseDialog):
     def __init__(self, parent, *, sampling_rate_hz: float | None = None):
         self.params: tuple[float | None, float | None, float | None] | None = None
         self.sampling_rate_hz = self._valid_sampling_rate(sampling_rate_hz)
-        self.bandpass_check: QCheckBox
-        self.notch_check: QCheckBox
-        self.bandpass_title: QLabel
-        self.notch_title: QLabel
-        self.frequency_range_label: QLabel
-        self.l_freq_spin: QDoubleSpinBox
-        self.h_freq_spin: QDoubleSpinBox
-        self.notch_mode_combo: QComboBox
-        self.notch_spin: QDoubleSpinBox
-        self.validation_label: QLabel
-        self.ok_button: QPushButton
         super().__init__(parent, title="Filtering", width=520, height=360)
         self.fit_to_content(minimum_width=520)
 
@@ -76,29 +62,13 @@ class FilteringDialog(BaseDialog):
         layout = QVBoxLayout(self)
         configure_preprocess_dialog_layout(layout)
 
-        bandpass_section, self.bandpass_title, bandpass_layout = (
-            create_preprocess_section("Band-pass filter", parent=self)
-        )
-        self.bandpass_section = bandpass_section
-        bandpass_section.setObjectName("FilteringSection")
-        bandpass_layout.setContentsMargins(12, 8, 12, 10)
-        bandpass_header = QHBoxLayout()
-        bandpass_header.setContentsMargins(0, 0, 0, 0)
-        bandpass_header.addWidget(self.bandpass_title)
-        bandpass_header.addStretch()
-        self.bandpass_check = create_preprocess_switch(checked=True)
-        self.bandpass_check.setAccessibleName("Band-pass filter")
-        bandpass_header.addWidget(self.bandpass_check)
-        bandpass_layout.removeWidget(self.bandpass_title)
-        bandpass_layout.insertLayout(0, bandpass_header)
-
-        self.bandpass_content = QWidget()
-        self.bandpass_content.setObjectName("FilteringContent")
-        bandpass_content_layout = QVBoxLayout(self.bandpass_content)
-        bandpass_content_layout.setContentsMargins(0, 0, 0, 0)
-        bandpass_content_layout.setSpacing(6)
-        bandpass_layout.addWidget(self.bandpass_content)
-
+        (
+            self.bandpass_section,
+            self.bandpass_title,
+            self.bandpass_check,
+            self.bandpass_content,
+            bandpass_content_layout,
+        ) = self._filter_section("Band-pass filter", checked=True)
         self.frequency_range_label = QLabel("Frequency range")
         self.frequency_range_label.setObjectName("PreprocessFieldLabel")
         bandpass_content_layout.addWidget(self.frequency_range_label)
@@ -115,32 +85,15 @@ class FilteringDialog(BaseDialog):
         frequency_row.addWidget(QLabel("Hz"))
         frequency_row.addStretch()
         bandpass_content_layout.addLayout(frequency_row)
-        layout.addWidget(bandpass_section)
+        layout.addWidget(self.bandpass_section)
 
-        notch_section, self.notch_title, notch_layout = create_preprocess_section(
-            "Notch filter",
-            parent=self,
-        )
-        self.notch_section = notch_section
-        notch_section.setObjectName("FilteringSection")
-        notch_layout.setContentsMargins(12, 8, 12, 10)
-        notch_header = QHBoxLayout()
-        notch_header.setContentsMargins(0, 0, 0, 0)
-        notch_header.addWidget(self.notch_title)
-        notch_header.addStretch()
-        self.notch_check = create_preprocess_switch(checked=False)
-        self.notch_check.setAccessibleName("Notch filter")
-        notch_header.addWidget(self.notch_check)
-        notch_layout.removeWidget(self.notch_title)
-        notch_layout.insertLayout(0, notch_header)
-
-        self.notch_content = QWidget()
-        self.notch_content.setObjectName("FilteringContent")
-        notch_content_layout = QVBoxLayout(self.notch_content)
-        notch_content_layout.setContentsMargins(0, 0, 0, 0)
-        notch_content_layout.setSpacing(6)
-        notch_layout.addWidget(self.notch_content)
-
+        (
+            self.notch_section,
+            self.notch_title,
+            self.notch_check,
+            self.notch_content,
+            notch_content_layout,
+        ) = self._filter_section("Notch filter", checked=False)
         notch_label = QLabel("Power-line frequency")
         notch_label.setObjectName("PreprocessFieldLabel")
         notch_content_layout.addWidget(notch_label)
@@ -153,13 +106,12 @@ class FilteringDialog(BaseDialog):
         self.notch_mode_combo.setFixedWidth(140)
         self.notch_spin = self._frequency_spin(50.0)
         self.notch_spin.setObjectName("FilteringNotchFrequencyInput")
-        self.notch_spin.setFixedWidth(120)
         self.notch_spin.setSuffix(" Hz")
         notch_row.addWidget(self.notch_mode_combo)
         notch_row.addWidget(self.notch_spin)
         notch_row.addStretch()
         notch_content_layout.addLayout(notch_row)
-        layout.addWidget(notch_section)
+        layout.addWidget(self.notch_section)
 
         self.validation_label = QLabel()
         self.validation_label.setObjectName("PreprocessInlineError")
@@ -167,17 +119,7 @@ class FilteringDialog(BaseDialog):
         self.validation_label.hide()
         layout.addWidget(self.validation_label)
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
-        )
-        normalize_dialog_button_box(buttons)
-        ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        if not isinstance(ok_button, QPushButton):
-            raise RuntimeError("Filtering dialog OK button is unavailable")
-        self.ok_button = ok_button
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        self.ok_button = add_preprocess_buttons(self, layout)
 
         self.bandpass_check.toggled.connect(self.toggle_bandpass)
         self.notch_check.toggled.connect(self.toggle_notch)
@@ -186,6 +128,27 @@ class FilteringDialog(BaseDialog):
             spin.valueChanged.connect(self._update_validation)
         self.toggle_bandpass(True)
         self.toggle_notch(False)
+
+    def _filter_section(self, title: str, *, checked: bool):
+        section, label, layout = create_preprocess_section(title, parent=self)
+        section.setObjectName("FilteringSection")
+        layout.setContentsMargins(12, 8, 12, 10)
+        layout.removeWidget(label)
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.addWidget(label)
+        header.addStretch()
+        toggle = create_preprocess_switch(checked=checked)
+        toggle.setAccessibleName(title)
+        header.addWidget(toggle)
+        layout.addLayout(header)
+        content = QWidget()
+        content.setObjectName("FilteringContent")
+        fields = QVBoxLayout(content)
+        fields.setContentsMargins(0, 0, 0, 0)
+        fields.setSpacing(6)
+        layout.addWidget(content)
+        return section, label, toggle, content, fields
 
     @staticmethod
     def _valid_sampling_rate(value: float | None) -> float | None:
@@ -253,9 +216,9 @@ class FilteringDialog(BaseDialog):
         return ""
 
     def _update_validation(self, *_args) -> None:
-        if not hasattr(self, "validation_label") or not hasattr(self, "ok_button"):
-            return
-        error = self._validation_error()
+        self._show_validation(self._validation_error())
+
+    def _show_validation(self, error: str) -> None:
         self.validation_label.setText(error)
         self.validation_label.setVisible(bool(error))
         self.ok_button.setEnabled(not error)
@@ -264,7 +227,7 @@ class FilteringDialog(BaseDialog):
     def accept(self) -> None:
         error = self._validation_error()
         if error:
-            self._update_validation()
+            self._show_validation(error)
             return
         lower = self.l_freq_spin.value() if self.bandpass_check.isChecked() else None
         upper = self.h_freq_spin.value() if self.bandpass_check.isChecked() else None

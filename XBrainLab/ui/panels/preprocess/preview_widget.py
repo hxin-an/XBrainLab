@@ -9,7 +9,15 @@ from typing import Any
 import numpy as np
 import pyqtgraph as pg
 from PyQt6 import sip
-from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import (
+    QEvent,
+    QObject,
+    QSignalBlocker,
+    Qt,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
 from PyQt6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
@@ -117,7 +125,7 @@ class PreviewWidget(QWidget):
         self.chan_combo.currentIndexChanged.connect(self._on_plot_param_changed)
         channel_model = self.chan_combo.model()
         if channel_model is not None:
-            channel_model.rowsInserted.connect(self._on_channels_inserted)
+            channel_model.rowsInserted.connect(self._show_channel_preview)
         self.ctrl_layout.addWidget(self.chan_combo)
 
         self.ctrl_layout.addSpacing(20)
@@ -234,10 +242,7 @@ class PreviewWidget(QWidget):
         self.plot_group.setLayout(plot_layout)
 
         layout.addWidget(self.plot_group)
-        self._set_preview_interactive(
-            False,
-            state="empty",
-        )
+        self._show_preview(self.empty_state)
 
     def _add_plot(self, title, vertical_axis, horizontal_axis):
         tab = QWidget()
@@ -558,37 +563,21 @@ class PreviewWidget(QWidget):
     def _on_plot_param_changed(self):
         """Start the debounce timer when a plot parameter changes."""
         self._refresh_event_legend_visibility()
-        if self._native_plot_shutdown:
-            return
-        self.plot_timer.start(50)  # Debounce
+        self._schedule_plot_update()
+
+    def _schedule_plot_update(self):
+        if not self._native_plot_shutdown:
+            self.plot_timer.start(50)
 
     def _on_time_slider_changed(self, value):
-        """Synchronize the spin box when the time slider moves.
-
-        Args:
-            value: New slider position (integer, 10x the time in seconds).
-
-        """
-        self.time_spin.blockSignals(True)
-        self.time_spin.setValue(value / 10.0)
-        self.time_spin.blockSignals(False)
-        if self._native_plot_shutdown:
-            return
-        self.plot_timer.start(50)
+        with QSignalBlocker(self.time_spin):
+            self.time_spin.setValue(value / 10.0)
+        self._schedule_plot_update()
 
     def _on_time_spin_changed(self, value):
-        """Synchronize the slider when the time spin box changes.
-
-        Args:
-            value: New time value in seconds (float).
-
-        """
-        self.time_slider.blockSignals(True)
-        self.time_slider.setValue(int(value * 10))
-        self.time_slider.blockSignals(False)
-        if self._native_plot_shutdown:
-            return
-        self.plot_timer.start(50)
+        with QSignalBlocker(self.time_slider):
+            self.time_slider.setValue(int(value * 10))
+        self._schedule_plot_update()
 
     def _mouse_moved_time(self, evt):
         self._update_crosshair(
@@ -644,7 +633,7 @@ class PreviewWidget(QWidget):
     def reset_view(self):
         """Clear plots and replace the canvas with an intentional empty state."""
         self._clear_preview()
-        self._set_preview_interactive(False, state="empty")
+        self._show_preview(self.empty_state)
 
     def show_locked_message(self, message: str):
         """Display a locked state and remove misleading interaction affordances."""
@@ -656,37 +645,48 @@ class PreviewWidget(QWidget):
                 "cannot be changed at this stage."
             )
         self.locked_state_detail.setText(detail)
-        self._set_preview_interactive(False, state="locked")
+        self._show_preview(self.locked_state)
 
     def show_unavailable_message(self, message: str) -> None:
         """Display an actionable preview failure without implying epoching."""
         self._clear_preview()
         detail = str(message).strip()
         self.unavailable_state_detail.setText(detail or PREVIEW_RENDER_FAILED_MESSAGE)
-        self._set_preview_interactive(False, state="unavailable")
+        self._show_preview(self.unavailable_state)
 
-    def _on_channels_inserted(self, *_args) -> None:
+    def update_channels(self, channels: tuple[str, ...], selected: int | None) -> None:
+        """Keep the model and selection intact when only the signal window changed."""
+        combo = self.chan_combo
+        with QSignalBlocker(combo):
+            if combo.count() != len(channels) or any(
+                combo.itemText(i) != channel for i, channel in enumerate(channels)
+            ):
+                combo.clear()
+                combo.addItems(list(channels))
+            else:
+                self._show_channel_preview()
+            if selected is not None:
+                combo.setCurrentIndex(selected)
+
+    def _show_channel_preview(self, *_args) -> None:
         """Restore preview controls when a new raw dataset publishes channels."""
         if self.chan_combo.count() <= 0:
             return
         self.plot_time.setTitle("")
         self.plot_freq.setTitle("")
-        self._set_preview_interactive(True, state="loaded")
+        if self.preview_stack.currentWidget() is not self.plot_content:
+            self._show_preview(self.plot_content)
 
     def _on_current_curve_data_changed(self, *_args) -> None:
         """Restore controls when a reset-to-raw path publishes signal data."""
         x_data = self.time_current_curve.xData
         if x_data is None or len(x_data) == 0:
             return
-        self._set_preview_interactive(True, state="loaded")
+        self._show_preview(self.plot_content)
 
-    def _set_preview_interactive(
-        self,
-        enabled: bool,
-        *,
-        state: str,
-    ) -> None:
-        """Keep plot and navigation affordances aligned with preview availability."""
+    def _show_preview(self, page: QWidget) -> None:
+        """The visible page determines whether navigation and plots are active."""
+        enabled = page is self.plot_content
         controls = (
             self.plot_tabs,
             self.channel_label,
@@ -699,136 +699,89 @@ class PreviewWidget(QWidget):
         )
         for control in controls:
             control.setEnabled(enabled)
-        self._preview_state = state
-        self.signal_legend.setVisible(state == "loaded")
+        self.signal_legend.setVisible(enabled)
         self._refresh_event_legend_visibility()
-        target = {
-            "loaded": self.plot_content,
-            "empty": self.empty_state,
-            "locked": self.locked_state,
-            "unavailable": self.unavailable_state,
-        }.get(state, self.empty_state)
-        self.preview_stack.setCurrentWidget(target)
-        self.locked_state_detail.setVisible(state == "locked")
+        self.preview_stack.setCurrentWidget(page)
+        self.locked_state_detail.setVisible(page is self.locked_state)
 
     def clear_plot_data(self):
         """Clear plotted data without deleting PyQtGraph graphics items."""
-        for curve_name in (
-            "time_original_curve",
-            "time_current_curve",
-            "freq_original_curve",
-            "freq_current_curve",
+        for curve in (
+            self.time_original_curve,
+            self.time_current_curve,
+            self.freq_original_curve,
+            self.freq_current_curve,
         ):
-            curve = getattr(self, curve_name, None)
-            if curve is not None:
-                curve.setData([], [])
-        for item_name in (
-            "v_line_time",
-            "h_line_time",
-            "label_time",
-            "v_line_freq",
-            "h_line_freq",
-            "label_freq",
+            curve.setData([], [])
+        for item in (
+            self.v_line_time,
+            self.h_line_time,
+            self.label_time,
+            self.v_line_freq,
+            self.h_line_freq,
+            self.label_freq,
         ):
-            item = getattr(self, item_name, None)
-            if item is not None:
-                item.hide()
+            item.hide()
         self.clear_time_event_markers()
 
     def clear_time_event_markers(self) -> None:
         """Hide reusable event markers without removing their Qt graphics items."""
-        for marker in getattr(self, "time_event_markers", []):
-            marker.hide()
-        for region in getattr(self, "time_excluded_regions", []):
-            region.hide()
-        self.event_legend.setToolTip("")
-        self.excluded_legend.setToolTip("")
-        self._refresh_event_legend_visibility()
+        self.show_time_event_markers([])
 
     def show_time_event_markers(
         self,
         events: list[tuple[float, str] | tuple[float, str, float]],
     ) -> None:
         """Show visible EEG event markers using a bounded reusable item pool."""
-        visible_events = [
+        visible = [
             self._event_marker_parts(event)
             for event in events[: self.MAX_EVENT_MARKERS]
         ]
-        self._ensure_time_event_marker_pool(len(visible_events))
-        excluded_region_count = sum(
-            1
-            for _onset, description, duration in visible_events
-            if self._is_excluded_annotation(description) and duration > 0
-        )
-        self._ensure_time_excluded_region_pool(excluded_region_count)
-        self.clear_time_event_markers()
-
-        next_region = 0
+        self._ensure_time_event_marker_pool(len(visible))
+        types: dict[str, None] = {}
+        exclusions: list[str] = []
+        region_count = 0
         for marker, (onset, description, duration) in zip(
-            self.time_event_markers,
-            visible_events,
-            strict=False,
+            self.time_event_markers, visible, strict=False
         ):
-            excluded = self._is_excluded_annotation(description)
+            excluded = description.casefold().startswith("bad")
+            tip = f"{description} ({duration:g} s)" if duration > 0 else description
             marker.setPos(onset)
             marker.setPen(
                 pg.mkPen(
-                    color=(
-                        Theme.ACCENT_ERROR
-                        if excluded
-                        else (Theme.ACCENT_SUCCESS + "80")
-                    ),
+                    color=Theme.ACCENT_ERROR
+                    if excluded
+                    else Theme.ACCENT_SUCCESS + "80",
                     width=1,
-                    style=(Qt.PenStyle.DashLine if excluded else Qt.PenStyle.SolidLine),
+                    style=Qt.PenStyle.DashLine if excluded else Qt.PenStyle.SolidLine,
                 )
             )
-            marker.setToolTip(self._event_tooltip(description, duration))
+            marker.setToolTip(tip)
             marker.show()
-            if excluded and duration > 0:
-                region = self.time_excluded_regions[next_region]
-                next_region += 1
-                region.setRegion((onset, onset + duration))
-                region.setToolTip(self._event_tooltip(description, duration))
-                region.show()
-        self._show_event_legend(visible_events)
+            if excluded:
+                exclusions.append(tip)
+                if duration > 0:
+                    self._ensure_time_excluded_region_pool(region_count + 1)
+                    region = self.time_excluded_regions[region_count]
+                    region_count += 1
+                    region.setRegion((onset, onset + duration))
+                    region.setToolTip(tip)
+                    region.show()
+            elif description:
+                types[description] = None
 
-    def _show_event_legend(
-        self,
-        events: list[tuple[float, str, float]],
-    ) -> None:
-        event_descriptions = list(
-            dict.fromkeys(
-                str(description).strip()
-                for _onset, description, _duration in events
-                if not self._is_excluded_annotation(description)
-                if str(description).strip()
-            )
-        )
-        if not event_descriptions:
-            self.event_legend.setToolTip("")
-        else:
-            event_count = len(event_descriptions)
-            self.event_legend.setToolTip(
-                f"{event_count} event "
-                f"{'type' if event_count == 1 else 'types'}: "
-                + ", ".join(event_descriptions)
-            )
-
-        excluded_events = [
-            (description, duration)
-            for _onset, description, duration in events
-            if self._is_excluded_annotation(description)
-        ]
-        if not excluded_events:
-            self.excluded_legend.setToolTip("")
-        else:
-            count = len(excluded_events)
-            self.excluded_legend.setToolTip(
-                f"{count} excluded {'segment' if count == 1 else 'segments'}: "
-                + ", ".join(
-                    self._event_tooltip(description, duration)
-                    for description, duration in excluded_events
-                )
+        for marker in self.time_event_markers[len(visible) :]:
+            marker.hide()
+        for region in self.time_excluded_regions[region_count:]:
+            region.hide()
+        for legend, label, entries in (
+            (self.event_legend, "event type", list(types)),
+            (self.excluded_legend, "excluded segment", exclusions),
+        ):
+            count = len(entries)
+            plural = "" if count == 1 else "s"
+            legend.setToolTip(
+                f"{count} {label}{plural}: " + ", ".join(entries) if count else ""
             )
         self._refresh_event_legend_visibility()
 
@@ -837,8 +790,7 @@ class PreviewWidget(QWidget):
         if not hasattr(self, "event_legend"):
             return
         time_preview_active = (
-            getattr(self, "_preview_state", "empty") == "loaded"
-            and self.plot_tabs.currentIndex() == 0
+            not self.signal_legend.isHidden() and self.plot_tabs.currentIndex() == 0
         )
         self.event_legend.setVisible(time_preview_active)
         self.excluded_legend.setVisible(time_preview_active)
@@ -901,19 +853,9 @@ class PreviewWidget(QWidget):
         event: tuple[float, str] | tuple[float, str, float],
     ) -> tuple[float, str, float]:
         onset = float(event[0])
-        description = str(event[1])
+        description = str(event[1]).strip()
         duration = max(float(event[2]), 0.0) if len(event) > 2 else 0.0
         return onset, description, duration
-
-    @staticmethod
-    def _is_excluded_annotation(description: str) -> bool:
-        """Follow MNE's explicit BAD-prefix exclusion convention."""
-        return str(description).strip().casefold().startswith("bad")
-
-    @staticmethod
-    def _event_tooltip(description: str, duration: float) -> str:
-        detail = str(description).strip()
-        return f"{detail} ({duration:g} s)" if duration > 0 else detail
 
     def _ensure_time_event_marker_pool(self, count: int) -> None:
         while len(self.time_event_markers) < count:

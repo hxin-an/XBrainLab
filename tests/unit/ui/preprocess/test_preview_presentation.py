@@ -38,7 +38,7 @@ def test_preprocess_event_markers_use_one_compact_legend(
 ) -> None:
     widget = preview_widget
     widget.show()
-    widget._set_preview_interactive(True, state="loaded")
+    widget.chan_combo.addItem("Cz")
 
     assert widget.signal_legend.isVisibleTo(widget)
     assert widget.loaded_signal_legend_text.text() == "Raw signal"
@@ -91,6 +91,14 @@ def test_preprocess_event_markers_use_one_compact_legend(
     }
     assert len(legend_y_positions) == 1
 
+    first = widget.time_event_markers[0]
+    widget.show_time_event_markers([(0.8, " BAD_boundary "), (0.9, "left")])
+    assert widget.time_event_markers[0] is first
+    assert first.toolTip() == "BAD_boundary"
+    assert widget.event_legend.toolTip() == "1 event type: left"
+    assert widget.excluded_legend.toolTip() == "1 excluded segment: BAD_boundary"
+    assert not any(region.isVisible() for region in widget.time_excluded_regions)
+    assert not any(marker.isVisible() for marker in widget.time_event_markers[2:])
     widget.clear_time_event_markers()
 
     assert widget.event_legend.isVisibleTo(widget)
@@ -108,10 +116,10 @@ def test_preprocess_signal_legend_only_appears_for_loaded_preview(
 
     assert not widget.signal_legend.isVisible()
 
-    widget._set_preview_interactive(True, state="loaded")
+    widget.chan_combo.addItem("Cz")
     assert widget.signal_legend.isVisibleTo(widget)
 
-    widget._set_preview_interactive(False, state="locked")
+    widget.show_locked_message("Preprocessing locked")
     assert not widget.signal_legend.isVisible()
 
 
@@ -122,7 +130,7 @@ def test_preprocess_signal_legend_fits_constrained_preview_width(
     widget = preview_widget
     widget.resize(700, 620)
     widget.show()
-    widget._set_preview_interactive(True, state="loaded")
+    widget.chan_combo.addItem("Cz")
     widget.show_time_event_markers(
         [
             (0.1, "left"),
@@ -167,7 +175,7 @@ def test_preprocess_signal_legend_shares_the_control_row_when_space_allows(
     inline_width += spacing * widget.ctrl_layout.count()
     widget.resize(max(1100, inline_width), 620)
     widget.show()
-    widget._set_preview_interactive(True, state="loaded")
+    widget.chan_combo.addItem("Cz")
     qtbot.wait(0)
 
     available_width = max(
@@ -205,7 +213,7 @@ def test_preprocess_psd_hides_time_only_event_legends(
 ) -> None:
     widget = preview_widget
     widget.show()
-    widget._set_preview_interactive(True, state="loaded")
+    widget.chan_combo.addItem("Cz")
     widget.show_time_event_markers(
         [
             (0.1, "left"),

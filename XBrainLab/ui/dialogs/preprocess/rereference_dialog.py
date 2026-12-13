@@ -4,17 +4,15 @@ from __future__ import annotations
 
 from PyQt6.QtWidgets import (
     QButtonGroup,
-    QDialogButtonBox,
     QLabel,
     QListWidget,
-    QPushButton,
     QRadioButton,
     QVBoxLayout,
 )
 
 from XBrainLab.ui.core.base_dialog import BaseDialog
-from XBrainLab.ui.dialogs.common import normalize_dialog_button_box
 from XBrainLab.ui.dialogs.preprocess.common import (
+    add_preprocess_buttons,
     configure_preprocess_dialog_layout,
     create_preprocess_section,
 )
@@ -30,14 +28,6 @@ class RereferenceDialog(BaseDialog):
             raise TypeError("channel_names must be a list of strings")
         self.channel_names = list(channel_names)
         self.reref_params: str | list[str] | None = None
-        self.reference_method_group: QButtonGroup
-        self.average_radio: QRadioButton
-        self.selected_channels_radio: QRadioButton
-        self.chan_list: QListWidget
-        self.validation_label: QLabel
-        self.ok_button: QPushButton
-        self.section_title: QLabel
-        self.channels_title: QLabel
         super().__init__(parent, title="Re-reference", width=460, height=420)
         self.fit_to_content(minimum_width=460)
 
@@ -77,19 +67,8 @@ class RereferenceDialog(BaseDialog):
         self.validation_label.hide()
         layout.addWidget(self.validation_label)
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
-        )
-        normalize_dialog_button_box(buttons)
-        ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        if not isinstance(ok_button, QPushButton):
-            raise RuntimeError("Re-reference dialog OK button is unavailable")
-        self.ok_button = ok_button
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        self.ok_button = add_preprocess_buttons(self, layout)
 
-        self.average_radio.toggled.connect(self._sync_reference_mode)
         self.selected_channels_radio.toggled.connect(self._sync_reference_mode)
         self.chan_list.itemSelectionChanged.connect(self._sync_reference_mode)
         self.average_radio.setChecked(True)
@@ -100,7 +79,7 @@ class RereferenceDialog(BaseDialog):
         self.chan_list.setEnabled(selected_mode)
         self.channels_title.setEnabled(selected_mode)
         valid = not selected_mode or bool(self.chan_list.selectedItems())
-        self.validation_label.setVisible(selected_mode and not valid)
+        self.validation_label.setVisible(not valid)
         self.ok_button.setEnabled(valid)
         self.fit_to_content(minimum_width=460)
 

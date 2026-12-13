@@ -2,8 +2,18 @@
 
 from __future__ import annotations
 
-from PyQt6.QtWidgets import QCheckBox, QFrame, QLabel, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import (
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QFrame,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
+from XBrainLab.ui.dialogs.common import normalize_dialog_button_box
 from XBrainLab.ui.styles import icon_path
 
 _DIALOG_MARGINS = (18, 12, 18, 12)
@@ -36,6 +46,21 @@ def configure_preprocess_dialog_layout(layout: QVBoxLayout) -> None:
     """Apply compact, DPI-safe spacing shared by preprocessing dialogs."""
     layout.setContentsMargins(*_DIALOG_MARGINS)
     layout.setSpacing(_DIALOG_SPACING)
+
+
+def add_preprocess_buttons(dialog: QDialog, layout: QVBoxLayout) -> QPushButton:
+    """Wire standard preprocessing actions and return OK for inline validation."""
+    buttons = QDialogButtonBox(
+        QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+    )
+    normalize_dialog_button_box(buttons)
+    ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+    if not isinstance(ok, QPushButton):
+        raise RuntimeError(f"{dialog.windowTitle()} dialog OK button is unavailable")
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    return ok
 
 
 def create_preprocess_section(

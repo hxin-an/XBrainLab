@@ -1,10 +1,11 @@
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import mne
 import numpy as np
 import pytest
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import QPersistentModelIndex, QTimer
 from PyQt6.QtWidgets import QMainWindow
 
 from XBrainLab.backend.application import (
@@ -86,6 +87,31 @@ def test_preprocess_panel_renders_only_application_query_publication(qtbot) -> N
 
     panel.plotter.plot_sample_data.assert_called_once_with(publication)
     assert panel.preview_widget.chan_combo.count() == 2
+
+
+def test_plot_refresh_reuses_channels_until_their_order_changes(qtbot):
+    panel = PreprocessPanel()
+    qtbot.addWidget(panel)
+    publication = _render_publication()
+    combo = panel.preview_widget.chan_combo
+    with patch(
+        "XBrainLab.ui.panels.preprocess.panel.query_preprocess_render",
+        return_value=publication,
+    ) as query:
+        panel.update_panel()
+        first = QPersistentModelIndex(combo.model().index(0, 0))
+        panel.update_plot_only()
+        assert first.isValid()
+        assert first.data() == "C3"
+        query.return_value = replace(
+            publication,
+            data=replace(
+                publication.data, channels=("C4", "C3"), selected_channel_index=1
+            ),
+        )
+        panel.update_plot_only()
+        assert [combo.itemText(i) for i in range(combo.count())] == ["C4", "C3"]
+        assert combo.currentIndex() == 1 and combo.currentText() == "C3"
 
 
 @pytest.mark.parametrize(

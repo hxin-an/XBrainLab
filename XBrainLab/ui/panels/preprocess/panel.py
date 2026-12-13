@@ -182,9 +182,7 @@ class PreprocessPanel(BasePanel):
     def _update_panel_content(self, *args):
         """Refresh the sidebar, history, and preview from application truth."""
         application_publication = self._read_panel_publication(self._publication_port)
-        # Update Sidebar
-        if hasattr(self, "sidebar"):
-            self.sidebar.update_sidebar(publication=application_publication)
+        self.sidebar.update_sidebar(publication=application_publication)
 
         if self._publication_port is not None and (
             application_publication is None or not application_publication.usable
@@ -231,16 +229,10 @@ class PreprocessPanel(BasePanel):
             )
             return
 
-        self.preview_widget.chan_combo.blockSignals(True)
-        self.preview_widget.chan_combo.clear()
-        self.preview_widget.chan_combo.addItems(list(data.channels))
-        selected_index = data.selected_channel_index
-        if selected_index is not None:
-            self.preview_widget.chan_combo.setCurrentIndex(selected_index)
-        self.preview_widget.chan_combo.blockSignals(False)
-
-        self.preview_widget.time_spin.setRange(0.0, data.cursor_max_seconds)
-        self.preview_widget.time_slider.setRange(
+        preview = self.preview_widget
+        preview.update_channels(data.channels, data.selected_channel_index)
+        preview.time_spin.setRange(0.0, data.cursor_max_seconds)
+        preview.time_slider.setRange(
             0,
             int(data.cursor_max_seconds * 10),
         )

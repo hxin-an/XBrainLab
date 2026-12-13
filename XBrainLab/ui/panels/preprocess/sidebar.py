@@ -1,5 +1,6 @@
 """Sidebar widget for the preprocessing panel with operations and execution controls."""
 
+from collections.abc import Callable
 from typing import Any
 
 from PyQt6.QtCore import Qt
@@ -145,26 +146,23 @@ class PreprocessSidebar(QWidget):
         ops_layout.setContentsMargins(0, 10, 0, 0)
         ops_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        self.btn_filter = QPushButton("Filtering")
-        self.btn_filter.setStyleSheet(Stylesheets.SIDEBAR_BTN)
-        self.btn_filter.clicked.connect(self.open_filtering)
+        def operation_button(text: str, action: Callable[[], None]) -> QPushButton:
+            button = QPushButton(text)
+            button.setStyleSheet(Stylesheets.SIDEBAR_BTN)
+            button.clicked.connect(action)
+            ops_layout.addWidget(button)
+            return button
 
-        self.btn_resample = QPushButton("Resample")
-        self.btn_resample.setStyleSheet(Stylesheets.SIDEBAR_BTN)
-        self.btn_resample.clicked.connect(self.open_resample)
-
-        self.btn_rereference = QPushButton("Re-reference")
-        self.btn_rereference.setStyleSheet(Stylesheets.SIDEBAR_BTN)
-        self.btn_rereference.clicked.connect(self.open_rereference)
-
-        self.btn_normalize = QPushButton("Normalize")
-        self.btn_normalize.setStyleSheet(Stylesheets.SIDEBAR_BTN)
-        self.btn_normalize.clicked.connect(self.open_normalize)
-
-        ops_layout.addWidget(self.btn_filter)
-        ops_layout.addWidget(self.btn_resample)
-        ops_layout.addWidget(self.btn_rereference)
-        ops_layout.addWidget(self.btn_normalize)
+        self.btn_filter = operation_button("Filtering", self.open_filtering)
+        self.btn_resample = operation_button("Resample", self.open_resample)
+        self.btn_rereference = operation_button("Re-reference", self.open_rereference)
+        self.btn_normalize = operation_button("Normalize", self.open_normalize)
+        self._operations = {
+            self.btn_filter: "Apply bandpass/notch filters",
+            self.btn_resample: "Change sampling rate",
+            self.btn_rereference: "Change reference",
+            self.btn_normalize: "Apply Z-Score or Min-Max normalization",
+        }
 
         layout.addWidget(ops_group)
         layout.addSpacing(Stylesheets.SIDEBAR_GROUP_GAP)
@@ -207,6 +205,7 @@ class PreprocessSidebar(QWidget):
         self.btn_reset.clicked.connect(self.reset_preprocess)
         exec_layout.addWidget(self.btn_reset)
 
+        self._mutation_buttons = (*self._operations, self.btn_epoch, self.btn_reset)
         layout.addWidget(exec_group)
 
         layout.addStretch()
@@ -241,7 +240,8 @@ class PreprocessSidebar(QWidget):
             Qt.CursorShape.WaitCursor if busy else Qt.CursorShape.ArrowCursor
         )
         if busy:
-            self._apply_operation_busy_state()
+            for control in self._mutation_buttons:
+                control.setEnabled(False)
             return
         publication_reader = getattr(
             self.panel,
@@ -252,19 +252,6 @@ class PreprocessSidebar(QWidget):
             self.update_sidebar(publication=publication_reader())
         else:
             self.update_sidebar()
-
-    def _apply_operation_busy_state(self) -> None:
-        if not self._operation_busy:
-            return
-        for control in (
-            self.btn_filter,
-            self.btn_resample,
-            self.btn_rereference,
-            self.btn_normalize,
-            self.btn_epoch,
-            self.btn_reset,
-        ):
-            control.setEnabled(False)
 
     def _preprocessed_channel_names_for_rereference(
         self,
@@ -316,28 +303,26 @@ class PreprocessSidebar(QWidget):
         reset = capabilities.get(CommandName.RESET_PREPROCESS)
         import_finishing = self._import_is_finishing()
         self.import_finishing_label.setVisible(import_finishing)
-        available = not (import_finishing or self._operation_busy)
+        available = not self._operation_busy
         preprocess_enabled = preprocess is not None and preprocess.enabled
         epoch_enabled = epoch is not None and epoch.enabled
         reset_enabled = reset is not None and reset.enabled and not is_epoched
 
-        for button, tooltip in (
-            (self.btn_filter, "Apply bandpass/notch filters"),
-            (self.btn_resample, "Change sampling rate"),
-            (self.btn_rereference, "Change reference"),
-            (self.btn_normalize, "Apply Z-Score or Min-Max normalization"),
-        ):
-            button.setEnabled(available and preprocess_enabled)
-            button.setToolTip(
-                tooltip
-                if preprocess_enabled
-                else blocked_reason(preprocess, _PREPROCESS_AVAILABILITY_UNAVAILABLE)
-            )
-        self.btn_epoch.setEnabled(available and epoch_enabled)
-        self.btn_reset.setEnabled(available and reset_enabled)
         if import_finishing:
+            for button in self._mutation_buttons:
+                button.setEnabled(False)
             self._set_import_finishing_tooltips()
             return
+        reason = (
+            None
+            if preprocess_enabled
+            else blocked_reason(preprocess, _PREPROCESS_AVAILABILITY_UNAVAILABLE)
+        )
+        for button, tooltip in self._operations.items():
+            button.setEnabled(available and preprocess_enabled)
+            button.setToolTip(tooltip if reason is None else reason)
+        self.btn_epoch.setEnabled(available and epoch_enabled)
+        self.btn_reset.setEnabled(available and reset_enabled)
         self.btn_epoch.setText(
             "EEG Epochs Created"
             if is_epoched and not epoch_enabled
@@ -363,14 +348,7 @@ class PreprocessSidebar(QWidget):
         return bool(checker()) if callable(checker) else False
 
     def _set_import_finishing_tooltips(self) -> None:
-        for button in (
-            self.btn_filter,
-            self.btn_resample,
-            self.btn_rereference,
-            self.btn_normalize,
-            self.btn_epoch,
-            self.btn_reset,
-        ):
+        for button in self._mutation_buttons:
             button.setToolTip(_IMPORT_FINISHING_MESSAGE)
 
     def _guard_import_finishing(self) -> bool:
@@ -388,24 +366,42 @@ class PreprocessSidebar(QWidget):
             return
         logger.info(message)
 
-    def _begin_preprocess_review(self, blocked_title: str) -> int | None:
-        """Bind the dialog to its admitted publication before collecting input."""
+    def _review_preprocess(
+        self,
+        name: str,
+        propose: Callable[[int], PreprocessCommand | None],
+        *,
+        success_message: str | None = None,
+    ) -> None:
+        """Bind both the dialog input and its command to the reviewed publication."""
         if self._guard_import_finishing():
-            return None
+            return
         review = get_command_review_context(self, CommandName.PREPROCESS)
+        title = f"{name} Blocked"
         if review is None:
-            show_warning(self, blocked_title, _PREPROCESS_AVAILABILITY_UNAVAILABLE)
-            return None
+            show_warning(self, title, _PREPROCESS_AVAILABILITY_UNAVAILABLE)
+            return
         if not review.capability.enabled:
             show_warning(
                 self,
-                blocked_title,
+                title,
                 blocked_reason(
                     review.capability, "Load raw data before applying preprocessing."
                 ),
             )
-            return None
-        return review.publication_generation
+            return
+        generation = review.publication_generation
+        if generation is None:
+            return
+        command = propose(generation)
+        if command is not None:
+            self._execute_preprocess_command(
+                command,
+                blocked_title=title,
+                success_message=success_message,
+                expected_publication_generation=generation,
+                stale_review_title=f"Review {name} Again",
+            )
 
     def _execute_preprocess_command(
         self,
@@ -468,108 +464,66 @@ class PreprocessSidebar(QWidget):
         return InteractionOutcome.blocked(CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE)
 
     def open_filtering(self):
-        """Open the filtering dialog and apply bandpass/notch filters."""
-        expected_generation = self._begin_preprocess_review("Filtering Blocked")
-        if expected_generation is None:
-            return
-        dialog = FilteringDialog(
-            self,
-            sampling_rate_hz=query_filter_sampling_rate(
-                self.panel, expected_generation
-            ),
+        def propose(generation: int) -> PreprocessCommand | None:
+            dialog = FilteringDialog(
+                self,
+                sampling_rate_hz=query_filter_sampling_rate(self.panel, generation),
+            )
+            if not dialog.exec() or not (params := dialog.get_result()):
+                return None
+            low, high, notch = params
+            if low is None or high is None:
+                return PreprocessCommand(PreprocessOperation.NOTCH, notch_freq=notch)
+            return PreprocessCommand(
+                PreprocessOperation.BANDPASS,
+                low_freq=low,
+                high_freq=high,
+                notch_freq=notch,
+            )
+
+        self._review_preprocess(
+            "Filtering", propose, success_message="Filtering applied."
         )
-        if dialog.exec():
-            params = dialog.get_result()
-            if params:
-                l_freq, h_freq, notch_freqs = params
-                command = (
-                    PreprocessCommand(
-                        operation=PreprocessOperation.BANDPASS,
-                        low_freq=l_freq,
-                        high_freq=h_freq,
-                        notch_freq=notch_freqs,
-                    )
-                    if l_freq is not None and h_freq is not None
-                    else PreprocessCommand(
-                        operation=PreprocessOperation.NOTCH,
-                        notch_freq=notch_freqs,
-                    )
-                )
-                self._execute_preprocess_command(
-                    command,
-                    blocked_title="Filtering Blocked",
-                    success_message="Filtering applied.",
-                    expected_publication_generation=expected_generation,
-                    stale_review_title="Review Filtering Again",
-                )
 
     def open_resample(self):
-        """Open the resample dialog and change the sampling rate."""
-        expected_generation = self._begin_preprocess_review("Resampling Blocked")
-        if expected_generation is None:
-            return
-        dialog = ResampleDialog(self)
-        if dialog.exec():
-            sfreq = dialog.get_result()
-            if sfreq:
-                rate = int(sfreq)
-                self._execute_preprocess_command(
-                    PreprocessCommand(
-                        operation=PreprocessOperation.RESAMPLE,
-                        rate=rate,
-                    ),
-                    blocked_title="Resampling Blocked",
-                    success_message="Resampling applied.",
-                    expected_publication_generation=expected_generation,
-                    stale_review_title="Review Resampling Again",
-                )
+        def propose(_generation: int) -> PreprocessCommand | None:
+            dialog = ResampleDialog(self)
+            if not dialog.exec() or not (rate := dialog.get_result()):
+                return None
+            return PreprocessCommand(PreprocessOperation.RESAMPLE, rate=int(rate))
+
+        self._review_preprocess(
+            "Resampling", propose, success_message="Resampling applied."
+        )
 
     def open_rereference(self):
-        """Open the re-reference dialog and apply the new reference."""
-        expected_generation = self._begin_preprocess_review("Re-reference Blocked")
-        if expected_generation is None:
-            return
-        channel_names = self._preprocessed_channel_names_for_rereference(
-            expected_publication_generation=expected_generation,
+        def propose(generation: int) -> PreprocessCommand | None:
+            names = self._preprocessed_channel_names_for_rereference(
+                expected_publication_generation=generation,
+            )
+            if names is None:
+                return None
+            dialog = RereferenceDialog(self, names)
+            if not dialog.exec() or not (reference := dialog.get_result()):
+                return None
+            return PreprocessCommand(
+                PreprocessOperation.REREFERENCE,
+                method=reference if isinstance(reference, str) else None,
+                channels=reference if isinstance(reference, list) else None,
+            )
+
+        self._review_preprocess(
+            "Re-reference", propose, success_message="Re-reference applied."
         )
-        if channel_names is None:
-            return
-        dialog = RereferenceDialog(self, channel_names)
-        if dialog.exec():
-            ref_channels = dialog.get_result()
-            if ref_channels:
-                self._execute_preprocess_command(
-                    PreprocessCommand(
-                        operation=PreprocessOperation.REREFERENCE,
-                        method=ref_channels if isinstance(ref_channels, str) else None,
-                        channels=ref_channels
-                        if isinstance(ref_channels, list)
-                        else None,
-                    ),
-                    blocked_title="Re-reference Blocked",
-                    success_message="Re-reference applied.",
-                    expected_publication_generation=expected_generation,
-                    stale_review_title="Review Re-reference Again",
-                )
 
     def open_normalize(self):
-        """Open the normalization dialog and apply the selected method."""
-        expected_generation = self._begin_preprocess_review("Normalization Blocked")
-        if expected_generation is None:
-            return
-        dialog = NormalizeDialog(self)
-        if dialog.exec():
-            method = dialog.get_result()
-            if method:
-                self._execute_preprocess_command(
-                    PreprocessCommand(
-                        operation=PreprocessOperation.NORMALIZE,
-                        method=method,
-                    ),
-                    blocked_title="Normalization Blocked",
-                    expected_publication_generation=expected_generation,
-                    stale_review_title="Review Normalization Again",
-                )
+        def propose(_generation: int) -> PreprocessCommand | None:
+            dialog = NormalizeDialog(self)
+            if not dialog.exec() or not (method := dialog.get_result()):
+                return None
+            return PreprocessCommand(PreprocessOperation.NORMALIZE, method=method)
+
+        self._review_preprocess("Normalization", propose)
 
     def open_epoching(
         self,
@@ -588,6 +542,8 @@ class PreprocessSidebar(QWidget):
             return InteractionOutcome.blocked(message)
 
         epoch_capability = dialog_context.capability
+        epoch_handoff = dialog_context.epoch_handoff
+        epoch_setup = dialog_context.epoch_setup
         if epoch_capability is None:
             message = dialog_context.unavailable_reason or (
                 "Creating EEG epochs is unavailable because workflow state "
@@ -597,18 +553,10 @@ class PreprocessSidebar(QWidget):
             return InteractionOutcome.blocked(message)
         if not epoch_capability.enabled:
             message = blocked_reason(
-                epoch_capability,
-                "Creating EEG epochs is not available.",
+                epoch_capability, "Creating EEG epochs is not available."
             )
-            show_warning(
-                self,
-                "Create EEG Epochs Blocked",
-                message,
-            )
+            show_warning(self, "Create EEG Epochs Blocked", message)
             return InteractionOutcome.blocked(message)
-
-        epoch_handoff = dialog_context.epoch_handoff
-        epoch_setup = dialog_context.epoch_setup
         if epoch_handoff is None or epoch_setup is None:
             message = "EEG epoch setup is unavailable."
             show_warning(self, "Create EEG Epochs Blocked", message)

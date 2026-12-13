@@ -122,7 +122,7 @@ class PreprocessPlotter:
                         event.label,
                         event.duration_seconds,
                     )
-                    for event in data.events
+                    for event in data.events[: self.widget.MAX_EVENT_MARKERS]
                 ]
             )
 
