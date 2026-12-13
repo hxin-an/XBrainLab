@@ -13,7 +13,8 @@ import importlib.metadata
 import importlib.util
 import inspect
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from threading import RLock
 from types import ModuleType
@@ -106,80 +107,82 @@ class BraindecodeProviderStatus:
     checked: bool
 
 
-def _parameter(key: str, label: str, default: Any, description: str) -> ModelParameter:
-    return ModelParameter(key=key, label=label, default=default, tooltip=description)
-
-
 _BRAINCDECODE_PARAMETERS: dict[str, tuple[ModelParameter, ...]] = {
     "EEGNet": (
-        _parameter("F1", "Temporal filters", 8, "Number of temporal filters."),
-        _parameter("D", "Depth multiplier", 2, "Spatial filters per temporal filter."),
-        _parameter(
+        ModelParameter("F1", "Temporal filters", 8, "Number of temporal filters."),
+        ModelParameter(
+            "D", "Depth multiplier", 2, "Spatial filters per temporal filter."
+        ),
+        ModelParameter(
             "F2",
             "Pointwise filters",
             None,
             "Pointwise filters; None derives F1 x D.",
         ),
-        _parameter(
+        ModelParameter(
             "kernel_length",
             "Temporal kernel",
             64,
             "Temporal kernel length in samples.",
         ),
-        _parameter("drop_prob", "Dropout", 0.25, "Dropout probability."),
+        ModelParameter("drop_prob", "Dropout", 0.25, "Dropout probability."),
     ),
     "ShallowFBCSPNet": (
-        _parameter(
+        ModelParameter(
             "n_filters_time", "Temporal filters", 40, "Number of temporal filters."
         ),
-        _parameter(
+        ModelParameter(
             "filter_time_length",
             "Temporal kernel",
             25,
             "Temporal kernel length in samples.",
         ),
-        _parameter(
+        ModelParameter(
             "n_filters_spat", "Spatial filters", 40, "Number of spatial filters."
         ),
-        _parameter(
+        ModelParameter(
             "pool_time_length", "Pooling window", 75, "Pooling window in samples."
         ),
-        _parameter(
+        ModelParameter(
             "pool_time_stride", "Pooling stride", 15, "Pooling stride in samples."
         ),
-        _parameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
+        ModelParameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
     ),
     "Deep4Net": (
-        _parameter(
+        ModelParameter(
             "n_filters_time", "Temporal filters", 25, "First temporal-filter count."
         ),
-        _parameter(
+        ModelParameter(
             "filter_time_length",
             "Temporal kernel",
             10,
             "First temporal kernel in samples.",
         ),
-        _parameter(
+        ModelParameter(
             "n_filters_spat", "Spatial filters", 25, "First spatial-filter count."
         ),
-        _parameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
+        ModelParameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
     ),
     "EEGConformer": (
-        _parameter(
+        ModelParameter(
             "n_filters_time",
             "Temporal filters",
             40,
             "Convolutional temporal-filter count.",
         ),
-        _parameter(
+        ModelParameter(
             "num_layers",
             "Transformer layers",
             6,
             "Number of transformer encoder layers.",
         ),
-        _parameter("num_heads", "Attention heads", 10, "Number of attention heads."),
-        _parameter("drop_prob", "Dropout", 0.5, "Convolutional dropout probability."),
-        _parameter(
+        ModelParameter(
+            "num_heads", "Attention heads", 10, "Number of attention heads."
+        ),
+        ModelParameter(
+            "drop_prob", "Dropout", 0.5, "Convolutional dropout probability."
+        ),
+        ModelParameter(
             "att_drop_prob",
             "Attention dropout",
             0.5,
@@ -187,107 +190,115 @@ _BRAINCDECODE_PARAMETERS: dict[str, tuple[ModelParameter, ...]] = {
         ),
     ),
     "ATCNet": (
-        _parameter(
+        ModelParameter(
             "conv_block_n_filters",
             "Convolution filters",
             16,
             "Convolution-block filter count.",
         ),
-        _parameter(
+        ModelParameter(
             "n_windows",
             "Attention windows",
             5,
             "Number of temporal attention windows.",
         ),
-        _parameter("num_heads", "Attention heads", 2, "Number of attention heads."),
-        _parameter("tcn_depth", "TCN depth", 2, "Temporal-convolution network depth."),
-        _parameter(
+        ModelParameter("num_heads", "Attention heads", 2, "Number of attention heads."),
+        ModelParameter(
+            "tcn_depth", "TCN depth", 2, "Temporal-convolution network depth."
+        ),
+        ModelParameter(
             "conv_block_dropout",
             "Convolution dropout",
             0.3,
             "Convolution-block dropout probability.",
         ),
-        _parameter("tcn_drop_prob", "TCN dropout", 0.3, "TCN dropout probability."),
+        ModelParameter("tcn_drop_prob", "TCN dropout", 0.3, "TCN dropout probability."),
     ),
     "EEGInceptionERP": (
-        _parameter(
+        ModelParameter(
             "n_filters", "Inception filters", 8, "Filters per inception branch."
         ),
-        _parameter(
+        ModelParameter(
             "depth_multiplier",
             "Depth multiplier",
             2,
             "Depthwise convolution multiplier.",
         ),
-        _parameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
+        ModelParameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
     ),
     "SCCNet": (
-        _parameter(
+        ModelParameter(
             "n_spatial_filters",
             "Spatial filters",
             22,
             "First spatial-filter count.",
         ),
-        _parameter(
+        ModelParameter(
             "n_spatial_filters_smooth",
             "Smoothed spatial filters",
             20,
             "Spatio-temporal filter count.",
         ),
-        _parameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
+        ModelParameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
     ),
     "EEGNeX": (
-        _parameter("filter_1", "First filters", 8, "First convolution filter count."),
-        _parameter(
+        ModelParameter(
+            "filter_1", "First filters", 8, "First convolution filter count."
+        ),
+        ModelParameter(
             "filter_2", "Second filters", 32, "Second convolution filter count."
         ),
-        _parameter(
+        ModelParameter(
             "depth_multiplier",
             "Depth multiplier",
             2,
             "Depthwise convolution multiplier.",
         ),
-        _parameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
+        ModelParameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
     ),
     "EEGITNet": (
-        _parameter("n_filters_time", "Temporal filters", 2, "Temporal filter count."),
-        _parameter(
+        ModelParameter(
+            "n_filters_time", "Temporal filters", 2, "Temporal filter count."
+        ),
+        ModelParameter(
             "kernel_length",
             "Temporal kernel",
             16,
             "Temporal kernel length in samples.",
         ),
-        _parameter("pool_kernel", "Pooling window", 4, "Pooling window in samples."),
-        _parameter(
+        ModelParameter(
+            "pool_kernel", "Pooling window", 4, "Pooling window in samples."
+        ),
+        ModelParameter(
             "tcn_in_channel",
             "TCN channels",
             14,
             "Input channels for the TCN block.",
         ),
-        _parameter("drop_prob", "Dropout", 0.4, "Dropout probability."),
+        ModelParameter("drop_prob", "Dropout", 0.4, "Dropout probability."),
     ),
     "CTNet": (
-        _parameter("num_heads", "Attention heads", 4, "Number of attention heads."),
-        _parameter(
+        ModelParameter("num_heads", "Attention heads", 4, "Number of attention heads."),
+        ModelParameter(
             "embed_dim", "Embedding size", 40, "Transformer embedding dimension."
         ),
-        _parameter(
+        ModelParameter(
             "num_layers", "Transformer layers", 6, "Number of transformer layers."
         ),
-        _parameter(
+        ModelParameter(
             "kernel_size",
             "Temporal kernel",
             64,
             "Temporal kernel length in samples.",
         ),
-        _parameter(
+        ModelParameter(
             "depth_multiplier",
             "Depth multiplier",
             2,
             "Depthwise convolution multiplier.",
         ),
-        _parameter("cnn_drop_prob", "CNN dropout", 0.3, "CNN dropout probability."),
-        _parameter(
+        ModelParameter("cnn_drop_prob", "CNN dropout", 0.3, "CNN dropout probability."),
+        ModelParameter(
             "final_drop_prob",
             "Final dropout",
             0.5,
@@ -314,14 +325,22 @@ _PARAMETER_LABELS = {
 }
 
 
+@contextmanager
+def _upstream_style_scope() -> Iterator[None]:
+    # Provider imports and constructors can change global Seaborn/Matplotlib
+    # settings. Restore the product plot style even on import failure.
+    matplotlib = importlib.import_module("matplotlib")
+    with _BRAINCDECODE_MATPLOTLIB_STYLE_LOCK, matplotlib.rc_context():
+        yield
+
+
 def braindecode_provider_status() -> BraindecodeProviderStatus:
     """Run the provider import preflight and return a fail-closed status."""
     installation_status = _braindecode_installation_status()
     if not installation_status.available:
         return installation_status
     try:
-        matplotlib = importlib.import_module("matplotlib")
-        with _BRAINCDECODE_MATPLOTLIB_STYLE_LOCK, matplotlib.rc_context():
+        with _upstream_style_scope():
             importlib.import_module("braindecode.models.eegnet")
     except Exception as exc:
         return BraindecodeProviderStatus(
@@ -343,16 +362,15 @@ def braindecode_provider_status() -> BraindecodeProviderStatus:
 
 def _braindecode_installation_status() -> BraindecodeProviderStatus:
     """Inspect package identity without importing the heavyweight provider."""
-    if importlib.util.find_spec("braindecode") is None:
-        return BraindecodeProviderStatus(
-            available=False,
-            installed_version=None,
-            reason=f"{BRAINCDECODE_SOURCE_REVISION} is not installed.",
-            checked=True,
-        )
     try:
-        installed_version = importlib.metadata.version("braindecode")
+        installed_version = (
+            importlib.metadata.version("braindecode")
+            if importlib.util.find_spec("braindecode") is not None
+            else None
+        )
     except importlib.metadata.PackageNotFoundError:
+        installed_version = None
+    if installed_version is None:
         return BraindecodeProviderStatus(
             available=False,
             installed_version=None,
@@ -513,7 +531,6 @@ def _braindecode_model_spec(
         model_id = f"legacy.braindecode.{entry.class_name.casefold()}"
         display_name = f"{entry.class_name} (Local recovery)"
         revision = LEGACY_BRAINCDECODE_SOURCE_REVISION
-        factory = _legacy_braindecode_factory(entry)
         aliases = ()
         provider_reason = entry.legacy_unavailable_reason
     else:
@@ -521,7 +538,6 @@ def _braindecode_model_spec(
         model_id = entry.model_id
         display_name = entry.display_name
         revision = BRAINCDECODE_SOURCE_REVISION
-        factory = _braindecode_factory(entry)
         aliases = (entry.class_name,)
         provider_reason = ""
         if not provider_status.checked:
@@ -543,7 +559,7 @@ def _braindecode_model_spec(
         model_id=model_id,
         display_name=display_name,
         source=provider,
-        factory=factory,
+        factory=_braindecode_factory(entry, legacy=provider_status is None),
         parameters=_BRAINCDECODE_PARAMETERS.get(entry.class_name, ()),
         provider=provider,
         source_revision=revision,
@@ -561,38 +577,26 @@ def _braindecode_model_spec(
     )
 
 
-def _braindecode_factory(entry: BraindecodeCatalogEntry) -> ModelFactory:
+def _braindecode_factory(
+    entry: BraindecodeCatalogEntry, *, legacy: bool
+) -> ModelFactory:
+    module_name = entry.module_name
+    if legacy:
+        module_name = module_name.replace(
+            "braindecode.models",
+            "XBrainLab.backend.model_base.legacy_braindecode.models",
+            1,
+        )
+
     def build_model(**kwargs: Any) -> Any:
-        # Braindecode imports visualization helpers that apply a global
-        # Seaborn/Matplotlib theme. Model construction is a backend operation;
-        # it must not silently change geometry and fonts in later product plots.
-        matplotlib = importlib.import_module("matplotlib")
-        with _BRAINCDECODE_MATPLOTLIB_STYLE_LOCK, matplotlib.rc_context():
-            models = importlib.import_module(entry.module_name)
+        with nullcontext() if legacy else _upstream_style_scope():
+            models = importlib.import_module(module_name)
             model_class = getattr(models, entry.class_name)
             required = _adapt_braindecode_inputs(entry, kwargs)
             return model_class(**required, **kwargs)
 
-    build_model.__name__ = f"Braindecode{entry.class_name}"
-    build_model.__xbrainlab_accepts_signal_context__ = True  # type: ignore[attr-defined]
-    build_model.__xbrainlab_required_signal_context_inputs__ = entry.required_inputs  # type: ignore[attr-defined]
-    return build_model
-
-
-def _legacy_braindecode_factory(entry: BraindecodeCatalogEntry) -> ModelFactory:
-    module_name = entry.module_name.replace(
-        "braindecode.models",
-        "XBrainLab.backend.model_base.legacy_braindecode.models",
-        1,
-    )
-
-    def build_model(**kwargs: Any) -> Any:
-        model_module = importlib.import_module(module_name)
-        model_class = getattr(model_module, entry.class_name)
-        required = _adapt_braindecode_inputs(entry, kwargs)
-        return model_class(**required, **kwargs)
-
-    build_model.__name__ = f"LegacyBraindecode{entry.class_name}"
+    prefix = "LegacyBraindecode" if legacy else "Braindecode"
+    build_model.__name__ = f"{prefix}{entry.class_name}"
     build_model.__xbrainlab_accepts_signal_context__ = True  # type: ignore[attr-defined]
     build_model.__xbrainlab_required_signal_context_inputs__ = entry.required_inputs  # type: ignore[attr-defined]
     return build_model
@@ -666,20 +670,19 @@ def _dataset_unavailable_reason(
             "AttnSleep requires a single-channel 30-second epoch at 100 Hz "
             "(3,000 samples) or 125 Hz (3,750 samples)."
         )
-    if class_name == "Labram":
-        if not _matches_labram_channel_order(chs_info, channels):
-            return (
-                "Labram requires its canonical 128-channel order. Use "
-                "InterpolatedLaBraM with a reviewed montage for other layouts."
-            )
-        if samples is None or samples % 200:
-            return "Labram requires an epoch length divisible by 200 samples."
-    if class_name == "InterpolatedLaBraM" and (samples is None or samples % 200):
-        return "InterpolatedLaBraM requires an epoch length divisible by 200 samples."
-    if class_name == "LUNA" and (samples is None or samples % 40):
-        return "LUNA requires an epoch length divisible by 40 samples."
-    if class_name == "CBraMod" and (samples is None or samples % 200):
-        return "CBraMod requires an epoch length divisible by 200 samples."
+    if class_name == "Labram" and not _matches_labram_channel_order(chs_info, channels):
+        return (
+            "Labram requires its canonical 128-channel order. Use "
+            "InterpolatedLaBraM with a reviewed montage for other layouts."
+        )
+    divisor = {
+        "Labram": 200,
+        "InterpolatedLaBraM": 200,
+        "LUNA": 40,
+        "CBraMod": 200,
+    }.get(class_name)
+    if divisor and (samples is None or samples % divisor):
+        return f"{class_name} requires an epoch length divisible by {divisor} samples."
     if class_name == "EEGDINO" and (channels is None or channels > 19):
         return "EEGDINO currently supports at most 19 channels."
     return ""
@@ -764,12 +767,7 @@ def _local_model_spec(class_name: str, model_class: type) -> ModelSpec:
         source="xbrainlab",
         factory=model_class,
         parameters=tuple(parameters),
-        provider="xbrainlab",
-        source_revision="xbrainlab",
-        family="Local",
-        task="classification",
         aliases=(class_name,),
-        license_id="XBrainLab",
         required_inputs=("n_classes", "channels", "samples", "sfreq"),
         legacy_copy_allowed=True,
     )

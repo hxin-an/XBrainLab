@@ -372,13 +372,34 @@ def test_advisory_preview_does_not_consume_submitted_provenance():
     assert service.preview(context) == committed
 
 
-def test_service_has_no_resource_checker_or_resource_cache_state():
-    service = TrainingRecommendationService()
+def test_transfer_rollback_restores_pending_edits_and_source_recommendation():
+    source = TrainingRecommendationService()
+    destination = TrainingRecommendationService()
+    original = source.recommend(_context(device="cuda:0"))
+    context = _context()
+    saved = _Option(99, 32, 0.001, "Adam", "Best validation loss")
+    destination.note_configuration_submitted({TrainingRecommendationField.EPOCHS})
 
+    with (
+        pytest.raises(RuntimeError, match="cancelled"),
+        destination.adopt_for_new_session(source),
+    ):
+        assert destination.preview(_context(device="cuda:0")) is original
+        raise RuntimeError("cancelled")
+
+    assert (
+        source.for_state_snapshot(_context(device="cuda:0"), current_option=None)
+        is original
+    )
+    restored = destination.for_state_snapshot(context, current_option=saved)
+    assert restored is not None
+    assert restored.values.epochs == 99
+    assert restored.manual_fields == (TrainingRecommendationField.EPOCHS,)
+
+
+def test_repeated_gpu_recommendation_reuses_the_metadata_cap():
+    service = TrainingRecommendationService()
     first = service.recommend(_context(device="cuda:0"))
     second = service.recommend(_context(device="cuda:0"))
-
     assert first is second
     assert first.values.batch_size == SAFE_UNKNOWN_VRAM_BATCH_SIZE
-    assert not hasattr(service, "_resource_checker")
-    assert not hasattr(service, "_resource_evaluated")

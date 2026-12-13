@@ -260,6 +260,13 @@ def test_braindecode_provider_status_rejects_import_failure(monkeypatch) -> None
     assert status.available is False
     assert status.installed_version == "1.6.1"
     assert "ImportError" in status.reason
+    specs = discover_braindecode_model_specs(provider_status=status)
+
+    assert specs
+    assert all(spec.available is False for spec in specs)
+    assert all(
+        "provider could not be loaded" in spec.unavailable_reason for spec in specs
+    )
 
 
 def test_braindecode_provider_preflight_contains_matplotlib_style_changes(
@@ -286,29 +293,6 @@ def test_braindecode_provider_preflight_contains_matplotlib_style_changes(
 
     assert status.available is True
     assert matplotlib.rcParams["font.size"] == original_font_size
-
-
-def test_broken_provider_disables_visible_upstream_projection(monkeypatch) -> None:
-    monkeypatch.setattr(
-        model_catalog.importlib.util, "find_spec", lambda _name: object()
-    )
-    monkeypatch.setattr(
-        model_catalog.importlib.metadata, "version", lambda _name: "1.6.1"
-    )
-
-    def fail_import(_name: str):
-        raise ImportError("missing transitive dependency")
-
-    monkeypatch.setattr(model_catalog.importlib, "import_module", fail_import)
-
-    status = braindecode_provider_status()
-    specs = discover_braindecode_model_specs(provider_status=status)
-
-    assert specs
-    assert all(spec.available is False for spec in specs)
-    assert all(
-        "provider could not be loaded" in spec.unavailable_reason for spec in specs
-    )
 
 
 def test_checked_provider_enables_only_eligible_projection() -> None:
@@ -344,44 +328,30 @@ def test_unchecked_provider_cannot_enable_projection_without_reason() -> None:
     assert "not been checked" in eegnet.unavailable_reason
 
 
-def test_catalog_import_does_not_eagerly_import_braindecode_models() -> None:
+def test_catalog_discovery_stays_lazy_through_dataset_projection() -> None:
+    script = """
+import sys
+from XBrainLab.backend import model_base
+from XBrainLab.backend.model_base.model_catalog import (
+    BraindecodeProviderStatus, discover_braindecode_model_specs, discover_model_specs,
+)
+
+assert 'braindecode.models' not in sys.modules
+discover_model_specs(model_base)
+assert 'braindecode.models' not in sys.modules
+discover_braindecode_model_specs(
+    provider_status=BraindecodeProviderStatus(True, '1.6.1', '', True),
+    signal_context={'channels': 22, 'samples': 256, 'sfreq': 128.0, 'chs_info': []},
+)
+assert 'braindecode.models' not in sys.modules
+"""
     process = subprocess.run(  # noqa: S603 - current interpreter, fixed test code
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys; "
-                "import XBrainLab.backend.model_base.model_catalog; "
-                "assert 'braindecode.models' not in sys.modules"
-            ),
-        ],
+        [sys.executable, "-c", script],
         check=False,
         capture_output=True,
         text=True,
+        timeout=60,
     )
-
-    assert process.returncode == 0, process.stderr
-
-
-def test_catalog_discovery_does_not_import_braindecode_models_barrel() -> None:
-    process = subprocess.run(  # noqa: S603 - current interpreter, fixed test code
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys; "
-                "from XBrainLab.backend import model_base; "
-                "from XBrainLab.backend.model_base.model_catalog import "
-                "discover_model_specs; "
-                "discover_model_specs(model_base); "
-                "assert 'braindecode.models' not in sys.modules"
-            ),
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-
     assert process.returncode == 0, process.stderr
 
 
@@ -511,14 +481,9 @@ def test_attnsleep_adapter_uses_documented_125_hz_embedding_size(monkeypatch) ->
         provider_status=_healthy_provider(),
         signal_context=_signal_context(channels=1, samples=3_750, sfreq=125.0),
     )
-    original_import_module = model_catalog.importlib.import_module
-
-    def import_module(name: str):
-        if name == "braindecode.models.attn_sleep":
-            return SimpleNamespace(AttnSleep=lambda **kwargs: kwargs)
-        return original_import_module(name)
-
-    monkeypatch.setattr(model_catalog.importlib, "import_module", import_module)
+    monkeypatch.setitem(
+        sys.modules, "braindecode.models.attn_sleep", SimpleNamespace(AttnSleep=dict)
+    )
 
     built = spec.factory(
         n_classes=5,
@@ -533,31 +498,6 @@ def test_attnsleep_adapter_uses_documented_125_hz_embedding_size(monkeypatch) ->
     )
 
     assert built["d_model"] == 100
-
-
-def test_dataset_projection_does_not_import_braindecode_models_barrel() -> None:
-    process = subprocess.run(  # noqa: S603 - current interpreter, fixed test code
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys; "
-                "from XBrainLab.backend.model_base.model_catalog import "
-                "BraindecodeProviderStatus, discover_braindecode_model_specs; "
-                "discover_braindecode_model_specs("
-                "provider_status=BraindecodeProviderStatus("
-                "available=True, installed_version='1.6.1', reason='', checked=True), "
-                "signal_context={'channels': 22, 'samples': 256, 'sfreq': 128.0, "
-                "'chs_info': []}); "
-                "assert 'braindecode.models' not in sys.modules"
-            ),
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-
-    assert process.returncode == 0, process.stderr
 
 
 def test_braindecode_factory_contains_third_party_matplotlib_style_changes(
@@ -593,14 +533,9 @@ def test_factory_passes_only_declared_signal_context(monkeypatch) -> None:
         "braindecode.interpolatedeegpt",
         provider_status=_healthy_provider(),
     )
-    original_import_module = model_catalog.importlib.import_module
-
-    def import_module(name: str):
-        if name == "braindecode.models.eegpt":
-            return SimpleNamespace(InterpolatedEEGPT=lambda **kwargs: kwargs)
-        return original_import_module(name)
-
-    monkeypatch.setattr(model_catalog.importlib, "import_module", import_module)
+    monkeypatch.setitem(
+        sys.modules, "braindecode.models.eegpt", SimpleNamespace(InterpolatedEEGPT=dict)
+    )
     chs_info = [{"ch_name": "C3"}, {"ch_name": "C4"}]
 
     built = spec.factory(
@@ -619,14 +554,9 @@ def test_factory_passes_local_steegformer_channel_mapping(monkeypatch) -> None:
         "braindecode.steegformer",
         provider_status=_healthy_provider(),
     )
-    original_import_module = model_catalog.importlib.import_module
-
-    def import_module(name: str):
-        if name == "braindecode.models.steegformer":
-            return SimpleNamespace(STEEGFormer=lambda **kwargs: kwargs)
-        return original_import_module(name)
-
-    monkeypatch.setattr(model_catalog.importlib, "import_module", import_module)
+    monkeypatch.setitem(
+        sys.modules, "braindecode.models.steegformer", SimpleNamespace(STEEGFormer=dict)
+    )
     chs_info = [{"ch_name": "C3"}, {"ch_name": "C4"}]
 
     built = spec.factory(

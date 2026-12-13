@@ -1,6 +1,6 @@
 from threading import Event
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from PyQt6.QtCore import QPoint, Qt
@@ -47,41 +47,44 @@ def _visible_model_ids(dialog: ModelSelectionDialog) -> list[str]:
     ]
 
 
-# Dummy model for testing
-class DummyModel:
-    def __init__(self, param1=10, param2=0.5, param3="test"):
-        pass
+def _current_id(dialog: ModelSelectionDialog) -> str | None:
+    item = dialog.model_results.currentItem()
+    return item.data(Qt.ItemDataRole.UserRole) if item is not None else None
 
 
 class TestModelSelection:
     @pytest.fixture
     def dialog(self, qtbot):
-        # Mock model_base members
-        with patch("inspect.getmembers") as mock_getmembers:
-            mock_getmembers.return_value = [("DummyModel", DummyModel)]
+        dialog = ModelSelectionDialog(None, provider_status=HEALTHY_PROVIDER)
+        qtbot.addWidget(dialog)
+        return dialog
 
-            dialog = ModelSelectionDialog(
-                None,
-                provider_status=HEALTHY_PROVIDER,
-            )
-            qtbot.addWidget(dialog)
-            return dialog
+    def test_local_only_catalog_discovers_constructor_defaults(
+        self, qtbot, monkeypatch
+    ):
+        class CustomModel:
+            def __init__(self, channels, samples, dropout=0.2, label="custom"):
+                pass
 
-    def test_init(self, dialog):
-        assert dialog.windowTitle() == "Model Selection"
-        assert dialog.model_results is not None
-        assert dialog.model_results.count() == 1
-        assert dialog._selected_model_id == "xbrainlab.dummymodel"
-
-    def test_product_catalog_defaults_to_braindecode_eegnet(self, qtbot):
-        dialog = ModelSelectionDialog(
-            None,
-            provider_status=HEALTHY_PROVIDER,
+        local = ModuleType("local")
+        monkeypatch.setattr(local, "CustomModel", CustomModel, raising=False)
+        monkeypatch.setattr(
+            "XBrainLab.ui.dialogs.training.model_selection_dialog.model_base", local
         )
+        dialog = ModelSelectionDialog(None, provider_status=HEALTHY_PROVIDER)
         qtbot.addWidget(dialog)
 
+        assert dialog.model_results.count() == 1
+        assert _current_id(dialog) == "xbrainlab.custommodel"
+        dialog.accept()
+        holder = dialog.get_result()
+        assert holder.target_model is CustomModel
+        assert holder.model_params_map == {"dropout": 0.2, "label": "custom"}
+
+    def test_product_catalog_defaults_to_braindecode_eegnet(self, dialog):
+        assert dialog.windowTitle() == "Model Selection"
         assert dialog.model_results is not None
-        assert dialog._selected_model_id == "braindecode.eegnet"
+        assert _current_id(dialog) == "braindecode.eegnet"
         assert dialog.model_results.count() == 64
         assert _result_item(dialog, "xbrainlab.eegnet") is not None
         assert _result_item(dialog, "braindecode.ctnet") is not None
@@ -92,10 +95,8 @@ class TestModelSelection:
         assert dialog.provider_banner.isHidden()
         assert dialog.findChild(QTableWidget) is None
 
-        with patch("PyQt6.QtWidgets.QDialog.accept") as base_accept:
-            dialog.accept()
-
-        base_accept.assert_called_once()
+        dialog.accept()
+        assert dialog.result() == dialog.DialogCode.Accepted
         holder = dialog.get_result()
         assert holder is not None
         assert holder.model_params_map == {
@@ -104,35 +105,6 @@ class TestModelSelection:
             "kernel_length": 64,
             "drop_prob": 0.25,
         }
-
-    def test_dataset_context_disables_incompatible_model_with_visible_reason(
-        self,
-        qtbot,
-        monkeypatch,
-    ):
-        signal_context = {
-            "n_classes": 4,
-            "channels": 22,
-            "samples": 256,
-            "sfreq": 128.0,
-            "chs_info": [],
-        }
-        monkeypatch.setattr(
-            "XBrainLab.ui.dialogs.training.model_selection_dialog."
-            "get_training_model_signal_context",
-            lambda _context, **_kwargs: signal_context,
-        )
-        dialog = ModelSelectionDialog(
-            None,
-            provider_status=HEALTHY_PROVIDER,
-        )
-        qtbot.addWidget(dialog)
-
-        blocked = _result_item(dialog, "braindecode.cbramod")
-        allowed = _result_item(dialog, "braindecode.eegnet")
-        assert not blocked.flags() & Qt.ItemFlag.ItemIsEnabled
-        assert "divisible by 200" in blocked.toolTip()
-        assert allowed.flags() & Qt.ItemFlag.ItemIsEnabled
 
     def test_typed_query_port_drives_dataset_context_admission(self, qtbot):
         signal_context = {
@@ -143,9 +115,7 @@ class TestModelSelection:
             "chs_info": [],
         }
         query_port = SimpleNamespace(
-            get_training_model_signal_context=MagicMock(
-                return_value=signal_context,
-            ),
+            get_training_model_signal_context=lambda: signal_context,
         )
 
         dialog = ModelSelectionDialog(
@@ -158,17 +128,11 @@ class TestModelSelection:
 
         blocked = _result_item(dialog, "braindecode.cbramod")
         allowed = _result_item(dialog, "braindecode.eegnet")
-        query_port.get_training_model_signal_context.assert_called_once_with()
         assert not blocked.flags() & Qt.ItemFlag.ItemIsEnabled
         assert "divisible by 200" in blocked.toolTip()
         assert allowed.flags() & Qt.ItemFlag.ItemIsEnabled
 
-    def test_search_matches_name_alias_family_task_and_stable_id(self, qtbot):
-        dialog = ModelSelectionDialog(
-            None,
-            provider_status=HEALTHY_PROVIDER,
-        )
-        qtbot.addWidget(dialog)
+    def test_search_matches_name_alias_family_task_and_stable_id(self, dialog):
         assert dialog.search_input is not None
 
         dialog.search_input.setText("eegconformer")
@@ -182,25 +146,20 @@ class TestModelSelection:
         dialog.search_input.setText("braindecode.atcnet")
         assert _visible_model_ids(dialog) == ["braindecode.atcnet"]
 
-    def test_no_match_preserves_selection_but_disables_confirm(self, qtbot):
-        dialog = ModelSelectionDialog(
-            None,
-            provider_status=HEALTHY_PROVIDER,
-        )
-        qtbot.addWidget(dialog)
+    def test_no_match_preserves_selection_but_disables_confirm(self, dialog):
         assert dialog.search_input is not None
         assert dialog.confirm_btn is not None
         assert dialog.no_match_label is not None
 
-        selected_id = dialog._selected_model_id
+        selected_id = _current_id(dialog)
         dialog.search_input.setText("not a real architecture")
-        assert dialog._selected_model_id == selected_id
+        assert _current_id(dialog) == selected_id
         assert dialog.no_match_label.isVisible() is False
         assert dialog.no_match_label.isHidden() is False
         assert not dialog.confirm_btn.isEnabled()
 
         dialog.search_input.clear()
-        assert dialog._selected_model_id == selected_id
+        assert _current_id(dialog) == selected_id
         assert dialog.confirm_btn.isEnabled()
 
     def test_missing_provider_requires_explicit_recovery_selection(self, qtbot):
@@ -214,18 +173,22 @@ class TestModelSelection:
         assert dialog.confirm_btn is not None
 
         assert dialog.model_results.count() == 60
-        assert dialog._selected_model_id is None
+        assert _current_id(dialog) is None
         assert not dialog.confirm_btn.isEnabled()
         assert not dialog.provider_banner.isHidden()
         assert "local recovery" in dialog.provider_banner.text().casefold()
         assert _result_item(dialog, "legacy.braindecode.eegnet") is not None
-        with pytest.raises(AssertionError):
-            _result_item(dialog, "braindecode.eegnet")
+        assert "braindecode.eegnet" not in _visible_model_ids(dialog)
 
         recovery = _result_item(dialog, "legacy.braindecode.eegnet")
         dialog.model_results.setCurrentItem(recovery)
-        assert dialog._selected_model_id == "legacy.braindecode.eegnet"
+        assert _current_id(dialog) == "legacy.braindecode.eegnet"
         assert dialog.confirm_btn.isEnabled()
+        dialog.accept()
+        holder = dialog.get_result()
+        assert holder.model_id == "legacy.braindecode.eegnet"
+        assert holder.provider == "legacy-braindecode"
+        assert holder.source_revision == "braindecode==1.6.1+xbrainlab-reviewed"
 
     def test_persisted_recovery_id_is_not_rebound_when_provider_recovers(self, qtbot):
         dialog = ModelSelectionDialog(
@@ -235,72 +198,46 @@ class TestModelSelection:
         )
         qtbot.addWidget(dialog)
 
-        assert dialog._selected_model_id == "legacy.braindecode.eegnet"
+        assert _current_id(dialog) == "legacy.braindecode.eegnet"
         assert _result_item(dialog, "legacy.braindecode.eegnet") is not None
         assert _result_item(dialog, "braindecode.eegnet") is not None
 
-    def test_confirm_binds_exact_catalog_provider_identity(self, qtbot):
-        dialog = ModelSelectionDialog(
-            None,
-            provider_status=HEALTHY_PROVIDER,
-        )
-        qtbot.addWidget(dialog)
+    def test_confirm_binds_exact_catalog_provider_identity(self, dialog):
         assert dialog.model_results is not None
         selected = _result_item(dialog, "braindecode.ctnet")
         dialog.model_results.setCurrentItem(selected)
 
-        with patch("PyQt6.QtWidgets.QDialog.accept") as base_accept:
-            dialog.accept()
-
-        base_accept.assert_called_once()
+        dialog.accept()
+        assert dialog.result() == dialog.DialogCode.Accepted
         holder = dialog.get_result()
         assert holder is not None
         assert holder.model_id == "braindecode.ctnet"
         assert holder.provider == "braindecode"
-        assert holder.source_revision
+        assert holder.source_revision == "braindecode==1.6.1"
 
-    def test_reject_does_not_create_or_change_model_selection(self, qtbot):
-        dialog = ModelSelectionDialog(
-            None,
-            provider_status=HEALTHY_PROVIDER,
-        )
-        qtbot.addWidget(dialog)
-
+    def test_reject_does_not_create_or_change_model_selection(self, dialog):
         dialog.reject()
 
         assert dialog.get_result() is None
 
-    def test_keyboard_moves_to_filtered_result_and_confirms(self, qtbot):
-        dialog = ModelSelectionDialog(
-            None,
-            provider_status=HEALTHY_PROVIDER,
-        )
-        qtbot.addWidget(dialog)
+    def test_keyboard_moves_to_filtered_result_and_confirms(self, dialog, qtbot):
         dialog.show()
         assert dialog.search_input is not None
 
         dialog.search_input.setText("braindecode.atcnet")
         qtbot.keyClick(dialog.search_input, Qt.Key.Key_Down)
-        assert dialog._selected_model_id == "braindecode.atcnet"
+        assert _current_id(dialog) == "braindecode.atcnet"
 
-        with patch("PyQt6.QtWidgets.QDialog.accept") as base_accept:
-            qtbot.keyClick(dialog.search_input, Qt.Key.Key_Return)
-        base_accept.assert_called_once()
+        qtbot.keyClick(dialog.search_input, Qt.Key.Key_Return)
+        assert dialog.result() == dialog.DialogCode.Accepted
 
-    def test_no_match_enter_cannot_accept_hidden_selection(self, qtbot):
-        dialog = ModelSelectionDialog(
-            None,
-            provider_status=HEALTHY_PROVIDER,
-        )
-        qtbot.addWidget(dialog)
+    def test_no_match_enter_cannot_accept_hidden_selection(self, dialog, qtbot):
         dialog.show()
         assert dialog.search_input is not None
 
         dialog.search_input.setText("not a real architecture")
-        with patch("PyQt6.QtWidgets.QDialog.accept") as base_accept:
-            qtbot.keyClick(dialog.search_input, Qt.Key.Key_Return)
-
-        base_accept.assert_not_called()
+        qtbot.keyClick(dialog.search_input, Qt.Key.Key_Return)
+        assert dialog.isVisible()
         assert dialog.get_result() is None
 
     def test_enter_first_selects_visible_result_when_old_selection_is_hidden(
@@ -316,11 +253,9 @@ class TestModelSelection:
         assert dialog.search_input is not None
 
         dialog.search_input.setText("braindecode.atcnet")
-        with patch("PyQt6.QtWidgets.QDialog.accept") as base_accept:
-            qtbot.keyClick(dialog.search_input, Qt.Key.Key_Return)
-
-        base_accept.assert_not_called()
-        assert dialog._selected_model_id == "braindecode.atcnet"
+        qtbot.keyClick(dialog.search_input, Qt.Key.Key_Return)
+        assert dialog.isVisible()
+        assert _current_id(dialog) == "braindecode.atcnet"
         assert dialog.get_result() is None
 
     def test_provider_preflight_is_background_and_preserves_user_selection(
@@ -366,7 +301,7 @@ class TestModelSelection:
                 dialog.search_input.setText("sccnet")
                 local_sccnet = _result_item(dialog, "xbrainlab.sccnet")
                 dialog.model_results.setCurrentItem(local_sccnet)
-                assert dialog._selected_model_id == "xbrainlab.sccnet"
+                assert _current_id(dialog) == "xbrainlab.sccnet"
             finally:
                 release.set()
             qtbot.waitUntil(
@@ -374,7 +309,7 @@ class TestModelSelection:
                 timeout=2_000,
             )
 
-        assert dialog._selected_model_id == "xbrainlab.sccnet"
+        assert _current_id(dialog) == "xbrainlab.sccnet"
         assert dialog.search_input.text() == "sccnet"
         assert dialog.provider_banner is not None
         assert dialog.provider_banner.isHidden()
@@ -454,22 +389,23 @@ class TestModelSelection:
 
     def test_parameter_editor_is_absent_and_catalog_defaults_are_bound(self, dialog):
         assert dialog.findChild(QTableWidget) is None
+        dialog.model_results.setCurrentItem(_result_item(dialog, "xbrainlab.eegnet"))
         assert dialog.findChild(QDialogButtonBox) is None
         assert dialog.confirm_btn is not None
         assert dialog.confirm_btn.text() == "Confirm"
         assert "QListWidget#ModelSearchResults" in dialog.styleSheet()
 
-        with patch("PyQt6.QtWidgets.QDialog.accept") as base_accept:
-            dialog.accept()
-
-        base_accept.assert_called_once()
+        dialog.accept()
+        assert dialog.result() == dialog.DialogCode.Accepted
         holder = dialog.get_result()
         assert holder is not None
-        assert holder.target_model == DummyModel
+        assert holder.model_id == "xbrainlab.eegnet"
         assert holder.model_params_map == {
-            "param1": 10,
-            "param2": 0.5,
-            "param3": "test",
+            "f1": 8,
+            "f2": 16,
+            "d": 2,
+            "pool_1": 4,
+            "pool_2": 8,
         }
 
     def test_default_catalog_scrolls_without_hiding_confirm(self, dialog, qtbot):
