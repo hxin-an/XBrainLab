@@ -380,24 +380,10 @@ def test_get_training_recommendation_does_not_touch_payload_or_resource_queries(
     service.study.data_manager.datasets = [
         SimpleNamespace(name="payload-trap", get_epoch_data=get_epoch_data)
     ]
-    unknown_vram = {
-        "available_bytes": None,
-        "total_bytes": None,
-        "used_bytes": None,
-        "reason": "test",
-    }
 
     with (
-        patch.object(
-            ResourceChecker,
-            "check_training_config_safe",
-            wraps=ResourceChecker.check_training_config_safe,
-        ) as resource_check,
-        patch.object(
-            ResourceChecker,
-            "get_gpu_vram_status",
-            return_value=unknown_vram,
-        ) as gpu_query,
+        patch.object(ResourceChecker, "check_training_config_safe") as resource_check,
+        patch.object(ResourceChecker, "get_gpu_vram_status") as gpu_query,
         patch(
             "XBrainLab.backend.application.resource_guard.estimate_training_resources",
             side_effect=AssertionError("recommendation ran direct estimator"),

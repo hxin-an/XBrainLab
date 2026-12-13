@@ -942,7 +942,7 @@ def test_training_service_preview_cancel_after_blocked_model_build_skips_estimat
     )
     model_build_started = Event()
     release_model_build = Event()
-    preview = MagicMock(return_value=MagicMock())
+    preview = MagicMock()
 
     def blocked_model_build(_request):
         model_build_started.set()

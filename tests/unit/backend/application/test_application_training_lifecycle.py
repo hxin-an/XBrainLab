@@ -213,7 +213,6 @@ def test_train_restart_cleanup_waits_before_command_lock_and_fails_recoverably(
             command_lock.release()
         return False
 
-    monkeypatch.setattr(service.training, "is_training", lambda: False)
     monkeypatch.setattr(
         service.training,
         "wait_until_restart_safe",

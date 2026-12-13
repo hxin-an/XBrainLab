@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, cast
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import numpy as np
 import pytest
 
 from tests.unit.backend.application.application_test_support import (
@@ -26,6 +25,7 @@ from XBrainLab.backend.splitting.config import DataSplittingConfig
 from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 def _split_service(*, recording=False):
@@ -83,55 +83,45 @@ def test_deferred_dataset_replacement_failure_restores_previous_training_state(
     monkeypatch,
 ):
     service = _split_service(recording=True)
-    old_dataset = MagicMock(name="old_dataset")
-    old_dataset.get_name.return_value = "existing_split"
-    old_dataset.train_mask = np.array([True, False, False])
-    old_dataset.val_mask = np.array([False, True, False])
-    old_dataset.test_mask = np.array([False, False, True])
-    old_generator = MagicMock(name="old_generator")
-    old_trainer = Trainer([])
-    old_history = [MagicMock(name="completed_training_record")]
-    old_history[0].get_plans.return_value = []
-    old_trainer.training_plan_holders = cast(Any, list(old_history))
-    service.study.data_manager.datasets = [old_dataset]
-    service.study.data_manager.dataset_generator = old_generator
+    manager = service.study.data_manager
+    old_dataset = _split(service, "existing_split")
+    old_generator = service.study.get_datasets_generator(old_dataset.config)
+    holder = MagicMock(spec=TrainingPlanHolder)
+    holder.get_plans.return_value = []
+    old_trainer = Trainer([holder])
+    manager.datasets = [old_dataset]
+    manager.dataset_generator = old_generator
     service.study.training_manager.trainer = old_trainer
 
-    replacement_dataset = _split(service)
-    replacement_generator = MagicMock(name="replacement_generator")
-    replacement_generator.generate.return_value = [replacement_dataset]
-    partial_dataset = MagicMock(name="partial_dataset")
-    partial_generator = MagicMock(name="partial_generator")
+    replacement = _split(service)
+    generator = SimpleNamespace(generate=lambda: [replacement])
+    failure = RuntimeError("dataset publication failed")
 
-    def fail_after_partial_publication(_datasets, *, force_update):
+    def fail_after_partial_publication(datasets, *, force_update):
         assert force_update
-        service.study.data_manager.datasets = [partial_dataset]
-        service.study.data_manager.dataset_generator = partial_generator
-        raise RuntimeError("dataset publication failed")
+        assert datasets == [replacement]
+        manager.datasets = datasets
+        manager.dataset_generator = generator
+        raise failure
 
-    service.study.get_datasets_generator = MagicMock(
-        return_value=replacement_generator,
-    )
     monkeypatch.setattr(
-        service.study.data_manager, "set_datasets", fail_after_partial_publication
+        service.study, "get_datasets_generator", lambda config: generator
     )
+    monkeypatch.setattr(manager, "set_datasets", fail_after_partial_publication)
 
-    saved = service.execute(
-        SaveDatasetSplitCommand(),
-    )
-
-    assert saved.ok is True
-    assert service.study.data_manager.datasets == [old_dataset]
-    assert service.study.data_manager.dataset_generator is old_generator
+    assert service.execute(SaveDatasetSplitCommand()).ok
+    assert manager.datasets == [old_dataset]
+    assert manager.dataset_generator is old_generator
     assert service.study.training_manager.trainer is old_trainer
     candidate = service.dataset_generation.prepare_saved_split_candidate()
     with pytest.raises(ApplicationError) as exc_info:
         service.dataset_generation.commit_prepared_split(candidate)
 
-    assert service.study.data_manager.datasets == [old_dataset]
-    assert service.study.data_manager.dataset_generator is old_generator
+    assert exc_info.value.__cause__ is failure
+    assert manager.datasets == [old_dataset]
+    assert manager.dataset_generator is old_generator
     assert service.study.training_manager.trainer is old_trainer
-    assert old_trainer.get_training_plan_holders() == old_history
+    assert old_trainer.get_training_plan_holders() == [holder]
     assert exc_info.value.diagnostics["state_preserved"] is True
     assert exc_info.value.diagnostics["replacement_mode"] == "replace_existing"
 

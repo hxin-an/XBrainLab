@@ -59,10 +59,9 @@ class _TimedEpochData(_ChannelEpochData):
 def _process_timed_saliency(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    sample_count: int,
+    values: np.ndarray,
     sfreq: float,
     tmin: float,
-    dtype: object = np.float64,
 ) -> Saliency3DEngine:
     monkeypatch.setattr(Saliency3DEngine, "_load_models", lambda _self: None)
     saliency_cap = MagicMock()
@@ -80,12 +79,12 @@ def _process_timed_saliency(
     engine.head_mesh.bounds = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
     engine.brain_mesh = MagicMock()
     epoch_data = _TimedEpochData(
-        sample_count=sample_count,
+        sample_count=values.shape[-1],
         sfreq=sfreq,
         tmin=tmin,
     )
 
-    data = _render_data(epoch_data, np.ones((2, 1, sample_count), dtype=dtype))
+    data = _render_data(epoch_data, values)
     engine.process_data(data, "left")
     return engine
 
@@ -253,7 +252,7 @@ def test_3d_time_axis_uses_epoch_tmin_and_sampling_frequency(
 ) -> None:
     engine = _process_timed_saliency(
         monkeypatch,
-        sample_count=4,
+        values=np.ones((2, 1, 4)),
         sfreq=8.0,
         tmin=-0.25,
     )
@@ -274,7 +273,7 @@ def test_3d_process_data_prepares_default_interpolation_before_return(
 ) -> None:
     engine = _process_timed_saliency(
         monkeypatch,
-        sample_count=4,
+        values=np.ones((2, 1, 4)),
         sfreq=8.0,
         tmin=-0.25,
     )
@@ -288,7 +287,7 @@ def test_3d_time_axis_supports_single_sample_negative_epoch(
 ) -> None:
     engine = _process_timed_saliency(
         monkeypatch,
-        sample_count=1,
+        values=np.ones((2, 1, 1)),
         sfreq=256.0,
         tmin=-0.75,
     )
@@ -304,10 +303,9 @@ def test_3d_trial_aggregation_uses_float64_accumulator_without_input_copy(
 ) -> None:
     engine = _process_timed_saliency(
         monkeypatch,
-        sample_count=8,
+        values=np.ones((2, 1, 8), dtype=np.float32),
         sfreq=128.0,
         tmin=-0.2,
-        dtype=np.dtype(np.float32),
     )
 
     assert engine.saliency is not None
@@ -317,25 +315,8 @@ def test_3d_trial_aggregation_uses_float64_accumulator_without_input_copy(
 def test_3d_trial_aggregation_preserves_cancellation_sensitive_mean(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(Saliency3DEngine, "_load_models", lambda _self: None)
-    saliency_cap = MagicMock()
-    saliency_cap.scale.return_value = saliency_cap
-    saliency_cap.n_points = 1
-    saliency_cap.points = np.array([[0.0, 0.0, 0.0]], dtype=float)
-    monkeypatch.setattr(
-        saliency_3d_module,
-        "channel_convex_hull",
-        lambda _positions: saliency_cap,
-    )
     values = np.array([1e8, 1.0, -1e8], dtype=np.float32).reshape(3, 1, 1)
-    epoch_data = _TimedEpochData(sample_count=1, sfreq=128.0, tmin=0.0)
-    engine = Saliency3DEngine()
-    engine.head_mesh = MagicMock()
-    engine.head_mesh.bounds = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
-    engine.brain_mesh = MagicMock()
-
-    data = _render_data(epoch_data, values)
-    engine.process_data(data, "left")
+    engine = _process_timed_saliency(monkeypatch, values=values, sfreq=128.0, tmin=0.0)
 
     assert engine.saliency is not None
     assert engine.saliency[0, 0] == pytest.approx(1.0 / 3.0)

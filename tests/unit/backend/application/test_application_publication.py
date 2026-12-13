@@ -497,16 +497,12 @@ def test_deferred_view_ack_releases_retained_training_terminal_event() -> None:
 def test_saliency_delivery_requires_a_current_acknowledged_view(monkeypatch, stale):
     service = ApplicationService(Study())
     publish_view = MagicMock(return_value=stale)
-    notify_visualization = MagicMock(return_value=True)
+    notify_visualization = MagicMock()
+    service.visualization.subscribe("saliency_changed", notify_visualization)
     monkeypatch.setattr(
         service.publication_lifecycle,
         "_publish_view_changed",
         publish_view,
-    )
-    monkeypatch.setattr(
-        service.publication_lifecycle._visualization,
-        "notify",
-        notify_visualization,
     )
 
     if stale:
@@ -664,7 +660,7 @@ def test_training_updated_skips_publication_while_training_token_is_unstable(
     monkeypatch.setattr(
         service.state_snapshot,
         "capture_training_read_boundary",
-        MagicMock(return_value=unstable),
+        lambda: unstable,
     )
     build = MagicMock()
     monkeypatch.setattr(service.state_snapshot, "build", build)
@@ -751,6 +747,7 @@ def test_training_history_query_reuses_live_event_publication(
 
     service.training.notify("training_updated")
     published = service.get_view_publication()
+    assert published.state == updated_state
     get_state = MagicMock(side_effect=AssertionError("unexpected live snapshot"))
     monkeypatch.setattr(service, "get_state", get_state)
     result = service.execute(
@@ -981,6 +978,8 @@ def test_object_query_uses_committed_generation_without_refresh_side_effects(
     monkeypatch,
 ) -> None:
     service = ApplicationService(Study())
+    service.study.data_manager.loaded_data_list = [_raw_mock()]
+    service.get_state()
     build = MagicMock(wraps=service.state_snapshot.build)
     reconcile = MagicMock(
         side_effect=AssertionError("read-only query must not reconcile callbacks")
@@ -997,7 +996,7 @@ def test_object_query_uses_committed_generation_without_refresh_side_effects(
     assert result.ok is True
     assert build.call_count == 0
     reconcile.assert_not_called()
-    assert result.diagnostics["count"] == result.state.raw.count
+    assert result.diagnostics["count"] == result.state.raw.count == 1
 
 
 @pytest.mark.parametrize(

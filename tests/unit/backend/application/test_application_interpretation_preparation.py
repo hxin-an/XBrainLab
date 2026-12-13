@@ -8,7 +8,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
-from typing import Any, cast
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -55,6 +55,7 @@ from XBrainLab.backend.application.owned_work import (
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 @contextmanager
@@ -172,17 +173,10 @@ def test_apply_retirement_failure_restores_pipeline_and_training_history(
     source_dir.mkdir()
     eeg_path = source_dir / "subject01_run1.fif"
     eeg_path.write_bytes(b"reviewed EEG identity")
-    study = Study()
     previous_path = tmp_path / "previous.fif"
     previous_path.write_bytes(b"previous reviewed EEG identity")
-    service = ApplicationService(study)
-    _use_test_raw_factory(
-        service,
-        {
-            str(previous_path): _minimal_raw(previous_path),
-            str(eeg_path): _minimal_raw(eeg_path),
-        },
-    )
+    service, _ = _recording_service()
+    study = service.study
     assert service.execute(ScanSourceCommand(source_path=str(previous_path))).ok
     assert service.execute(
         PreviewInterpretationCommand(choices={"skip_labels": True})
@@ -200,18 +194,24 @@ def test_apply_retirement_failure_restores_pipeline_and_training_history(
     replay = interpretation.state.import_replay_source()
     assert replay is not None
     previous_interpretation_id = applied.state.interpretation.latest_interpretation_id
-    trainer = Trainer([])
-    history_holder = MagicMock(name="completed_apply_training_history")
-    trainer.training_plan_holders = cast(Any, [history_holder])
+    record = SimpleNamespace(
+        epoch=7,
+        is_finished=lambda: True,
+        get_eval_record=lambda: None,
+        get_saliency_eval_record=lambda: None,
+        get_saved_evaluation_record=lambda _split: None,
+    )
+    history_holder = MagicMock(spec=TrainingPlanHolder)
+    history_holder.get_plans.return_value = [record]
+    trainer = Trainer([history_holder])
     study.training_manager.trainer = trainer
-    # This fixture injects completed history directly; publish it before review.
     service.get_state()
     candidate_id = _review_replacement(service, eeg_path)
     pipeline_before = service.pipeline_transaction.capture()
     publication_before = service.get_view_publication()
-    # Exercise the transaction invariant independently of today's capability
-    # and raw-admission policies, which both block replacement after trainer
-    # creation before the prepared commit contract is reached.
+    assert publication_before.training_history
+    assert publication_before.training_history[0]["epoch"] == 7
+    # Bypass both trainer admission guards to exercise the prepared commit rollback.
     monkeypatch.setattr(service, "_ensure_command_allowed", lambda *_args: None)
     monkeypatch.setattr(
         service.pipeline_transaction,

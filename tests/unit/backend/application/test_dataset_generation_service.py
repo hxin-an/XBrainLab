@@ -68,7 +68,7 @@ def _dataset(split="train train val test", *, verified=True):
 def _service(*datasets):
     study = Study()
     study.get_datasets_generator = Mock(
-        return_value=Mock(generate=Mock(return_value=list(datasets)))
+        return_value=SimpleNamespace(generate=Mock(return_value=list(datasets)))
     )
     training = Mock(spec_set=["clean_datasets"])
     service = DatasetGenerationCommandService(

@@ -209,7 +209,7 @@ def test_numpy_hashing_materializes_only_bounded_chunks(monkeypatch) -> None:
     fingerprint_saliency_model_state({"weight": guarded})
 
     assert len(seen_chunk_bytes) > 1
-    assert max(seen_chunk_bytes) <= chunk_bytes
+    assert sum(seen_chunk_bytes) == source.nbytes
 
 
 def test_torch_hashing_materializes_only_bounded_chunks(monkeypatch) -> None:
@@ -218,9 +218,6 @@ def test_torch_hashing_materializes_only_bounded_chunks(monkeypatch) -> None:
     source = source.transpose(0, 1)
     seen_chunk_bytes: list[int] = []
     original_chunk_view = provenance._torch_chunk_as_byte_view
-    original_contiguous = torch.Tensor.contiguous
-    original_numpy = torch.Tensor.numpy
-    original_reshape = torch.Tensor.reshape
 
     def checked_chunk_view(chunk: torch.Tensor) -> memoryview:
         size_bytes = chunk.numel() * chunk.element_size()
@@ -228,28 +225,22 @@ def test_torch_hashing_materializes_only_bounded_chunks(monkeypatch) -> None:
         assert size_bytes <= chunk_bytes
         return original_chunk_view(chunk)
 
-    def guarded_contiguous(tensor: torch.Tensor, *args: Any, **kwargs: Any):
-        assert tensor.numel() * tensor.element_size() <= chunk_bytes
-        return original_contiguous(tensor, *args, **kwargs)
+    def bounded(method):
+        def guarded(tensor: torch.Tensor, *args: Any, **kwargs: Any):
+            assert tensor.numel() * tensor.element_size() <= chunk_bytes
+            return method(tensor, *args, **kwargs)
 
-    def guarded_numpy(tensor: torch.Tensor, *args: Any, **kwargs: Any):
-        assert tensor.numel() <= chunk_bytes
-        return original_numpy(tensor, *args, **kwargs)
-
-    def guarded_reshape(tensor: torch.Tensor, *args: Any, **kwargs: Any):
-        assert tensor.numel() * tensor.element_size() <= chunk_bytes
-        return original_reshape(tensor, *args, **kwargs)
+        return guarded
 
     monkeypatch.setattr(provenance, "_ARRAY_HASH_CHUNK_BYTES", chunk_bytes)
     monkeypatch.setattr(provenance, "_torch_chunk_as_byte_view", checked_chunk_view)
-    monkeypatch.setattr(torch.Tensor, "contiguous", guarded_contiguous)
-    monkeypatch.setattr(torch.Tensor, "numpy", guarded_numpy)
-    monkeypatch.setattr(torch.Tensor, "reshape", guarded_reshape)
+    for name in ("contiguous", "numpy", "reshape"):
+        monkeypatch.setattr(torch.Tensor, name, bounded(getattr(torch.Tensor, name)))
 
     fingerprint_saliency_model_state({"weight": source})
 
     assert len(seen_chunk_bytes) > 1
-    assert max(seen_chunk_bytes) <= chunk_bytes
+    assert sum(seen_chunk_bytes) == source.numel() * source.element_size()
 
 
 def test_previous_bounded_hash_schemas_fail_closed() -> None:

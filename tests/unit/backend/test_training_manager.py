@@ -14,6 +14,7 @@ from XBrainLab.backend.exceptions import (
     StaleSaliencyUpdateError,
     StaleTrainingPipelineMutationError,
 )
+from XBrainLab.backend.training import training_plan
 from XBrainLab.backend.training.manager import (
     TrainingManager,
 )
@@ -576,35 +577,43 @@ class TestGeneratePlan:
         with pytest.raises(ValueError, match="model holder"):
             tm.generate_plan(datasets=[MagicMock()])
 
+    @pytest.fixture
+    def append_manager(self):
+        manager = TrainingManager()
+        manager.apply_configuration(
+            training_option=_valid_training_option(), model_holder=ModelHolder(int, {})
+        )
+        trainer = Trainer([])
+        manager.trainer = trainer
+        with patch.object(
+            trainer,
+            "add_training_plan_holders",
+            wraps=trainer.add_training_plan_holders,
+        ) as append:
+            yield manager, trainer, append
+
     def test_plan_construction_publishes_operation_without_holding_lock(
-        self,
+        self, append_manager
     ) -> None:
         construction_started = Event()
         release_construction = Event()
         errors: list[BaseException] = []
-        tm = TrainingManager()
-        tm.apply_configuration(
-            training_option=_valid_training_option(), model_holder=ModelHolder(int, {})
-        )
-        existing_trainer = MagicMock()
-        tm.trainer = existing_trainer
+        tm, trainer, append = append_manager
+        plan = MagicMock(spec=TrainingPlanHolder)
 
         def construct_plan(*_args, **_kwargs):
             construction_started.set()
             assert release_construction.wait(timeout=2.0)
-            return MagicMock()
+            return plan
 
         def generate() -> None:
             try:
-                tm.generate_plan(datasets=[MagicMock()], append=True)
+                tm.generate_plan(datasets=[object()], append=True)
             except BaseException as exc:
                 errors.append(exc)
 
         worker = Thread(target=generate, daemon=True)
-        with patch(
-            "XBrainLab.backend.training.training_plan.TrainingPlanHolder",
-            side_effect=construct_plan,
-        ):
+        with patch.object(training_plan, "TrainingPlanHolder", construct_plan):
             worker.start()
             assert construction_started.wait(timeout=1.0)
             acquired = tm._training_pipeline_lock.acquire(timeout=0.25)
@@ -618,7 +627,9 @@ class TestGeneratePlan:
         assert boundary.training_work_active is True
         assert not worker.is_alive()
         assert errors == []
-        existing_trainer.add_training_plan_holders.assert_called_once()
+        append.assert_called_once_with([plan])
+        assert trainer.get_training_plan_holders() == [plan]
+        assert not tm.capture_pipeline_mutation_boundary().training_work_active
 
     @patch(
         "XBrainLab.backend.training.training_plan.TrainingPlanHolder",
@@ -646,27 +657,15 @@ class TestGeneratePlan:
 
     @patch("XBrainLab.backend.training.training_plan.TrainingPlanHolder")
     def test_append_publication_failure_releases_operation_lease(
-        self,
-        mock_plan_holder,
+        self, mock_plan_holder, append_manager
     ) -> None:
-        manager = TrainingManager()
-        manager.apply_configuration(
-            training_option=_valid_training_option(), model_holder=ModelHolder(int, {})
-        )
-        existing_trainer = MagicMock()
-        existing_trainer.add_training_plan_holders.side_effect = RuntimeError(
-            "append failed",
-        )
-        manager.trainer = existing_trainer
-        mock_plan_holder.return_value = MagicMock()
-
+        manager, trainer, append = append_manager
+        append.side_effect = RuntimeError("append failed")
         with pytest.raises(RuntimeError, match="append failed"):
-            manager.generate_plan(
-                datasets=[MagicMock()],
-                append=True,
-            )
+            manager.generate_plan(datasets=[object()], append=True)
 
-        assert manager.trainer is existing_trainer
+        append.assert_called_once_with([mock_plan_holder.return_value])
+        assert manager.trainer is trainer
         assert manager._training_operation_owner is None
 
 

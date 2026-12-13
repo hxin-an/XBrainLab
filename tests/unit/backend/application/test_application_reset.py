@@ -7,7 +7,7 @@ import weakref
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, create_autospec, patch
 
 import mne
 import numpy as np
@@ -49,6 +49,7 @@ from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
 from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 def test_reset_preprocess_is_blocked_while_training_is_running() -> None:
@@ -361,26 +362,36 @@ def test_reset_preprocess_command_clears_downstream_training_plan(resettable_pip
     assert not result.state.training.has_trainer
 
 
-def test_clear_datasets_and_training_history_commands_route_cleanup():
-    service = ApplicationService(Study())
-    service.study.data_manager.datasets = [MagicMock()]
-    service.training.clean_datasets = MagicMock()
+def test_clear_datasets_and_training_history_commands_route_cleanup(
+    resettable_pipeline,
+):
+    service = resettable_pipeline
+    study = service.study
+    trainer = study.trainer
+    plan = create_autospec(TrainingPlanHolder, instance=True)
+    plan.get_plans.return_value = []
+    trainer.add_training_plan_holders([plan])
 
-    clear_datasets = service.execute(ClearDatasetsCommand(confirmed=True))
+    with patch.object(
+        service.training, "clear_history", wraps=service.training.clear_history
+    ) as clear_history:
+        result = service.execute(ClearTrainingHistoryCommand(confirmed=True))
 
-    assert clear_datasets.ok is True
-    service.training.clean_datasets.assert_called_once_with(force_update=True)
+    assert result.ok is True
+    clear_history.assert_called_once_with()
+    assert result.diagnostics["plan_count_before"] == 1
+    assert trainer.get_training_plan_holders() == []
+    assert study.trainer is trainer
+    assert study.datasets
 
-    trainer = Trainer([])
-    plan = MagicMock()
-    trainer.get_training_plan_holders = MagicMock(return_value=[plan])
-    service.study.training_manager.trainer = trainer
-    service.training.clear_history = MagicMock()
+    with patch.object(
+        service.training, "clean_datasets", wraps=service.training.clean_datasets
+    ) as clean_datasets:
+        result = service.execute(ClearDatasetsCommand(confirmed=True))
 
-    clear_history = service.execute(ClearTrainingHistoryCommand(confirmed=True))
-
-    assert clear_history.ok is True
-    service.training.clear_history.assert_called_once_with()
+    assert result.ok is True
+    clean_datasets.assert_called_once_with(force_update=True)
+    assert not study.datasets and study.trainer is None
 
 
 def test_clear_datasets_reads_trainer_presence_from_runtime_not_study_alias():

@@ -659,10 +659,15 @@ def test_interactive_training_operation_stays_active_until_exact_run_completes(
         },
     )
     monkeypatch.setattr(service, "_execute_command", lambda *_args, **_kwargs: result)
+
+    waiting_for = []
+
+    def wait_for_run(*, expected_run, timeout):
+        waiting_for.append(expected_run)
+        return release_training.wait(timeout=2.0)
+
     monkeypatch.setattr(
-        service.training_runtime,
-        "wait_for_training_completion",
-        lambda **_kwargs: release_training.wait(timeout=2.0),
+        service.training_runtime, "wait_for_training_completion", wait_for_run
     )
     monkeypatch.setattr(
         service.training_runtime,
@@ -697,6 +702,7 @@ def test_interactive_training_operation_stays_active_until_exact_run_completes(
             service.get_owned_operation(operation.operation_id).phase
             is OwnedWorkPhase.FAILED
         )
+        assert waiting_for == [run]
         return
     assert terminal_published.wait(timeout=THREAD_WATCHDOG_SECONDS)
     assert (
@@ -706,6 +712,7 @@ def test_interactive_training_operation_stays_active_until_exact_run_completes(
     assert service.wait_for_background_tasks(timeout=0.0) is False
     release_monitor.set()
     assert service.training_operation_monitor.wait_until_idle(timeout=1.0)
+    assert waiting_for == [run]
 
 
 def test_old_monitor_does_not_join_new_worker_on_same_trainer():
@@ -753,16 +760,6 @@ def test_owned_saliency_monitor_rejects_mismatched_terminal_generation(
         run=TrainingRunIdentity(trainer_id="trainer-1", run_id=1),
         training_generation=4,
         methods=("Gradient",),
-    )
-    monkeypatch.setattr(
-        service.training_runtime,
-        "wait_for_saliency_job",
-        lambda *, timeout=None: True,
-    )
-    monkeypatch.setattr(
-        service.training_runtime,
-        "wait_for_saliency_delivery",
-        lambda *, timeout=None: True,
     )
     monkeypatch.setattr(
         service.training_runtime,
