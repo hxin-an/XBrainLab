@@ -19,7 +19,10 @@ from scripts.validation.capture_artifacts import (
     publication_io_path,
     source_identity_digest,
 )
-from scripts.validation.moabb_ui_evidence.contract import validate_capture_manifest
+from scripts.validation.moabb_ui_evidence.contract import (
+    dataset_revision,
+    validate_capture_manifest,
+)
 from scripts.validation.moabb_user_journeys.storage import (
     file_sha256,
     source_file_digests,
@@ -226,7 +229,7 @@ def _validate_dataset(
     capture: Mapping[str, Any],
 ) -> dict[str, Any]:
     dataset_id = str(capture_dataset.get("dataset_id") or "")
-    revision = _json_digest(registry_dataset)
+    revision = dataset_revision(registry_dataset)
     if capture_dataset.get("dataset_revision") != revision:
         raise EvidencePublicationError(f"{dataset_id}: dataset revision is stale")
     exact_source = _mapping(capture_dataset.get("exact_source"))
@@ -983,16 +986,6 @@ def _read_json(path: Path, label: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise EvidencePublicationError(f"{label} must contain an object")
     return value
-
-
-def _json_digest(value: Mapping[str, Any]) -> str:
-    content = json.dumps(
-        value,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
-    return hashlib.sha256(content).hexdigest()
 
 
 def _valid_metric(value: object) -> bool:

@@ -45,6 +45,19 @@ def _install_test_gates(
     )
 
 
+def _record_command(repo, evidence_root, spec, command, branch):
+    return record_handoff_command(
+        repo_root=repo,
+        evidence_root=evidence_root,
+        section=spec.section,
+        check_id=spec.check_id,
+        command=command,
+        timeout_seconds=spec.timeout_seconds,
+        expected_branch=branch,
+        require_upstream=False,
+    )
+
+
 def _rewrite_check(
     evidence_root: Path,
     check_id: str,
@@ -993,16 +1006,7 @@ def test_recorder_removes_python_and_pytest_injection_environment(
     )
     _install_test_gates(monkeypatch, spec)
 
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=command,
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    record = _record_command(repo, evidence_root, spec, command, branch)
 
     assert record["return_code"] == 0
     assert record["passed"] is True
@@ -1035,16 +1039,7 @@ def test_recorder_timeout_terminates_its_owned_child_process_group(
     )
     _install_test_gates(monkeypatch, spec)
 
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=command,
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    record = _record_command(repo, evidence_root, spec, command, branch)
 
     child_pid = int(child_pid_path.read_text(encoding="utf-8"))
     deadline = time.monotonic() + 2
@@ -1487,16 +1482,7 @@ def test_missing_registered_artifact_prevents_recorded_pass(
     )
     _install_test_gates(monkeypatch, spec)
 
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=command,
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    record = _record_command(repo, evidence_root, spec, command, branch)
 
     assert record["return_code"] == 0
     assert record["passed"] is False
@@ -1522,16 +1508,7 @@ def test_stale_registered_artifact_cannot_satisfy_a_new_gate_run(
     )
     _install_test_gates(monkeypatch, spec)
 
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=command,
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    record = _record_command(repo, evidence_root, spec, command, branch)
 
     assert record["return_code"] == 0
     assert record["passed"] is False
@@ -1559,16 +1536,7 @@ def test_registered_input_artifact_can_be_preserved_for_validation_gate(
     )
     _install_test_gates(monkeypatch, spec)
 
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=command,
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-    )
+    record = _record_command(repo, evidence_root, spec, command, branch)
 
     assert record["passed"] is True
     assert input_path.exists()

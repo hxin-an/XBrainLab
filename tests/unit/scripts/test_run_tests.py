@@ -859,32 +859,18 @@ def test_llm_gate_runs_every_native_domain_in_isolated_processes(
     assert all("tests/unit/llm" not in call for call in pytest_calls)
 
 
-def test_default_unit_gate_uses_the_llm_native_process_boundaries(
-    pytest_calls,
-) -> None:
+@pytest.mark.parametrize(
+    ("domain", "shards"),
+    [("ui", run_tests.UI_UNIT_SHARDS), ("llm", run_tests.LLM_UNIT_SHARDS)],
+)
+def test_default_unit_gate_preserves_native_boundaries(pytest_calls, domain, shards):
     assert run_tests.main(["unit"]) == 0
-
-    llm_calls = [
-        call
-        for call in pytest_calls
-        if any(path.startswith("tests/unit/llm") for path in call)
+    root = f"tests/unit/{domain}"
+    calls = [
+        call for call in pytest_calls if any(path.startswith(root) for path in call)
     ]
-    assert len(llm_calls) == len(run_tests.LLM_UNIT_SHARDS)
-    assert all("tests/unit/llm" not in call for call in llm_calls)
-
-
-def test_default_unit_gate_uses_the_ui_native_process_boundaries(
-    pytest_calls,
-) -> None:
-    assert run_tests.main(["unit"]) == 0
-
-    ui_calls = [
-        call
-        for call in pytest_calls
-        if any(path.startswith("tests/unit/ui") for path in call)
-    ]
-    assert len(ui_calls) == len(run_tests.UI_UNIT_SHARDS)
-    assert all("tests/unit/ui" not in call for call in ui_calls)
+    assert len(calls) == len(shards)
+    assert all(root not in call for call in calls)
 
 
 def test_retired_mcp_gate_is_not_exposed_by_test_runner() -> None:
@@ -1094,7 +1080,7 @@ def test_coverage_verifier_requires_a_coverage_json_argument() -> None:
     assert run_tests.main(["verify-coverage"]) == 2
 
 
-@pytest.mark.parametrize("failing_command", ["erase", "report", "json"])
+@pytest.mark.parametrize("failing_command", ["erase", "report", "json", "line-gate"])
 def test_main_fails_closed_for_unusable_coverage_data(
     monkeypatch,
     tmp_path,
@@ -1118,34 +1104,21 @@ def test_main_fails_closed_for_unusable_coverage_data(
         run_tests, "LOCAL_COVERAGE_SUMMARY_PATH", tmp_path / "coverage.json"
     )
 
+    if failing_command == "line-gate":
+        summary_checks = []
+
+        def reject_summary(path):
+            summary_checks.append(path)
+            return 1
+
+        monkeypatch.setattr(run_tests, "verify_coverage_summary", reject_summary)
+
     assert run_tests.main(["all", "--result-json", str(result_path)]) == 1
-    assert dispatched is (failing_command in {"report", "json"})
+    assert dispatched is (failing_command != "erase")
+    if failing_command == "line-gate":
+        assert summary_checks == [tmp_path / "coverage.json"]
     payload = json.loads(result_path.read_text(encoding="utf-8"))
     assert payload["exit_code"] == 1
-
-
-def test_main_fails_closed_when_local_line_gate_rejects_aggregate(
-    monkeypatch,
-    tmp_path,
-) -> None:
-    result_path = tmp_path / "all.json"
-    dispatched = False
-
-    def fake_dispatch(command, sink):
-        nonlocal dispatched
-        dispatched = True
-
-    monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
-    monkeypatch.setattr(run_tests, "_dispatch", fake_dispatch)
-    monkeypatch.setattr(run_tests, "_run_coverage_command", lambda *_args: 0)
-    monkeypatch.setattr(
-        run_tests, "LOCAL_COVERAGE_SUMMARY_PATH", tmp_path / "coverage.json"
-    )
-    monkeypatch.setattr(run_tests, "verify_coverage_summary", lambda _path: 1)
-
-    assert run_tests.main(["all", "--result-json", str(result_path)]) == 1
-    assert dispatched is True
-    assert json.loads(result_path.read_text(encoding="utf-8"))["exit_code"] == 1
 
 
 def test_ci_uses_full_linux_and_focused_cross_platform_runners() -> None:
