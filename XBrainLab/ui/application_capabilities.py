@@ -574,13 +574,9 @@ def _resolve_application_ui_runtime(
     return runtime if runtime is not None else application_ui_runtime(context)
 
 
-def has_real_application_context(
-    context: Any,
-    *,
-    runtime: ApplicationUiRuntime | None = None,
-) -> bool:
+def has_real_application_context(context: Any) -> bool:
     """Return whether a UI context has an explicit application runtime."""
-    return _resolve_application_ui_runtime(context, runtime) is not None
+    return application_ui_runtime(context) is not None
 
 
 def is_application_runtime_deferred(context: Any) -> bool:
@@ -753,8 +749,6 @@ def begin_render_operation(
 def get_preprocess_render_publication(
     context: Any,
     request: PreprocessRenderRequest,
-    *,
-    runtime: ApplicationUiRuntime | None = None,
 ) -> PreprocessRenderPublication | None:
     """Read one bounded detached signal payload through ApplicationService."""
     from XBrainLab.backend.application.preprocess_render import (  # noqa: PLC0415
@@ -764,7 +758,7 @@ def get_preprocess_render_publication(
 
     if not isinstance(request, PreprocessRenderRequest):
         raise TypeError("request must be a PreprocessRenderRequest")
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
+    application_runtime = application_ui_runtime(context)
     if application_runtime is None:
         return None
     publication = application_runtime.get_preprocess_render(request)
@@ -833,33 +827,19 @@ def _execute_runtime_command(
     command: Command,
     *,
     expected_publication_generation: int | None,
-    reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
     operation_id: str | None = None,
 ) -> CommandResult:
-    if operation_id is None:
-        if reviewed_preprocess_boundary is not None:
-            return runtime.execute(
-                command,
-                expected_publication_generation=expected_publication_generation,
-                reviewed_preprocess_boundary=reviewed_preprocess_boundary,
-            )
-        if expected_publication_generation is None:
-            return runtime.execute(command)
-        return runtime.execute(
-            command,
-            expected_publication_generation=expected_publication_generation,
-        )
-    if reviewed_preprocess_boundary is None:
+    if operation_id is not None:
         return runtime.execute(
             command,
             expected_publication_generation=expected_publication_generation,
             operation_id=operation_id,
         )
+    if expected_publication_generation is None:
+        return runtime.execute(command)
     return runtime.execute(
         command,
         expected_publication_generation=expected_publication_generation,
-        reviewed_preprocess_boundary=reviewed_preprocess_boundary,
-        operation_id=operation_id,
     )
 
 
@@ -960,11 +940,16 @@ def execute_application_command(
     application_runtime = _resolve_application_ui_runtime(context, runtime)
     if application_runtime is None:
         return None
+    if reviewed_preprocess_boundary is not None:
+        return application_runtime.execute(
+            command,
+            expected_publication_generation=expected_publication_generation,
+            reviewed_preprocess_boundary=reviewed_preprocess_boundary,
+        )
     return _execute_runtime_command(
         application_runtime,
         command,
         expected_publication_generation=expected_publication_generation,
-        reviewed_preprocess_boundary=reviewed_preprocess_boundary,
     )
 
 
@@ -1012,13 +997,9 @@ def application_background_tasks_idle(
         return False
 
 
-def close_application_runtime(
-    context: Any,
-    *,
-    runtime: ApplicationUiRuntime | None = None,
-) -> bool:
+def close_application_runtime(context: Any) -> bool:
     """Close the existing application runtime without constructing a new one."""
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
+    application_runtime = application_ui_runtime(context)
     closer = getattr(application_runtime, "close", None)
     if not callable(closer):
         return True

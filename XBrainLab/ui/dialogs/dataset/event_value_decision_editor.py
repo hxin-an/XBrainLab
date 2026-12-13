@@ -206,16 +206,11 @@ class EventValueDecisionEditor(QWidget):
         role: str,
         use: str,
         class_name: str = "",
-        carrier_key: str | None = None,
     ) -> None:
-        """Set one visible value decision, optionally for a single carrier."""
+        """Set all visible decisions for one raw value."""
         matched = False
         for row in self._rows:
             if row.raw_value != str(raw_value):
-                continue
-            if carrier_key is not None and not any(
-                occurrence.carrier_key == carrier_key for occurrence in row.occurrences
-            ):
                 continue
             row.edited = True
             self._set_combo_data(row.role_selector, role)

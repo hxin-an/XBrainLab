@@ -7,7 +7,6 @@ from typing import Any
 from XBrainLab.backend.application import QueryStateCommand
 from XBrainLab.backend.application.errors import ApplicationError
 from XBrainLab.backend.application.preprocess_render import (
-    DEFAULT_PREPROCESS_PREVIEW_SECONDS,
     PreprocessRenderPublication,
     PreprocessRenderRequest,
 )
@@ -34,7 +33,6 @@ def query_preprocess_render(
     publication_generation: int | None = None,
     channel_index: int,
     start_seconds: float,
-    duration_seconds: float = DEFAULT_PREPROCESS_PREVIEW_SECONDS,
 ) -> PreprocessRenderPublication | None:
     """Return one bounded detached signal publication for the active view."""
     if publication_generation is None:
@@ -46,7 +44,6 @@ def query_preprocess_render(
         publication_generation=publication_generation,
         channel_index=max(0, int(channel_index)),
         start_seconds=max(0.0, float(start_seconds)),
-        duration_seconds=float(duration_seconds),
     )
     try:
         publication = get_preprocess_render_publication(context, request)

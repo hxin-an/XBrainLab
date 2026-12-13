@@ -55,7 +55,6 @@ def configure_dark_table(
     *,
     object_name: str | None = None,
     no_selection: bool = False,
-    compact_rows: bool = True,
 ) -> None:
     """Apply the common dark table behavior and palette to a table widget."""
     if object_name:
@@ -70,9 +69,8 @@ def configure_dark_table(
     vertical_header = table.verticalHeader()
     if vertical_header is not None:
         vertical_header.setVisible(False)
-        if compact_rows:
-            vertical_header.setDefaultSectionSize(30)
-            vertical_header.setMinimumSectionSize(28)
+        vertical_header.setDefaultSectionSize(30)
+        vertical_header.setMinimumSectionSize(28)
     header = table.horizontalHeader()
     if header is not None:
         header.setHighlightSections(False)

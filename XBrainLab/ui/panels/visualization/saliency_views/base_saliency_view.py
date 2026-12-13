@@ -626,13 +626,7 @@ class _RenderCleanupOwner(QObject):
             self.deleteLater()
 
 
-def fit_figure_subplots_to_canvas(
-    figure: Figure,
-    canvas,
-    *,
-    padding_px: float = 6.0,
-    max_iterations: int = 2,
-) -> bool:
+def fit_figure_subplots_to_canvas(figure: Figure, canvas) -> bool:
     """Move subplot contents inside the canvas after a Qt resize.
 
     Matplotlib layout is initially calculated for the visualizer's default
@@ -648,8 +642,9 @@ def fit_figure_subplots_to_canvas(
         left, right, bottom, top = authored_margins
         figure.subplots_adjust(left=left, right=right, bottom=bottom, top=top)
 
+    padding_px = 6.0
     changed = False
-    for _ in range(max_iterations):
+    for _ in range(2):
         canvas.draw()
         renderer = canvas.get_renderer()
         # Tight bounding boxes use renderer pixels, including the Qt DPI scale.

@@ -303,20 +303,11 @@ class DataInterpretationActionCoordinator:
         dialog.accept()
         dialog.deleteLater()
 
-    def _show_loading_error(
-        self,
-        token: object,
-        message: str,
-        *,
-        retry_available: bool = True,
-    ) -> None:
+    def _show_loading_error(self, token: object, message: str) -> None:
         dialog = self._active_loading_dialog(token)
         if dialog is None:
             return
-        dialog.show_error(
-            message,
-            retry_available=retry_available,
-        )
+        dialog.show_error(message)
 
     def _show_status(self, message: str, timeout_ms: int = 7000) -> None:
         show_status_message(self.panel, message, timeout_ms)

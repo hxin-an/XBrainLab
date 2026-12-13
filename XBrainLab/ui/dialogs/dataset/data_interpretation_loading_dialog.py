@@ -172,12 +172,12 @@ class DataInterpretationLoadingDialog(BaseDialog):
         self.progress_bar.setVisible(True)
         self.retry_button.setVisible(False)
 
-    def show_error(self, message: str, *, retry_available: bool = True) -> None:
+    def show_error(self, message: str) -> None:
         """Replace the spinner with an actionable, user-facing failure state."""
         self.status_title.setText("Import review could not be prepared")
         self.status_detail.setText(str(message).strip() or "Try the import again.")
         self.progress_bar.setVisible(False)
-        self.retry_button.setVisible(bool(retry_available))
+        self.retry_button.setVisible(True)
 
     def _request_retry(self) -> None:
         self.set_stage(

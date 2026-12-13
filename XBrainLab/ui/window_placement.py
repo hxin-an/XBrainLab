@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,11 +34,9 @@ class FrameExtents:
     bottom: int = 0
 
 
-def startup_geometry_diagnostics_enabled(
-    environ: Mapping[str, str] | None = None,
-) -> bool:
+def startup_geometry_diagnostics_enabled() -> bool:
     """Return whether startup geometry diagnostics should be logged."""
-    raw_value = (environ or os.environ).get(STARTUP_GEOMETRY_DIAGNOSTICS_ENV, "")
+    raw_value = os.environ.get(STARTUP_GEOMETRY_DIAGNOSTICS_ENV, "")
     return raw_value.strip().lower() in _TRUE_ENV_VALUES
 
 

@@ -410,14 +410,14 @@ class ResponsiveControlsBar(QWidget):
         self.updateGeometry()
 
 
-def fit_table_to_all_rows(table: QTableWidget, *, minimum_height: int = 116) -> int:
+def fit_table_to_all_rows(table: QTableWidget) -> int:
     """Fit a table to every row so its containing surface owns vertical scrolling."""
     table.resizeRowsToContents()
     header = table.horizontalHeader()
     header_height = header.sizeHint().height() if header is not None else 28
     row_height = sum(table.rowHeight(row) for row in range(table.rowCount()))
     target_height = max(
-        minimum_height,
+        116,
         header_height + row_height + (table.frameWidth() * 2) + 4,
     )
     table.setFixedHeight(target_height)

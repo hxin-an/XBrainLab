@@ -368,13 +368,13 @@ class ChatTranscriptView(QScrollArea):
         )
         self.content_layout.invalidate()
 
-    def is_near_bottom(self, tolerance: int = 12) -> bool:
+    def is_near_bottom(self) -> bool:
         """Return whether transcript updates should continue following the tail."""
         scroll_bar = self.verticalScrollBar()
         return bool(
             scroll_bar is None
             or scroll_bar.maximum() <= 0
-            or scroll_bar.value() >= scroll_bar.maximum() - tolerance
+            or scroll_bar.value() >= scroll_bar.maximum() - 12
         )
 
     def append_record(
