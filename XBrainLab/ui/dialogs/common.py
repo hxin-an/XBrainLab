@@ -1,7 +1,7 @@
 """Shared dialog helpers for consistent XBrainLab Qt dialogs."""
 
 from PyQt6.QtCore import QSize, Qt
-from PyQt6.QtGui import QColor, QIcon, QPalette
+from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QAbstractScrollArea,
@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QTableWidget,
 )
 
+from XBrainLab.ui.components.presentation import apply_dark_table_palette
 from XBrainLab.ui.styles import icon_path
 from XBrainLab.ui.styles.theme import Theme
 
@@ -74,30 +75,7 @@ def configure_dark_table(
     header = table.horizontalHeader()
     if header is not None:
         header.setHighlightSections(False)
-    palette = table.palette()
-    for group in (
-        QPalette.ColorGroup.Active,
-        QPalette.ColorGroup.Inactive,
-        QPalette.ColorGroup.Disabled,
-    ):
-        palette.setColor(group, QPalette.ColorRole.Base, QColor(Theme.METRICS_TABLE_BG))
-        palette.setColor(
-            group,
-            QPalette.ColorRole.AlternateBase,
-            QColor(Theme.METRICS_TABLE_ALT_BG),
-        )
-        palette.setColor(group, QPalette.ColorRole.Text, QColor(Theme.TEXT_PRIMARY))
-        palette.setColor(
-            group,
-            QPalette.ColorRole.Highlight,
-            QColor(Theme.TABLE_SELECTION),
-        )
-        palette.setColor(
-            group,
-            QPalette.ColorRole.HighlightedText,
-            QColor(Theme.TEXT_PRIMARY),
-        )
-    table.setPalette(palette)
+    apply_dark_table_palette(table)
 
 
 def fit_table_height_to_contents(

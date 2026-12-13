@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from PyQt6.QtCore import QEvent, QObject, QSignalBlocker, QSize, Qt, QTimer
-from PyQt6.QtGui import QPaintEvent, QResizeEvent
+from PyQt6.QtGui import QColor, QPaintEvent, QPalette, QResizeEvent
 from PyQt6.QtWidgets import (
     QAbstractScrollArea,
     QComboBox,
@@ -20,6 +20,8 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from XBrainLab.ui.styles.theme import Theme
 
 
 class _LabelElideFilter(QObject):
@@ -403,6 +405,18 @@ class ResponsiveControlsBar(QWidget):
             self._greedy_rows.append(row_widget)
         self._layout.invalidate()
         self.updateGeometry()
+
+
+def apply_dark_table_palette(table: QTableWidget) -> None:
+    """Keep readable row and selection colours in all three Qt colour groups."""
+    palette = table.palette()
+    role = QPalette.ColorRole
+    palette.setColor(role.Base, QColor(Theme.METRICS_TABLE_BG))
+    palette.setColor(role.AlternateBase, QColor(Theme.METRICS_TABLE_ALT_BG))
+    palette.setColor(role.Text, QColor(Theme.TEXT_PRIMARY))
+    palette.setColor(role.Highlight, QColor(Theme.TABLE_SELECTION))
+    palette.setColor(role.HighlightedText, QColor(Theme.TEXT_PRIMARY))
+    table.setPalette(palette)
 
 
 def fit_table_to_all_rows(table: QTableWidget) -> int:

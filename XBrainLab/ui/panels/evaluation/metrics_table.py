@@ -1,9 +1,10 @@
 """Metrics table widget for displaying per-class classification metrics."""
 
 from PyQt6.QtCore import QModelIndex, Qt
-from PyQt6.QtGui import QColor, QPalette
+from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QHeaderView, QSizePolicy, QTableWidget, QTableWidgetItem
 
+from XBrainLab.ui.components.presentation import apply_dark_table_palette
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.styles.theme import Theme
 
@@ -52,34 +53,7 @@ class MetricsTableWidget(QTableWidget):
 
         # Dark mode friendly style
         self.setStyleSheet(Stylesheets.METRICS_TABLE)
-        palette = self.palette()
-        for group in (
-            QPalette.ColorGroup.Active,
-            QPalette.ColorGroup.Inactive,
-            QPalette.ColorGroup.Disabled,
-        ):
-            palette.setColor(
-                group,
-                QPalette.ColorRole.Base,
-                QColor(Theme.METRICS_TABLE_BG),
-            )
-            palette.setColor(
-                group,
-                QPalette.ColorRole.AlternateBase,
-                QColor(Theme.METRICS_TABLE_ALT_BG),
-            )
-            palette.setColor(group, QPalette.ColorRole.Text, QColor(Theme.TEXT_PRIMARY))
-            palette.setColor(
-                group,
-                QPalette.ColorRole.Highlight,
-                QColor(Theme.TABLE_SELECTION),
-            )
-            palette.setColor(
-                group,
-                QPalette.ColorRole.HighlightedText,
-                QColor(Theme.TEXT_PRIMARY),
-            )
-        self.setPalette(palette)
+        apply_dark_table_palette(self)
 
     def update_data(
         self,
