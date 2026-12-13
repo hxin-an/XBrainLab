@@ -125,8 +125,8 @@ def test_filter_at_or_above_lowest_source_nyquist_preserves_pipeline(
     service = ApplicationService(study)
     before = service.get_view_publication()
     original_data = study.preprocessed_data_list
-    prepare_filter = MagicMock(wraps=service.preprocess.prepare_filter)
-    service.preprocess.prepare_filter = prepare_filter
+    prepare = MagicMock(wraps=service.preprocess.prepare)
+    service.preprocess.prepare = prepare
     commit_prepared = MagicMock(wraps=service.preprocess.commit_prepared)
     service.preprocess.commit_prepared = commit_prepared
 
@@ -153,7 +153,7 @@ def test_filter_at_or_above_lowest_source_nyquist_preserves_pipeline(
     assert result.diagnostics["sampling_rate"] == 100.0
     assert result.diagnostics["nyquist"] == 50.0
     assert result.diagnostics["state_preserved"] is True
-    assert prepare_filter.call_count == 0
+    assert prepare.call_count == 0
     assert commit_prepared.call_count == 0
     assert study.preprocessed_data_list is original_data
     assert all(not source.get_preprocess_history() for source in sources)
@@ -181,15 +181,15 @@ def test_filter_below_nyquist_prepares_and_commits_once(command, history):
     raw = _minimal_raw(Path("low-rate-recording.fif"), sfreq=100.0)
     study.set_loaded_data_list([raw], force_update=True)
     service = ApplicationService(study)
-    prepare_filter = MagicMock(wraps=service.preprocess.prepare_filter)
-    service.preprocess.prepare_filter = prepare_filter
+    prepare = MagicMock(wraps=service.preprocess.prepare)
+    service.preprocess.prepare = prepare
     commit_prepared = MagicMock(wraps=service.preprocess.commit_prepared)
     service.preprocess.commit_prepared = commit_prepared
 
     result = service.execute(command)
 
     assert result.ok
-    assert prepare_filter.call_count == 1
+    assert prepare.call_count == 1
     assert commit_prepared.call_count == 1
     service.close()
     assert (
@@ -230,15 +230,15 @@ def test_notch_skips_unreadable_sampling_rate_and_uses_existing_prepare_path() -
     raw.get_sfreq = MagicMock(side_effect=RuntimeError("unreadable sampling rate"))
     study.set_loaded_data_list([raw], force_update=True)
     service = ApplicationService(study)
-    prepare_filter = MagicMock(wraps=service.preprocess.prepare_filter)
-    service.preprocess.prepare_filter = prepare_filter
+    prepare = MagicMock(wraps=service.preprocess.prepare)
+    service.preprocess.prepare = prepare
 
     result = service.execute(
         PreprocessCommand(operation=PreprocessOperation.NOTCH, notch_freq=40.0)
     )
 
     assert result.error_type is not ErrorType.PRECONDITION
-    assert prepare_filter.call_count == 1
+    assert prepare.call_count == 1
 
 
 @pytest.mark.parametrize(

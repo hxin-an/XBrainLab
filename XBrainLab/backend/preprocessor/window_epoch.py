@@ -19,8 +19,10 @@ class WindowEpoch(PreprocessBase):
     be raw (not already epoched) and must contain exactly one event label.
     """
 
-    def __init__(self, preprocessed_data_list: list[Raw]):
-        super().__init__(preprocessed_data_list)
+    def __init__(
+        self, preprocessed_data_list: list[Raw], *, _reuse_detached: bool = False
+    ):
+        super().__init__(preprocessed_data_list, _reuse_detached=_reuse_detached)
         validate_epoch_events(self.preprocessed_data_list, windowed=True)
 
     def get_preprocess_desc(self, duration: float, overlap: float):

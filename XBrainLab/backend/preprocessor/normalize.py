@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from XBrainLab.backend.dataset.recording import Raw
 
-from ..application.owned_work import owned_work_checkpoint
-from .base import PreprocessBase
+from .base import PreprocessBase, checked_recordings
 
 NORMALIZATION_RUNTIME_KEY = "normalization"
 NORMALIZATION_SCOPE = "per_epoch_per_channel"
@@ -44,13 +43,9 @@ class Normalize(PreprocessBase):
     def data_preprocess(self, norm: str) -> list[Raw]:
         """Queue raw requests or normalize already-epoched data."""
         canonical_method = self.canonical_method(norm)
-        total = len(self.preprocessed_data_list)
-        for index, preprocessed_data in enumerate(self.preprocessed_data_list):
-            owned_work_checkpoint(
-                "Normalizing EEG recordings",
-                completed=index,
-                total=total,
-            )
+        for preprocessed_data in checked_recordings(
+            self.preprocessed_data_list, "Normalizing EEG recordings"
+        ):
             self._data_preprocess(preprocessed_data, canonical_method)
             if preprocessed_data.is_raw():
                 description = (
@@ -63,11 +58,6 @@ class Normalize(PreprocessBase):
                     "per epoch and channel"
                 )
             preprocessed_data.add_preprocess(description)
-            owned_work_checkpoint(
-                "Normalizing EEG recordings",
-                completed=index + 1,
-                total=total,
-            )
         return self.preprocessed_data_list
 
     def _data_preprocess(self, preprocessed_data: Raw, norm: str) -> None:
@@ -103,17 +93,10 @@ class Normalize(PreprocessBase):
     @classmethod
     def apply_pending_to_epochs(cls, recordings: list[Raw]) -> list[Raw]:
         """Apply deferred normalization after epoch creation with cancellation."""
-        total = len(recordings)
-        for index, recording in enumerate(recordings):
-            owned_work_checkpoint(
-                "Applying queued EEG epoch normalization", completed=index, total=total
-            )
+        for recording in checked_recordings(
+            recordings, "Applying queued EEG epoch normalization"
+        ):
             cls.apply_pending_epoch_normalization(recording)
-            owned_work_checkpoint(
-                "Applying queued EEG epoch normalization",
-                completed=index + 1,
-                total=total,
-            )
         return recordings
 
     @classmethod

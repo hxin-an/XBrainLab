@@ -1,5 +1,6 @@
 """Base class for all EEG preprocessors."""
 
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from typing import Any
@@ -12,6 +13,15 @@ from ..application.owned_work import (
     owned_work_checkpoint,
 )
 from ..utils import validate_list_type
+
+
+def checked_recordings(recordings: list[Raw], stage: str) -> Iterator[Raw]:
+    """Check cancellation before work and report only completed recordings."""
+    total = len(recordings)
+    for index, recording in enumerate(recordings):
+        owned_work_checkpoint(stage, completed=index, total=total)
+        yield recording
+        owned_work_checkpoint(stage, completed=index + 1, total=total)
 
 
 class PreprocessBase:
@@ -28,13 +38,16 @@ class PreprocessBase:
 
     max_parallel_recordings = 1
 
-    def __init__(self, preprocessed_data_list: list[Raw]):
-        """Initializes the preprocessor with a deep copy of the data.
+    def __init__(
+        self, preprocessed_data_list: list[Raw], *, _reuse_detached: bool = False
+    ):
+        """Detach fresh inputs and preserve aliases across the working batch.
 
         Args:
             preprocessed_data_list: List of
                 :class:`~XBrainLab.backend.load_data.Raw` instances to
                 preprocess.
+            _reuse_detached: Only for later steps of one unpublished recipe.
 
         Raises:
             TypeError: If the list contains invalid types.
@@ -45,21 +58,15 @@ class PreprocessBase:
         if not recordings:
             raise ValueError("No valid data is loaded")
         validate_list_type(recordings, Raw, "preprocessed_data_list")
-        self.preprocessed_data_list: list[Raw] = []
-        total = len(recordings)
-        memo: dict[int, Any] = {}
-        for index, preprocessed_data in enumerate(recordings):
-            owned_work_checkpoint(
-                "Preparing working EEG recordings",
-                completed=index,
-                total=total,
-            )
-            self.preprocessed_data_list.append(deepcopy(preprocessed_data, memo))
-            owned_work_checkpoint(
-                "Preparing working EEG recordings",
-                completed=index + 1,
-                total=total,
-            )
+        if not _reuse_detached:
+            memo: dict[int, Any] = {}
+            recordings = [
+                deepcopy(recording, memo)
+                for recording in checked_recordings(
+                    recordings, "Preparing working EEG recordings"
+                )
+            ]
+        self.preprocessed_data_list = recordings
 
     def get_preprocessed_data_list(self) -> list[Raw]:
         """Get the preprocessed data list."""
@@ -104,28 +111,16 @@ class PreprocessBase:
             or self.max_parallel_recordings == 1
             or not self._has_distinct_mne_instances()
         ):
-            return self._data_preprocess_serial(*args, **kwargs)
+            for recording in checked_recordings(
+                self.preprocessed_data_list, "Preprocessing EEG recordings"
+            ):
+                self._process_recording(recording, *args, **kwargs)
+            return self.preprocessed_data_list
         return self._data_preprocess_parallel(*args, **kwargs)
 
     def _process_recording(self, recording: Raw, *args, **kwargs) -> None:
         self._data_preprocess(recording, *args, **kwargs)
         recording.add_preprocess(self.get_preprocess_desc(*args, **kwargs))
-
-    def _data_preprocess_serial(self, *args, **kwargs) -> list[Raw]:
-        total = len(self.preprocessed_data_list)
-        for index, preprocessed_data in enumerate(self.preprocessed_data_list):
-            owned_work_checkpoint(
-                "Preprocessing EEG recordings",
-                completed=index,
-                total=total,
-            )
-            self._process_recording(preprocessed_data, *args, **kwargs)
-            owned_work_checkpoint(
-                "Preprocessing EEG recordings",
-                completed=index + 1,
-                total=total,
-            )
-        return self.preprocessed_data_list
 
     def _data_preprocess_parallel(self, *args, **kwargs) -> list[Raw]:
         """Run independent recording transforms with bounded worker ownership."""

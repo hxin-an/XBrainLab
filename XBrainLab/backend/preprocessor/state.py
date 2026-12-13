@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from importlib import import_module
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
@@ -16,7 +15,17 @@ from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.backend.utils.runtime_diagnostics import collect_runtime_diagnostics
 
-ProcessorProvider = Callable[[str], Any]
+if TYPE_CHECKING:
+    from .base import PreprocessBase
+
+
+class PreprocessStep(NamedTuple):
+    """An ordered operation on the current private batch of EEG recordings."""
+
+    stage: str
+    processor: type[PreprocessBase]
+    args: tuple[Any, ...]
+    options: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,69 +82,22 @@ class PreprocessProductPort(PreprocessStateReadPort, Protocol):
         mapped_positions: list[tuple[float, float, float]],
     ) -> bool: ...
 
-    def prepare_filter(
-        self,
-        l_freq: float | None,
-        h_freq: float | None,
-        notch_freqs: Sequence[float] | None = None,
-        *,
+    @staticmethod
+    def prepare(
         source_data: Sequence[Any],
-    ) -> PreparedPreprocessData: ...
-
-    def prepare_resample(
-        self, rate: float, *, source_data: Sequence[Any]
-    ) -> PreparedPreprocessData: ...
-    def prepare_normalization(
-        self, method: str, *, source_data: Sequence[Any]
-    ) -> PreparedPreprocessData: ...
-    def prepare_rereference(
-        self,
-        channels: str | list[str],
-        *,
-        source_data: Sequence[Any],
-    ) -> PreparedPreprocessData: ...
-    def prepare_standard_pipeline(
-        self,
-        *,
-        source_data: Sequence[Any],
-        l_freq: float,
-        h_freq: float,
-        notch_freq: float | None = None,
-        rate: float | None = None,
-        ref_channels: str | list[str] | None = None,
-        normalization: str | None = None,
-    ) -> PreparedPreprocessData: ...
-    def prepare_epoching(
-        self,
-        baseline: list[float] | tuple[float | None, float | None] | None,
-        selected_events: Mapping[str, int] | Sequence[str] | None,
-        tmin: float,
-        tmax: float,
-        allow_boundary_drop: bool = False,
-        *,
-        source_data: Sequence[Any],
-        event_label_aliases_by_source: Sequence[Mapping[str, str]] | None = None,
+        first: PreprocessStep,
+        *following: PreprocessStep,
+        lock_dataset: bool = False,
     ) -> PreparedPreprocessData: ...
     def commit_prepared(self, prepared: PreparedPreprocessData) -> bool: ...
-
-
-def _default_processor_provider(name: str) -> Any:
-    module = import_module("XBrainLab.backend.preprocessor")
-    return getattr(module, name)
 
 
 class PreprocessStateService(Observable):
     """Own preprocess state transitions without resolving a UI controller."""
 
-    def __init__(
-        self,
-        study: PreprocessStudyPort,
-        *,
-        processor_provider: ProcessorProvider = _default_processor_provider,
-    ) -> None:
+    def __init__(self, study: PreprocessStudyPort) -> None:
         super().__init__()
         self.study = study
-        self._processor_provider = processor_provider
 
     def get_preprocessed_data_list(self) -> list[Any]:
         return self.study.preprocessed_data_list
@@ -158,152 +120,33 @@ class PreprocessStateService(Observable):
     def get_runtime_diagnostics(self) -> dict[str, Any]:
         return collect_runtime_diagnostics(self.study.preprocessed_data_list)
 
-    def prepare_filter(
-        self,
-        l_freq: float | None,
-        h_freq: float | None,
-        notch_freqs: Sequence[float] | None = None,
-        *,
+    @staticmethod
+    def prepare(
         source_data: Sequence[Any],
+        first: PreprocessStep,
+        *following: PreprocessStep,
+        lock_dataset: bool = False,
     ) -> PreparedPreprocessData:
-        return self._prepare_processor(
-            self._processor_provider("Filtering"),
-            l_freq,
-            h_freq,
-            notch_freqs=notch_freqs,
-            source_data=source_data,
-            progress_stage="Filtering EEG recordings",
-        )
-
-    def prepare_resample(
-        self, rate: float, *, source_data: Sequence[Any]
-    ) -> PreparedPreprocessData:
-        return self._prepare_processor(
-            self._processor_provider("Resample"),
-            rate,
-            source_data=source_data,
-            progress_stage="Resampling EEG recordings",
-        )
-
-    def prepare_rereference(
-        self,
-        channels: str | list[str],
-        *,
-        source_data: Sequence[Any],
-    ) -> PreparedPreprocessData:
-        return self._prepare_processor(
-            self._processor_provider("Rereference"),
-            ref_channels=channels,
-            source_data=source_data,
-            progress_stage="Rereferencing EEG recordings",
-        )
-
-    def prepare_normalization(
-        self, method: str, *, source_data: Sequence[Any]
-    ) -> PreparedPreprocessData:
-        return self._prepare_processor(
-            self._processor_provider("Normalize"),
-            norm=method,
-            source_data=source_data,
-            progress_stage="Normalizing EEG recordings",
-        )
-
-    def prepare_standard_pipeline(
-        self,
-        *,
-        source_data: Sequence[Any],
-        l_freq: float,
-        h_freq: float,
-        notch_freq: float | None = None,
-        rate: float | None = None,
-        ref_channels: str | list[str] | None = None,
-        normalization: str | None = None,
-    ) -> PreparedPreprocessData:
-        data_list = list(source_data)
-        if not data_list:
+        """Run one recipe on a private copy. Only commit can publish it."""
+        rows = list(source_data)
+        if not rows:
             raise ValueError("No data to preprocess.")
-        source_identity = self._data_identity(data_list)
-
+        source_identity = tuple(map(id, rows))
         try:
-            # Shipped processors inherit ``PreprocessBase`` and make the one
-            # detached copy that protects live study state.  A second full
-            # copy here only duplicates memory traffic before that boundary.
-            working_list = self._process_working_list(
-                data_list,
-                self._processor_provider("Filtering"),
-                l_freq,
-                h_freq,
-                notch_freqs=None,
-                progress_stage="Applying EEG bandpass filter",
-            )
-            if notch_freq:
-                working_list = self._process_working_list(
-                    working_list,
-                    self._processor_provider("Filtering"),
-                    None,
-                    None,
-                    notch_freqs=[notch_freq],
-                    progress_stage="Applying EEG notch filter",
+            for index, step in enumerate((first, *following)):
+                owned_work_checkpoint(step.stage, completed=0, total=len(rows))
+                processor = (
+                    step.processor(rows, _reuse_detached=True)
+                    if index
+                    else step.processor(rows)
                 )
-            if rate:
-                working_list = self._process_working_list(
-                    working_list,
-                    self._processor_provider("Resample"),
-                    rate,
-                    progress_stage="Resampling EEG recordings",
-                )
-            if ref_channels:
-                working_list = self._process_working_list(
-                    working_list,
-                    self._processor_provider("Rereference"),
-                    ref_channels=ref_channels,
-                    progress_stage="Rereferencing EEG recordings",
-                )
-            if normalization:
-                working_list = self._process_working_list(
-                    working_list,
-                    self._processor_provider("Normalize"),
-                    norm=normalization,
-                    progress_stage="Normalizing EEG recordings",
-                )
+                rows = processor.data_preprocess(*step.args, **(step.options or {}))
         except OwnedOperationCancelledError:
             raise
         except Exception as exc:
-            logger.error("Standard preprocessing pipeline failed: %s", exc)
+            logger.error("Preprocessing failed: %s", exc)
             raise
-        return PreparedPreprocessData(
-            source_identity=source_identity,
-            data=tuple(working_list),
-        )
-
-    def prepare_epoching(
-        self,
-        baseline: list[float] | tuple[float | None, float | None] | None,
-        selected_events: Mapping[str, int] | Sequence[str] | None,
-        tmin: float,
-        tmax: float,
-        allow_boundary_drop: bool = False,
-        *,
-        source_data: Sequence[Any],
-        event_label_aliases_by_source: Sequence[Mapping[str, str]] | None = None,
-    ) -> PreparedPreprocessData:
-        epoch_options: dict[str, Any] = {}
-        if event_label_aliases_by_source is not None:
-            epoch_options["event_label_aliases_by_source"] = (
-                event_label_aliases_by_source
-            )
-        return self._prepare_processor(
-            self._processor_provider("TimeEpoch"),
-            baseline,
-            selected_events,
-            tmin,
-            tmax,
-            allow_boundary_drop,
-            **epoch_options,
-            source_data=source_data,
-            progress_stage="Creating EEG epochs",
-            lock_dataset=True,
-        )
+        return PreparedPreprocessData(source_identity, tuple(rows), lock_dataset)
 
     def apply_montage(
         self,
@@ -322,7 +165,7 @@ class PreprocessStateService(Observable):
         if not isinstance(prepared, PreparedPreprocessData):
             raise TypeError("prepared must be PreparedPreprocessData")
         current = self.study.preprocessed_data_list
-        if self._data_identity(current) != prepared.source_identity:
+        if tuple(map(id, current)) != prepared.source_identity:
             raise RuntimeError(
                 "Preprocessed EEG state changed before prepared data could commit."
             )
@@ -340,67 +183,12 @@ class PreprocessStateService(Observable):
         self.publish_preprocess_changed()
         return True
 
-    def _prepare_processor(
-        self,
-        processor_class: Any,
-        *args: Any,
-        source_data: Sequence[Any],
-        progress_stage: str,
-        lock_dataset: bool = False,
-        **kwargs: Any,
-    ) -> PreparedPreprocessData:
-        data_list = list(source_data)
-        if not data_list:
-            raise ValueError("No data to preprocess.")
-        source_identity = self._data_identity(data_list)
-
-        try:
-            # See ``prepare_standard_pipeline``: processor construction owns
-            # the detached data copy used for speculative preprocessing.
-            result = self._process_working_list(
-                data_list,
-                processor_class,
-                *args,
-                progress_stage=progress_stage,
-                **kwargs,
-            )
-        except OwnedOperationCancelledError:
-            raise
-        except Exception as exc:
-            logger.error("Preprocessing failed: %s", exc)
-            raise
-        return PreparedPreprocessData(
-            source_identity=source_identity,
-            data=tuple(result),
-            lock_dataset=lock_dataset,
-        )
-
-    @staticmethod
-    def _process_working_list(
-        working_list: list[Any],
-        processor_class: Any,
-        *args: Any,
-        progress_stage: str,
-        **kwargs: Any,
-    ) -> list[Any]:
-        owned_work_checkpoint(
-            progress_stage,
-            completed=0,
-            total=len(working_list),
-        )
-        processor = processor_class(working_list)
-        return list(processor.data_preprocess(*args, **kwargs))
-
-    @staticmethod
-    def _data_identity(data_list: Sequence[Any]) -> tuple[int, ...]:
-        return tuple(id(data) for data in data_list)
-
 
 __all__ = [
     "PreparedPreprocessData",
     "PreprocessProductPort",
     "PreprocessStateReadPort",
     "PreprocessStateService",
+    "PreprocessStep",
     "PreprocessStudyPort",
-    "ProcessorProvider",
 ]

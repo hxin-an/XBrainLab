@@ -252,7 +252,7 @@ def test_other_study_split_does_not_invalidate_prepared_preprocessing(monkeypatc
     other = Study()
     other.data_manager.epoch_data = _real_epoch_data()
     service = ApplicationService(recording)
-    prepare = service.preprocess.prepare_filter
+    prepare = service.preprocess.prepare
 
     def prepare_during_split(*args, **kwargs):
         prepared = prepare(*args, **kwargs)
@@ -260,7 +260,7 @@ def test_other_study_split_does_not_invalidate_prepared_preprocessing(monkeypatc
         assert len(folds) == 2
         return prepared
 
-    monkeypatch.setattr(service.preprocess, "prepare_filter", prepare_during_split)
+    monkeypatch.setattr(service.preprocess, "prepare", prepare_during_split)
     try:
         result = service.execute(
             PreprocessCommand("bandpass", low_freq=1, high_freq=30)

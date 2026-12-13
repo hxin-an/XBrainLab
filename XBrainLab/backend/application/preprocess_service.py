@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from typing import Any
 
+from XBrainLab.backend import preprocessor
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.dataset.state import (
     DatasetChannelSelectionPort,
@@ -20,6 +21,7 @@ from XBrainLab.backend.preprocessor.normalize import (
 from XBrainLab.backend.preprocessor.state import (
     PreparedPreprocessData,
     PreprocessProductPort,
+    PreprocessStep,
 )
 from XBrainLab.backend.preprocessor.time_epoch import summarize_epoch_boundaries
 from XBrainLab.backend.utils.check import finite_float_or_none
@@ -59,6 +61,22 @@ from .state import (
 from .view_publication import ApplicationViewPublication
 
 EPOCH_BOUNDARY_AUTO_EXCLUDE_MAX_RATIO = 0.01
+
+
+def _resample_step(rate: float) -> PreprocessStep:
+    return PreprocessStep("Resampling EEG recordings", preprocessor.Resample, (rate,))
+
+
+def _rereference_step(channels: str | list[str]) -> PreprocessStep:
+    return PreprocessStep(
+        "Rereferencing EEG recordings", preprocessor.Rereference, (channels,)
+    )
+
+
+def _normalize_step(method: str) -> PreprocessStep:
+    return PreprocessStep(
+        "Normalizing EEG recordings", preprocessor.Normalize, (method,)
+    )
 
 
 class PreprocessCommandService:
@@ -256,8 +274,13 @@ class PreprocessCommandService:
             )
             notch_freqs = [command.notch_freq] if command.notch_freq else None
             return (
-                self.preprocess.prepare_filter(
-                    low_freq, high_freq, notch_freqs, source_data=source_data
+                self.preprocess.prepare(
+                    source_data,
+                    PreprocessStep(
+                        "Filtering EEG recordings",
+                        preprocessor.Filtering,
+                        (low_freq, high_freq, notch_freqs),
+                    ),
                 ),
                 f"Applied bandpass filter: {low_freq}-{high_freq} Hz.",
             )
@@ -272,8 +295,13 @@ class PreprocessCommandService:
                 diagnostic_code="notch_frequency_at_or_above_nyquist",
             )
             return (
-                self.preprocess.prepare_filter(
-                    None, None, [freq], source_data=source_data
+                self.preprocess.prepare(
+                    source_data,
+                    PreprocessStep(
+                        "Filtering EEG recordings",
+                        preprocessor.Filtering,
+                        (None, None, [freq]),
+                    ),
                 ),
                 f"Applied notch filter: {freq} Hz.",
             )
@@ -281,13 +309,13 @@ class PreprocessCommandService:
             rate = self._require(command.rate, "rate")
             self._validate_resampling_rate(rate)
             return (
-                self.preprocess.prepare_resample(rate, source_data=source_data),
+                self.preprocess.prepare(source_data, _resample_step(rate)),
                 f"Resampled data to {rate} Hz.",
             )
         if operation == PreprocessOperation.NORMALIZE:
             method = self._require(command.method, "method")
             return (
-                self.preprocess.prepare_normalization(method, source_data=source_data),
+                self.preprocess.prepare(source_data, _normalize_step(method)),
                 self._normalization_result(str(method), source_data),
             )
         if operation == PreprocessOperation.REREFERENCE:
@@ -299,9 +327,7 @@ class PreprocessCommandService:
                 method = self._require(command.method, "method")
                 ref_channels = "average" if method == "average" else [method]
             return (
-                self.preprocess.prepare_rereference(
-                    ref_channels, source_data=source_data
-                ),
+                self.preprocess.prepare(source_data, _rereference_step(ref_channels)),
                 f"Applied reference: {method}.",
             )
         if operation == PreprocessOperation.STANDARD:
@@ -317,14 +343,29 @@ class PreprocessCommandService:
                     and command.channels[0].lower() == "average"
                 )
                 reference = "average" if is_average else list(command.channels)
-            prepared = self.preprocess.prepare_standard_pipeline(
-                source_data=source_data,
-                l_freq=low_freq,
-                h_freq=high_freq,
-                notch_freq=command.notch_freq,
-                rate=command.rate,
-                ref_channels=reference,
-                normalization=command.method,
+            following: list[PreprocessStep] = []
+            if command.notch_freq:
+                following.append(
+                    PreprocessStep(
+                        "Applying EEG notch filter",
+                        preprocessor.Filtering,
+                        (None, None, [command.notch_freq]),
+                    )
+                )
+            if command.rate:
+                following.append(_resample_step(command.rate))
+            if reference:
+                following.append(_rereference_step(reference))
+            if command.method:
+                following.append(_normalize_step(command.method))
+            prepared = self.preprocess.prepare(
+                source_data,
+                PreprocessStep(
+                    "Applying EEG bandpass filter",
+                    preprocessor.Filtering,
+                    (low_freq, high_freq),
+                ),
+                *following,
             )
             if command.method:
                 message, diagnostics = self._normalization_result(
@@ -466,14 +507,21 @@ class PreprocessCommandService:
                     "the epoch window or review the selected events.",
                     diagnostics={"epoch_boundary_check": boundary_diagnostics},
                 )
-        prepared = self.preprocess.prepare_epoching(
-            command.baseline,
-            event_ids,
-            command.t_min,
-            command.t_max,
-            bool(boundary_summary.excluded_event_count),
-            source_data=source_data,
-            event_label_aliases_by_source=event_label_aliases_by_source,
+        prepared = self.preprocess.prepare(
+            source_data,
+            PreprocessStep(
+                "Creating EEG epochs",
+                preprocessor.TimeEpoch,
+                (
+                    command.baseline,
+                    event_ids,
+                    command.t_min,
+                    command.t_max,
+                    bool(boundary_summary.excluded_event_count),
+                ),
+                {"event_label_aliases_by_source": event_label_aliases_by_source},
+            ),
+            lock_dataset=True,
         )
         message = f"Created EEG epochs from {command.t_min}s to {command.t_max}s."
         diagnostics: dict[str, Any] = {

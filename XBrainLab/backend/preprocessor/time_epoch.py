@@ -12,9 +12,8 @@ import numpy as np
 
 from XBrainLab.backend.dataset.recording import Raw
 
-from ..application.owned_work import owned_work_checkpoint
 from ..dataset.epochs import mark_xbrainlab_raw_event_source_epochs
-from .base import PreprocessBase
+from .base import PreprocessBase, checked_recordings
 from .epoch_validation import (
     epoch_event_selection,
     epoch_sample_offsets,
@@ -64,13 +63,7 @@ def summarize_epoch_boundaries(
     selected_total = 0
     excluded_total = 0
     affected_recordings = 0
-    total = len(data_list)
-    for index, data in enumerate(data_list):
-        owned_work_checkpoint(
-            "Checking EEG epoch boundaries",
-            completed=index,
-            total=total,
-        )
+    for data in checked_recordings(data_list, "Checking EEG epoch boundaries"):
         events, event_id = data.get_event_list()
         event_array = np.asarray(events)
         if event_array.ndim == 2 and event_array.shape[1] >= 3:
@@ -83,11 +76,6 @@ def summarize_epoch_boundaries(
                 )
                 excluded_total += excluded
                 affected_recordings += int(excluded > 0)
-        owned_work_checkpoint(
-            "Checking EEG epoch boundaries",
-            completed=index + 1,
-            total=total,
-        )
 
     return EpochBoundarySummary(
         selected_event_count=selected_total,
@@ -105,8 +93,10 @@ class TimeEpoch(PreprocessBase):
     (non-epoched) data that contains event markers.
     """
 
-    def __init__(self, preprocessed_data_list: list[Raw]):
-        super().__init__(preprocessed_data_list)
+    def __init__(
+        self, preprocessed_data_list: list[Raw], *, _reuse_detached: bool = False
+    ):
+        super().__init__(preprocessed_data_list, _reuse_detached=_reuse_detached)
         sampling_frequencies = [
             float(data.get_sfreq()) for data in self.preprocessed_data_list
         ]
@@ -169,13 +159,12 @@ class TimeEpoch(PreprocessBase):
         aliases_by_source = self._validated_aliases_by_source(
             event_label_aliases_by_source
         )
-        total = len(self.preprocessed_data_list)
-        for index, preprocessed_data in enumerate(self.preprocessed_data_list):
-            owned_work_checkpoint(
-                "Creating EEG epochs",
-                completed=index,
-                total=total,
-            )
+        recordings = checked_recordings(
+            self.preprocessed_data_list, "Creating EEG epochs"
+        )
+        for preprocessed_data, aliases in zip(
+            recordings, aliases_by_source, strict=True
+        ):
             self._data_preprocess(
                 preprocessed_data,
                 baseline,
@@ -183,7 +172,7 @@ class TimeEpoch(PreprocessBase):
                 tmin,
                 tmax,
                 allow_boundary_drop,
-                event_label_aliases=aliases_by_source[index],
+                event_label_aliases=aliases,
             )
             preprocessed_data.add_preprocess(
                 self.get_preprocess_desc(
@@ -193,11 +182,6 @@ class TimeEpoch(PreprocessBase):
                     tmax,
                     allow_boundary_drop,
                 )
-            )
-            owned_work_checkpoint(
-                "Creating EEG epochs",
-                completed=index + 1,
-                total=total,
             )
         return Normalize.apply_pending_to_epochs(self.preprocessed_data_list)
 
