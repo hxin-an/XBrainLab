@@ -146,8 +146,8 @@ def test_active_render_close_releases_blocked_workers_on_failure(monkeypatch, ow
     expected = "lost window" if owned else "Desktop does not own"
     with pytest.raises(RuntimeError, match=expected):
         stress._exercise_active_render_close(
-            app=MagicMock(),
-            window=MagicMock(),
+            app=object(),
+            window=object(),
             visualization_panel=panel,
             runtime=render,
             application_service=SimpleNamespace(

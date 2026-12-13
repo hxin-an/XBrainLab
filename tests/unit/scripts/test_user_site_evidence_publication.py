@@ -774,11 +774,16 @@ def test_publication_cli_restores_pages_and_keeps_recovery_assets(
             user_site.main(args)
     else:
         assert user_site.main(args) == 1
+        expected = {
+            "validation": "injected post-write validation failure",
+            "replace": "replacement interrupted",
+            "restore": "rollback failed",
+        }
+        assert expected[failure] in capsys.readouterr().out
     assert not page.exists()
     assets = list(publication_io_path(docs / "assets").rglob("*.png"))
     backups = list(records.glob("*.publication-backup"))
     if failure == "restore":
-        assert "rollback failed" in capsys.readouterr().out
         assert backups and backups[0].read_bytes() == b"status: original\r\n"
         assert assets, "A published page may still reference these assets"
     else:
@@ -789,7 +794,7 @@ def test_publication_cli_restores_pages_and_keeps_recovery_assets(
 
 @pytest.mark.parametrize("interrupt", [False, True])
 def test_sync_rejection_restores_registry_pages_and_case_records(
-    tmp_path, monkeypatch, interrupt
+    tmp_path, monkeypatch, interrupt, capsys
 ):
     docs = tmp_path / "user_docs"
     manifests = docs / "case-studies" / "manifests"
@@ -816,6 +821,7 @@ def test_sync_rejection_restores_registry_pages_and_case_records(
             user_site.main(["--sync-moabb"])
     else:
         assert user_site.main(["--sync-moabb"]) == 1
+        assert "rendered site failed validation" in capsys.readouterr().out
     assert registry.read_bytes() == b"previous registry\r\n"
     assert page.read_bytes() == b"previous case page\r\n"
     assert {p for p in docs.rglob("*") if p.is_file()} == {registry, page}

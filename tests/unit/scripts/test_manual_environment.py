@@ -233,17 +233,10 @@ def test_launch_requires_the_local_model_but_not_optional_rag_embedding(
     cache = tmp_path / "shared-cache"
     executed: list[str] = []
     original_run_path = manual.runpy.run_path
-    from XBrainLab.llm.core import config as llm_config
-    from XBrainLab.llm.rag import config as rag_config
+    from PyQt6.QtCore import QSettings
 
-    class FakeLLMConfig:
-        def has_local_model_cache(self) -> bool:
-            return has_model
-
-    class FakeRAGConfig:
-        @staticmethod
-        def embedding_cache_ready() -> bool:
-            return embedding_ready
+    from XBrainLab.llm.core.config import LLMConfig
+    from XBrainLab.llm.rag.config import RAGConfig
 
     def run_path(path: str, *, run_name: str | None = None):
         if path.endswith("active_checkout.py"):
@@ -251,8 +244,12 @@ def test_launch_requires_the_local_model_but_not_optional_rag_embedding(
         executed.append(path)
         return {}
 
-    monkeypatch.setattr(llm_config, "LLMConfig", FakeLLMConfig)
-    monkeypatch.setattr(rag_config, "RAGConfig", FakeRAGConfig)
+    monkeypatch.setattr(LLMConfig, "has_local_model_cache", lambda self: has_model)
+    monkeypatch.setattr(RAGConfig, "embedding_cache_ready", lambda: embedding_ready)
+    # Observe the launch settings without redirecting Qt for later tests.
+    settings = []
+    monkeypatch.setattr(QSettings, "setDefaultFormat", settings.append)
+    monkeypatch.setattr(QSettings, "setPath", lambda *args: settings.append(args))
     fake_os = SimpleNamespace(
         name="nt",
         environ=dict(manual.os.environ),
@@ -268,11 +265,20 @@ def test_launch_requires_the_local_model_but_not_optional_rag_embedding(
     monkeypatch.setattr(sys, "argv", list(sys.argv))
 
     if expected_error is not None:
-        with pytest.raises(RuntimeError, match=r"model.*cache.*missing"):
+        with pytest.raises(RuntimeError, match=expected_error):
             manual.launch(source_root, sha, cache)
         assert executed == []
+        assert not settings
     else:
         manual.launch(source_root, sha, cache)
+        assert settings == [
+            QSettings.Format.IniFormat,
+            (
+                QSettings.Format.IniFormat,
+                QSettings.Scope.UserScope,
+                str(run / "qt-settings"),
+            ),
+        ]
         assert executed == [str(source_root / "run.py")]
         assert fake_os.environ["HF_HUB_OFFLINE"] == "1"
         assert fake_os.environ["TRANSFORMERS_OFFLINE"] == "1"

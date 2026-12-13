@@ -108,21 +108,20 @@ def test_calibration_never_runs_model_above_bounded_probe_budget(monkeypatch) ->
         "get_gpu_vram_status",
         staticmethod(lambda _index: _gpu_status(available_bytes=available)),
     )
-    estimate = MagicMock(
-        return_value={
-            "estimated_gpu_batch_working_set_bytes": (
-                calibration.MAX_CUDA_PROBE_ESTIMATE_BYTES + 1
-            )
-        }
+    over_budget = calibration.MAX_CUDA_PROBE_ESTIMATE_BYTES + 1
+    monkeypatch.setattr(
+        calibration,
+        "estimate_training_resources",
+        lambda *a, **kw: {"estimated_gpu_batch_working_set_bytes": over_budget},
     )
     probe = MagicMock(side_effect=AssertionError("probe must not run"))
-    monkeypatch.setattr(calibration, "estimate_training_resources", estimate)
     monkeypatch.setattr(calibration, "_calibrate_model_step", probe)
 
     report = calibration.build_calibration_report()
 
     model_reports = report["cuda_probe"]["models"]
     assert model_reports
+    assert all(item["estimated_vram_bytes"] == over_budget for item in model_reports)
     assert all(item["status"] == "skipped" for item in model_reports)
     assert all(
         item["reason"] == "estimate_exceeds_probe_budget" for item in model_reports
@@ -143,6 +142,7 @@ def test_write_calibration_report_creates_reproducible_json_artifact(tmp_path) -
 def measured_report(monkeypatch, request, source_identity):
     """Exercise the real calibration report and estimator without a GPU."""
     cuda = MagicMock()
+    cuda.is_available.return_value = True
     cuda.memory_allocated.return_value = cuda.memory_reserved.return_value = 10
     cuda.max_memory_allocated.return_value = 10 + getattr(request, "param", 0)
     cuda.max_memory_reserved.return_value = 2**30

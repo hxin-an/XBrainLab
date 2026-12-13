@@ -443,11 +443,6 @@ def test_existing_environment_no_launch_prepares_both_models(
 
     monkeypatch.setattr(
         windows_setup,
-        "_recover_invalid_environment",
-        lambda _state: None,
-    )
-    monkeypatch.setattr(
-        windows_setup,
         "_inspect_environment",
         lambda _path: EnvironmentState(environment, "valid", "reuse"),
     )
@@ -476,8 +471,14 @@ def test_existing_environment_no_launch_prepares_both_models(
     )
 
     assert any(command[:2] == [str(poetry), "sync"] for command in commands)
-    assert any("--download-model" in command for command in commands)
-    assert any("--prepare-rag" in command for command in commands)
+    [download] = [command for command in commands if "--download-model" in command]
+    assert download[0] == str(python)
+    assert download[-4:] == [
+        "--download-model",
+        PRIMARY_LOCAL_MODEL_ID,
+        "--cache-dir",
+        str(tmp_path / "models"),
+    ]
     assert commands[-1][-1] == "--prepare-rag"
     assert not any(str(tmp_path / "run.py") in command for command in commands)
     assert commands[-1][0] == str(python)

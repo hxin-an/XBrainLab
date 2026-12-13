@@ -75,6 +75,7 @@ class _ImmediateProductRAGLifecycle:
     def __init__(self, context: str, *, error: str = "") -> None:
         self.context = context
         self.error = error
+        self.cancelled = []
         self.requests: list[tuple[int, str, frozenset[str] | None]] = []
 
     def retrieve(self, turn_id, query, callback, *, allowed_tool_names=None):
@@ -82,7 +83,8 @@ class _ImmediateProductRAGLifecycle:
         callback(turn_id, query, self.context, self.error)
         return True
 
-    def cancel_retrieval(self, _turn_id):
+    def cancel_retrieval(self, turn_id):
+        self.cancelled.append(turn_id)
         return True
 
 
@@ -159,8 +161,6 @@ def test_product_rag_never_injects_failed_context(monkeypatch, status):
         "" if status == "empty" else encoded,
         error="retrieval failed" if status == "degraded" else "",
     )
-    cancel = MagicMock()
-    monkeypatch.setattr(lifecycle, "cancel_retrieval", cancel)
     if status == "not_queued":
         monkeypatch.setattr(lifecycle, "retrieve", lambda *a, **kw: False)
     if status == "evaluator_wait_timeout":
@@ -175,10 +175,7 @@ def test_product_rag_never_injects_failed_context(monkeypatch, status):
     assert evidence.context_item_ids == ()
     assert evidence.context_sha256 is None
     assert "drop-me" not in json.dumps(messages)
-    if status == "evaluator_wait_timeout":
-        cancel.assert_called_once_with(1)
-    else:
-        cancel.assert_not_called()
+    assert lifecycle.cancelled == ([1] if status == "evaluator_wait_timeout" else [])
 
 
 def _completed_report():
@@ -450,6 +447,7 @@ def test_runner_preserves_retrieval_order_and_verifies_one_capture_after_close(
                 raw_output=raw_output,
                 sequence_count=engine.generate_stream.call_count,
             )
+        return True
 
     engine.close.side_effect = finish_capture
     monkeypatch.setattr(evaluator, "LLMEngine", lambda _: engine)
@@ -467,6 +465,9 @@ def test_runner_preserves_retrieval_order_and_verifies_one_capture_after_close(
             product_rag=True,
             checkpoint_path=tmp_path / "checkpoint.json",
         )
+    engine.close.assert_called_once_with()
+    lifecycle.return_value.close.assert_called_once_with()
+    assert report["engine_closed"] is True
     retrievals = report["rag_retrievals"]
     assert [(row["sequence"], row["trajectory_case_id"]) for row in retrievals] == [
         (i, case.case_id) for i, case in enumerate(cases, 1)

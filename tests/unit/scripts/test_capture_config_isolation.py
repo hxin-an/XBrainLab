@@ -55,7 +55,6 @@ def test_main_isolates_preferences_before_gui_and_restores_host_on_failure(
     )
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
-    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
     config = LLMConfig(
         model_name="ibm-granite/granite-3.3-2b-instruct",
         device="cpu",
