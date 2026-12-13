@@ -22,34 +22,6 @@ from tests.unit.scripts.handoff_checkout import make_handoff_checkout
 
 
 @pytest.fixture
-def public_smoke_artifact(monkeypatch):
-    from scripts.validation import run_public_cross_source_training_smoke as smoke
-
-    def passed_result(fixture, protocol):
-        return smoke.SmokeResult(
-            name=str(fixture["name"]),
-            filename=str(fixture["filename"]),
-            source_family=str(fixture["source_family"]),
-            status="passed",
-            dataset_count=1 if protocol == "training" else 0,
-            message="observed success",
-            protocol=protocol,
-            artifacts_reloaded=protocol == "training",
-        )
-
-    monkeypatch.setattr(
-        smoke, "run_fixture_smoke", lambda fixture: passed_result(fixture, "training")
-    )
-    monkeypatch.setattr(
-        smoke,
-        "run_fixture_boundary_smoke",
-        lambda fixture: passed_result(fixture, "import-preprocess-only"),
-    )
-    payload = smoke.build_snapshot()
-    return payload
-
-
-@pytest.fixture
 def source_provenance():
     return {
         "schema": "xbrainlab.ci-source-provenance.v1",
@@ -103,6 +75,9 @@ def verify(tmp_path, source_provenance):
         "protocol",
         "reload",
         "summary",
+        "false-missing",
+        "boundary-datasets",
+        "boundary-reload",
         "malformed-row",
         "malformed-config",
         "invalid-status",
@@ -115,9 +90,11 @@ def verify(tmp_path, source_provenance):
     ],
 )
 def test_public_ci_consumer_checks_actual_cases(
-    public_smoke_artifact, tmp_path, verify, damage
+    public_runner_rows, tmp_path, verify, damage
 ):
-    payload = public_smoke_artifact
+    from scripts.validation.run_public_cross_source_training_smoke import build_snapshot
+
+    payload = build_snapshot()
     result_path = tmp_path / "public.json"
     if damage == "absent":
         payload.pop("results")
@@ -133,6 +110,12 @@ def test_public_ci_consumer_checks_actual_cases(
         payload["results"][0]["artifacts_reloaded"] = False
     elif damage == "summary":
         payload["summary"]["passed_required_case_count"] = 999
+    elif damage == "false-missing":
+        payload["summary"]["missing"] = False
+    elif damage == "boundary-datasets":
+        payload["results"][-1]["dataset_count"] = 1
+    elif damage == "boundary-reload":
+        payload["results"][-1]["artifacts_reloaded"] = True
     elif damage == "malformed-row":
         payload["results"][0] = None
     elif damage == "malformed-config":

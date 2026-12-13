@@ -156,6 +156,7 @@ def _matrix_failure(payload: Mapping[str, Any], *, workflow_field: str) -> str |
         REAL_WORKFLOW_CASES,
         WORKFLOW_STAGES,
         public_fixture_fact_mismatches,
+        same_json,
         summarize_real_workflow_results,
         workflow_case_contract,
         workflow_expectation_mismatches,
@@ -167,18 +168,17 @@ def _matrix_failure(payload: Mapping[str, Any], *, workflow_field: str) -> str |
             case.case_id: case
             for case in (*REAL_WORKFLOW_CASES, *GENERATED_CONTRACT_CASES)
         }
-        if {case["case_id"] for case in cases} != expected_cases.keys():
-            return "real workflow case inventory is incomplete or unexpected"
-        if any(
-            case["stages"][stage]["ok"] is not True
-            for case in cases
-            for stage in WORKFLOW_STAGES
+        if (
+            len(cases) != len(expected_cases)
+            or {case["case_id"] for case in cases} != expected_cases.keys()
         ):
-            return "a required real workflow stage failed"
+            return "real workflow case inventory is incomplete or unexpected"
         for row in cases:
+            if any(row["stages"][stage]["ok"] is not True for stage in WORKFLOW_STAGES):
+                return "a required real workflow stage failed"
             definition = expected_cases[row["case_id"]]
             if any(
-                row.get(key) != value
+                not same_json(row.get(key), value)
                 for key, value in workflow_case_contract(definition).items()
             ):
                 return "real workflow case does not match the configured source and expectations"
@@ -205,14 +205,22 @@ def _matrix_failure(payload: Mapping[str, Any], *, workflow_field: str) -> str |
                 or row["observations"].get("fixture_facts_verified") is not True
             ):
                 return f"fixture facts contradict case {definition.case_id}"
-            if row.get("failed_stage") or workflow_expectation_mismatches(
-                definition, row["observations"]
+            observations = row["observations"]
+            if (
+                row.get("failed_stage")
+                or row["reviewed_choice_preserved"]
+                is not observations["reviewed_choice_preserved"]
+                or row["reviewed_evidence_tier"]
+                != observations["reviewed_evidence_tier"]
+                or workflow_expectation_mismatches(definition, observations)
             ):
                 return "real workflow observations do not satisfy the case expectations"
         summary = summarize_real_workflow_results(cases)
     except (KeyError, TypeError, AttributeError, ValueError):
         return "real workflow records are malformed"
-    if not summary["all_required_passed"] or workflow.get("summary") != summary:
+    if not summary["all_required_passed"] or not same_json(
+        workflow.get("summary"), summary
+    ):
         return "real workflow results do not support the recorded summary"
     return None
 
@@ -222,12 +230,13 @@ def _dataset_matrix_failure(payload: Mapping[str, Any]) -> str | None:
         payload, workflow_field="data_interpretation_workflows"
     ):
         return failure
+    from scripts.validation.report_data_interpretation_format_matrix import same_json
     from scripts.validation.report_dataset_validation_matrix import (
         expected_complete_matrix,
     )
 
     expected = expected_complete_matrix(payload["data_interpretation_workflows"])
-    if any(payload.get(key) != value for key, value in expected.items()):
+    if any(not same_json(payload.get(key), value) for key, value in expected.items()):
         return "dataset rows or requirements contradict the complete fixture inventory"
     return None
 
@@ -237,6 +246,7 @@ def _format_matrix_failure(payload: Mapping[str, Any]) -> str | None:
         return failure
     from scripts.validation.report_data_interpretation_format_matrix import (
         FORMAT_CASES,
+        same_json,
         summarize_format_rows,
     )
 
@@ -271,16 +281,20 @@ def _format_matrix_failure(payload: Mapping[str, Any]) -> str | None:
             or row.get("validation_decision") != case.expected_validation
         ):
             return "format case does not match its observed capability rows"
-    if payload.get("summary") != summary or payload["strict_validation"] != {
-        "ok": True,
-        "synthetic_capabilities_match": True,
-        "real_workflows_pass": True,
-    }:
+    if not same_json(payload.get("summary"), summary) or not same_json(
+        payload["strict_validation"],
+        {
+            "ok": True,
+            "synthetic_capabilities_match": True,
+            "real_workflows_pass": True,
+        },
+    ):
         return "format matrix summary contradicts the observed capabilities"
     return None
 
 
 def _public_cross_source_failure(payload: Mapping[str, Any]) -> str | None:
+    from scripts.validation.report_data_interpretation_format_matrix import same_json
     from scripts.validation.run_public_cross_source_training_smoke import (
         summarize_public_smoke_results,
     )
@@ -297,7 +311,10 @@ def _public_cross_source_failure(payload: Mapping[str, Any]) -> str | None:
         )
     except ValueError as error:
         return str(error)
-    if observed_summary != summary or not observed_summary["all_required_passed"]:
+    if (
+        not same_json(observed_summary, summary)
+        or not observed_summary["all_required_passed"]
+    ):
         return "public cross-source summary does not match the required case results"
     return None
 

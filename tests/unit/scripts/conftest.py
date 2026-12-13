@@ -46,3 +46,29 @@ def isolated_handoff_git_environment(monkeypatch):
             monkeypatch.delenv(name)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+
+
+@pytest.fixture
+def public_runner_rows(monkeypatch):
+    """Isolate CPU training for tests of aggregation and the on-disk CI reader."""
+    from scripts.validation import run_public_cross_source_training_smoke as smoke
+
+    rows = {}
+    for fixture in (*smoke.PUBLIC_TRAINING_FIXTURES, *smoke.PUBLIC_EPOCH_ONLY_FIXTURES):
+        name = fixture["name"]
+        protocol = smoke.REQUIRED_PUBLIC_SMOKE_PROTOCOLS[name]
+        rows[name] = smoke.SmokeResult(
+            name=name,
+            filename=fixture["filename"],
+            source_family=fixture["source_family"],
+            protocol=protocol,
+            status="passed",
+            message="ok",
+            dataset_count=int(protocol == "training"),
+            artifacts_reloaded=protocol == "training",
+        )
+
+    monkeypatch.setattr(
+        smoke, "run_fixture_smoke", lambda fixture: rows[fixture["name"]]
+    )
+    return rows

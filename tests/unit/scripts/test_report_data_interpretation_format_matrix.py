@@ -224,9 +224,13 @@ def test_real_workflow_snapshot_exercises_hermetic_label_contracts(
     monkeypatch: pytest.MonkeyPatch,
 ):
     public_case_ids = {
-        case.case_id
-        for case in REAL_WORKFLOW_CASES
-        if case.evidence_scope == "public_source"
+        "public_bbci_gdf",
+        "public_mne_bids_eeg",
+        "public_mne_brainvision",
+        "public_mne_cnt",
+        "public_physionet_motor_edf",
+        "public_physionet_rest_edf",
+        "public_sccn_eeglab",
     }
     hermetic_cases = tuple(
         case for case in REAL_WORKFLOW_CASES if case.evidence_scope != "public_source"
@@ -402,25 +406,18 @@ def test_reviewed_label_summary_cannot_shrink_or_accept_downgrade():
 
 
 def test_summary_rejects_duplicate_and_misclassified_required_evidence():
-    summary = summarize_real_workflow_results(
-        [
-            {
-                "case_id": "public_sccn_eeglab",
-                "evidence_scope": "generated_contract",
-                "status": "passed",
-                "reviewed_evidence_tier": "io_epoch_only",
-                "reviewed_choice_preserved": True,
-            },
-            {
-                "case_id": "public_sccn_eeglab",
-                "evidence_scope": "generated_contract",
-                "status": "passed",
-                "reviewed_evidence_tier": "io_epoch_only",
-                "reviewed_choice_preserved": True,
-            },
-        ]
-    )
+    row = {
+        "case_id": "public_sccn_eeglab",
+        "format": "EEGLAB SET",
+        "evidence_scope": "generated_contract",
+        "status": "passed",
+        "reviewed_evidence_tier": "io_epoch_only",
+        "reviewed_choice_preserved": True,
+    }
+    summary = summarize_real_workflow_results([{**row, "status": "failed"}, row])
 
+    assert "EEGLAB SET" in summary["missing_required_formats"]
+    assert summary["failed_case_count"] == 0
     assert summary["duplicate_case_ids"] == ["public_sccn_eeglab"]
     assert summary["evidence_scope_mismatch_case_ids"] == ["public_sccn_eeglab"]
     assert any(

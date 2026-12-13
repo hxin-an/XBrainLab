@@ -6,9 +6,9 @@ from __future__ import annotations
 import argparse
 import json
 import stat
-from dataclasses import dataclass
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, NamedTuple, cast
+from typing import Any, TypedDict
 
 if __package__:
     from scripts.validation.active_checkout import assert_active_checkout_import
@@ -24,6 +24,8 @@ from scripts.validation.fetch_public_eeg_fixtures import (
 )
 from scripts.validation.report_data_interpretation_format_matrix import (
     PUBLIC_FIXTURE_FACT_CONTRACTS,
+    REAL_WORKFLOW_CASES,
+    REQUIRED_CASE_EVIDENCE_SCOPES,
     REQUIRED_EXTERNAL_LABEL_CONTRACTS,
     REQUIRED_INTERNAL_EVENT_PROFILES,
     REQUIRED_PUBLIC_SOURCE_FAMILIES,
@@ -48,33 +50,25 @@ MULTIFORMAT_FILES = (
 )
 
 
-def _public_fixture(case_id: str, family: str, display_format: str) -> dict[str, str]:
-    # Inventory checks the pinned file, including the header inside the BIDS folder.
-    source = Path(PUBLIC_FIXTURE_FACT_CONTRACTS[case_id]["source_entry"])
-    return {
-        "case_id": case_id,
-        "filename": source.relative_to(REPO_PUBLIC_FIXTURE_DIR).as_posix(),
-        "source_family": family,
-        "format": display_format,
-    }
+_PUBLIC_CASES = {
+    case.case_id: case for case in REAL_WORKFLOW_CASES if case.fixture_group
+}
+_PUBLIC_FILES = {
+    key: Path(contract["source_entry"]).relative_to(REPO_PUBLIC_FIXTURE_DIR).as_posix()
+    for key, contract in PUBLIC_FIXTURE_FACT_CONTRACTS.items()
+}
+_TRAINING = ("public_physionet_motor_edf", "public_bbci_gdf")
+_EPOCH_ONLY = ("public_sccn_eeglab", "public_mne_cnt")
+_IMPORT_ONLY = ("public_physionet_rest_edf", "public_mne_brainvision")
+_BIDS = "public_mne_bids_eeg"
+_DISPLAY_FORMATS = {
+    "public_sccn_eeglab": "EEGLAB .set",
+    "public_mne_brainvision": "BrainVision .vhdr",
+    _BIDS: "BIDS EEG",
+}
 
 
-PUBLIC_EVENT_RICH_TRAINING_FIXTURES = (
-    _public_fixture("public_physionet_motor_edf", "PhysioNet", "EDF"),
-    _public_fixture("public_bbci_gdf", "BBCI", "GDF"),
-)
-PUBLIC_EPOCH_ONLY_FIXTURES = (
-    _public_fixture("public_sccn_eeglab", "SCCN / EEGLAB", "EEGLAB .set"),
-    _public_fixture("public_mne_cnt", "MNE testing-data", "CNT"),
-)
-PUBLIC_IMPORT_ONLY_FIXTURES = (
-    _public_fixture("public_physionet_rest_edf", "PhysioNet", "EDF"),
-    _public_fixture("public_mne_brainvision", "MNE testing-data", "BrainVision .vhdr"),
-)
-PUBLIC_BIDS_FIXTURES = (_public_fixture("public_mne_bids_eeg", "MNE-BIDS", "BIDS EEG"),)
-
-
-class DatasetLayerRow(NamedTuple):
+class DatasetLayerRow(TypedDict):
     """One row in the current dataset validation matrix."""
 
     layer: str
@@ -88,7 +82,7 @@ class DatasetLayerRow(NamedTuple):
     notes: str
 
 
-class DatasetMatrixRequirement(NamedTuple):
+class DatasetMatrixRequirement(TypedDict):
     """One required dataset breadth check for hand-test/release preflight."""
 
     key: str
@@ -106,68 +100,19 @@ def _nonempty_file(path: Path) -> bool:
     return stat.S_ISREG(info.st_mode) and info.st_size > 0
 
 
-@dataclass
-class _FixtureInventory:
-    checked_in_stems: list[str]
-    multiformat_files: list[str]
-    event_rich: list[dict[str, str]]
-    epoch_only: list[dict[str, str]]
-    import_only: list[dict[str, str]]
-    bids: list[dict[str, str]]
-
-
-def expected_complete_matrix(workflow_snapshot: dict[str, Any]) -> dict[str, Any]:
-    """A pass requires every fixed fixture class, including both public import-only cases."""
-    complete = _FixtureInventory(
-        list(CHECKED_IN_GDF_STEMS),
-        list(MULTIFORMAT_FILES),
-        list(PUBLIC_EVENT_RICH_TRAINING_FIXTURES),
-        list(PUBLIC_EPOCH_ONLY_FIXTURES),
-        list(PUBLIC_IMPORT_ONLY_FIXTURES),
-        list(PUBLIC_BIDS_FIXTURES),
-    )
-    return _matrix_details(complete, workflow_snapshot)
-
-
-def _fixture_inventory(repo_root: Path) -> _FixtureInventory:
-    data = repo_root / "tests" / "fixtures" / "data"
-    public = resolve_public_fixture_dir(repo_root)
-
-    def available(entries: tuple[dict[str, str], ...]):
-        return [
-            entry for entry in entries if _nonempty_file(public / entry["filename"])
-        ]
-
-    return _FixtureInventory(
-        checked_in_stems=[
-            stem
-            for stem in CHECKED_IN_GDF_STEMS
-            if _nonempty_file(data / f"{stem}.gdf")
-            and _nonempty_file(data / "label" / f"{stem}.mat")
-        ],
-        multiformat_files=[
-            name
-            for name in MULTIFORMAT_FILES
-            if _nonempty_file(data / "multiformat" / name)
-        ],
-        event_rich=available(PUBLIC_EVENT_RICH_TRAINING_FIXTURES),
-        epoch_only=available(PUBLIC_EPOCH_ONLY_FIXTURES),
-        import_only=available(PUBLIC_IMPORT_ONLY_FIXTURES),
-        bids=available(PUBLIC_BIDS_FIXTURES),
-    )
-
-
-def _public_sources(fixtures: list[dict[str, str]]) -> list[str]:
-    return sorted({fixture["source_family"] for fixture in fixtures})
+def _public_sources(case_ids: tuple[str, ...]) -> list[str]:
+    return sorted({_PUBLIC_CASES[key].source_family for key in case_ids})
 
 
 def _dataset_rows(
-    inventory: _FixtureInventory,
-    workflow_snapshot: dict[str, Any] | None,
+    stems: Sequence[str],
+    multiformat_files: Sequence[str],
+    public: set[str],
+    workflow_snapshot: dict[str, Any],
 ) -> list[DatasetLayerRow]:
     cases = {
         str(case["case_id"]): case
-        for case in (workflow_snapshot or {}).get("cases", [])
+        for case in workflow_snapshot.get("cases", [])
         if isinstance(case, dict) and case.get("case_id")
     }
 
@@ -185,8 +130,7 @@ def _dataset_rows(
 
     def public_row(
         layer: str,
-        required: tuple[dict[str, str], ...],
-        available: list[dict[str, str]],
+        required: tuple[str, ...],
         *,
         notes: str,
         label_attach: str = "no",
@@ -194,17 +138,21 @@ def _dataset_rows(
         training_smoke: str = "no",
         bids: bool = False,
     ) -> DatasetLayerRow:
+        available = tuple(key for key in required if key in public)
         sources = _public_sources(available)
         families = ", ".join(sources)
         if sources and not bids:
             families = f"{len(sources)} ({families})"
         return DatasetLayerRow(
             layer=f"public local-only {layer}",
-            representative_data=", ".join(item["format"] for item in available)
+            representative_data=", ".join(
+                _DISPLAY_FORMATS.get(key, _PUBLIC_CASES[key].format_name)
+                for key in available
+            )
             or "not downloaded",
             reproducibility_class="local-only downloaded" if bids else "local-only",
             source_families=families or "not downloaded",
-            import_facade=status(*(item["case_id"] for item in required)),
+            import_facade=status(*required),
             label_attach=label_attach,
             dataset_generation=dataset_generation,
             training_smoke=training_smoke,
@@ -214,7 +162,7 @@ def _dataset_rows(
     return [
         DatasetLayerRow(
             layer="checked-in core GDF + MAT",
-            representative_data=", ".join(inventory.checked_in_stems) or "missing",
+            representative_data=", ".join(stems) or "missing",
             reproducibility_class="checked-in",
             source_families="1 (Graz / BCI Competition IV 2a)",
             import_facade=status("checked_in_graz_gdf_mat"),
@@ -228,20 +176,18 @@ def _dataset_rows(
         DatasetLayerRow(
             layer="checked-in compact multiformat",
             representative_data=(
-                f"{len(inventory.multiformat_files)} derived files from A01T"
-                if inventory.multiformat_files
+                f"{len(multiformat_files)} derived files from A01T"
+                if multiformat_files
                 else "missing"
             ),
             reproducibility_class="checked-in",
             source_families="1 derived source",
             import_facade=status(
-                "derived_fif_raw",
-                "derived_fif_gz_raw",
-                "derived_fif_epochs",
-                "derived_edf",
-                "derived_bdf",
-                "derived_brainvision",
-                "derived_eeglab",
+                *(
+                    key
+                    for key, scope in REQUIRED_CASE_EVIDENCE_SCOPES.items()
+                    if scope == "derived_format"
+                )
             ),
             label_attach="no",
             dataset_generation="no",
@@ -250,8 +196,7 @@ def _dataset_rows(
         ),
         public_row(
             "event-rich fixtures",
-            PUBLIC_EVENT_RICH_TRAINING_FIXTURES,
-            inventory.event_rich,
+            _TRAINING,
             label_attach="reviewed internal events",
             dataset_generation="separate cross-source integration gate",
             training_smoke="separate strict cross-source runner",
@@ -262,8 +207,7 @@ def _dataset_rows(
         ),
         public_row(
             "import/preprocess boundary fixtures",
-            PUBLIC_EPOCH_ONLY_FIXTURES,
-            inventory.epoch_only,
+            _EPOCH_ONLY,
             label_attach="reviewed events; no supervised class claim",
             dataset_generation="no; epoch creation checked separately",
             training_smoke="supervised epoch blocked by contract",
@@ -275,8 +219,7 @@ def _dataset_rows(
         ),
         public_row(
             "import-only fixtures",
-            PUBLIC_IMPORT_ONLY_FIXTURES,
-            inventory.import_only,
+            _IMPORT_ONLY,
             notes=(
                 "Still useful for source/format breadth, but these fixtures do not"
                 " currently provide a training-smoke path."
@@ -284,10 +227,9 @@ def _dataset_rows(
         ),
         public_row(
             "BIDS EEG fixture",
-            PUBLIC_BIDS_FIXTURES,
-            inventory.bids,
+            (_BIDS,),
             bids=True,
-            label_attach=label_status("public_mne_bids_eeg"),
+            label_attach=label_status(_BIDS),
             dataset_generation="epoch handoff; creation checked separately",
             notes=(
                 "Protects folder-level BIDS-EEG scan, events.tsv placement, "
@@ -298,25 +240,26 @@ def _dataset_rows(
     ]
 
 
-def _dataset_requirements(
-    inventory: _FixtureInventory,
-    workflow_snapshot: dict[str, Any],
+def _inventory_requirements(
+    stems: Sequence[str],
+    multiformat_files: Sequence[str],
+    public: set[str],
 ) -> list[DatasetMatrixRequirement]:
-    workflow_summary = workflow_snapshot["summary"]
-    public_training_source_families = _public_sources(inventory.event_rich)
+    training = tuple(key for key in _TRAINING if key in public)
+    families = _public_sources(training)
     return [
         DatasetMatrixRequirement(
             key="checked_in_gdf_mat",
             label="Checked-in GDF recordings with external MAT labels",
-            ok=len(inventory.checked_in_stems) >= len(CHECKED_IN_GDF_STEMS),
-            observed=", ".join(inventory.checked_in_stems) or "none",
+            ok=len(stems) >= len(CHECKED_IN_GDF_STEMS),
+            observed=", ".join(stems) or "none",
             required=("A01T, A02T, and A03T GDF files with matching label/*.mat files"),
         ),
         DatasetMatrixRequirement(
             key="compact_multiformat",
             label="Compact multi-format import fixtures",
-            ok=len(inventory.multiformat_files) >= len(MULTIFORMAT_FILES),
-            observed=f"{len(inventory.multiformat_files)} / {len(MULTIFORMAT_FILES)} files",
+            ok=len(multiformat_files) >= len(MULTIFORMAT_FILES),
+            observed=f"{len(multiformat_files)} / {len(MULTIFORMAT_FILES)} files",
             required=(
                 "FIF, FIF.GZ, epoched FIF, EDF, BDF, BrainVision, and EEGLAB SET"
             ),
@@ -324,13 +267,10 @@ def _dataset_requirements(
         DatasetMatrixRequirement(
             key="public_event_rich_sources",
             label="Public class-grounded training source diversity",
-            ok=len(inventory.event_rich) == len(PUBLIC_EVENT_RICH_TRAINING_FIXTURES)
-            and len(public_training_source_families)
-            == len(PUBLIC_EVENT_RICH_TRAINING_FIXTURES),
+            ok=len(training) == len(_TRAINING) and len(families) == len(_TRAINING),
             observed=(
-                f"{len(inventory.event_rich)} fixtures from "
-                f"{len(public_training_source_families)} source families"
-                if inventory.event_rich
+                f"{len(training)} fixtures from {len(families)} source families"
+                if training
                 else "none"
             ),
             required=(
@@ -342,8 +282,10 @@ def _dataset_requirements(
         DatasetMatrixRequirement(
             key="public_epoch_only_sources",
             label="Public import/preprocess source diversity",
-            ok=len(inventory.epoch_only) == len(PUBLIC_EPOCH_ONLY_FIXTURES),
-            observed=", ".join(item["filename"] for item in inventory.epoch_only)
+            ok=public.issuperset(_EPOCH_ONLY),
+            observed=", ".join(
+                _PUBLIC_FILES[key] for key in _EPOCH_ONLY if key in public
+            )
             or "none",
             required=(
                 "the fixed SCCN EEGLAB and MNE CNT load/preprocess/epoch fixtures; "
@@ -353,18 +295,28 @@ def _dataset_requirements(
         DatasetMatrixRequirement(
             key="public_bids_eeg",
             label="Public BIDS EEG folder fixture",
-            ok=bool(inventory.bids),
-            observed=", ".join(item["source_family"] for item in inventory.bids)
-            or "none",
+            ok=_BIDS in public,
+            observed=_PUBLIC_CASES[_BIDS].source_family if _BIDS in public else "none",
             required=("downloaded MNE-BIDS tiny EEG root with events.tsv and sidecars"),
         ),
+    ]
+
+
+def _workflow_requirements(summary: dict[str, Any]) -> list[DatasetMatrixRequirement]:
+    def coverage(key: str, label: str) -> str:
+        passed = summary[f"passed_{key}_count"]
+        required = summary[f"required_{key}_count"]
+        return f"{passed} / {required} {label} passed"
+
+    reviewed = sorted(REQUIRED_REVIEWED_LABEL_CASE_IDS)
+    return [
         DatasetMatrixRequirement(
             key="real_data_interpretation_lifecycle",
             label="Real Data Interpretation command lifecycle",
-            ok=bool(workflow_summary["all_required_passed"]),
+            ok=bool(summary["all_required_passed"]),
             observed=(
-                f"{workflow_summary['passed_required_case_count']} / "
-                f"{workflow_summary['required_case_count']} required cases passed"
+                f"{summary['passed_required_case_count']} / "
+                f"{summary['required_case_count']} required cases passed"
             ),
             required=(
                 "every required checked-in, derived-format, and hash-pinned public "
@@ -374,10 +326,10 @@ def _dataset_requirements(
         DatasetMatrixRequirement(
             key="real_public_source_diversity",
             label="Real public source diversity through apply",
-            ok=not workflow_summary["missing_public_source_families"],
+            ok=not summary["missing_public_source_families"],
             observed=(
-                f"{workflow_summary['public_source_family_count']} source families: "
-                + ", ".join(workflow_summary["public_source_families"])
+                f"{summary['public_source_family_count']} source families: "
+                + ", ".join(summary["public_source_families"])
             ),
             required=(
                 f"at least {REQUIRED_PUBLIC_SOURCE_FAMILY_COUNT} distinct public "
@@ -390,10 +342,10 @@ def _dataset_requirements(
         DatasetMatrixRequirement(
             key="tier_format_apply_coverage",
             label="Tier 1/2 format apply coverage",
-            ok=not workflow_summary["missing_required_formats"],
+            ok=not summary["missing_required_formats"],
             observed=(
-                f"{workflow_summary['passed_required_format_count']} / "
-                f"{workflow_summary['required_format_count']} formats passed"
+                f"{summary['passed_required_format_count']} / "
+                f"{summary['required_format_count']} formats passed"
             ),
             required=(
                 "the fixed required set must reach apply: "
@@ -404,12 +356,8 @@ def _dataset_requirements(
         DatasetMatrixRequirement(
             key="external_label_placement_contracts",
             label="External label carrier placement contracts",
-            ok=not workflow_summary["missing_external_label_contracts"],
-            observed=(
-                f"{workflow_summary['passed_external_label_contract_count']} / "
-                f"{workflow_summary['required_external_label_contract_count']} "
-                "contracts passed"
-            ),
+            ok=not summary["missing_external_label_contracts"],
+            observed=coverage("external_label_contract", "contracts"),
             required=(
                 "the fixed external-label set must preserve reviewed placement "
                 "choices and reach its declared evidence tier: "
@@ -419,12 +367,8 @@ def _dataset_requirements(
         DatasetMatrixRequirement(
             key="reviewed_internal_event_contracts",
             label="Reviewed public internal-event contracts",
-            ok=not workflow_summary["missing_internal_event_profiles"],
-            observed=(
-                f"{workflow_summary['passed_internal_event_profile_count']} / "
-                f"{workflow_summary['required_internal_event_profile_count']} "
-                "profiles passed"
-            ),
+            ok=not summary["missing_internal_event_profiles"],
+            observed=coverage("internal_event_profile", "profiles"),
             required=(
                 "the fixed reviewed-event profiles must preserve selections into "
                 "epoch handoff: " + ", ".join(sorted(REQUIRED_INTERNAL_EVENT_PROFILES))
@@ -434,19 +378,17 @@ def _dataset_requirements(
             key="reviewed_label_apply_coverage",
             label="Reviewed label and event choice apply coverage",
             ok=(
-                int(workflow_summary["required_reviewed_label_case_count"])
-                == len(REQUIRED_REVIEWED_LABEL_CASE_IDS)
-                and workflow_summary["required_reviewed_label_case_ids"]
-                == sorted(REQUIRED_REVIEWED_LABEL_CASE_IDS)
-                and workflow_summary["passed_required_reviewed_label_case_count"]
-                == len(REQUIRED_REVIEWED_LABEL_CASE_IDS)
-                and not workflow_summary["missing_required_reviewed_label_case_ids"]
-                and not workflow_summary["downgraded_required_reviewed_label_case_ids"]
-                and not workflow_summary["choice_preservation_failure_case_ids"]
+                int(summary["required_reviewed_label_case_count"]) == len(reviewed)
+                and summary["required_reviewed_label_case_ids"] == reviewed
+                and summary["passed_required_reviewed_label_case_count"]
+                == len(reviewed)
+                and not summary["missing_required_reviewed_label_case_ids"]
+                and not summary["downgraded_required_reviewed_label_case_ids"]
+                and not summary["choice_preservation_failure_case_ids"]
             ),
             observed=(
-                f"{workflow_summary['passed_required_reviewed_label_case_count']} / "
-                f"{workflow_summary['required_reviewed_label_case_count']} fixed "
+                f"{summary['passed_required_reviewed_label_case_count']} / "
+                f"{summary['required_reviewed_label_case_count']} fixed "
                 "reviewed-label/event cases passed"
             ),
             required=(
@@ -459,30 +401,60 @@ def _dataset_requirements(
 
 
 def _matrix_details(
-    inventory: _FixtureInventory, workflows: dict[str, Any]
+    workflows: dict[str, Any], repo_root: Path | None
 ) -> dict[str, Any]:
-    requirements = _dataset_requirements(inventory, workflows)
+    # CI reads artifacts on a different checkout. Only the producer checks disk.
+    if repo_root is None:
+        stems = CHECKED_IN_GDF_STEMS
+        formats = MULTIFORMAT_FILES
+        public = set(_PUBLIC_FILES)
+    else:
+        data = repo_root / "tests/fixtures/data"
+        cache = resolve_public_fixture_dir(repo_root)
+        stems = [
+            stem
+            for stem in CHECKED_IN_GDF_STEMS
+            if _nonempty_file(data / f"{stem}.gdf")
+            and _nonempty_file(data / "label" / f"{stem}.mat")
+        ]
+        formats = [
+            name
+            for name in MULTIFORMAT_FILES
+            if _nonempty_file(data / "multiformat" / name)
+        ]
+        public = {
+            key for key, name in _PUBLIC_FILES.items() if _nonempty_file(cache / name)
+        }
+    requirements = [
+        *_inventory_requirements(stems, formats, public),
+        *_workflow_requirements(workflows["summary"]),
+    ]
     return {
-        "rows": [row._asdict() for row in _dataset_rows(inventory, workflows)],
+        "rows": _dataset_rows(stems, formats, public, workflows),
         "strict_validation": {
-            "ok": all(requirement.ok for requirement in requirements),
-            "requirements": [requirement._asdict() for requirement in requirements],
+            "ok": all(item["ok"] for item in requirements),
+            "requirements": requirements,
         },
     }
+
+
+def expected_complete_matrix(workflow_snapshot: dict[str, Any]) -> dict[str, Any]:
+    """A pass requires every fixed fixture class, including both public import-only cases."""
+    return _matrix_details(workflow_snapshot, None)
 
 
 def build_snapshot(
     repo_root: Path = ROOT,
     *,
     workflow_snapshot: dict[str, Any] | None = None,
-) -> dict[str, object]:
+) -> dict[str, Any]:
     """Return the current machine-readable dataset validation snapshot."""
     if workflow_snapshot is None:
         workflow_snapshot = build_real_workflow_snapshot(repo_root)
     return {
         "repo_root": str(repo_root),
         "tests_data_dir": str(repo_root / "tests" / "fixtures" / "data"),
-        **_matrix_details(_fixture_inventory(repo_root), workflow_snapshot),
+        **_matrix_details(workflow_snapshot, repo_root),
         "data_interpretation_workflows": workflow_snapshot,
         "current_truth": {
             "checked_in_depth": (
@@ -537,7 +509,7 @@ def main() -> int:
         )
         interpretation_ok = interpretation["strict_validation"]["ok"]
     print(json.dumps(snapshot, indent=2, ensure_ascii=False))
-    strict_validation = cast(dict[str, object], snapshot["strict_validation"])
+    strict_validation = snapshot["strict_validation"]
     return (
         0 if not args.strict or (strict_validation["ok"] and interpretation_ok) else 1
     )

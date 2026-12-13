@@ -27,84 +27,77 @@ from scripts.dev.verify_required_ci_artifacts import (
     ],
 )
 def test_matrix_reader_rejects_damage_to_the_published_report(
-    report, validate, workflow_field
+    report, validate, workflow_field, monkeypatch
 ):
-    source = Path(report).read_bytes()
-    assert validate(json.loads(source)) is None
-    for damage in (
-        "missing-case",
-        "duplicate-case",
-        "missing-stage",
-        "failed-stage",
-        "zero-recordings",
-        "wrong-denominator",
-        "wrong-source",
-        "empty-inventory",
-        "forged-observation",
-        "unverified-fixture",
-        "contradictory-facts",
-        "forged-sample-count",
-        "borrowed-facts",
-        "unverified-generated",
-        "missing-detail",
-        "bad-detail",
-    ):
-        payload = json.loads(source)
-        workflow = payload[workflow_field]
-        cases = workflow["cases"]
-        if damage == "missing-case":
-            cases.pop()
-        elif damage == "duplicate-case":
-            cases.append(cases[0])
-        elif damage == "missing-stage":
-            del cases[0]["stages"]["apply"]
-        elif damage == "failed-stage":
-            cases[0]["stages"]["apply"]["ok"] = False
-        elif damage == "zero-recordings":
-            cases[0]["observations"]["raw_file_count"] = 0
-        elif damage == "wrong-denominator":
-            workflow["summary"]["required_case_count"] = 1
-        elif damage == "wrong-source":
-            cases[0]["source_entry"] = "a-different-recording.gdf"
-        elif damage == "unverified-generated":
-            generated = next(
-                c for c in cases if c["evidence_scope"] == "generated_contract"
-            )
-            generated["fixture_evidence"]["status"] = "verified"
-        elif damage in {
-            "unverified-fixture",
-            "contradictory-facts",
-            "forged-sample-count",
-            "borrowed-facts",
-        }:
-            public = next(
-                c for c in cases if c["case_id"] == "public_physionet_rest_edf"
-            )
-            if damage == "unverified-fixture":
-                public["fixture_evidence"]["status"] = "invalid"
-            elif damage == "contradictory-facts":
-                public["fixture_facts"]["mismatches"] = ["EEG length mismatch"]
-            elif damage == "forged-sample-count":
-                public["fixture_facts"]["sample_count"] += 1
-            else:
-                public["fixture_facts"]["case_id"] = "public_physionet_motor_edf"
-        elif damage == "empty-inventory":
-            payload["rows"].clear()
-        elif damage == "forged-observation":
-            if workflow_field == "real_workflows":
-                payload["summary"]["case_count"] = 0
-            else:
-                for row in payload["strict_validation"]["requirements"]:
-                    row["observed"] = "none"
-        elif workflow_field == "real_workflows":
-            if damage == "missing-detail":
-                payload["rows"].pop()
-            else:
-                payload["rows"][0]["role"] = "unobserved role"
-        else:
-            requirements = payload["strict_validation"]["requirements"]
-            if damage == "missing-detail":
-                requirements.pop()
-            else:
-                requirements[0]["ok"] = False
-        assert validate(payload), (report, damage)
+    payload = json.loads(Path(report).read_bytes())
+    assert validate(payload) is None
+    workflow = payload[workflow_field]
+    cases = workflow["cases"]
+    first = cases[0]
+    stages = first["stages"]
+    public = next(c for c in cases if c["case_id"] == "public_physionet_rest_edf")
+    generated = next(c for c in cases if c["evidence_scope"] == "generated_contract")
+    facts = public["fixture_facts"]
+
+    def reject(record, field, damaged):
+        with monkeypatch.context() as patch:
+            patch.setitem(record, field, damaged)
+            assert validate(payload), (report, field, damaged)
+
+    reject(workflow, "cases", cases[:-1])
+    reject(workflow, "cases", [*cases, first])
+    reject(first, "stages", {k: v for k, v in stages.items() if k != "apply"})
+    reject(stages["apply"], "ok", False)
+    reject(first["observations"], "validation_decision", "blocked")
+    reject(first["observations"], "blocked_reasons", ["fatal"])
+    reject(first["observations"], "raw_file_count", 0)
+    reject(first["observations"], "applied_interpretation", "false")
+    reject(first["observations"], "raw_file_count", True)
+    reject(first["observations"], "eeg_file_count", 1.0)
+    reject(generated["observations"], "label_carrier_count", True)
+    reject(public["observations"], "source_event_count", True)
+    motor = next(c for c in cases if c["case_id"] == "public_physionet_motor_edf")
+    reject(motor["observations"], "run_event_mapping_count", True)
+    reject(workflow["summary"], "required_case_count", 1)
+    reject(workflow["summary"], "all_required_passed", 1)
+    reject(first, "source_entry", "a-different-recording.gdf")
+    reject(generated["fixture_evidence"], "status", "verified")
+    reject(public["fixture_evidence"], "status", "invalid")
+    reject(facts, "mismatches", ["EEG length mismatch"])
+    reject(facts, "sample_count", facts["sample_count"] + 1)
+    reject(facts, "case_id", "public_physionet_motor_edf")
+    reject(payload, "rows", [])
+    if workflow_field == "real_workflows":
+        reject(payload["summary"], "case_count", 0)
+        reject(payload["strict_validation"], "synthetic_capabilities_match", 1)
+        reject(payload, "rows", payload["rows"][:-1])
+        reject(payload["rows"][0], "role", "unobserved role")
+    else:
+        strict = payload["strict_validation"]
+        requirements = strict["requirements"]
+        reject(
+            strict, "requirements", [{**r, "observed": "none"} for r in requirements]
+        )
+        reject(strict, "requirements", requirements[:-1])
+        reject(requirements[0], "ok", False)
+        reject(requirements[0], "ok", 1)
+
+    reviewed = next(c for c in cases if c["case_id"] == "public_sccn_eeglab")
+    observations = reviewed["observations"]
+    reject(observations["reviewed_choice_signature"], "not_label_event_codes", ["rt"])
+    reject(observations, "reviewed_choice_expected", {})
+    reject(observations, "reviewed_choice_preserved", 1)
+    reject(reviewed, "reviewed_choice_preserved", 1)
+    reject(observations, "reviewed_evidence_tier", "supervised")
+    reject(
+        reviewed,
+        "observations",
+        {
+            **observations,
+            "reviewed_choice_expected": {},
+            "reviewed_choice_signature": {},
+        },
+    )
+    bids = next(c for c in cases if c["case_id"] == "public_mne_bids_eeg")
+    decisions = bids["observations"]["reviewed_choice_signature"]["value_decisions"]
+    reject(decisions["start_experiment"], "keep_event", 0)

@@ -10,11 +10,10 @@ import shutil
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Mapping
 from contextlib import redirect_stdout
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NotRequired, TypedDict, cast
 
 os.environ.setdefault("MNE_DONTWRITE_HOME", "true")
 
@@ -32,7 +31,11 @@ from scripts.validation.capture_artifacts import publication_io_path
 from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
 from scripts.validation.training_evidence_fixture import verify_real_training_artifacts
 from XBrainLab.backend.application import (
+    ApplicationService,
     ApplyInterpretationCommand,
+    Command,
+    CommandName,
+    CommandResult,
     ConfigureTrainingCommand,
     CreateEpochCommand,
     PreprocessCommand,
@@ -48,7 +51,24 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.record import RecordKey
 
-PUBLIC_TRAINING_FIXTURES = (
+
+class PublicTrainingFixture(TypedDict):
+    name: str
+    filename: str
+    source_family: str
+    label_event_ids: list[str]
+    epoch_event_ids: list[str]
+    not_label_event_ids: list[str]
+    class_map: dict[str, str]
+    run_event_mappings: dict[str, dict[str, str]]
+    tmin: float
+    tmax: float
+    boundary_reason: NotRequired[str]
+    expected_epoch_block: NotRequired[str]
+    split_ratio: NotRequired[float]
+
+
+PUBLIC_TRAINING_FIXTURES: tuple[PublicTrainingFixture, ...] = (
     {
         "name": "physionet-edf",
         "filename": "physionet-eegmmidb-S008R04.edf",
@@ -82,7 +102,7 @@ PUBLIC_TRAINING_FIXTURES = (
     },
 )
 
-PUBLIC_EPOCH_ONLY_FIXTURES = (
+PUBLIC_EPOCH_ONLY_FIXTURES: tuple[PublicTrainingFixture, ...] = (
     {
         "name": "sccn-eeglab",
         "filename": "sccn-eeglab_data.set",
@@ -143,39 +163,43 @@ class SmokeResult:
     artifacts_reloaded: bool = False
 
 
-def _raise_if_failed(result) -> None:
-    if result.failed:
+def _run(service: ApplicationService, command: Command) -> CommandResult:
+    result = service.execute(command)
+    if not result.ok:
         raise RuntimeError(result.message)
+    return result
 
 
-def _require_supervised_epoch_block(result, expected_reason: str) -> None:
+def _require_supervised_epoch_block(
+    result: CommandResult, fixture: PublicTrainingFixture
+) -> str:
+    if "expected_epoch_block" not in fixture or "boundary_reason" not in fixture:
+        raise ValueError("boundary fixture must define its expected block and reason")
     if result.ok:
         raise RuntimeError(
             "boundary fixture unexpectedly admitted supervised EEG epoch creation"
         )
-    if expected_reason not in result.message:
+    if fixture["expected_epoch_block"] not in result.message:
         raise RuntimeError(
             f"boundary fixture was blocked for an unexpected reason: {result.message}"
         )
+    return (
+        "load/preprocess smoke passed and supervised epoch creation was "
+        "blocked without inventing class semantics; "
+        f"{fixture['boundary_reason']}"
+    )
 
 
-def _apply_reviewed_internal_event_import(
-    service: Any,
+def apply_reviewed_internal_event_import(
+    service: ApplicationService,
     filepath: Path,
-    fixture: Mapping[str, object],
+    fixture: PublicTrainingFixture,
 ) -> None:
     """Apply one explicit internal-event interpretation through product commands."""
     source_path = str(filepath.resolve())
-    label_event_ids = [
-        str(item) for item in cast(list[object], fixture["label_event_ids"])
-    ]
-    not_label_event_ids = [
-        str(item) for item in cast(list[object], fixture.get("not_label_event_ids", []))
-    ]
-    class_map = {
-        str(key): str(value)
-        for key, value in cast(dict[object, object], fixture["class_map"]).items()
-    }
+    label_event_ids = list(fixture["label_event_ids"])
+    not_label_event_ids = list(fixture["not_label_event_ids"])
+    class_map = dict(fixture["class_map"])
     choices = {
         "selected_eeg_files": [source_path],
         "label_carrier": "embedded_events",
@@ -185,24 +209,23 @@ def _apply_reviewed_internal_event_import(
             "not_label_event_codes": not_label_event_ids,
             "class_map": class_map,
         },
-        "run_event_mappings": dict(
-            cast(dict[str, dict[str, str]], fixture["run_event_mappings"])
-        ),
+        "run_event_mappings": fixture["run_event_mappings"],
     }
-    scan_result = service.execute(
-        ScanSourceCommand(source_path=source_path, source_hint="file")
+    scan_result = _run(
+        service, ScanSourceCommand(source_path=source_path, source_hint="file")
     )
-    _raise_if_failed(scan_result)
     scan = scan_result.diagnostics.get("scan_result")
-    scan_id = scan.get("scan_id") if isinstance(scan, dict) else None
-    if not isinstance(scan_id, str) or not scan_id:
+    if (
+        not isinstance(scan, dict)
+        or not isinstance(scan_id := scan.get("scan_id"), str)
+        or not scan_id
+    ):
         raise RuntimeError("reviewed import scan did not publish a scan identity")
     if scan.get("eeg_files") != [source_path]:
         raise RuntimeError("reviewed import scan changed the selected EEG file")
-    preview_result = service.execute(
-        PreviewInterpretationCommand(scan_id=scan_id, choices=choices)
+    preview_result = _run(
+        service, PreviewInterpretationCommand(scan_id=scan_id, choices=choices)
     )
-    _raise_if_failed(preview_result)
     candidate = preview_result.diagnostics.get("candidate")
     if not isinstance(candidate, dict):
         raise RuntimeError("reviewed import preview did not publish a candidate")
@@ -224,14 +247,10 @@ def _apply_reviewed_internal_event_import(
         raise RuntimeError("reviewed import preview changed the class map")
     if candidate.get("run_event_mappings") != choices["run_event_mappings"]:
         raise RuntimeError("reviewed import preview changed run event mappings")
-    validation_result = service.execute(
-        ValidateInterpretationCommand(candidate_id=candidate_id)
+    _run(service, ValidateInterpretationCommand(candidate_id=candidate_id))
+    apply_result = _run(
+        service, ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
     )
-    _raise_if_failed(validation_result)
-    apply_result = service.execute(
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    )
-    _raise_if_failed(apply_result)
     if apply_result.state.raw.count != 1:
         raise RuntimeError("reviewed import did not publish exactly one EEG file")
     if apply_result.state.raw.files != [filepath.name]:
@@ -244,37 +263,54 @@ def _apply_reviewed_internal_event_import(
         raise RuntimeError("reviewed import omitted the internal-event epoch handoff")
 
 
-def _preprocess_commands() -> tuple[PreprocessCommand, PreprocessCommand]:
-    return (
+def preprocess_public_epoch(
+    service: ApplicationService,
+    fixture: PublicTrainingFixture,
+) -> tuple[CommandResult, CommandResult]:
+    """Normalization is deferred. The epoch command may intentionally be rejected."""
+    _run(
+        service,
         PreprocessCommand(
             operation=PreprocessOperation.BANDPASS, low_freq=4, high_freq=38
         ),
+    )
+    normalized = _run(
+        service,
         PreprocessCommand(operation=PreprocessOperation.NORMALIZE, method="z score"),
     )
-
-
-def _epoch_command(fixture: Mapping[str, object]) -> CreateEpochCommand:
-    return CreateEpochCommand(
-        t_min=float(cast(float | int | str, fixture["tmin"])),
-        t_max=float(cast(float | int | str, fixture["tmax"])),
-        event_ids=[
-            str(item) for item in cast(list[object], fixture["epoch_event_ids"])
-        ],
+    epoch = service.execute(
+        CreateEpochCommand(
+            t_min=fixture["tmin"],
+            t_max=fixture["tmax"],
+            event_ids=fixture["epoch_event_ids"],
+        )
     )
+    return normalized, epoch
 
 
-def _training_commands(
-    split_ratio: float, output_root: Path
-) -> tuple[SaveDatasetSplitCommand, ConfigureTrainingCommand, ConfigureTrainingCommand]:
-    """Build the shared CPU protocol. Callers independently verify each result."""
-    return (
+def train_public_epoch(
+    service: ApplicationService,
+    epoch: CommandResult,
+    split_ratio: float,
+    output_root: Path,
+) -> tuple[CommandResult, CommandResult]:
+    """Run the same one-epoch CPU protocol for the CLI and integration assertions."""
+    if not epoch.ok:
+        raise RuntimeError(epoch.message)
+    split = _run(
+        service,
         SaveDatasetSplitCommand(
             test_ratio=split_ratio,
             val_ratio=split_ratio,
             split_strategy="trial",
             training_mode="individual",
         ),
-        ConfigureTrainingCommand(model_name="EEGNet"),
+    )
+    if not split.state.dataset.split_spec_saved:
+        raise RuntimeError("data splitting specification was not saved")
+    _run(service, ConfigureTrainingCommand(model_name="EEGNet"))
+    _run(
+        service,
         ConfigureTrainingCommand(
             output_dir=str(output_root),
             device="cpu",
@@ -285,28 +321,23 @@ def _training_commands(
             evaluation_option="val_acc",
         ),
     )
+    if not service.get_capabilities().get(CommandName.TRAIN).available:
+        raise RuntimeError("training unavailable after model and options configuration")
+    return split, _run(service, TrainCommand(confirmed=True, interactive=False))
 
 
-def run_fixture_smoke(fixture: dict[str, object]) -> SmokeResult:
-    """Execute one public-fixture training smoke and return structured status."""
-    return _run_fixture_case(fixture, training=True)
-
-
-def run_fixture_boundary_smoke(fixture: dict[str, object]) -> SmokeResult:
-    """Prove import/preprocess support without inventing supervised class semantics."""
-    return _run_fixture_case(fixture, training=False)
-
-
-def _run_fixture_case(fixture: dict[str, object], *, training: bool) -> SmokeResult:
-    filepath = resolve_public_fixture_dir() / str(fixture["filename"])
+def run_fixture_smoke(fixture: PublicTrainingFixture) -> SmokeResult:
+    """Keep import-only fixtures out of training regardless of their label count."""
+    protocol = REQUIRED_PUBLIC_SMOKE_PROTOCOLS[fixture["name"]]
+    filepath = resolve_public_fixture_dir() / fixture["filename"]
     result = SmokeResult(
-        name=str(fixture["name"]),
-        filename=str(fixture["filename"]),
-        source_family=str(fixture["source_family"]),
+        name=fixture["name"],
+        filename=fixture["filename"],
+        source_family=fixture["source_family"],
         status="missing",
         dataset_count=0,
         message=f"fixture not downloaded: {filepath}",
-        protocol="training" if training else "import-preprocess-only",
+        protocol=protocol,
     )
     if not filepath.exists():
         return result
@@ -315,31 +346,25 @@ def _run_fixture_case(fixture: dict[str, object], *, training: bool) -> SmokeRes
     output_root: Path | None = None
     imported = False
     try:
-        _apply_reviewed_internal_event_import(service, filepath, fixture)
+        apply_reviewed_internal_event_import(service, filepath, fixture)
         imported = True
-        if training:
+        if protocol == "training":
             validation_root = ROOT / "build" / "validation" / "public-cross-source"
             validation_root.mkdir(parents=True, exist_ok=True)
             output_root = Path(
                 tempfile.mkdtemp(prefix=f"{fixture['name']}-", dir=validation_root)
             )
-        for command in _preprocess_commands():
-            _raise_if_failed(service.execute(command))
-        epoch_result = service.execute(_epoch_command(fixture))
+        _, epoch_result = preprocess_public_epoch(service, fixture)
         if output_root is not None:
-            _raise_if_failed(epoch_result)
-            _complete_fixture_training(service, fixture, output_root, result)
+            _, train_result = train_public_epoch(
+                service, epoch_result, fixture.get("split_ratio", 0.2), output_root
+            )
+            result.dataset_count = int(train_result.state.dataset.count or 0)
+            verify_public_training(service, train_result, output_root)
             result.artifacts_reloaded = True
             result.message = "one-epoch CPU smoke and safe artifact reload passed"
         else:
-            _require_supervised_epoch_block(
-                epoch_result, str(fixture["expected_epoch_block"])
-            )
-            result.message = (
-                "load/preprocess smoke passed and supervised epoch creation was "
-                "blocked without inventing class semantics; "
-                f"{fixture['boundary_reason']}"
-            )
+            result.message = _require_supervised_epoch_block(epoch_result, fixture)
         result.status = "passed"
     except Exception as exc:
         result.status = "failed"
@@ -367,29 +392,15 @@ def _run_fixture_case(fixture: dict[str, object], *, training: bool) -> SmokeRes
     return result
 
 
-def _complete_fixture_training(
-    service: Any,
-    fixture: dict[str, object],
-    output_root: Path,
-    result: SmokeResult,
-) -> None:
-    split_ratio = float(cast(float | int | str, fixture.get("split_ratio", 0.2)))
-    split, model, options = _training_commands(split_ratio, output_root)
-    dataset_result = service.execute(split)
-    _raise_if_failed(dataset_result)
-    if not dataset_result.state.dataset.split_spec_saved:
-        raise RuntimeError("data splitting specification was not saved")
-    _raise_if_failed(service.execute(model))
-    _raise_if_failed(service.execute(options))
-    train_result = service.execute(TrainCommand(confirmed=True, interactive=False))
-    _raise_if_failed(train_result)
-    result.dataset_count = int(train_result.state.dataset.count or 0)
-    if result.dataset_count <= 0:
+def verify_public_training(
+    service: ApplicationService, train_result: CommandResult, output_root: Path
+) -> CommandResult:
+    """Read back the first training record and the persisted files."""
+    if (train_result.state.dataset.count or 0) <= 0:
         raise RuntimeError("training preparation produced no datasets")
     if train_result.state.training.run_count <= 0:
         raise RuntimeError("training produced no trainer")
-    history = service.execute(QueryStateCommand(query="training_history"))
-    _raise_if_failed(history)
+    history = _run(service, QueryStateCommand(query="training_history"))
     rows = history.diagnostics.get("rows")
     if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
         raise RuntimeError("training history did not include a run record")
@@ -400,21 +411,23 @@ def _complete_fixture_training(
     ):
         raise RuntimeError("training record missing loss/acc metrics")
     verify_real_training_artifacts(output_root)
+    return history
 
 
 def build_snapshot(repo_root: Path = ROOT) -> dict[str, Any]:
     """Run the current public cross-source smoke protocol and summarize it."""
-    configured_case_ids = [
-        str(fixture["name"])
-        for fixture in (*PUBLIC_TRAINING_FIXTURES, *PUBLIC_EPOCH_ONLY_FIXTURES)
-    ]
-    results = [
-        asdict(run_fixture_smoke(fixture)) for fixture in PUBLIC_TRAINING_FIXTURES
-    ]
-    results.extend(
-        asdict(run_fixture_boundary_smoke(fixture))
-        for fixture in PUBLIC_EPOCH_ONLY_FIXTURES
-    )
+    for group, expected in (
+        (PUBLIC_TRAINING_FIXTURES, "training"),
+        (PUBLIC_EPOCH_ONLY_FIXTURES, "import-preprocess-only"),
+    ):
+        for fixture in group:
+            if REQUIRED_PUBLIC_SMOKE_PROTOCOLS.get(fixture["name"]) != expected:
+                raise ValueError(
+                    f"unexpected public fixture group for {fixture['name']}"
+                )
+    fixtures = (*PUBLIC_TRAINING_FIXTURES, *PUBLIC_EPOCH_ONLY_FIXTURES)
+    configured_case_ids = [fixture["name"] for fixture in fixtures]
+    results = [asdict(run_fixture_smoke(fixture)) for fixture in fixtures]
     return {
         "repo_root": str(repo_root),
         "public_data_dir": str(resolve_public_fixture_dir(repo_root)),
@@ -469,7 +482,10 @@ def summarize_public_smoke_results(
         if protocol is None:
             continue
         # Duplicates cannot pass, but each row still contributes to diagnostics.
-        if row["protocol"] != protocol:
+        if row["protocol"] != protocol or (
+            protocol == "import-preprocess-only"
+            and (row["artifacts_reloaded"] or row["dataset_count"])
+        ):
             wrong_protocol.add(case_id)
         if status == "missing":
             missing.add(case_id)
@@ -479,7 +495,7 @@ def summarize_public_smoke_results(
             missing_reload.add(case_id)
         elif (
             result_counts[case_id] == 1
-            and row["protocol"] == protocol
+            and case_id not in wrong_protocol
             and (row.get("filename"), row.get("source_family"))
             == expected_sources.get(case_id)
         ):

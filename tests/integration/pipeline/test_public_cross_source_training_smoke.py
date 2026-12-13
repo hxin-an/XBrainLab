@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import NotRequired, TypedDict
 
 import pytest
 
@@ -14,40 +13,19 @@ from scripts.validation.report_data_interpretation_format_matrix import (
 from scripts.validation.run_public_cross_source_training_smoke import (
     PUBLIC_EPOCH_ONLY_FIXTURES,
     PUBLIC_TRAINING_FIXTURES,
-    _apply_reviewed_internal_event_import,
-    _epoch_command,
-    _preprocess_commands,
-    _training_commands,
+    PublicTrainingFixture,
+    apply_reviewed_internal_event_import,
+    preprocess_public_epoch,
+    train_public_epoch,
+    verify_public_training,
 )
-from scripts.validation.training_evidence_fixture import verify_real_training_artifacts
-from XBrainLab.backend.application import (
-    ApplicationService,
-    CommandName,
-    CommandResult,
-    QueryStateCommand,
-    TrainCommand,
-)
+from XBrainLab.backend.application import ApplicationService, CommandResult
 from XBrainLab.backend.training.record import RecordKey
 
 pytestmark = pytest.mark.optional_public_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 PUBLIC_DATA_DIR = resolve_public_fixture_dir()
-
-
-class PublicTrainingFixture(TypedDict):
-    name: str
-    filename: str
-    source_family: str
-    label_event_ids: list[str]
-    epoch_event_ids: list[str]
-    not_label_event_ids: list[str]
-    class_map: dict[str, str]
-    run_event_mappings: dict[str, dict[str, str]]
-    tmin: float
-    tmax: float
-    expected_epoch_block: NotRequired[str]
-    split_ratio: NotRequired[float]
 
 
 def _prepare_public_epoch(
@@ -70,13 +48,8 @@ def _prepare_public_epoch(
 
     service = ApplicationService()
     request.addfinalizer(service.close)
-    _apply_reviewed_internal_event_import(service, filepath, fixture)
-    bandpass, normalize = _preprocess_commands()
-    filter_result = service.execute(bandpass)
-    normalize_result = service.execute(normalize)
-    epoch_result = service.execute(_epoch_command(fixture))
-
-    assert filter_result.ok is True
+    apply_reviewed_internal_event_import(service, filepath, fixture)
+    normalize_result, epoch_result = preprocess_public_epoch(service, fixture)
     assert normalize_result.ok is True
     assert (
         normalize_result.diagnostics["normalization_scope"] == "per_epoch_per_channel"
@@ -95,10 +68,6 @@ def test_public_cross_source_training_smoke(
     service, normalize_result, epoch_result = _prepare_public_epoch(fixture, request)
     assert "split_ratio" in fixture
     output_root = tmp_path / "test-public-output"
-    split, model, options = _training_commands(
-        float(fixture["split_ratio"]), output_root
-    )
-    dataset_result = service.execute(split)
     assert normalize_result.diagnostics["recording_statistics_used"] is False
     assert epoch_result.ok is True
     assert epoch_result.diagnostics["deferred_normalization_applied_count"] == 1
@@ -112,17 +81,12 @@ def test_public_cross_source_training_smoke(
     }
     assert epoch_result.state.epoch.epoch_count is not None
     assert epoch_result.state.epoch.epoch_count > 0
+    dataset_result, train_result = train_public_epoch(
+        service, epoch_result, fixture["split_ratio"], output_root
+    )
     assert dataset_result.ok is True
     assert dataset_result.state.dataset.split_spec_saved is True
     assert dataset_result.state.dataset.available is False
-
-    assert service.execute(model).ok is True
-    assert service.execute(options).ok is True
-    assert service.get_capabilities().get(CommandName.TRAIN).available is True
-
-    train_result = service.execute(
-        TrainCommand(confirmed=True, interactive=False),
-    )
 
     assert train_result.ok is True
     assert train_result.diagnostics["split_preparation"]["split_audit"] == {
@@ -146,15 +110,12 @@ def test_public_cross_source_training_smoke(
     assert train_result.state.training.plan_count == 1
     assert train_result.state.training.run_count == 1
     assert train_result.state.training.finished_run_count == 1
-    history = service.execute(
-        QueryStateCommand(query="training_history"),
-    )
+    history = verify_public_training(service, train_result, output_root)
     assert history.ok is True
     assert history.diagnostics["row_count"] == 1
     train_metrics = history.diagnostics["rows"][0]["metrics"]["train"]
     assert RecordKey.LOSS in train_metrics
     assert RecordKey.ACC in train_metrics
-    verify_real_training_artifacts(output_root)
 
 
 @pytest.mark.parametrize("fixture", PUBLIC_EPOCH_ONLY_FIXTURES, ids=lambda f: f["name"])

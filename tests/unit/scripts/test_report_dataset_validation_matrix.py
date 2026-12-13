@@ -16,14 +16,7 @@ from scripts.validation.report_data_interpretation_format_matrix import (
     summarize_real_workflow_results,
     workflow_case_contract,
 )
-from scripts.validation.report_dataset_validation_matrix import (
-    PUBLIC_EPOCH_ONLY_FIXTURES,
-    PUBLIC_EVENT_RICH_TRAINING_FIXTURES,
-    _dataset_requirements,
-    _dataset_rows,
-    _fixture_inventory,
-    build_snapshot,
-)
+from scripts.validation.report_dataset_validation_matrix import build_snapshot
 from scripts.validation.run_public_cross_source_training_smoke import (
     PUBLIC_EPOCH_ONLY_FIXTURES as RUNNER_EPOCH_ONLY_FIXTURES,
 )
@@ -35,17 +28,6 @@ from scripts.validation.run_public_cross_source_training_smoke import (
 def _touch(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("fixture", encoding="utf-8")
-
-
-def test_public_fixture_dir_uses_canonical_data_root_without_moving_tracked_data(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("XBRAINLAB_DATA_DIR", str(tmp_path))
-
-    assert validation_matrix.resolve_public_fixture_dir(validation_matrix.ROOT) == (
-        tmp_path / "datasets/public-fixtures"
-    )
 
 
 def _workflow_snapshot(*, passed: bool = True) -> dict[str, Any]:
@@ -70,21 +52,42 @@ def _workflow_snapshot(*, passed: bool = True) -> dict[str, Any]:
     return {"summary": summarize_real_workflow_results(rows), "cases": rows}
 
 
-def test_matrix_protocol_matches_strict_cross_source_runner():
-    assert {fixture["filename"] for fixture in PUBLIC_EVENT_RICH_TRAINING_FIXTURES} == {
-        fixture["filename"] for fixture in RUNNER_TRAINING_FIXTURES
-    }
-    assert {fixture["filename"] for fixture in PUBLIC_EPOCH_ONLY_FIXTURES} == {
-        fixture["filename"] for fixture in RUNNER_EPOCH_ONLY_FIXTURES
-    }
-    assert {fixture["filename"] for fixture in PUBLIC_EVENT_RICH_TRAINING_FIXTURES} == {
-        "physionet-eegmmidb-S008R04.edf",
-        "bbci-competition-iii-O3VR.gdf",
-    }
-    assert {fixture["filename"] for fixture in PUBLIC_EPOCH_ONLY_FIXTURES} == {
-        "sccn-eeglab_data.set",
-        "scan41_short.cnt",
-    }
+def _rows(root: Path):
+    workflow = _workflow_snapshot()
+    workflow["cases"] = []
+    return build_snapshot(root, workflow_snapshot=workflow)["rows"]
+
+
+def _requirements(root: Path, workflow: dict[str, Any]):
+    report = build_snapshot(root, workflow_snapshot=workflow)
+    return {r["key"]: r for r in report["strict_validation"]["requirements"]}
+
+
+@pytest.mark.parametrize(
+    ("fixtures", "row", "formats", "expected"),
+    [
+        (
+            RUNNER_TRAINING_FIXTURES,
+            2,
+            "EDF, GDF",
+            {"physionet-eegmmidb-S008R04.edf", "bbci-competition-iii-O3VR.gdf"},
+        ),
+        (
+            RUNNER_EPOCH_ONLY_FIXTURES,
+            3,
+            "EEGLAB .set, CNT",
+            {"sccn-eeglab_data.set", "scan41_short.cnt"},
+        ),
+    ],
+)
+def test_matrix_protocol_matches_strict_cross_source_runner(
+    tmp_path, monkeypatch, fixtures, row, formats, expected
+):
+    monkeypatch.setenv("XBRAINLAB_DATA_DIR", str(tmp_path))
+    assert {fixture["filename"] for fixture in fixtures} == expected
+    for name in expected:
+        _touch(tmp_path / "datasets/public-fixtures" / name)
+    assert _rows(validation_matrix.ROOT)[row]["representative_data"] == formats
 
 
 def test_build_dataset_validation_rows_reports_checked_in_and_public_layers(
@@ -103,31 +106,31 @@ def test_build_dataset_validation_rows_reports_checked_in_and_public_layers(
     ):
         _touch(tmp_path / "tests/fixtures/data" / filename)
 
-    rows = _dataset_rows(_fixture_inventory(tmp_path), None)
+    rows = _rows(tmp_path)
 
-    assert rows[0].layer == "checked-in core GDF + MAT"
-    assert rows[0].representative_data == "A01T"
-    assert rows[0].import_facade == "workflow not run"
-    assert rows[0].training_smoke == "separate one-epoch runner"
-    assert rows[1].layer == "checked-in compact multiformat"
-    assert rows[1].representative_data == "1 derived files from A01T"
-    assert rows[2].layer == "public local-only event-rich fixtures"
-    assert rows[2].training_smoke == "separate strict cross-source runner"
-    assert "BBCI" in rows[2].source_families
-    assert "PhysioNet" in rows[2].source_families
-    assert rows[3].layer == "public local-only import/preprocess boundary fixtures"
-    assert rows[3].representative_data == "EEGLAB .set, CNT"
-    assert rows[3].dataset_generation == "no; epoch creation checked separately"
-    assert rows[3].training_smoke == "supervised epoch blocked by contract"
-    assert rows[4].layer == "public local-only import-only fixtures"
-    assert "PhysioNet" in rows[4].source_families
-    assert rows[5].layer == "public local-only BIDS EEG fixture"
-    assert rows[5].representative_data == "BIDS EEG"
-    assert rows[5].label_attach == "workflow not run"
-    assert rows[2].reproducibility_class == "local-only"
-    assert rows[3].reproducibility_class == "local-only"
-    assert rows[4].reproducibility_class == "local-only"
-    assert rows[5].reproducibility_class == "local-only downloaded"
+    assert rows[0]["layer"] == "checked-in core GDF + MAT"
+    assert rows[0]["representative_data"] == "A01T"
+    assert rows[0]["import_facade"] == "workflow not run"
+    assert rows[0]["training_smoke"] == "separate one-epoch runner"
+    assert rows[1]["layer"] == "checked-in compact multiformat"
+    assert rows[1]["representative_data"] == "1 derived files from A01T"
+    assert rows[2]["layer"] == "public local-only event-rich fixtures"
+    assert rows[2]["training_smoke"] == "separate strict cross-source runner"
+    assert "BBCI" in rows[2]["source_families"]
+    assert "PhysioNet" in rows[2]["source_families"]
+    assert rows[3]["layer"] == "public local-only import/preprocess boundary fixtures"
+    assert rows[3]["representative_data"] == "EEGLAB .set, CNT"
+    assert rows[3]["dataset_generation"] == "no; epoch creation checked separately"
+    assert rows[3]["training_smoke"] == "supervised epoch blocked by contract"
+    assert rows[4]["layer"] == "public local-only import-only fixtures"
+    assert "PhysioNet" in rows[4]["source_families"]
+    assert rows[5]["layer"] == "public local-only BIDS EEG fixture"
+    assert rows[5]["representative_data"] == "BIDS EEG"
+    assert rows[5]["label_attach"] == "workflow not run"
+    assert rows[2]["reproducibility_class"] == "local-only"
+    assert rows[3]["reproducibility_class"] == "local-only"
+    assert rows[4]["reproducibility_class"] == "local-only"
+    assert rows[5]["reproducibility_class"] == "local-only downloaded"
 
 
 def test_dataset_validation_rows_ignore_empty_public_fixture(tmp_path: Path):
@@ -135,11 +138,11 @@ def test_dataset_validation_rows_ignore_empty_public_fixture(tmp_path: Path):
     public_dir.mkdir(parents=True)
     (public_dir / "physionet-eegmmidb-S008R04.edf").write_bytes(b"")
 
-    rows = _dataset_rows(_fixture_inventory(tmp_path), None)
+    rows = _rows(tmp_path)
 
-    assert rows[2].layer == "public local-only event-rich fixtures"
-    assert rows[2].representative_data == "not downloaded"
-    assert rows[2].training_smoke == "separate strict cross-source runner"
+    assert rows[2]["layer"] == "public local-only event-rich fixtures"
+    assert rows[2]["representative_data"] == "not downloaded"
+    assert rows[2]["training_smoke"] == "separate strict cross-source runner"
 
 
 def test_cnt_fixture_is_reported_as_import_preprocess_boundary_not_training(
@@ -147,15 +150,15 @@ def test_cnt_fixture_is_reported_as_import_preprocess_boundary_not_training(
 ):
     _touch(tmp_path / "tests" / "fixtures" / "data" / "public" / "scan41_short.cnt")
 
-    rows = _dataset_rows(_fixture_inventory(tmp_path), None)
+    rows = _rows(tmp_path)
 
-    assert rows[2].representative_data == "not downloaded"
-    assert rows[2].training_smoke == "separate strict cross-source runner"
-    assert rows[3].layer == "public local-only import/preprocess boundary fixtures"
-    assert rows[3].representative_data == "CNT"
-    assert rows[3].dataset_generation == "no; epoch creation checked separately"
-    assert rows[3].training_smoke == "supervised epoch blocked by contract"
-    assert "too small for class-balanced training" in rows[3].notes
+    assert rows[2]["representative_data"] == "not downloaded"
+    assert rows[2]["training_smoke"] == "separate strict cross-source runner"
+    assert rows[3]["layer"] == "public local-only import/preprocess boundary fixtures"
+    assert rows[3]["representative_data"] == "CNT"
+    assert rows[3]["dataset_generation"] == "no; epoch creation checked separately"
+    assert rows[3]["training_smoke"] == "supervised epoch blocked by contract"
+    assert "too small for class-balanced training" in rows[3]["notes"]
 
 
 @pytest.mark.parametrize("entry_kind", ["empty", "directory"])
@@ -163,13 +166,11 @@ def test_checked_in_matrix_requires_nonempty_recordings_and_paired_labels(
     tmp_path, entry_kind
 ):
     data = tmp_path / "tests/fixtures/data"
-    _touch(data / "A01T.gdf")
     _touch(data / "label/A01T.mat")
+    _touch(data / "A02T.gdf")
     bad = [data / "A01T.gdf", data / "multiformat/A01T-mini-real_raw.fif"]
     for path in bad:
         path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists():
-            path.unlink()
         if entry_kind == "empty":
             path.touch()
         else:
@@ -222,12 +223,9 @@ def test_required_dataset_matrix_passes_only_with_source_diverse_fixtures(
     tmp_path: Path,
 ):
     _write_required_inventory(tmp_path)
-    requirements = _dataset_requirements(
-        _fixture_inventory(tmp_path),
-        workflow_snapshot=_workflow_snapshot(),
-    )
+    by_key = _requirements(tmp_path, _workflow_snapshot())
 
-    assert [requirement.key for requirement in requirements] == [
+    assert list(by_key) == [
         "checked_in_gdf_mat",
         "compact_multiformat",
         "public_event_rich_sources",
@@ -240,7 +238,7 @@ def test_required_dataset_matrix_passes_only_with_source_diverse_fixtures(
         "reviewed_internal_event_contracts",
         "reviewed_label_apply_coverage",
     ]
-    assert all(requirement.ok for requirement in requirements)
+    assert all(r["ok"] for r in by_key.values())
 
 
 def test_required_dataset_matrix_rejects_single_source_only(tmp_path: Path):
@@ -249,22 +247,16 @@ def test_required_dataset_matrix_rejects_single_source_only(tmp_path: Path):
     _touch(data / "label/A01T.mat")
     _touch(data / "public/physionet-eegmmidb-S008R04.edf")
 
-    requirements = _dataset_requirements(
-        _fixture_inventory(tmp_path),
-        workflow_snapshot=_workflow_snapshot(passed=False),
-    )
-    by_key = {requirement.key: requirement for requirement in requirements}
+    by_key = _requirements(tmp_path, _workflow_snapshot(passed=False))
 
-    assert by_key["checked_in_gdf_mat"].ok is False
-    assert by_key["compact_multiformat"].ok is False
-    assert by_key["public_event_rich_sources"].ok is False
-    assert by_key["public_epoch_only_sources"].ok is False
-    assert by_key["public_bids_eeg"].ok is False
-    assert by_key["real_data_interpretation_lifecycle"].ok is False
-    assert by_key["tier_format_apply_coverage"].ok is False
-    assert by_key["external_label_placement_contracts"].ok is False
-    assert by_key["reviewed_internal_event_contracts"].ok is False
-    assert by_key["reviewed_label_apply_coverage"].ok is False
+    assert by_key["real_public_source_diversity"]["ok"] is True
+    assert len(by_key) == 11
+    assert all(
+        item["ok"] is False
+        for key, item in by_key.items()
+        if key != "real_public_source_diversity"
+    )
+    assert "--profile required-ci" in by_key["public_event_rich_sources"]["required"]
 
 
 def test_required_dataset_matrix_rejects_reviewed_case_denominator_shrink(
@@ -283,37 +275,19 @@ def test_required_dataset_matrix_rejects_reviewed_case_denominator_shrink(
     )
     summary["missing_required_reviewed_label_case_ids"] = []
 
-    requirements = _dataset_requirements(
-        _fixture_inventory(tmp_path),
-        workflow_snapshot=workflow_snapshot,
-    )
-    by_key = {requirement.key: requirement for requirement in requirements}
+    by_key = _requirements(tmp_path, workflow_snapshot)
 
-    assert by_key["reviewed_label_apply_coverage"].ok is False
-
-
-def test_required_public_fixture_message_uses_bounded_ci_profile(tmp_path: Path):
-    requirements = _dataset_requirements(
-        _fixture_inventory(tmp_path),
-        workflow_snapshot=_workflow_snapshot(passed=False),
-    )
-    by_key = {requirement.key: requirement for requirement in requirements}
-
-    assert "--profile required-ci" in by_key["public_event_rich_sources"].required
+    assert by_key["reviewed_label_apply_coverage"]["ok"] is False
 
 
 def test_inventory_presence_cannot_override_failed_real_workflow(tmp_path: Path):
     _write_required_inventory(tmp_path)
-    requirements = _dataset_requirements(
-        _fixture_inventory(tmp_path),
-        workflow_snapshot=_workflow_snapshot(passed=False),
-    )
-    by_key = {requirement.key: requirement for requirement in requirements}
+    by_key = _requirements(tmp_path, _workflow_snapshot(passed=False))
 
-    assert by_key["checked_in_gdf_mat"].ok is True
-    assert by_key["compact_multiformat"].ok is True
-    assert by_key["public_event_rich_sources"].ok is True
-    assert by_key["real_data_interpretation_lifecycle"].ok is False
+    assert by_key["checked_in_gdf_mat"]["ok"] is True
+    assert by_key["compact_multiformat"]["ok"] is True
+    assert by_key["public_event_rich_sources"]["ok"] is True
+    assert by_key["real_data_interpretation_lifecycle"]["ok"] is False
 
 
 @pytest.mark.parametrize(
