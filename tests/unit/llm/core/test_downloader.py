@@ -1155,14 +1155,15 @@ class TestDownloadWorker:
         worker.cancel()
         assert worker._is_cancelled is True
 
-    def test_run_joins_download_process_after_finished_message(self):
+    @pytest.mark.parametrize("alive_at_poll", [True, False])
+    def test_run_joins_download_process_after_finished_message(self, alive_at_poll):
         """Finished queue messages should still reap the subprocess."""
         worker = DownloadWorker("repo/id", "/cache")
         finished_paths: list[str] = []
         worker.download_finished.connect(finished_paths.append)
 
         mock_process = MagicMock()
-        mock_process.is_alive.side_effect = [True, False, False]
+        mock_process.is_alive.side_effect = [alive_at_poll, False, False]
         mock_queue = MagicMock()
         messages = [("finished", "/model/path")]
 

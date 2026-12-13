@@ -7,6 +7,8 @@ from XBrainLab.backend.load_data.label_carriers import (
 )
 from XBrainLab.backend.load_data.placement import (
     annotate_label_carrier_placements,
+    placement_blocked_reasons,
+    placement_confirmation_items,
 )
 
 
@@ -54,6 +56,13 @@ def test_sample_index_placement_blocks_without_explicit_base_and_origin(
     )
     assert "zero- or one-based" in reviewed["placement_review"]["summary"]
     assert "recording-relative or absolute" in reviewed["placement_review"]["summary"]
+
+    carriers = [{"path": "pending.csv"}, reviewed]
+    summary = reviewed["placement_review"]["summary"]
+    assert placement_confirmation_items(carriers) == [
+        f"Confirm label placement for samples.csv: {summary}"
+    ]
+    assert placement_blocked_reasons(carriers) == [f"samples.csv: {summary}"]
 
 
 def test_sample_index_placement_preserves_explicit_contract(tmp_path: Path) -> None:
