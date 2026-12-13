@@ -5,10 +5,8 @@ from typing import Any
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
-    QGroupBox,
     QLabel,
     QPushButton,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -25,10 +23,8 @@ from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
     blocked_reason,
-    cancel_application_operation,
     execute_application_command,
     execute_application_command_async,
-    get_application_operation,
     get_application_view_publication,
     get_command_review_context,
     get_epoch_dialog_context,
@@ -36,7 +32,11 @@ from XBrainLab.ui.application_capabilities import (
     is_stale_publication_result,
     published_capability,
 )
-from XBrainLab.ui.components.info_panel import AggregateInfoPanel, SidebarScrollArea
+from XBrainLab.ui.components.info_panel import (
+    add_sidebar_button,
+    install_sidebar,
+    sidebar_group,
+)
 from XBrainLab.ui.components.modal_presentation import (
     AlertSeverity,
     ask_confirmation,
@@ -114,20 +114,8 @@ class PreprocessSidebar(QWidget):
 
     def init_ui(self):
         """Build the sidebar layout with info, operation, and execution groups."""
-        self.setFixedWidth(260)
-        self.setObjectName("RightPanel")
-        self.setStyleSheet(Stylesheets.SIDEBAR_CONTAINER)
-
-        root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
-        self.scroll_area = SidebarScrollArea(self)
-        root_layout.addWidget(self.scroll_area)
+        self.scroll_area, self.info_panel = install_sidebar(self, self.main_window)
         layout = self.scroll_area.content_layout
-
-        # 1. Aggregate Info
-        self.info_panel = AggregateInfoPanel(self.main_window)
-        layout.addWidget(self.info_panel)
 
         self.import_finishing_label = QLabel(_IMPORT_FINISHING_MESSAGE)
         self.import_finishing_label.setObjectName("PreprocessImportFinishingStatus")
@@ -139,24 +127,20 @@ class PreprocessSidebar(QWidget):
         self.scroll_area.add_separator()
 
         # 2. Operations Group
-        ops_group = QGroupBox("OPERATIONS")
-        ops_group.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
-        ops_group.setMinimumHeight(Stylesheets.SIDEBAR_PRIMARY_GROUP_MIN_HEIGHT)
-        ops_layout = QVBoxLayout(ops_group)
-        ops_layout.setContentsMargins(0, 10, 0, 0)
-        ops_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        ops_group, ops_layout = sidebar_group("OPERATIONS", primary=True)
 
-        def operation_button(text: str, action: Callable[[], None]) -> QPushButton:
-            button = QPushButton(text)
-            button.setStyleSheet(Stylesheets.SIDEBAR_BTN)
-            button.clicked.connect(action)
-            ops_layout.addWidget(button)
-            return button
-
-        self.btn_filter = operation_button("Filtering", self.open_filtering)
-        self.btn_resample = operation_button("Resample", self.open_resample)
-        self.btn_rereference = operation_button("Re-reference", self.open_rereference)
-        self.btn_normalize = operation_button("Normalize", self.open_normalize)
+        self.btn_filter = add_sidebar_button(
+            ops_layout, "Filtering", self.open_filtering
+        )
+        self.btn_resample = add_sidebar_button(
+            ops_layout, "Resample", self.open_resample
+        )
+        self.btn_rereference = add_sidebar_button(
+            ops_layout, "Re-reference", self.open_rereference
+        )
+        self.btn_normalize = add_sidebar_button(
+            ops_layout, "Normalize", self.open_normalize
+        )
         self._operations = {
             self.btn_filter: "Apply bandpass/notch filters",
             self.btn_resample: "Change sampling rate",
@@ -168,16 +152,14 @@ class PreprocessSidebar(QWidget):
         layout.addSpacing(Stylesheets.SIDEBAR_GROUP_GAP)
 
         # 3. Execution Group
-        exec_group = QGroupBox("EXECUTION")
-        exec_group.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
-        exec_layout = QVBoxLayout(exec_group)
-        exec_layout.setContentsMargins(0, 10, 0, 0)
-        exec_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        exec_group, exec_layout = sidebar_group("EXECUTION")
 
-        self.btn_epoch = QPushButton("Create EEG Epochs")
-        self.btn_epoch.setStyleSheet(Stylesheets.BTN_SUCCESS)
-        self.btn_epoch.clicked.connect(self.open_epoching)
-        exec_layout.addWidget(self.btn_epoch)
+        self.btn_epoch = add_sidebar_button(
+            exec_layout,
+            "Create EEG Epochs",
+            self.open_epoching,
+            Stylesheets.BTN_SUCCESS,
+        )
 
         self.btn_cancel_operation = QPushButton("Cancel Current Operation")
         self.btn_cancel_operation.setObjectName("OwnedOperationCancelButton")
@@ -190,20 +172,14 @@ class PreprocessSidebar(QWidget):
         self._operation_presenter = OwnedOperationPresenter(
             self,
             cancel_button=self.btn_cancel_operation,
-            snapshot_getter=lambda operation_id: get_application_operation(
-                self,
-                operation_id,
-            ),
-            canceller=lambda operation_id: cancel_application_operation(
-                self,
-                operation_id,
-            ),
         )
 
-        self.btn_reset = QPushButton("Reset All Preprocessing")
-        self.btn_reset.setStyleSheet(Stylesheets.BTN_DANGER)
-        self.btn_reset.clicked.connect(self.reset_preprocess)
-        exec_layout.addWidget(self.btn_reset)
+        self.btn_reset = add_sidebar_button(
+            exec_layout,
+            "Reset All Preprocessing",
+            self.reset_preprocess,
+            Stylesheets.BTN_DANGER,
+        )
 
         self._mutation_buttons = (*self._operations, self.btn_epoch, self.btn_reset)
         layout.addWidget(exec_group)

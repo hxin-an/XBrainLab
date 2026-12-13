@@ -7,9 +7,6 @@ from typing import Any
 from PyQt6.QtCore import QEvent, Qt, QTimer
 from PyQt6.QtWidgets import (
     QApplication,
-    QGroupBox,
-    QPushButton,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -55,10 +52,8 @@ from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
     DatasetSplitDialogBinding,
     blocked_reason,
-    cancel_application_operation,
     execute_application_command,
     execute_application_command_async,
-    get_application_operation,
     get_application_view_publication,
     get_command_capability,
     get_command_review_context,
@@ -66,7 +61,11 @@ from XBrainLab.ui.application_capabilities import (
     is_stale_publication_result,
     published_capability,
 )
-from XBrainLab.ui.components.info_panel import AggregateInfoPanel, SidebarScrollArea
+from XBrainLab.ui.components.info_panel import (
+    add_sidebar_button,
+    install_sidebar,
+    sidebar_group,
+)
 from XBrainLab.ui.components.modal_presentation import (
     AlertSeverity,
     ask_confirmation,
@@ -237,40 +236,21 @@ class TrainingSidebar(QWidget):
 
     def init_ui(self):
         """Build the sidebar layout with info, configuration, and execution groups."""
-        self.setFixedWidth(260)
-        self.setObjectName("RightPanel")
-        self.setStyleSheet(Stylesheets.SIDEBAR_CONTAINER)
-
-        root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
-        self.scroll_area = SidebarScrollArea(self)
-        root_layout.addWidget(self.scroll_area)
+        self.scroll_area, self.info_panel = install_sidebar(self, self.main_window)
         layout = self.scroll_area.content_layout
-
-        self.info_panel = AggregateInfoPanel(self.main_window)
-        layout.addWidget(self.info_panel)
 
         self.scroll_area.add_separator()
 
         # Group 1: Configuration
-        config_group = QGroupBox("CONFIGURATION")
-        config_group.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
-        config_group.setMinimumHeight(Stylesheets.SIDEBAR_PRIMARY_GROUP_MIN_HEIGHT)
-        config_layout = QVBoxLayout(config_group)
-        config_layout.setContentsMargins(0, 10, 0, 0)
-        config_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        config_group, config_layout = sidebar_group("CONFIGURATION", primary=True)
 
-        def add_button(group, label, action, style=Stylesheets.SIDEBAR_BTN):
-            button = QPushButton(label)
-            button.setStyleSheet(style)
-            button.clicked.connect(action)
-            group.addWidget(button)
-            return button
-
-        self.btn_split = add_button(config_layout, "Dataset Splitting", self.split_data)
-        self.btn_model = add_button(config_layout, "Model Selection", self.select_model)
-        self.btn_setting = add_button(
+        self.btn_split = add_sidebar_button(
+            config_layout, "Dataset Splitting", self.split_data
+        )
+        self.btn_model = add_sidebar_button(
+            config_layout, "Model Selection", self.select_model
+        )
+        self.btn_setting = add_sidebar_button(
             config_layout, "Training Settings", self.training_setting
         )
 
@@ -278,13 +258,9 @@ class TrainingSidebar(QWidget):
         layout.addSpacing(Stylesheets.SIDEBAR_GROUP_GAP)
 
         # Group 2: Execution
-        exec_group = QGroupBox("EXECUTION")
-        exec_group.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
-        exec_layout = QVBoxLayout(exec_group)
-        exec_layout.setContentsMargins(0, 10, 0, 0)
-        exec_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        exec_group, exec_layout = sidebar_group("EXECUTION")
 
-        self.btn_start = add_button(
+        self.btn_start = add_sidebar_button(
             exec_layout,
             "Start Training",
             self.start_training_ui_action,
@@ -292,7 +268,7 @@ class TrainingSidebar(QWidget):
         )
         self.btn_start.setObjectName("TrainingStartButton")
         self.btn_start.setEnabled(False)
-        self.btn_stop = add_button(
+        self.btn_stop = add_sidebar_button(
             exec_layout, "Stop Training", self.stop_training, Stylesheets.BTN_WARNING
         )
         self.btn_stop.setObjectName("TrainingStopButton")
@@ -301,19 +277,11 @@ class TrainingSidebar(QWidget):
         self._training_operation_presenter = OwnedOperationPresenter(
             self,
             cancel_button=self.btn_stop,
-            snapshot_getter=lambda operation_id: get_application_operation(
-                self,
-                operation_id,
-            ),
-            canceller=lambda operation_id: cancel_application_operation(
-                self,
-                operation_id,
-            ),
             connect_button=False,
             hide_when_idle=False,
         )
 
-        self.btn_clear = add_button(
+        self.btn_clear = add_sidebar_button(
             exec_layout, "Clear History", self.clear_history, Stylesheets.BTN_DANGER
         )
 

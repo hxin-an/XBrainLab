@@ -1505,7 +1505,9 @@ class TestDatasetSidebar:
         if not missing_port:
             sidebar.panel.main_window.study = Study()
         with (
-            patch.object(dataset, "ChannelSelectionDialog") as dialog,
+            patch(
+                "XBrainLab.ui.dialogs.dataset.channel_selection_dialog.ChannelSelectionDialog"
+            ) as dialog,
             patch.object(dataset, "execute_application_command") as execute,
             patch.object(dataset, "show_warning") as warning,
         ):
@@ -1524,7 +1526,9 @@ class TestDatasetSidebar:
         self, sidebar, loaded_publication, available
     ):
         with (
-            patch.object(dataset, "ChannelSelectionDialog") as dialog,
+            patch(
+                "XBrainLab.ui.dialogs.dataset.channel_selection_dialog.ChannelSelectionDialog"
+            ) as dialog,
             patch.object(
                 dataset,
                 "execute_application_command",

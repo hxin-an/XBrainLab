@@ -268,16 +268,6 @@ class DataInterpretationActionCoordinator:
         self._operation_presenter = OwnedOperationPresenter(
             self.panel,
             cancel_button=cancel_button,
-            snapshot_getter=lambda operation_id: (
-                capabilities.get_application_operation(
-                    self.panel,
-                    operation_id,
-                )
-            ),
-            canceller=lambda operation_id: capabilities.cancel_application_operation(
-                self.panel,
-                operation_id,
-            ),
         )
         self._operation_presenter.terminal.connect(
             self._handle_owned_operation_terminal

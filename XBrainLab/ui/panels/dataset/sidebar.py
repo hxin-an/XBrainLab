@@ -5,13 +5,9 @@ from typing import Any
 from PyQt6.QtCore import QEvent, Qt, QTimer
 from PyQt6.QtWidgets import (
     QComboBox,
-    QFrame,
     QGridLayout,
     QGroupBox,
     QPushButton,
-    QSizePolicy,
-    QSpacerItem,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -38,7 +34,10 @@ from XBrainLab.ui.application_capabilities import (
     is_stale_publication_result,
     published_capability,
 )
-from XBrainLab.ui.components.info_panel import AggregateInfoPanel, SidebarScrollArea
+from XBrainLab.ui.components.info_panel import (
+    install_sidebar,
+    sidebar_group,
+)
 from XBrainLab.ui.components.modal_presentation import (
     show_error,
     show_warning,
@@ -52,8 +51,6 @@ from XBrainLab.ui.montage_positions import normalize_montage_positions
 from XBrainLab.ui.status import show_status_message
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 
-ChannelSelectionDialog: Any | None = None
-_SIDEBAR_WIDTH = 260
 _ACTION_TEXT_HORIZONTAL_PADDING = 26
 _DATASET_SIDEBAR_BUTTON_STYLE = f"""
     {Stylesheets.SIDEBAR_BTN}
@@ -89,17 +86,6 @@ def _electrode_layout_dialog_class():
     )
 
     return PickMontageDialog
-
-
-def _channel_selection_dialog_class():
-    patched = globals()["ChannelSelectionDialog"]
-    if patched is not None:
-        return patched
-    from XBrainLab.ui.dialogs.dataset.channel_selection_dialog import (  # noqa: PLC0415
-        ChannelSelectionDialog,
-    )
-
-    return ChannelSelectionDialog
 
 
 def _channel_selection_raw_identity(
@@ -147,56 +133,23 @@ class DatasetSidebar(QWidget):
 
     def init_ui(self):
         """Build sidebar layout: info panel, operation and execution buttons."""
-        self.setFixedWidth(_SIDEBAR_WIDTH)
-        self.setObjectName("RightPanel")
-        self.setStyleSheet(Stylesheets.SIDEBAR_CONTAINER)
-
-        root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
-        self.scroll_area = SidebarScrollArea(self)
-        root_layout.addWidget(self.scroll_area)
+        self.scroll_area, self.info_panel = install_sidebar(self, self.main_window)
         layout = self.scroll_area.content_layout
 
-        # 1. Aggregate Info
-        self.info_panel = AggregateInfoPanel(self.main_window)
-        layout.addWidget(self.info_panel)
+        self.scroll_area.add_separator()
 
-        # Separator
-        self.info_separator_before = QSpacerItem(
-            0,
-            10,
-            QSizePolicy.Policy.Minimum,
-            QSizePolicy.Policy.Fixed,
-        )
-        layout.addItem(self.info_separator_before)
-        self.info_separator_line = QFrame()
-        self.info_separator_line.setFrameShape(QFrame.Shape.HLine)
-        self.info_separator_line.setFrameShadow(QFrame.Shadow.Sunken)
-        self.info_separator_line.setStyleSheet(Stylesheets.SEPARATOR_HORIZONTAL)
-        self.info_separator_line.setFixedHeight(1)
-        layout.addWidget(self.info_separator_line)
-        self.info_separator_after = QSpacerItem(
-            0,
-            10,
-            QSizePolicy.Policy.Minimum,
-            QSizePolicy.Policy.Fixed,
-        )
-        layout.addItem(self.info_separator_after)
-
-        # 2. Import Group
-        self.ops_group = QGroupBox("IMPORT")
-        self.ops_group.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
-        self.ops_group.setMinimumHeight(Stylesheets.SIDEBAR_PRIMARY_GROUP_MIN_HEIGHT)
-        self.ops_layout = QGridLayout(self.ops_group)
-        self.ops_layout.setContentsMargins(0, 10, 0, 0)
-        self.ops_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        ops_group = QGroupBox("IMPORT")
+        ops_group.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
+        ops_group.setMinimumHeight(Stylesheets.SIDEBAR_PRIMARY_GROUP_MIN_HEIGHT)
+        ops_layout = QGridLayout(ops_group)
+        ops_layout.setContentsMargins(0, 10, 0, 0)
+        ops_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         self.import_btn = QPushButton("Import Data")
         self.import_btn.setToolTip(_IMPORT_HINT)
         self.import_btn.setStyleSheet(_DATASET_SIDEBAR_BUTTON_STYLE)
         self.import_btn.clicked.connect(self.panel.action_handler.import_data)
-        self.ops_layout.addWidget(self.import_btn, 0, 0)
+        ops_layout.addWidget(self.import_btn, 0, 0)
 
         self.reload_recipe_btn = QPushButton("Reload recipe")
         self.reload_recipe_btn.setToolTip(_RELOAD_HINT)
@@ -204,7 +157,7 @@ class DatasetSidebar(QWidget):
         self.reload_recipe_btn.clicked.connect(
             self.panel.action_handler.reload_interpretation_recipe,
         )
-        self.ops_layout.addWidget(self.reload_recipe_btn, 1, 0)
+        ops_layout.addWidget(self.reload_recipe_btn, 1, 0)
 
         self.import_cancel_btn = QPushButton("Cancel Import")
         self.import_cancel_btn.setObjectName("OwnedOperationCancelButton")
@@ -212,23 +165,19 @@ class DatasetSidebar(QWidget):
         self.import_cancel_btn.setStyleSheet(Stylesheets.BTN_WARNING)
         self.import_cancel_btn.setVisible(False)
         self.import_cancel_btn.setEnabled(False)
-        self.ops_layout.addWidget(self.import_cancel_btn, 2, 0)
+        ops_layout.addWidget(self.import_cancel_btn, 2, 0)
 
-        layout.addWidget(self.ops_group)
+        layout.addWidget(ops_group)
         layout.addSpacing(Stylesheets.SIDEBAR_GROUP_GAP)
 
         # 3. Dataset Group
-        exec_group = QGroupBox("DATASET")
-        exec_group.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
-        self.exec_layout = QVBoxLayout(exec_group)
-        self.exec_layout.setContentsMargins(0, 10, 0, 0)
-        self.exec_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        exec_group, exec_layout = sidebar_group("DATASET")
 
         self.chan_select_btn = QPushButton("Channels")
         self.chan_select_btn.setToolTip(_CHANNEL_HINT)
         self.chan_select_btn.setStyleSheet(_DATASET_SIDEBAR_BUTTON_STYLE)
         self.chan_select_btn.clicked.connect(self.open_channel_selection)
-        self.exec_layout.addWidget(self.chan_select_btn)
+        exec_layout.addWidget(self.chan_select_btn)
 
         self.electrode_layout_btn = QPushButton("Electrode Layout")
         initial_layout_text = (
@@ -240,7 +189,7 @@ class DatasetSidebar(QWidget):
         self._active_electrode_layout_dialog: Any | None = None
         self.electrode_layout_btn.setStyleSheet(_DATASET_SIDEBAR_BUTTON_STYLE)
         self.electrode_layout_btn.clicked.connect(self.open_electrode_layout)
-        self.exec_layout.addWidget(self.electrode_layout_btn)
+        exec_layout.addWidget(self.electrode_layout_btn)
 
         layout.addWidget(exec_group)
 
@@ -618,7 +567,11 @@ class DatasetSidebar(QWidget):
             return InteractionOutcome.blocked(message)
 
         channels = [str(channel) for channel in publication.state.raw.channels]
-        dialog = _channel_selection_dialog_class()(self, channels)
+        from XBrainLab.ui.dialogs.dataset.channel_selection_dialog import (  # noqa: PLC0415
+            ChannelSelectionDialog,
+        )
+
+        dialog = ChannelSelectionDialog(self, channels)
         boundary = PreparedCommandBoundary(
             publication_generation=publication.generation,
             publication_revision=publication.revision,

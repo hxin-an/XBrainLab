@@ -2,9 +2,7 @@
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
-    QGroupBox,
     QPushButton,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -21,7 +19,11 @@ from XBrainLab.ui.application_capabilities import (
     has_real_application_context,
     is_stale_publication_result,
 )
-from XBrainLab.ui.components.info_panel import AggregateInfoPanel, SidebarScrollArea
+from XBrainLab.ui.components.info_panel import (
+    add_sidebar_button,
+    install_sidebar,
+    sidebar_group,
+)
 from XBrainLab.ui.components.modal_presentation import show_warning
 from XBrainLab.ui.dialogs.visualization import (
     SaliencySettingDialog,
@@ -59,49 +61,26 @@ class ControlSidebar(QWidget):
 
     def init_ui(self):
         """Build the sidebar layout with info, configuration, and operation groups."""
-        self.setFixedWidth(260)
-        self.setObjectName("RightPanel")
-        self.setStyleSheet(Stylesheets.SIDEBAR_CONTAINER)
-
-        root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
-        self.scroll_area = SidebarScrollArea(self)
-        root_layout.addWidget(self.scroll_area)
+        self.scroll_area, self.info_panel = install_sidebar(self, self.main_window)
         layout = self.scroll_area.content_layout
-
-        # 1. Data Summary
-        self.info_panel = AggregateInfoPanel(self.main_window)
-        layout.addWidget(self.info_panel)
 
         self.scroll_area.add_separator()
 
         # Group 1: Configuration
-        config_group = QGroupBox("CONFIGURATION")
-        config_group.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
-        config_group.setMinimumHeight(Stylesheets.SIDEBAR_PRIMARY_GROUP_MIN_HEIGHT)
-        config_layout = QVBoxLayout(config_group)
-        config_layout.setContentsMargins(0, 10, 0, 0)
-        config_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        config_group, config_layout = sidebar_group("CONFIGURATION", primary=True)
 
-        self.btn_saliency = QPushButton("Saliency Settings")
-        self.btn_saliency.setStyleSheet(Stylesheets.SIDEBAR_BTN)
-        self.btn_saliency.clicked.connect(self.set_saliency)
-        config_layout.addWidget(self.btn_saliency)
-
-        self.btn_reset_view = QPushButton("Reset view")
+        self.btn_saliency = add_sidebar_button(
+            config_layout, "Saliency Settings", self.set_saliency
+        )
+        self.btn_reset_view = add_sidebar_button(
+            config_layout, "Reset view", self._reset_active_view
+        )
         self.btn_reset_view.setObjectName("VisualizationResetView")
-        self.btn_reset_view.setStyleSheet(Stylesheets.SIDEBAR_BTN)
-        self.btn_reset_view.clicked.connect(self._reset_active_view)
         self.btn_reset_view.hide()
         config_layout.addWidget(self.btn_reset_view)
 
-        self.three_d_controls_group = QGroupBox("3D PLOT")
+        self.three_d_controls_group, three_d_layout = sidebar_group("3D PLOT")
         self.three_d_controls_group.setObjectName("Visualization3DControls")
-        self.three_d_controls_group.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
-        three_d_layout = QVBoxLayout(self.three_d_controls_group)
-        three_d_layout.setContentsMargins(0, 10, 0, 0)
-        three_d_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         self.btn_3d_electrodes = QPushButton("Electrodes")
         self.btn_3d_electrodes.setObjectName("Visualization3DElectrodesToggle")

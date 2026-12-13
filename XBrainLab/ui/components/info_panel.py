@@ -1,6 +1,6 @@
 """Aggregate information panel displaying dataset summary statistics."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from PyQt6.QtCore import QEvent, QRect, Qt
 from PyQt6.QtGui import QShowEvent
@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (
     QFrame,
     QGroupBox,
     QHeaderView,
+    QPushButton,
     QScrollArea,
     QSizePolicy,
     QTableWidget,
@@ -441,3 +442,46 @@ class AggregateInfoPanel(QGroupBox):
                     item.setToolTip(value)
         self._has_data = any(values.values())
         self._refresh_table_metrics()
+
+
+def install_sidebar(
+    host: QWidget, window: QWidget
+) -> tuple[SidebarScrollArea, AggregateInfoPanel]:
+    """Mount the shared scrolling summary before the page adds its controls."""
+    host.setFixedWidth(260)
+    host.setObjectName("RightPanel")
+    host.setStyleSheet(Stylesheets.SIDEBAR_CONTAINER)
+    layout = QVBoxLayout(host)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+    area = SidebarScrollArea(host)
+    layout.addWidget(area)
+    summary = AggregateInfoPanel(window)
+    area.content_layout.addWidget(summary)
+    return area, summary
+
+
+def sidebar_group(
+    title: str, *, primary: bool = False
+) -> tuple[QGroupBox, QVBoxLayout]:
+    group = QGroupBox(title)
+    group.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
+    if primary:
+        group.setMinimumHeight(Stylesheets.SIDEBAR_PRIMARY_GROUP_MIN_HEIGHT)
+    layout = QVBoxLayout(group)
+    layout.setContentsMargins(0, 10, 0, 0)
+    layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+    return group, layout
+
+
+def add_sidebar_button(
+    layout: QVBoxLayout,
+    label: str,
+    action: Callable,
+    style: str = Stylesheets.SIDEBAR_BTN,
+) -> QPushButton:
+    button = QPushButton(label)
+    button.setStyleSheet(style)
+    button.clicked.connect(action)
+    layout.addWidget(button)
+    return button

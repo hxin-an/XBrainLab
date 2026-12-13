@@ -622,7 +622,7 @@ def _select_reviewed_channels(reviewed_channels, result):
 
     with (
         patch(
-            "XBrainLab.ui.panels.dataset.sidebar.ChannelSelectionDialog",
+            "XBrainLab.ui.dialogs.dataset.channel_selection_dialog.ChannelSelectionDialog",
         ) as dialog,
         patch(
             "XBrainLab.ui.panels.dataset.sidebar.execute_application_command",
@@ -697,7 +697,7 @@ def test_channel_selection_uses_captured_channels_when_montage_settles(
             side_effect=capture_then_settle,
         ),
         patch(
-            "XBrainLab.ui.panels.dataset.sidebar.ChannelSelectionDialog",
+            "XBrainLab.ui.dialogs.dataset.channel_selection_dialog.ChannelSelectionDialog",
         ) as dialog,
         patch("XBrainLab.ui.panels.dataset.sidebar.show_warning") as warning,
     ):
