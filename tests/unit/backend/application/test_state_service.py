@@ -112,23 +112,9 @@ class _Epoch:
         return ["C3", "C4"]
 
 
-class _MalformedCapabilityEpoch:
-    event_id: ClassVar[dict[str, int]] = {"left": 1}
-    data: ClassVar[Any] = type(
-        "MalformedShape",
-        (),
-        {"shape": ("invalid", 2, 3)},
-    )()
-    sfreq: ClassVar[Any] = "not-a-frequency"
-    channel_position: ClassVar[dict[str, tuple[float, float, float]]] = {
-        "C3": (0.0, 0.0, 0.0),
-    }
-
-    def __len__(self) -> int:
-        return 1
-
-    def get_channel_names(self) -> list[str]:
-        return ["C3", "C4"]
+class _MalformedCapabilityEpoch(_Epoch):
+    data: ClassVar[Any] = SimpleNamespace(shape=("invalid", 2, 3))
+    sfreq = "not-a-frequency"
 
 
 class _EpochWithManualGeometry(_Epoch):
@@ -490,6 +476,58 @@ def _snapshot_service(
 def _expect_payload(result: HandlerResult) -> tuple[str, dict[str, Any]]:
     assert isinstance(result, tuple)
     return cast(tuple[str, dict[str, Any]], result)
+
+
+@pytest.mark.parametrize("rate", [128, 256])
+def test_readiness_keeps_stim_labels_without_building_epoch_dialog(rate):
+    import mne
+
+    from XBrainLab.backend.dataset.recording import Raw
+
+    class Recording(Raw):
+        hint_reads = 0
+
+        def get_runtime_detail(self, key, *args, **kwargs):
+            self.hint_reads += 1
+            return super().get_runtime_detail(key, *args, **kwargs)
+
+    data = np.zeros((2, 128))
+    data[1, 32:50] = 3
+
+    def recording(sfreq):
+        info = mne.create_info(["Cz", "STI 014"], sfreq, ["eeg", "stim"])
+        return Recording("stim-raw.fif", mne.io.RawArray(data.copy(), info))
+
+    service = _snapshot_service()
+    service.study.epoch_data = None
+    first = recording(128)
+    service.study.preprocessed_data_list = [first, recording(rate)]
+    state = service.build()
+    availability = state.preprocessed.diagnostics.get("context_availability")
+    if rate == 128:
+        assert availability is None
+    else:
+        assert availability["code"] == "sampling_frequency_mismatch"
+        assert "128 Hz, 256 Hz" in availability["reason"]
+    summary = first.get_event_summary(allow_scan=False)
+    assert summary["labels"] == ["3"]
+    assert summary["count"] == 1
+    assert first.hint_reads == 0
+
+
+def test_epoch_shape_is_read_once_for_the_published_dimensions():
+    class Epoch(_Epoch):
+        reads = 0
+
+        @property
+        def data(self):
+            self.reads += 1
+            return np.empty((self.reads, self.reads + 1, self.reads + 2))
+
+    service = _snapshot_service()
+    service.study.epoch_data = Epoch()
+    epoch = service.build().epoch
+    assert (epoch.epoch_count, epoch.n_channels, epoch.n_times) == (1, 2, 3)
 
 
 def test_state_snapshot_service_builds_workflow_snapshot() -> None:

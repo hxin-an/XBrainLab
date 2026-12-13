@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from dataclasses import replace
 from typing import Any, cast
 
@@ -21,9 +22,10 @@ from XBrainLab.backend.utils.logger import logger
 
 from .epoch_context import (
     EPOCH_CONTEXT_AVAILABILITY_KEY,
+    EpochContextAvailability,
     EpochContextAvailabilityCode,
-    build_epoching_context,
-    validated_epoch_context_availability,
+    _sampling_frequencies_hz,
+    _sampling_frequency_warning,
 )
 from .errors import PreconditionError
 from .montage_capability import (
@@ -197,13 +199,20 @@ class StateSnapshotService:
             if preprocessed
             else {}
         )
-        preprocess_diagnostics.update(
-            self._epoch_context_readiness_diagnostics(
-                preprocessed,
-                epoch_data=epoch_data,
-                epoch_handoff=interpretation.epoch_handoff,
-            )
-        )
+        if preprocessed and epoch_data is None:
+            # Detection populates the same cache used by the import table and
+            # the prepared-command snapshot. Do not recount or copy the events.
+            for recording in preprocessed:
+                with suppress(Exception):
+                    recording.get_event_list()
+            reason = _sampling_frequency_warning(_sampling_frequencies_hz(preprocessed))
+            if reason:
+                blocker = EpochContextAvailability.unavailable(
+                    EpochContextAvailabilityCode.SAMPLING_FREQUENCY_MISMATCH, reason
+                )
+                preprocess_diagnostics[EPOCH_CONTEXT_AVAILABILITY_KEY] = (
+                    blocker.to_payload()
+                )
         event_info = (
             self._read_optional_dict(
                 self.dataset.get_event_info,
@@ -275,22 +284,7 @@ class StateSnapshotService:
             operations=self._preprocess_history(preprocessed, read_errors),
             diagnostics=preprocess_diagnostics,
         )
-        event_ids = self._epoch_event_ids(epoch_data)
-        epoch = EpochStateSnapshot(
-            available=epoch_data is not None,
-            exists=epoch_data is not None,
-            epoch_count=self._epoch_count(epoch_data),
-            n_channels=self._epoch_n_channels(epoch_data),
-            n_times=self._epoch_n_times(epoch_data, read_errors),
-            sfreq=self._epoch_sfreq(epoch_data, read_errors),
-            event_names=(
-                sorted(event_ids)
-                if event_ids
-                else self._fallback_epoch_event_names(epoch_data)
-            ),
-            event_ids=event_ids,
-            channel_names=self._epoch_channel_names(epoch_data),
-        )
+        epoch = self._epoch_snapshot(epoch_data, read_errors)
         dataset = replace(
             self._dataset_split_state(datasets),
             available=bool(datasets),
@@ -488,34 +482,6 @@ class StateSnapshotService:
             post_training_saliency=post_training_saliency,
         )
         return visualization, electrode_layout
-
-    @staticmethod
-    def _epoch_context_readiness_diagnostics(
-        preprocessed: list[Any],
-        *,
-        epoch_data: Any | None,
-        epoch_handoff: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Publish a canonical, metadata-only blocker needed by capability policy."""
-        if not preprocessed or epoch_data is not None:
-            return {}
-        try:
-            context = build_epoching_context(
-                preprocessed,
-                epoch_handoff=epoch_handoff,
-            )
-            availability = validated_epoch_context_availability(context)
-        except (TypeError, ValueError):
-            logger.debug(
-                "Failed to project EEG epoch context readiness.", exc_info=True
-            )
-            return {}
-        if (
-            availability.code
-            is not EpochContextAvailabilityCode.SAMPLING_FREQUENCY_MISMATCH
-        ):
-            return {}
-        return {EPOCH_CONTEXT_AVAILABILITY_KEY: availability.to_payload()}
 
     def _training_recommendation(
         self,
@@ -890,100 +856,53 @@ class StateSnapshotService:
         target_model = getattr(model_holder, "target_model", None)
         return str(getattr(target_model, "__name__", "Unknown model"))
 
+    @classmethod
+    def _epoch_snapshot(
+        cls, epoch_data: Any, read_errors: list[str]
+    ) -> EpochStateSnapshot:
+        """Project one committed Epochs object without materializing its samples."""
+        if epoch_data is None:
+            return EpochStateSnapshot()
+
+        dimensions = cls._epoch_dimensions(epoch_data, read_errors)
+        events = getattr(epoch_data, "event_id", None)
+        event_ids = (
+            {str(k): int(v) for k, v in events.items()}
+            if isinstance(events, dict)
+            else None
+        )
+        return EpochStateSnapshot(
+            available=True,
+            exists=True,
+            epoch_count=dimensions[0] if dimensions else None,
+            n_channels=dimensions[1] if len(dimensions) > 1 else None,
+            n_times=dimensions[2] if len(dimensions) > 2 else None,
+            sfreq=cls._epoch_sfreq(epoch_data, read_errors),
+            event_names=sorted(event_ids or {}),
+            event_ids=event_ids,
+            channel_names=cls._epoch_channel_names(epoch_data),
+        )
+
     @staticmethod
-    def _shape(value: Any) -> tuple[int, ...] | None:
-        shape = getattr(value, "shape", None)
-        if shape is None:
-            return None
+    def _epoch_dimensions(epoch_data: Any, read_errors: list[str]) -> tuple[int, ...]:
+        """Read trial, channel and sample counts from the same shape."""
         try:
-            return tuple(int(dim) for dim in shape)
-        except Exception:
-            return None
-
-    @staticmethod
-    def _epoch_count(epoch_data: Any) -> int | None:
-        if epoch_data is None:
-            return None
-        for attr in ("epoch_count", "n_epochs"):
-            value = getattr(epoch_data, attr, None)
-            if isinstance(value, int):
-                return value
-        shape = StateSnapshotService._shape(getattr(epoch_data, "data", None))
-        if shape:
-            return shape[0]
-        getter = getattr(epoch_data, "get_data", None)
-        if callable(getter):
-            try:
-                value = getter()
-                shape = StateSnapshotService._shape(value)
-                if shape:
-                    return shape[0]
-            except Exception:
-                logger.debug("Epoch data shape lookup failed", exc_info=True)
-        try:
-            return len(epoch_data)
-        except Exception:
-            return None
-
-    @staticmethod
-    def _fallback_epoch_event_names(epoch_data: Any) -> list[str]:
-        if epoch_data is None:
-            return []
-        try:
-            _, event_ids = epoch_data.get_event_list()
-            if isinstance(event_ids, dict):
-                return sorted(str(name) for name in event_ids)
-        except Exception:
-            logger.debug("Epoch event-list lookup failed", exc_info=True)
-        return []
-
-    @staticmethod
-    def _epoch_event_ids(epoch_data: Any) -> dict[str, int] | None:
-        if epoch_data is None:
-            return None
-        event_id = getattr(epoch_data, "event_id", None)
-        if isinstance(event_id, dict):
-            return {str(k): int(v) for k, v in event_id.items()}
-        return None
-
-    @staticmethod
-    def _epoch_n_channels(epoch_data: Any) -> int | None:
-        if epoch_data is None:
-            return None
-        shape = StateSnapshotService._shape(getattr(epoch_data, "data", None))
-        if shape and len(shape) >= 2:
-            return shape[1]
-        return None
-
-    @staticmethod
-    def _epoch_n_times(
-        epoch_data: Any,
-        read_errors: list[str],
-    ) -> int | None:
-        """Read model-compatibility sample count without hiding malformed state."""
-        if epoch_data is None:
-            return None
-        try:
-            data = getattr(epoch_data, "data", None)
-            raw_shape = getattr(data, "shape", None)
+            raw_shape = getattr(getattr(epoch_data, "data", None), "shape", None)
         except Exception as exc:
             read_errors.append(f"epoch.n_times: {exc}")
-            return None
-        if raw_shape is None:
-            return None
-        if not isinstance(raw_shape, (list, tuple)):
-            # Compatibility wrappers may expose a placeholder ``shape`` object
-            # while intentionally omitting concrete epoch dimensions.
-            return None
+            return ()
+        if not isinstance(raw_shape, (tuple, list)):
+            with suppress(Exception):
+                return (len(epoch_data),)
+            return ()
         try:
             shape = tuple(int(dim) for dim in raw_shape)
         except Exception:
             read_errors.append(f"epoch.n_times: invalid shape {raw_shape!r}")
-            return None
-        if shape and len(shape) >= 3:
-            return shape[2]
-        read_errors.append(f"epoch.n_times: expected 3D shape, got {shape!r}")
-        return None
+            return ()
+        if len(shape) < 3:
+            read_errors.append(f"epoch.n_times: expected 3D shape, got {shape!r}")
+        return shape
 
     @staticmethod
     def _epoch_sfreq(
