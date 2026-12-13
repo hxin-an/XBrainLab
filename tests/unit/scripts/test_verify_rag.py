@@ -108,7 +108,7 @@ def test_prior_metadata_is_rejected_not_merged_by_verifier():
 def test_index_count_contains_only_standalone_rows():
     corpus = json.loads(verify_rag.RAGConfig.get_gold_set_path().read_text())
     assert not any("prior_turn" in row for row in corpus)
-    assert verify_rag._count_indexable_examples() == len(corpus) == 161
+    assert len(corpus) == 161
 
 
 def test_response_name_does_not_hide_an_invalid_response_contract() -> None:
@@ -317,6 +317,7 @@ def test_verification_passes_the_entire_production_publication_to_retrieval() ->
     retriever.client.count.return_value.count = 1
     retriever.get_similar_examples.side_effect = retrieve
     indexer = MagicMock()
+    indexer.load_gold_set.return_value = [object()]
     indexer.document_ids.return_value = ["fixture-point"]
     manifest = verify_rag.RAGConfig.expected_index_manifest(
         1,
@@ -326,7 +327,7 @@ def test_verification_passes_the_entire_production_publication_to_retrieval() ->
         patch.object(verify_rag, "RAGRetriever", return_value=retriever),
         patch.object(verify_rag, "RAGIndexer", return_value=indexer),
         patch.object(verify_rag, "_read_manifest", return_value=manifest),
-        patch.object(verify_rag, "_count_indexable_examples", return_value=1),
+        patch.object(verify_rag.RAGConfig, "verified_gold_set", return_value=b"[{}]"),
         patch.object(verify_rag.RAGConfig, "gold_set_integrity_ok", return_value=True),
         patch.object(verify_rag.RAGConfig, "embedding_cache_ready", return_value=True),
         patch.object(
@@ -335,6 +336,12 @@ def test_verification_passes_the_entire_production_publication_to_retrieval() ->
             return_value={"repo_root_matches_script": True},
         ),
     ):
+        with patch.object(retriever, "client", None):
+            unavailable = verify_rag.run_verification()
+            assert not unavailable["ok"]
+            check = unavailable["checks"][-1]
+            assert check["name"] == "retriever_initialized" and not check["ok"]
+            assert "unavailable" in check["detail"]
         report = verify_rag.run_verification()
     assert report["identity"]["sparse_minimum_matched_terms"] == 2
     assert report["identity"]["sparse_minimum_coverage"] == 0.5

@@ -48,16 +48,18 @@ def _is_strict_json_value(value: Any) -> bool:
     return False
 
 
-def gold_set_metadata(item: dict[str, Any]) -> dict[str, Any] | None:
-    """Preserve the original question and proposal for both search indexes."""
+def validated_example(item: dict[str, Any]) -> tuple[dict[str, Any], str] | None:
+    """Validate once for both loaders. Only the dense index stores the decision."""
     if "prior_turn" in item:
         return None
-    return {
+    metadata = {
         "id": item.get("id"),
         "category": item.get("category"),
         "proposal": json.dumps(item.get("expected_proposal")),
         "source_text": item.get("input", ""),
     }
+    name = example_decision_name(metadata)
+    return (metadata, name) if name is not None else None
 
 
 def prompt_proposal_from_metadata(
@@ -94,13 +96,6 @@ def prompt_proposal_from_metadata(
     return parsed.proposal_dict()
 
 
-def example_search_text(metadata: dict[str, Any]) -> str | None:
-    """Index only the complete current question; there is no prior-turn merge."""
-    if prompt_proposal_from_metadata(metadata) is None:
-        return None
-    return metadata["source_text"]
-
-
 def prompt_example_from_metadata(metadata: dict[str, Any]) -> dict[str, Any] | None:
     proposal = prompt_proposal_from_metadata(metadata)
     if proposal is None:
@@ -111,7 +106,3 @@ def prompt_example_from_metadata(metadata: dict[str, Any]) -> dict[str, Any] | N
 def example_decision_name(metadata: dict[str, Any] | None) -> str | None:
     proposal = prompt_proposal_from_metadata(metadata)
     return proposal["tool_name"] if proposal is not None else None
-
-
-def is_primary_workflow_example(metadata: dict[str, Any] | None) -> bool:
-    return prompt_proposal_from_metadata(metadata) is not None

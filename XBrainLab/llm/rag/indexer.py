@@ -14,7 +14,7 @@ from contextlib import suppress
 from typing import Any, Protocol
 
 from .config import RAGConfig
-from .example_policy import gold_set_metadata, prompt_proposal_from_metadata
+from .example_policy import validated_example
 
 try:
     from langchain_core.documents import Document as _Document
@@ -78,13 +78,10 @@ class RAGIndexer:
 
         docs = []
         for item in data:
-            metadata = gold_set_metadata(item)
-            if metadata is None:
-                continue
-            proposal = prompt_proposal_from_metadata(metadata)
-            if proposal is not None:
-                # Derived from the validated fragment, never a second authority.
-                metadata["decision_name"] = proposal["tool_name"]
+            example = validated_example(item)
+            if example is not None:
+                metadata, decision_name = example
+                metadata["decision_name"] = decision_name
                 docs.append(
                     Document(page_content=metadata["source_text"], metadata=metadata)
                 )

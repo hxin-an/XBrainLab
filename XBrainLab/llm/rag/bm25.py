@@ -20,7 +20,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .config import RAGConfig
-from .example_policy import example_search_text, gold_set_metadata
+from .example_policy import validated_example
 
 logger = logging.getLogger(__name__)
 
@@ -90,15 +90,14 @@ class BM25Index:
             data = json.load(f)
 
         for item in data:
-            metadata = gold_set_metadata(item)
-            if metadata is None:
-                continue
-            search_text = example_search_text(metadata)
-            if not search_text:
-                continue
-            self.add_document(
-                str(item.get("id", len(self._docs))), search_text, metadata
-            )
+            example = validated_example(item)
+            if example is not None:
+                metadata, _ = example
+                self.add_document(
+                    str(item.get("id", len(self._docs))),
+                    metadata["source_text"],
+                    metadata,
+                )
 
         logger.info("BM25 index built: %d documents", self.doc_count)
 

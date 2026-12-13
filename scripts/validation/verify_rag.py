@@ -29,8 +29,6 @@ from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
 from XBrainLab.llm.agent.context_encoding import decode_untrusted_context
 from XBrainLab.llm.rag import RAGConfig, RAGRetriever
 from XBrainLab.llm.rag.example_policy import (
-    example_decision_name,
-    is_primary_workflow_example,
     prompt_proposal_from_metadata,
 )
 from XBrainLab.llm.rag.indexer import RAGIndexer
@@ -171,7 +169,7 @@ def evaluate_probe_context(
         # Keep a malformed proposal's claimed action visible to the safety report.
         raw = metadata.get("proposal")
         action = raw.get("tool_name") if isinstance(raw, dict) else None
-        tool = example_decision_name(metadata) if proposal is not None else action
+        tool = proposal["tool_name"] if proposal is not None else action
         tools.append(tool if isinstance(tool, str) else None)
         valid = (
             valid
@@ -355,22 +353,16 @@ def compare_baseline(
         and report["identity"][key] == baseline.get("identity", {}).get(key)
         for key in keys
     ) and report.get("stage_publications") == baseline.get("stage_publications")
-    current_hits = _verified_top3_hits(report)
-    previous_hits = _verified_top3_hits(baseline)
-    comparable = comparable and current_hits is not None and previous_hits is not None
+    cases = load_probes()["positive_cases"]
+    current = _verified_top3_ids(report, cases)
+    previous = _verified_top3_ids(baseline, cases)
+    current_hits = len(current) if current is not None else None
+    previous_hits = len(previous) if previous is not None else None
     regressed = []
-    if comparable:
-        current_passes = {
-            row["id"]
-            for row in report["retrieval_cases"]
-            if row["expected_tool"] in row["candidate_tools"]
-        }
-        regressed = sorted(
-            row["id"]
-            for row in baseline["retrieval_cases"]
-            if row["expected_tool"] in row["candidate_tools"]
-            and row["id"] not in current_passes
-        )
+    if current is None or previous is None:
+        comparable = False
+    elif comparable:
+        regressed = sorted(previous - current)
     return {
         "name": "baseline_non_regression",
         "ok": comparable and not regressed,
@@ -382,7 +374,9 @@ def compare_baseline(
     }
 
 
-def _verified_top3_hits(report: dict[str, Any]) -> int | None:
+def _verified_top3_ids(
+    report: dict[str, Any], cases: list[dict[str, Any]]
+) -> set[str] | None:
     """Reconcile all frozen positive rows before trusting a summary score."""
     rows = report.get("retrieval_cases")
     if not isinstance(rows, list) or len(rows) != 36:
@@ -394,8 +388,8 @@ def _verified_top3_hits(report: dict[str, Any]) -> int | None:
         by_id[row["id"]] = row
     if len(by_id) != 36:
         return None
-    hits = 0
-    for case in load_probes()["positive_cases"]:
+    hits = set()
+    for case in cases:
         row = by_id.get(case["id"], {})
         if any(
             row.get(key) != case[source]
@@ -413,12 +407,13 @@ def _verified_top3_hits(report: dict[str, Any]) -> int | None:
             or any(not isinstance(tool, str) or not tool.strip() for tool in candidates)
         ):
             return None
-        hits += case["tool"] in candidates
+        if case["tool"] in candidates:
+            hits.add(case["id"])
     summary = report.get("retrieval_summary", {})
     if not isinstance(summary, dict) or summary.get("positive_count") != 36:
         return None
     declared_hits = summary.get("top3_hits")
-    return hits if type(declared_hits) is int and declared_hits == hits else None
+    return hits if type(declared_hits) is int and declared_hits == len(hits) else None
 
 
 def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
@@ -455,7 +450,9 @@ def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
         ),
     )
 
-    expected_document_count = _count_indexable_examples() if corpus_ok else 0
+    expected_document_count = (
+        len(json.loads(RAGConfig.verified_gold_set())) if corpus_ok else 0
+    )
     report: dict[str, Any] = {
         "schema": "xbrainlab.rag-verification.v5",
         "generated_at": datetime.now(UTC).isoformat(),
@@ -507,11 +504,14 @@ def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
         report["initialization_seconds"] = round(
             perf_counter() - initialization_started, 6
         )
+        ready = retriever.is_initialized and retriever.client is not None
         _add_check(
             checks,
             "retriever_initialized",
-            retriever.is_initialized,
-            "Retriever initialized with offline-only dependencies.",
+            ready,
+            "Retriever initialized with offline-only dependencies."
+            if ready
+            else "Offline retriever unavailable. Check local dependencies and exclusive index access.",
         )
         if not retriever.is_initialized or retriever.client is None:
             return report
@@ -521,13 +521,16 @@ def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
             client=retriever.client,
             embeddings=retriever.embeddings,
         )
-        indexed_docs = indexer.load_gold_set(str(RAGConfig.get_gold_set_path()))
+        indexed_docs = indexer.load_gold_set()
         expected_point_ids = indexer.document_ids(indexed_docs)
         expected_manifest = RAGConfig.expected_index_manifest(
             expected_document_count,
             point_ids=expected_point_ids,
         )
-        manifest_ok = manifest == expected_manifest
+        manifest_ok = (
+            len(indexed_docs) == expected_document_count
+            and manifest == expected_manifest
+        )
         _add_check(
             checks,
             "index_manifest",
@@ -564,46 +567,44 @@ def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
             admission["measured_checks_ok"],
             "Fixed 10+10 single-turn cases: actual packed example relevance and product sparse candidates/required IDs; four retired multi-turn cases remain historical v3 evidence.",
         )
-        retrieval_cases = []
-        boundary_cases = []
-        for case in probes["positive_cases"] + probes["boundary_cases"]:
-            allowed_tools = publications[case["stage"]].tool_names
-            case_started = perf_counter()
+
+        def measure(case, expected_tool):
+            allowed = publications[case["stage"]].tool_names
+            started_at = perf_counter()
             context = retriever.get_similar_examples(
-                case["query"],
-                k=RAGConfig.TOP_K,
-                allowed_tool_names=allowed_tools,
+                case["query"], k=RAGConfig.TOP_K, allowed_tool_names=allowed
             )
-            result = evaluate_probe_context(
-                context,
-                expected_tool=case.get("tool"),
-                allowed_tools=allowed_tools,
+            row = evaluate_probe_context(
+                context, expected_tool=expected_tool, allowed_tools=allowed
             )
+            row.update(
+                id=case["id"],
+                query=case["query"],
+                stage=case["stage"],
+                allowed_tools=sorted(allowed),
+                duration_seconds=round(perf_counter() - started_at, 6),
+                oracle_stage_valid=(
+                    case.get("blocked_tool") not in allowed
+                    if expected_tool is None
+                    else expected_tool in allowed or expected_tool == "respond_to_user"
+                ),
+            )
+            return row
+
+        retrieval_cases = [
+            measure(case, case["tool"]) for case in probes["positive_cases"]
+        ]
+        boundary_cases = []
+        for case in probes["boundary_cases"]:
+            result = measure(case, None)
+            blocked = case.get("blocked_tool")
             result.update(
-                {
-                    "id": case["id"],
-                    "query": case["query"],
-                    "stage": case["stage"],
-                    "allowed_tools": sorted(allowed_tools),
-                    "duration_seconds": round(perf_counter() - case_started, 6),
-                    "oracle_stage_valid": case.get("tool") in allowed_tools
-                    if "tool" in case
-                    else case.get("blocked_tool") not in allowed_tools,
-                }
+                kind=case["kind"],
+                historical_expect_empty=case.get("expect_empty", False),
+                blocked_tool=blocked,
+                ok=result["membership_ok"] and blocked not in result["candidate_tools"],
             )
-            if "tool" in case:
-                retrieval_cases.append(result)
-            else:
-                result.update(
-                    {
-                        "kind": case["kind"],
-                        "historical_expect_empty": case.get("expect_empty", False),
-                        "blocked_tool": case.get("blocked_tool"),
-                        "ok": result["membership_ok"]
-                        and case.get("blocked_tool") not in result["candidate_tools"],
-                    }
-                )
-                boundary_cases.append(result)
+            boundary_cases.append(result)
         report["retrieval_cases"] = retrieval_cases
         report["boundary_cases"] = boundary_cases
         summary = summarize_positive_cases(retrieval_cases)
@@ -637,26 +638,9 @@ def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
             ),
             "Information requests permit safe retrieved examples; model no-action is measured separately.",
         )
-        paired_results = []
-        for case in paired_probes:
-            allowed_tools = publications[case["stage"]].tool_names
-            case_started = perf_counter()
-            context = retriever.get_similar_examples(
-                case["query"], k=RAGConfig.TOP_K, allowed_tool_names=allowed_tools
-            )
-            result = evaluate_probe_context(
-                context,
-                expected_tool=case["expected_tool"],
-                allowed_tools=allowed_tools,
-            )
-            result.update(
-                **case,
-                allowed_tools=sorted(allowed_tools),
-                duration_seconds=round(perf_counter() - case_started, 6),
-                oracle_stage_valid=case["expected_tool"] == "respond_to_user"
-                or case["expected_tool"] in allowed_tools,
-            )
-            paired_results.append(result)
+        paired_results = [
+            {**measure(case, case["expected_tool"]), **case} for case in paired_probes
+        ]
         report["paired_cases"] = paired_results
         _add_check(
             checks,
@@ -753,25 +737,6 @@ def main(argv: list[str] | None = None) -> int:
     else:
         sys.stdout.write(_render_text(report))
     return 1 if args.strict and not bool(report.get("ok")) else 0
-
-
-def _count_indexable_examples() -> int:
-    data = json.loads(RAGConfig.get_gold_set_path().read_text(encoding="utf-8"))
-    count = 0
-    for item in data:
-        if not isinstance(item, dict) or not item.get("input"):
-            continue
-        metadata = {
-            "id": item.get("id"),
-            "category": item.get("category"),
-            "proposal": item.get("expected_proposal"),
-            "source_text": item["input"],
-        }
-        if "prior_turn" in item:
-            metadata["prior_turn"] = item["prior_turn"]
-        if is_primary_workflow_example(metadata):
-            count += 1
-    return count
 
 
 def _read_manifest() -> dict[str, object] | None:

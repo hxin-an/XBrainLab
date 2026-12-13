@@ -10,8 +10,6 @@ from XBrainLab.llm.agent.parser import CommandParser, ToolEnvelopeStatus
 from XBrainLab.llm.rag.config import RAGConfig
 from XBrainLab.llm.rag.example_policy import (
     example_decision_name,
-    example_search_text,
-    is_primary_workflow_example,
     prompt_example_from_metadata,
     prompt_proposal_from_metadata,
 )
@@ -34,7 +32,6 @@ def test_single_turn_examples_require_complete_current_input_only():
         "input": metadata["source_text"],
         "expected_proposal": proposal,
     }
-    assert example_search_text(metadata) == metadata["source_text"]
     assert prompt_proposal_from_metadata({**metadata, "source_text": "30 Hz"}) is None
     assert (
         prompt_proposal_from_metadata(
@@ -115,7 +112,6 @@ def test_retired_actions_cannot_be_published(action):
 def test_malformed_partial_and_retired_wire_are_rejected(proposal):
     metadata = _metadata(proposal, "4 Hz")
     assert prompt_proposal_from_metadata(metadata) is None
-    assert not is_primary_workflow_example(metadata)
     assert example_decision_name(metadata) is None
 
 
@@ -164,7 +160,7 @@ def test_corpus_covers_all_actions_with_complete_schemas_and_current_sources():
     for item in items:
         assert set(item) == {"id", "input", "category", "expected_proposal"}
         metadata = _metadata(item["expected_proposal"], item["input"])
-        assert is_primary_workflow_example(metadata), item["id"]
+        assert prompt_proposal_from_metadata(metadata) is not None, item["id"]
         counts[example_decision_name(metadata)] += 1
         parsed = CommandParser.parse_product(json.dumps(item["expected_proposal"]))
         assert parsed.status in (ToolEnvelopeStatus.VALID, ToolEnvelopeStatus.NO_TOOL)
