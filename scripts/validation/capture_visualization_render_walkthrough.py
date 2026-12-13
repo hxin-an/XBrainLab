@@ -56,9 +56,9 @@ from scripts.validation.capture_artifacts import (
     write_capture_manifest,
 )
 from scripts.validation.capture_config import isolated_capture_config
-from scripts.validation.chatpanel_training_fixture import write_training_ready_raw_fif
 from scripts.validation.training_evidence_fixture import (
     prepare_training_dataset_ready_state,
+    write_training_ready_raw_fif,
 )
 from scripts.validation.ui_navigation import (
     observe_window_close,

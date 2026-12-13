@@ -13,7 +13,6 @@ import torch
 
 import scripts.validation.run_public_cross_source_training_smoke as smoke_script
 from scripts.validation.capture_artifacts import publication_io_path
-from scripts.validation.chatpanel_training_fixture import write_training_ready_raw_fif
 from scripts.validation.run_public_cross_source_training_smoke import (
     PUBLIC_EPOCH_ONLY_FIXTURES,
     PUBLIC_TRAINING_FIXTURES,
@@ -22,7 +21,10 @@ from scripts.validation.run_public_cross_source_training_smoke import (
     build_snapshot,
     render_markdown,
 )
-from scripts.validation.training_evidence_fixture import verify_real_training_artifacts
+from scripts.validation.training_evidence_fixture import (
+    verify_real_training_artifacts,
+    write_training_ready_raw_fif,
+)
 from tests.integration.pipeline.test_trainer_model_integration import (
     _make_synthetic_dataset,
 )

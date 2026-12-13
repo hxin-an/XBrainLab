@@ -586,7 +586,7 @@ def _saliency_resource_failure(
     )
 
 
-def _summary_panel(qtbot, monkeypatch, *, coverage=None, settings=None, **views):
+def _summary_panel(qtbot, monkeypatch, *, coverage=None, params=None, **views):
     """Use the Study service and real Qt scheduling. Supply only detached command data."""
     from XBrainLab.backend.application.runtime import get_application_service
 
@@ -597,7 +597,14 @@ def _summary_panel(qtbot, monkeypatch, *, coverage=None, settings=None, **views)
         result = _application_query_with_saliency_state(
             PostTrainingSaliencyStatus.idle(), coverage
         )
-        publication = replace(publication, state=result.state)
+        visualization = replace(
+            result.state.visualization,
+            saliency_params=params or {},
+            saliency_configured=bool(params),
+        )
+        publication = replace(
+            publication, state=replace(result.state, visualization=visualization)
+        )
         monkeypatch.setattr(service, "get_view_publication", lambda: publication)
 
     commands = []
@@ -605,17 +612,13 @@ def _summary_panel(qtbot, monkeypatch, *, coverage=None, settings=None, **views)
     def execute(command, *, expected_publication_generation=None, **_kwargs):
         commands.append(command)
         assert expected_publication_generation == publication.generation
-        if isinstance(command, SaliencyCommand):
-            assert command == SaliencyCommand()
-            diagnostics = {"payload_type": "saliency_summary", **(settings or {})}
-        else:
-            assert isinstance(command, VisualizeCommand)
-            diagnostics = {
-                "payload_type": "visualization_summary",
-                "visualization_publication_generation": publication.generation,
-                "available": True,
-                **views,
-            }
+        assert isinstance(command, VisualizeCommand)
+        diagnostics = {
+            "payload_type": "visualization_summary",
+            "visualization_publication_generation": publication.generation,
+            "available": True,
+            **views,
+        }
         return CommandResult.success_result(
             command.name.value,
             "Summary ready.",
@@ -718,7 +721,7 @@ def test_visualization_panel_clears_result_identity_after_publication_rejection(
             _motor_imagery_run(),
         ),
     )
-    panel._refresh_explanation_context()
+    panel._refresh_explanation_context(panel._selected_run_coverage())
     publication = panel._application_view_publication
     assert publication is not None
     assert "motor-imagery" in panel.tabs.toolTip()
@@ -894,24 +897,19 @@ def test_visualization_panel_defers_service_queries_until_opened(
     qtbot,
     monkeypatch,
 ):
-    panel, calls = _summary_panel(
-        qtbot, monkeypatch, settings={"saliency_available": False}, available=False
-    )
+    panel, calls = _summary_panel(qtbot, monkeypatch, available=False)
     assert calls == []
 
     panel.update_panel()
     panel.update_panel()
-    qtbot.waitUntil(lambda: len(calls) == 2)
     qtbot.waitUntil(lambda: panel.last_application_query is not None)
 
-    assert calls == [SaliencyCommand(), VisualizeCommand(view="summary")]
-
+    assert calls == [VisualizeCommand(view="summary")]
+    first = panel.last_application_query
     panel.mark_refresh_dirty()
     panel.update_panel()
-    qtbot.waitUntil(lambda: len(calls) == 4)
-
-    qtbot.waitUntil(lambda: panel.last_application_query is not None)
-    assert calls == [SaliencyCommand(), VisualizeCommand(view="summary")] * 2
+    qtbot.waitUntil(lambda: panel.last_application_query is not first)
+    assert calls == [VisualizeCommand(view="summary")] * 2
     assert all(
         set(vars(command)) == {"view"}
         for command in calls
@@ -1139,9 +1137,11 @@ def test_visualization_panel_prefers_published_run_coverage(qtbot):
             PostTrainingSaliencyStatus.idle(), published_coverage
         ),
     )
-    coverage = panel._published_coverage_for_selection()
-
-    assert coverage == {"Gradient": published_coverage}
+    panel.on_update()
+    assert panel._current_saliency_coverage == {"Gradient": published_coverage}
+    _current_mock_widget(panel).set_saliency_coverage.assert_called_with(
+        published_coverage
+    )
 
 
 @pytest.mark.parametrize(
@@ -1156,7 +1156,9 @@ def test_visualization_panel_reports_active_background_saliency_without_recomput
         qtbot, _post_training_saliency_status(phase)
     )
 
-    with patch.object(panel, "_start_saliency_compute") as start_compute:
+    with patch.object(
+        panel_module, "execute_application_command_async"
+    ) as start_compute:
         panel.on_update()
 
     start_compute.assert_not_called()
@@ -1296,7 +1298,9 @@ def test_visualization_panel_hides_compute_saliency_while_training(qtbot):
         qtbot, PostTrainingSaliencyStatus.idle(), training_is_running=True
     )
 
-    with patch.object(panel, "_start_saliency_compute") as start_compute:
+    with patch.object(
+        panel_module, "execute_application_command_async"
+    ) as start_compute:
         panel.on_update()
         panel._compute_saliency_from_action_bar()
 
@@ -1317,7 +1321,9 @@ def test_visualization_panel_reports_terminal_background_saliency_action(
         qtbot, _post_training_saliency_status(phase)
     )
 
-    with patch.object(panel, "_start_saliency_compute") as start_compute:
+    with patch.object(
+        panel_module, "execute_application_command_async"
+    ) as start_compute:
         panel.on_update()
 
     start_compute.assert_not_called()
@@ -1402,9 +1408,9 @@ def test_visualization_panel_partial_multiclass_method_requires_recompute(qtbot)
 def test_visualization_panel_missing_publication_does_not_rebuild_eval_policy(qtbot):
     panel = _make_panel(qtbot)
 
-    coverage = panel._published_coverage_for_selection()
-
-    assert coverage is None
+    assert panel._selected_run_coverage() is None
+    assert panel.saliency_settings_generation() is None
+    assert panel._current_saliency_coverage == {}
 
 
 def test_visualization_panel_empty_publication_clears_run_selection(
@@ -1461,18 +1467,18 @@ def _configured_methods(samples):
 
 
 def _open_compute_panel(
-    qtbot, monkeypatch, *, published_method, expected_method, **settings
+    qtbot, monkeypatch, *, published_method, expected_method, params=None
 ):
     panel, commands = _summary_panel(
         qtbot,
         monkeypatch,
         coverage=SaliencyMethodCoverageSnapshot(method=published_method),
-        settings={"saliency_available": False, "configure_available": True, **settings},
+        params=params,
     )
     view = _current_mock_widget(panel)
     panel.update_panel()
     qtbot.waitUntil(lambda: panel.last_application_query is not None)
-    assert commands == [SaliencyCommand(), VisualizeCommand(view="summary")]
+    assert commands == [VisualizeCommand(view="summary")]
     view.update_plot.assert_not_called()
     view.show_message.assert_called_with(
         f"{expected_method} saliency has not been computed for this run. "
@@ -1492,14 +1498,13 @@ def test_visualization_panel_configured_saliency_requires_explicit_action(
         published_method="SmoothGrad",
         expected_method="SmoothGrad",
         params=params,
-        saliency_configured=True,
     )
     with patch.object(
         panel_module, "execute_application_command_async", return_value=True
     ) as submit:
         panel.tabs.setCurrentIndex(1)
         submit.assert_not_called()
-        assert len(commands) == 2
+        assert len(commands) == 1
         panel.compute_saliency_btn.click()
     submit.assert_called_once()
     assert submit.call_args.args[1] == SaliencyCommand(
@@ -1645,18 +1650,6 @@ def test_visualization_panel_converts_stored_saliency_params_before_compute(
     qtbot,
     monkeypatch,
 ):
-    panel = _make_panel(qtbot)
-    publish_panel_state(
-        panel,
-        _result_with_run_coverages(
-            SaliencyRunCoverageSnapshot(
-                plan_index=0,
-                run_index=0,
-                model_name="EEGNet",
-                methods=[SaliencyMethodCoverageSnapshot(method="SmoothGrad")],
-            ),
-        ),
-    )
     configured_params = {
         "_profile": "advanced",
         "_methods": ["SmoothGrad"],
@@ -1676,28 +1669,19 @@ def test_visualization_panel_converts_stored_saliency_params_before_compute(
             "stdevs": 1.0,
         },
     }
-    panel.last_saliency_query = CommandResult.success_result(
-        command_name="saliency",
-        message="Saliency summary ready.",
-        state={},
-        changed_state=ChangedState(),
-        diagnostics={
-            "payload_type": "saliency_summary",
-            "params": configured_params,
-        },
+    panel, _ = _open_compute_panel(
+        qtbot,
+        monkeypatch,
+        published_method="SmoothGrad",
+        expected_method="SmoothGrad",
+        params=configured_params,
     )
-    panel.method_combo.setCurrentText("SmoothGrad")
-    starts = []
-    monkeypatch.setattr(
-        panel,
-        "_start_saliency_compute",
-        lambda **kwargs: starts.append(kwargs) or True,
-    )
-
-    panel._compute_saliency_from_action_bar()
-
-    assert len(starts) == 1
-    assert starts[0]["params"] == {
+    with patch.object(
+        panel_module, "execute_application_command_async", return_value=True
+    ) as submit:
+        panel.compute_saliency_btn.click()
+    submit.assert_called_once()
+    assert submit.call_args.args[1].params == {
         "profile": "advanced",
         "methods": ["SmoothGrad"],
         "SmoothGrad": {
@@ -1845,18 +1829,21 @@ def test_staged_saliency_settings_follow_the_reviewed_generation(
     elif change == "same_publication":
         panel.mark_refresh_dirty()
         assert panel._accept_application_publication(publication)
-    starts = []
-    monkeypatch.setattr(
-        panel, "_start_saliency_compute", lambda **kwargs: starts.append(kwargs) or True
-    )
-    panel._compute_saliency_from_action_bar()
+    with patch.object(
+        panel_module, "execute_application_command_async", return_value=True
+    ) as submit:
+        panel.compute_saliency()
     if change == "new_publication":
-        assert starts == []
+        submit.assert_not_called()
         assert panel.saliency_action_title.text() == "Review Saliency Settings Again"
         assert "results changed" in panel.saliency_action_detail.text().lower()
     else:
-        assert len(starts) == 1
-        assert starts[0]["expected_publication_generation"] == publication.generation
+        submit.assert_called_once()
+        assert (
+            submit.call_args.kwargs["expected_publication_generation"]
+            == publication.generation
+        )
+        assert submit.call_args.args[1].params == params
 
 
 def test_stale_saliency_compute_requests_settings_review(qtbot):
@@ -1901,15 +1888,10 @@ def test_retired_saliency_reply_cannot_fail_the_next_compute(qtbot, monkeypatch,
         return True
 
     monkeypatch.setattr(panel_module, "execute_application_command_async", dispatch)
-    for index in range(2):
-        panel._saliency_compute_in_progress = True
-        assert panel._dispatch_saliency_compute_command(
-            params={"methods": ["Gradient"]},
-            method_name="Gradient",
-            current_widget=panel.tabs.currentWidget(),
-            attempt_key=(index,),
-            expected_publication_generation=None,
-        )
+    _publish_run_for_settings(panel)
+    assert panel.compute_saliency().status is InteractionStatus.ACCEPTED
+    callbacks[0]["on_error"]((RuntimeError, "first failed", ""))
+    assert panel.compute_saliency().status is InteractionStatus.ACCEPTED
     if reply == "error":
         callbacks[0]["on_error"]((RuntimeError, "late old failure", ""))
     else:
@@ -1930,7 +1912,8 @@ def test_retired_saliency_reply_cannot_fail_the_next_compute(qtbot, monkeypatch,
     assert panel.compute_saliency_btn.property("operationPhase") == "pending"
 
 
-def test_scheduled_saliency_result_keeps_visible_compute_state_busy(qtbot):
+@pytest.mark.parametrize("generation", [4, 6, 3, True, None])
+def test_scheduled_saliency_requires_a_current_integer_generation(qtbot, generation):
     panel = _make_panel(qtbot)
     panel._saliency_compute_in_progress = True
     panel._active_saliency_operation_id = "saliency-operation-1"
@@ -1942,18 +1925,24 @@ def test_scheduled_saliency_result_keeps_visible_compute_state_busy(qtbot):
         diagnostics={
             "action": "schedule",
             "post_training_saliency_schedule": {
-                "status": {"generation": 4},
+                "status": {"generation": generation},
             },
         },
     )
-    panel._active_saliency_minimum_generation = 4
+    panel._active_saliency_generation = 4
 
     outcome = panel._on_lazy_saliency_configured(result)
 
+    if generation not in (4, 6):
+        assert outcome.status is InteractionStatus.FAILED
+        assert panel._active_saliency_operation_id is None
+        assert panel._active_saliency_generation is None
+        assert panel.compute_saliency_btn.isEnabled()
+        return
     assert outcome.status is InteractionStatus.ACCEPTED
     assert panel._saliency_compute_in_progress is True
     assert panel._active_saliency_operation_id == "saliency-operation-1"
-    assert panel._active_saliency_generation == 4
+    assert panel._active_saliency_generation == generation
     assert panel.compute_saliency_btn.text() == "Computing..."
 
 
@@ -1961,7 +1950,7 @@ def test_scheduled_saliency_handoff_waits_for_matching_terminal_publication(qtbo
     panel = _make_panel(qtbot)
     panel._saliency_compute_in_progress = True
     panel._active_saliency_operation_id = "saliency-operation-1"
-    panel._active_saliency_minimum_generation = 3
+    panel._active_saliency_generation = 3
     terminal = []
     session = InteractionCompletionSession(
         request_id="assistant-compute-1",
@@ -2150,24 +2139,23 @@ def test_terminal_saliency_success_settles_staged_settings_before_retraining(
         ),
     )
     assert panel._accept_application_publication(retrained_publication)
-    starts = []
-    monkeypatch.setattr(
-        panel,
-        "_start_saliency_compute",
-        lambda **kwargs: starts.append(kwargs) or True,
-    )
-
-    outcome = panel._compute_saliency_from_action_bar()
-
+    with patch.object(
+        panel_module, "execute_application_command_async", return_value=True
+    ) as submit:
+        outcome = panel.compute_saliency()
     assert outcome.status is InteractionStatus.ACCEPTED
-    assert len(starts) == 1
+    submit.assert_called_once()
+    assert (
+        submit.call_args.kwargs["expected_publication_generation"]
+        == retrained_publication.generation
+    )
     assert panel.saliency_action_title.text() != "Review Saliency Settings Again"
 
 
 def test_old_terminal_does_not_release_new_saliency_operation(qtbot):
     panel = _make_panel(qtbot)
     panel._saliency_compute_in_progress = True
-    panel._active_saliency_minimum_generation = 4
+    panel._active_saliency_generation = 4
     panel._bind_saliency_operation("saliency-operation-new")
     assert panel.compute_saliency_btn.property("operationId") == (
         "saliency-operation-new"
@@ -2219,7 +2207,7 @@ def test_terminal_saliency_publication_wins_over_late_schedule_receipt(qtbot):
     panel = _make_panel(qtbot)
     panel._saliency_compute_in_progress = True
     panel._active_saliency_operation_id = "saliency-operation-1"
-    panel._active_saliency_minimum_generation = 3
+    panel._active_saliency_generation = 3
     publication = _saliency_publication(PostTrainingSaliencyPhase.SUCCEEDED)
     scheduled = CommandResult.success_result(
         command_name="saliency",
@@ -2238,22 +2226,14 @@ def test_terminal_saliency_publication_wins_over_late_schedule_receipt(qtbot):
     assert panel.compute_saliency_btn.text() == "Computing..."
 
 
-@pytest.mark.parametrize(
-    "summary_fields",
-    [{"params": {}, "finished_run_count": 1}, {}],
-    ids=["empty-settings", "missing-settings"],
-)
 def test_visualization_panel_unconfigured_saliency_requires_explicit_action(
-    qtbot,
-    monkeypatch,
-    summary_fields,
+    qtbot, monkeypatch
 ):
     panel, _ = _open_compute_panel(
         qtbot,
         monkeypatch,
         published_method="Gradient",
         expected_method="Gradient",
-        **summary_fields,
     )
     current_widget = _current_mock_widget(panel)
     assert panel.saliency_action_title.text() == "Saliency not computed yet"
@@ -2440,6 +2420,24 @@ def test_saliency_resource_preflight_rejects_mismatched_host_challenge(
     question.assert_not_called()
 
 
+def test_saliency_confirmation_replays_the_reviewed_settings_after_dispatch_mutation(
+    qtbot, monkeypatch
+):
+    panel, submit, _ = _request_saliency(qtbot, monkeypatch, approve=True)
+    first = submit.call_args
+    first.args[1].params["methods"].append("SmoothGrad")
+    receipt = "confirmed"
+    outcome = first.kwargs["on_result"](
+        _saliency_resource_failure("warning", receipt_id=receipt)
+    )
+    assert outcome.status is InteractionStatus.ACCEPTED
+    assert submit.call_count == 2
+    confirmed = submit.call_args.args[1]
+    assert confirmed.params == panel.pending_saliency_params
+    assert confirmed.params["methods"] == ["Gradient"]
+    assert confirmed.resource_preflight_token == receipt
+
+
 def test_saliency_resource_preflight_rejected_receipt_never_retries_twice(
     qtbot, monkeypatch
 ):
@@ -2486,24 +2484,16 @@ def test_visualization_panel_saliency_failure_restores_retryable_action(
     main_window = RealMainWindow()
     panel = _make_panel(qtbot, parent=main_window)
     current_widget = _current_mock_widget(panel)
-    attempt_key = ("manual", "Fold 1", "Run 1", "Gradient", ())
-
-    def start():
-        return panel._start_saliency_compute(
-            params={"methods": ["Gradient"]},
-            method_name="Gradient",
-            current_widget=current_widget,
-            attempt_key=attempt_key,
-        )
-
+    _publish_run_for_settings(panel)
+    outcome = panel.compute_saliency()
     if failure == "malformed_terminal":
-        assert start() is True
+        assert outcome.status is InteractionStatus.ACCEPTED
         assert callbacks[0](object()).status is InteractionStatus.FAILED
         message = "Saliency compute returned an invalid result. Try again."
     else:
-        assert start() is False
+        assert outcome.status is InteractionStatus.FAILED
         message = "Saliency compute could not start. Try again."
-    assert attempt_key not in panel._saliency_compute_attempted
+    assert not panel._saliency_compute_attempted
     assert panel._saliency_compute_in_progress is False
     current_widget.show_error.assert_called_once_with(message)
     assert panel.saliency_action_title.text() == "Saliency compute failed"
@@ -2513,9 +2503,9 @@ def test_visualization_panel_saliency_failure_restores_retryable_action(
     status_bar = main_window.statusBar()
     assert status_bar is not None
     assert status_bar.currentMessage() == message
-    assert start() is True
+    assert panel.compute_saliency().status is InteractionStatus.ACCEPTED
     assert len(callbacks) == 2
-    assert attempt_key in panel._saliency_compute_attempted
+    assert panel._saliency_compute_attempted
     assert panel._saliency_compute_in_progress is True
     assert panel.compute_saliency_btn.text() == "Computing..."
 
@@ -2530,7 +2520,6 @@ def test_visualization_panel_missing_saliency_worker_shows_actionable_message(
         published_method="Gradient",
         expected_method="SmoothGrad",
         params=_configured_methods(1),
-        saliency_configured=True,
     )
     with patch.object(
         panel_module, "execute_application_command_async", return_value=False
@@ -2624,7 +2613,6 @@ def test_visualization_panel_shows_setup_message_without_training_results(
     panel, _ = _summary_panel(
         qtbot,
         monkeypatch,
-        settings={"saliency_available": False, "configure_available": True},
         available_views=["montage setup"],
         plot_views_available=False,
     )
@@ -2711,9 +2699,6 @@ def test_visualization_summary_failure_clears_prior_run(qtbot, monkeypatch, fail
     panel.mark_refresh_dirty()
     if failure == "unavailable":
         monkeypatch.setattr(
-            panel_module, "execute_application_command", lambda *_args, **_kwargs: None
-        )
-        monkeypatch.setattr(
             panel_module,
             "execute_application_command_async",
             lambda *_args, **_kwargs: False,
@@ -2775,7 +2760,7 @@ def test_visualization_panel_unpublished_state_uses_detached_summary_query(
             == panel._application_view_publication.generation
         )
     )
-    assert commands == [VisualizeCommand(view="summary"), SaliencyCommand()]
+    assert commands == [VisualizeCommand(view="summary")]
     assert set(vars(commands[0])) == {"view"}
     assert panel.run_combo.findText("Average") == -1
 
@@ -2784,11 +2769,6 @@ def test_visualization_panel_refuses_real_study_query_none_domain_fallback(
     qtbot,
     monkeypatch,
 ):
-    monkeypatch.setattr(
-        panel_module,
-        "execute_application_command",
-        lambda *_args, **_kwargs: None,
-    )
     monkeypatch.setattr(
         panel_module,
         "execute_application_command_async",

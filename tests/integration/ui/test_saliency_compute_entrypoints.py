@@ -13,9 +13,9 @@ import pytest
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import QApplication, QDialogButtonBox
 
-from scripts.validation.chatpanel_training_fixture import write_training_ready_raw_fif
 from scripts.validation.training_evidence_fixture import (
     prepare_training_dataset_ready_state,
+    write_training_ready_raw_fif,
 )
 from tests.integration.ui.saliency_output import has_finite_saliency
 from XBrainLab.backend.application import (

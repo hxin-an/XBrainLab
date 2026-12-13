@@ -185,7 +185,8 @@ def _make_panel(qtbot, *, parent=None):
         publication_port=runtime,
         action_port=runtime,
     )
-    qtbot.addWidget(panel)
+    if qtbot is not None:
+        qtbot.addWidget(panel)
     return panel
 
 
@@ -611,6 +612,32 @@ def test_panel_cleanup_fences_late_saliency_worker_callbacks(active_render):
     panel.tab_map.show_error.assert_not_called()
     for view in views:
         cast(Any, view).begin_render_shutdown.assert_called_once_with()
+
+
+def test_deferred_delete_fences_the_active_render_without_a_close_event(qapp):
+    from PyQt6 import sip
+    from PyQt6.QtCore import QEvent
+
+    with isolated_render_views():
+        panel = _make_panel(None)
+    runtime = panel._query_port
+    _publish_eegnet_run(panel)
+    with patch("XBrainLab.ui.panels.visualization.panel.PythonThreadWorker.start"):
+        panel.on_update()
+    job = panel._saliency_render_job
+    assert job is not None
+    signals = job.worker.signals
+    panel.deleteLater()
+    QApplication.sendPostedEvents(panel, QEvent.Type.DeferredDelete)
+    assert sip.isdeleted(panel)
+    assert runtime.get_owned_operation(job.operation_id).cancel_requested
+
+    signals.error.emit((RuntimeError, "failure after deferred deletion", ""))
+    signals.finished.emit()
+    assert panel._saliency_render_job is None
+    assert (
+        runtime.get_owned_operation(job.operation_id).phase is OwnedWorkPhase.CANCELLED
+    )
 
 
 def test_identical_fold_labels_preserve_exact_cohort_and_reset_subject(
@@ -1168,9 +1195,6 @@ class TestRefreshCombos:
         publication, identity = _select_cross_fold(panel)
         assert panel.run_combo.currentText() == "Run 1"
         assert [member.plan.plan_index for member in identity.members] == [0, 1]
-        coverage = panel._published_coverage_for_selection()
-        assert coverage is not None
-        assert coverage["Gradient"].complete is True
 
         panel.normalize_check.blockSignals(True)
         panel.normalize_check.setChecked(True)
@@ -1215,6 +1239,7 @@ class TestRefreshCombos:
         rendered = current_widget.update_plot.call_args.args[0]
         assert rendered.request.normalize is True
         assert rendered.data.normalized is True
+        assert panel._current_saliency_coverage["Gradient"].complete is True
         assert rendered.data.fold_count == 2
 
     def test_evaluation_admitted_fold_set_is_selectable_before_saliency_exists(
@@ -1243,7 +1268,8 @@ class TestRefreshCombos:
         assert panel.plan_combo.currentIndex() == fold_set_index
         assert panel.run_combo.currentText() == "Run 1"
         assert isinstance(panel.run_combo.currentData(), SaliencyCrossFoldIdentity)
-        assert panel._published_coverage_for_selection() == {}
+        panel.on_update()
+        assert panel._current_saliency_coverage == {}
 
     @pytest.mark.parametrize("summary_available", [True, False])
     def test_replacement_study_with_reused_indexes_selects_its_newest_fold_set(

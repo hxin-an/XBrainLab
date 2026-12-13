@@ -19,6 +19,7 @@ from PyQt6.QtCore import QCoreApplication, QEvent, Qt, QTimer
 from PyQt6.QtWidgets import QApplication, QDialogButtonBox, QWidget
 from pytestqt.exceptions import TimeoutError as QtWaitTimeoutError
 
+from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
 from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
     ChangedState,
@@ -75,33 +76,12 @@ from XBrainLab.ui.main_window import MainWindow
 
 
 def _write_synthetic_raw_fif(tmp_path: Path) -> Path:
-    """Write the canonical deterministic four-channel, twelve-event fixture."""
-    sfreq = 128
-    n_channels = 4
-    duration = 26
-    ch_names = [f"EEG{i}" for i in range(n_channels)]
-    info = mne.create_info(ch_names=ch_names, sfreq=sfreq, ch_types="eeg")
-    data = np.random.default_rng(42).normal(
-        size=(n_channels, sfreq * duration),
+    return write_training_ready_raw_fif(
+        tmp_path / "synthetic_raw.fif",
+        seed=42,
+        duration=26,
+        channels=("EEG0", "EEG1", "EEG2", "EEG3"),
     )
-    raw = mne.io.RawArray(data, info)
-    events = np.array(
-        [
-            [second * sfreq, 0, 1 if index % 2 == 0 else 2]
-            for index, second in enumerate(range(1, 25, 2))
-        ],
-    )
-    raw.set_annotations(
-        mne.annotations_from_events(
-            events,
-            sfreq=sfreq,
-            event_desc={1: "left", 2: "right"},
-        )
-    )
-
-    path = tmp_path / "synthetic_raw.fif"
-    raw.save(path, overwrite=True)
-    return path
 
 
 def _prepare_training_runtime(tmp_path: Path):
@@ -763,7 +743,7 @@ def _open_runtime_panels(
     qtbot.waitUntil(
         lambda: (
             window.visualization_panel.last_application_query is not None
-            and window.visualization_panel.last_saliency_query is not None
+            and window.visualization_panel._application_view_publication is not None
         ),
         timeout=5_000,
     )
@@ -787,9 +767,6 @@ def test_gui_import_to_subject_training_and_reopened_results(
 
     from PyQt6.QtWidgets import QFileDialog, QMessageBox
 
-    from scripts.validation.chatpanel_training_fixture import (
-        write_training_ready_raw_fif,
-    )
     from tests.integration.ui.data_import_wizard_harness import (
         SuggestedLabelWizardDriver,
         replace_line_edit_text,
@@ -1264,7 +1241,7 @@ def _terminal_ui_has_refreshed(
     *,
     initial_evaluation_query: object,
     initial_visualization_query: object,
-    initial_saliency_query: object,
+    initial_visualization_revision: int,
 ) -> bool:
     training = window.training_panel
     evaluation = window.evaluation_panel
@@ -1274,7 +1251,9 @@ def _terminal_ui_has_refreshed(
         and training.history_table.item(0, 3) is not None
         and evaluation._application_generation != initial_evaluation_query
         and visualization.last_application_query is not initial_visualization_query
-        and visualization.last_saliency_query is not initial_saliency_query
+        and visualization._application_view_publication is not None
+        and visualization._application_view_publication.revision
+        > initial_visualization_revision
         and application_command_registry().active_count(training.sidebar) == 0
     )
 
@@ -1957,7 +1936,6 @@ def test_training_refreshes_metrics_before_explicit_saliency_click(
     visualization = window.visualization_panel
     initial_evaluation_query = evaluation._application_generation
     initial_visualization_query = visualization.last_application_query
-    initial_saliency_query = visualization.last_saliency_query
     initial_publication = visualization._application_view_publication
     assert initial_publication is not None
     saliency_started, release_saliency = _pause_saliency_computation(monkeypatch)
@@ -2044,7 +2022,7 @@ def test_training_refreshes_metrics_before_explicit_saliency_click(
             window,
             initial_evaluation_query=initial_evaluation_query,
             initial_visualization_query=initial_visualization_query,
-            initial_saliency_query=initial_saliency_query,
+            initial_visualization_revision=initial_publication.revision,
         )
         status_item = training.history_table.item(0, 3)
         assert status_item is not None
@@ -2315,7 +2293,8 @@ def test_start_training_click_publishes_oom_failure_to_all_runtime_panels(
     visualization = window.visualization_panel
     initial_evaluation_query = evaluation._application_generation
     initial_visualization_query = visualization.last_application_query
-    initial_saliency_query = visualization.last_saliency_query
+    initial_publication = visualization._application_view_publication
+    assert initial_publication is not None
 
     def raise_oom(_holder, _record) -> None:
         raise torch.cuda.OutOfMemoryError(
@@ -2331,7 +2310,7 @@ def test_start_training_click_publishes_oom_failure_to_all_runtime_panels(
             window,
             initial_evaluation_query=initial_evaluation_query,
             initial_visualization_query=initial_visualization_query,
-            initial_saliency_query=initial_saliency_query,
+            initial_visualization_revision=initial_publication.revision,
         )
         status_item = training.history_table.item(0, 3)
         assert status_item is not None
@@ -2365,10 +2344,9 @@ def test_start_training_click_publishes_oom_failure_to_all_runtime_panels(
     assert "batch size" in visible_log.lower()
     assert "input length" in visible_log.lower()
 
-    saliency_query = visualization.last_saliency_query
-    assert saliency_query.diagnostics["finished_run_count"] == 0
     publication = visualization._application_view_publication
     assert publication is not None
+    assert publication.state.evaluation.finished_runs == 0
     assert publication.state.visualization.post_training_saliency.phase is (
         PostTrainingSaliencyPhase.IDLE
     )

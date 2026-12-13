@@ -19,7 +19,7 @@ def first_dataset() -> dict[str, Any]:
 
 
 def synthetic_training_dataset(root: Path, dataset_id: str) -> dict[str, Any]:
-    from scripts.validation.chatpanel_training_fixture import (
+    from scripts.validation.training_evidence_fixture import (
         write_training_ready_raw_fif,
     )
 

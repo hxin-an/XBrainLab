@@ -11,10 +11,10 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Event
 
-import mne
 import numpy as np
 import pytest
 
+from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -45,28 +45,7 @@ from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 def _write_command_spine_fif(target: Path) -> None:
-    sfreq = 128.0
-    channel_names = ["C3", "C4", "Cz", "Pz"]
-    info = mne.create_info(channel_names, sfreq=sfreq, ch_types="eeg")
-    samples = int(sfreq * 26)
-    rng = np.random.default_rng(20260730)
-    data = rng.standard_normal((len(channel_names), samples))
-    raw = mne.io.RawArray(data, info, verbose=False)
-    events = np.asarray(
-        [
-            [second * int(sfreq), 0, 1 if index % 2 == 0 else 2]
-            for index, second in enumerate(range(1, 25, 2))
-        ],
-        dtype=int,
-    )
-    raw.set_annotations(
-        mne.annotations_from_events(
-            events,
-            sfreq=sfreq,
-            event_desc={1: "left", 2: "right"},
-        )
-    )
-    raw.save(target, overwrite=True, verbose=False)
+    write_training_ready_raw_fif(target, seed=20260730, duration=26)
 
 
 def test_application_service_fif_reaches_persisted_visualization_readiness(

@@ -1,8 +1,8 @@
 """Local launch and real training command inputs for Assistant workflow tests."""
 
-from scripts.validation.chatpanel_training_fixture import write_training_ready_raw_fif
 from scripts.validation.training_evidence_fixture import (
     prepare_training_dataset_ready_state,
+    write_training_ready_raw_fif,
 )
 from XBrainLab.backend.application import (
     ApplyMontageCommand,

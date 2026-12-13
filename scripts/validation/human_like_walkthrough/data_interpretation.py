@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-import mne
-import numpy as np
 from PyQt6.QtCore import QPoint
 from PyQt6.QtWidgets import (
     QApplication,
@@ -20,6 +19,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
 from XBrainLab.ui.dialogs.dataset import DataInterpretationPreviewDialog
 
 
@@ -52,30 +52,50 @@ def write_synthetic_raw_fif(source_dir: Path, event_rows: tuple[str, ...]) -> Pa
 
 
 def _write_raw_file(path: Path, *, seed: int) -> None:
-    """Write one deterministic synthetic EEG file."""
-    sfreq = 128
-    ch_names = ["C3", "C4", "Cz", "Pz"]
-    info = mne.create_info(ch_names=ch_names, sfreq=sfreq, ch_types="eeg")
-    data = np.random.default_rng(seed).normal(size=(len(ch_names), sfreq * 6))
-    raw = mne.io.RawArray(data, info)
-    events = np.array(
-        [
-            [128, 0, 1],
-            [256, 0, 2],
-            [384, 0, 1],
-            [512, 0, 2],
-            [640, 0, 1],
-            [704, 0, 2],
-        ],
+    write_training_ready_raw_fif(
+        path, seed=seed, duration=6, onsets=(1, 2, 3, 4, 5, 5.5)
     )
-    raw.set_annotations(
-        mne.annotations_from_events(
-            events,
-            sfreq=sfreq,
-            event_desc={1: "left", 2: "right"},
-        )
-    )
-    raw.save(path, overwrite=True)
+
+
+def _view_geometry(
+    view: QTableWidget | QTreeWidget, header: QHeaderView | None
+) -> dict[str, Any]:
+    """Measure a table or tree while its owning wizard page is visible."""
+    viewport = view.viewport()
+    horizontal = view.horizontalScrollBar()
+    vertical = view.verticalScrollBar()
+    columns = range(view.columnCount())
+    partial = []
+    if viewport is not None:
+        edge = viewport.rect().bottom()
+        partial = [i for i, top, bottom in _row_bounds(view) if top < edge < bottom]
+    return {
+        "resize_modes": [header.sectionResizeMode(i).name for i in columns]
+        if header is not None
+        else [],
+        "stretch_last_section": header is not None and header.stretchLastSection(),
+        "header_length": header.length() if header is not None else 0,
+        "viewport_width": viewport.width() if viewport is not None else 0,
+        "column_widths": [view.columnWidth(i) for i in columns],
+        "horizontal_scrollbar_max": horizontal.maximum()
+        if horizontal is not None
+        else 0,
+        "vertical_scrollbar_max": vertical.maximum() if vertical is not None else 0,
+        "partial_visible_rows": partial,
+        "text_elide_mode": view.textElideMode().name,
+    }
+
+
+def _row_bounds(view: QTableWidget | QTreeWidget) -> Iterator[tuple[int, int, int]]:
+    if isinstance(view, QTableWidget):
+        for row in range(view.rowCount()):
+            top = view.rowViewportPosition(row)
+            yield row, top, top + view.rowHeight(row)
+    else:
+        for row in range(view.topLevelItemCount()):
+            item = view.topLevelItem(row)
+            if item is not None and (rect := view.visualItemRect(item)).isValid():
+                yield row, rect.top(), rect.bottom()
 
 
 def table_state(
@@ -85,67 +105,32 @@ def table_state(
     right_boundary: QWidget | None = None,
 ) -> dict[str, Any]:
     """Return visible table text and resize policy for replay evidence."""
-    header = table.horizontalHeader()
-    headers: list[str] = []
-    for column in range(table.columnCount()):
-        header_item = table.horizontalHeaderItem(column)
-        headers.append(header_item.text() if header_item is not None else "")
-    rows: list[list[str]] = []
-    for row in range(table.rowCount()):
-        row_values: list[str] = []
-        for column in range(table.columnCount()):
-            item = table.item(row, column)
-            row_values.append(item.text() if item is not None else "")
-        rows.append(row_values)
-    resize_modes = (
-        [
-            _resize_mode_name(header.sectionResizeMode(column))
-            for column in range(table.columnCount())
-        ]
-        if header is not None
-        else []
-    )
-    header_length = header.length() if header is not None else 0
-    stretch_last_section = (
-        bool(header.stretchLastSection()) if header is not None else False
-    )
-    viewport = table.viewport()
-    horizontal_scrollbar = table.horizontalScrollBar()
-    vertical_scrollbar = table.verticalScrollBar()
+    columns = range(table.columnCount())
     state: dict[str, Any] = {
-        "headers": headers,
-        "rows": rows,
-        "resize_modes": resize_modes,
-        "stretch_last_section": stretch_last_section,
-        "header_length": header_length,
-        "viewport_width": viewport.width() if viewport is not None else 0,
+        "headers": [
+            item.text() if (item := table.horizontalHeaderItem(i)) is not None else ""
+            for i in columns
+        ],
+        "rows": [
+            [
+                item.text() if (item := table.item(row, i)) is not None else ""
+                for i in columns
+            ]
+            for row in range(table.rowCount())
+        ],
+        **_view_geometry(table, table.horizontalHeader()),
         "widget_width": table.width(),
         "widget_x": table.x(),
-        "column_widths": [
-            table.columnWidth(column) for column in range(table.columnCount())
-        ],
-        "horizontal_scrollbar_max": (
-            horizontal_scrollbar.maximum() if horizontal_scrollbar is not None else 0
-        ),
-        "vertical_scrollbar_max": (
-            vertical_scrollbar.maximum() if vertical_scrollbar is not None else 0
-        ),
-        "partial_visible_rows": partial_visible_table_rows(table),
-        "text_elide_mode": table.textElideMode().name,
     }
     if panel is not None:
         state["panel_width"] = panel.width()
         table_right = table.mapTo(panel, QPoint(table.width(), 0)).x()
         state["table_right_x"] = table_right
         if right_boundary is not None:
-            boundary_left = right_boundary.mapTo(panel, QPoint(0, 0)).x()
+            boundary_left = right_boundary.mapTo(panel, QPoint()).x()
             state["right_boundary_x"] = boundary_left
             state["right_gap_to_boundary"] = boundary_left - table_right
     return state
-
-
-def _resize_mode_name(mode: QHeaderView.ResizeMode) -> str:
-    return mode.name
 
 
 def tree_rows(tree: QTreeWidget) -> list[list[str]]:
@@ -173,14 +158,15 @@ def review_summary_rows(dialog: DataInterpretationPreviewDialog) -> list[list[st
     for row in range(layout.rowCount()):
         first = layout.itemAtPosition(row, 0)
         item = first.widget() if first is not None else None
-        if not isinstance(item, QLabel) or item.objectName() != "DataImportReviewItem":
+        if item is None or item.objectName() != "DataImportReviewItem":
             continue
         values = []
         for col in range(3):
             cell = layout.itemAtPosition(row, col)
             label = cell.widget() if cell is not None else None
             if (
-                not isinstance(label, QLabel)
+                label is None
+                or not isinstance(label, QLabel)
                 or not label.isVisibleTo(dialog)
                 or not label.text()
             ):
@@ -203,72 +189,36 @@ def review_summary_rows(dialog: DataInterpretationPreviewDialog) -> list[list[st
 
 def tree_state(tree: QTreeWidget) -> dict[str, Any]:
     """Return visible tree text and geometry evidence for replay artifacts."""
-    header = tree.header()
-    headers: list[str] = []
-    for column in range(tree.columnCount()):
-        header_item = tree.headerItem()
-        headers.append(header_item.text(column) if header_item is not None else "")
-    resize_modes = (
-        [
-            _resize_mode_name(header.sectionResizeMode(column))
-            for column in range(tree.columnCount())
-        ]
-        if header is not None
-        else []
-    )
-    viewport = tree.viewport()
-    horizontal_scrollbar = tree.horizontalScrollBar()
-    vertical_scrollbar = tree.verticalScrollBar()
+    item = tree.headerItem()
     return {
-        "headers": headers,
-        "rows": tree_rows(tree),
-        "resize_modes": resize_modes,
-        "stretch_last_section": (
-            bool(header.stretchLastSection()) if header is not None else False
-        ),
-        "header_length": header.length() if header is not None else 0,
-        "viewport_width": viewport.width() if viewport is not None else 0,
-        "column_widths": [
-            tree.columnWidth(column) for column in range(tree.columnCount())
+        "headers": [
+            item.text(i) if item is not None else "" for i in range(tree.columnCount())
         ],
-        "horizontal_scrollbar_max": (
-            horizontal_scrollbar.maximum() if horizontal_scrollbar is not None else 0
-        ),
-        "vertical_scrollbar_max": (
-            vertical_scrollbar.maximum() if vertical_scrollbar is not None else 0
-        ),
-        "partial_visible_rows": partial_visible_tree_rows(tree),
-        "text_elide_mode": tree.textElideMode().name,
+        "rows": tree_rows(tree),
+        **_view_geometry(tree, tree.header()),
         "alternating_row_colors": tree.alternatingRowColors(),
     }
 
 
 def pairing_rows(dialog: DataInterpretationPreviewDialog) -> list[list[str]]:
     """Return the EEG-to-label rows that are actually visible to the user."""
-    rows: list[list[str]] = []
-    selectors = getattr(dialog, "_eeg_label_widgets", {})
-    badges = getattr(dialog, "_eeg_label_status_widgets", {})
-    for eeg_file, selector in selectors.items():
-        if not isinstance(selector, QComboBox):
-            continue
-        badge = badges.get(eeg_file)
-        status = badge.text() if isinstance(badge, QLabel) else ""
-        rows.append([eeg_file, selector.currentText(), status])
-    return rows
+    return [
+        [key, selector.currentText(), dialog._eeg_label_status_widgets[key].text()]
+        for key, selector in dialog._eeg_label_widgets.items()
+    ]
 
 
 def pairing_rows_state(dialog: DataInterpretationPreviewDialog) -> dict[str, Any]:
     """Capture geometry and values from the visible file-pairing controls."""
     widget = dialog.label_pairing_rows_widget
-    selectors = getattr(dialog, "_eeg_label_widgets", {})
-    badges = getattr(dialog, "_eeg_label_status_widgets", {})
-    overflowing_controls: list[str] = []
-    for eeg_file, control in [*selectors.items(), *badges.items()]:
-        if not isinstance(control, QWidget):
-            continue
+    overflowing_controls: set[str] = set()
+    for eeg_file, control in [
+        *dialog._eeg_label_widgets.items(),
+        *dialog._eeg_label_status_widgets.items(),
+    ]:
         top_left = control.mapTo(widget, QPoint(0, 0))
         if top_left.x() < 0 or top_left.x() + control.width() > widget.width():
-            overflowing_controls.append(str(eeg_file))
+            overflowing_controls.add(eeg_file)
     width = max(widget.width(), 0)
     return {
         "headers": ["EEG file", "Label file", "Status"],
@@ -280,42 +230,10 @@ def pairing_rows_state(dialog: DataInterpretationPreviewDialog) -> dict[str, Any
         "horizontal_scrollbar_max": 0,
         "vertical_scrollbar_max": 0,
         "partial_visible_rows": [],
-        "overflowing_controls": sorted(set(overflowing_controls)),
+        "overflowing_controls": sorted(overflowing_controls),
         "text_elide_mode": "visible controls",
         "alternating_row_colors": False,
     }
-
-
-def partial_visible_tree_rows(tree: QTreeWidget) -> list[int]:
-    """Return row indexes that are visibly clipped at the viewport bottom."""
-    viewport = tree.viewport()
-    if viewport is None:
-        return []
-    viewport_bottom = viewport.rect().bottom()
-    partial: list[int] = []
-    for row in range(tree.topLevelItemCount()):
-        item = tree.topLevelItem(row)
-        if item is None:
-            continue
-        rect = tree.visualItemRect(item)
-        if rect.isValid() and rect.top() < viewport_bottom < rect.bottom():
-            partial.append(row)
-    return partial
-
-
-def partial_visible_table_rows(table: QTableWidget) -> list[int]:
-    """Return row indexes that are visibly clipped at the viewport bottom."""
-    viewport = table.viewport()
-    if viewport is None:
-        return []
-    viewport_bottom = viewport.rect().bottom()
-    partial: list[int] = []
-    for row in range(table.rowCount()):
-        top = table.rowViewportPosition(row)
-        bottom = top + table.rowHeight(row)
-        if top < viewport_bottom < bottom:
-            partial.append(row)
-    return partial
 
 
 def set_tree_cell(tree: QTreeWidget, item: Any, column: int, text: str) -> None:
@@ -327,9 +245,7 @@ def set_tree_cell(tree: QTreeWidget, item: Any, column: int, text: str) -> None:
         item.setText(column, text)
 
 
-def apply_review_choices(
-    dialog: DataInterpretationPreviewDialog,
-) -> dict[str, Any]:
+def apply_review_choices(dialog: DataInterpretationPreviewDialog) -> None:
     """Apply the review choices used by the Data Interpretation replay."""
     metadata_item = dialog.file_tree.topLevelItem(0)
     if metadata_item is not None:
@@ -337,40 +253,35 @@ def apply_review_choices(
         metadata_item.setText(2, "session-01")
         metadata_item.setText(3, "motor-imagery")
 
-    app = QApplication.instance()
-    if app is not None:
-        show_dialog_step(dialog, "Match Labels", app)
-    pairing_selector = getattr(dialog, "_eeg_label_widgets", {}).get(
-        "sub-01_task-mi_run-2_raw.fif"
-    )
-    if not isinstance(pairing_selector, QComboBox):
-        selectors = list(getattr(dialog, "_eeg_label_widgets", {}).values())
-        pairing_selector = selectors[-1] if selectors else None
-    if isinstance(pairing_selector, QComboBox):
-        label_path = next(
+    show_dialog_step(dialog, "Match Labels")
+    selectors = dialog._eeg_label_widgets
+    if selectors:
+        pairing_selector = selectors.get("sub-01_task-mi_run-2_raw.fif")
+        if pairing_selector is None:
+            if len(selectors) != 1:
+                raise RuntimeError("Missing second walkthrough recording.")
+            pairing_selector = next(iter(selectors.values()))
+        index = next(
             (
-                p
-                for p in dialog.scan_result.get("label_carriers", [])
-                if Path(p).name == "events.tsv"
+                i
+                for i in range(pairing_selector.count())
+                if Path(str(pairing_selector.itemData(i))).name == "events.tsv"
             ),
-            None,
+            -1,
         )
-        desired_index = pairing_selector.findData(label_path) if label_path else -1
-        if desired_index < 0:
-            desired_index = 1 if pairing_selector.count() > 1 else 0
-        pairing_selector.setCurrentIndex(desired_index)
+        if index < 0:
+            raise RuntimeError("Missing walkthrough label file events.tsv.")
+        pairing_selector.setCurrentIndex(index)
 
-    for selector_name, value in (
-        ("rule_label_field_combo", "trial_type"),
-        ("rule_use_as_combo", "class cue labels"),
+    for selector, value in (
+        (dialog.rule_label_field_combo, "trial_type"),
+        (dialog.rule_use_as_combo, "class cue labels"),
     ):
-        selector = getattr(dialog, selector_name, None)
-        if isinstance(selector, QComboBox):
-            index = selector.findData(value)
-            if index >= 0:
-                selector.setCurrentIndex(index)
+        index = selector.findData(value)
+        if index >= 0:
+            selector.setCurrentIndex(index)
 
-    value_editor = getattr(dialog, "event_value_editor", None)
+    value_editor = dialog.event_value_editor
     if value_editor is not None and value_editor.has_rows():
         class_names = {"left": "Left hand", "right": "Right hand"}
         unresolved = value_editor.unresolved_values()
@@ -401,16 +312,6 @@ def apply_review_choices(
             set_tree_cell(dialog.event_tree, event_item, 2, "Class cue")
 
     dialog._refresh_pairing_status()
-    dialog_result = dialog.get_result()
-    choices = dialog_result.get("choices", {})
-    if not isinstance(choices, dict):
-        return {}
-    selected_eeg_files = dialog.preview.get("selected_eeg_files")
-    if isinstance(selected_eeg_files, list) and selected_eeg_files:
-        choices["selected_eeg_files"] = [
-            str(path) for path in selected_eeg_files if str(path).strip()
-        ]
-    return choices
 
 
 def source_event_field_matches(item: QTreeWidgetItem, source_field: str) -> bool:
@@ -420,68 +321,29 @@ def source_event_field_matches(item: QTreeWidgetItem, source_field: str) -> bool
     return tooltip_match or legacy_visible_match
 
 
-def show_dialog_step(
-    dialog: DataInterpretationPreviewDialog,
-    step_title: str,
-    app: Any,
-) -> None:
+def show_dialog_step(dialog: DataInterpretationPreviewDialog, step_title: str) -> None:
     """Show one wizard step before screenshot or geometry capture."""
-    step_titles = getattr(dialog, "_step_titles", [])
-    if step_title in step_titles:
-        dialog._go_to_step(step_titles.index(step_title))
-    process_events = getattr(app, "processEvents", None)
-    if callable(process_events):
-        process_events()
-        return
-    qt_app = QApplication.instance()
-    if qt_app is not None:
-        qt_app.processEvents()
+    dialog._go_to_step(dialog._step_titles.index(step_title))
+    QApplication.processEvents()
 
 
-def tree_state_for_step(
-    dialog: DataInterpretationPreviewDialog,
-    step_title: str,
-    tree: QTreeWidget,
-    app: QApplication,
-) -> dict[str, Any]:
-    """Capture geometry for the tree while its wizard panel is visible."""
-    show_dialog_step(dialog, step_title, app)
-    dialog._fit_all_tree_columns_to_viewport()
-    app.processEvents()
-    return tree_state(tree)
-
-
-def pairing_rows_state_for_step(
-    dialog: DataInterpretationPreviewDialog,
-    step_title: str,
-    app: Any,
-) -> dict[str, Any]:
-    """Capture the user-facing pairing grid while its wizard step is visible."""
-    show_dialog_step(dialog, step_title, app)
-    process_events = getattr(app, "processEvents", None)
-    if callable(process_events):
-        process_events()
-    else:
-        qt_app = QApplication.instance()
-        if qt_app is not None:
-            qt_app.processEvents()
-    return pairing_rows_state(dialog)
-
-
-def wizard_tables(
-    dialog: DataInterpretationPreviewDialog, app: QApplication
-) -> dict[str, Any]:
+def wizard_tables(dialog: DataInterpretationPreviewDialog) -> dict[str, Any]:
     """Measure each wizard table and return to the captured step."""
     current_step = dialog._step_titles[dialog.step_stack.currentIndex()]
     try:
+        show_dialog_step(dialog, "Review Metadata")
+        dialog._fit_all_tree_columns_to_viewport()
+        QApplication.processEvents()
+        metadata = tree_state(dialog.file_tree)
+        show_dialog_step(dialog, "Match Labels")
+        QApplication.processEvents()
+        pairing = pairing_rows_state(dialog)
+        dialog._fit_all_tree_columns_to_viewport()
+        QApplication.processEvents()
         return {
-            "metadata": tree_state_for_step(
-                dialog, "Review Metadata", dialog.file_tree, app
-            ),
-            "file_pairing": pairing_rows_state_for_step(dialog, "Match Labels", app),
-            "events": tree_state_for_step(
-                dialog, "Match Labels", dialog.event_tree, app
-            ),
+            "metadata": metadata,
+            "file_pairing": pairing,
+            "events": tree_state(dialog.event_tree),
         }
     finally:
-        show_dialog_step(dialog, current_step, app)
+        show_dialog_step(dialog, current_step)

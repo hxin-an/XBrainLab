@@ -570,7 +570,7 @@ def test_real_runtime_bandpass_accepts_numeric_proposal_without_literal_matching
     import mne
     import numpy as np
 
-    from scripts.validation.chatpanel_training_fixture import (
+    from scripts.validation.training_evidence_fixture import (
         write_training_ready_raw_fif,
     )
     from tests.integration.data_interpretation_support import (

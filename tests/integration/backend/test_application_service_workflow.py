@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from scipy.io import savemat
 
+from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
 from tests.integration.data_interpretation_support import (
     import_recording_through_interpretation,
 )
@@ -89,33 +90,12 @@ EXPECTED_SYNTHETIC_SPLIT_20_20_SUMMARY = {
 
 
 def _write_synthetic_raw_fif(tmp_path):
-    sfreq = 128
-    n_channels = 4
-    duration = 26
-    ch_names = [f"EEG{i}" for i in range(n_channels)]
-    info = mne.create_info(ch_names=ch_names, sfreq=sfreq, ch_types="eeg")
-    data = np.random.default_rng(42).normal(
-        size=(n_channels, sfreq * duration),
+    return write_training_ready_raw_fif(
+        tmp_path / "synthetic_raw.fif",
+        seed=42,
+        duration=26,
+        channels=("EEG0", "EEG1", "EEG2", "EEG3"),
     )
-    raw = mne.io.RawArray(data, info)
-    # Keep the generic workflow fixture non-overlapping for its 1.3 s epoch
-    # window. Temporal-overlap behavior has a dedicated leakage integration test.
-    events = np.array(
-        [
-            [second * sfreq, 0, 1 if index % 2 == 0 else 2]
-            for index, second in enumerate(range(1, 25, 2))
-        ],
-    )
-    annotations = mne.annotations_from_events(
-        events,
-        sfreq=sfreq,
-        event_desc={1: "left", 2: "right"},
-    )
-    raw.set_annotations(annotations)
-
-    path = tmp_path / "synthetic_raw.fif"
-    raw.save(path, overwrite=True)
-    return path
 
 
 @pytest.fixture

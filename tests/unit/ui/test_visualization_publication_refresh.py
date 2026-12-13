@@ -90,7 +90,6 @@ class _VisualizationApplicationPort(Observable):
         self.visualize_gate: Event | None = None
         self.visualize_entered: Event | None = None
         self.result_after_notification_gate: Event | None = None
-        self.query_calls = 0
         self.commands: list[Command] = []
         self.unsubscribe_calls = 0
 
@@ -105,52 +104,41 @@ class _VisualizationApplicationPort(Observable):
             int,
         )
         self.commands.append(command)
-        self.query_calls += 1
-        if isinstance(command, SaliencyCommand):
-            diagnostics = {
-                "payload_type": "saliency_summary",
-                "params": {},
-            }
-        else:
-            assert isinstance(command, VisualizeCommand)
-            if self.visualize_gate is not None:
-                if self.visualize_entered is not None:
-                    self.visualize_entered.set()
-                self.visualize_gate.wait(timeout=2)
-            result_publication = self.publication
-            diagnostics = {
-                "payload_type": "visualization_summary",
-                "available": True,
-                "available_views": ["montage setup"],
-                "plot_views_available": False,
-                "visualization_publication_generation": result_publication.generation,
-            }
-            diagnostics.update(
-                self.visualization_diagnostics_by_generation.get(
-                    result_publication.generation,
-                    {},
-                )
+        assert isinstance(command, VisualizeCommand)
+        if self.visualize_gate is not None:
+            if self.visualize_entered is not None:
+                self.visualize_entered.set()
+            self.visualize_gate.wait(timeout=2)
+        result_publication = self.publication
+        diagnostics = {
+            "payload_type": "visualization_summary",
+            "available": True,
+            "available_views": ["montage setup"],
+            "plot_views_available": False,
+            "visualization_publication_generation": result_publication.generation,
+        }
+        diagnostics.update(
+            self.visualization_diagnostics_by_generation.get(
+                result_publication.generation,
+                {},
             )
-            if self.publication_after_visualize is not None:
-                self.publication = self.publication_after_visualize
-                self.publication_after_visualize = None
-                if self.notify_after_visualize:
-                    self.notify(
-                        APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-                        self.publication,
+        )
+        if self.publication_after_visualize is not None:
+            self.publication = self.publication_after_visualize
+            self.publication_after_visualize = None
+            if self.notify_after_visualize:
+                self.notify(
+                    APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+                    self.publication,
+                )
+                if self.result_after_notification_gate is not None:
+                    assert self.result_after_notification_gate.wait(timeout=2), (
+                        "P2's GUI render did not release the held P1 result."
                     )
-                    if self.result_after_notification_gate is not None:
-                        assert self.result_after_notification_gate.wait(timeout=2), (
-                            "P2's GUI render did not release the held P1 result."
-                        )
         return CommandResult.success_result(
             command_name=command.name.value,
             message="Visualization summary ready.",
-            state=(
-                result_publication.state
-                if isinstance(command, VisualizeCommand)
-                else self.publication.state
-            ),
+            state=result_publication.state,
             changed_state=ChangedState(),
             diagnostics=diagnostics,
         )
@@ -204,7 +192,7 @@ def test_visualization_redelivery_during_summary_render_settles_once(qtbot) -> N
         )
 
     assert sum(isinstance(command, VisualizeCommand) for command in port.commands) == 1
-    assert sum(isinstance(command, SaliencyCommand) for command in port.commands) == 1
+    assert not any(isinstance(command, SaliencyCommand) for command in port.commands)
     assert panel.last_application_query is not None
     assert not panel._application_summary_dirty
     assert panel._application_render_ledger.pending_publication is None
@@ -263,7 +251,7 @@ def test_visualization_renders_once_for_one_new_application_revision(
         == 5
     )
     assert sum(isinstance(command, VisualizeCommand) for command in port.commands) == 1
-    assert sum(isinstance(command, SaliencyCommand) for command in port.commands) == 1
+    assert not any(isinstance(command, SaliencyCommand) for command in port.commands)
 
 
 def test_visualization_discards_a_summary_crossed_by_terminal_publication(

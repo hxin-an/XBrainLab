@@ -8,8 +8,6 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
-import mne
-import numpy as np
 import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
@@ -21,6 +19,7 @@ from PyQt6.QtWidgets import (
 )
 
 import XBrainLab.backend.application.training_service as training_service_module
+from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
 from tests.integration.agent.runtime_workflow_support import local_test_launch_spec
 from tests.qt_lifecycle import EmptyRagLifecycle
 from XBrainLab.backend.application import (
@@ -179,31 +178,12 @@ def _query_diagnostics(study, query: str):
 
 
 def _write_synthetic_raw_fif(tmp_path):
-    sfreq = 128
-    ch_names = ["C3", "C4", "Cz", "Pz"]
-    info = mne.create_info(ch_names=ch_names, sfreq=sfreq, ch_types="eeg")
-    event_samples = sfreq + np.arange(12) * int(1.5 * sfreq)
-    data = np.random.default_rng(7).normal(
-        size=(len(ch_names), int(event_samples[-1] + 2 * sfreq)),
+    return write_training_ready_raw_fif(
+        tmp_path / "product_walkthrough_raw.fif",
+        seed=7,
+        duration=19.5,
+        onsets=tuple(1 + 1.5 * i for i in range(12)),
     )
-    raw = mne.io.RawArray(data, info)
-    events = np.column_stack(
-        (
-            event_samples,
-            np.zeros(len(event_samples), dtype=int),
-            np.tile([1, 2], len(event_samples) // 2),
-        ),
-    )
-    raw.set_annotations(
-        mne.annotations_from_events(
-            events,
-            sfreq=sfreq,
-            event_desc={1: "left", 2: "right"},
-        )
-    )
-    path = tmp_path / "product_walkthrough_raw.fif"
-    raw.save(path, overwrite=True)
-    return path
 
 
 def _assert_assistant_status_matches_publication(

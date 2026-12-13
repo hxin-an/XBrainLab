@@ -5,40 +5,57 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from XBrainLab.backend.application import (
-    ApplyInterpretationCommand,
-    ConfigureTrainingCommand,
-    CreateEpochCommand,
-    PreprocessCommand,
-    PreprocessOperation,
-    PreviewInterpretationCommand,
-    SaveDatasetSplitCommand,
-    ScanSourceCommand,
-    ValidateInterpretationCommand,
-    get_application_service,
-)
-from XBrainLab.backend.application.dataset_split_preview import (
-    DatasetSplitContext,
-    DatasetSplitPreviewPublication,
-    DatasetSplitPreviewRequest,
-    DatasetSplitPreviewRow,
-)
-from XBrainLab.backend.training.record import EvalRecord, RecordKey
-from XBrainLab.backend.training.record.artifact_store import (
-    TRAINING_RECORD_ARTIFACT_TYPE,
-    load_model_state_dict,
-    read_json_npz_artifact,
-)
-from XBrainLab.backend.training.record.train import _decode_training_artifact
-
 if TYPE_CHECKING:
+    from XBrainLab.backend.application.dataset_split_preview import (
+        DatasetSplitContext,
+        DatasetSplitPreviewPublication,
+        DatasetSplitPreviewRequest,
+    )
     from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
         DataSplittingPreviewDialog,
     )
 
 
+def write_training_ready_raw_fif(
+    destination: Path,
+    *,
+    seed: int = 43,
+    duration: float = 25,
+    channels: tuple[str, ...] = ("C3", "C4", "Cz", "Pz"),
+    onsets: tuple[float, ...] = tuple(range(1, 25, 2)),
+) -> Path:
+    """Write deterministic EEG with alternating left/right events at 128 Hz."""
+    import mne
+    import numpy as np
+
+    path = destination.expanduser().resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sfreq = 128
+    info = mne.create_info(list(channels), sfreq, ch_types="eeg")
+    data = np.random.default_rng(seed).normal(
+        size=(len(channels), int(sfreq * duration))
+    )
+    raw = mne.io.RawArray(data, info)
+    events = np.array(
+        [(round(sfreq * second), 0, 1 + i % 2) for i, second in enumerate(onsets)]
+    )
+    raw.set_annotations(
+        mne.annotations_from_events(events, sfreq, event_desc={1: "left", 2: "right"})
+    )
+    raw.save(path, overwrite=True)
+    return path
+
+
 def verify_real_training_artifacts(output_root: Path) -> None:
     """Reload one completed evidence run through the product artifact decoders."""
+    from XBrainLab.backend.training.record import EvalRecord, RecordKey
+    from XBrainLab.backend.training.record.artifact_store import (
+        TRAINING_RECORD_ARTIFACT_TYPE,
+        load_model_state_dict,
+        read_json_npz_artifact,
+    )
+    from XBrainLab.backend.training.record.train import _decode_training_artifact
+
     record_manifests = list(output_root.rglob("record"))
     if len(record_manifests) != 1:
         raise RuntimeError(
@@ -77,6 +94,8 @@ def verify_real_training_artifacts(output_root: Path) -> None:
 
 def data_split_capture_context() -> DatasetSplitContext:
     """Small, deterministic context for layout captures, not allocation evidence."""
+    from XBrainLab.backend.application.dataset_split_preview import DatasetSplitContext
+
     return DatasetSplitContext(
         epoch_available=True,
         subject_count=2,
@@ -90,6 +109,11 @@ def data_split_capture_provider(
     request: DatasetSplitPreviewRequest,
 ) -> DatasetSplitPreviewPublication:
     """Render representative rows consistent with the selected layout mode."""
+    from XBrainLab.backend.application.dataset_split_preview import (
+        DatasetSplitPreviewPublication,
+        DatasetSplitPreviewRow,
+    )
+
     fold_count = 5 if request.specification.is_cross_validation else 1
     # The displayed 20% validation ratio uses the original 120-trial scope.
     validation_count = 24 if request.specification.val_splitters else 0
@@ -174,6 +198,19 @@ def prepare_training_dataset_ready_state(
     training_output_dir: Path,
 ) -> dict[str, Any]:
     """Prepare dataset-ready state with epoch duration suitable for EEGNet."""
+    from XBrainLab.backend.application import (
+        ApplyInterpretationCommand,
+        ConfigureTrainingCommand,
+        CreateEpochCommand,
+        PreprocessCommand,
+        PreprocessOperation,
+        PreviewInterpretationCommand,
+        SaveDatasetSplitCommand,
+        ScanSourceCommand,
+        ValidateInterpretationCommand,
+        get_application_service,
+    )
+
     service = get_application_service(study)
     commands = [
         ScanSourceCommand(source_path=str(source_path)),
