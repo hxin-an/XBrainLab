@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import pytest
 
 from XBrainLab.llm.rag.bm25 import BM25Index
@@ -12,6 +9,8 @@ from XBrainLab.llm.rag.bm25 import BM25Index
 
 def test_eligible_keyword_match_is_not_lost_behind_global_top_ten():
     index = BM25Index()
+    # A lexical miss cannot spend verification work or a result slot.
+    index.add_document("other", "start training", {})
     for number in range(12):
         index.add_document(str(number), "apply 60 hz notch filter", {"allowed": False})
     index.add_document("eligible", "apply 60 hz notch filter please", {"allowed": True})
@@ -120,50 +119,3 @@ def test_query_without_searchable_terms_returns_no_results(query: str) -> None:
         index.add_document("dataset", "inspect eeg data", {})
 
     assert index.query(query) == []
-
-
-def test_build_from_json_indexes_only_primary_workflow_examples(tmp_path: Path) -> None:
-    corpus = tmp_path / "gold-set.json"
-    corpus.write_text(
-        json.dumps(
-            [
-                {
-                    "id": "import-eeg",
-                    "input": "import an EEG dataset",
-                    "category": "dataset",
-                    "expected_proposal": {
-                        "tool_name": "import_eeg_data",
-                        "parameters": {},
-                    },
-                },
-                {
-                    "id": "legacy-load",
-                    "input": "load this EEG file",
-                    "category": "dataset",
-                    "expected_tool_calls": [
-                        {"tool_name": "retired_action", "parameters": {}}
-                    ],
-                },
-                {"id": "empty", "input": "", "category": "empty"},
-            ]
-        ),
-        encoding="utf-8",
-    )
-    index = BM25Index()
-
-    index.build_from_json(corpus)
-    results = index.query("import EEG dataset")
-
-    assert index.doc_count == 1
-    assert len(results) == 1
-    assert results[0][1] == "import-eeg"
-    assert json.loads(results[0][3]["proposal"])["tool_name"] == "import_eeg_data"
-
-
-def test_build_from_missing_json_keeps_index_empty(tmp_path: Path) -> None:
-    index = BM25Index()
-
-    index.build_from_json(tmp_path / "missing.json")
-
-    assert index.doc_count == 0
-    assert index.query("dataset") == []

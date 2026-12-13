@@ -1,6 +1,7 @@
+import hashlib
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from langchain_core.documents import Document
@@ -10,6 +11,7 @@ from qdrant_client.http import models as rest
 
 from XBrainLab.llm.rag.config import RAGConfig
 from XBrainLab.llm.rag.indexer import RAGIndexer
+from XBrainLab.llm.rag.retriever import RAGRetriever
 
 
 def _proposal(action):
@@ -55,70 +57,59 @@ def identity_docs() -> list[Document]:
     ]
 
 
-@pytest.fixture
-def mock_indexer():
-    return RAGIndexer(client=MagicMock(), embeddings=MagicMock())
-
-
-def test_load_gold_set(mock_indexer, tmp_path: Path):
-    """Test parsing of gold set JSON."""
-    fake_json = [
-        {
-            "id": "test_01",
-            "category": "test",
-            "input": "User Input",
-            "expected_proposal": _proposal("import_eeg_data"),
-        }
-    ]
-
-    corpus = tmp_path / "gold-set.json"
-    corpus.write_text(json.dumps(fake_json), encoding="utf-8")
-    docs = mock_indexer.load_gold_set(str(corpus))
-
-    assert len(docs) == 1
-    assert docs[0].page_content == "User Input"
-    assert docs[0].metadata["id"] == "test_01"
-    assert json.loads(docs[0].metadata["proposal"]) == _proposal("import_eeg_data")
-    assert docs[0].metadata["source_text"] == "User Input"
-    assert "tool_calls" not in docs[0].metadata
-    assert docs[0].metadata["decision_name"] == "import_eeg_data"
-
-
-def test_load_gold_set_missing_file_raises_without_mutating_index(
-    mock_indexer,
-    tmp_path: Path,
-) -> None:
-    mock_indexer.client.reset_mock()
-
-    with pytest.raises(FileNotFoundError):
-        mock_indexer.load_gold_set(str(tmp_path / "missing.json"))
-
-    assert mock_indexer.client.mock_calls == []
-
-
-def test_load_gold_set_rejects_legacy_or_fabricated_source_examples(
-    mock_indexer, tmp_path
+def test_gold_set_indexes_only_current_proposals_with_grounded_inputs(
+    tmp_path, monkeypatch, in_memory_indexer
 ):
-    fabricated = _proposal("resample_data")
-    fabricated["parameters"] = {"rate": 128}
+    corpus = tmp_path / "gold-set.json"
+    monkeypatch.setattr(RAGConfig, "get_gold_set_path", lambda: corpus)
+    with pytest.raises(FileNotFoundError):
+        RAGIndexer.load_gold_set()
+
     rows = [
+        {
+            "id": "valid",
+            "input": "Import EEG",
+            "category": "dataset",
+            "expected_proposal": _proposal("import_eeg_data"),
+        },
+        {"id": "empty", "input": "", "expected_proposal": _proposal("import_eeg_data")},
         {
             "id": "legacy",
             "input": "Import EEG",
-            "expected_tool_calls": [
-                {"tool_name": "import_eeg_data", "parameters": {}},
-            ],
+            "expected_tool_calls": [_proposal("import_eeg_data")],
         },
         {
             "id": "fabricated",
             "input": "Resample to 256 Hz",
-            "expected_proposal": fabricated,
+            "expected_proposal": {
+                "tool_name": "resample_data",
+                "parameters": {"rate": 128},
+            },
         },
     ]
-    corpus = tmp_path / "rejected.json"
-    corpus.write_text(json.dumps(rows), encoding="utf-8")
-    assert mock_indexer.load_gold_set(str(corpus)) == []
-    assert mock_indexer.client.mock_calls == []
+
+    def write_corpus(examples):
+        payload = json.dumps(examples).encode()
+        corpus.write_bytes(payload)
+        monkeypatch.setattr(
+            RAGConfig, "GOLD_SET_SHA256", hashlib.sha256(payload).hexdigest()
+        )
+
+    write_corpus(rows[1:])
+    assert RAGIndexer.load_gold_set() == []
+    with pytest.raises(RuntimeError, match="no valid examples"):
+        RAGRetriever()._initialize_indexes(
+            in_memory_indexer.client, in_memory_indexer.embeddings
+        )
+    assert not in_memory_indexer.client.get_collections().collections
+
+    write_corpus(rows)
+    (doc,) = RAGIndexer.load_gold_set()
+    assert doc.page_content == doc.metadata["source_text"] == "Import EEG"
+    assert doc.metadata["id"] == "valid"
+    assert json.loads(doc.metadata["proposal"]) == _proposal("import_eeg_data")
+    assert "tool_calls" not in doc.metadata
+    assert doc.metadata["decision_name"] == "import_eeg_data"
 
 
 def test_indexing_keeps_borrowed_client_available_to_its_owner(

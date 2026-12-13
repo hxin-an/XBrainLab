@@ -11,18 +11,12 @@ Reference:
 
 from __future__ import annotations
 
-import json
-import logging
 import math
 import re
 from collections import Counter
 from collections.abc import Callable
-from pathlib import Path
 
 from .config import RAGConfig
-from .example_policy import validated_example
-
-logger = logging.getLogger(__name__)
 
 # ── BM25 hyper-parameters (Okapi defaults) ──────────────────
 _K1 = 1.5
@@ -71,38 +65,6 @@ class BM25Index:
         self._df.update(tf.keys())
         self._total_tokens += len(tokens)
 
-    def build_from_json(self, json_path: str | Path):
-        """Bulk-loads documents from a gold-set JSON file.
-
-        Expected format: a JSON array of objects each containing an
-        ``input`` field (content) and optional ``id``, ``category``,
-        ``expected_proposal`` fields (metadata).
-
-        Args:
-            json_path: Path to the JSON file.
-        """
-        path = Path(json_path)
-        if not path.exists():
-            logger.warning("BM25 build: file not found: %s", path)
-            return
-
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-
-        for item in data:
-            example = validated_example(item)
-            if example is not None:
-                metadata, _ = example
-                self.add_document(
-                    str(item.get("id", len(self._docs))),
-                    metadata["source_text"],
-                    metadata,
-                )
-
-        logger.info("BM25 index built: %d documents", self.doc_count)
-
-    # ── Query ────────────────────────────────────────────────
-
     def query(
         self,
         text: str,
@@ -143,8 +105,6 @@ class BM25Index:
 
         average_length = self.avg_dl
         for doc_id, doc_text, metadata, tf_map, dl in self._docs:
-            if eligible is not None and not eligible(metadata):
-                continue
             matched = [term for term in q_tokens if term in tf_map]
             if len(matched) < RAGConfig.MIN_SPARSE_MATCHED_TERMS:
                 continue
@@ -153,6 +113,10 @@ class BM25Index:
             if matched_weight < RAGConfig.MIN_SPARSE_COVERAGE * min(
                 query_weight, document_weight
             ):
+                continue
+            # Validate request-specific tool schemas only for lexical matches,
+            # still before the candidate cutoff and with corpus-wide IDF.
+            if eligible is not None and not eligible(metadata):
                 continue
             normalization = _K1 * (1 - _B + _B * dl / average_length)
             score = 0.0

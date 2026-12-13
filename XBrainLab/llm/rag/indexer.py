@@ -51,31 +51,10 @@ class RAGIndexer:
         self.embeddings = embeddings
         self.client = client
 
-    def load_gold_set(self, json_path: str | None = None) -> list[_DocumentLike]:
-        """Parses a gold-set JSON file into LangChain Documents.
-
-        Each entry in the JSON array is expected to have an ``input``
-        field (used as searchable content) and optional ``id``,
-        ``category``, and ``expected_proposal`` fields (stored as
-        metadata).
-
-        Args:
-            json_path: Explicit input for standalone tools. The retriever always
-                uses the default digest-verified bundled corpus.
-
-        Returns:
-            A list of ``Document`` objects ready for indexing.
-
-        Raises:
-            Exception: If the JSON file cannot be read or parsed.
-
-        """
-        if json_path is None:
-            data = json.loads(RAGConfig.verified_gold_set())
-        else:
-            with open(json_path, encoding="utf-8") as f:
-                data = json.load(f)
-
+    @staticmethod
+    def load_gold_set() -> list[_DocumentLike]:
+        """Read the digest-verified examples for both retrieval branches."""
+        data = json.loads(RAGConfig.verified_gold_set())
         docs = []
         for item in data:
             example = validated_example(item)

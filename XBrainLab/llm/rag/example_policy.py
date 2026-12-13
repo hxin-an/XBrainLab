@@ -49,7 +49,7 @@ def _is_strict_json_value(value: Any) -> bool:
 
 
 def validated_example(item: dict[str, Any]) -> tuple[dict[str, Any], str] | None:
-    """Validate once for both loaders. Only the dense index stores the decision."""
+    """Validate once for both indexes. Only the dense index stores the decision."""
     if "prior_turn" in item:
         return None
     metadata = {

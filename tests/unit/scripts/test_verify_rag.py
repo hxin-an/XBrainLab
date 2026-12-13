@@ -378,12 +378,10 @@ def test_admission_rejects_changed_frozen_inputs(tmp_path, monkeypatch, changed)
 
 
 def test_admission_keeps_real_sparse_candidates_distinct_from_wrong_final_examples():
-    from XBrainLab.llm.rag.bm25 import BM25Index
-
     fixture = verify_rag.load_admission_cases()
     retriever = verify_rag.RAGRetriever()
-    retriever.bm25_index = BM25Index()
-    retriever.bm25_index.build_from_json(verify_rag.RAGConfig.get_gold_set_path())
+    with patch.object(verify_rag.RAGIndexer, "index_data", return_value=True):
+        retriever.bm25_index = retriever._initialize_indexes(MagicMock(), MagicMock())
     # Isolate only final context delivery; sparse admission/ranking stays real.
     wrong = json.loads(_encoded_tool_context("apply_notch_filter"))
     wrong["items"][0]["source"]["id"] = "apply_notch_filter_01"
