@@ -1549,7 +1549,6 @@ def test_real_deferred_start_failure_restores_saliency_and_pipeline_identities(
         )
     )
     manager._saliency_request_sequence = previous_saliency_status.generation
-    manager._saliency_job_sequence = previous_saliency_status.generation
     manager._post_training_saliency_status = previous_saliency_status
 
     replacement_specification = _specification(ratio="0.25")

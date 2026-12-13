@@ -7,7 +7,7 @@ from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from threading import Event, Lock, RLock, Thread, current_thread
+from threading import Event, RLock, Thread, current_thread
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
@@ -22,12 +22,19 @@ from ..utils.check import validate_type
 from ..utils.cuda_errors import is_cuda_oom_error, release_cuda_cache
 from ..utils.logger import logger
 from ..utils.observer import Observable
-from .lifecycle import SaliencyDeliveryRetry
+from .lifecycle import SaliencyDelivery
+from .lifecycle import (
+    SaliencyTerminalDeliveryState as PostTrainingSaliencyTerminalDeliveryState,
+)
+from .saliency_update import (
+    IncompleteSaliencyUpdateError,
+    SaliencyUpdatePlan,
+    publish_prepared_saliency_updates,
+)
 from .state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyScheduleDisposition,
     PostTrainingSaliencyScheduleOutcome,
-    PostTrainingSaliencyScheduleReason,
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,
     TrainingPipelineMutationBoundary,
@@ -36,6 +43,9 @@ from .state import (
     TrainingStateToken,
     TrainingTerminalOutcome,
     read_training_terminal_outcome,
+)
+from .state import (
+    PostTrainingSaliencyScheduleReason as _Reason,
 )
 
 if TYPE_CHECKING:
@@ -56,45 +66,43 @@ _POST_TRAINING_SALIENCY_OOM_MESSAGE = (
 )
 _POST_TRAINING_SALIENCY_TERMINAL_EVENT = "post_training_saliency_terminal"
 _POST_TRAINING_SALIENCY_SCHEDULE_MESSAGES = {
-    PostTrainingSaliencyScheduleReason.TRAINER_UNAVAILABLE: (
+    _Reason.TRAINER_UNAVAILABLE: (
         "Saliency was not scheduled because its trainer is no longer available."
     ),
-    PostTrainingSaliencyScheduleReason.TRAINING_NOT_COMPLETED: (
+    _Reason.TRAINING_NOT_COMPLETED: (
         "Saliency was not scheduled because training did not complete successfully."
     ),
-    PostTrainingSaliencyScheduleReason.TRAINING_RUN_CHANGED: (
+    _Reason.TRAINING_RUN_CHANGED: (
         "Saliency was cancelled because the completed training run changed."
     ),
-    PostTrainingSaliencyScheduleReason.TRAINING_STATE_UNAVAILABLE: (
+    _Reason.TRAINING_STATE_UNAVAILABLE: (
         "Saliency could not verify the completed training state."
     ),
-    PostTrainingSaliencyScheduleReason.TRAINING_STATE_UNSTABLE: (
+    _Reason.TRAINING_STATE_UNSTABLE: (
         "Saliency was cancelled because training state is still changing."
     ),
-    PostTrainingSaliencyScheduleReason.FINISHED_RUN_COUNT_CHANGED: (
+    _Reason.FINISHED_RUN_COUNT_CHANGED: (
         "Saliency was cancelled because the finished run set changed."
     ),
-    PostTrainingSaliencyScheduleReason.NO_FINISHED_RECORDS: (
+    _Reason.NO_FINISHED_RECORDS: (
         "Saliency found no finished evaluation records to compute."
     ),
-    PostTrainingSaliencyScheduleReason.PLAN_PREPARATION_FAILED: (
+    _Reason.PLAN_PREPARATION_FAILED: (
         "Saliency could not prepare a safe computation plan."
     ),
-    PostTrainingSaliencyScheduleReason.TRAINING_GENERATION_CHANGED: (
+    _Reason.TRAINING_GENERATION_CHANGED: (
         "Saliency was cancelled because the training generation changed."
     ),
-    PostTrainingSaliencyScheduleReason.REQUEST_SUPERSEDED: (
+    _Reason.REQUEST_SUPERSEDED: (
         "Saliency was cancelled because a newer request owns the lifecycle."
     ),
-    PostTrainingSaliencyScheduleReason.PREVIOUS_JOB_NOT_CANCELLED: (
+    _Reason.PREVIOUS_JOB_NOT_CANCELLED: (
         "Saliency could not start while the previous saliency job is still stopping."
     ),
-    PostTrainingSaliencyScheduleReason.TRAINER_REPLACED: (
+    _Reason.TRAINER_REPLACED: (
         "Saliency was cancelled because its trainer was replaced."
     ),
-    PostTrainingSaliencyScheduleReason.THREAD_START_FAILED: (
-        "Saliency could not start its background worker."
-    ),
+    _Reason.THREAD_START_FAILED: ("Saliency could not start its background worker."),
 }
 
 
@@ -163,25 +171,36 @@ class PostTrainingSaliencyTarget:
 
 
 @dataclass(frozen=True, slots=True)
-class PostTrainingSaliencyTerminalDeliveryState:
-    """Immutable manager ledger for terminal observer handoff."""
-
-    pending_generations: tuple[int, ...]
-    active_generation: int | None
-    delivered_generation: int
-    retry_owner_active: bool
-    retry_unavailable: bool
-
-
-@dataclass(frozen=True, slots=True)
-class _PostTrainingSaliencyOwnership:
-    """Identity-scoped ownership of one published saliency generation."""
+class _SaliencyRequest:
+    """One candidate, retained by identity from admission through publication."""
 
     generation: int
     target: PostTrainingSaliencyTarget
-    trainer: object
-    training_generation: int
+    trainer: Trainer | None
     cancellation_epoch: int
+    methods: tuple[str, ...]
+    training_generation: int | None = None
+
+    def supersedes(self, previous: _SaliencyRequest) -> bool:
+        if self.target is previous.target:
+            return False
+        run = self.target.run
+        prior = previous.target.run
+        if self.trainer is not previous.trainer or run.trainer_id != prior.trainer_id:
+            return True
+        return (
+            run.run_id > prior.run_id
+            and self.training_generation is not None
+            and previous.training_generation is not None
+            and self.training_generation > previous.training_generation
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _SaliencyWorker:
+    thread: Thread
+    cancel: Event
+    cleanup_complete: Event
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,7 +240,6 @@ class TrainingStartupRollbackSnapshot:
     saliency_status: PostTrainingSaliencyStatus
     saliency_request_sequence: int
     saliency_cancellation_epoch: int
-    saliency_job_sequence: int
 
 
 class _PostTrainingSaliencyTerminalBoundary:
@@ -329,29 +347,21 @@ class TrainingManager:
         self._saliency_job_lock = RLock()
         self._saliency_request_sequence = 0
         self._saliency_cancellation_epoch = 0
-        self._saliency_request_owner: _PostTrainingSaliencyOwnership | None = None
+        self._saliency_request_owner: _SaliencyRequest | None = None
         self._saliency_request_cleanup_events: dict[int, Event] = {}
-        self._saliency_job_sequence = 0
-        self._saliency_job_owner: _PostTrainingSaliencyOwnership | None = None
-        self._saliency_job_cancel: Event | None = None
-        self._saliency_job_cleanup_complete: Event | None = None
-        self._saliency_job_thread: Thread | None = None
+        self._saliency_job_owner: _SaliencyRequest | None = None
+        self._saliency_worker: _SaliencyWorker | None = None
         self._post_training_saliency_status = PostTrainingSaliencyStatus.idle()
         self._saliency_lifecycle_events = Observable()
-        self._saliency_terminal_delivery_lock = Lock()
-        self._saliency_terminal_delivery_active = False
-        self._saliency_terminal_pending: dict[int, PostTrainingSaliencyStatus] = {}
-        self._saliency_terminal_delivered_generation = 0
-        self._saliency_terminal_delivery_idle = Event()
-        self._saliency_terminal_delivery_idle.set()
-        self._delivery_retry = SaliencyDeliveryRetry(
-            self._saliency_terminal_delivery_lock,
-            self._saliency_terminal_delivery_idle,
-            lambda: bool(self._saliency_terminal_pending),
-            self._resume_saliency_delivery,
+        self._terminal_delivery = SaliencyDelivery[PostTrainingSaliencyStatus](
+            lambda status: self._saliency_lifecycle_events.notify(
+                _POST_TRAINING_SALIENCY_TERMINAL_EVENT,
+                status,
+            ),
+            delivered=0,
         )
         self._saliency_terminal_boundary = _PostTrainingSaliencyTerminalBoundary(
-            self._deliver_post_training_saliency_terminal,
+            lambda status: self._terminal_delivery.publish(status.generation, status),
         )
 
     # --- Configuration ---
@@ -404,7 +414,7 @@ class TrainingManager:
                 self._post_training_saliency_status = previous.saliency_status
                 raise
             # Each service keeps its own observers and monotonic notification ledger.
-            self._saliency_request_sequence = self._saliency_job_sequence = generation
+            self._saliency_request_sequence = generation
             self._saliency_cancellation_epoch += 1
             self._saliency_job_owner = None
 
@@ -727,20 +737,7 @@ class TrainingManager:
         self,
     ) -> PostTrainingSaliencyTerminalDeliveryState:
         """Return terminal queue and acknowledgement truth under one lock."""
-        with self._saliency_terminal_delivery_lock:
-            pending_generations = tuple(sorted(self._saliency_terminal_pending))
-            active_generation = (
-                min(pending_generations)
-                if self._saliency_terminal_delivery_active and pending_generations
-                else None
-            )
-            return PostTrainingSaliencyTerminalDeliveryState(
-                pending_generations=pending_generations,
-                active_generation=active_generation,
-                delivered_generation=(self._saliency_terminal_delivered_generation),
-                retry_owner_active=self._delivery_retry.active,
-                retry_unavailable=self._delivery_retry.unavailable,
-            )
+        return self._terminal_delivery.state()
 
     def subscribe_post_training_saliency_terminal(
         self,
@@ -769,15 +766,9 @@ class TrainingManager:
         params = dict(saliency_params or {})
         target = current_post_training_saliency_target()
         if target is not None:
-            with self._saliency_job_lock:
-                request_generation = self._saliency_request_sequence + 1
-                cancellation_epoch = self._saliency_cancellation_epoch
-            outcome = self._schedule_post_training_saliency(
-                params,
-                target,
-                request_generation=request_generation,
-                cancellation_epoch=cancellation_epoch,
-            )
+            outcome = self._schedule_post_training_saliency(params, target)
+            if outcome.status.phase.terminal:
+                self._notify_post_training_saliency_terminal(outcome.status)
             target.publish_schedule_outcome(outcome)
             return outcome
 
@@ -792,11 +783,10 @@ class TrainingManager:
                 lease = self._begin_training_operation_locked()
                 holders = tuple(trainer.get_training_plan_holders())
 
-            from .training_plan import (  # noqa: PLC0415
-                publish_prepared_saliency_updates,
-            )
-
             updates = [holder.prepare_saliency_update(params) for holder in holders]
+            self._require_finished_selection(
+                trainer, [update.plan for update in updates]
+            )
             with self._training_pipeline_lock:
                 self._require_operation_current_locked(lease, StaleSaliencyUpdateError)
                 publish_prepared_saliency_updates(
@@ -821,158 +811,98 @@ class TrainingManager:
         self,
         params: dict,
         target: PostTrainingSaliencyTarget,
-        *,
-        request_generation: int,
-        cancellation_epoch: int,
     ) -> PostTrainingSaliencyScheduleOutcome:
-        """Capture the completed record set and compute outside the command lock."""
+        """Verify the completed run before reserving a generation for preparation."""
         methods = self._requested_saliency_methods(params)
-        with self._training_pipeline_lock:
+        with self._training_pipeline_lock, self._saliency_job_lock:
             trainer = self.trainer
-        if trainer is None:
-            return self._terminal_schedule_outcome(
+            request = _SaliencyRequest(
+                self._saliency_request_sequence + 1,
                 target,
-                request_generation=request_generation,
-                methods=methods,
-                disposition=PostTrainingSaliencyScheduleDisposition.STALE,
-                reason=PostTrainingSaliencyScheduleReason.TRAINER_UNAVAILABLE,
+                trainer,
+                self._saliency_cancellation_epoch,
+                methods,
             )
+
+        if trainer is None:
+            return self._decline(request, _Reason.TRAINER_UNAVAILABLE)
         outcome = read_training_terminal_outcome(trainer)
         if outcome.state is not TrainingOutcomeState.COMPLETED:
-            return self._terminal_schedule_outcome(
-                target,
-                request_generation=request_generation,
-                methods=methods,
-                disposition=PostTrainingSaliencyScheduleDisposition.STALE,
-                reason=PostTrainingSaliencyScheduleReason.TRAINING_NOT_COMPLETED,
-            )
+            return self._decline(request, _Reason.TRAINING_NOT_COMPLETED)
         if outcome.run != target.run:
-            return self._terminal_schedule_outcome(
-                target,
-                request_generation=request_generation,
-                methods=methods,
-                disposition=PostTrainingSaliencyScheduleDisposition.STALE,
-                reason=PostTrainingSaliencyScheduleReason.TRAINING_RUN_CHANGED,
-            )
+            return self._decline(request, _Reason.TRAINING_RUN_CHANGED)
 
         try:
             token = trainer.get_state_snapshot_token()
         except Exception as exc:
-            logger.warning(
-                "Automatic saliency could not read training state",
-                exc_info=True,
-            )
-            return self._terminal_schedule_outcome(
-                target,
-                request_generation=request_generation,
-                methods=methods,
-                disposition=PostTrainingSaliencyScheduleDisposition.REJECTED,
-                reason=PostTrainingSaliencyScheduleReason.TRAINING_STATE_UNAVAILABLE,
-                diagnostic_type=type(exc).__name__,
-            )
+            return self._decline(request, _Reason.TRAINING_STATE_UNAVAILABLE, exc)
         if not isinstance(token, TrainingStateToken):
-            logger.warning("Trainer returned an invalid training state token")
-            return self._terminal_schedule_outcome(
-                target,
-                request_generation=request_generation,
-                methods=methods,
-                disposition=PostTrainingSaliencyScheduleDisposition.REJECTED,
-                reason=PostTrainingSaliencyScheduleReason.TRAINING_STATE_UNAVAILABLE,
-                diagnostic_type=TypeError.__name__,
+            return self._decline(
+                request,
+                _Reason.TRAINING_STATE_UNAVAILABLE,
+                TypeError("Trainer returned an invalid training state token"),
             )
+        request = replace(request, training_generation=token.generation)
         if not token.stable:
-            return self._terminal_schedule_outcome(
-                target,
-                request_generation=request_generation,
-                methods=methods,
-                disposition=PostTrainingSaliencyScheduleDisposition.STALE,
-                reason=PostTrainingSaliencyScheduleReason.TRAINING_STATE_UNSTABLE,
-                training_generation=token.generation,
-            )
+            return self._decline(request, _Reason.TRAINING_STATE_UNSTABLE)
         try:
             entries = self._finished_record_entries(trainer)
         except Exception as exc:
-            logger.warning(
-                "Automatic saliency could not read finished records",
-                exc_info=True,
-            )
-            return self._terminal_schedule_outcome(
-                target,
-                request_generation=request_generation,
-                methods=methods,
-                disposition=PostTrainingSaliencyScheduleDisposition.REJECTED,
-                reason=PostTrainingSaliencyScheduleReason.TRAINING_STATE_UNAVAILABLE,
-                training_generation=token.generation,
-                diagnostic_type=type(exc).__name__,
-            )
+            return self._decline(request, _Reason.TRAINING_STATE_UNAVAILABLE, exc)
         if len(entries) != target.finished_runs_after:
-            return self._terminal_schedule_outcome(
-                target,
-                request_generation=request_generation,
-                methods=methods,
-                disposition=PostTrainingSaliencyScheduleDisposition.STALE,
-                reason=PostTrainingSaliencyScheduleReason.FINISHED_RUN_COUNT_CHANGED,
-                training_generation=token.generation,
-            )
+            return self._decline(request, _Reason.FINISHED_RUN_COUNT_CHANGED)
         if not entries:
-            return self._terminal_schedule_outcome(
-                target,
-                request_generation=request_generation,
-                methods=methods,
-                disposition=PostTrainingSaliencyScheduleDisposition.REJECTED,
-                reason=PostTrainingSaliencyScheduleReason.NO_FINISHED_RECORDS,
-                training_generation=token.generation,
-            )
+            return self._decline(request, _Reason.NO_FINISHED_RECORDS)
 
         with self._training_pipeline_lock, self._saliency_job_lock:
-            admitted_generation = self._admit_post_training_saliency_request_locked(
-                target=target,
-                trainer=trainer,
-                training_generation=token.generation,
-                request_generation=request_generation,
-                cancellation_epoch=cancellation_epoch,
-            )
-            if admitted_generation is None:
-                terminal_outcome = self._terminal_schedule_outcome_locked(
-                    target,
-                    request_generation=request_generation,
-                    methods=methods,
-                    disposition=PostTrainingSaliencyScheduleDisposition.STALE,
-                    reason=PostTrainingSaliencyScheduleReason.REQUEST_SUPERSEDED,
-                    training_generation=token.generation,
-                )
-            else:
-                terminal_outcome = None
-                request_generation = admitted_generation
-        if terminal_outcome is not None:
-            self._publish_terminal_schedule_outcome(terminal_outcome)
-            return terminal_outcome
-
+            if not self._can_admit_saliency_locked(request):
+                return self._decline_locked(request, _Reason.REQUEST_SUPERSEDED)
+            self._saliency_request_sequence = request.generation
+            self._saliency_request_owner = request
+            self._saliency_request_cleanup_events[request.generation] = Event()
         try:
             return self._prepare_and_start_post_training_saliency(
-                params=params,
-                target=target,
-                request_generation=request_generation,
-                methods=methods,
-                trainer=trainer,
-                token=token,
-                entries=entries,
+                request, params, entries
             )
         finally:
-            self._complete_post_training_saliency_request(request_generation)
+            with self._saliency_job_lock:
+                if self._saliency_request_owner is request:
+                    self._saliency_request_owner = None
+                self._saliency_request_cleanup_events.pop(request.generation).set()
+
+    def _can_admit_saliency_locked(self, request: _SaliencyRequest) -> bool:
+        if (
+            self._training_operation_owner is not None
+            or self.trainer is not request.trainer
+            or request.cancellation_epoch != self._saliency_cancellation_epoch
+            or request.generation != self._saliency_request_sequence + 1
+        ):
+            return False
+        outcome = read_training_terminal_outcome(request.trainer)
+        if (
+            outcome.state is not TrainingOutcomeState.COMPLETED
+            or outcome.run != request.target.run
+        ):
+            return False
+        incumbent = self._saliency_request_owner or self._saliency_job_owner
+        if incumbent is None or request.supersedes(incumbent):
+            return True
+        # Only a completed generation can be recomputed for the very same run.
+        status = self._post_training_saliency_status
+        return (
+            incumbent is self._saliency_job_owner
+            and request.trainer is incumbent.trainer
+            and request.target == incumbent.target
+            and status.generation == incumbent.generation
+            and status.phase.terminal
+        )
 
     def _prepare_and_start_post_training_saliency(
         self,
-        *,
+        request: _SaliencyRequest,
         params: dict,
-        target: PostTrainingSaliencyTarget,
-        request_generation: int,
-        methods: tuple[str, ...],
-        trainer: Trainer,
-        token: TrainingStateToken,
         entries: list[tuple[TrainingPlanHolder, TrainRecord]],
     ) -> PostTrainingSaliencyScheduleOutcome:
-        """Prepare one admitted request and CAS it into a worker generation."""
         records_by_holder: dict[TrainingPlanHolder, list[TrainRecord]] = {}
         for holder, record in entries:
             records_by_holder.setdefault(holder, []).append(record)
@@ -982,400 +912,121 @@ class TrainingManager:
                 for holder, records in records_by_holder.items()
             ]
         except Exception as exc:
-            logger.warning(
-                "Automatic saliency plan preparation failed",
-                exc_info=True,
-            )
-            return self._terminal_schedule_outcome(
-                target,
-                request_generation=request_generation,
-                methods=methods,
-                disposition=PostTrainingSaliencyScheduleDisposition.REJECTED,
-                reason=PostTrainingSaliencyScheduleReason.PLAN_PREPARATION_FAILED,
-                training_generation=token.generation,
-                diagnostic_type=type(exc).__name__,
-            )
-        if not plans:
-            return self._terminal_schedule_outcome(
-                target,
-                request_generation=request_generation,
-                methods=methods,
-                disposition=PostTrainingSaliencyScheduleDisposition.REJECTED,
-                reason=PostTrainingSaliencyScheduleReason.PLAN_PREPARATION_FAILED,
-                training_generation=token.generation,
-            )
-        if any(plan.tracker_generation != token.generation for plan in plans):
-            return self._terminal_schedule_outcome(
-                target,
-                request_generation=request_generation,
-                methods=methods,
-                disposition=PostTrainingSaliencyScheduleDisposition.STALE,
-                reason=PostTrainingSaliencyScheduleReason.TRAINING_GENERATION_CHANGED,
-                training_generation=token.generation,
-            )
-
+            return self._decline(request, _Reason.PLAN_PREPARATION_FAILED, exc)
+        if any(
+            plan.tracker_generation != request.training_generation for plan in plans
+        ):
+            return self._decline(request, _Reason.TRAINING_GENERATION_CHANGED)
         try:
-            request_is_current = self._cancel_post_training_saliency(
+            current = self._cancel_post_training_saliency(
                 wait=True,
-                request_generation=request_generation,
+                request_generation=request.generation,
             )
         except Exception as exc:
-            logger.warning(
-                "Automatic saliency could not retire the previous job",
-                exc_info=True,
-            )
-            return self._terminal_schedule_outcome(
-                target,
-                request_generation=request_generation,
-                methods=methods,
-                disposition=PostTrainingSaliencyScheduleDisposition.REJECTED,
-                reason=PostTrainingSaliencyScheduleReason.PREVIOUS_JOB_NOT_CANCELLED,
-                training_generation=token.generation,
-                diagnostic_type=type(exc).__name__,
-            )
-        if not request_is_current:
-            return self._terminal_schedule_outcome(
-                target,
-                request_generation=request_generation,
-                methods=methods,
-                disposition=PostTrainingSaliencyScheduleDisposition.STALE,
-                reason=PostTrainingSaliencyScheduleReason.REQUEST_SUPERSEDED,
-                training_generation=token.generation,
-            )
-        terminal_outcome = None
-        scheduled_outcome = None
+            return self._decline(request, _Reason.PREVIOUS_JOB_NOT_CANCELLED, exc)
         with self._training_pipeline_lock, self._saliency_job_lock:
-            request_owner = self._saliency_request_owner
-            if (
-                request_generation != self._saliency_request_sequence
-                or request_owner is None
-                or request_owner.generation != request_generation
-                or request_owner.target is not target
-                or request_owner.trainer is not trainer
-                or request_owner.training_generation != token.generation
-            ):
-                terminal_outcome = self._terminal_schedule_outcome_locked(
-                    target,
-                    request_generation=request_generation,
-                    methods=methods,
-                    disposition=PostTrainingSaliencyScheduleDisposition.STALE,
-                    reason=PostTrainingSaliencyScheduleReason.REQUEST_SUPERSEDED,
-                    training_generation=token.generation,
-                )
-            elif self.trainer is not trainer:
-                terminal_outcome = self._terminal_schedule_outcome_locked(
-                    target,
-                    request_generation=request_generation,
-                    methods=methods,
-                    disposition=PostTrainingSaliencyScheduleDisposition.STALE,
-                    reason=PostTrainingSaliencyScheduleReason.TRAINER_REPLACED,
-                    training_generation=token.generation,
-                )
-            else:
-                sequence = request_generation
-                cancel = Event()
-                cleanup_complete = Event()
-                try:
-                    thread = Thread(
-                        target=self._run_post_training_saliency,
-                        args=(
-                            sequence,
-                            cancel,
-                            cleanup_complete,
-                            trainer,
-                            target,
-                            token.generation,
-                            params,
-                            plans,
-                        ),
-                        name=f"xbrainlab-saliency-{target.run.run_id}",
-                        daemon=True,
-                    )
-                except Exception as exc:
-                    terminal_outcome = self._terminal_schedule_outcome_locked(
-                        target,
-                        request_generation=request_generation,
-                        methods=methods,
-                        disposition=(PostTrainingSaliencyScheduleDisposition.REJECTED),
-                        reason=(PostTrainingSaliencyScheduleReason.THREAD_START_FAILED),
-                        training_generation=token.generation,
-                        diagnostic_type=type(exc).__name__,
-                    )
-                else:
-                    self._saliency_job_sequence = sequence
-                    self._saliency_job_owner = _PostTrainingSaliencyOwnership(
-                        generation=sequence,
-                        target=target,
-                        trainer=trainer,
-                        training_generation=token.generation,
-                        cancellation_epoch=request_owner.cancellation_epoch,
-                    )
-                    self._saliency_request_owner = None
-                    self._saliency_job_cancel = cancel
-                    self._saliency_job_cleanup_complete = cleanup_complete
-                    self._saliency_job_thread = thread
-                    self._post_training_saliency_status = (
-                        PostTrainingSaliencyStatus.pending(
-                            generation=sequence,
-                            run=target.run,
-                            training_generation=token.generation,
-                            methods=methods,
-                        )
-                    )
-                    try:
-                        thread.start()
-                    except Exception as exc:
-                        failed_status = self._transition_post_training_saliency_locked(
-                            sequence,
-                            PostTrainingSaliencyPhase.FAILED,
-                            error_code=(
-                                PostTrainingSaliencyScheduleReason.THREAD_START_FAILED.value
-                            ),
-                            message=_POST_TRAINING_SALIENCY_SCHEDULE_MESSAGES[
-                                PostTrainingSaliencyScheduleReason.THREAD_START_FAILED
-                            ],
-                            diagnostic_type=type(exc).__name__,
-                        )
-                        self._saliency_job_cancel = None
-                        self._saliency_job_cleanup_complete = None
-                        self._saliency_job_thread = None
-                        if failed_status is None:
-                            raise RuntimeError(
-                                "saliency thread start failure lost lifecycle ownership"
-                            ) from exc
-                        terminal_outcome = PostTrainingSaliencyScheduleOutcome(
-                            disposition=(
-                                PostTrainingSaliencyScheduleDisposition.REJECTED
-                            ),
-                            reason=(
-                                PostTrainingSaliencyScheduleReason.THREAD_START_FAILED
-                            ),
-                            message=failed_status.message or "",
-                            status=failed_status,
-                        )
-                    else:
-                        status = self._post_training_saliency_status
-                        scheduled_outcome = PostTrainingSaliencyScheduleOutcome(
-                            disposition=(
-                                PostTrainingSaliencyScheduleDisposition.SCHEDULED
-                            ),
-                            reason=PostTrainingSaliencyScheduleReason.SCHEDULED,
-                            message=(status.message or "Saliency is waiting to start."),
-                            status=status,
-                        )
+            if not current or self._saliency_request_owner is not request:
+                return self._decline_locked(request, _Reason.REQUEST_SUPERSEDED)
+            if self.trainer is not request.trainer:
+                return self._decline_locked(request, _Reason.TRAINER_REPLACED)
+            return self._start_saliency_worker_locked(request, params, plans)
 
-        if terminal_outcome is not None:
-            self._publish_terminal_schedule_outcome(terminal_outcome)
-            return terminal_outcome
-        if scheduled_outcome is None:
-            raise RuntimeError("saliency scheduler did not publish an outcome")
-        return scheduled_outcome
-
-    def _terminal_schedule_outcome(
+    def _start_saliency_worker_locked(
         self,
-        target: PostTrainingSaliencyTarget,
-        *,
-        request_generation: int,
-        methods: tuple[str, ...],
-        disposition: PostTrainingSaliencyScheduleDisposition,
-        reason: PostTrainingSaliencyScheduleReason,
-        training_generation: int | None = None,
-        diagnostic_type: str | None = None,
+        request: _SaliencyRequest,
+        params: dict,
+        plans: list[SaliencyUpdatePlan],
     ) -> PostTrainingSaliencyScheduleOutcome:
-        """Publish one terminal acknowledgement for a request that did not start."""
-        if disposition is PostTrainingSaliencyScheduleDisposition.SCHEDULED:
-            raise ValueError("terminal schedule outcome cannot be scheduled")
-        with self._saliency_job_lock:
-            outcome = self._terminal_schedule_outcome_locked(
-                target,
-                request_generation=request_generation,
-                methods=methods,
-                disposition=disposition,
-                reason=reason,
-                training_generation=training_generation,
-                diagnostic_type=diagnostic_type,
+        # The worker waits for command completion and then takes the job lock.
+        # Publish its handles and pending status together only after start succeeds.
+        if request.training_generation is None:
+            raise RuntimeError("Saliency admission requires a training generation")
+        status = PostTrainingSaliencyStatus.pending(
+            generation=request.generation,
+            run=request.target.run,
+            training_generation=request.training_generation,
+            methods=request.methods,
+        )
+        cleanup = Event()
+        try:
+            thread = Thread(
+                target=self._run_post_training_saliency,
+                args=(request, cleanup, params, plans),
+                name=f"xbrainlab-saliency-{request.target.run.run_id}",
+                daemon=True,
             )
-        self._publish_terminal_schedule_outcome(outcome)
-        return outcome
-
-    def _publish_terminal_schedule_outcome(
-        self,
-        outcome: PostTrainingSaliencyScheduleOutcome,
-    ) -> None:
-        """Enter the terminal boundary only after scheduler locks are released."""
-        self._notify_post_training_saliency_terminal(outcome.status)
-
-    def _terminal_schedule_outcome_locked(
-        self,
-        target: PostTrainingSaliencyTarget,
-        *,
-        request_generation: int,
-        methods: tuple[str, ...],
-        disposition: PostTrainingSaliencyScheduleDisposition,
-        reason: PostTrainingSaliencyScheduleReason,
-        training_generation: int | None = None,
-        diagnostic_type: str | None = None,
-    ) -> PostTrainingSaliencyScheduleOutcome:
-        """Build a terminal acknowledgement while the saliency job lock is held."""
-        if disposition is PostTrainingSaliencyScheduleDisposition.SCHEDULED:
-            raise ValueError("terminal schedule outcome cannot be scheduled")
-        message = _POST_TRAINING_SALIENCY_SCHEDULE_MESSAGES[reason]
-        phase = (
-            PostTrainingSaliencyPhase.FAILED
-            if disposition is PostTrainingSaliencyScheduleDisposition.REJECTED
-            else PostTrainingSaliencyPhase.CANCELLED
-        )
-        status = PostTrainingSaliencyStatus(
-            phase=phase,
-            generation=request_generation,
-            run=target.run,
-            training_generation=training_generation,
-            methods=methods,
-            error_code=(
-                reason.value
-                if disposition is PostTrainingSaliencyScheduleDisposition.REJECTED
-                else None
-            ),
-            message=message,
-            diagnostic_type=(
-                diagnostic_type
-                if disposition is PostTrainingSaliencyScheduleDisposition.REJECTED
-                else None
-            ),
-        )
-        request_owner = self._saliency_request_owner
-        owns_admitted_request = (
-            request_owner is not None
-            and request_owner.generation == request_generation
-            and request_owner.target is target
-        )
-        pristine_lifecycle = (
-            self._saliency_job_owner is None
-            and request_owner is None
-            and self._saliency_request_sequence == 0
-            and self._post_training_saliency_status == PostTrainingSaliencyStatus.idle()
-        )
-        if owns_admitted_request or pristine_lifecycle:
-            if pristine_lifecycle:
-                self._saliency_request_sequence = request_generation
-            self._saliency_job_sequence = request_generation
-            if request_owner is not None:
-                self._saliency_job_owner = request_owner
-                self._saliency_request_owner = None
-            self._post_training_saliency_status = status
+            worker = _SaliencyWorker(thread, Event(), cleanup)
+            thread.start()
+        except Exception as exc:
+            return self._decline_locked(request, _Reason.THREAD_START_FAILED, exc)
+        self._saliency_worker = worker
+        self._saliency_job_owner = request
+        self._saliency_request_owner = None
+        self._post_training_saliency_status = status
         return PostTrainingSaliencyScheduleOutcome(
-            disposition=disposition,
-            reason=reason,
-            message=message,
+            disposition=PostTrainingSaliencyScheduleDisposition.SCHEDULED,
+            reason=_Reason.SCHEDULED,
+            message=status.message or "",
             status=status,
         )
 
-    def _admit_post_training_saliency_request_locked(
+    def _decline(
         self,
-        *,
-        target: PostTrainingSaliencyTarget,
-        trainer: object,
-        training_generation: int,
-        request_generation: int,
-        cancellation_epoch: int,
-    ) -> int | None:
-        """Claim scheduling only for the exact current and newer training lineage."""
-        if (
-            self._training_operation_owner is not None
-            or self.trainer is not trainer
-            or cancellation_epoch != self._saliency_cancellation_epoch
-            or request_generation != self._saliency_request_sequence + 1
-        ):
-            return None
-        outcome = read_training_terminal_outcome(trainer)
-        if (
-            outcome.state is not TrainingOutcomeState.COMPLETED
-            or outcome.run != target.run
-        ):
-            return None
-        incumbent = self._saliency_request_owner or self._saliency_job_owner
-        if incumbent is not None:
-            supersedes = self._target_supersedes_owner(
-                target=target,
-                trainer=trainer,
-                training_generation=training_generation,
-                owner=incumbent,
+        request: _SaliencyRequest,
+        reason: _Reason,
+        exc: Exception | None = None,
+    ) -> PostTrainingSaliencyScheduleOutcome:
+        if exc is not None:
+            logger.warning(
+                "Could not schedule saliency: %s", reason.value, exc_info=exc
             )
-            explicit_terminal_retry = (
-                incumbent is self._saliency_job_owner
-                and self._explicit_target_retries_terminal_owner_locked(
-                    target=target,
-                    trainer=trainer,
-                    owner=incumbent,
-                )
-            )
-            if not supersedes and not explicit_terminal_retry:
-                return None
-        self._saliency_request_sequence = request_generation
-        self._saliency_request_owner = _PostTrainingSaliencyOwnership(
-            generation=request_generation,
-            target=target,
-            trainer=trainer,
-            training_generation=training_generation,
-            cancellation_epoch=cancellation_epoch,
-        )
-        self._saliency_request_cleanup_events[request_generation] = Event()
-        return request_generation
-
-    def _explicit_target_retries_terminal_owner_locked(
-        self,
-        *,
-        target: PostTrainingSaliencyTarget,
-        trainer: object,
-        owner: _PostTrainingSaliencyOwnership,
-    ) -> bool:
-        """Allow a fresh explicit retry only after the exact owner is terminal."""
-        status = self._post_training_saliency_status
-        return bool(
-            trainer is owner.trainer
-            and target.run == owner.target.run
-            and target.finished_runs_after == owner.target.finished_runs_after
-            and status.generation == owner.generation
-            and status.phase
-            in {
-                PostTrainingSaliencyPhase.SUCCEEDED,
-                PostTrainingSaliencyPhase.FAILED,
-                PostTrainingSaliencyPhase.CANCELLED,
-            }
-        )
-
-    def _complete_post_training_saliency_request(self, generation: int) -> None:
-        """Release preparation ownership after worker publication or rejection."""
         with self._saliency_job_lock:
-            cleanup_complete = self._saliency_request_cleanup_events.pop(
-                generation,
-                None,
-            )
-            owner = self._saliency_request_owner
-            if owner is not None and owner.generation == generation:
-                self._saliency_request_owner = None
-        if cleanup_complete is not None:
-            cleanup_complete.set()
+            return self._decline_locked(request, reason, exc)
 
-    @staticmethod
-    def _target_supersedes_owner(
-        *,
-        target: PostTrainingSaliencyTarget,
-        trainer: object,
-        training_generation: int,
-        owner: _PostTrainingSaliencyOwnership,
-    ) -> bool:
-        """Compare training-run and finished-run lineage, independent of arrival."""
-        if owner.target is target:
-            return False
-        if trainer is not owner.trainer:
-            return True
-        previous = owner.target
-        if target.run.trainer_id != previous.run.trainer_id:
-            return True
-        return (
-            target.run.run_id > previous.run.run_id
-            and training_generation > owner.training_generation
+    def _decline_locked(
+        self,
+        request: _SaliencyRequest,
+        reason: _Reason,
+        exc: Exception | None = None,
+    ) -> PostTrainingSaliencyScheduleOutcome:
+        """A stale attempt gets an acknowledgement without overwriting its successor."""
+        failed = reason in {
+            _Reason.TRAINING_STATE_UNAVAILABLE,
+            _Reason.NO_FINISHED_RECORDS,
+            _Reason.PLAN_PREPARATION_FAILED,
+            _Reason.PREVIOUS_JOB_NOT_CANCELLED,
+            _Reason.THREAD_START_FAILED,
+        }
+        message = _POST_TRAINING_SALIENCY_SCHEDULE_MESSAGES[reason]
+        status = PostTrainingSaliencyStatus(
+            phase=PostTrainingSaliencyPhase.FAILED
+            if failed
+            else PostTrainingSaliencyPhase.CANCELLED,
+            generation=request.generation,
+            run=request.target.run,
+            training_generation=request.training_generation,
+            methods=request.methods,
+            error_code=reason.value if failed else None,
+            message=message,
+            diagnostic_type=type(exc).__name__ if exc else None,
+        )
+        if self._saliency_request_owner is request:
+            self._saliency_job_owner = request
+            self._saliency_request_owner = None
+            self._post_training_saliency_status = status
+        elif (
+            self._saliency_request_sequence == 0
+            and self._post_training_saliency_status == PostTrainingSaliencyStatus.idle()
+        ):
+            self._saliency_request_sequence = request.generation
+            self._post_training_saliency_status = status
+        return PostTrainingSaliencyScheduleOutcome(
+            disposition=PostTrainingSaliencyScheduleDisposition.REJECTED
+            if failed
+            else PostTrainingSaliencyScheduleDisposition.STALE,
+            reason=reason,
+            message=message,
+            status=status,
         )
 
     @staticmethod
@@ -1387,45 +1038,28 @@ class TrainingManager:
 
     def _run_post_training_saliency(
         self,
-        sequence: int,
-        cancel: Event,
+        request: _SaliencyRequest,
         cleanup_complete: Event,
-        trainer,
-        target: PostTrainingSaliencyTarget,
-        generation: int,
         params: dict,
-        plans: list,
+        plans: list[SaliencyUpdatePlan],
     ) -> None:
         """Compute outside shared locks, then compare-and-publish once."""
+
+        def should_cancel() -> bool:
+            with self._saliency_job_lock:
+                return not self._saliency_job_is_current_locked(request)
+
+        sequence = request.generation
         terminal_status: PostTrainingSaliencyStatus | None = None
         try:
-            from .training_plan import (  # noqa: PLC0415
-                publish_prepared_saliency_updates,
-            )
-
-            target.wait_for_command_completion()
+            request.target.wait_for_command_completion()
             with self._saliency_job_lock:
-                if not self._saliency_job_is_current_locked(
-                    sequence,
-                    cancel,
-                    trainer,
-                    target,
-                    generation,
-                ):
+                if not self._saliency_job_is_current_locked(request):
                     return
                 self._transition_post_training_saliency_locked(
                     sequence,
                     PostTrainingSaliencyPhase.RUNNING,
                     message="Saliency is being computed.",
-                )
-
-            def should_cancel() -> bool:
-                return not self._saliency_job_is_current(
-                    sequence,
-                    cancel,
-                    trainer,
-                    target,
-                    generation,
                 )
 
             epoch_data_fingerprints: dict[int, str] = {}
@@ -1437,102 +1071,76 @@ class TrainingManager:
                 )
                 for plan in plans
             ]
+            self._require_finished_selection(request.trainer, plans)
             with self._saliency_job_lock:
-                if not self._saliency_job_is_current_locked(
-                    sequence,
-                    cancel,
-                    trainer,
-                    target,
-                    generation,
-                ):
+                if not self._saliency_job_is_current_locked(request):
                     return
-                expected_members = {
-                    (id(plan.holder), id(record))
-                    for plan in plans
-                    for record, _previous_eval_record in plan.records
-                }
-                prepared_members = {
-                    (id(update.holder), id(record))
-                    for update in updates
-                    for record, _previous_eval_record, _eval_record in (
-                        update.eval_records
+                try:
+                    publish_prepared_saliency_updates(
+                        updates,
+                        expected_plans=plans,
+                        manager_params=params,
+                        publish_manager_params=self._publish_saliency_params,
                     )
-                }
-                if (
-                    not any(update.eval_records for update in updates)
-                    or prepared_members != expected_members
-                ):
+                except IncompleteSaliencyUpdateError as exc:
                     terminal_status = self._transition_post_training_saliency_locked(
                         sequence,
                         PostTrainingSaliencyPhase.FAILED,
                         error_code="evaluation_unavailable",
-                        message="Saliency unavailable: incomplete evaluation coverage.",
+                        message=str(exc),
                     )
                     return
-                publish_prepared_saliency_updates(
-                    updates,
-                    manager_params=params,
-                    publish_manager_params=self._publish_saliency_params,
-                )
                 terminal_status = self._transition_post_training_saliency_locked(
                     sequence,
                     PostTrainingSaliencyPhase.SUCCEEDED,
                     message="Saliency is available.",
                 )
+        except StaleSaliencyUpdateError:
+            logger.debug("Discarded stale post-training saliency result")
         except Exception as exc:
-            from ..exceptions import StaleSaliencyUpdateError  # noqa: PLC0415
-
-            if isinstance(exc, StaleSaliencyUpdateError):
-                logger.debug("Discarded stale post-training saliency result")
-                terminal_status = self._transition_post_training_saliency(
-                    sequence,
-                    PostTrainingSaliencyPhase.CANCELLED,
-                    message=_POST_TRAINING_SALIENCY_CANCELLED_MESSAGE,
-                )
-            elif is_cuda_oom_error(exc):
-                logger.warning(
-                    "Automatic post-training saliency ran out of GPU memory",
-                    exc_info=True,
-                )
-                terminal_status = self._transition_post_training_saliency(
+            oom = is_cuda_oom_error(exc)
+            logger.exception("Automatic post-training saliency failed")
+            with self._saliency_job_lock:
+                terminal_status = self._transition_post_training_saliency_locked(
                     sequence,
                     PostTrainingSaliencyPhase.FAILED,
-                    error_code="cuda_oom",
-                    message=_POST_TRAINING_SALIENCY_OOM_MESSAGE,
-                    diagnostic_type=type(exc).__name__,
-                )
-            else:
-                logger.exception("Automatic post-training saliency failed")
-                terminal_status = self._transition_post_training_saliency(
-                    sequence,
-                    PostTrainingSaliencyPhase.FAILED,
-                    error_code="computation_failed",
-                    message=_POST_TRAINING_SALIENCY_FAILED_MESSAGE,
+                    error_code="cuda_oom" if oom else "computation_failed",
+                    message=_POST_TRAINING_SALIENCY_OOM_MESSAGE
+                    if oom
+                    else _POST_TRAINING_SALIENCY_FAILED_MESSAGE,
                     diagnostic_type=type(exc).__name__,
                 )
         finally:
             import torch  # noqa: PLC0415
 
-            release_cuda_cache(torch)
-            cleanup_complete.set()
+            try:
+                release_cuda_cache(torch)
+            finally:
+                cleanup_complete.set()
+                self._finish_saliency_worker(request, terminal_status)
+
+    def _finish_saliency_worker(
+        self,
+        request: _SaliencyRequest,
+        status: PostTrainingSaliencyStatus | None,
+    ) -> None:
+        if status is None:
+            with self._saliency_job_lock:
+                status = self._transition_post_training_saliency_locked(
+                    request.generation,
+                    PostTrainingSaliencyPhase.CANCELLED,
+                    message=_POST_TRAINING_SALIENCY_CANCELLED_MESSAGE,
+                )
+        try:
+            if status is not None:
+                self._notify_post_training_saliency_terminal(status)
+        finally:
             with self._saliency_job_lock:
                 if (
-                    self._saliency_job_thread is current_thread()
-                    and terminal_status is None
+                    self._saliency_worker
+                    and self._saliency_worker.thread is current_thread()
                 ):
-                    terminal_status = self._transition_post_training_saliency_locked(
-                        sequence,
-                        PostTrainingSaliencyPhase.CANCELLED,
-                        message=_POST_TRAINING_SALIENCY_CANCELLED_MESSAGE,
-                    )
-            if terminal_status is not None:
-                self._notify_post_training_saliency_terminal(terminal_status)
-            with self._saliency_job_lock:
-                if self._saliency_job_thread is current_thread():
-                    self._saliency_job_thread = None
-                    self._saliency_job_cancel = None
-                    if self._saliency_job_cleanup_complete is cleanup_complete:
-                        self._saliency_job_cleanup_complete = None
+                    self._saliency_worker = None
 
     @staticmethod
     def _finished_record_entries(
@@ -1546,69 +1154,43 @@ class TrainingManager:
             if record.is_finished()
         ]
 
-    def _saliency_job_is_current(
-        self,
-        sequence: int,
-        cancel: Event,
-        trainer,
-        target: PostTrainingSaliencyTarget,
-        generation: int,
-    ) -> bool:
-        with self._saliency_job_lock:
-            return self._saliency_job_is_current_locked(
-                sequence,
-                cancel,
-                trainer,
-                target,
-                generation,
+    def _require_finished_selection(
+        self, trainer: Trainer | None, plans: list[SaliencyUpdatePlan]
+    ) -> None:
+        """Verify membership outside the job lock before the final generation check."""
+        if trainer is None:
+            raise StaleSaliencyUpdateError
+        current = self._finished_record_entries(trainer)
+        captured = [
+            (plan.holder, source.record) for plan in plans for source in plan.records
+        ]
+        if len(current) != len(captured) or any(
+            holder is not previous or record is not expected
+            for (holder, record), (previous, expected) in zip(
+                current, captured, strict=True
             )
+        ):
+            raise StaleSaliencyUpdateError
 
-    def _saliency_job_is_current_locked(
-        self,
-        sequence: int,
-        cancel: Event,
-        trainer,
-        target: PostTrainingSaliencyTarget,
-        generation: int,
-    ) -> bool:
-        owner = self._saliency_job_owner
+    def _saliency_job_is_current_locked(self, request: _SaliencyRequest) -> bool:
+        worker = self._saliency_worker
+        trainer = request.trainer
         if (
-            cancel.is_set()
-            or sequence != self._saliency_job_sequence
-            or owner is None
-            or owner.generation != sequence
-            or owner.target is not target
-            or self._saliency_job_cancel is not cancel
+            worker is None
+            or worker.cancel.is_set()
+            or self._saliency_job_owner is not request
+            or trainer is None
             or self.trainer is not trainer
         ):
             return False
         outcome = read_training_terminal_outcome(trainer)
         if (
             outcome.state is not TrainingOutcomeState.COMPLETED
-            or outcome.run != target.run
+            or outcome.run != request.target.run
         ):
             return False
         token = trainer.get_state_snapshot_token()
-        return token.stable and token.generation == generation
-
-    def _transition_post_training_saliency(
-        self,
-        generation: int,
-        phase: PostTrainingSaliencyPhase,
-        *,
-        error_code: str | None = None,
-        message: str | None = None,
-        diagnostic_type: str | None = None,
-    ) -> PostTrainingSaliencyStatus | None:
-        """Publish one lifecycle transition when the generation is still current."""
-        with self._saliency_job_lock:
-            return self._transition_post_training_saliency_locked(
-                generation,
-                phase,
-                error_code=error_code,
-                message=message,
-                diagnostic_type=diagnostic_type,
-            )
+        return token.stable and token.generation == request.training_generation
 
     def _transition_post_training_saliency_locked(
         self,
@@ -1643,111 +1225,21 @@ class TrainingManager:
         if not status.phase.terminal:
             return
         with self._saliency_job_lock:
-            if (
-                self._saliency_job_sequence != status.generation
-                or self._post_training_saliency_status != status
-            ):
+            if self._post_training_saliency_status != status:
                 return
         self._saliency_terminal_boundary.publish(status)
 
-    def _deliver_post_training_saliency_terminal(
-        self,
-        status: PostTrainingSaliencyStatus,
-    ) -> None:
-        """Serialize terminal callbacks by generation without holding manager locks."""
-        with self._saliency_terminal_delivery_lock:
-            if status.generation <= self._saliency_terminal_delivered_generation:
-                return
-            self._saliency_terminal_pending[status.generation] = status
-            self._saliency_terminal_delivery_idle.clear()
-            if self._saliency_terminal_delivery_active or self._delivery_retry.active:
-                return
-            self._saliency_terminal_delivery_active = True
-            self._delivery_retry.unavailable = False
-
-        self._drain_post_training_saliency_terminals()
-
-    def _drain_post_training_saliency_terminals(self) -> None:
-        """Commit the delivery ledger only after the observer handoff succeeds."""
-        while True:
-            with self._saliency_terminal_delivery_lock:
-                stale_generations = [
-                    generation
-                    for generation in self._saliency_terminal_pending
-                    if generation <= self._saliency_terminal_delivered_generation
-                ]
-                for stale_generation in stale_generations:
-                    self._saliency_terminal_pending.pop(stale_generation, None)
-                pending_generations = [
-                    generation
-                    for generation in self._saliency_terminal_pending
-                    if generation > self._saliency_terminal_delivered_generation
-                ]
-                if not pending_generations:
-                    self._saliency_terminal_delivery_active = False
-                    self._delivery_retry.unavailable = False
-                    self._saliency_terminal_delivery_idle.set()
-                    return
-                generation = min(pending_generations)
-                terminal_status = self._saliency_terminal_pending[generation]
-
-            try:
-                delivered = self._saliency_lifecycle_events.notify(
-                    _POST_TRAINING_SALIENCY_TERMINAL_EVENT,
-                    terminal_status,
-                )
-            except Exception:
-                logger.exception(
-                    "Could not hand off terminal saliency status to observers"
-                )
-                delivered = False
-            if delivered is False:
-                with self._saliency_terminal_delivery_lock:
-                    self._saliency_terminal_delivery_active = False
-                self._delivery_retry.schedule()
-                return
-
-            with self._saliency_terminal_delivery_lock:
-                if (
-                    self._saliency_terminal_pending.get(generation) == terminal_status
-                    and generation > self._saliency_terminal_delivered_generation
-                ):
-                    self._saliency_terminal_pending.pop(generation, None)
-                    self._saliency_terminal_delivered_generation = generation
-                    self._delivery_retry.unavailable = False
-
     def retry_post_training_saliency_terminal_delivery(self) -> None:
         """Retry retained notifications without waiting for an external state change."""
-        self._resume_saliency_delivery()
+        self._terminal_delivery.resume()
 
-    def _resume_saliency_delivery(self, worker: Thread | None = None) -> None:
-        with self._saliency_terminal_delivery_lock:
-            if worker is not None and not self._delivery_retry.claim_locked(worker):
-                return
-            if self._saliency_terminal_delivery_active:
-                return
-            if not self._saliency_terminal_pending:
-                self._delivery_retry.unavailable = False
-                self._saliency_terminal_delivery_idle.set()
-                return
-            self._saliency_terminal_delivery_active = True
-            self._delivery_retry.unavailable = False
-        self._drain_post_training_saliency_terminals()
-
-    def wait_for_saliency_terminal_delivery(
-        self,
-        timeout: float | None = None,
-    ) -> bool:
-        """Wait for retryable terminal observer handoffs in lifecycle tests."""
-        return self._saliency_terminal_delivery_idle.wait(timeout=timeout)
+    def wait_for_saliency_terminal_delivery(self, timeout: float | None = None) -> bool:
+        return self._terminal_delivery.idle.wait(timeout)
 
     def discard_post_training_saliency_terminal_delivery(self) -> None:
         """Release retained terminal delivery work during permanent shutdown."""
-        with self._saliency_terminal_delivery_lock:
-            self._delivery_retry.discard_locked()
-            self._saliency_terminal_pending.clear()
-            self._saliency_terminal_delivery_active = False
-            self._saliency_terminal_delivery_idle.set()
+        with self._terminal_delivery.lock:
+            self._terminal_delivery.discard_locked()
 
     def _cancel_post_training_saliency(
         self,
@@ -1766,42 +1258,21 @@ class TrainingManager:
             if request_generation is None:
                 self._saliency_cancellation_epoch += 1
                 self._saliency_request_owner = None
-            cancel = self._saliency_job_cancel
-            cleanup_complete = self._saliency_job_cleanup_complete
-            thread = self._saliency_job_thread
+            worker = self._saliency_worker
             terminal = self._post_training_saliency_status.phase.terminal
-            if cancel is not None:
-                cancel.set()
-            if thread is not None:
+            if worker is not None:
+                worker.cancel.set()
                 cancelled_status = self._transition_post_training_saliency_locked(
-                    self._saliency_job_sequence,
+                    self._post_training_saliency_status.generation,
                     PostTrainingSaliencyPhase.CANCELLED,
                     message=_POST_TRAINING_SALIENCY_CANCELLED_MESSAGE,
                 )
         if cancelled_status is not None:
             self._notify_post_training_saliency_terminal(cancelled_status)
-        completed_thread: Thread | None = None
-        if (
-            wait
-            and terminal
-            and cleanup_complete is not None
-            and thread is not None
-            and thread is not current_thread()
-        ):
-            cleanup_complete.wait(
-                timeout=_POST_TRAINING_SALIENCY_CANCEL_WAIT_SECONDS,
-            )
-            if not cleanup_complete.is_set():
-                logger.warning(
-                    "Post-training saliency cleanup did not finish within %.2fs",
-                    _POST_TRAINING_SALIENCY_CANCEL_WAIT_SECONDS,
-                )
-                raise SaliencyCancellationTimeoutError
-            completed_thread = thread
         if wait and not self._wait_for_saliency_work(
             timeout=_POST_TRAINING_SALIENCY_CANCEL_WAIT_SECONDS,
             exclude_request_generation=request_generation,
-            completed_thread=completed_thread,
+            cleanup_only=worker if terminal else None,
         ):
             logger.warning(
                 "Post-training saliency did not stop within %.2fs; "
@@ -1809,12 +1280,6 @@ class TrainingManager:
                 _POST_TRAINING_SALIENCY_CANCEL_WAIT_SECONDS,
             )
             raise SaliencyCancellationTimeoutError
-        if thread is not None and not thread.is_alive():
-            with self._saliency_job_lock:
-                if self._saliency_job_thread is thread:
-                    self._saliency_job_thread = None
-                    self._saliency_job_cancel = None
-                    self._saliency_job_cleanup_complete = None
         return True
 
     def _retire_post_training_saliency_status(self) -> None:
@@ -1823,10 +1288,9 @@ class TrainingManager:
             self._saliency_cancellation_epoch += 1
             self._saliency_request_sequence += 1
             self._saliency_request_owner = None
-            self._saliency_job_sequence = self._saliency_request_sequence
             self._saliency_job_owner = None
             self._post_training_saliency_status = PostTrainingSaliencyStatus.idle(
-                generation=self._saliency_job_sequence,
+                generation=self._saliency_request_sequence,
             )
 
     def wait_for_saliency_job(self, timeout: float | None = None) -> bool:
@@ -1838,45 +1302,40 @@ class TrainingManager:
         *,
         timeout: float | None,
         exclude_request_generation: int | None = None,
-        completed_thread: Thread | None = None,
+        cleanup_only: _SaliencyWorker | None = None,
     ) -> bool:
-        """Wait for request preparation and worker cleanup across handoff races."""
+        """Use one deadline across preparation, worker handoff, and cleanup."""
         deadline = None if timeout is None else monotonic() + max(0.0, timeout)
+
+        def remaining() -> float | None:
+            return None if deadline is None else max(0.0, deadline - monotonic())
+
         while True:
             with self._saliency_job_lock:
-                request_events = tuple(
+                preparations = self._saliency_request_cleanup_events
+                events = [
                     event
-                    for generation, event in (
-                        self._saliency_request_cleanup_events.items()
-                    )
+                    for generation, event in preparations.items()
                     if generation != exclude_request_generation
-                )
-                thread = self._saliency_job_thread
-            current = current_thread()
-            active_thread = (
-                thread
-                if (
-                    thread is not None
-                    and thread is not current
-                    and thread is not completed_thread
-                    and thread.is_alive()
-                )
-                else None
-            )
-            if not request_events and active_thread is None:
+                ]
+                worker = self._saliency_worker
+                thread = None
+                if worker is not None and worker.thread is not current_thread():
+                    # A terminal callback may itself be waiting on the command lock.
+                    # For GPU reuse only its resource cleanup must have completed.
+                    if worker is cleanup_only:
+                        if not worker.cleanup_complete.is_set():
+                            events.append(worker.cleanup_complete)
+                    else:
+                        thread = worker.thread
+            if not events and thread is None:
                 return True
-            for event in request_events:
-                remaining = (
-                    None if deadline is None else max(0.0, deadline - monotonic())
-                )
-                if not event.wait(timeout=remaining):
+            for event in events:
+                if not event.wait(timeout=remaining()):
                     return False
-            if active_thread is not None:
-                remaining = (
-                    None if deadline is None else max(0.0, deadline - monotonic())
-                )
-                active_thread.join(timeout=remaining)
-                if active_thread.is_alive():
+            if thread is not None:
+                thread.join(timeout=remaining())
+                if thread.is_alive():
                     return False
 
     def cancel_saliency_job(self) -> None:
@@ -1952,7 +1411,6 @@ class TrainingManager:
                 saliency_status=boundary.saliency_status,
                 saliency_request_sequence=self._saliency_request_sequence,
                 saliency_cancellation_epoch=self._saliency_cancellation_epoch,
-                saliency_job_sequence=self._saliency_job_sequence,
             )
 
     def restore_startup_rollback_snapshot(
@@ -1994,7 +1452,6 @@ class TrainingManager:
                 self.trainer = cast(Any, trainer)
                 self._saliency_request_sequence = snapshot.saliency_request_sequence
                 self._saliency_cancellation_epoch = snapshot.saliency_cancellation_epoch
-                self._saliency_job_sequence = snapshot.saliency_job_sequence
                 self._post_training_saliency_status = snapshot.saliency_status
         finally:
             with self._training_pipeline_lock:
@@ -2089,11 +1546,8 @@ class TrainingManager:
 
     def _has_active_saliency_work_locked(self) -> bool:
         return bool(
-            self._saliency_request_owner is not None
-            or self._saliency_request_cleanup_events
-            or self._saliency_job_thread is not None
-            or self._saliency_job_cancel is not None
-            or self._saliency_job_cleanup_complete is not None
+            self._saliency_request_cleanup_events
+            or self._saliency_worker is not None
             or self._post_training_saliency_status.phase
             in {
                 PostTrainingSaliencyPhase.PENDING,

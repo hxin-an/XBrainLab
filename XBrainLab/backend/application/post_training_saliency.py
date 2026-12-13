@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from threading import Event, Lock, Thread
 
-from XBrainLab.backend.training.lifecycle import SaliencyDeliveryRetry
+from XBrainLab.backend.training.lifecycle import (
+    SaliencyDelivery,
+    SaliencyTerminalDeliveryState,
+)
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingLifecycleEvent,
 )
-from XBrainLab.backend.utils.logger import logger
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,17 +41,6 @@ class SaliencyTerminalNotification:
             raise TypeError("saliency visualization batch generation is invalid")
 
 
-@dataclass(frozen=True, slots=True)
-class SaliencyTerminalDeliveryState:
-    """Immutable truth for one post-command terminal delivery boundary."""
-
-    pending_generations: tuple[int, ...]
-    active_generation: int | None
-    delivered_generation: int
-    retry_owner_active: bool
-    retry_unavailable: bool
-
-
 @dataclass(slots=True)
 class _SaliencyNotificationReservation:
     notification: SaliencyTerminalNotification
@@ -65,21 +54,9 @@ class PostCommandSaliencyNotificationBoundary:
         self,
         deliver: Callable[[SaliencyTerminalNotification], object],
     ) -> None:
-        self._deliver = deliver
-        self._delivery_lock = Lock()
+        self._delivery = SaliencyDelivery(deliver, delivered=-1)
         self._committed_generation = -1
-        self._delivered_generation = -1
         self._reservations: dict[int, _SaliencyNotificationReservation] = {}
-        self._delivery_queue: deque[SaliencyTerminalNotification] = deque()
-        self._delivering = False
-        self._delivery_idle = Event()
-        self._delivery_idle.set()
-        self._delivery_retry = SaliencyDeliveryRetry(
-            self._delivery_lock,
-            self._delivery_idle,
-            lambda: bool(self._delivery_queue),
-            self._resume_saliency_delivery,
-        )
         self._pending: ContextVar[list[SaliencyTerminalNotification] | None] = (
             ContextVar(
                 f"xbrainlab_saliency_notifications_{id(self)}",
@@ -112,7 +89,7 @@ class PostCommandSaliencyNotificationBoundary:
         if not isinstance(notification, SaliencyTerminalNotification):
             raise TypeError("saliency terminal notification is invalid")
         generation = notification.status.generation
-        with self._delivery_lock:
+        with self._delivery.lock:
             if generation <= self._committed_generation:
                 return False
             if self._reservations and generation <= max(self._reservations):
@@ -127,7 +104,7 @@ class PostCommandSaliencyNotificationBoundary:
         if not isinstance(notification, SaliencyTerminalNotification):
             raise TypeError("saliency terminal notification is invalid")
         generation = notification.status.generation
-        with self._delivery_lock:
+        with self._delivery.lock:
             reservation = self._reservations.get(generation)
             if reservation is None or reservation.notification != notification:
                 return False
@@ -141,7 +118,7 @@ class PostCommandSaliencyNotificationBoundary:
         generation = notification.status.generation
         pending = self._pending.get()
         if pending is not None:
-            with self._delivery_lock:
+            with self._delivery.lock:
                 reservation = self._reservations.get(generation)
                 if reservation is None or reservation.notification != notification:
                     raise RuntimeError(
@@ -174,9 +151,8 @@ class PostCommandSaliencyNotificationBoundary:
         if not batch:
             return frozenset()
 
-        should_drain = False
-        with self._delivery_lock:
-            accepted: list[SaliencyTerminalNotification] = []
+        with self._delivery.lock:
+            accepted: dict[int, SaliencyTerminalNotification] = {}
             committed_generation = self._committed_generation
             for notification in batch:
                 generation = notification.status.generation
@@ -187,28 +163,16 @@ class PostCommandSaliencyNotificationBoundary:
                     )
                 if generation <= committed_generation:
                     continue
-                accepted.append(notification)
+                accepted[generation] = notification
                 committed_generation = generation
 
-            accepted_generations = frozenset(
-                item.status.generation for item in accepted
-            )
-            if accepted:
-                replacement_queue = self._delivery_queue.copy()
-                replacement_queue.extend(accepted)
-                self._delivery_queue = replacement_queue
-                self._delivery_idle.clear()
-
+            accepted_generations = frozenset(accepted)
+            self._delivery.enqueue_locked(accepted)
             for notification in batch:
                 self._reservations.pop(notification.status.generation)
             self._committed_generation = committed_generation
-            if self._delivery_queue and not self._delivering:
-                self._delivering = True
-                self._delivery_retry.unavailable = False
-                should_drain = True
 
-        if should_drain:
-            self._drain_delivery_queue()
+        self._delivery.resume()
         return accepted_generations
 
     def _rollback_staged_deliveries(
@@ -216,7 +180,7 @@ class PostCommandSaliencyNotificationBoundary:
         notifications: Iterable[SaliencyTerminalNotification],
     ) -> None:
         """Release an uncommitted capture batch after queue handoff failure."""
-        with self._delivery_lock:
+        with self._delivery.lock:
             for notification in notifications:
                 generation = notification.status.generation
                 reservation = self._reservations.get(generation)
@@ -227,90 +191,21 @@ class PostCommandSaliencyNotificationBoundary:
                 ):
                     self._reservations.pop(generation)
 
-    def _drain_delivery_queue(self) -> None:
-        """Invoke callbacks outside the ledger lock and commit after acknowledgement."""
-        while True:
-            with self._delivery_lock:
-                if not self._delivery_queue:
-                    self._delivering = False
-                    self._delivery_retry.unavailable = False
-                    self._delivery_idle.set()
-                    return
-                notification = self._delivery_queue[0]
-                generation = notification.status.generation
-                if generation <= self._delivered_generation:
-                    self._delivery_queue.popleft()
-                    continue
-            try:
-                delivered = self._deliver(notification) is not False
-            except Exception:
-                logger.exception("Could not deliver terminal saliency notification")
-                delivered = False
-            if not delivered:
-                with self._delivery_lock:
-                    self._delivering = False
-                self._delivery_retry.schedule()
-                return
-            with self._delivery_lock:
-                if self._delivery_queue and self._delivery_queue[0] == notification:
-                    self._delivery_queue.popleft()
-                self._delivered_generation = max(
-                    self._delivered_generation,
-                    generation,
-                )
-                self._delivery_retry.unavailable = False
-
     def retry_pending(self) -> None:
-        """Retry retained notifications without waiting for an external state change."""
-        self._resume_saliency_delivery()
-
-    def _resume_saliency_delivery(self, worker: Thread | None = None) -> None:
-        with self._delivery_lock:
-            if worker is not None and not self._delivery_retry.claim_locked(worker):
-                return
-            if self._delivering:
-                return
-            if not self._delivery_queue:
-                self._delivery_retry.unavailable = False
-                self._delivery_idle.set()
-                return
-            self._delivering = True
-            self._delivery_retry.unavailable = False
-        self._drain_delivery_queue()
+        self._delivery.resume()
 
     def has_delivered_generation(self, generation: int) -> bool:
-        """Return whether callbacks acknowledged this generation or a newer one."""
-        with self._delivery_lock:
-            return generation <= self._delivered_generation
+        with self._delivery.lock:
+            return generation <= self._delivery.delivered
 
     def delivery_state(self) -> SaliencyTerminalDeliveryState:
-        """Return queue, acknowledgement, and retry-owner truth atomically."""
-        with self._delivery_lock:
-            pending_generations = tuple(
-                item.status.generation for item in self._delivery_queue
-            )
-            active_generation = (
-                pending_generations[0]
-                if self._delivering and pending_generations
-                else None
-            )
-            return SaliencyTerminalDeliveryState(
-                pending_generations=pending_generations,
-                active_generation=active_generation,
-                delivered_generation=self._delivered_generation,
-                retry_owner_active=self._delivery_retry.active,
-                retry_unavailable=self._delivery_retry.unavailable,
-            )
+        return self._delivery.state()
 
     def wait_for_idle(self, timeout: float | None = None) -> bool:
-        """Wait until no committed notification still needs acknowledgement."""
-        return self._delivery_idle.wait(timeout=timeout)
+        return self._delivery.idle.wait(timeout)
 
     def discard_pending(self) -> None:
         """Abandon all undelivered work during permanent application close."""
-        with self._delivery_lock:
-            self._delivery_retry.discard_locked()
-            self._delivery_queue.clear()
+        with self._delivery.lock:
+            self._delivery.discard_locked()
             self._reservations.clear()
-            self._delivering = False
-            self._delivery_idle.set()

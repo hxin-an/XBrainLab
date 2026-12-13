@@ -23,10 +23,10 @@ from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import EvalRecord, RecordKey
 from XBrainLab.backend.training.record.artifact_store import load_model_state_dict
+from XBrainLab.backend.training.saliency_update import publish_prepared_saliency_updates
 from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import (
     TrainingPlanHolder,
-    publish_prepared_saliency_updates,
 )
 
 _HEALTHY_PROVIDER = BraindecodeProviderStatus(

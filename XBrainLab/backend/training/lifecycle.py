@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from threading import Event, Lock, Thread, Timer, current_thread
 from time import monotonic
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, TypeVar
 
 from XBrainLab.backend.training.state import (
     TrainingLifecycleEvent,
@@ -89,23 +89,101 @@ class TrainingProductPort(Protocol):
 RETRY_DELAY = 0.05
 
 
-class SaliencyDeliveryRetry:
-    """Schedule one wakeup under the owning queue's lock and idle signal."""
+@dataclass(frozen=True, slots=True)
+class SaliencyTerminalDeliveryState:
+    """Queue and acknowledgement state at one delivery boundary."""
+
+    pending_generations: tuple[int, ...]
+    active_generation: int | None
+    delivered_generation: int
+    retry_owner_active: bool
+    retry_unavailable: bool
+
+
+_Notification = TypeVar("_Notification")
+
+
+class SaliencyDelivery(Generic[_Notification]):
+    """Serialize saliency callbacks and retry unacknowledged generations."""
 
     def __init__(
-        self,
-        lock: Lock,
-        idle: Event,
-        pending: Callable[[], bool],
-        resume: Callable[[Thread], None],
+        self, deliver: Callable[[_Notification], object], *, delivered: int
     ) -> None:
-        self._lock = lock
-        self._idle = idle
-        self._pending = pending
-        self._resume = resume
+        self.lock = Lock()
+        self.idle = Event()
+        self.idle.set()
+        self._deliver = deliver
+        self._pending: dict[int, _Notification] = {}
+        self._delivering: int | None = None
+        self.delivered = delivered
         self._timer: Timer | None = None
         self._fallback: Thread | None = None
         self.unavailable = False
+
+    def state(self) -> SaliencyTerminalDeliveryState:
+        with self.lock:
+            return SaliencyTerminalDeliveryState(
+                tuple(sorted(self._pending)),
+                self._delivering,
+                self.delivered,
+                self.active,
+                self.unavailable,
+            )
+
+    def publish(self, generation: int, value: _Notification) -> None:
+        with self.lock:
+            if generation <= self.delivered:
+                return
+            self._pending[generation] = value
+            self.idle.clear()
+            if self.active:
+                return
+        self.resume()
+
+    def enqueue_locked(self, batch: dict[int, _Notification]) -> None:
+        """Commit the complete command batch or leave the previous queue intact."""
+        if batch:
+            self._pending = self._pending | batch
+            self.idle.clear()
+
+    def resume(self, worker: Thread | None = None) -> None:
+        with self.lock:
+            if worker is not None and not self.claim_locked(worker):
+                return
+            if self._delivering is not None:
+                return
+            self.unavailable = False
+            if not self._pending:
+                self.idle.set()
+                return
+            self._delivering = min(self._pending)
+
+        while True:
+            with self.lock:
+                generation = self._delivering
+                if generation is None:
+                    return
+                notification = self._pending[generation]
+            try:
+                acknowledged = self._deliver(notification) is not False
+            except Exception:
+                logger.exception("Could not deliver terminal saliency notification")
+                acknowledged = False
+            with self.lock:
+                if self._delivering != generation:
+                    return  # Shutdown discarded this delivery.
+                self._delivering = None
+                if not acknowledged:
+                    break
+                self.delivered = generation
+                for old in tuple(self._pending):
+                    if old <= generation:
+                        del self._pending[old]
+                if not self._pending:
+                    self.idle.set()
+                    return
+                self._delivering = min(self._pending)
+        self.schedule()
 
     @property
     def active(self) -> bool:
@@ -117,10 +195,10 @@ class SaliencyDeliveryRetry:
         for use_timer in (True, False):
             worker: Thread | None = None
             try:
-                with self._lock:
-                    if not self._pending():
+                with self.lock:
+                    if not self._pending:
                         self.unavailable = False
-                        self._idle.set()
+                        self.idle.set()
                         return
                     if self.active:
                         return
@@ -137,24 +215,24 @@ class SaliencyDeliveryRetry:
                         self._fallback = worker
                 worker.start()
             except Exception:
-                with self._lock:
+                with self.lock:
                     if worker is self._timer:
                         self._timer = None
                     if worker is self._fallback:
                         self._fallback = None
-                    if not use_timer and self._pending() and not self.active:
+                    if not use_timer and self._pending and not self.active:
                         self.unavailable = True
-                        self._idle.clear()
+                        self.idle.clear()
                 logger.exception("Could not schedule delayed saliency delivery")
             else:
                 return
 
     def _wait_then_wake(self) -> None:
-        self._idle.wait(RETRY_DELAY)
+        self.idle.wait(RETRY_DELAY)
         self._wake()
 
     def _wake(self) -> None:
-        self._resume(current_thread())
+        self.resume(current_thread())
 
     def claim_locked(self, worker: Thread) -> bool:
         """Transfer the wakeup to the drainer under the same queue lock."""
@@ -168,6 +246,9 @@ class SaliencyDeliveryRetry:
 
     def discard_locked(self) -> None:
         """Release pending wakeups when the queue is discarded under its lock."""
+        self._pending.clear()
+        self._delivering = None
+        self.idle.set()
         if self._timer is not None:
             self._timer.cancel()
         self._timer = None

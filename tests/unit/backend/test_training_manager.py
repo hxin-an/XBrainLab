@@ -15,7 +15,6 @@ from XBrainLab.backend.exceptions import (
     StaleTrainingPipelineMutationError,
 )
 from XBrainLab.backend.training.manager import (
-    PostTrainingSaliencyTarget,
     TrainingManager,
 )
 from XBrainLab.backend.training.model_holder import ModelHolder
@@ -174,19 +173,6 @@ class TestTrainingPipelineMutationBoundary:
         assert manager.trainer is trainer
         assert trainer.clean_calls == []
 
-    def test_compare_and_retire_rejects_new_saliency_cleanup_owner(self) -> None:
-        manager = TrainingManager()
-        trainer = _StablePipelineTrainer()
-        manager.trainer = cast(Any, trainer)
-        boundary = manager.capture_pipeline_mutation_boundary()
-        manager._saliency_job_cleanup_complete = Event()
-
-        with pytest.raises(StaleTrainingPipelineMutationError):
-            manager.retire_trainer_if_current(boundary)
-
-        assert manager.trainer is trainer
-        assert trainer.clean_calls == []
-
     def test_compare_and_retire_rejects_unknown_trainer_outcome(self) -> None:
         manager = TrainingManager()
         trainer = _StablePipelineTrainer(
@@ -284,15 +270,6 @@ class TestTrainingPipelineMutationBoundary:
         assert trainer.clean_calls == []
         assert manager._training_operation_owner is None
 
-    def test_terminal_worker_handle_counts_as_active_saliency_work(self) -> None:
-        manager = TrainingManager()
-        manager._saliency_job_thread = cast(Any, object())
-
-        boundary = manager.capture_pipeline_mutation_boundary()
-
-        assert manager.has_active_saliency_work() is True
-        assert boundary.saliency_work_active is True
-
     def test_startup_rollback_restores_quiescent_trainer_and_saliency_truth(
         self,
     ) -> None:
@@ -323,7 +300,6 @@ class TestTrainingPipelineMutationBoundary:
         manager.trainer = trainer
         manager._saliency_request_sequence = 4
         manager._saliency_cancellation_epoch = 7
-        manager._saliency_job_sequence = 4
         manager._post_training_saliency_status = PostTrainingSaliencyStatus.idle(
             generation=4,
         )
@@ -347,7 +323,6 @@ class TestTrainingPipelineMutationBoundary:
         )
         assert manager._saliency_request_sequence == 4
         assert manager._saliency_cancellation_epoch == 7
-        assert manager._saliency_job_sequence == 4
         assert manager.has_active_saliency_work() is False
         assert manager._training_operation_owner is None
 
@@ -827,88 +802,61 @@ class TestSaliencyParams:
 
         assert plan_holder.saliency_params == params
 
-    def test_manual_saliency_computation_does_not_hold_pipeline_lock(self) -> None:
-        compute_started = Event()
-        release_compute = Event()
-
-        class _Holder:
-            def prepare_saliency_update(self, _params):
-                compute_started.set()
-                assert release_compute.wait(timeout=2.0)
-                return MagicMock()
-
-        class _Trainer:
-            def get_training_plan_holders(self):
-                return [_Holder()]
-
-        manager = TrainingManager()
-        manager.trainer = cast(Any, _Trainer())
-        worker = Thread(
-            target=manager.set_saliency_params,
-            args=({"SmoothGrad": {"n_samples": 5}},),
-            daemon=True,
-        )
-
-        with patch(
-            "XBrainLab.backend.training.training_plan."
-            "publish_prepared_saliency_updates",
-        ):
-            worker.start()
-            assert compute_started.wait(timeout=1.0)
-            acquired = manager._training_pipeline_lock.acquire(timeout=0.25)
-            if acquired:
-                manager._training_pipeline_lock.release()
-            release_compute.set()
-            worker.join(timeout=1.0)
-
-        assert acquired
-        assert not worker.is_alive()
-
-    def test_manual_saliency_discards_result_after_trainer_replacement(self) -> None:
+    @pytest.mark.parametrize("replace_trainer", [False, True])
+    def test_manual_saliency_rechecks_trainer_after_unlocked_compute(
+        self, monkeypatch, replace_trainer
+    ):
         compute_started = Event()
         release_compute = Event()
         errors: list[BaseException] = []
-
-        class _Holder:
-            def prepare_saliency_update(self, _params):
-                compute_started.set()
-                assert release_compute.wait(timeout=2.0)
-                return MagicMock()
-
-        class _Trainer:
-            def get_training_plan_holders(self):
-                return [_Holder()]
-
         manager = TrainingManager()
-        original = _Trainer()
-        replacement = _Trainer()
-        manager.trainer = cast(Any, original)
+        holder = object.__new__(TrainingPlanHolder)
+        holder.train_record_list = []
+        holder._state_tracker = None
+        holder.saliency_params = {}
+        original = Trainer([holder])
+        manager.trainer = original
+        params = {"SmoothGrad": {"n_samples": 5}}
+        prepare = holder.prepare_saliency_update
+
+        def pause(params):
+            prepared = prepare(params)
+            compute_started.set()
+            assert release_compute.wait(timeout=2.0)
+            return prepared
+
+        monkeypatch.setattr(holder, "prepare_saliency_update", pause)
 
         def compute() -> None:
             try:
-                manager.set_saliency_params({"SmoothGrad": {"n_samples": 5}})
+                manager.set_saliency_params(params)
             except BaseException as exc:
                 errors.append(exc)
 
         worker = Thread(target=compute, daemon=True)
-        with patch(
-            "XBrainLab.backend.training.training_plan."
-            "publish_prepared_saliency_updates",
-        ) as publish:
-            worker.start()
-            assert compute_started.wait(timeout=1.0)
-            with manager._training_pipeline_lock:
-                manager.trainer = cast(Any, replacement)
+        worker.start()
+        assert compute_started.wait(timeout=1.0)
+        try:
+            assert manager._training_pipeline_lock.acquire(timeout=0.25)
+            try:
+                if replace_trainer:
+                    manager.trainer = Trainer([])
+            finally:
+                manager._training_pipeline_lock.release()
+        finally:
             release_compute.set()
             worker.join(timeout=1.0)
-
         assert not worker.is_alive()
-        assert len(errors) == 1
-        assert isinstance(errors[0], StaleSaliencyUpdateError)
-        assert manager.trainer is replacement
-        assert manager.saliency_params is None
         assert manager._training_operation_owner is None
-        publish.assert_not_called()
+        if replace_trainer:
+            assert len(errors) == 1
+            assert isinstance(errors[0], StaleSaliencyUpdateError)
+            assert manager.trainer is not original
+            assert manager.saliency_params is None
+            assert holder.saliency_params == {}
+        else:
+            assert not errors
+            assert holder.saliency_params == manager.saliency_params == params
 
     def test_manual_saliency_releases_lease_when_plan_snapshot_fails(self) -> None:
         manager = TrainingManager()
@@ -922,33 +870,6 @@ class TestSaliencyParams:
             manager.set_saliency_params({"SmoothGrad": {"n_samples": 5}})
 
         assert manager._training_operation_owner is None
-
-    def test_automatic_saliency_admission_is_blocked_by_training_operation(
-        self,
-    ) -> None:
-        manager = TrainingManager()
-        trainer = _StablePipelineTrainer()
-        manager.trainer = cast(Any, trainer)
-        run = trainer.get_terminal_outcome().run
-        assert run is not None
-        target = PostTrainingSaliencyTarget(
-            run=run,
-            finished_runs_after=1,
-        )
-
-        with manager._training_pipeline_lock, manager._saliency_job_lock:
-            lease = manager._begin_training_operation_locked()
-            admitted = manager._admit_post_training_saliency_request_locked(
-                target=target,
-                trainer=trainer,
-                training_generation=trainer.generation,
-                request_generation=1,
-                cancellation_epoch=manager._saliency_cancellation_epoch,
-            )
-            manager._finish_training_operation_locked(lease)
-
-        assert admitted is None
-        assert manager._saliency_request_owner is None
 
 
 class TestCleanTrainer:

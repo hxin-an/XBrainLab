@@ -7,7 +7,6 @@ import os
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -16,7 +15,6 @@ import numpy as np
 import torch
 import torch.utils.data as torch_data
 
-from XBrainLab.backend.saliency import attribution
 from XBrainLab.backend.utils.cuda_errors import (
     is_cuda_oom_error,
     release_cuda_cache,
@@ -36,104 +34,15 @@ from ..utils import set_seed, validate_type
 from .evaluator import Evaluator
 from .model_holder import ModelHolder
 from .option import (
-    TrainingEvaluation,
     TrainingOption,
     class_weighting_request,
     resolve_class_weighting,
 )
-from .record import EvalRecord, RecordKey, TrainRecord
+from .record import EvalRecord, TrainRecord
+from .saliency_update import PreparedSaliencyUpdate, SaliencySource, SaliencyUpdatePlan
 
 if TYPE_CHECKING:
     from .state_tracker import TrainingStateTracker
-
-
-@dataclass(frozen=True, slots=True)
-class SaliencyUpdatePlan:
-    """Stable record selection captured before expensive saliency computation."""
-
-    holder: TrainingPlanHolder
-    saliency_params: dict
-    tracker_generation: int | None
-    records: tuple[tuple[TrainRecord, EvalRecord], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class PreparedSaliencyUpdate:
-    """Fully computed saliency state that is ready for atomic publication."""
-
-    plan: SaliencyUpdatePlan
-    eval_records: tuple[tuple[TrainRecord, EvalRecord, EvalRecord], ...]
-
-    @property
-    def holder(self) -> TrainingPlanHolder:
-        """Return the holder captured by the immutable computation plan."""
-        return self.plan.holder
-
-    @property
-    def saliency_params(self) -> dict:
-        """Return the parameters captured by the immutable computation plan."""
-        return self.plan.saliency_params
-
-    @property
-    def tracker_generation(self) -> int | None:
-        """Return the stable generation captured before computation."""
-        return self.plan.tracker_generation
-
-
-def _raise_if_prepared_saliency_records_stale(
-    updates: list[PreparedSaliencyUpdate],
-) -> None:
-    """Verify every record captured by each plan still has the same identity."""
-    for update in updates:
-        holder_records = update.holder.train_record_list
-        if any(
-            not any(record is candidate for candidate in holder_records)
-            or record.eval_record is not previous_eval_record
-            for record, previous_eval_record in update.plan.records
-        ):
-            raise StaleSaliencyUpdateError
-
-
-def publish_prepared_saliency_updates(
-    updates: list[PreparedSaliencyUpdate],
-    *,
-    manager_params: dict | None = None,
-    publish_manager_params: Callable[[dict], None] | None = None,
-) -> None:
-    """Publish prepared holder and manager state in one tracked mutation."""
-    manager_params_copy = dict(manager_params or {})
-    if not updates:
-        if publish_manager_params is not None:
-            publish_manager_params(manager_params_copy)
-        return
-
-    tracker = updates[0].holder._state_tracker
-    if any(update.holder._state_tracker is not tracker for update in updates[1:]):
-        raise RuntimeError("Saliency updates do not share one state tracker")
-
-    holder_params = [dict(update.saliency_params) for update in updates]
-    _raise_if_prepared_saliency_records_stale(updates)
-
-    if tracker is not None:
-        token = tracker.token()
-        if not token.stable or any(
-            update.tracker_generation != token.generation for update in updates
-        ):
-            raise StaleSaliencyUpdateError
-        mutation = tracker.mutation_if_current(token.generation)
-    else:
-        mutation = updates[0].holder._state_mutation()
-
-    with mutation as current:
-        if current is False:
-            raise StaleSaliencyUpdateError
-        _raise_if_prepared_saliency_records_stale(updates)
-        if publish_manager_params is not None:
-            publish_manager_params(manager_params_copy)
-        for update, params in zip(updates, holder_params, strict=True):
-            update.holder.saliency_params = params
-            for record, _previous_eval_record, eval_record in update.eval_records:
-                record._replace_saliency_evaluation_record(eval_record)
 
 
 class SharedMemoryDataset(torch_data.Dataset):
@@ -654,7 +563,7 @@ class TrainingPlanHolder:
         """
         target_loader = test_loader if test_loader is not None else val_loader
 
-        state = self._selected_evaluation_state(train_record)
+        state = train_record.selected_evaluation_state()
         if state is None:
             raise FinalEvaluationUnavailableError(
                 "Final evaluation unavailable: the selected validation "
@@ -673,21 +582,6 @@ class TrainingPlanHolder:
         target_model.load_state_dict(state)
         target_model = target_model.eval()
         return target_model, target_loader
-
-    def _selected_evaluation_state(self, train_record: TrainRecord) -> dict | None:
-        """Return the configured model state without substituting another epoch."""
-        if self.option.evaluation_option == TrainingEvaluation.VAL_LOSS:
-            state = getattr(train_record, f"best_val_{RecordKey.LOSS}_model")
-        elif self.option.evaluation_option == TrainingEvaluation.VAL_ACC:
-            state = getattr(train_record, f"best_val_{RecordKey.ACC}_model")
-        elif self.option.evaluation_option == TrainingEvaluation.VAL_AUC:
-            state = getattr(train_record, f"best_val_{RecordKey.AUC}_model")
-        elif self.option.evaluation_option == TrainingEvaluation.LAST_EPOCH:
-            state = train_record.model.state_dict()
-        else:
-            raise NotImplementedError
-
-        return state
 
     def train_one_repeat(self, train_record: TrainRecord) -> None:
         """Train one repetition of the training plan
@@ -866,7 +760,7 @@ class TrainingPlanHolder:
             List of :class:`TrainRecord` instances.
 
         """
-        return self.train_record_list
+        return list(self.train_record_list)
 
     @staticmethod
     def _qualified_type_name(value: object) -> str:
@@ -952,7 +846,7 @@ class TrainingPlanHolder:
                 self.model_holder,
             ),
             "selected_state_fingerprint": fingerprint_saliency_model_state(
-                self._selected_evaluation_state(train_record)
+                train_record.selected_evaluation_state()
             ),
             "pretrained_weight_path": (
                 os.path.normcase(os.path.normpath(os.fspath(pretrained_path)))
@@ -983,29 +877,28 @@ class TrainingPlanHolder:
                 raise StaleSaliencyUpdateError
             tracker_generation = token.generation
 
-        selected_records = (
-            tuple(records)
-            if records is not None
-            else tuple(
-                record for record in self.train_record_list if record.is_finished()
-            )
-        )
-        if any(
-            not any(record is candidate for candidate in self.train_record_list)
-            or not record.is_finished()
-            or record.eval_record is None
-            for record in selected_records
-        ):
-            raise StaleSaliencyUpdateError
+        captured = []
+        owned = {id(record) for record in self.train_record_list}
+        candidates = self.train_record_list if records is None else records
+        for record in candidates:
+            if id(record) not in owned:
+                raise StaleSaliencyUpdateError
+            if not record.is_finished():
+                if records is None:
+                    continue
+                raise StaleSaliencyUpdateError
+            previous = record.eval_record
+            if previous is None:
+                raise StaleSaliencyUpdateError
+            split = self.get_saliency_evaluation_split(record)
+            sidecar = record.get_evaluation_record_for_split(split) if split else None
+            captured.append(SaliencySource(record, previous, split, sidecar))
         return SaliencyUpdatePlan(
             holder=self,
             saliency_params=prepared_params,
+            tracker=tracker,
             tracker_generation=tracker_generation,
-            records=tuple(
-                (record, record.eval_record)
-                for record in selected_records
-                if record.eval_record is not None
-            ),
+            records=tuple(captured),
         )
 
     def compute_saliency_update(
@@ -1018,8 +911,8 @@ class TrainingPlanHolder:
         """Compute replacement records without mutating shared training state."""
         if plan.holder is not self:
             raise ValueError("Saliency update plan belongs to another holder")
-        self._raise_if_saliency_plan_stale(plan, should_cancel=should_cancel)
-        if not plan.records:
+        plan.require_current(should_cancel)
+        if not plan.records or any(source.split is None for source in plan.records):
             return PreparedSaliencyUpdate(plan=plan, eval_records=())
 
         epoch_data = self.dataset.get_epoch_data()
@@ -1033,92 +926,13 @@ class TrainingPlanHolder:
                 fingerprints[epoch_key] = fingerprint_saliency_epoch_data(epoch_data)
             epoch_fingerprint = fingerprints[epoch_key]
         prepared_eval_records: list[tuple[TrainRecord, EvalRecord, EvalRecord]] = []
-        for train_record, previous_eval_record in plan.records:
-            self._raise_if_saliency_plan_stale(plan, should_cancel=should_cancel)
-            train_loader, val_loader, test_loader = self.get_loader(train_record)
-            saliency_split = self.get_saliency_evaluation_split(train_record)
-            if saliency_split is None:
-                continue
-            if saliency_split == "validation":
-                target, target_loader = self.get_eval_pair(
-                    train_record,
-                    val_loader,
-                    None,
-                )
-            else:
-                target, target_loader = self.get_eval_pair(
-                    train_record,
-                    val_loader,
-                    test_loader,
-                )
-            try:
-                # Target selection may call backend code that observes mutable
-                # training records. Revalidate the captured identity before
-                # interpreting or using the returned target.
-                self._raise_if_saliency_plan_stale(
-                    plan,
-                    should_cancel=should_cancel,
-                )
-                evaluation_split = self._evaluation_split_name(
-                    target_loader,
-                    train_loader=train_loader,
-                    val_loader=val_loader,
-                    test_loader=test_loader,
-                )
-                if evaluation_split not in {"test", "validation"}:
-                    raise FinalEvaluationUnavailableError(
-                        "Evaluation recomputation unavailable: the evaluation "
-                        "loader is not a validation or test split."
-                    )
-                self._raise_if_saliency_plan_stale(
-                    plan,
-                    should_cancel=should_cancel,
-                )
-                if plan.saliency_params:
-                    producer_identity = self.build_saliency_producer_identity(
-                        train_record,
-                        evaluation_split=evaluation_split,
-                        sealed_epoch_data_fingerprint=epoch_fingerprint,
-                    )
-                    eval_record = attribution.evaluate_with_saliency(
-                        target,
-                        target_loader,
-                        plan.saliency_params,
-                        evaluation_split=evaluation_split,
-                        should_cancel=should_cancel,
-                    )
-                    self._raise_if_saliency_plan_stale(
-                        plan,
-                        should_cancel=should_cancel,
-                    )
-                    eval_record.bind_saliency_context(
-                        epoch_data,
-                        producer_identity=producer_identity,
-                        _sealed_epoch_data_fingerprint=epoch_fingerprint,
-                    )
-                    recomputed_methods = attribution.selected_saliency_methods(
-                        plan.saliency_params
-                    )
-                    eval_record.retain_compatible_saliency_methods(
-                        previous_eval_record,
-                        recomputed_methods=recomputed_methods,
-                    )
-                else:
-                    eval_record = Evaluator.evaluate(
-                        target,
-                        target_loader,
-                        evaluation_split=evaluation_split,
-                    )
-                self._raise_if_saliency_plan_stale(
-                    plan,
-                    should_cancel=should_cancel,
-                )
-                prepared_eval_records.append(
-                    (train_record, previous_eval_record, eval_record)
-                )
-            finally:
-                self._release_evaluation_model(target, train_record)
-        self._raise_if_saliency_plan_stale(plan, should_cancel=should_cancel)
+        for source in plan.records:
+            plan.require_current(should_cancel)
+            evaluation = plan.evaluate_record(
+                source, epoch_data, epoch_fingerprint, should_cancel
+            )
+            prepared_eval_records.append((source.record, source.primary, evaluation))
+        plan.require_current(should_cancel)
         return PreparedSaliencyUpdate(
             plan=plan,
             eval_records=tuple(prepared_eval_records),
@@ -1201,42 +1015,6 @@ class TrainingPlanHolder:
             records=records,
         )
         return self.compute_saliency_update(plan, should_cancel=should_cancel)
-
-    def _raise_if_saliency_plan_stale(
-        self,
-        plan: SaliencyUpdatePlan,
-        *,
-        should_cancel: Callable[[], bool] | None,
-    ) -> None:
-        """Reject computed results once their captured training state is obsolete."""
-        if should_cancel is not None and should_cancel():
-            raise StaleSaliencyUpdateError
-
-        tracker = self._state_tracker
-        if tracker is not None:
-            token = tracker.token()
-            if not token.stable or plan.tracker_generation != token.generation:
-                raise StaleSaliencyUpdateError
-
-        holder_records = self.train_record_list
-        if any(
-            not any(record is candidate for candidate in holder_records)
-            or record.eval_record is not previous_eval_record
-            for record, previous_eval_record in plan.records
-        ):
-            raise StaleSaliencyUpdateError
-
-    @staticmethod
-    def _release_evaluation_model(target, train_record: TrainRecord) -> None:
-        """Return temporary evaluation models to CPU after saliency computation."""
-        if target is None or target is getattr(train_record, "model", None):
-            return
-        move_to_cpu = getattr(target, "cpu", None)
-        if callable(move_to_cpu):
-            try:
-                move_to_cpu()
-            except RuntimeError:
-                logger.debug("Failed to move saliency model to CPU", exc_info=True)
 
     @staticmethod
     def _evaluation_split_name(
