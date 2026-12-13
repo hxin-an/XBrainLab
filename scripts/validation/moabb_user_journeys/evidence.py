@@ -96,7 +96,7 @@ def persist_training_curves(
 ) -> dict[str, Any] | None:
     """Persist actual multi-point history; one-point smoke is not a curve."""
     rows = training_history.get("rows")
-    if not isinstance(rows, list) or not _contains_multi_point_curve(rows):
+    if not has_training_curve(rows):
         return None
     write_json_atomic(
         output_path,
@@ -221,27 +221,43 @@ def evaluate_quality_acceptance(
     }
 
 
-def _contains_multi_point_curve(rows: list[Any]) -> bool:
+def has_training_curve(rows: object) -> bool:
+    """Require two observations of one train/validation metric in the same run."""
+    if not isinstance(rows, list):
+        return False
     for row in rows:
         if not isinstance(row, dict):
             continue
-        if any(
-            key != "test_accuracy" and isinstance(values, list) and len(values) > 1
-            for key, values in row.items()
-        ):
-            return True
-        metrics = row.get("metrics")
+        # Current snapshots nest the metrics. Older exports used flat names.
+        nested = "metrics" in row
+        metrics = row.get("metrics", {})
         if not isinstance(metrics, dict):
             continue
-        for split in metrics.values():
-            if not isinstance(split, dict):
-                continue
-            if any(
-                isinstance(values, list) and len(values) > 1
-                for values in split.values()
+        for split in ("train", "validation"):
+            series = metrics.get(split) if nested else row
+            if isinstance(series, dict) and any(
+                _observed_series(series.get(name if nested else f"{split}_{name}"))
+                for name in ("loss", "accuracy", "auc")
             ):
                 return True
     return False
+
+
+def _observed_series(values: object) -> bool:
+    if not isinstance(values, list):
+        return False
+    points = 0
+    for value in values:
+        if value is None:
+            continue
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or (isinstance(value, float) and not math.isfinite(value))
+        ):
+            return False
+        points += 1
+    return points >= 2
 
 
 def _compare_metric(value: Any, threshold: Any, *, operator: str) -> bool:

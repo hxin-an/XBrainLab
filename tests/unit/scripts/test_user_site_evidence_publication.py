@@ -380,6 +380,44 @@ def _publish(fixture: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def test_publication_accepts_the_product_training_history(publication_fixture):
+    from scripts.validation.moabb_user_journeys.evidence import persist_training_curves
+    from XBrainLab.backend.application.training_history import (
+        project_training_history_rows,
+    )
+
+    fixture = publication_fixture
+    root = fixture["manifest_path"].parent
+    path = root / fixture["capture"]["datasets"][0]["execution"]["evidence_path"]
+    evidence = json.loads(path.read_bytes())
+    rows = project_training_history_rows([{"metrics": {"train": {"loss": [0.8, 0.5]}}}])
+    curve = persist_training_curves(
+        root / "actual.json", training_history={"rows": rows}
+    )
+    assert curve is not None
+    evidence["training_curves"] = [curve]
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+    _rewrite_capture(fixture)
+    assert _publish(fixture)["publication_status"] == "bounded"
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"notes": ["a", "b"]},
+        {"metrics": {"test": {"accuracy": [0.8, 0.9]}}},
+        {"train_loss": [True, False]},
+        {"metrics": {"validation": {"loss": [None, 0.4]}}},
+    ],
+)
+def test_unrelated_or_missing_observations_are_not_training_curves(row, tmp_path):
+    from scripts.validation.moabb_user_journeys.evidence import persist_training_curves
+
+    target = tmp_path / "curve.json"
+    assert persist_training_curves(target, training_history={"rows": [row]}) is None
+    assert not target.exists()
+
+
 def test_valid_exact_run_publishes_content_addressed_bounded_evidence(
     publication_fixture: dict[str, Any],
 ) -> None:

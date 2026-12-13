@@ -23,6 +23,7 @@ from scripts.validation.moabb_ui_evidence.contract import (
     dataset_revision,
     validate_capture_manifest,
 )
+from scripts.validation.moabb_user_journeys.evidence import has_training_curve
 from scripts.validation.moabb_user_journeys.storage import (
     file_sha256,
     source_file_digests,
@@ -579,7 +580,7 @@ def _validate_training_curves(
                 f"{dataset_id}: training curve file is unreadable"
             ) from exc
         rows = payload.get("rows") if isinstance(payload, dict) else None
-        if not isinstance(rows, list) or not _has_multi_point_curve(rows):
+        if not has_training_curve(rows):
             raise EvidencePublicationError(
                 f"{dataset_id}: training curve has no observed multi-point history"
             )
@@ -995,15 +996,6 @@ def _valid_metric(value: object) -> bool:
         and math.isfinite(float(value))
         and 0.0 <= float(value) <= 1.0
     )
-
-
-def _has_multi_point_curve(rows: Sequence[object]) -> bool:
-    for row in rows:
-        if not isinstance(row, Mapping):
-            continue
-        if any(isinstance(value, list) and len(value) > 1 for value in row.values()):
-            return True
-    return False
 
 
 def _mapping(value: object) -> Mapping[str, Any]:
