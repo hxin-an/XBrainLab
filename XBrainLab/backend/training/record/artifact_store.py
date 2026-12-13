@@ -219,7 +219,6 @@ def write_json_npz_artifact(
     artifact_type: str,
     payload: Mapping[str, object],
     arrays: Mapping[str, object],
-    arrays_filename: str | None = None,
     directory_identity: StableDirectoryIdentity | None = None,
 ) -> None:
     """Publish a JSON/NPZ pair, restoring the old payload on manifest IO failure.
@@ -229,9 +228,7 @@ def write_json_npz_artifact(
     artifact format remain unchanged.
     """
     target = Path(manifest_path)
-    array_name = arrays_filename or f"{target.name}.npz"
-    if Path(array_name).name != array_name:
-        raise ArtifactStoreError("Artifact array filename must be a basename.")
+    array_name = f"{target.name}.npz"
     arrays_path = target.with_name(array_name)
     normalized_arrays: dict[str, np.ndarray] = {}
     for name, value in arrays.items():
@@ -479,16 +476,10 @@ def _validated_state_dict(state: object) -> dict[str, torch.Tensor]:
 
 def load_model_state_dict(
     path: str | Path,
-    *,
-    directory_identity: StableDirectoryIdentity | None = None,
 ) -> dict[str, torch.Tensor]:
     """Load a tensor-only model state dict with PyTorch safe mode enabled."""
     target = Path(path)
-    with _verified_parent_access(
-        target,
-        directory_identity,
-        create=False,
-    ) as identity:
+    with _verified_parent_access(target, None, create=False) as identity:
         try:
             with identity.open_existing_binary(target) as stream:
                 state = torch.load(stream, map_location="cpu", weights_only=True)

@@ -60,8 +60,6 @@ class LabelImportService:
     def apply_timestamp_labels_atomically(
         self,
         operations: Sequence[TimestampLabelOperation],
-        *,
-        operation_name: str = "reviewed timestamp label batch",
     ) -> int:
         """Stage every timestamp target, then commit through one strict path."""
         if not operations:
@@ -82,7 +80,7 @@ class LabelImportService:
         ]
         return self._apply_label_operations_atomically(
             prepared,
-            operation_name=operation_name,
+            operation_name="reviewed timestamp label batch",
         )
 
     @staticmethod

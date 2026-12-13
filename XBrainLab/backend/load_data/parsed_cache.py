@@ -549,15 +549,12 @@ def parsed_delimited_table(
     path: str | Path,
     *,
     delimiter: str,
-    parser_id: str = "data-interpretation-delimited-table",
-    schema_version: int = DELIMITED_TABLE_PARSER_SCHEMA_VERSION,
 ) -> ParsedDelimitedTable:
     """Use the shared cache for one complete delimited sidecar."""
     return default_parsed_content_cache().delimited_table_from_path(
         path,
         delimiter=delimiter,
-        parser_id=parser_id,
-        schema_version=schema_version,
+        parser_id="data-interpretation-delimited-table",
     )
 
 

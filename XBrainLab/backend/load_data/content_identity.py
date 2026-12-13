@@ -246,7 +246,6 @@ def assert_review_content_unchanged(
     class_map: Mapping[str, Any] | None = None,
     event_roles: Mapping[str, Any] | None = None,
     run_event_mappings: Mapping[str, Mapping[str, Any]] | None = None,
-    resource_reader: AdmittedResourceReader | None = None,
     candidate_id: str | None = None,
 ) -> dict[str, Any]:
     """Rebuild one reviewed identity and fail closed when it no longer matches."""
@@ -335,7 +334,6 @@ def assert_review_content_unchanged(
             class_map=class_map,
             event_roles=event_roles,
             run_event_mappings=run_event_mappings,
-            resource_reader=resource_reader,
             path_identity_scope=path_identity_scope,
         )
     except PreconditionError as exc:

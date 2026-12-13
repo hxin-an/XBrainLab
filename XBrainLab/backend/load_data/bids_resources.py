@@ -49,22 +49,17 @@ def bids_events_json_candidates(
     path: Path,
     *,
     indexed_sidecars: Iterable[Path] | None = None,
-    dataset_root: Path | None = None,
 ) -> list[Path]:
     """Match applicable existing sidecars in local-to-dataset-root order."""
     if not is_bids_events_file(path):
         return []
-    directories = (
-        _bids_inheritance_directories(path.parent, lexical_path_identity(dataset_root))
-        if dataset_root is not None
-        else _bids_inheritance_scope(path)[0]
-    )
+    directories, _ = _bids_inheritance_scope(path)
     if indexed_sidecars is not None:
-        return _indexed_events(path, directories or [], _index_json(indexed_sidecars))
+        return _indexed_events(path, directories, _index_json(indexed_sidecars))
     from .scan import _ScanBudget  # noqa: PLC0415
 
     return _bids_events_json_candidates_in_directories(
-        path, directories or [], scan_budget=_ScanBudget()
+        path, directories, scan_budget=_ScanBudget()
     )
 
 
