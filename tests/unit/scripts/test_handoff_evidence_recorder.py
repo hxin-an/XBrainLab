@@ -623,7 +623,9 @@ def test_local_runtime_cache_environment_is_explicit_d_mounted_and_redacted(
     assert "environment policy was edited" in reason
 
 
-def test_validator_rejects_cache_path_reintroduced_into_registered_json(
+@pytest.mark.parametrize("invalid_utf8", [False, True])
+def test_validator_inspects_the_same_registered_json_bytes_it_hashes(
+    invalid_utf8,
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -654,9 +656,10 @@ def test_validator_rejects_cache_path_reintroduced_into_registered_json(
 
     _record_command(repo, evidence_root, spec, branch, model_cache_dir=model_cache)
 
-    artifact.write_text(
-        json.dumps({"cache_dir": str(model_cache)}),
-        encoding="utf-8",
+    artifact.write_bytes(
+        b"\xff"
+        if invalid_utf8
+        else json.dumps({"cache_dir": str(model_cache)}).encode()
     )
     dossier_path = evidence_root / "handoff-evidence.json"
     dossier = json.loads(dossier_path.read_text(encoding="utf-8"))
@@ -666,12 +669,21 @@ def test_validator_rejects_cache_path_reintroduced_into_registered_json(
     artifact_record["byte_size"] = len(artifact_bytes)
     dossier_path.write_text(json.dumps(dossier), encoding="utf-8")
 
+    read_bytes = Path.read_bytes
+
+    def replace_after_read(path):
+        data = read_bytes(path)
+        if path == artifact:
+            path.write_bytes(b"{}")
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
     ok, reason = _verify(
         repo, evidence_root, branch, (spec.check_id,), model_cache_dir=model_cache
     )
 
     assert ok is False
-    assert "sensitive cache path" in reason
+    assert ("unreadable" if invalid_utf8 else "sensitive cache path") in reason
 
 
 @pytest.mark.parametrize(

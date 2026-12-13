@@ -35,7 +35,7 @@ from scripts.dev.pytest_completion_attestation import (
     COUNT_NAMES,
     OUTCOME_NAMES,
     required_outcome_failure,
-    validate_attestation,
+    validate_attestation_payload,
 )
 from scripts.dev.sensitive_path_redaction import (
     contains_sensitive_path as _contains_sensitive_path,
@@ -212,7 +212,7 @@ def record_handoff_command(
         source_stable = bool(source_before.get("source_digest")) and (
             source_before == source_after
         )
-        artifact_records, artifact_failures = _collect_registered_artifacts(
+        artifacts, attestation, artifact_failures = _collect_registered_artifacts(
             output_root, spec=spec
         )
         record: dict[str, Any] = {
@@ -229,18 +229,13 @@ def record_handoff_command(
             "source_before": source_before,
             "source_after": source_after,
             "protected_dirty_paths": list(checkout["protected_dirty_paths"]),
-            "artifacts": artifact_records,
+            **artifacts,
             "stdout_log": _file_record(stdout_path, root=output_root),
             "stderr_log": _file_record(stderr_path, root=output_root),
             "stdout_tail": stdout[-_LOG_TAIL_LENGTH:],
             "stderr_tail": stderr[-_LOG_TAIL_LENGTH:],
         }
-        record.update(_gate_outcome(output_root, spec, record, artifact_failures))
-        if spec.stdout_artifact_path:
-            record["stdout_artifact"] = _file_record(
-                _contained_output_path(output_root, spec.stdout_artifact_path),
-                root=output_root,
-            )
+        record.update(_gate_outcome(spec, record, attestation, artifact_failures))
         if not defer_dossier_update:
             _append_dossier_records(output_root, dossier, [record])
         recorded_pass = not defer_dossier_update and record["passed"]
@@ -444,14 +439,14 @@ def _validate_check_record(
         redactions = _check_policy(spec, raw_record, required)
         _check_source(spec, raw_record, checkout, current_source)
         _check_logs(output_root, spec, raw_record, redactions)
-        outcome = _gate_outcome(output_root, spec, raw_record)
+        attestation = _check_artifacts(output_root, spec, raw_record, redactions)
+        outcome = _gate_outcome(spec, raw_record, attestation)
         for field, label in (
             ("pytest_completion_attestation", "pytest attestation"),
             ("pytest_outcomes", "pytest summary"),
         ):
             if raw_record.get(field) != outcome[field]:
                 return False, f"Handoff check {label} was edited: {check_id}."
-        _check_artifacts(output_root, spec, raw_record, redactions)
     except HandoffEvidenceError as error:
         return False, str(error)
     if raw_record.get("passed") is not outcome["passed"]:
@@ -551,26 +546,32 @@ def _check_logs(
 
 def _check_artifacts(
     root: Path, spec: GateSpec, record: dict[str, Any], redactions: dict[str, str]
-) -> None:
+) -> bytes | None:
     check_id = spec.check_id
-    ok, reason = _validate_registered_artifacts(
-        root,
-        spec=spec,
-        raw_records=record.get("artifacts"),
-        sensitive_redactions=redactions,
+    raw = record.get("artifacts")
+    if not isinstance(raw, list):
+        raise _invalid_check(check_id, "registered artifact records are missing")
+    if len(raw) != len(spec.required_artifact_paths):
+        raise _invalid_check(check_id, "registered artifact set was edited")
+    current, attestation, failures = _collect_registered_artifacts(
+        root, spec=spec, redactions=redactions
     )
-    if not ok:
-        raise HandoffEvidenceError(f"{check_id} {reason}")
-    if spec.stdout_artifact_path:
-        content = _checked_text(
-            root, record.get("stdout_artifact"), check_id, spec.stdout_artifact_path
-        )
-        if redactions and _contains_sensitive_path(content, redactions):
+    if failures:
+        raise HandoffEvidenceError(f"{check_id} {failures[0]}")
+    for stored, actual in zip(raw, current["artifacts"], strict=True):
+        relative = actual["relative_path"]
+        if not isinstance(stored, dict) or stored.get("relative_path") != relative:
+            raise _invalid_check(check_id, "registered artifact path was edited")
+        if stored != actual:
             raise HandoffEvidenceError(
-                f"{check_id} stdout artifact contains a sensitive cache path."
+                f"{check_id} registered artifact identity is stale: {relative}."
             )
+    if spec.stdout_artifact_path:
+        if record.get("stdout_artifact") != current["stdout_artifact"]:
+            raise _invalid_check(check_id, "stdout artifact identity is stale")
     elif "stdout_artifact" in record:
         raise _invalid_check(check_id, "registered an unexpected stdout artifact")
+    return attestation
 
 
 def _evidence_checkout(
@@ -987,9 +988,9 @@ def _gate_policy(
 
 
 def _gate_outcome(
-    root: Path,
     spec: GateSpec,
     record: dict[str, Any],
+    attestation_bytes: bytes | None,
     artifact_failures: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Derive the verdict from command status, verified artifacts and attestation."""
@@ -1002,7 +1003,7 @@ def _gate_outcome(
     if timed_out and code != 124:
         raise _invalid_check(check_id, "timeout outcome is inconsistent")
     attestation, failure = _validated_pytest_attestation(
-        root, spec=spec, return_code=code
+        attestation_bytes, spec=spec, return_code=code
     )
     counts: dict[str, int]
     if attestation is not None:
@@ -1032,7 +1033,7 @@ def _gate_outcome(
 
 
 def _validated_pytest_attestation(
-    output_root: Path,
+    content: bytes | None,
     *,
     spec: GateSpec,
     return_code: int,
@@ -1043,9 +1044,14 @@ def _validated_pytest_attestation(
     if contract is None or spec.pytest_attestation_path is None:
         return None, "Registered pytest completion policy is malformed."
     runner, expected_args = contract
-    path = _contained_output_path(output_root, spec.pytest_attestation_path)
-    attestation, failure = validate_attestation(
-        path,
+    if content is None:
+        return None, "Pytest completion attestation was not produced."
+    try:
+        raw = json.loads(content.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, "Pytest completion attestation is unreadable."
+    attestation, failure = validate_attestation_payload(
+        raw,
         expected_runner=runner,
         expected_args=expected_args,
         expected_exit_code=return_code,
@@ -1058,8 +1064,11 @@ def _validated_pytest_attestation(
     return attestation, failure
 
 
-def _file_record(path: Path, *, root: Path) -> dict[str, Any]:
-    content = path.read_bytes()
+def _file_record(
+    path: Path, *, root: Path, content: bytes | None = None
+) -> dict[str, Any]:
+    if content is None:
+        content = path.read_bytes()
     return {
         "relative_path": path.resolve().relative_to(root).as_posix(),
         "sha256": hashlib.sha256(content).hexdigest(),
@@ -1067,12 +1076,37 @@ def _file_record(path: Path, *, root: Path) -> dict[str, Any]:
     }
 
 
-def _registered_artifact_record(path: Path, *, root: Path) -> dict[str, Any]:
+def _registered_artifact_record(
+    root: Path, relative: str, spec: GateSpec, redactions: Mapping[str, str] | None
+) -> tuple[dict[str, Any], bytes | None]:
+    """Only retain file bytes for the pytest policy, never the entire bundle."""
+    path = _contained_output_path(root, relative)
     if not path.exists():
         raise HandoffEvidenceError("Registered artifact does not exist.")
-    files = [_file_record(child, root=root) for child in _registered_files(root, path)]
-    if path.is_file():
-        return {"kind": "file", **files[0]}
+    files = []
+    for child in _registered_files(root, path):
+        content = child.read_bytes()
+        if redactions is not None and (
+            child.suffix.casefold() in _TEXT_EVIDENCE_SUFFIXES
+            or relative == spec.stdout_artifact_path
+        ):
+            try:
+                text = content.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise HandoffEvidenceError(
+                    f"registered text artifact is unreadable: {child.name}."
+                ) from error
+            if redactions and _contains_sensitive_path(text, redactions):
+                raise HandoffEvidenceError(
+                    "registered artifact contains a sensitive cache path."
+                )
+        entry = _file_record(child, root=root, content=content)
+        if child == path:
+            attestation = content if relative == spec.pytest_attestation_path else None
+            return {"kind": "file", **entry}, attestation
+        files.append(entry)
+    if relative in (spec.stdout_artifact_path, spec.pytest_attestation_path):
+        raise HandoffEvidenceError("Expected a registered file.")
     files.sort(key=lambda file: file["relative_path"])
     if not files:
         raise HandoffEvidenceError("Registered artifact directory is empty.")
@@ -1084,29 +1118,41 @@ def _registered_artifact_record(path: Path, *, root: Path) -> dict[str, Any]:
     ).encode("utf-8")
     return {
         "kind": "directory",
-        "relative_path": path.relative_to(root).as_posix(),
+        "relative_path": relative,
         "sha256": hashlib.sha256(encoded).hexdigest(),
         "byte_size": sum(int(item["byte_size"]) for item in files),
         "files": files,
-    }
+    }, None
 
 
 def _collect_registered_artifacts(
     root: Path,
     *,
     spec: GateSpec,
-) -> tuple[list[dict[str, Any]], list[str]]:
+    redactions: Mapping[str, str] | None = None,
+) -> tuple[dict[str, Any], bytes | None, list[str]]:
+    """Hash each file once. On readback, inspect exactly the bytes hashed."""
     records: list[dict[str, Any]] = []
+    fields: dict[str, Any] = {"artifacts": records}
+    attestation = None
     failures: list[str] = []
-    for relative_path in spec.required_artifact_paths:
+    for relative in spec.required_artifact_paths:
         try:
-            path = _contained_output_path(root, relative_path)
-            records.append(_registered_artifact_record(path, root=root))
+            entry, payload = _registered_artifact_record(
+                root, relative, spec, redactions
+            )
+            records.append(entry)
+            if relative == spec.pytest_attestation_path:
+                attestation = payload
+            if relative == spec.stdout_artifact_path:
+                fields["stdout_artifact"] = {
+                    k: v for k, v in entry.items() if k != "kind"
+                }
         except (HandoffEvidenceError, OSError) as error:
             failures.append(
-                f"Required registered artifact {relative_path!r} is invalid: {error}"
+                f"Required registered artifact {relative!r} is invalid: {error}"
             )
-    return records, failures
+    return fields, attestation, failures
 
 
 def _prepare_registered_artifacts(root: Path, *, spec: GateSpec) -> None:
@@ -1125,47 +1171,6 @@ def _prepare_registered_artifacts(root: Path, *, spec: GateSpec) -> None:
             raise HandoffEvidenceError(
                 f"Could not clear stale registered artifact {relative_path!r}."
             ) from error
-
-
-def _validate_registered_artifacts(
-    root: Path,
-    *,
-    spec: GateSpec,
-    raw_records: object,
-    sensitive_redactions: Mapping[str, str] | None = None,
-) -> tuple[bool, str]:
-    if not isinstance(raw_records, list):
-        return False, "registered artifact records are missing."
-    if len(raw_records) != len(spec.required_artifact_paths):
-        return False, "registered artifact set was edited."
-    for relative_path, raw_record in zip(
-        spec.required_artifact_paths,
-        raw_records,
-        strict=True,
-    ):
-        if (
-            not isinstance(raw_record, dict)
-            or raw_record.get("relative_path") != relative_path
-        ):
-            return False, "registered artifact path was edited."
-        try:
-            path = _contained_output_path(root, relative_path)
-            current_record = _registered_artifact_record(path, root=root)
-        except (HandoffEvidenceError, OSError):
-            return False, f"registered artifact is missing or invalid: {relative_path}."
-        if raw_record != current_record:
-            return False, f"registered artifact identity is stale: {relative_path}."
-    for path in _registered_text_files(root, spec=spec):
-        try:
-            content = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            return False, f"registered text artifact is unreadable: {path.name}."
-        if sensitive_redactions and _contains_sensitive_path(
-            content,
-            sensitive_redactions,
-        ):
-            return False, "registered artifact contains a sensitive cache path."
-    return True, ""
 
 
 def _checked_text(
