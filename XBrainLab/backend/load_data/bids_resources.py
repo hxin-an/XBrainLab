@@ -561,9 +561,15 @@ class BidsEventsJsonReader:
             for path in self.candidate_paths_for(carrier)
         )
 
-    def read_object(self, path: Path) -> dict[str, Any]:
-        """Return a fresh projection of one stable, cached admitted JSON object."""
-        return copy.deepcopy(self._verified_object(path))
+    def read_object(self, path: Path, *, field: str | None = None) -> dict[str, Any]:
+        """Detach just the requested field or the complete admitted JSON object."""
+        payload = self._verified_object(path)
+        if field is not None:
+            key = field.casefold()
+            payload = {
+                name: value for name, value in payload.items() if name.casefold() == key
+            }
+        return copy.deepcopy(payload)
 
     def _verified_object(self, path: Path) -> dict[str, Any]:
         """Only the reader may retain this value. Each new command checks the bytes."""

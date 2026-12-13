@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import stat
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dc_field
 from pathlib import Path
 from typing import Any
@@ -653,121 +653,31 @@ def discover_source_preflight_scope(
             files,
             scan_budget,
         )
-    bids_structure_detected = (
-        bool(active_bids_index and active_bids_index.subjects)
-        if source_kind == "bids"
-        else _has_bids_subject_structure(scan_root, files)
-    )
-    source_label_carriers, label_folders, source_warnings = (
-        _label_carriers_from_sources(label_sources or [], scan_budget)
-    )
-    label_carrier_sources: dict[str, str] = {}
-    for carrier in auto_label_carriers:
-        label_carrier_sources[str(carrier)] = "auto"
-    for source, carriers in source_label_carriers.items():
-        for carrier in carriers:
-            label_carrier_sources.setdefault(str(carrier), str(source))
-    label_carriers = sorted(label_carrier_sources)
-    indexed_events_json = (
-        bids_projection.events_json_by_carrier if bids_projection is not None else {}
-    )
-    external_events_json = bids_events_json_resources_by_carrier(
-        str(carrier)
-        for carriers in source_label_carriers.values()
-        for carrier in carriers
-    )
-    bids_events_json_by_carrier = {
-        carrier: indexed_events_json.get(
-            carrier,
-            external_events_json.get(carrier, ()),
-        )
-        for carrier in label_carriers
-        if is_bids_events_name(Path(carrier).name)
-    }
-    source_label_files = [
-        carrier for carriers in source_label_carriers.values() for carrier in carriers
-    ]
-    all_files = _dedupe_paths([*files, *source_label_files])
-    bids = _bids_summary(
-        scan_root,
-        source_kind,
-        eeg_files,
-        label_carriers,
-        materialize=False,
-        layout=(
-            [dict(row) for row in bids_projection.layout]
-            if bids_projection is not None
-            else None
-        ),
-        discovered_files=files,
-    )
-    bids["looks_like_bids"] = looks_like_bids
-    bids["is_bids"] = source_kind == "bids" and looks_like_bids
-    bids["root_validation_issue"] = (
-        bids_root_issue
-        if source_kind == "bids"
-        or bids_structure_detected
+    if source_kind != "bids" and not (
+        _has_bids_subject_structure(scan_root, files)
         or _path_entry_exists(scan_root / "dataset_description.json")
-        else ""
-    )
-    bids["metadata_discovery"] = (
-        active_bids_index.metadata_discovery_diagnostics
-        if active_bids_index is not None
-        else scan_budget.metadata_discovery_diagnostics()
-    )
-    if bids_projection is not None and active_bids_index is not None:
-        bids.update(
-            {
-                "selected_subjects": list(bids_projection.selected_subjects),
-                "selection_root": active_bids_index.selection_root,
-                "nested_bids_candidates": list(
-                    active_bids_index.nested_bids_candidates
-                ),
-                "electrodes_files": list(bids_projection.electrodes_files),
-                "coordsystem_files": list(bids_projection.coordsystem_files),
-                "json_sidecar_files": list(bids_projection.json_sidecar_files),
-                "index_completeness": active_bids_index.completeness.to_dict(),
-                "skipped_nested_bids_roots": list(
-                    active_bids_index.skipped_nested_bids_roots
-                ),
-            }
-        )
-    metadata_files = (
-        bids_projection.metadata_files if bids_projection is not None else ()
-    ) or _bids_metadata_resource_paths(bids)
-    return ScanPreflightScope(
-        source_path=str(resolved),
-        source_hint=source_hint,
-        source_kind=source_kind,
-        scan_root=str(scan_root),
-        eeg_files=eeg_files,
-        label_sources=[str(path) for path in source_label_carriers],
-        label_source_folders=[str(path) for path in label_folders],
-        label_carriers=label_carriers,
-        label_carrier_sources=label_carrier_sources,
-        metadata_files=_dedupe_strings(
-            [
-                *metadata_files,
-                *(
-                    path
-                    for paths in bids_events_json_by_carrier.values()
-                    for path in paths
-                ),
-            ]
+    ):
+        bids_root_issue = ""
+    return _discovered_scope(
+        ScanPreflightScope(
+            source_path=str(resolved),
+            scan_root=str(scan_root),
+            source_hint=source_hint,
+            source_kind=source_kind,
+            eeg_files=eeg_files,
+            bids={
+                "looks_like_bids": looks_like_bids,
+                "is_bids": source_kind == "bids" and looks_like_bids,
+                "root_validation_issue": bids_root_issue,
+            },
+            bids_index=active_bids_index,
+            skipped_nested_bids_roots=list(map(str, skipped_nested_bids_roots)),
         ),
-        bids_events_json_by_carrier=bids_events_json_by_carrier,
-        all_files=[str(item) for item in all_files],
-        bids=bids,
-        skipped_nested_bids_roots=[str(item) for item in skipped_nested_bids_roots],
-        discovery_warnings=[
-            *(
-                active_bids_index.warnings
-                if active_bids_index is not None
-                else scan_budget.warnings
-            ),
-            *source_warnings,
-        ],
-        bids_index=active_bids_index,
+        files,
+        auto_label_carriers,
+        label_sources,
+        scan_budget,
+        bids_projection=bids_projection,
     )
 
 
@@ -825,6 +735,42 @@ def discover_explicit_file_preflight_scope(
             )
         ],
     )
+    requested_source = Path(source_path).expanduser().resolve(strict=False)
+    scan_root = (
+        requested_source.parent if requested_source.is_file() else requested_source
+    )
+    return _discovered_scope(
+        ScanPreflightScope(
+            source_path=str(requested_source),
+            scan_root=str(scan_root),
+            source_hint="file",
+            source_kind="file",
+            eeg_files=eeg_files,
+            bids={
+                "looks_like_bids": False,
+                "is_bids": False,
+                "root_validation_issue": "",
+            },
+        ),
+        [*selected_paths, *auto_label_carriers],
+        auto_label_carriers,
+        label_sources,
+        scan_budget,
+        explicit=True,
+    )
+
+
+def _discovered_scope(
+    scope: ScanPreflightScope,
+    files: list[Path],
+    auto_label_carriers: list[Path],
+    label_sources: list[str] | None,
+    scan_budget: _ScanBudget,
+    *,
+    explicit: bool = False,
+    bids_projection: bids_index_module.BidsDatasetProjection | None = None,
+) -> ScanPreflightScope:
+    """Bind label sources and metadata to the recordings admitted by each picker."""
     source_label_carriers, label_folders, source_warnings = (
         _label_carriers_from_sources(label_sources or [], scan_budget)
     )
@@ -839,51 +785,75 @@ def discover_explicit_file_preflight_scope(
         carrier for carriers in source_label_carriers.values() for carrier in carriers
     ]
 
-    requested_source = Path(source_path).expanduser().resolve(strict=False)
-    scan_root = (
-        requested_source.parent if requested_source.is_file() else requested_source
-    )
+    # Explicit picks do not admit folder-level metadata.
+    bids_events_json_by_carrier: dict[str, tuple[str, ...]] = {}
+    if not explicit:
+        indexed = bids_projection.events_json_by_carrier if bids_projection else {}
+        external = bids_events_json_resources_by_carrier(map(str, source_label_files))
+        bids_events_json_by_carrier = {
+            carrier: indexed.get(carrier, external.get(carrier, ()))
+            for carrier in label_carriers
+            if is_bids_events_name(Path(carrier).name)
+        }
+    active_bids_index = scope.bids_index
+    all_files = _dedupe_paths([*files, *source_label_files])
     bids = _bids_summary(
-        scan_root,
-        "file",
-        eeg_files,
+        Path(scope.scan_root),
+        scope.source_kind,
+        scope.eeg_files,
         label_carriers,
         materialize=False,
-        discovered_files=[
-            *selected_paths,
-            *auto_label_carriers,
-            *source_label_files,
-        ],
+        layout=list(bids_projection.layout) if bids_projection else None,
+        discovered_files=all_files if explicit else files,
     )
-    bids.update(
-        {
-            "looks_like_bids": False,
-            "is_bids": False,
-            "root_validation_issue": "",
-            "metadata_discovery": scan_budget.metadata_discovery_diagnostics(),
-        },
+    bids.update(scope.bids)
+    bids["metadata_discovery"] = (
+        active_bids_index.metadata_discovery_diagnostics
+        if active_bids_index is not None
+        else scan_budget.metadata_discovery_diagnostics()
     )
-    return ScanPreflightScope(
-        source_path=str(requested_source),
-        source_hint="file",
-        source_kind="file",
-        scan_root=str(scan_root),
-        eeg_files=eeg_files,
+    if bids_projection is not None and active_bids_index is not None:
+        bids.update(
+            {
+                "selected_subjects": list(bids_projection.selected_subjects),
+                "selection_root": active_bids_index.selection_root,
+                "nested_bids_candidates": list(
+                    active_bids_index.nested_bids_candidates
+                ),
+                "electrodes_files": list(bids_projection.electrodes_files),
+                "coordsystem_files": list(bids_projection.coordsystem_files),
+                "json_sidecar_files": list(bids_projection.json_sidecar_files),
+                "index_completeness": active_bids_index.completeness.to_dict(),
+                "skipped_nested_bids_roots": list(
+                    active_bids_index.skipped_nested_bids_roots
+                ),
+            }
+        )
+    metadata_files: list[str] = []
+    if not explicit:
+        metadata_files = list(
+            bids_projection.metadata_files if bids_projection else ()
+        ) or _bids_metadata_resource_paths(bids)
+        for paths in bids_events_json_by_carrier.values():
+            metadata_files.extend(paths)
+    return replace(
+        scope,
         label_sources=[str(path) for path in source_label_carriers],
         label_source_folders=[str(path) for path in label_folders],
         label_carriers=label_carriers,
         label_carrier_sources=label_carrier_sources,
-        metadata_files=[],
-        bids_events_json_by_carrier={},
-        all_files=[
-            str(item)
-            for item in _dedupe_paths(
-                [*selected_paths, *auto_label_carriers, *source_label_files],
-            )
-        ],
+        metadata_files=_dedupe_strings(metadata_files),
+        bids_events_json_by_carrier=bids_events_json_by_carrier,
+        all_files=[str(item) for item in all_files],
         bids=bids,
-        skipped_nested_bids_roots=[],
-        discovery_warnings=[*scan_budget.warnings, *source_warnings],
+        discovery_warnings=[
+            *(
+                active_bids_index.warnings
+                if active_bids_index is not None
+                else scan_budget.warnings
+            ),
+            *source_warnings,
+        ],
     )
 
 

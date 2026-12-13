@@ -37,6 +37,7 @@ from XBrainLab.backend.load_data.candidate import (
     InterpretationCandidate,
     build_interpretation_candidate,
 )
+from XBrainLab.backend.load_data.label_carriers import review_label_carriers
 from XBrainLab.backend.load_data.label_resource_reader import LabelResourceSpec
 from XBrainLab.backend.load_data.review import validate_interpretation_candidate
 from XBrainLab.backend.load_data.scan import scan_source_path
@@ -231,62 +232,39 @@ def test_bids_label_field_recommendation_ignores_unselected_run_carriers(
 
 
 def test_strict_bids_keeps_full_issue_evidence_but_bounds_blocker_text(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    eeg_path = "/data/sub-01/eeg/sub-01_task-P300_eeg.set"
-    events_path = "/data/sub-01/eeg/sub-01_task-P300_events.tsv"
-    issues = [
+    root = tmp_path / "bids"
+    eeg, events = write_bids_run(
+        root, event_rows=[("0", "1", "left", "1")] * 31 + [("1", "1", "right", "2")]
+    )
+    scan = scan_source_path(scan_id="scan", source_path=str(root), source_hint="bids")
+    plans, _, _ = review_label_carriers(
+        [str(events)],
         {
-            "code": "unresolved_event_value_decisions",
-            "row": None,
-            "message": "selected event values need semantic decisions",
-        },
-        *[
-            {
-                "code": "value_decision_unresolved",
-                "row": row,
-                "message": "selected label has no complete semantic decision",
+            events.name: {
+                "label_field": "trial_type",
+                "value_decisions": class_value_decisions({"right": "Right"}),
             }
-            for row in range(2, 33)
-        ],
-    ]
-
-    monkeypatch.setattr(
-        data_interpretation_bids,
-        "_review_one_run",
-        lambda **_kwargs: (
-            {
-                "eeg_file": eeg_path,
-                "events_file": events_path,
-                "event_count": 31,
-                "row_evidence": [],
-                "placement": {
-                    "status": "blocked",
-                    "usable_event_count": 0,
-                    "excluded_event_count": 0,
-                },
-                "bids_schema": {"issues": []},
-                "issues": issues,
-            },
-            {},
-        ),
-    )
-
-    review = data_interpretation_bids.review_strict_bids_event_runs(
-        bids={
-            "is_bids": True,
-            "layout": [
-                {
-                    "file": eeg_path,
-                    "events_file": events_path,
-                }
-            ],
         },
-        selected_eeg_files=[eeg_path],
-        label_carrier_plan=[{"path": events_path}],
     )
-
-    assert review.evidence["runs"][0]["issues"] == issues
+    review = data_interpretation_bids.review_strict_bids_event_runs(
+        bids=scan.bids, selected_eeg_files=[str(eeg)], label_carrier_plan=plans
+    )
+    summary, *issues = review.evidence["runs"][0]["issues"]
+    assert summary == {
+        "code": "unresolved_event_value_decisions",
+        "row": None,
+        "message": "selected event values have no complete semantic decision: left",
+    }
+    assert issues == [
+        {
+            "code": "value_decision_unresolved",
+            "row": row,
+            "message": "selected label has no complete semantic decision",
+        }
+        for row in range(2, 33)
+    ]
     [reason] = review.blocked_reasons
     assert "row 12 (selected label has no complete semantic decision)" in reason
     assert "row 13 (selected label has no complete semantic decision)" not in reason
@@ -985,9 +963,10 @@ def test_strict_bids_namespaces_same_event_code_by_selected_run(
     }
 
 
+@pytest.mark.parametrize("configure_targets", [False, True])
 @pytest.mark.parametrize("short_run", [None, "1", "2"])
 def test_shared_bids_events_preserve_each_run_review_and_any_blocker(
-    tmp_path: Path, short_run: str | None
+    tmp_path: Path, short_run: str | None, configure_targets: bool
 ) -> None:
     recordings = []
     for run in ("1", "2"):
@@ -1013,6 +992,8 @@ def test_shared_bids_events_preserve_each_run_review_and_any_blocker(
             }
         },
     }
+    if configure_targets:
+        plan["selected_target_files"] = [path.name for path in recordings]
     reviewed = data_interpretation_bids.review_strict_bids_event_runs(
         bids={
             "is_bids": True,

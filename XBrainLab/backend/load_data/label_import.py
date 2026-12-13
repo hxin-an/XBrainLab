@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Collection, Mapping, Sequence
+from copy import copy
 from typing import Any, TypeAlias
 
 from numpy.typing import NDArray
@@ -84,93 +85,49 @@ class LabelImportService:
             operation_name=operation_name,
         )
 
+    @staticmethod
+    def _copy_label_target(target: Any) -> Any:
+        working = target.copy()
+        if working is target or working.get_mne() is target.get_mne():
+            raise RuntimeError("Label target copy retained the original data.")
+        return working
+
     def _apply_label_operations_atomically(
         self,
         operations: list[LabelOperation],
         *,
         operation_name: str,
     ) -> int:
-        staged: list[tuple[Any, Any]] = []
+        snapshots = None
+        staged = []
         try:
-            for (
-                target,
-                labels,
-                mapping,
-                selected_event_names,
-            ) in operations:
-                staged_target = self._copy_label_target(target)
-                self.apply_labels_to_single_file(
-                    staged_target,
-                    labels,
-                    mapping,
-                    selected_event_names,
-                )
-                staged.append((target, staged_target))
-            snapshots = [
-                (target, self._copy_label_target(target))
-                for target, _staged_target in staged
-            ]
-        except Exception as exc:
-            logger.error(
-                "Atomic %s preparation failed: %s",
-                operation_name,
-                exc,
-                exc_info=True,
-            )
-            raise AtomicLabelApplyError(
-                operation_name=operation_name,
-                phase="preparation",
-                cause=exc,
-            ) from exc
+            for target, labels, mapping, selected in operations:
+                working = self._copy_label_target(target)
+                self.apply_labels_to_single_file(working, labels, mapping, selected)
+                staged.append((target, working))
 
-        try:
-            self._commit_staged_label_states_atomically(
-                staged,
-                snapshots,
-                operation_name=operation_name,
-            )
-        except AtomicLabelStateUnknownError:
-            raise
+            # Commit only swaps references. Retain the original wrappers' state
+            # before the first swap, even when several operations share a target.
+            snapshots = [(target, copy(target)) for target, _ in staged]
+            for target, working in staged:
+                self._replace_raw_label_state(target, working)
         except Exception as exc:
+            phase = "commit" if snapshots is not None else "preparation"
+            if snapshots is not None:
+                failures = self._rollback_label_states(snapshots)
+                if failures:
+                    raise AtomicLabelStateUnknownError(
+                        operation_name=operation_name,
+                        commit_error=exc,
+                        rollback_failures=failures,
+                    ) from exc
             logger.error(
-                "Atomic %s commit failed: %s",
-                operation_name,
-                exc,
-                exc_info=True,
+                "Atomic %s %s failed: %s", operation_name, phase, exc, exc_info=True
             )
             raise AtomicLabelApplyError(
-                operation_name=operation_name,
-                phase="commit",
-                cause=exc,
+                operation_name=operation_name, phase=phase, cause=exc
             ) from exc
         return len(operations)
-
-    def _commit_staged_label_states_atomically(
-        self,
-        staged: list[tuple[Any, Any]],
-        snapshots: list[tuple[Any, Any]],
-        *,
-        operation_name: str,
-    ) -> None:
-        try:
-            for target, staged_target in staged:
-                self._replace_raw_label_state(target, staged_target)
-        except Exception as commit_error:
-            rollback_failures = self._rollback_label_states(snapshots)
-            if rollback_failures:
-                raise AtomicLabelStateUnknownError(
-                    operation_name=operation_name,
-                    commit_error=commit_error,
-                    rollback_failures=rollback_failures,
-                ) from commit_error
-            raise
-
-    @staticmethod
-    def _copy_label_target(target: Any) -> Any:
-        staged_target = target.copy()
-        if staged_target is target:
-            raise RuntimeError("Label target copy returned the original object.")
-        return staged_target
 
     def _rollback_label_states(
         self,
@@ -209,7 +166,7 @@ class LabelImportService:
     def _replace_raw_label_state(target: Any, source: Any) -> None:
         # The staged MNE already contains the intended events. A normal set_mne
         # would transfer the target's previous labels back into these epochs.
-        target.set_mne_and_wipe_events(source.get_mne().copy())
+        target.set_mne_and_wipe_events(source.get_mne())
         target.raw_events = (
             source.raw_events.copy() if source.raw_events is not None else None
         )

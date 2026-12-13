@@ -51,7 +51,7 @@ def review_strict_bids_event_runs(
 ) -> StrictBidsEventReview:
     """Bind and validate each selected BIDS EEG run against its events file."""
     plans = [dict(plan) for plan in label_carrier_plan]
-    layout = [dict(row) for row in bids.get("layout", []) if isinstance(row, dict)]
+    layout = [row for row in bids.get("layout", []) if isinstance(row, dict)]
     if not bids.get("is_bids") or not selected_eeg_files or not layout:
         return StrictBidsEventReview(label_carrier_plan=plans)
 
@@ -66,28 +66,29 @@ def review_strict_bids_event_runs(
         for recording, paths in dict(bids.get("eeg_json_by_recording") or {}).items()
         if isinstance(paths, list | tuple)
     }
-    plan_indexes = {
-        _path_key(str(plan.get("path") or "")): index
-        for index, plan in enumerate(plans)
-        if str(plan.get("path") or "").strip()
-    }
+    # One inherited table can serve every recording. A unique basename
+    # resolves to its selected path. Ambiguity requires the original full path.
+    by_name: dict[str, str] = {}
+    for path in selected_eeg_files:
+        name = Path(path).name
+        by_name[name] = "" if name in by_name else path
+    bindings = {}
+    for plan in plans:
+        if not str(plan.get("path") or "").strip():
+            continue
+        targets = [str(target) for target in plan.get("selected_target_files") or []]
+        if plan.get("selected_target_file"):
+            targets.append(str(plan["selected_target_file"]))
+        resolved = {
+            _path_key(by_name.get(Path(target).name) or target) for target in targets
+        }
+        bindings[_path_key(str(plan["path"]))] = plan, targets, resolved
     file_mapping: dict[str, str] = {}
     pairing_issues: list[dict[str, Any]] = []
     runs: list[dict[str, Any]] = []
     blocked_reasons: list[str] = []
     warnings: list[str] = []
-    configured_targets = {
-        index: [
-            *list(plan.get("selected_target_files") or []),
-            *(
-                [str(plan["selected_target_file"])]
-                if plan.get("selected_target_file")
-                else []
-            ),
-        ]
-        for index, plan in enumerate(plans)
-    }
-    runs_by_plan: dict[int, list[dict[str, Any]]] = {}
+    runs_by_plan: dict[str, list[dict[str, Any]]] = {}
 
     for selected_key, selected_path in selected.items():
         layout_row = layout_by_file.get(selected_key)
@@ -104,10 +105,10 @@ def review_strict_bids_event_runs(
             continue
         eeg_path = str(layout_row.get("file") or selected_path)
         if "eeg_json_files" not in layout_row:
-            layout_row["eeg_json_files"] = eeg_json_by_recording.get(
-                _path_key(eeg_path),
-                [],
-            )
+            layout_row = {
+                **layout_row,
+                "eeg_json_files": eeg_json_by_recording.get(selected_key, []),
+            }
         events_path = str(layout_row.get("events_file") or "").strip()
         if not events_path:
             pairing_issues.append(
@@ -119,8 +120,8 @@ def review_strict_bids_event_runs(
             )
             continue
         file_mapping[eeg_path] = events_path
-        plan_index = plan_indexes.get(_path_key(events_path))
-        if plan_index is None:
+        carrier = _path_key(events_path)
+        if carrier not in bindings:
             pairing_issues.append(
                 {
                     "code": "selected_run_events_not_reviewed",
@@ -133,13 +134,8 @@ def review_strict_bids_event_runs(
             )
             continue
 
-        plan = plans[plan_index]
-        selected_targets = configured_targets[plan_index]
-        resolved_targets = {
-            _path_key(_resolve_selected_target(str(target), selected_eeg_files))
-            for target in selected_targets
-        }
-        if selected_targets and _path_key(eeg_path) not in resolved_targets:
+        plan, selected_targets, resolved_targets = bindings[carrier]
+        if selected_targets and selected_key not in resolved_targets:
             pairing_issues.append(
                 {
                     "code": "events_file_targets_wrong_run",
@@ -168,7 +164,7 @@ def review_strict_bids_event_runs(
             )
         if effective_class_map:
             plan["run_class_map"] = effective_class_map
-        runs_by_plan.setdefault(plan_index, []).append(run_evidence)
+        runs_by_plan.setdefault(carrier, []).append(run_evidence)
         runs.append(run_evidence)
         if run_evidence["issues"]:
             issue_rows = _bounded_issue_rows_summary(run_evidence["issues"])
@@ -185,8 +181,8 @@ def review_strict_bids_event_runs(
         else:
             warnings.extend(_run_placement_warnings(run_evidence))
 
-    for plan_index, carrier_runs in runs_by_plan.items():
-        plan = plans[plan_index]
+    for carrier, carrier_runs in runs_by_plan.items():
+        plan, _, _ = bindings[carrier]
         reviews = {
             run["eeg_file"]: {
                 "eeg_file": run["eeg_file"],
@@ -1128,16 +1124,6 @@ def _read_events_rows(
             )
         columns[normalized] = name
     return rows, columns, None
-
-
-def _resolve_selected_target(selected: str, targets: list[str]) -> str:
-    if not selected:
-        return ""
-    exact = [target for target in targets if target == selected]
-    if len(exact) == 1:
-        return exact[0]
-    by_name = [target for target in targets if Path(target).name == Path(selected).name]
-    return by_name[0] if len(by_name) == 1 else selected
 
 
 def _bids_numeric_value(value: Any) -> tuple[Decimal | None, str]:

@@ -283,64 +283,60 @@ def _label_carrier_plan_for_path(
     source_path = target_plan["path"]
     carrier_choice = choices.get(source_path, {})
     mat = _read_mat_preview(path) if path.suffix.lower() == ".mat" else {}
-    fields = _carrier_fields(path, mat)
-    label_candidates = fields.labels
-    anchor_candidates = fields.anchors
-    time_field_candidates = fields.times
-    interval_start_candidates = list(time_field_candidates)
-    event_code_candidates = fields.event_codes
-    duration_candidates = fields.durations
-    recommendation = dict(label_field_recommendation or {})
-    explicit_label = str(carrier_choice.get("label_field") or "").strip()
-    if explicit_label:
-        recommendation = _explicit_label_field_recommendation(explicit_label)
-    recommended_label = str(recommendation.get("field") or "").strip()
-    selected_label = carrier_choice.get("label_field") or (
-        recommended_label
-        if recommended_label in label_candidates
-        else label_candidates[0]
-        if label_candidates
-        else ""
-    )
-    time_model = carrier_choice.get("time_model") or _default_time_model(
-        path, anchor_candidates
-    )
-    sample_index_base = str(carrier_choice.get("sample_index_base") or "").strip()
-    sample_index_origin = str(carrier_choice.get("sample_index_origin") or "").strip()
-    granularity = carrier_choice.get("granularity") or _default_granularity(path)
-    selected_duration = carrier_choice.get("duration_field") or _default_duration_field(
-        duration_candidates
-    )
-    placement_method = carrier_choice.get(
-        "placement_method"
-    ) or _default_placement_method(
-        time_model=time_model,
-        granularity=granularity,
-        duration_field=selected_duration,
-        time_field_candidates=time_field_candidates,
-        event_code_candidates=event_code_candidates,
-    )
-    selected_anchor = carrier_choice.get("anchor") or _default_anchor_for_placement(
-        placement_method=placement_method,
-        anchor_candidates=anchor_candidates,
-        time_field_candidates=time_field_candidates,
-        interval_start_candidates=interval_start_candidates,
-        event_code_candidates=event_code_candidates,
-    )
-    selected_target_event_codes = (
-        target_event_codes(carrier_choice.get("target_event_codes"), selected_anchor)
-        if placement_method == "eeg_event"
-        else []
-    )
-    if selected_target_event_codes and selected_anchor in {"", "trial order"}:
-        selected_anchor = selected_target_event_codes[0]
-    observations = _carrier_observations(
-        path,
-        mat,
-        label=selected_label,
-        anchor=selected_anchor,
-        duration=selected_duration,
-    )
+    tabular = path.suffix.lower() in {".csv", ".tsv"}
+    with contextlib.ExitStack() as inputs:
+        records = None
+        if tabular:
+            # Bind field discovery and statistics to the same open stream.
+            try:
+                header, records = inputs.enter_context(_tabular_rows(path))
+            except (OSError, UnicodeDecodeError, csv.Error):
+                header, records = (), iter(())
+            fields = _tabular_fields(
+                [column.strip() for column in header if column.strip()],
+                bids=is_bids_events_name(path.name),
+            )
+        else:
+            fields = _carrier_fields(path, mat)
+        recommendation = dict(label_field_recommendation or {})
+        explicit_label = str(carrier_choice.get("label_field") or "").strip()
+        if explicit_label:
+            recommendation = _explicit_label_field_recommendation(explicit_label)
+        recommended_label = str(recommendation.get("field") or "").strip()
+        selected_label = carrier_choice.get("label_field") or (
+            recommended_label
+            if recommended_label in fields.labels
+            else next(iter(fields.labels), "")
+        )
+        time_model = carrier_choice.get("time_model") or _default_time_model(
+            path, fields.anchors
+        )
+        granularity = carrier_choice.get("granularity") or _default_granularity(path)
+        selected_duration = carrier_choice.get(
+            "duration_field"
+        ) or _default_duration_field(fields.durations)
+        placement_method = carrier_choice.get(
+            "placement_method"
+        ) or _default_placement_method(
+            fields, time_model, granularity, selected_duration
+        )
+        selected_anchor = carrier_choice.get("anchor") or _default_anchor_for_placement(
+            fields, placement_method
+        )
+        selected_target_event_codes = (
+            target_event_codes(
+                carrier_choice.get("target_event_codes"), selected_anchor
+            )
+            if placement_method == "eeg_event"
+            else []
+        )
+        if selected_target_event_codes and selected_anchor in {"", "trial order"}:
+            selected_anchor = selected_target_event_codes[0]
+        observations = _carrier_observations(
+            _carrier_rows(
+                path, mat, records, selected_label, selected_anchor, selected_duration
+            )
+        )
     level_suggestions = (
         _bids_event_level_labels(
             path,
@@ -350,47 +346,46 @@ def _label_carrier_plan_for_path(
         if is_bids_events_name(path.name)
         else {}
     )
-    selected_label_field_levels_available = bool(level_suggestions)
+    carrier_format = label_carrier_format(path)
+    role = carrier_choice.get("role") or "external labels"
     value_review = review_event_values(
         value_counts=observations.labels["value_counts"],
         selected_field=selected_label,
-        carrier_format=label_carrier_format(path),
-        carrier_role=str(carrier_choice.get("role") or "external labels"),
+        carrier_format=carrier_format,
+        carrier_role=str(role),
         suggested_names=level_suggestions,
         choices=carrier_choice.get("value_decisions")
         if isinstance(carrier_choice.get("value_decisions"), dict)
         else {},
     )
     run_class_map = class_map_from_value_decisions(value_review.decisions)
-    bids_event_columns = fields.bids_columns
-    events_json_sidecar_present = bool(
-        _existing_bids_events_json_candidates(path, sidecar_reader=sidecar_reader)
+    sidecar_present = (
+        sidecar_reader.has_candidate_for(path)
+        if sidecar_reader is not None
+        else any(candidate.exists() for candidate in bids_events_json_candidates(path))
     )
     warnings = _label_carrier_warnings(
         path,
-        bids_event_columns=bids_event_columns,
-        time_field_candidates=time_field_candidates,
-        duration_candidates=duration_candidates,
-        sidecar_reader=sidecar_reader,
-        events_json_sidecar_present=events_json_sidecar_present,
-        selected_label_field=selected_label,
-        selected_label_field_levels_available=(selected_label_field_levels_available),
+        fields,
+        selected_label,
+        sidecar_present=sidecar_present,
+        has_levels=bool(level_suggestions),
     )
     warnings.extend(value_review.warnings)
     plan = {
         **target_plan,
         "name": path.name,
-        "format": label_carrier_format(path),
+        "format": carrier_format,
         "source_kind": "auto_discovered"
         if source_location in {"", "auto"}
         else "user_added",
         "source_location": "" if source_location == "auto" else source_location,
-        "label_candidates": label_candidates,
-        "anchor_candidates": anchor_candidates,
-        "time_field_candidates": time_field_candidates,
-        "interval_start_candidates": interval_start_candidates,
-        "event_code_candidates": event_code_candidates,
-        "duration_candidates": duration_candidates,
+        "label_candidates": fields.labels,
+        "anchor_candidates": fields.anchors,
+        "time_field_candidates": fields.times,
+        "interval_start_candidates": list(fields.times),
+        "event_code_candidates": fields.event_codes,
+        "duration_candidates": fields.durations,
         "selected_label_field": selected_label,
         "selected_anchor": selected_anchor,
         "selected_target_event_codes": selected_target_event_codes,
@@ -403,23 +398,23 @@ def _label_carrier_plan_for_path(
         "selected_anchor_stats": observations.anchor,
         "selected_duration_stats": observations.duration,
         "event_code_label_counts": observations.event_codes,
-        "bids_event_columns": bids_event_columns,
-        "events_json_sidecar_present": events_json_sidecar_present,
-        "selected_label_field_levels_available": (
-            selected_label_field_levels_available
-        ),
+        "bids_event_columns": fields.bids_columns,
+        "events_json_sidecar_present": sidecar_present,
+        "selected_label_field_levels_available": (bool(level_suggestions)),
         "warnings": warnings,
         "time_model": time_model,
-        "sample_index_base": sample_index_base,
-        "sample_index_origin": sample_index_origin,
+        "sample_index_base": str(carrier_choice.get("sample_index_base") or "").strip(),
+        "sample_index_origin": str(
+            carrier_choice.get("sample_index_origin") or ""
+        ).strip(),
         "granularity": granularity,
         "placement_method": placement_method,
-        "role": carrier_choice.get("role") or "external labels",
+        "role": role,
         "decision": NEEDS_CONFIRMATION,
-        "reason": _label_carrier_reason(path, label_candidates, anchor_candidates),
+        "reason": _label_carrier_reason(carrier_format, fields),
     }
     plan["time_label_preview"] = observations.preview
-    if path.suffix.lower() in {".csv", ".tsv"}:
+    if tabular:
         _review_tabular_timing(path, plan, bounds=bounds, timing_errors=timing_errors)
     if recommendation and is_bids_events_name(path.name):
         plan["label_field_recommendation"] = recommendation
@@ -902,10 +897,6 @@ class _CarrierFields(NamedTuple):
 def _carrier_fields(path: Path, mat: dict[str, Any]) -> _CarrierFields:
     """Derive all candidate roles from one ordered header or variable list."""
     suffix = path.suffix.lower()
-    if suffix in {".csv", ".tsv"}:
-        return _tabular_fields(
-            _tabular_columns(path), bids=is_bids_events_name(path.name)
-        )
     if suffix == ".mat":
         variables = _mat_variables(mat)
 
@@ -1022,14 +1013,6 @@ def _tabular_rows(path: Path):
     return parsed_cache.open_delimited_rows(path, delimiter=delimiter)
 
 
-def _tabular_columns(path: Path) -> list[str]:
-    try:
-        with _tabular_rows(path) as (header, _rows):
-            return [column.strip() for column in header if column.strip()]
-    except (OSError, UnicodeDecodeError, csv.Error):
-        return []
-
-
 class _CarrierObservations(NamedTuple):
     labels: dict[str, Any]
     anchor: dict[str, Any]
@@ -1039,14 +1022,22 @@ class _CarrierObservations(NamedTuple):
 
 
 def _carrier_rows(
-    path: Path, mat: dict[str, Any], label: str, anchor: str, duration: str
+    path: Path,
+    mat: dict[str, Any],
+    records: Iterable[dict[str, str]] | None,
+    label: str,
+    anchor: str,
+    duration: str,
 ) -> Iterable[tuple[Any, Any, Any]]:
     """Keep all three source columns aligned, including missing values."""
+    if anchor == "trial order":
+        anchor = ""
+    if duration == "trial order":
+        duration = ""
     suffix = path.suffix.lower()
-    if suffix in {".csv", ".tsv"}:
-        with _tabular_rows(path) as (_, rows):
-            for row in rows:
-                yield row.get(label), row.get(anchor), row.get(duration)
+    if records is not None:
+        for row in records:
+            yield row.get(label), row.get(anchor), row.get(duration)
     elif suffix == ".mat":
         # A longer numeric column still contributes to its own statistics.
         yield from zip_longest(
@@ -1060,23 +1051,15 @@ def _carrier_rows(
                 yield line, None, None
 
 
-def _carrier_observations(
-    path: Path, mat: dict[str, Any], *, label: str, anchor: str, duration: str
-) -> _CarrierObservations:
+def _carrier_observations(rows: Iterable[tuple[Any, Any, Any]]) -> _CarrierObservations:
     """Summarize every selected field and its paired evidence in one pass."""
     labels: Counter[str] = Counter()
     anchors: Counter[str] = Counter()
     durations: Counter[str] = Counter()
     pairs: dict[str, Counter[str]] = {}
     preview: list[dict[str, str]] = []
-    if anchor == "trial order":
-        anchor = ""
-    if duration == "trial order":
-        duration = ""
     try:
-        for raw_label, raw_anchor, raw_duration in _carrier_rows(
-            path, mat, label, anchor, duration
-        ):
+        for raw_label, raw_anchor, raw_duration in rows:
             value = _clean_label_value(raw_label)
             code = _clean_label_value(raw_anchor)
             length = _clean_label_value(raw_duration)
@@ -1227,8 +1210,7 @@ def _bids_event_level_labels(
         bids_events_json_resource_paths([str(path)]),
     )
     for sidecar in reader.candidate_paths_for(path):
-        payload = reader.read_object(sidecar)
-        if any(str(key).casefold() == label_field.casefold() for key in payload):
+        if payload := reader.read_object(sidecar, field=label_field):
             # A more local field replaces the entire inherited field object,
             # including the absence of Levels; its nested keys are not merged.
             return _levels_for_field(payload, label_field)
@@ -1363,53 +1345,34 @@ def _default_duration_field(duration_candidates: list[str]) -> str:
 
 
 def _default_placement_method(
-    *,
-    time_model: str,
-    granularity: str,
-    duration_field: str,
-    time_field_candidates: list[str],
-    event_code_candidates: list[str],
+    fields: _CarrierFields, time_model: str, granularity: str, duration_field: str
 ) -> str:
-    if (granularity == "segment" or duration_field) and time_field_candidates:
+    if (granularity == "segment" or duration_field) and fields.times:
         return "interval"
-    if event_code_candidates and not time_field_candidates:
+    if fields.event_codes and not fields.times:
         return "event_code"
     if time_model in {"seconds", "relative_time", "sample_index"}:
         return "time_field"
     return "eeg_event"
 
 
-def _default_anchor_for_placement(
-    *,
-    placement_method: str,
-    anchor_candidates: list[str],
-    time_field_candidates: list[str],
-    interval_start_candidates: list[str],
-    event_code_candidates: list[str],
-) -> str:
-    if placement_method == "event_code" and event_code_candidates:
-        return event_code_candidates[0]
-    if placement_method == "interval" and interval_start_candidates:
-        return interval_start_candidates[0]
-    if placement_method == "time_field" and time_field_candidates:
-        return time_field_candidates[0]
-    if placement_method == "eeg_event":
+def _default_anchor_for_placement(fields: _CarrierFields, method: str) -> str:
+    if method == "event_code" and fields.event_codes:
+        return fields.event_codes[0]
+    if method in {"interval", "time_field"} and fields.times:
+        return fields.times[0]
+    if method == "eeg_event":
         return "trial order"
-    return anchor_candidates[0] if anchor_candidates else ""
+    return fields.anchors[0] if fields.anchors else ""
 
 
-def _label_carrier_reason(
-    path: Path,
-    label_candidates: list[str],
-    anchor_candidates: list[str],
-) -> str:
-    carrier_format = label_carrier_format(path)
-    if label_candidates and anchor_candidates:
+def _label_carrier_reason(carrier_format: str, fields: _CarrierFields) -> str:
+    if fields.labels and fields.anchors:
         return (
             f"{carrier_format} carrier has candidate label fields and anchors; "
             "review the selected alignment before applying."
         )
-    if label_candidates:
+    if fields.labels:
         return (
             f"{carrier_format} carrier has candidate label fields; choose the "
             "trial anchor or confirm trial-order alignment."
@@ -1422,65 +1385,34 @@ def _label_carrier_reason(
 
 def _label_carrier_warnings(
     path: Path,
+    fields: _CarrierFields,
+    selected_label_field: str,
     *,
-    bids_event_columns: list[str],
-    time_field_candidates: list[str],
-    duration_candidates: list[str],
-    sidecar_reader: BidsEventsJsonReader | None = None,
-    events_json_sidecar_present: bool | None = None,
-    selected_label_field: str = "",
-    selected_label_field_levels_available: bool | None = None,
+    sidecar_present: bool,
+    has_levels: bool,
 ) -> list[str]:
     if not is_bids_events_name(path.name):
         return []
     warnings: list[str] = []
-    sidecar_present = (
-        bool(events_json_sidecar_present)
-        if events_json_sidecar_present is not None
-        else bool(
-            _existing_bids_events_json_candidates(
-                path,
-                sidecar_reader=sidecar_reader,
-            )
-        )
-    )
     if not sidecar_present:
         warnings.append(
             f"{path.name} events.json sidecar is missing; class names and event "
             "semantics need confirmation."
         )
-    elif selected_label_field and selected_label_field_levels_available is False:
+    elif selected_label_field and not has_levels:
         warnings.append(
             f"{path.name} events.json does not define Levels for "
             f"{selected_label_field}; class names need confirmation."
         )
-    normalized_columns = {column.lower() for column in bids_event_columns}
-    if "onset" not in normalized_columns and not time_field_candidates:
+    normalized_columns = {column.lower() for column in fields.bids_columns}
+    if "onset" not in normalized_columns and not fields.times:
         warnings.append(
             f"{path.name} onset column is missing; event timing cannot be "
             "confirmed from BIDS-style event time."
         )
-    if "duration" not in normalized_columns and not duration_candidates:
+    if "duration" not in normalized_columns and not fields.durations:
         warnings.append(
             f"{path.name} duration column is missing; EEG epoch windows will need "
             "manual review after import."
         )
     return warnings
-
-
-def _existing_bids_events_json_candidates(
-    path: Path,
-    *,
-    sidecar_reader: BidsEventsJsonReader | None = None,
-) -> list[Path]:
-    if sidecar_reader is not None:
-        return (
-            list(sidecar_reader.candidate_paths_for(path))
-            if sidecar_reader.has_candidate_for(path)
-            else []
-        )
-    return [
-        candidate
-        for candidate in bids_events_json_candidates(path)
-        if candidate.exists()
-    ]

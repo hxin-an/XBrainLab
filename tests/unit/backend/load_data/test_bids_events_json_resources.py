@@ -111,220 +111,142 @@ def _review_with_sidecar_tracking(
     return result, admitted, opened
 
 
-def test_events_json_candidates_stop_at_dataset_root_and_keep_inheritance(
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "container" / "bids"
-    _eeg_path, events_path = _write_bids_run(root)
-    local_sidecar = events_path.with_suffix(".json")
-    subject_sidecar = root / "sub-01" / "task-mi_events.json"
-    root_sidecar = root / "events.json"
-    outside_task_sidecar = root.parent / "task-mi_events.json"
-    outside_default_sidecar = root.parent / "events.json"
-    for sidecar in (
-        local_sidecar,
-        subject_sidecar,
-        root_sidecar,
-        outside_task_sidecar,
-        outside_default_sidecar,
-    ):
-        sidecar.write_text("{}", encoding="utf-8")
-
-    candidates = set(bids_resources.bids_events_json_candidates(events_path))
-
-    assert {local_sidecar, subject_sidecar, root_sidecar} <= candidates
-    assert outside_task_sidecar not in candidates
-    assert outside_default_sidecar not in candidates
-
-
-@pytest.mark.parametrize("outside_name", ["task-mi_events.json", "events.json"])
-def test_review_does_not_admit_or_read_events_json_outside_dataset_root(
+@pytest.mark.parametrize(
+    "session,outside_names",
+    [
+        (None, ["task-mi_events.json"]),
+        (None, ["events.json"]),
+        (None, ["events.json", "task-mi_events.json"]),
+        ("01", ["events.json", "task-mi_events.json"]),
+    ],
+)
+def test_events_json_inheritance_stops_at_dataset_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    outside_name: str,
+    session: str | None,
+    outside_names: list[str],
 ) -> None:
     root = tmp_path / "container" / "bids"
-    _eeg_path, events_path = _write_bids_run(root)
-    legal_sidecars = {
-        events_path.with_suffix(".json"),
-        root / "sub-01" / "task-mi_events.json",
-        root / "events.json",
-    }
-    for sidecar in legal_sidecars:
-        sidecar.write_text(
-            json.dumps({"trial_type": {"Description": str(sidecar.parent)}}),
+    _, events = _write_bids_run(root, session=session)
+    legal = [events.with_suffix(".json"), events.parent.parent / "task-mi_events.json"]
+    if session:
+        legal.append(root / "sub-01" / "events.json")
+    legal.append(root / "events.json")
+    outside = {root.parent / name for name in outside_names}
+    for path in legal:
+        path.write_text(
+            json.dumps({"trial_type": {"Description": str(path.parent)}}),
             encoding="utf-8",
         )
-    outside_sidecar = root.parent / outside_name
-    outside_sidecar.write_text(
-        json.dumps({"trial_type": {"Levels": {"left": "OUTSIDE DATASET"}}}),
-        encoding="utf-8",
-    )
-    observed_sidecars = {*legal_sidecars, outside_sidecar}
+    for path in outside:
+        path.write_text(
+            json.dumps({"trial_type": {"Levels": {"left": "OUTSIDE DATASET"}}}),
+            encoding="utf-8",
+        )
+
+    assert bids_resources.bids_events_json_candidates(events) == legal
     result, admitted, opened = _review_with_sidecar_tracking(
-        root, observed_sidecars, monkeypatch
+        root, set(legal) | outside, monkeypatch
     )
-    assert legal_sidecars <= admitted
-    assert outside_sidecar not in admitted
-    assert opened == Counter({path.resolve(): 2 for path in legal_sidecars})
+    assert set(legal) <= admitted
+    assert admitted.isdisjoint(outside)
+    assert opened == Counter({path.resolve(): 2 for path in legal})
     assert (
         "OUTSIDE DATASET" not in result.diagnostics["candidate"]["class_map"].values()
     )
 
 
-def test_events_carrier_symlink_outside_bids_root_is_rejected_without_loading(
+@pytest.mark.parametrize(
+    "kind,alias",
+    [
+        ("events_carrier", "symlink"),
+        ("events_json_sidecar", "symlink"),
+        ("events_json_sidecar", "reparse"),
+    ],
+)
+def test_redirected_bids_resource_is_rejected_without_loading(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    alias: str,
+) -> None:
+    _, carrier = _write_bids_run(tmp_path / "bids")
+    if kind == "events_carrier":
+        path = carrier
+        outside = tmp_path / "outside_events.tsv"
+        path.rename(outside)
+    else:
+        path = carrier.with_suffix(".json")
+        outside = tmp_path / "outside_events.json"
+        _write_left_level(outside)
+
+    if alias == "symlink":
+        try:
+            path.symlink_to(outside)
+        except (NotImplementedError, OSError) as exc:
+            pytest.skip(f"symbolic links are unavailable: {exc}")
+    else:
+        path.write_text("{}", encoding="utf-8")
+        resolve = Path.resolve
+
+        def reparse(item: Path, strict: bool = False) -> Path:
+            return resolve(outside if item == path else item, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", reparse)
+
+    real_open = Path.open
+
+    def check_open(item: Path, *args, **kwargs):
+        if item.resolve() == outside.resolve():
+            pytest.fail("Outside content was opened")
+        return real_open(item, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", check_open)
+    with pytest.raises(PreconditionError) as raised:
+        paths = bids_resources.bids_events_json_resource_paths([str(carrier)])
+        if kind != "events_carrier":
+            bids_resources.BidsEventsJsonReader.from_paths(paths)
+    diagnostics = raised.value.diagnostics["bids_events_json"]
+    assert diagnostics["code"] == "bids_resource_outside_dataset_root"
+    assert diagnostics["resource_kind"] == kind
+    assert diagnostics["content_loading_started"] is False
+
+
+@pytest.mark.parametrize("name", ["sub-01_task-mi_events.tsv", "task-mi_events.tsv"])
+def test_events_json_candidates_follow_dataset_marker_without_depth_limit(
+    tmp_path: Path, name: str
 ) -> None:
     root = tmp_path / "bids"
-    root.mkdir()
-    (root / "dataset_description.json").write_text("{}", encoding="utf-8")
-    carrier = root / "sub-01" / "eeg" / "sub-01_task-mi_events.tsv"
+    carrier = root.joinpath(*(f"level-{index}" for index in range(10)), name)
     carrier.parent.mkdir(parents=True)
-    outside_carrier = tmp_path / "outside_events.tsv"
-    outside_carrier.write_text(
-        "onset\tduration\ttrial_type\n0\t1\tOUTSIDE\n",
-        encoding="utf-8",
-    )
-    try:
-        carrier.symlink_to(outside_carrier)
-    except (NotImplementedError, OSError) as exc:
-        pytest.skip(f"symbolic links are unavailable: {exc}")
-    opened: list[Path] = []
-    real_path_open = Path.open
-
-    def _observe_outside_open(path: Path, *args, **kwargs):
-        if path.resolve(strict=False) == outside_carrier.resolve():
-            opened.append(path)
-        return real_path_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", _observe_outside_open)
-
-    with pytest.raises(PreconditionError) as raised:
-        bids_resources.bids_events_json_resource_paths([str(carrier)])
-
-    diagnostics = raised.value.diagnostics["bids_events_json"]
-    assert diagnostics["code"] == "bids_resource_outside_dataset_root"
-    assert diagnostics["resource_kind"] == "events_carrier"
-    assert diagnostics["content_loading_started"] is False
-    assert opened == []
-
-
-def test_events_json_symlink_outside_bids_root_is_rejected_without_loading(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    root = tmp_path / "bids"
-    _eeg_path, events_path = _write_bids_run(root)
-    sidecar = events_path.with_suffix(".json")
-    outside_sidecar = tmp_path / "outside_events.json"
-    outside_sidecar.write_text(
-        json.dumps({"trial_type": {"Levels": {"left": "OUTSIDE"}}}),
-        encoding="utf-8",
-    )
-    try:
-        sidecar.symlink_to(outside_sidecar)
-    except (NotImplementedError, OSError) as exc:
-        pytest.skip(f"symbolic links are unavailable: {exc}")
-    opened: list[Path] = []
-    real_path_open = Path.open
-
-    def _observe_outside_open(path: Path, *args, **kwargs):
-        if path.resolve(strict=False) == outside_sidecar.resolve():
-            opened.append(path)
-        return real_path_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", _observe_outside_open)
-
-    with pytest.raises(PreconditionError) as raised:
-        paths = bids_resources.bids_events_json_resource_paths([str(events_path)])
-        bids_resources.BidsEventsJsonReader.from_paths(paths)
-
-    diagnostics = raised.value.diagnostics["bids_events_json"]
-    assert diagnostics["code"] == "bids_resource_outside_dataset_root"
-    assert diagnostics["resource_kind"] == "events_json_sidecar"
-    assert diagnostics["content_loading_started"] is False
-    assert opened == []
-
-
-def test_events_json_reparse_like_alias_outside_root_is_rejected_without_loading(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    root = tmp_path / "bids"
-    _eeg_path, events_path = _write_bids_run(root)
-    sidecar = events_path.with_suffix(".json")
-    sidecar.write_text("{}", encoding="utf-8")
-    outside_sidecar = tmp_path / "outside_events.json"
-    outside_sidecar.write_text('{"outside": true}', encoding="utf-8")
-    real_resolve = Path.resolve
-
-    def _resolve_reparse_alias(path: Path, strict: bool = False) -> Path:
-        if path == sidecar:
-            return real_resolve(outside_sidecar, strict=strict)
-        return real_resolve(path, strict=strict)
-
-    opened: list[Path] = []
-    real_path_open = Path.open
-
-    def _observe_outside_open(path: Path, *args, **kwargs):
-        if real_resolve(path, strict=False) == real_resolve(outside_sidecar):
-            opened.append(path)
-        return real_path_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "resolve", _resolve_reparse_alias)
-    monkeypatch.setattr(Path, "open", _observe_outside_open)
-
-    with pytest.raises(PreconditionError) as raised:
-        paths = bids_resources.bids_events_json_resource_paths([str(events_path)])
-        bids_resources.BidsEventsJsonReader.from_paths(paths)
-
-    diagnostics = raised.value.diagnostics["bids_events_json"]
-    assert diagnostics["code"] == "bids_resource_outside_dataset_root"
-    assert diagnostics["resource_kind"] == "events_json_sidecar"
-    assert diagnostics["content_loading_started"] is False
-    assert opened == []
-
-
-def test_events_json_candidates_find_dataset_root_beyond_eight_ancestors(
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "bids"
-    root.mkdir()
     (root / "dataset_description.json").write_text("{}", encoding="utf-8")
-    deep_directory = root.joinpath(*(f"level-{index}" for index in range(10)))
-    deep_directory.mkdir(parents=True)
-    events_path = deep_directory / "sub-01_task-mi_events.tsv"
-    events_path.write_text("onset\tduration\n0\t1\n", encoding="utf-8")
-    for name in ("task-mi_events.json", "events.json"):
-        (root / name).write_text("{}", encoding="utf-8")
-
-    candidates = bids_resources.bids_events_json_candidates(events_path)
-
-    assert root / "task-mi_events.json" in candidates
-    assert root / "events.json" in candidates
+    carrier.write_text("onset\tduration\n0\t1\n", encoding="utf-8")
+    legal = {root / "task-mi_events.json"}
+    if name.startswith("sub-"):
+        legal.add(root / "events.json")
+    for path in legal | {tmp_path / "task-mi_events.json"}:
+        path.write_text("{}", encoding="utf-8")
+    assert set(bids_resources.bids_events_json_candidates(carrier)) == legal
 
 
+@pytest.mark.parametrize(
+    "relative",
+    ["loose/sub-01_task-mi_events.tsv", "not-bids/sub-01/eeg/task-mi_events.tsv"],
+)
 def test_non_bids_events_carrier_limits_sidecars_to_local_directory(
-    tmp_path: Path,
+    tmp_path: Path, relative: str
 ) -> None:
-    carrier_directory = tmp_path / "loose"
-    carrier_directory.mkdir()
-    events_path = carrier_directory / "sub-01_task-mi_events.tsv"
-    local_sidecar = events_path.with_suffix(".json")
-    inherited_sidecar = tmp_path / "task-mi_events.json"
-    local_sidecar.write_text("{}", encoding="utf-8")
-    inherited_sidecar.write_text("{}", encoding="utf-8")
-
-    candidates = bids_resources.bids_events_json_candidates(events_path)
-    resource_paths = {
-        Path(path)
-        for path in bids_resources.bids_events_json_resource_paths([str(events_path)])
-    }
-
-    assert local_sidecar in candidates
-    assert all(candidate.parent == carrier_directory for candidate in candidates)
-    assert resource_paths == {local_sidecar.resolve()}
+    carrier = tmp_path / relative
+    carrier.parent.mkdir(parents=True)
+    if relative.startswith("not-bids"):
+        carrier.write_text("onset\tduration\n0\t1\n", encoding="utf-8")
+    local = carrier.with_suffix(".json")
+    for path in (local, tmp_path / "task-mi_events.json", tmp_path / "events.json"):
+        path.write_text("{}", encoding="utf-8")
+    assert bids_resources.bids_events_json_candidates(carrier) == [local]
+    assert bids_resources.bids_events_json_resource_paths([str(carrier)]) == [
+        str(local.resolve())
+    ]
 
 
 @pytest.mark.parametrize("failure", ["entry_limit", "unreadable", "replaced_ancestor"])
@@ -411,39 +333,10 @@ def test_review_admits_parses_and_rechecks_each_materializable_events_json(
 
 def test_strict_bids_review_matches_equivalent_lexical_path_spellings(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    eeg_path = tmp_path / "bids" / "sub-01" / "eeg" / "run_eeg.fif"
-    events_path = eeg_path.with_name("run_events.tsv")
+    eeg_path, events_path = _write_bids_run(tmp_path / "bids")
     equivalent_eeg = eeg_path.parent / "detour" / ".." / eeg_path.name
     equivalent_events = events_path.parent / "detour" / ".." / events_path.name
-    monkeypatch.setattr(
-        data_interpretation_bids,
-        "_review_one_run",
-        lambda **kwargs: (
-            {
-                "eeg_file": kwargs["eeg_path"],
-                "events_file": kwargs["events_path"],
-                "event_count": 0,
-                "row_evidence": [],
-                "placement": {
-                    "status": "blocked",
-                    "usable_event_count": 0,
-                    "excluded_event_count": 0,
-                },
-                "issues": [
-                    {
-                        "code": "fixture_issue",
-                        "row": None,
-                        "message": "fixture issue",
-                    }
-                ],
-                "bids_schema": {"issues": [{"code": "fixture_issue"}]},
-            },
-            {},
-        ),
-    )
-
     review = data_interpretation_bids.review_strict_bids_event_runs(
         bids={
             "is_bids": True,
@@ -678,76 +571,6 @@ def test_repeated_preview_rehashes_same_size_carrier_after_stat_identity_change(
     )
     assert events_path in fingerprinted
     assert second_row["sha256"] != first_row["sha256"]
-
-
-def test_events_json_inheritance_stops_at_dataset_root(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    container = tmp_path / "container"
-    root = container / "bids"
-    _eeg_path, events_path = _write_bids_run(root, session="01")
-    legal_sidecars = {
-        events_path.with_suffix(".json"),
-        events_path.parent.parent / "task-mi_events.json",
-        root / "sub-01" / "events.json",
-        root / "events.json",
-    }
-    outside_sidecars = {
-        container / "task-mi_events.json",
-        container / "events.json",
-    }
-    for sidecar in legal_sidecars | outside_sidecars:
-        sidecar.write_text("{}", encoding="utf-8")
-
-    candidates = {
-        candidate.resolve()
-        for candidate in bids_resources.bids_events_json_candidates(events_path)
-    }
-    _, admitted, opened = _review_with_sidecar_tracking(
-        root, legal_sidecars | outside_sidecars, monkeypatch
-    )
-    assert legal_sidecars <= candidates
-    assert candidates.isdisjoint(outside_sidecars)
-    assert legal_sidecars <= admitted
-    assert admitted.isdisjoint(outside_sidecars)
-    assert opened == Counter(dict.fromkeys(legal_sidecars, 2))
-
-
-def test_events_json_candidates_without_bids_root_stay_local(tmp_path: Path) -> None:
-    carrier = tmp_path / "not-bids" / "sub-01" / "eeg" / "task-mi_events.tsv"
-    carrier.parent.mkdir(parents=True)
-    carrier.write_text("onset\tduration\n0\t1\n", encoding="utf-8")
-    carrier.with_suffix(".json").write_text("{}", encoding="utf-8")
-    (tmp_path / "task-mi_events.json").write_text("{}", encoding="utf-8")
-    (tmp_path / "events.json").write_text("{}", encoding="utf-8")
-
-    candidates = bids_resources.bids_events_json_candidates(carrier)
-
-    assert candidates
-    assert {candidate.parent for candidate in candidates} == {carrier.parent}
-
-
-def test_events_json_candidates_follow_dataset_marker_without_depth_limit(
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "bids"
-    root.mkdir()
-    (root / "dataset_description.json").write_text("{}", encoding="utf-8")
-    carrier_directory = root.joinpath(*(f"level-{index}" for index in range(10)))
-    carrier_directory.mkdir(parents=True)
-    carrier = carrier_directory / "task-mi_events.tsv"
-    carrier.write_text("onset\tduration\n0\t1\n", encoding="utf-8")
-    (root / "task-mi_events.json").write_text("{}", encoding="utf-8")
-    (root.parent / "task-mi_events.json").write_text("{}", encoding="utf-8")
-
-    candidates = {
-        candidate.resolve()
-        for candidate in bids_resources.bids_events_json_candidates(carrier)
-    }
-
-    assert (root / "task-mi_events.json").resolve() in candidates
-    assert (root.parent / "task-mi_events.json").resolve() not in candidates
 
 
 def test_oversized_events_json_fails_before_parse_or_state_mutation(
@@ -996,6 +819,10 @@ def test_reader_reads_unchanged_admitted_object_once_within_shared_budget(
     monkeypatch.setattr(Path, "open", _counted_open)
 
     expected = {"trial_type": {"Description": "Movement class"}}
+    assert reader.read_object(sidecar, field="value") == {}
+    field = reader.read_object(sidecar, field="TRIAL_TYPE")
+    assert field == expected
+    field["trial_type"].clear()
     first = reader.read_object(sidecar)
     assert first == expected
     first["trial_type"]["Description"] = "caller mutation"

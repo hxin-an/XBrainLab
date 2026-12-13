@@ -232,6 +232,63 @@ class TestApplyLabelsBatchChecked:
                 np.testing.assert_array_equal(events[:, -1], [1, 2])
                 assert event_id == {"A": 1, "B": 2}
 
+    def test_repeated_target_stages_separately_and_transfers_only_last_result(
+        self, service, monkeypatch
+    ):
+        target = _recording("duplicate")
+        original = target.get_mne()
+        copies = []
+        copy_mne = type(original).copy
+
+        def track_copy(data):
+            copies.append(copy_mne(data))
+            return copies[-1]
+
+        monkeypatch.setattr(type(original), "copy", track_copy)
+        assert (
+            service.apply_labels_batch_checked(
+                [
+                    (target, labels, {1: "A", 2: "B"}, {"trial"})
+                    for labels in ([1, 2], [2, 1])
+                ]
+            )
+            == 2
+        )
+        assert len(copies) == 2
+        assert target.get_mne() is copies[-1]
+        np.testing.assert_array_equal(target.get_event_list()[0][:, -1], [2, 1])
+        target.get_mne()._data[0, 0] = 1
+        assert original._data[0, 0] == copies[0]._data[0, 0] == 0
+
+    def test_failure_after_mne_swap_restores_shared_original(
+        self, service, monkeypatch
+    ):
+        first, second = _recording("first"), _recording("second")
+        original = first.get_mne()
+        second.mne_data = original
+        swap = second.set_mne_and_wipe_events
+
+        def fail_after_swap(data):
+            swap(data)
+            monkeypatch.setattr(second, "set_mne_and_wipe_events", swap)
+            raise RuntimeError("interrupted setter")
+
+        monkeypatch.setattr(second, "set_mne_and_wipe_events", fail_after_swap)
+        with pytest.raises(AtomicLabelApplyError) as raised:
+            service.apply_timestamp_labels_atomically(
+                [
+                    (
+                        raw,
+                        [{"onset": 0.8, "duration": 0.1, "label": "L"}],
+                        {"L": "Left"},
+                    )
+                    for raw in (first, second)
+                ]
+            )
+        assert raised.value.phase == "commit"
+        assert first.get_mne() is second.get_mne() is original
+        _assert_unchanged(first, second)
+
     def test_batch_success(self, service):
         first, second = _recording("first"), _recording("second")
         result = service.apply_labels_batch_checked(

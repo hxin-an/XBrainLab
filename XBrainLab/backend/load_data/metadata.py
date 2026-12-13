@@ -5,8 +5,8 @@ from __future__ import annotations
 import csv
 import json
 import re
-from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from dataclasses import field as dc_field
 from pathlib import Path
@@ -157,8 +157,27 @@ def bids_summary(
     metadata_file_guard: Callable[[Path], AbstractContextManager[None]] | None = None,
 ) -> dict[str, Any]:
     """Summarize BIDS entities discovered during source scan."""
-    if materialize and on_metadata_checkpoint is not None:
-        on_metadata_checkpoint()
+
+    def checkpoint() -> None:
+        if materialize and on_metadata_checkpoint is not None:
+            on_metadata_checkpoint()
+
+    def is_admitted(path: Path) -> bool:
+        return admitted is None or resolved_path_identity(path) in admitted
+
+    @contextmanager
+    def read_unit(path: Path | None) -> Iterator[None]:
+        checkpoint()
+        guard = (
+            metadata_file_guard(path)
+            if path is not None and metadata_file_guard is not None
+            else nullcontext()
+        )
+        with guard:
+            yield
+        checkpoint()
+
+    checkpoint()
     discovered = _canonical_path_keys(discovered_files)
     admitted = _canonical_path_keys(admitted_metadata_files)
     available_metadata = _intersect_path_scopes(discovered, admitted)
@@ -192,72 +211,48 @@ def bids_summary(
     channels_files = _unique_paths(
         row.get("channels_file") for row in layout if row.get("channels_file")
     )
-    if materialize and on_metadata_checkpoint is not None:
-        on_metadata_checkpoint()
-
-    def _is_admitted(path: Path) -> bool:
-        return admitted is None or resolved_path_identity(path) in admitted
-
-    def _guard(path: Path | None) -> AbstractContextManager[None]:
-        return (
-            metadata_file_guard(path)
-            if path is not None and metadata_file_guard is not None
-            else nullcontext()
-        )
-
-    if materialize and on_metadata_checkpoint is not None:
-        on_metadata_checkpoint()
-    with _guard(participants_file):
-        participants = (
-            _read_tsv_rows(participants_file)
-            if materialize
-            and participants_file is not None
-            and _is_admitted(participants_file)
-            else []
-        )
-    if materialize and on_metadata_checkpoint is not None:
-        on_metadata_checkpoint()
-    admitted_channels = [item for item in channels_files if _is_admitted(Path(item))]
+    checkpoint()
+    participants: list[dict[str, str]] = []
+    dataset: dict[str, Any] = {}
+    root_validation_issue = ""
     read_budget = metadata_read_budget or BidsMetadataReadBudget()
-    if materialize and on_metadata_checkpoint is not None:
-        on_metadata_checkpoint()
-    with _guard(dataset_description):
-        if (
-            materialize
-            and dataset_description is not None
-            and _is_admitted(dataset_description)
-        ):
-            dataset, root_validation_issue = _read_bids_dataset_description(
-                dataset_description,
-                read_budget,
-            )
-        elif materialize and source_kind == "bids":
-            dataset = {}
-            root_validation_issue = (
-                "dataset_description.json is missing from the selected BIDS root."
-            )
-        else:
-            dataset = {}
-            root_validation_issue = ""
-    if materialize and on_metadata_checkpoint is not None:
-        on_metadata_checkpoint()
-    channel_status_summary = (
-        _channel_status_summary(
-            admitted_channels,
-            on_file_checkpoint=on_metadata_checkpoint,
-            file_guard=metadata_file_guard,
-        )
-        if materialize
-        else {"total": 0, "good": 0, "bad": 0, "other": 0}
-    )
+    channel_status_summary = {"total": 0, "good": 0, "bad": 0, "other": 0}
+    if materialize:
+        with read_unit(participants_file):
+            if participants_file is not None and is_admitted(participants_file):
+                participants = _read_tsv_rows(participants_file)
+        admitted_channels = [
+            Path(item) for item in channels_files if is_admitted(Path(item))
+        ]
+        with read_unit(dataset_description):
+            if dataset_description is not None and is_admitted(dataset_description):
+                dataset, root_validation_issue = _read_bids_dataset_description(
+                    dataset_description, read_budget
+                )
+            elif source_kind == "bids":
+                root_validation_issue = (
+                    "dataset_description.json is missing from the selected BIDS root."
+                )
+        for path in admitted_channels:
+            with read_unit(path):
+                for row in _read_tsv_rows(path):
+                    status = str(row.get("status") or "").strip().lower()
+                    channel_status_summary["total"] += 1
+                    channel_status_summary[
+                        status if status in ("good", "bad") else "other"
+                    ] += 1
+
+    entities: dict[str, set[str]] = {field: set() for field in RECORDING_ENTITIES}
+    for file_path in eeg_files:
+        relative = relative_text(Path(file_path), bids_root)
+        for field, key in RECORDING_ENTITIES.items():
+            if value := extract_bids_entity(relative, key):
+                entities[field].add(value)
     return {
         "is_bids": source_kind == "bids",
         "root": str(bids_root),
         "scan_location": str(scan_root),
-        "subjects": bids_entity_values(eeg_files, bids_root, "sub"),
-        "sessions": bids_entity_values(eeg_files, bids_root, "ses"),
-        "tasks": bids_entity_values(eeg_files, bids_root, "task"),
-        "runs": bids_entity_values(eeg_files, bids_root, "run"),
+        **{f"{field}s": sorted(values) for field, values in entities.items()},
         "datatypes": _unique_strings(row.get("datatype") for row in layout),
         "eeg_file_count": len(eeg_files),
         "events_files": events_files,
@@ -358,25 +353,6 @@ def bids_scope_summary(
     }
 
 
-def bids_entity_values(
-    eeg_files: list[str],
-    scan_root: Path,
-    entity: str,
-) -> list[str]:
-    """Return sorted unique values for one BIDS entity in scanned EEG files."""
-    values = {
-        value
-        for file_path in eeg_files
-        if (
-            value := extract_bids_entity(
-                relative_text(Path(file_path), scan_root),
-                entity,
-            )
-        )
-    }
-    return sorted(values)
-
-
 def _bids_datatype(rel_text: str) -> str:
     parts = [part for part in rel_text.split("/") if part]
     for part in parts:
@@ -447,32 +423,6 @@ def _read_bids_dataset_description(
             + ".",
         )
     return payload, ""
-
-
-def _channel_status_summary(
-    channels_files: list[str],
-    *,
-    on_file_checkpoint: Callable[[], None] | None = None,
-    file_guard: Callable[[Path], AbstractContextManager[None]] | None = None,
-) -> dict[str, int]:
-    summary = {"total": 0, "good": 0, "bad": 0, "other": 0}
-    for file_path in channels_files:
-        if on_file_checkpoint is not None:
-            on_file_checkpoint()
-        path = Path(file_path)
-        with file_guard(path) if file_guard is not None else nullcontext():
-            for row in _read_tsv_rows(path):
-                summary["total"] += 1
-                status = str(row.get("status") or "").strip().lower()
-                if status == "good":
-                    summary["good"] += 1
-                elif status == "bad":
-                    summary["bad"] += 1
-                else:
-                    summary["other"] += 1
-        if on_file_checkpoint is not None:
-            on_file_checkpoint()
-    return summary
 
 
 def _canonical_path_keys(

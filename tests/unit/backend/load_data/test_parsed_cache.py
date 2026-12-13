@@ -144,7 +144,7 @@ def test_stable_descriptor_with_different_metadata_is_accepted(
     real_fstat = os.fstat
     real_lstat = Path.lstat
 
-    def _different_path_metadata(value: Path) -> SimpleNamespace:
+    def _different_path_metadata(value: Path) -> SimpleNamespace | os.stat_result:
         observed = real_lstat(value)
         if value != path:
             return observed
@@ -600,3 +600,30 @@ def test_sidecar_changed_during_read_is_not_retained(tmp_path, monkeypatch):
     assert cache.json_value_from_path(path, parser_id="events", schema_version=1)[
         0
     ] == {"value": "replacement"}
+
+
+def test_streaming_labels_use_one_table_and_discard_counts_on_invalid_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "labels.csv"
+    path.write_bytes(b"onset,label\n" + b"1,left\n" * 4000 + b"2,\xff\n")
+    monkeypatch.setattr(default_parsed_content_cache(), "max_file_bytes", 1024)
+    opened = []
+    real_open = Path.open
+
+    def track_table(item, mode="r", *args, **kwargs):
+        handle = real_open(item, mode, *args, **kwargs)
+        if item == path and mode == "r":
+            opened.append(handle)
+        return handle
+
+    monkeypatch.setattr(Path, "open", track_table)
+    [plan], _, _ = data_interpretation_label_carriers.review_label_carriers(
+        [str(path)], {path.name: {"label_field": "label", "anchor": "onset"}}
+    )
+    [stream] = opened
+    assert stream.closed
+    assert plan["time_label_preview"] == [{"time": "1", "label": "left"}] * 3
+    assert plan["label_row_count"] == 0
+    assert plan["label_value_counts"] == plan["event_code_label_counts"] == {}
+    assert plan["value_decisions"] == {}
