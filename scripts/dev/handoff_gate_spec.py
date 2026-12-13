@@ -394,7 +394,12 @@ def _dashboard_gate(check_id: str, profile: str) -> GateSpec:
 
 
 _GATE_SPECS = (
-    GateSpec("git-status", "1", ("git", "status", "--short", "--branch"), 30),
+    GateSpec(
+        "git-status",
+        "1",
+        ("git", "status", "--short", "--branch", "--untracked-files=all"),
+        30,
+    ),
     GateSpec("git-head", "1", ("git", "rev-parse", "HEAD"), 30),
     GateSpec(
         "git-upstream",

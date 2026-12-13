@@ -386,7 +386,10 @@ def _cleanup_errors(root: Path) -> list[str]:
         errors = audit_cleanup(
             root, (root / plan).read_text(encoding="utf-8"), source, tracked
         )
-        if not errors and (plan not in tracked or query("status", "--porcelain")):
+        if not errors and (
+            plan not in tracked
+            or query("status", "--porcelain", "--untracked-files=all")
+        ):
             errors.append("Review requires a clean checkout with the recorded plan")
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         return [f"Cannot establish cleanup scope: {exc}"]

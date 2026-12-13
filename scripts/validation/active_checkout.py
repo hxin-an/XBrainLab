@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 import sys
 from importlib import import_module
 from pathlib import Path
@@ -62,3 +64,20 @@ def _module_locations(module: ModuleType | object) -> tuple[Path, ...]:
         for entry in module_path:
             locations.append(Path(entry).resolve())
     return tuple(dict.fromkeys(locations))
+
+
+def checkout_revision(root: Path) -> tuple[str, list[str]]:
+    """Return HEAD and unfiltered porcelain rows for the script's own Git root."""
+    git = shutil.which("git")
+    if not git:
+        raise RuntimeError("Git is required to record evaluation source identity")
+
+    def read(*args: str) -> list[str]:
+        return subprocess.check_output(  # noqa: S603 - resolved Git, fixed read-only arguments
+            [git, *args], cwd=root, text=True, encoding="utf-8", timeout=30
+        ).splitlines()
+
+    toplevel, head = read("rev-parse", "--show-toplevel", "HEAD")
+    if Path(toplevel).resolve() != root.resolve():
+        raise RuntimeError("Git checkout does not own the evaluation script")
+    return head, read("status", "--porcelain=v1", "--untracked-files=all")

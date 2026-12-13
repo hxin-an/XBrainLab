@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from scripts.validation import run_stable_assistant_model_eval as evaluator
+from scripts.validation import verify_rag
 from scripts.validation.run_stable_assistant_model_eval import (
     DEFAULT_CASES,
     DEFAULT_CHALLENGES,
@@ -32,6 +33,7 @@ from scripts.validation.run_stable_assistant_model_eval import (
     score_model_response,
     score_raw_precision_response,
 )
+from tests.unit.scripts.handoff_checkout import git_output, make_handoff_checkout
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
 from XBrainLab.llm.agent.strict_envelope_recovery import (
     DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY,
@@ -1373,11 +1375,7 @@ def model_free_eval_cli(monkeypatch):
     monkeypatch.setattr(
         evaluator.LLMConfig, "load_from_file", staticmethod(lambda: LLMConfig())
     )
-    monkeypatch.setattr(
-        evaluator.subprocess,
-        "check_output",
-        lambda args, **kwargs: "head" if "rev-parse" in args else "",
-    )
+    monkeypatch.setattr(evaluator, "checkout_revision", lambda root: ("head", []))
     return evaluator
 
 
@@ -1622,3 +1620,30 @@ def test_precision_records_the_raw_decision_and_actual_controller_terminal(
     )
     if terminal == "blocked":
         assert trajectory.host_admission["result_error_type"] == "precondition"
+
+
+def test_model_reports_share_git_identity(
+    tmp_path, monkeypatch, isolated_handoff_git_environment, capsys
+):
+    root, head, _ = make_handoff_checkout(tmp_path)
+    monkeypatch.setattr(
+        evaluator.LLMConfig, "load_from_file", staticmethod(lambda: LLMConfig())
+    )
+    for script in (evaluator, verify_rag):
+        monkeypatch.setattr(script, "ROOT", root)
+    monkeypatch.setattr(evaluator, "run_eval", lambda *a, **kw: _completed_report())
+    git_output(root, "config", "status.showUntrackedFiles", "no")
+    assert not verify_rag._git_provenance()["worktree_dirty"]
+    (root / "new.py").touch()
+    assert verify_rag._git_provenance()["worktree_dirty"]
+    (root / "settings.json").write_text("{}")
+    for expected in (["?? new.py"], ["M  settings.json", "?? new.py"]):
+        assert evaluator.main(["--rag-mode", "off"]) == 0
+        identity = json.loads(capsys.readouterr().out)["experiment_identity"]
+        assert identity["source_sha"] == head
+        assert identity["source_changes_excluding_protected_settings"] == expected
+        git_output(root, "add", "settings.json")
+    nested = root / "nested"
+    nested.mkdir()
+    monkeypatch.setattr(verify_rag, "ROOT", nested)
+    assert not verify_rag._git_provenance()["repo_root_matches_script"]

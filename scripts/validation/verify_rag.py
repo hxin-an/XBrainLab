@@ -7,7 +7,6 @@ import argparse
 import hashlib
 import json
 import logging
-import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -17,9 +16,12 @@ from time import perf_counter
 from typing import Any
 
 if __package__:
-    from scripts.validation.active_checkout import assert_active_checkout_import
+    from scripts.validation.active_checkout import (
+        assert_active_checkout_import,
+        checkout_revision,
+    )
 else:
-    from active_checkout import assert_active_checkout_import
+    from active_checkout import assert_active_checkout_import, checkout_revision
 
 ROOT = Path(__file__).resolve().parents[2]
 assert_active_checkout_import(ROOT)
@@ -42,13 +44,6 @@ PAIRED_PROBE_SHA256 = "bd9608f783c9ef9d534153bf0e6135c249ae9c989546a6db3124f0a6e
 ADMISSION_PATH = ROOT / "tests/unit/llm/rag/retrieval_admission_cases_v5.json"
 ADMISSION_SHA256 = "ce8433d10326e800ee4cc602fdabcd696dba47faa137e3794317071ee2fda054"  # pragma: allowlist secret
 ADMISSION_CORPUS_SHA256 = "78c71aa304abd5443ec76c492278aef38c0a34d1479ef7cbbd9a471c96a9000f"  # pragma: allowlist secret
-_ALLOWED_GIT_ARGUMENTS = frozenset(
-    {
-        ("rev-parse", "--show-toplevel"),
-        ("rev-parse", "HEAD"),
-        ("status", "--porcelain"),
-    }
-)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -733,33 +728,19 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _git_provenance() -> dict[str, object]:
-    git_root = _git_text("rev-parse", "--show-toplevel")
-    commit = _git_text("rev-parse", "HEAD")
-    status = _git_text("status", "--porcelain")
-    root_matches = bool(git_root) and Path(git_root).resolve() == ROOT
-    return {
-        "commit": commit or "unavailable",
-        "worktree_dirty": bool(status),
-        "repo_root_matches_script": root_matches,
-    }
-
-
-def _git_text(*args: str) -> str:
-    git_executable = shutil.which("git")
-    if git_executable is None or args not in _ALLOWED_GIT_ARGUMENTS:
-        return ""
     try:
-        result = subprocess.run(  # noqa: S603 - executable and args are allowlisted.
-            [git_executable, *args],
-            cwd=ROOT,
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return result.stdout.strip()
+        commit, status = checkout_revision(ROOT)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return {
+            "commit": "unavailable",
+            "worktree_dirty": True,
+            "repo_root_matches_script": False,
+        }
+    return {
+        "commit": commit,
+        "worktree_dirty": bool(status),
+        "repo_root_matches_script": True,
+    }
 
 
 def _add_check(

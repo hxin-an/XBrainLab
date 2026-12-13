@@ -7,11 +7,13 @@ import pytest
 from scripts.dev.audit_agent_guidance import (
     AGENTS_MAX_BYTES,
     RETIRED_EVAL_FILES,
+    _cleanup_errors,
     audit_cleanup,
     audit_guidance,
     build_parser,
     main,
 )
+from tests.unit.scripts.handoff_checkout import git_output, init_checkout
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -295,3 +297,27 @@ def test_parser_exposes_only_static_check(command: str) -> None:
 
     with pytest.raises(SystemExit):
         parser.parse_args([command])
+
+
+def test_cleanup_detects_hidden_untracked_changes(
+    tmp_path, reviewed_plan, isolated_handoff_git_environment
+):
+    init_checkout(tmp_path)
+    for path in (IMPLEMENTATION, CHECK):
+        target = tmp_path / path
+        target.parent.mkdir(parents=True)
+        target.write_bytes((REPO_ROOT / path).read_bytes())
+    git_output(tmp_path, "add", ".")
+    git_output(tmp_path, "commit", "-qm", "source")
+    plan = tmp_path / PLAN
+    plan.parent.mkdir(parents=True)
+    plan.write_text(
+        reviewed_plan.replace(SOURCE, git_output(tmp_path, "rev-parse", "HEAD")),
+        encoding="utf-8",
+    )
+    git_output(tmp_path, "add", ".")
+    git_output(tmp_path, "commit", "-qm", "review")
+    git_output(tmp_path, "config", "status.showUntrackedFiles", "no")
+    assert not _cleanup_errors(tmp_path)
+    (tmp_path / "extra.py").touch()
+    assert "clean checkout" in _cleanup_errors(tmp_path)[0]

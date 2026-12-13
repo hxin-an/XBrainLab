@@ -9,8 +9,6 @@ import json
 import math
 import os
 import re
-import shutil
-import subprocess
 import sys
 import threading
 from collections.abc import Callable, Mapping
@@ -21,9 +19,12 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Any, Never, TypeAlias
 
 if TYPE_CHECKING or __package__:
-    from scripts.validation.active_checkout import assert_active_checkout_import
+    from scripts.validation.active_checkout import (
+        assert_active_checkout_import,
+        checkout_revision,
+    )
 else:
-    from active_checkout import assert_active_checkout_import
+    from active_checkout import assert_active_checkout_import, checkout_revision
 
 ROOT = Path(__file__).resolve().parents[2]
 assert_active_checkout_import(ROOT)
@@ -2301,19 +2302,13 @@ def main(argv: list[str] | None = None) -> int:
             "candidate_gate": {"passed": False},
             "failure": f"{type(exc).__name__}: {exc}",
         }
-    git_executable = shutil.which("git")
-    if git_executable is None:
-        raise RuntimeError("Git is required to record evaluation source identity")
+    commit, changes = checkout_revision(ROOT)
     report["experiment_identity"] = {
-        "source_sha": subprocess.check_output(  # noqa: S603 - resolved Git, fixed read-only args
-            [git_executable, "rev-parse", "HEAD"], cwd=ROOT, text=True
-        ).strip(),
+        "source_sha": commit,
         "source_changes_excluding_protected_settings": [
             line
-            for line in subprocess.check_output(  # noqa: S603 - resolved Git, fixed read-only args
-                [git_executable, "status", "--short"], cwd=ROOT, text=True
-            ).splitlines()
-            if line[3:] != "settings.json"
+            for line in changes
+            if line not in {" M settings.json", "?? settings.json"}
         ],
         "single_turn_manifest_sha256": SINGLE_TURN_CASES_SHA256,
     }
