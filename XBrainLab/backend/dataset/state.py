@@ -8,7 +8,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass
-from math import isfinite
 from threading import RLock
 from typing import Any, Protocol, TypeVar
 
@@ -17,6 +16,7 @@ from XBrainLab.backend.application.owned_work import (
     owned_work_commit_boundary,
 )
 from XBrainLab.backend.exceptions import FileCorruptedError, UnsupportedFormatError
+from XBrainLab.backend.utils.check import finite_float_or_none
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.runtime_diagnostics import collect_runtime_diagnostics
 
@@ -306,13 +306,17 @@ class DatasetStateService:
             "subject": cls._safe_text_call(data, "get_subject_name"),
             "session": cls._safe_text_call(data, "get_session_name"),
             "n_channels": cls._safe_int_call(data, "get_nchan"),
-            "sampling_frequency": cls._safe_float_call(data, "get_sfreq"),
+            "sampling_frequency": finite_float_or_none(
+                cls._safe_call(data, "get_sfreq")
+            ),
             "epochs_length": cls._safe_int_call(data, "get_epochs_length"),
             "is_raw": is_raw,
             "labels_imported": cls._safe_bool_call(data, "is_labels_imported"),
             "channels": channels,
             "event": cls._safe_event_summary(data),
-            "tmin": None if is_raw else cls._safe_float_call(data, "get_tmin"),
+            "tmin": None
+            if is_raw
+            else finite_float_or_none(cls._safe_call(data, "get_tmin")),
             "epoch_duration_samples": (
                 None if is_raw else cls._safe_epoch_sample_count(mne_data)
             ),
@@ -337,7 +341,7 @@ class DatasetStateService:
                 RawDataLoader,
             )
 
-            loader = RawDataLoader([])
+            loader = RawDataLoader()
         except Exception as exc:
             raise ValueError(
                 f"Replacement dataset loader is unavailable: {exc}"
@@ -394,7 +398,9 @@ class DatasetStateService:
                 RawDataLoader,
             )
 
-            loader = RawDataLoader(list(prepared.loaded_data))
+            # apply() revalidates all detached rows together at publication.
+            loader = RawDataLoader()
+            loader.extend(prepared.loaded_data)
             loader.apply(self.study, force_update=True)
 
     def clean_dataset(self) -> None:
@@ -617,17 +623,6 @@ class DatasetStateService:
         return converted if converted >= 0 else None
 
     @classmethod
-    def _safe_float_call(cls, data: Any, method_name: str) -> float | None:
-        value = cls._safe_call(data, method_name)
-        if value is None or type(value) is bool:
-            return None
-        try:
-            converted = float(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        return converted if isfinite(converted) else None
-
-    @classmethod
     def _safe_filter_range(
         cls,
         data: Any,
@@ -635,47 +630,17 @@ class DatasetStateService:
         value = cls._safe_call(data, "get_filter_range")
         if not isinstance(value, (list, tuple)) or len(value) != 2:
             return None, None
-        return cls._finite_float(value[0]), cls._finite_float(value[1])
-
-    @staticmethod
-    def _finite_float(value: Any) -> float | None:
-        if type(value) is bool:
-            return None
-        try:
-            converted = float(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        return converted if isfinite(converted) else None
+        return finite_float_or_none(value[0]), finite_float_or_none(value[1])
 
     @classmethod
     def _safe_event_summary(cls, data: Any) -> dict[str, Any]:
         method = getattr(data, "get_event_summary", None)
-        if not callable(method):
-            return {
-                "available": False,
-                "count": None,
-                "labels": [],
-                "source": "unavailable",
-                "scanned": False,
-            }
         try:
-            summary = method(allow_scan=False)
+            summary = method(allow_scan=False) if callable(method) else None
         except Exception:
-            return {
-                "available": False,
-                "count": None,
-                "labels": [],
-                "source": "error",
-                "scanned": False,
-            }
+            summary = {"source": "error"}
         if not isinstance(summary, dict):
-            return {
-                "available": False,
-                "count": None,
-                "labels": [],
-                "source": "unavailable",
-                "scanned": False,
-            }
+            summary = {}
         count = summary.get("count")
         if type(count) is bool:
             count = None

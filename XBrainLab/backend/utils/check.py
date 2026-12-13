@@ -1,6 +1,20 @@
-"""Type validation utilities for runtime instance and subclass checking."""
+"""Runtime type and numeric checks shared by backend and presentation."""
 
 from __future__ import annotations
+
+from math import isfinite
+from typing import Any
+
+
+def finite_float_or_none(value: Any) -> float | None:
+    """Parse numeric metadata without treating a flag as a measurement."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if isfinite(number) else None
 
 
 def _get_type_name(type_class: type) -> str:

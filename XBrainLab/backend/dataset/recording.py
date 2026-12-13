@@ -245,12 +245,10 @@ class Raw:
             and self.raw_event_id
             and self.raw_events is not None
         ):
-            # check event consistency
             if len(self.raw_events) != len(data.events):
-                logger.warning(
-                    "Number of events from loaded label file and "
-                    "selected events for epoching are inconsistent. "
-                    "Please proceed with caution.",
+                raise ValueError(
+                    f"Number of events ({len(self.raw_events)}) does not match "
+                    f"epochs length ({len(data.events)})"
                 )
             data.events = self.raw_events
             data.event_id = self.raw_event_id
@@ -307,7 +305,7 @@ class Raw:
         mne_data = self.mne_data
         if isinstance(mne_data, mne.io.BaseRaw):
             return mne_data.n_times
-        return mne_data.get_data().shape[-1]
+        return len(mne_data.times)
 
     def is_raw(self) -> bool:
         """Return whether the data is unsegmented raw data."""

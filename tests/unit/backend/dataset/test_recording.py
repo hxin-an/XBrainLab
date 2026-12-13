@@ -71,14 +71,22 @@ def test_runtime_details_roundtrip_and_copy(raw):
 
 
 # set event
-def test_set_event(raw):
-    _set_event(raw)
-    assert raw.has_event() is True
-    assert list(raw.get_event_list()[1]) == ["a", "b", "c", "d"]
-    # check event
-    events, event_id = raw.get_event_list()
-    assert len(events) == 4
-    assert len(event_id) == 4
+@pytest.mark.parametrize("source", ["raw", "stim_raw", "annot_raw", "epoch"])
+def test_attached_events_and_source_events(source, request):
+    recording = request.getfixturevalue(source)
+    original, source_ids = recording.get_raw_event_list()
+    _set_event(recording)
+    events, ids = recording.get_event_list()
+    assert recording.has_event()
+    assert ids == {"a": 1, "b": 2, "c": 3, "d": 4}
+    np.testing.assert_array_equal(events[:, -1], [1, 2, 3, 4])
+    raw_events, raw_ids = recording.get_raw_event_list()
+    if recording.is_raw():
+        np.testing.assert_array_equal(raw_events, original)
+        assert raw_ids == source_ids
+    else:
+        np.testing.assert_array_equal(raw_events, events)
+        assert raw_ids == ids
 
 
 def test_set_event_error(raw):
@@ -113,8 +121,7 @@ def test_mne_raw_info(mne_raw, raw):
     assert raw.is_raw()
 
 
-def test_mne_raw_2_info(mne_raw_2, raw):
-    raw.set_mne(mne_raw_2)
+def _assert_raw_replacement(mne_raw_2, raw):
     assert mne_raw_2 == raw.get_mne()
     assert raw.get_tmin() == 0.0
     assert raw.get_nchan() == 2
@@ -125,10 +132,6 @@ def test_mne_raw_2_info(mne_raw_2, raw):
     assert raw.is_raw()
 
 
-# original
-# set_event
-
-
 # raw without event
 def test_raw_empty_event(raw):
     assert raw.has_event() is False
@@ -136,14 +139,6 @@ def test_raw_empty_event(raw):
     events, event_id = raw.get_event_list()
     assert len(events) == 0
     assert len(event_id) == 0
-    events, event_id = raw.get_raw_event_list()
-    assert len(events) == 0
-    assert len(event_id) == 0
-
-
-def test_raw_set_event_on_empty_event(raw):
-    test_set_event(raw)
-    # check raw event
     events, event_id = raw.get_raw_event_list()
     assert len(events) == 0
     assert len(event_id) == 0
@@ -241,13 +236,6 @@ def test_set_event_invalidates_detected_event_cache(stim_raw):
     assert events is not detected_events
 
 
-def test_raw_set_event_on_stim_event(stim_raw):
-    test_set_event(stim_raw)
-    events, event_id = stim_raw.get_raw_event_list()
-    assert len(events) == 3
-    assert len(event_id) == 3
-
-
 # raw with annotation event
 @pytest.fixture
 def mne_raw_annot():
@@ -280,15 +268,8 @@ def test_raw_annotation_event(annot_raw):
     assert len(event_id) == 3
 
 
-def test_raw_set_event_on_annotation_event(annot_raw):
-    test_set_event(annot_raw)
-    events, event_id = annot_raw.get_raw_event_list()
-    assert len(events) == 3
-    assert len(event_id) == 3
-
-
 # epoch
-def test_mne_epoch_info(mne_epoch, epoch):
+def _assert_epoch_replacement(mne_epoch, epoch):
     assert mne_epoch == epoch.get_mne()
     assert epoch.get_tmin() == 0.0
     assert epoch.get_nchan() == 2
@@ -310,79 +291,39 @@ def test_epoch(epoch):
     assert len(event_id) == 4
 
 
-def test_epoch_set_event(epoch):
-    test_set_event(epoch)
-    events, event_id = epoch.get_raw_event_list()
-    assert len(events) == 4
-    assert len(event_id) == 4
-
-
-# change mne
 @pytest.mark.parametrize("target", ["raw", "epoch"])
-def test_set_mne_1(mne_raw_2, target, request):
-    target = request.getfixturevalue(target)
-    target.set_mne(mne_raw_2)
-    test_mne_raw_2_info(mne_raw_2, target)
+@pytest.mark.parametrize("replacement", ["mne_raw_2", "mne_epoch"])
+@pytest.mark.parametrize("mode", ["plain", "transfer", "wipe", "wipe_attached"])
+def test_replace_recording_events(target, replacement, mode, request):
+    recording = request.getfixturevalue(target)
+    data = request.getfixturevalue(replacement).copy()
+    epoch = isinstance(data, mne.BaseEpochs)
+    expected = dict(data.event_id) if epoch else {}
+    recording.get_event_list()
+    if mode in {"transfer", "wipe_attached"}:
+        recording.set_event(np.array([[n, 0, 9] for n in range(4)]), {"imported": 9})
+    if mode.startswith("wipe"):
+        recording.set_mne_and_wipe_events(data)
+    else:
+        recording.set_mne(data)
+    if epoch:
+        _assert_epoch_replacement(data, recording)
+    else:
+        _assert_raw_replacement(data, recording)
+    events, ids = recording.get_event_list()
+    if mode == "transfer":
+        assert ids == {"imported": 9}
+        np.testing.assert_array_equal(events[:, -1], [9] * 4)
+    else:
+        assert ids == expected
 
 
-@pytest.mark.parametrize("target", ["raw", "epoch"])
-def test_set_mne_2(mne_epoch, target, request):
-    target = request.getfixturevalue(target)
-    target.set_mne(mne_epoch)
-    test_mne_epoch_info(mne_epoch, target)
-
-
-@pytest.mark.parametrize("target", ["raw", "epoch"])
-def test_set_mne_after_set_event_1(mne_raw_2, target, request):
-    target = request.getfixturevalue(target)
-    test_set_event(target)
-    target.set_mne(mne_raw_2)
-
-    assert target.has_event() is True
-    assert list(target.get_event_list()[1]) == ["a", "b", "c", "d"]
-    events, event_id = target.get_event_list()
-    assert len(events) == 4
-    assert len(event_id) == 4
-
-
-@pytest.mark.parametrize("target", ["raw", "epoch"])
-def test_set_mne_after_set_event_2(mne_epoch, target, request):
-    target = request.getfixturevalue(target)
-    test_set_event(target)
-    target.set_mne(mne_epoch)
-
-    assert target.has_event() is True
-    assert list(target.get_event_list()[1]) == ["a", "b", "c", "d"]
-    events, event_id = target.get_event_list()
-    assert len(events) == 4
-    assert len(event_id) == 4
-
-
-@pytest.mark.parametrize("target", ["raw", "epoch"])
-@pytest.mark.parametrize("attach_events", [False, True])
-def test_set_mne_and_wipe_events_1(mne_raw_2, target, attach_events, request):
-    target = request.getfixturevalue(target)
-    target.get_event_list()
-    if attach_events:
-        target.set_event(
-            np.array([[1, 0, 9]] * target.get_epochs_length()), {"imported": 9}
-        )
-    target.set_mne_and_wipe_events(mne_raw_2)
-    assert target.get_event_list()[1] == {}
-    test_mne_raw_2_info(mne_raw_2, target)
-
-
-@pytest.mark.parametrize("target", ["raw", "epoch"])
-@pytest.mark.parametrize("attach_events", [False, True])
-def test_set_mne_and_wipe_events_2(mne_epoch, target, attach_events, request):
-    replacement = mne_epoch.copy()
-    expected_event_ids = dict(replacement.event_id)
-    target = request.getfixturevalue(target)
-    target.get_event_list()
-    if attach_events:
-        target.set_event(
-            np.array([[1, 0, 9]] * target.get_epochs_length()), {"imported": 9}
-        )
-    target.set_mne_and_wipe_events(replacement)
-    assert target.get_event_list()[1] == expected_event_ids
-    test_mne_epoch_info(replacement, target)
+def test_incompatible_event_transfer_preserves_both_recordings(raw, mne_epoch):
+    raw.set_event(np.array([[0, 0, 5]]), {"cue": 5})
+    original = raw.get_mne()
+    events = mne_epoch.events.copy()
+    with pytest.raises(ValueError, match="does not match"):
+        raw.set_mne(mne_epoch)
+    np.testing.assert_array_equal(mne_epoch.events, events)
+    assert raw.get_mne() is original
+    assert raw.get_event_list()[1] == {"cue": 5}

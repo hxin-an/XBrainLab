@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.splitting.config import DataSplittingConfig
@@ -23,7 +24,6 @@ def test_dataset(
     assert dataset.get_epoch_data() == epochs
     assert dataset.get_name() == ""
 
-    dataset = Dataset(epochs, config)
     dataset.set_name("test")
     assert dataset.get_name() == "test"
 
@@ -115,3 +115,14 @@ def test_dataset_get_data(
         np.testing.assert_array_equal(
             epochs.get_label_list_by_mask(mask), expected_labels
         )
+
+
+@pytest.mark.parametrize("partition", ["test", "val"])
+def test_reject_broadcast_mask_before_changing_fold(epochs, partition):  # noqa: F811
+    dataset = Dataset(epochs, DataSplittingConfig(TrainingType.IND, False, [], []))
+    revision = dataset.get_resource_fingerprint_revision()
+    assign = dataset.set_test if partition == "test" else dataset.set_val
+    with pytest.raises(ValueError, match="boolean mask"):
+        assign(np.array([True]))
+    assert dataset.remaining_mask.all()
+    assert dataset.get_resource_fingerprint_revision() == revision

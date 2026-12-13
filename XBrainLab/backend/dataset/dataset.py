@@ -96,42 +96,36 @@ class Dataset:
         self.cross_validation_cohort_id = cohort_id
         self._mark_resource_fingerprint_mutation()
 
-    def set_test(self, mask: np.ndarray) -> None:
-        """Set the test set mask and update the remaining mask.
-
-        Args:
-            mask: Boolean mask indicating candidate test trials.
-
-        """
-        self.test_mask = mask & self.remaining_mask
-        self.remaining_mask &= np.logical_not(mask)
+    def _take_remaining(self, mask: np.ndarray) -> np.ndarray:
+        """Consume only unassigned trials, without NumPy broadcasting across a fold."""
+        mask = np.asarray(mask)
+        if mask.dtype != np.bool_ or mask.shape != self.remaining_mask.shape:
+            raise ValueError("Partition must be a boolean mask over epochs")
+        selected = mask & self.remaining_mask
+        self.remaining_mask[selected] = False
         self._mark_resource_fingerprint_mutation()
+        return selected
+
+    def set_test(self, mask: np.ndarray) -> None:
+        self.test_mask = self._take_remaining(mask)
 
     def set_val(self, mask: np.ndarray) -> None:
-        """Set the validation set mask and update the remaining mask.
-
-        Args:
-            mask: Boolean mask indicating candidate validation trials.
-
-        """
-        self.val_mask = mask & self.remaining_mask
-        self.remaining_mask &= np.logical_not(mask)
-        self._mark_resource_fingerprint_mutation()
+        self.val_mask = self._take_remaining(mask)
 
     def set_remaining_to_train(self) -> None:
         """Set the remaining trials as training set."""
         self.train_mask |= self.remaining_mask
-        self.remaining_mask &= False
+        self.remaining_mask.fill(False)
         self._mark_resource_fingerprint_mutation()
 
     def get_train_len(self) -> int:
         """Return the number of trials in training set."""
-        return sum(self.train_mask)
+        return int(np.count_nonzero(self.train_mask))
 
     def get_val_len(self) -> int:
         """Return number of trials in validation set."""
-        return sum(self.val_mask)
+        return int(np.count_nonzero(self.val_mask))
 
     def get_test_len(self) -> int:
         """Return number of trials in test set."""
-        return sum(self.test_mask)
+        return int(np.count_nonzero(self.test_mask))

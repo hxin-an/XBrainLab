@@ -72,9 +72,9 @@ def test_repeated_artifact_reads_release_per_operation_types(tmp_path: Path) -> 
         return sum(
             1
             for obj in gc.get_objects()
-            if isinstance(obj, type)
-            and obj.__module__ == filesystem_identity.__name__
+            if issubclass(type(obj), type(ctypes.Structure))
             and issubclass(obj, ctypes.Structure)
+            and obj.__module__ == filesystem_identity.__name__
         )
 
     read_artifact()
