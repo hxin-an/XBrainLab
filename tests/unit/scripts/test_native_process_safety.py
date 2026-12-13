@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[3]
 NATIVE_STRESS_SCRIPTS = (
     ROOT / "scripts" / "validation" / "run_ui_native_render_stress.py",
     ROOT / "tests" / "integration" / "ui" / "test_preprocess_async_filter_lifecycle.py",
-    ROOT / "scripts" / "validation" / "run_preprocess_native_lifecycle_stress.py",
+    ROOT / "tests" / "integration" / "ui" / "preprocess_native_probe.py",
 )
 
 
