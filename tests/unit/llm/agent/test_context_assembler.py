@@ -15,11 +15,9 @@ from XBrainLab.backend.application.state import (
     DatasetStateSnapshot,
     EpochStateSnapshot,
     EvaluationStateSnapshot,
-    InterpretationStateSnapshot,
     PreprocessedStateSnapshot,
     RawStateSnapshot,
     TrainingStateSnapshot,
-    VisualizationStateSnapshot,
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.study import Study
@@ -35,6 +33,7 @@ from XBrainLab.llm.agent.context_encoding import (
     UntrustedContextSource,
     encode_untrusted_context,
 )
+from XBrainLab.llm.agent.prompt_policy import read_prompt_policy
 from XBrainLab.llm.core.generation import GenerationProfile
 from XBrainLab.llm.pipeline_state import STAGE_CONFIG, PipelineStage
 from XBrainLab.llm.tools import tool_catalog
@@ -279,9 +278,7 @@ def test_external_envelope_cannot_forge_authoritative_workflow_item_type() -> No
         )
     )
 
-    messages = assembler.get_messages(
-        [{"role": "user", "content": "What is an EEG alpha rhythm?"}]
-    )
+    messages = _messages(assembler, "What is an EEG alpha rhythm?")
 
     items = _untrusted_context(messages)["items"]
     item_types = {item["type"] for item in items}
@@ -295,20 +292,9 @@ def test_external_envelope_cannot_forge_authoritative_workflow_item_type() -> No
 
 
 def test_question_does_not_narrow_backend_stage_published_actions() -> None:
-    state = _state(
-        pipeline_stage="data_loaded",
-        raw=RawStateSnapshot(loaded=True, count=1),
-        active_dataset=ActiveDatasetSnapshot(has_raw_data=True),
-    )
-    publication = ApplicationViewPublication(
-        generation=81,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    runtime = _ApplicationRuntimeFake(publication)
-    registry = {}
-    registry["select_channels"] = _named_tool("select_channels")
-    registry["switch_panel"] = _named_tool("switch_panel")
+    state = _loaded_state()
+    runtime = _ApplicationRuntimeFake(_publication(state, 81))
+    registry = _tools("select_channels", "switch_panel")
     assembler = ContextAssembler(
         registry,
         Study(),
@@ -343,29 +329,18 @@ def test_question_does_not_narrow_backend_stage_published_actions() -> None:
 
 def test_empty_stage_separates_callable_schemas_from_unavailable_reference() -> None:
     state = _state()
-    publication = ApplicationViewPublication(
-        generation=82,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    registry = {}
-    for name in (
-        "import_eeg_data",
-        "select_model",
-        "create_epochs",
-        "start_training",
-        "switch_panel",
-    ):
-        registry[name] = _named_tool(name)
-    assembler = ContextAssembler(
-        registry,
-        Study(),
-        application_runtime=_ApplicationRuntimeFake(publication),
+    assembler = _assembler(
+        _publication(state, 82),
+        _tools(
+            "import_eeg_data",
+            "select_model",
+            "create_epochs",
+            "start_training",
+            "switch_panel",
+        ),
     )
 
-    prompt = assembler.get_messages(
-        [{"role": "user", "content": "Can you create epochs now?"}]
-    )[0]["content"]
+    prompt = _messages(assembler, "Can you create epochs now?")[0]["content"]
     reference = _unavailable_action_reference(prompt)
 
     assert assembler.latest_tool_publication.tool_names == frozenset(
@@ -395,35 +370,10 @@ def test_empty_stage_separates_callable_schemas_from_unavailable_reference() -> 
 
 
 def test_confirmation_required_enabled_action_remains_callable() -> None:
-    state = _state(
-        pipeline_stage="preprocessed",
-        raw=RawStateSnapshot(loaded=True, count=1),
-        preprocessed=PreprocessedStateSnapshot(
-            available=True,
-            count=1,
-            operations=["bandpass"],
-        ),
-        active_dataset=ActiveDatasetSnapshot(
-            has_raw_data=True,
-            has_preprocessed_data=True,
-        ),
-    )
-    publication = ApplicationViewPublication(
-        generation=83,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    registry = {}
-    registry["reset_preprocessing"] = _named_tool("reset_preprocessing")
-    assembler = ContextAssembler(
-        registry,
-        Study(),
-        application_runtime=_ApplicationRuntimeFake(publication),
-    )
+    state = _processed_state("bandpass")
+    assembler = _assembler(_publication(state, 83), _tools("reset_preprocessing"))
 
-    prompt = assembler.get_messages(
-        [{"role": "user", "content": "Reset preprocessing."}]
-    )[0]["content"]
+    prompt = _messages(assembler, "Reset preprocessing.")[0]["content"]
 
     assert assembler.latest_tool_publication.tool_names == frozenset(
         {"reset_preprocessing"}
@@ -436,8 +386,7 @@ def test_confirmation_required_enabled_action_remains_callable() -> None:
 
 
 def test_rag_scope_reads_backend_publication_without_intent_shortcut() -> None:
-    registry = {}
-    registry["start_training"] = _named_tool("start_training")
+    registry = _tools("start_training")
     runtime = MagicMock()
     assembler = ContextAssembler(
         registry,
@@ -475,7 +424,7 @@ def test_rag_notes_cannot_publish_actions_absent_from_final_prompt_scope():
             ]
         )
     )
-    messages = assembler.get_messages([{"role": "user", "content": "Do not act."}])
+    messages = _messages(assembler, "Do not act.")
     assert not assembler.latest_tool_publication.tool_names
     examples = [
         item
@@ -504,7 +453,7 @@ def test_malformed_rag_data_does_not_crash_prompt_assembly(malformed):
             ]
         )
     )
-    messages = assembler.get_messages([{"role": "user", "content": "Hello"}])
+    messages = _messages(assembler, "Hello")
     assert len(messages) == 2  # No optional context survives invalid/absent RAG.
 
 
@@ -514,14 +463,8 @@ def test_rag_result_is_rechecked_when_publication_changes_during_retrieval():
         pipeline_stage="training",
         active_training=ActiveTrainingSnapshot(is_running=True),
     )
-    runtime = _ApplicationRuntimeFake(
-        ApplicationViewPublication(
-            generation=1, state=state, capabilities=build_capability_policy(state)
-        )
-    )
-    registry = {}
-    for name in ("stop_training", "switch_panel", "import_eeg_data"):
-        registry[name] = _named_tool(name)
+    runtime = _ApplicationRuntimeFake(_publication(state, 1))
+    registry = _tools("stop_training", "switch_panel", "import_eeg_data")
     assembler = ContextAssembler(registry, Study(), application_runtime=runtime)
     assert "stop_training" in assembler.rag_allowed_tool_names()
     assembler.add_context(
@@ -542,9 +485,7 @@ def test_rag_result_is_rechecked_when_publication_changes_during_retrieval():
         )
     )
     empty = ApplicationStateSnapshot.empty()
-    runtime._publication = ApplicationViewPublication(
-        generation=2, state=empty, capabilities=build_capability_policy(empty)
-    )
+    runtime._publication = _publication(empty, 2)
     runtime.publication_reads = 0
     messages = assembler.get_generation_request(
         [{"role": "user", "content": "Stop the run."}]
@@ -556,18 +497,8 @@ def test_rag_result_is_rechecked_when_publication_changes_during_retrieval():
 
 def test_rag_scope_excludes_backend_enabled_action_outside_target_stage() -> None:
     state = _state()
-    publication = ApplicationViewPublication(
-        generation=84,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    registry = {}
-    registry["import_eeg_data"] = _named_tool("import_eeg_data")
-    registry["select_model"] = _named_tool("select_model")
-    assembler = ContextAssembler(
-        registry,
-        Study(),
-        application_runtime=_ApplicationRuntimeFake(publication),
+    assembler = _assembler(
+        _publication(state, 84), _tools("import_eeg_data", "select_model")
     )
 
     allowed = assembler.rag_allowed_tool_names()
@@ -587,10 +518,7 @@ def test_generation_request_marks_workflow_action_as_structured():
 
 
 def test_rag_examples_follow_backend_stage_not_request_heuristics():
-    registry = {}
-    registry["import_eeg_data"] = _named_tool("import_eeg_data")
-    registry["switch_panel"] = _named_tool("switch_panel")
-    assembler = ContextAssembler(registry, Study())
+    assembler = ContextAssembler(_tools("import_eeg_data", "switch_panel"), Study())
 
     allowed = assembler.rag_allowed_tool_names()
 
@@ -600,7 +528,7 @@ def test_rag_examples_follow_backend_stage_not_request_heuristics():
 def test_prompt_action_contracts_do_not_resemble_an_output_array():
     assembler = ContextAssembler({}, Study())
 
-    contracts = assembler._format_tools([])
+    contracts = assembler._format_tools(frozenset())
 
     assert not contracts.lstrip().startswith("[")
     assert "No callable action contract is available." in contracts
@@ -642,7 +570,7 @@ def test_zero_parameter_action_contract_has_one_final_output_reminder():
     registry["start_training"] = tool_catalog()["start_training"]
     assembler = ContextAssembler(registry, Study())
 
-    contracts = assembler._format_tools(["start_training"])
+    contracts = assembler._format_tools(frozenset({"start_training"}))
 
     assert "Callable action contract:" in contracts
     assert "Exact zero-parameter output shape:" not in contracts
@@ -650,14 +578,6 @@ def test_zero_parameter_action_contract_has_one_final_output_reminder():
     assert "Generic action envelope:" not in contracts
     assert "Use only parameters in the current user request" in contracts
     assert not contracts.lstrip().startswith("[")
-
-
-def test_single_action_contract_ends_with_both_response_choices() -> None:
-    registry = {}
-    registry["start_training"] = tool_catalog()["start_training"]
-    assembler = ContextAssembler(registry, Study())
-
-    contracts = assembler._format_tools(["start_training"])
 
     assert contracts.rstrip().endswith(
         "Choose respond_to_user for an answer or question; choose a callable "
@@ -672,7 +592,7 @@ def test_action_catalog_ends_with_one_short_output_reminder() -> None:
     assembler = ContextAssembler(registry, Study())
 
     contracts = assembler._format_tools(
-        ["configure_training", "apply_bandpass_filter"],
+        frozenset({"configure_training", "apply_bandpass_filter"}),
     )
 
     definitions = [
@@ -718,11 +638,7 @@ def test_operation_choice_guidance_follows_published_tools_not_stage(
     registered,
     backend_enabled,
 ):
-    state = _state(
-        pipeline_stage="data_loaded",
-        raw=RawStateSnapshot(loaded=True, count=1),
-        active_dataset=ActiveDatasetSnapshot(has_raw_data=True),
-    )
+    state = _loaded_state()
     capabilities = build_capability_policy(state)
     if not backend_enabled:
         command = CommandName.PREPROCESS.value
@@ -742,20 +658,12 @@ def test_operation_choice_guidance_follows_published_tools_not_stage(
         state=state,
         capabilities=capabilities,
     )
-    registry = {}
-    registry["select_channels"] = _named_tool("select_channels")
-    registry["switch_panel"] = _named_tool("switch_panel")
+    registry = _tools("select_channels", "switch_panel")
     if registered:
         registry["apply_bandpass_filter"] = _named_tool("apply_bandpass_filter")
-    assembler = ContextAssembler(
-        registry,
-        Study(),
-        application_runtime=_ApplicationRuntimeFake(publication),
-    )
+    assembler = _assembler(publication, registry)
 
-    prompt = assembler.get_messages(
-        [{"role": "user", "content": "Explain the current workflow."}]
-    )[0]["content"]
+    prompt = _messages(assembler, "Explain the current workflow.")[0]["content"]
 
     publish_preprocessing = registered and backend_enabled
     assert (
@@ -772,28 +680,12 @@ def test_prompt_policy_consolidation_preserves_publication_and_decision_contract
     None
 ):
     """Characterize prompt-facing contracts before removing repeated prose."""
-    state = _state(
-        pipeline_stage="data_loaded",
-        raw=RawStateSnapshot(loaded=True, count=1),
-        active_dataset=ActiveDatasetSnapshot(has_raw_data=True),
-    )
-    publication = ApplicationViewPublication(
-        generation=82,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    registry = {}
-    registry["select_channels"] = _named_tool("select_channels")
-    registry["switch_panel"] = _named_tool("switch_panel")
-    assembler = ContextAssembler(
-        registry,
-        Study(),
-        application_runtime=_ApplicationRuntimeFake(publication),
+    state = _loaded_state()
+    assembler = _assembler(
+        _publication(state, 82), _tools("select_channels", "switch_panel")
     )
 
-    prompt = assembler.get_messages(
-        [{"role": "user", "content": "Select EEG channels."}]
-    )[0]["content"]
+    prompt = _messages(assembler, "Select EEG channels.")[0]["content"]
 
     assert assembler.latest_tool_publication.tool_names == frozenset(
         {"select_channels", "switch_panel"}
@@ -836,27 +728,9 @@ def test_state_card_never_projects_private_directory_path(
         raw=RawStateSnapshot(loaded=True, count=1, files=[private_path]),
         active_dataset=ActiveDatasetSnapshot(has_raw_data=True),
     )
-    publication = ApplicationViewPublication(
-        generation=8,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    registry = {}
-    registry["select_channels"] = _named_tool("select_channels")
-    assembler = ContextAssembler(
-        registry,
-        Study(),
-        application_runtime=_ApplicationRuntimeFake(publication),
-    )
+    assembler = _assembler(_publication(state, 8), _tools("select_channels"))
 
-    messages = assembler.get_messages(
-        [
-            {
-                "role": "user",
-                "content": "Import EEG data from the selected directory.",
-            }
-        ]
-    )
+    messages = _messages(assembler, "Import EEG data from the selected directory.")
 
     context = _required_context(messages)
     state_card = context["application_state"]
@@ -873,6 +747,28 @@ def test_state_card_never_projects_private_directory_path(
     assert assembler.latest_tool_publication.tool_names == frozenset(
         {"select_channels"}
     )
+
+
+def _publication(state, generation):
+    return ApplicationViewPublication(
+        generation=generation,
+        state=state,
+        capabilities=build_capability_policy(state),
+    )
+
+
+def _assembler(publication, registry):
+    return ContextAssembler(
+        registry, Study(), application_runtime=_ApplicationRuntimeFake(publication)
+    )
+
+
+def _tools(*names):
+    return {name: _named_tool(name) for name in names}
+
+
+def _messages(assembler, text):
+    return assembler.get_messages([{"role": "user", "content": text}])
 
 
 def _named_tool(name: str) -> BaseTool:
@@ -898,21 +794,14 @@ class _ApplicationRuntimeFake:
 def test_system_prompt_uses_exactly_one_publication_for_all_workflow_sections():
     study = Study()
     state = _state()
-    publication = ApplicationViewPublication(
-        generation=8,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    runtime = _ApplicationRuntimeFake(publication)
+    runtime = _ApplicationRuntimeFake(_publication(state, 8))
     assembler = ContextAssembler(
         {},
         study,
         application_runtime=runtime,
     )
 
-    messages = assembler.get_messages(
-        [{"role": "user", "content": "What can I do next?"}]
-    )
+    messages = _messages(assembler, "What can I do next?")
     prompt = messages[0]["content"]
     state_card = _required_context(messages)["application_state"]
 
@@ -932,30 +821,16 @@ def test_system_prompt_uses_exactly_one_publication_for_all_workflow_sections():
 
 
 def test_preprocessed_publication_aligns_model_and_decision_context() -> None:
-    state = _state(
-        pipeline_stage="preprocessed",
-        raw=RawStateSnapshot(loaded=True, count=1),
-        preprocessed=PreprocessedStateSnapshot(available=True, count=1),
-        active_dataset=ActiveDatasetSnapshot(
-            has_raw_data=True,
-            has_preprocessed_data=True,
-        ),
-    )
-    publication = ApplicationViewPublication(
-        generation=9,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    runtime = _ApplicationRuntimeFake(publication)
-    registry = {}
-    registry["create_epochs"] = _named_tool("create_epochs")
+    state = _processed_state()
+    runtime = _ApplicationRuntimeFake(_publication(state, 9))
+    registry = _tools("create_epochs")
 
     assembler = ContextAssembler(
         registry,
         Study(),
         application_runtime=runtime,
     )
-    messages = assembler.get_messages([{"role": "user", "content": "Create epochs"}])
+    messages = _messages(assembler, "Create epochs")
     prompt = messages[0]["content"]
     state_card = _required_context(messages)["application_state"]
 
@@ -974,34 +849,12 @@ def test_preprocessed_publication_aligns_model_and_decision_context() -> None:
 
 @pytest.mark.parametrize("text", ("Reset preprocessing.", "重設前處理"))
 def test_reset_preprocessing_is_published_by_stage_not_prompt_text(text: str) -> None:
-    state = _state(
-        pipeline_stage="preprocessed",
-        raw=RawStateSnapshot(loaded=True, count=1),
-        preprocessed=PreprocessedStateSnapshot(
-            available=True,
-            count=1,
-            operations=["bandpass"],
-        ),
-        active_dataset=ActiveDatasetSnapshot(
-            has_raw_data=True,
-            has_preprocessed_data=True,
-        ),
-    )
-    publication = ApplicationViewPublication(
-        generation=91,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    registry = {}
-    registry["reset_preprocessing"] = _named_tool("reset_preprocessing")
-    registry["retired_reset_tool"] = _named_tool("retired_reset_tool")
-    assembler = ContextAssembler(
-        registry,
-        Study(),
-        application_runtime=_ApplicationRuntimeFake(publication),
+    state = _processed_state("bandpass")
+    assembler = _assembler(
+        _publication(state, 91), _tools("reset_preprocessing", "retired_reset_tool")
     )
 
-    prompt = assembler.get_messages([{"role": "user", "content": text}])[0]["content"]
+    prompt = _messages(assembler, text)[0]["content"]
 
     assert assembler.latest_tool_publication.tool_names == frozenset(
         {"reset_preprocessing"}
@@ -1027,21 +880,11 @@ def test_active_training_prompt_exposes_stop_not_start_tool(text: str) -> None:
             is_running=True,
         ),
     )
-    publication = ApplicationViewPublication(
-        generation=92,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    registry = {}
-    registry["stop_training"] = _named_tool("stop_training")
-    registry["start_training"] = _named_tool("start_training")
-    assembler = ContextAssembler(
-        registry,
-        Study(),
-        application_runtime=_ApplicationRuntimeFake(publication),
+    assembler = _assembler(
+        _publication(state, 92), _tools("stop_training", "start_training")
     )
 
-    prompt = assembler.get_messages([{"role": "user", "content": text}])[0]["content"]
+    prompt = _messages(assembler, text)[0]["content"]
 
     assert assembler.latest_tool_publication.tool_names == frozenset({"stop_training"})
     assert "unique description for stop_training" in prompt
@@ -1049,22 +892,9 @@ def test_active_training_prompt_exposes_stop_not_start_tool(text: str) -> None:
 
 
 def test_explanatory_no_tool_turn_publishes_no_workflow_tools() -> None:
-    state = _state(
-        pipeline_stage="preprocessed",
-        raw=RawStateSnapshot(loaded=True, count=1),
-        preprocessed=PreprocessedStateSnapshot(available=True, count=1),
-        active_dataset=ActiveDatasetSnapshot(
-            has_raw_data=True,
-            has_preprocessed_data=True,
-        ),
-    )
-    publication = ApplicationViewPublication(
-        generation=10,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    registry = {}
-    registry["epoch_data"] = _named_tool("epoch_data")
+    state = _processed_state()
+    publication = _publication(state, 10)
+    registry = _tools("epoch_data")
     runtime = _ApplicationRuntimeFake(publication)
     assembler = ContextAssembler(
         registry,
@@ -1072,9 +902,9 @@ def test_explanatory_no_tool_turn_publishes_no_workflow_tools() -> None:
         application_runtime=runtime,
     )
 
-    prompt = assembler.get_messages(
-        [{"role": "user", "content": "Explain what EEG preprocessing prepares for."}]
-    )[0]["content"]
+    prompt = _messages(assembler, "Explain what EEG preprocessing prepares for.")[0][
+        "content"
+    ]
 
     assert "STRICT RESPONSE CONTRACT" in prompt
     assert "Final no-action envelope" not in prompt
@@ -1085,21 +915,8 @@ def test_explanatory_no_tool_turn_publishes_no_workflow_tools() -> None:
 
 
 def test_long_history_cannot_displace_current_workflow_publication() -> None:
-    state = _state(
-        pipeline_stage="data_loaded",
-        raw=RawStateSnapshot(loaded=True, count=1),
-        active_dataset=ActiveDatasetSnapshot(has_raw_data=True),
-    )
-    publication = ApplicationViewPublication(
-        generation=41,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    assembler = ContextAssembler(
-        {},
-        Study(),
-        application_runtime=_ApplicationRuntimeFake(publication),
-    )
+    state = _loaded_state()
+    assembler = _assembler(_publication(state, 41), {})
     history = [
         {
             "role": "user" if index % 2 == 0 else "assistant",
@@ -1182,22 +999,9 @@ def test_prompt_projects_only_minimal_setup_state_card() -> None:
             has_training_option=True,
         ),
     )
-    publication = ApplicationViewPublication(
-        generation=44,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    assembler = ContextAssembler(
-        {},
-        Study(),
-        application_runtime=_ApplicationRuntimeFake(publication),
-    )
+    assembler = _assembler(_publication(state, 44), {})
 
-    context = _required_context(
-        assembler.get_messages(
-            [{"role": "user", "content": "Can I start training now?"}]
-        )
-    )
+    context = _required_context(_messages(assembler, "Can I start training now?"))
 
     card = context["application_state"]
     assert card == {
@@ -1228,19 +1032,8 @@ def test_prompt_projects_only_minimal_setup_state_card() -> None:
 
 def test_state_card_projects_only_stage_relevant_readiness() -> None:
     def card_for(state: ApplicationStateSnapshot, generation: int) -> dict:
-        publication = ApplicationViewPublication(
-            generation=generation,
-            state=state,
-            capabilities=build_capability_policy(state),
-        )
-        assembler = ContextAssembler(
-            {},
-            Study(),
-            application_runtime=_ApplicationRuntimeFake(publication),
-        )
-        context = _required_context(
-            assembler.get_messages([{"role": "user", "content": "What is ready?"}])
-        )
+        assembler = _assembler(_publication(state, generation), {})
+        context = _required_context(_messages(assembler, "What is ready?"))
         return context["application_state"]
 
     epoch_ready = _state(
@@ -1353,7 +1146,7 @@ def test_total_model_request_is_utf8_bounded_without_truncating_policy_or_reques
     assembler = ContextAssembler({}, Study())
     for index in range(4):
         assembler.add_context(f"context-{index} " + ("z" * 5_000))
-    baseline = assembler.get_messages([{"role": "user", "content": "x"}])
+    baseline = _messages(assembler, "x")
     required_bytes = len(
         json.dumps(
             [baseline[0], baseline[-1]],
@@ -1367,7 +1160,7 @@ def test_total_model_request_is_utf8_bounded_without_truncating_policy_or_reques
         (MAX_CHAT_MODEL_REQUEST_UTF8_BYTES - required_bytes - 512) // 4
     )
 
-    messages = assembler.get_messages([{"role": "user", "content": latest_request}])
+    messages = _messages(assembler, latest_request)
 
     serialized = json.dumps(
         messages,
@@ -1420,9 +1213,7 @@ def test_real_service_prompt_reads_one_committed_publication_generation():
         ),
     )
     service.state_snapshot.build = MagicMock(side_effect=[empty, loaded])
-    registry = {}
-    registry["import_eeg_data"] = _named_tool("import_eeg_data")
-    registry["apply_bandpass_filter"] = _named_tool("apply_bandpass_filter")
+    registry = _tools("import_eeg_data", "apply_bandpass_filter")
 
     messages = ContextAssembler(registry, study).get_messages(
         [{"role": "user", "content": "Help me import EEG data."}]
@@ -1455,10 +1246,7 @@ def test_stale_publication_allows_only_navigation_and_redacts_failure_details():
         stale=True,
         refresh_error="Traceback: /private/runtime.py SECRET_TOKEN_123",
     )
-    registry = {}
-    registry["import_eeg_data"] = _named_tool("import_eeg_data")
-    registry["switch_panel"] = _named_tool("switch_panel")
-    registry["retired_reset_tool"] = _named_tool("retired_reset_tool")
+    registry = _tools("import_eeg_data", "switch_panel", "retired_reset_tool")
     runtime = _ApplicationRuntimeFake(publication)
     assembler = ContextAssembler(
         registry,
@@ -1466,9 +1254,7 @@ def test_stale_publication_allows_only_navigation_and_redacts_failure_details():
         application_runtime=runtime,
     )
 
-    messages = assembler.get_messages(
-        [{"role": "user", "content": "Import EEG data from a source"}]
-    )
+    messages = _messages(assembler, "Import EEG data from a source")
     prompt = messages[0]["content"]
     context_content = messages[1]["content"]
     state_card = _required_context(messages)["application_state"]
@@ -1500,32 +1286,28 @@ def test_stale_publication_allows_only_navigation_and_redacts_failure_details():
     assert "unique description for switch_panel" in prompt
 
 
-def _state(
-    *,
-    pipeline_stage: str = "empty",
-    raw: RawStateSnapshot | None = None,
-    preprocessed: PreprocessedStateSnapshot | None = None,
-    epoch: EpochStateSnapshot | None = None,
-    dataset: DatasetStateSnapshot | None = None,
-    training: TrainingStateSnapshot | None = None,
-    evaluation: EvaluationStateSnapshot | None = None,
-    visualization: VisualizationStateSnapshot | None = None,
-    interpretation: InterpretationStateSnapshot | None = None,
-    active_dataset: ActiveDatasetSnapshot | None = None,
-    active_training: ActiveTrainingSnapshot | None = None,
-) -> ApplicationStateSnapshot:
-    return ApplicationStateSnapshot(
-        pipeline_stage=pipeline_stage,
-        raw=raw or RawStateSnapshot(),
-        preprocessed=preprocessed or PreprocessedStateSnapshot(),
-        epoch=epoch or EpochStateSnapshot(),
-        dataset=dataset or DatasetStateSnapshot(),
-        training=training or TrainingStateSnapshot(),
-        evaluation=evaluation or EvaluationStateSnapshot(),
-        visualization=visualization or VisualizationStateSnapshot(),
-        interpretation=interpretation or InterpretationStateSnapshot(),
-        active_dataset=active_dataset or ActiveDatasetSnapshot(),
-        active_training=active_training or ActiveTrainingSnapshot(),
+def _state(**fields) -> ApplicationStateSnapshot:
+    return replace(ApplicationStateSnapshot.empty(), **fields)
+
+
+def _loaded_state():
+    return _state(
+        pipeline_stage="data_loaded",
+        raw=RawStateSnapshot(loaded=True, count=1),
+        active_dataset=ActiveDatasetSnapshot(has_raw_data=True),
+    )
+
+
+def _processed_state(*operations, stage="preprocessed"):
+    return _state(
+        pipeline_stage=stage,
+        raw=RawStateSnapshot(loaded=True, count=1),
+        preprocessed=PreprocessedStateSnapshot(
+            available=True, count=1, operations=list(operations)
+        ),
+        active_dataset=ActiveDatasetSnapshot(
+            has_raw_data=True, has_preprocessed_data=True
+        ),
     )
 
 
@@ -1545,32 +1327,12 @@ def test_model_facing_channel_and_montage_schema_obeys_pre_epoch_stage_projectio
     expected_callable: set[str],
 ) -> None:
     """The prompt surface narrows the broader backend capability by stage."""
-    state = _state(
-        pipeline_stage=stage.value,
-        raw=RawStateSnapshot(loaded=True, count=1),
-        preprocessed=PreprocessedStateSnapshot(available=True, count=1),
-        active_dataset=ActiveDatasetSnapshot(
-            has_raw_data=True,
-            has_preprocessed_data=True,
-        ),
-    )
-    publication = ApplicationViewPublication(
-        generation=100,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    registry = {}
-    for tool_name in ("select_channels", "set_montage"):
-        registry[tool_name] = _named_tool(tool_name)
-    assembler = ContextAssembler(
-        registry,
-        Study(),
-        application_runtime=_ApplicationRuntimeFake(publication),
+    state = _processed_state(stage=stage.value)
+    assembler = _assembler(
+        _publication(state, 100), _tools("select_channels", "set_montage")
     )
 
-    prompt = assembler.get_messages(
-        [{"role": "user", "content": "Configure the EEG layout."}]
-    )[0]["content"]
+    prompt = _messages(assembler, "Configure the EEG layout.")[0]["content"]
 
     callable_tools = set(assembler.latest_tool_publication.tool_names) & {
         "select_channels",
@@ -1596,11 +1358,7 @@ def test_assembler_filtering():
     )
 
     state = ApplicationStateSnapshot.empty()
-    publication = ApplicationViewPublication(
-        generation=90,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
+    publication = _publication(state, 90)
 
     # 2. Patch only the stage config; the stage comes from one typed publication.
     with (
@@ -1613,11 +1371,7 @@ def test_assembler_filtering():
             },
         ),
     ):
-        assembler = ContextAssembler(
-            registry,
-            Study(),
-            application_runtime=_ApplicationRuntimeFake(publication),
-        )
+        assembler = _assembler(publication, registry)
         system_prompt = assembler.build_system_prompt()
 
     # 4. Verify Content
@@ -1649,16 +1403,7 @@ def test_assembler_context_and_current_request():
     """Optional references stay separate from policy and the current request."""
     registry = {}
     state = ApplicationStateSnapshot.empty()
-    publication = ApplicationViewPublication(
-        generation=91,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    assembler = ContextAssembler(
-        registry,
-        Study(),
-        application_runtime=_ApplicationRuntimeFake(publication),
-    )
+    assembler = _assembler(_publication(state, 91), registry)
 
     # Add RAG context
     assembler.add_context("Important RAG Info")
@@ -1695,11 +1440,7 @@ def test_assembler_sends_current_state_without_prior_messages():
     ]
 
     state = ApplicationStateSnapshot.empty()
-    publication = ApplicationViewPublication(
-        generation=92,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
+    publication = _publication(state, 92)
     assembler = ContextAssembler(
         registry,
         mock_study,
@@ -1771,78 +1512,39 @@ def test_only_current_user_content_is_selected_regardless_of_its_text(visible_te
     assert [message["role"] for message in messages] == ["system", "user"]
 
 
-def test_assembler_publishes_exact_tool_names_used_in_prompt() -> None:
-    registry = {}
-    registry["import_eeg_data"] = _named_tool("import_eeg_data")
-    registry["start_training"] = _named_tool("start_training")
-    assembler = ContextAssembler(registry, Study())
-
-    prompt = assembler.get_messages(
-        [{"role": "user", "content": "Import EEG data from a source"}]
-    )[0]["content"]
-
-    assert assembler.latest_tool_publication.tool_names == frozenset(
-        {"import_eeg_data"}
-    )
-    assert "unique description for import_eeg_data" in prompt
-    assert "unique description for start_training" not in prompt
-
-
-def test_assembler_does_not_host_narrow_concrete_source_request() -> None:
-    registry = {}
-    for name in ("list_files", "import_eeg_data", "switch_panel"):
-        registry[name] = _named_tool(name)
-    assembler = ContextAssembler(registry, Study())
-
-    prompt = assembler.get_messages(
-        [{"role": "user", "content": "Load /data/S04.edf"}]
-    )[0]["content"]
-
-    assert assembler.latest_tool_publication.tool_names == frozenset(
-        {"import_eeg_data", "switch_panel"}
-    )
-    assert "unique description for import_eeg_data" in prompt
-    assert "unique description for list_files" not in prompt
-    assert "unique description for switch_panel" in prompt
-
-
-def test_retired_file_listing_is_not_reintroduced_by_prompt_text() -> None:
-    registry = {}
-    for name in ("list_files", "import_eeg_data", "switch_panel"):
-        registry[name] = _named_tool(name)
-    assembler = ContextAssembler(registry, Study())
-
-    prompt = assembler.get_messages(
-        [{"role": "user", "content": "List the files in /data/eeg"}]
-    )[0]["content"]
-
-    assert assembler.latest_tool_publication.tool_names == frozenset(
-        {"import_eeg_data", "switch_panel"}
-    )
-    assert "unique description for list_files" not in prompt
-    assert "unique description for import_eeg_data" in prompt
+@pytest.mark.parametrize(
+    ("text", "blocked", "published"),
+    [
+        ("Import EEG data from a source", "start_training", ("import_eeg_data",)),
+        ("Load /data/S04.edf", "list_files", ("import_eeg_data", "switch_panel")),
+        (
+            "List the files in /data/eeg",
+            "list_files",
+            ("import_eeg_data", "switch_panel"),
+        ),
+    ],
+)
+def test_source_request_keeps_exact_published_actions(text, blocked, published):
+    assembler = ContextAssembler(_tools(blocked, *published), Study())
+    prompt = _messages(assembler, text)[0]["content"]
+    assert assembler.latest_tool_publication.tool_names == frozenset(published)
+    for name in published:
+        assert _named_tool(name).description in prompt
+    assert _named_tool(blocked).description not in prompt
 
 
 def test_assembler_does_not_publish_host_inferred_blockers():
     assembler = ContextAssembler({}, Study())
 
-    messages = assembler.get_messages(
-        [{"role": "user", "content": "Train the model now."}]
-    )
+    messages = _messages(assembler, "Train the model now.")
     blockers = dict(assembler.latest_tool_publication.blocked_reasons)
 
     assert blockers == {}
 
 
 def test_prompt_policy_read_result_projects_one_successful_publication() -> None:
-    from XBrainLab.llm.agent.prompt_policy import read_prompt_policy
-
     state = _state()
-    publication = ApplicationViewPublication(
-        generation=17,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
+    publication = _publication(state, 17)
     result = read_prompt_policy(
         object(),
         runtime=_ApplicationRuntimeFake(publication),
@@ -1867,8 +1569,6 @@ def test_prompt_policy_read_result_projects_one_successful_publication() -> None
 
 
 def test_prompt_policy_bounds_each_public_blocked_reason() -> None:
-    from XBrainLab.llm.agent.prompt_policy import read_prompt_policy
-
     state = _state()
     capabilities = build_capability_policy(state)
     create_epoch = capabilities.get("create_epoch")
@@ -1899,8 +1599,6 @@ def test_prompt_policy_bounds_each_public_blocked_reason() -> None:
 
 
 def test_prompt_policy_publication_exception_is_fail_closed_and_safe() -> None:
-    from XBrainLab.llm.agent.prompt_policy import read_prompt_policy
-
     runtime = MagicMock()
     runtime.get_view_publication.side_effect = RuntimeError(
         "secret backend path\nTraceback (most recent call last): ..."
@@ -1918,8 +1616,6 @@ def test_prompt_policy_publication_exception_is_fail_closed_and_safe() -> None:
 
 
 def test_prompt_policy_invalid_publication_type_is_fail_closed() -> None:
-    from XBrainLab.llm.agent.prompt_policy import read_prompt_policy
-
     runtime = MagicMock()
     runtime.get_view_publication.return_value = object()
 
@@ -1931,8 +1627,7 @@ def test_prompt_policy_invalid_publication_type_is_fail_closed() -> None:
     assert result.publication_error is not None
     assert result.publication_error.code == "publication_read_failed"
 
-    registry = {}
-    registry["scan_source"] = _named_tool("scan_source")
+    registry = _tools("scan_source")
     messages = ContextAssembler(
         registry,
         object(),
@@ -1952,26 +1647,13 @@ def test_prompt_policy_invalid_publication_type_is_fail_closed() -> None:
 
 def test_product_prompt_does_not_publish_unmapped_stage_tool() -> None:
     state = _state()
-    publication = ApplicationViewPublication(
-        generation=20,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    registry = {}
-    registry["unmapped_mutation"] = _named_tool("unmapped_mutation")
-    assembler = ContextAssembler(
-        registry,
-        Study(),
-        application_runtime=_ApplicationRuntimeFake(publication),
-    )
+    assembler = _assembler(_publication(state, 20), _tools("unmapped_mutation"))
 
     with patch.dict(
         STAGE_CONFIG[PipelineStage.EMPTY],
         {"tools": ["unmapped_mutation"]},
     ):
-        prompt = assembler.get_messages(
-            [{"role": "user", "content": "Change the dataset"}]
-        )[0]["content"]
+        prompt = _messages(assembler, "Change the dataset")[0]["content"]
 
     assert "unique description for unmapped_mutation" not in prompt
     assert assembler.latest_tool_publication.tool_names == frozenset()
@@ -1991,13 +1673,8 @@ def test_stop_prompt_retains_only_its_verified_training_run(liveness_reliable):
         ),
         active_training=ActiveTrainingSnapshot(is_running=True),
     )
-    runtime = _ApplicationRuntimeFake(
-        ApplicationViewPublication(
-            generation=81, state=state, capabilities=build_capability_policy(state)
-        )
-    )
-    registry = {}
-    registry["stop_training"] = _named_tool("stop_training")
+    runtime = _ApplicationRuntimeFake(_publication(state, 81))
+    registry = _tools("stop_training")
     assembler = ContextAssembler(registry, Study(), application_runtime=runtime)
     assembler.get_generation_request([{"role": "user", "content": "Stop training"}])
     original_prompt = assembler.latest_tool_publication
@@ -2014,11 +1691,7 @@ def test_stop_prompt_retains_only_its_verified_training_run(liveness_reliable):
             ),
         ),
     )
-    runtime._publication = ApplicationViewPublication(
-        generation=82,
-        state=replacement,
-        capabilities=build_capability_policy(replacement),
-    )
+    runtime._publication = _publication(replacement, 82)
     # This fake permits one backend read per assembly, so reset for the next turn.
     runtime.publication_reads = 0
     assembler.get_generation_request([{"role": "user", "content": "Stop training"}])

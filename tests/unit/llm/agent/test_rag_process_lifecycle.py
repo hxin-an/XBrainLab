@@ -280,10 +280,20 @@ def test_process_lifecycle_cancel_terminates_stuck_child_without_callback() -> N
         assert lifecycle.close() is True
 
 
-def test_process_lifecycle_initialization_error_releases_pending_retrieval() -> None:
+@pytest.mark.parametrize(
+    ("worker", "reason"),
+    [
+        (_initialization_error_worker, "initialization failed"),
+        (_not_ready_worker, "initialization failed"),
+        (_initialization_stuck_worker, "initialization timed out"),
+    ],
+)
+def test_process_initialization_failure_releases_pending_retrieval(worker, reason):
     lifecycle = ProcessRAGRetrieverLifecycle(
-        process_target=_initialization_error_worker,
-        initialization_timeout_seconds=20.0,
+        process_target=worker,
+        initialization_timeout_seconds=0.1
+        if worker is _initialization_stuck_worker
+        else 20.0,
         shutdown_wait_seconds=0.5,
     )
     callback_ready = threading.Event()
@@ -298,55 +308,10 @@ def test_process_lifecycle_initialization_error_releases_pending_retrieval() -> 
     assert callback_ready.wait(timeout=_CALLBACK_WAIT_SECONDS)
 
     assert callbacks[0][:3] == (7, "query", "")
-    assert "initialization failed" in callbacks[0][3].casefold()
+    assert reason in callbacks[0][3].casefold()
     assert lifecycle.has_active_process is False
     assert lifecycle.close() is True
-
-
-def test_process_lifecycle_not_ready_releases_pending_retrieval() -> None:
-    lifecycle = ProcessRAGRetrieverLifecycle(
-        process_target=_not_ready_worker,
-        initialization_timeout_seconds=20.0,
-        shutdown_wait_seconds=0.5,
-    )
-    callback_ready = threading.Event()
-    callbacks: list[tuple[int, str, str, str]] = []
-
-    assert lifecycle.start()
-    assert lifecycle.retrieve(
-        71,
-        "query",
-        lambda *args: (callbacks.append(args), callback_ready.set()),
-    )
-    assert callback_ready.wait(timeout=_CALLBACK_WAIT_SECONDS)
-
-    assert callbacks[0][:3] == (71, "query", "")
-    assert "initialization failed" in callbacks[0][3].casefold()
-    assert lifecycle.has_active_process is False
-    assert lifecycle.close() is True
-
-
-def test_process_lifecycle_initialization_timeout_releases_pending_retrieval() -> None:
-    lifecycle = ProcessRAGRetrieverLifecycle(
-        process_target=_initialization_stuck_worker,
-        initialization_timeout_seconds=0.1,
-        shutdown_wait_seconds=0.5,
-    )
-    callback_ready = threading.Event()
-    callbacks: list[tuple[int, str, str, str]] = []
-
-    assert lifecycle.start()
-    assert lifecycle.retrieve(
-        8,
-        "query",
-        lambda *args: (callbacks.append(args), callback_ready.set()),
-    )
-    assert callback_ready.wait(timeout=_CALLBACK_WAIT_SECONDS)
-
-    assert callbacks[0][:3] == (8, "query", "")
-    assert "initialization timed out" in callbacks[0][3].casefold()
-    assert lifecycle.has_active_process is False
-    assert lifecycle.close() is True
+    assert len(callbacks) == 1
 
 
 def test_process_lifecycle_escalates_from_terminate_to_kill() -> None:

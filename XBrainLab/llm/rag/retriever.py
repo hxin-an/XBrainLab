@@ -76,83 +76,44 @@ class RAGRetriever:
         self._initializing = False
         self._closed = False
         self._active_operations = 0
-        self._retired_clients: list[QdrantClient] = []
         self.bm25_index: BM25Index | None = None
         self.dense_only = dense_only
 
     def initialize(self) -> None:
-        """Explicitly initialize the local RAG components once.
-
-        Imports heavy dependencies, sets up the embedding model and
-        Qdrant client, and auto-indexes from the bundled gold-set if
-        the collection does not yet exist.  Subsequent calls are no-ops.
-        """
-        if not self._begin_initialize():
-            return
-
-        if not RAGConfig.embedding_cache_ready():
-            logger.info(
-                "RAG disabled: pinned embedding snapshot is not available locally."
-            )
-            self._finish_initialize_failed()
-            return
-
-        local_client: QdrantClient | None = None
-        try:
-            logger.info("Initializing RAGRetriever...")
-            local_embeddings = self._create_embeddings()
-            local_client = self._create_client()
-
-            local_bm25_index = self._initialize_indexes(local_client, local_embeddings)
-        except Exception as e:
-            logger.error("Failed to init RAGRetriever: %s", e)
-            self._finish_initialize_failed()
-            if local_client is not None:
-                self._close_client(local_client)
-            return
-
+        """Reserve one initializer and publish only a fully verified index."""
         with self._lifecycle:
-            if self._closed:
+            self._lifecycle.wait_for(lambda: self._closed or not self._initializing)
+            if self._closed or self.is_initialized:
+                return
+            self._initializing = True
+
+        client = None
+        try:
+            if not RAGConfig.embedding_cache_ready():
+                logger.info(
+                    "RAG disabled: pinned embedding snapshot is not available locally."
+                )
+                return
+            embeddings = self._create_embeddings()
+            client = self._create_client()
+            sparse = self._initialize_indexes(client, embeddings)
+            with self._lifecycle:
+                if self._closed:
+                    return
+                self.embeddings = embeddings
+                self.client = client
+                self.bm25_index = sparse
+                self.is_initialized = True
+                client = None  # Ownership transferred to the published retriever.
+            logger.info("RAGRetriever initialized (dense_only=%s).", self.dense_only)
+        except Exception as exc:
+            logger.error("Failed to init RAGRetriever: %s", exc)
+        finally:
+            if client is not None:
+                self._close_client(client)
+            with self._lifecycle:
                 self._initializing = False
                 self._lifecycle.notify_all()
-                if local_client is not None:
-                    self._close_client(local_client)
-                return
-
-            self.embeddings = local_embeddings
-            self.client = local_client
-            self.bm25_index = local_bm25_index
-            self.is_initialized = True
-            self._initializing = False
-            self._lifecycle.notify_all()
-            local_client = None
-
-        logger.info(
-            "RAGRetriever initialized (dense_only=%s).",
-            self.dense_only,
-        )
-
-    def _begin_initialize(self) -> bool:
-        """Reserve the single initializer slot unless closed or ready."""
-        with self._lifecycle:
-            if self._closed or self.is_initialized:
-                return False
-            while self._initializing:
-                self._lifecycle.wait()
-                if self._closed or self.is_initialized:
-                    return False
-            self._initializing = True
-            return True
-
-    def _finish_initialize_failed(self) -> None:
-        with self._lifecycle:
-            if not self._closed:
-                self.client = None
-                self.embeddings = None
-                self.bm25_index = None
-                self.is_initialized = False
-            self._initializing = False
-            self._lifecycle.notify_all()
 
     @staticmethod
     def _close_client(client: QdrantClient) -> None:
@@ -200,20 +161,15 @@ class RAGRetriever:
 
     def close(self) -> None:
         """Closes the Qdrant client connection and releases resources."""
-        close_now: QdrantClient | None = None
         with self._lifecycle:
             self._closed = True
-            client = self.client
+            # A closed retriever cannot reinitialize. Its final reader owns cleanup.
+            close_now = self.client if not self._active_operations else None
             self.client = None
             self.embeddings = None
             self.bm25_index = None
             self.is_initialized = False
             self._lifecycle.notify_all()
-            if client is not None:
-                if self._active_operations > 0:
-                    self._retired_clients.append(client)
-                else:
-                    close_now = client
 
         if close_now is not None:
             self._close_client(close_now)
@@ -231,17 +187,12 @@ class RAGRetriever:
                 dense_only=self.dense_only,
             )
 
-    def _release_retrieval_lease(self) -> None:
-        close_later: list[QdrantClient] = []
+    def _release_retrieval_lease(self, lease: _RetrievalLease) -> None:
         with self._lifecycle:
-            if self._active_operations > 0:
-                self._active_operations -= 1
-            if self._closed and self._active_operations == 0:
-                close_later = list(self._retired_clients)
-                self._retired_clients.clear()
-            self._lifecycle.notify_all()
-        for client in close_later:
-            self._close_client(client)
+            self._active_operations -= 1
+            close_now = self._closed and self._active_operations == 0
+        if close_now:
+            self._close_client(lease.client)
 
     def _is_closed(self) -> bool:
         with self._lifecycle:
@@ -286,46 +237,9 @@ class RAGRetriever:
             if self._is_closed():
                 return ""
 
-            from qdrant_client.http import models
-
-            # Filter inside search: unavailable examples must not consume the
-            # candidate budget before the eligible examples can be ranked.
-            query_filter = None
-            if allowed_tool_names is not None:
-                query_filter = models.Filter(
-                    must=[
-                        models.FieldCondition(
-                            key="metadata.decision_name",
-                            match=models.MatchAny(
-                                any=sorted(
-                                    allowed_tool_names | {MODEL_RESPONSE_TOOL_NAME}
-                                ),
-                            ),
-                        ),
-                    ],
-                )
-            search_result = lease.client.query_points(
-                collection_name=RAGConfig.COLLECTION_NAME,
-                query=query_vector,
-                limit=RAGConfig.CANDIDATES_PER_BRANCH,
-                with_payload=True,
-                query_filter=query_filter,
-            ).points
+            dense = self._dense_candidates(lease, query_vector, allowed_tool_names)
             if self._is_closed():
                 return ""
-
-            dense: list[tuple[float, str, dict]] = []
-            for point in search_result:
-                score = float(point.score)
-                if not math.isfinite(score) or score < RAGConfig.SIMILARITY_THRESHOLD:
-                    continue
-                payload = point.payload or {}
-                metadata = payload.get("metadata", {})
-                if not self._example_is_allowed(
-                    metadata, allowed_tool_names=allowed_tool_names
-                ):
-                    continue
-                dense.append((score, metadata["id"], metadata))
 
             # Sparse eligibility is independent of the dense search result.
             sparse: list[tuple[float, str, dict]] = []
@@ -348,7 +262,53 @@ class RAGRetriever:
 
             return _encode_ranked_examples(dense, sparse, safe_k)
         finally:
-            self._release_retrieval_lease()
+            self._release_retrieval_lease(lease)
+
+    def _dense_candidates(
+        self,
+        lease: _RetrievalLease,
+        query_vector: list[float],
+        allowed_tool_names: frozenset[str] | None,
+    ) -> list[tuple[float, str, dict]]:
+        from qdrant_client.http import models
+
+        # Filter inside search: unavailable examples must not consume the
+        # candidate budget before the eligible examples can be ranked.
+        query_filter = None
+        if allowed_tool_names is not None:
+            query_filter = models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="metadata.decision_name",
+                        match=models.MatchAny(
+                            any=sorted(allowed_tool_names | {MODEL_RESPONSE_TOOL_NAME}),
+                        ),
+                    ),
+                ],
+            )
+        search_result = lease.client.query_points(
+            collection_name=RAGConfig.COLLECTION_NAME,
+            query=query_vector,
+            limit=RAGConfig.CANDIDATES_PER_BRANCH,
+            with_payload=True,
+            query_filter=query_filter,
+        ).points
+        if self._is_closed():
+            return []
+
+        dense: list[tuple[float, str, dict]] = []
+        for point in search_result:
+            score = float(point.score)
+            if not math.isfinite(score) or score < RAGConfig.SIMILARITY_THRESHOLD:
+                continue
+            payload = point.payload or {}
+            metadata = payload.get("metadata", {})
+            if not self._example_is_allowed(
+                metadata, allowed_tool_names=allowed_tool_names
+            ):
+                continue
+            dense.append((score, metadata["id"], metadata))
+        return dense
 
     @staticmethod
     def _example_is_allowed(

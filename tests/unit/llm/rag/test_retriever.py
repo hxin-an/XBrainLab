@@ -476,58 +476,47 @@ def test_concurrent_initialize_has_single_initializer():
     retriever.close()
 
 
-def test_close_does_not_wait_for_in_flight_retrieval_or_deadlock():
-    """Close must fence quickly while a retrieval is blocked in embedding."""
-    embed_started = threading.Event()
-    release_embed = threading.Event()
-    result_box: dict[str, str | None] = {"result": None}
+def test_close_fences_work_and_only_last_reader_releases_client(mock_retriever):
+    entered = threading.Barrier(3)
+    releases = [threading.Event(), threading.Event()]
+    results = []
 
-    class _BlockingEmbeddings:
-        def embed_query(self, query: str) -> list[float]:
-            embed_started.set()
-            assert release_embed.wait(timeout=2)
-            return [0.1, 0.2]
+    def embed(query):
+        entered.wait(timeout=5)
+        assert releases[int(query)].wait(timeout=5)
+        return [0.1, 0.2]
 
-    class _Client:
-        def __init__(self) -> None:
-            self.closed = threading.Event()
-            self.query_calls = 0
+    client = mock_retriever.client
+    mock_retriever.embeddings.embed_query.side_effect = embed
 
-        def query_points(self, **kwargs):
-            self.query_calls += 1
-            return type("Result", (), {"points": []})()
+    def retrieve(query):
+        results.append(mock_retriever.get_similar_examples(query))
 
-        def close(self) -> None:
-            self.closed.set()
+    first, last = [threading.Thread(target=retrieve, args=(str(i),)) for i in range(2)]
+    first.start()
+    last.start()
+    try:
+        entered.wait(timeout=5)
+        started = time.monotonic()
+        mock_retriever.close()
+        assert time.monotonic() - started < 0.5
+        assert mock_retriever.client is None
+        assert mock_retriever.get_similar_examples("after close") == ""
 
-    retriever = RAGRetriever()
-    client = _Client()
-    test_retriever = cast(Any, retriever)
-    test_retriever.client = client
-    test_retriever.embeddings = _BlockingEmbeddings()
-    retriever.is_initialized = True
-
-    retrieval_thread = threading.Thread(
-        target=lambda: result_box.update(result=retriever.get_similar_examples("query"))
-    )
-    retrieval_thread.start()
-    assert embed_started.wait(timeout=2)
-
-    started = time.monotonic()
-    retriever.close()
-    elapsed = time.monotonic() - started
-
-    assert elapsed < 0.5
-    assert retriever.client is None
-    assert retriever.get_similar_examples("after close") == ""
-    assert client.query_calls == 0
-
-    release_embed.set()
-    retrieval_thread.join(timeout=2)
-
-    assert not retrieval_thread.is_alive()
-    assert result_box["result"] == ""
-    assert client.closed.is_set()
+        releases[0].set()
+        first.join(timeout=2)
+        assert not first.is_alive()
+        mock_retriever.close()
+        client.close.assert_not_called()
+    finally:
+        for release in releases:
+            release.set()
+        first.join(timeout=2)
+        last.join(timeout=2)
+    assert not last.is_alive()
+    assert results == ["", ""]
+    client.query_points.assert_not_called()
+    client.close.assert_called_once_with()
 
 
 def test_close_rejects_new_retrieval_without_querying_detached_resources():

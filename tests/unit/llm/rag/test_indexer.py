@@ -1,6 +1,5 @@
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -54,38 +53,6 @@ def identity_docs() -> list[Document]:
             },
         )
     ]
-
-
-def _stored_point(point_id: str, doc: Document) -> SimpleNamespace:
-    return SimpleNamespace(
-        id=point_id,
-        payload={
-            "page_content": doc.page_content,
-            "metadata": doc.metadata,
-        },
-    )
-
-
-def _configure_verified_mock_index(
-    indexer: RAGIndexer,
-    docs: list[Document],
-) -> tuple[list[str], dict[str, object]]:
-    point_ids = indexer.document_ids(docs)
-    manifest = RAGConfig.expected_index_manifest(
-        len(docs),
-        point_ids=point_ids,
-    )
-    indexer.client.get_collection.return_value = SimpleNamespace(
-        config=SimpleNamespace(metadata=manifest)
-    )
-    indexer.client.count.return_value.count = len(docs)
-    documents_by_id = dict(zip(point_ids, docs, strict=True))
-    indexer.client.retrieve.side_effect = lambda *, ids, **_kwargs: [
-        _stored_point(point_id, documents_by_id[point_id])
-        for point_id in ids
-        if point_id in documents_by_id
-    ]
-    return point_ids, manifest
 
 
 @pytest.fixture
@@ -167,188 +134,56 @@ def test_indexing_keeps_borrowed_client_available_to_its_owner(
         ).count == len(identity_docs)
 
 
-def test_index_data_rebuilds_with_deterministic_ids(mock_indexer, tmp_path: Path):
-    """A stale or missing collection is rebuilt without random point IDs."""
-    docs = [
-        Document(
-            page_content="inspect the dataset",
-            metadata={"id": "dataset-info", "category": "dataset"},
-        )
-    ]
-
-    with (
-        patch("XBrainLab.llm.rag.indexer.Qdrant") as mock_qdrant_cls,
-        patch.object(
-            RAGConfig,
-            "get_index_manifest_path",
-            return_value=tmp_path / "index-manifest.json",
-        ),
-    ):
-        mock_qdrant_instance = MagicMock()
-        mock_qdrant_cls.return_value = mock_qdrant_instance
-
-        mock_collections = MagicMock()
-        mock_collections.collections = []
-        mock_indexer.client.get_collections.return_value = mock_collections
-        _configure_verified_mock_index(mock_indexer, docs)
-
-        changed = mock_indexer.index_data(docs)
-
-        assert changed is True
-        mock_indexer.client.create_collection.assert_called_once()
-        first_ids = mock_qdrant_instance.add_documents.call_args.kwargs["ids"]
-        assert len(first_ids) == 1
-        assert first_ids[0]
-
-        manifest = json.loads((tmp_path / "index-manifest.json").read_text())
-        assert manifest["collection_name"] == RAGConfig.COLLECTION_NAME
-        assert manifest["corpus_sha256"] == RAGConfig.GOLD_SET_SHA256
-        assert manifest["document_count"] == 1
-        assert manifest["point_ids_sha256"]
-
-        mock_qdrant_instance.reset_mock()
-        mock_indexer.client.get_collections.return_value.collections = [
-            type("Collection", (), {"name": RAGConfig.COLLECTION_NAME})()
-        ]
-        changed_again = mock_indexer.index_data(docs)
-
-        assert changed_again is False
-        mock_qdrant_instance.add_documents.assert_not_called()
-
-
-def test_index_data_replaces_stale_collection(mock_indexer, tmp_path: Path):
-    docs = [
-        Document(
-            page_content="inspect the dataset",
-            metadata={"id": "dataset-info", "category": "dataset"},
-        )
-    ]
-    stale_manifest = {
-        "schema_version": RAGConfig.INDEX_SCHEMA_VERSION,
-        "collection_name": RAGConfig.COLLECTION_NAME,
-        "embedding_model": RAGConfig.EMBEDDING_MODEL,
-        "embedding_revision": RAGConfig.EMBEDDING_REVISION,
-        "corpus_sha256": "stale",
-        "document_count": 1,
-        "point_ids_sha256": "stale",
-        "vector_size": RAGConfig.VECTOR_SIZE,
-    }
-    manifest_path = tmp_path / "index-manifest.json"
-    manifest_path.write_text(json.dumps(stale_manifest), encoding="utf-8")
-    mock_indexer.client.get_collections.return_value.collections = [
-        type("Collection", (), {"name": RAGConfig.COLLECTION_NAME})()
-    ]
-    _configure_verified_mock_index(mock_indexer, docs)
-
-    with (
-        patch("XBrainLab.llm.rag.indexer.Qdrant") as mock_qdrant_cls,
-        patch.object(
-            RAGConfig,
-            "get_index_manifest_path",
-            return_value=manifest_path,
-        ),
-    ):
-        changed = mock_indexer.index_data(docs)
-
-    assert changed is True
-    mock_indexer.client.delete_collection.assert_called_once_with(
-        collection_name=RAGConfig.COLLECTION_NAME
-    )
-    mock_qdrant_cls.return_value.add_documents.assert_called_once()
-
-
-def test_index_data_rebuilds_when_collection_ids_do_not_match_manifest(
-    mock_indexer,
-    tmp_path: Path,
+def test_verified_index_reuses_exact_ids_without_embedding_again(
+    in_memory_indexer, identity_docs
 ):
-    docs = [
-        Document(
-            page_content="inspect the dataset",
-            metadata={"id": "dataset-info", "category": "dataset"},
-        )
-    ]
-    expected_ids = mock_indexer.document_ids(docs)
-    expected_manifest = RAGConfig.expected_index_manifest(
-        1,
-        point_ids=expected_ids,
-    )
-    manifest_path = tmp_path / "index-manifest.json"
-    manifest_path.write_text(json.dumps(expected_manifest), encoding="utf-8")
-    mock_indexer.client.get_collections.return_value.collections = [
-        type("Collection", (), {"name": RAGConfig.COLLECTION_NAME})()
-    ]
-    mock_indexer.client.get_collection.return_value = SimpleNamespace(
-        config=SimpleNamespace(metadata=expected_manifest)
-    )
-    mock_indexer.client.count.return_value.count = 1
-    mock_indexer.client.retrieve.side_effect = [
-        [
-            _stored_point(
-                "00000000-0000-0000-0000-000000000000",
-                docs[0],
-            )
-        ],
-        [_stored_point(expected_ids[0], docs[0])],
-    ]
+    index = in_memory_indexer
+    assert index.index_data(identity_docs)
+    path = RAGConfig.get_index_manifest_path()
+    manifest = json.loads(path.read_text())
+    point_ids = index.document_ids(identity_docs)
+    assert manifest == RAGConfig.expected_index_manifest(1, point_ids=point_ids)
+    assert manifest["corpus_sha256"] == RAGConfig.GOLD_SET_SHA256
+    points = index.client.retrieve(RAGConfig.COLLECTION_NAME, ids=point_ids)
+    assert [point.id for point in points] == point_ids
 
-    with (
-        patch("XBrainLab.llm.rag.indexer.Qdrant") as mock_qdrant_cls,
-        patch.object(
-            RAGConfig,
-            "get_index_manifest_path",
-            return_value=manifest_path,
-        ),
-    ):
-        changed = mock_indexer.index_data(docs)
+    with patch.object(index.embeddings, "embed_documents") as embed:
+        assert not index.index_data(identity_docs)
+        embed.assert_not_called()
 
-    assert changed is True
-    mock_indexer.client.delete_collection.assert_called_once_with(
-        collection_name=RAGConfig.COLLECTION_NAME
-    )
-    mock_qdrant_cls.return_value.add_documents.assert_called_once()
+    path.write_text(json.dumps({**manifest, "corpus_sha256": "stale"}))
+    assert index.index_data(identity_docs)
+    assert json.loads(path.read_text()) == manifest
 
 
 def test_index_data_rebuilds_same_count_when_document_content_changes(
-    mock_indexer,
-    tmp_path: Path,
+    in_memory_indexer, identity_docs
 ):
-    original_docs = [
-        Document(
-            page_content="inspect the dataset",
-            metadata={"id": "dataset-info", "category": "dataset"},
-        )
-    ]
-    changed_docs = [
-        Document(
-            page_content="inspect a different dataset",
-            metadata={"id": "dataset-info", "category": "dataset"},
-        )
-    ]
-    original_ids = mock_indexer.document_ids(original_docs)
-    original_manifest = RAGConfig.expected_index_manifest(
-        1,
-        point_ids=original_ids,
+    index = in_memory_indexer
+    docs = [*identity_docs, Document(page_content="second document")]
+    assert index.index_data(docs)
+    previous_ids = index.document_ids(docs)
+    docs[0].page_content = "inspect a different dataset"
+    new_ids = index.document_ids(docs)
+    assert new_ids[0] != previous_ids[0]
+    assert new_ids[1] == previous_ids[1]
+    assert index.index_data(docs)
+    stored = index.client.retrieve(
+        RAGConfig.COLLECTION_NAME, ids=[*new_ids, previous_ids[0]]
     )
-    manifest_path = tmp_path / "index-manifest.json"
-    manifest_path.write_text(json.dumps(original_manifest), encoding="utf-8")
-    mock_indexer.client.get_collections.return_value.collections = [
-        type("Collection", (), {"name": RAGConfig.COLLECTION_NAME})()
-    ]
-    _configure_verified_mock_index(mock_indexer, changed_docs)
+    assert {point.id: point.payload["page_content"] for point in stored} == {
+        new_ids[0]: docs[0].page_content,
+        new_ids[1]: docs[1].page_content,
+    }
 
-    with (
-        patch("XBrainLab.llm.rag.indexer.Qdrant") as mock_qdrant_cls,
-        patch.object(
-            RAGConfig,
-            "get_index_manifest_path",
-            return_value=manifest_path,
-        ),
-    ):
-        changed = mock_indexer.index_data(changed_docs)
 
-    assert changed is True
-    mock_indexer.client.delete_collection.assert_called_once()
-    mock_qdrant_cls.return_value.add_documents.assert_called_once()
+def test_duplicate_identity_rejected_before_creating_index(
+    in_memory_indexer, identity_docs
+):
+    with pytest.raises(RuntimeError, match="duplicate document identity"):
+        in_memory_indexer.index_data(identity_docs * 2)
+    assert not in_memory_indexer.client.collection_exists(RAGConfig.COLLECTION_NAME)
+    assert not RAGConfig.get_index_manifest_path().exists()
 
 
 @pytest.mark.parametrize(
@@ -455,44 +290,25 @@ def test_index_data_rebuilds_stale_collection_source_revision(
     assert collection.config.metadata == expected_manifest
 
 
+@pytest.mark.parametrize("substitute", ["id", "payload"])
 def test_index_data_removes_unverified_new_collection(
-    mock_indexer: RAGIndexer,
-    identity_docs: list[Document],
-    tmp_path: Path,
-) -> None:
-    manifest_path = tmp_path / "index-manifest.json"
-    point_ids = mock_indexer.document_ids(identity_docs)
-    expected_manifest = RAGConfig.expected_index_manifest(
-        len(identity_docs),
-        point_ids=point_ids,
-    )
-    mock_indexer.client.get_collections.return_value.collections = []
-    mock_indexer.client.get_collection.return_value = SimpleNamespace(
-        config=SimpleNamespace(metadata=expected_manifest)
-    )
-    mock_indexer.client.count.return_value.count = len(identity_docs)
-    mock_indexer.client.retrieve.return_value = [
-        SimpleNamespace(
-            id=point_ids[0],
-            payload={
-                "page_content": "substituted after embedding",
-                "metadata": identity_docs[0].metadata,
-            },
-        )
-    ]
+    in_memory_indexer, identity_docs, substitute, monkeypatch
+):
+    client = in_memory_indexer.client
+    retrieve = client.retrieve
 
-    with (
-        patch("XBrainLab.llm.rag.indexer.Qdrant"),
-        patch.object(
-            RAGConfig,
-            "get_index_manifest_path",
-            return_value=manifest_path,
-        ),
-        pytest.raises(RuntimeError, match="point content"),
+    def tamper(**kwargs):
+        points = retrieve(**kwargs)
+        if substitute == "id":
+            points[0].id = "00000000-0000-0000-0000-000000000000"
+        else:
+            points[0].payload["page_content"] = "substituted after embedding"
+        return points
+
+    monkeypatch.setattr(client, "retrieve", tamper)
+    with pytest.raises(
+        RuntimeError, match="point identity" if substitute == "id" else "point content"
     ):
-        mock_indexer.index_data(identity_docs)
-
-    mock_indexer.client.delete_collection.assert_called_once_with(
-        collection_name=RAGConfig.COLLECTION_NAME
-    )
-    assert not manifest_path.exists()
+        in_memory_indexer.index_data(identity_docs)
+    assert not client.collection_exists(RAGConfig.COLLECTION_NAME)
+    assert not RAGConfig.get_index_manifest_path().exists()

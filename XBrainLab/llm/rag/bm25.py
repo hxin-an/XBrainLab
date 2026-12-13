@@ -41,25 +41,21 @@ def _tokenize(text: str) -> list[str]:
 class BM25Index:
     """In-memory BM25 index over a collection of documents.
 
-    Each document is stored as ``(doc_id, text, metadata)`` where
-    *text* is the content used for scoring and *metadata* is passed
-    through unmodified.
-
-    Attributes:
-        doc_count: Number of indexed documents.
-        avg_dl: Average document length (in tokens).
+    Term frequencies and length stay with the document they describe.
     """
 
     def __init__(self):
-        self._docs: list[tuple[str, str, dict]] = []  # (id, text, metadata)
-        self._tf: list[Counter] = []  # per-doc term freq
-        self._df: Counter = Counter()  # document freq
-        self._dl: list[int] = []  # doc lengths
+        self._docs: list[tuple[str, str, dict, Counter[str], int]] = []
+        self._df: Counter[str] = Counter()
         self._total_tokens = 0
-        self.avg_dl: float = 0.0
-        self.doc_count: int = 0
 
-    # ── Build ────────────────────────────────────────────────
+    @property
+    def doc_count(self) -> int:
+        return len(self._docs)
+
+    @property
+    def avg_dl(self) -> float:
+        return self._total_tokens / self.doc_count if self.doc_count else 0.0
 
     def add_document(self, doc_id: str, text: str, metadata: dict | None = None):
         """Adds a single document to the index.
@@ -71,14 +67,9 @@ class BM25Index:
         """
         tokens = _tokenize(text)
         tf = Counter(tokens)
-        self._docs.append((doc_id, text, metadata or {}))
-        self._tf.append(tf)
-        self._dl.append(len(tokens))
-        for term in tf:
-            self._df[term] += 1
-        self.doc_count = len(self._docs)
+        self._docs.append((doc_id, text, metadata or {}, tf, len(tokens)))
+        self._df.update(tf.keys())
         self._total_tokens += len(tokens)
-        self.avg_dl = self._total_tokens / self.doc_count
 
     def build_from_json(self, json_path: str | Path):
         """Bulk-loads documents from a gold-set JSON file.
@@ -139,25 +130,22 @@ class BM25Index:
         if len(q_tokens) < RAGConfig.MIN_SPARSE_MATCHED_TERMS:
             return []
 
-        scores: list[tuple[float, int]] = []
+        scores: list[tuple[float, str, str, dict]] = []
         n = self.doc_count
 
         def idf(term: str) -> float:
-            return math.log(
-                1.0 + (n - self._df.get(term, 0) + 0.5) / (self._df.get(term, 0) + 0.5)
-            )
+            df = self._df[term]
+            return math.log(1.0 + (n - df + 0.5) / (df + 0.5))
 
         # OOV terms retain df=0 query weight. Document containment can still
         # admit a longer query; this overlap rule is not relevance confidence.
         query_weights = {term: idf(term) for term in q_tokens}
         query_weight = math.fsum(query_weights.values())
 
-        for idx in range(n):
-            if eligible is not None and not eligible(self._docs[idx][2]):
+        average_length = self.avg_dl
+        for doc_id, doc_text, metadata, tf_map, dl in self._docs:
+            if eligible is not None and not eligible(metadata):
                 continue
-            score = 0.0
-            dl = self._dl[idx]
-            tf_map = self._tf[idx]
             matched = [term for term in q_tokens if term in tf_map]
             if len(matched) < RAGConfig.MIN_SPARSE_MATCHED_TERMS:
                 continue
@@ -167,19 +155,13 @@ class BM25Index:
                 query_weight, document_weight
             ):
                 continue
+            normalization = _K1 * (1 - _B + _B * dl / average_length)
+            score = 0.0
             for term in matched:
-                tf_val = tf_map[term]
-                term_idf = query_weights[term]
-                # BM25 TF component
-                numerator = tf_val * (_K1 + 1)
-                denominator = tf_val + _K1 * (1 - _B + _B * dl / self.avg_dl)
-                score += term_idf * numerator / denominator
-            if score > 0:
-                scores.append((score, idx))
+                frequency = tf_map[term]
+                numerator = frequency * (_K1 + 1)
+                score += query_weights[term] * numerator / (frequency + normalization)
+            scores.append((score, doc_id, doc_text, metadata))
 
-        scores.sort(key=lambda item: (-item[0], self._docs[item[1]][0]))
-        results = []
-        for s, idx in scores[:k]:
-            doc_id, doc_text, meta = self._docs[idx]
-            results.append((s, doc_id, doc_text, meta))
-        return results
+        scores.sort(key=lambda item: (-item[0], item[1]))
+        return scores[:k]
