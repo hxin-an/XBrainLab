@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from importlib import import_module
 from typing import Any, cast
@@ -106,16 +106,11 @@ def _saliency_classes(
         if class_count > 0:
             return [(index, index, str(index)) for index in range(class_count)]
 
-    keys: list[object] = []
+    keys = {}
     for store_name in SALIENCY_METHOD_STORE_NAMES.values():
-        store = getattr(eval_record, store_name, None)
-        for key, _value in _saliency_store_items(store):
-            if not any(
-                saliency_class_token(key) == saliency_class_token(known)
-                for known in keys
-            ):
-                keys.append(key)
-    return [(index, key, str(key)) for index, key in enumerate(keys)]
+        for key in _saliency_store_keys(getattr(eval_record, store_name, None)):
+            keys.setdefault(saliency_class_token(key), key)
+    return [(index, key, str(key)) for index, key in enumerate(keys.values())]
 
 
 def _valid_saliency_label_items(value: Any) -> list[tuple[object, object]]:
@@ -138,52 +133,48 @@ def _saliency_method_coverage(
     record_reason: str | None,
     payloads_verified: bool,
 ) -> SaliencyMethodCoverageSnapshot:
-    store_items = _saliency_store_items(store)
     ordered = ordered_store_keys(store, [(code, name) for _, code, name in classes])
     if ordered is not None:
         resolved_items = [(key, store[key]) for key in ordered]
     else:
-        # Partial stores can report an individual class by explicit code/name.
-        # They cannot establish a complete order for subject or fold rendering.
+        # Partial stores require an unambiguous code/name in both directions.
+        by_token = defaultdict(list)
+        for key in _saliency_store_keys(store):
+            by_token[saliency_class_token(key)].append(key)
+        resolved = []
+        for _, code, name in classes:
+            tokens = {
+                saliency_class_token(value)
+                for value in (code, name)
+                if value is not None
+            }
+            matches = [key for token in tokens for key in by_token.get(token, ())]
+            resolved.append(matches[0] if len(matches) == 1 else None)
+        used = Counter(saliency_class_token(key) for key in resolved)
         resolved_items = [
-            _saliency_store_item_for_class(store_items, event_code, display_name)
-            for _, event_code, display_name in classes
-        ]
-        used = Counter(
-            saliency_class_token(item[0]) for item in resolved_items if item is not None
-        )
-        resolved_items = [
-            item
-            if item is not None and used[saliency_class_token(item[0])] == 1
-            else None
-            for item in resolved_items
+            (key, store[key])
+            if key is not None and used[saliency_class_token(key)] == 1
+            else (None, None)
+            for key in resolved
         ]
     method_reason = record_reason
-    if method_reason is None:
-        for store_item in resolved_items:
-            if store_item is None or not has_saliency_data(store_item[1]):
-                continue
+    for _, value in resolved_items:
+        if method_reason is not None:
+            break
+        if has_saliency_data(value):
             method_reason = _saliency_payload_unavailability_reason(
-                store_item[1],
+                value,
                 context=context,
                 payloads_verified=payloads_verified,
             )
-            if method_reason is not None:
-                break
 
     coverage: list[SaliencyClassCoverageSnapshot] = []
-    for (class_index, event_code, display_name), store_item in zip(
+    for (class_index, event_code, display_name), (store_key, value) in zip(
         classes,
         resolved_items,
         strict=True,
     ):
-        store_key = store_item[0] if store_item is not None else None
-        value = store_item[1] if store_item is not None else None
-        available = (
-            method_reason is None
-            and store_item is not None
-            and has_saliency_data(value)
-        )
+        available = method_reason is None and has_saliency_data(value)
         reason = None
         if not available:
             reason = method_reason or (
@@ -357,11 +348,11 @@ def _recompute_reason(detail: object) -> str:
     return text
 
 
-def _saliency_store_items(store: Any) -> list[tuple[object, Any]]:
+def _saliency_store_keys(store: Any) -> Iterable[object]:
     if isinstance(store, Mapping):
-        return list(store.items())
+        return store.keys()
     if isinstance(store, (list, tuple)):
-        return list(enumerate(store))
+        return range(len(store))
     return []
 
 
@@ -370,10 +361,10 @@ def ordered_store_keys(
 ) -> tuple[object, ...] | None:
     """Return original keys in model order for a single, complete key scheme."""
     labels = tuple(class_map)
-    items = _saliency_store_items(store)
+    items = tuple(_saliency_store_keys(store))
     if not labels or len(items) != len(labels):
         return None
-    keys = {saliency_class_token(key): key for key, _ in items}
+    keys = {saliency_class_token(key): key for key in items}
     if len(keys) != len(labels):
         return None
     for candidates in (
@@ -385,22 +376,6 @@ def ordered_store_keys(
         if set(tokens) == keys.keys():
             return tuple(keys[token] for token in tokens)
     return None
-
-
-def _saliency_store_item_for_class(
-    store_items: list[tuple[object, Any]], event_code: object | None, display_name: str
-) -> tuple[object, Any] | None:
-    candidates = [event_code, display_name]
-    matches = [
-        item
-        for item in store_items
-        if any(
-            candidate is not None
-            and saliency_class_token(item[0]) == saliency_class_token(candidate)
-            for candidate in candidates
-        )
-    ]
-    return matches[0] if len(matches) == 1 else None
 
 
 __all__ = ["SaliencyCoverageProjector", "ordered_store_keys"]

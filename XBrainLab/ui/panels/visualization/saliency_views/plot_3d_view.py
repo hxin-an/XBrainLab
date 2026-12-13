@@ -720,7 +720,9 @@ class Saliency3DPlotWidget(QWidget):
                 prepared_cache_key=prepared_cache_key,
             )
             return
-        start_error = _start_worker_atomically(
+        self._start_background_worker(
+            request_id,
+            publication_generation,
             worker_factory=lambda: Worker(
                 Saliency3D.prepare_engine,
                 render_data,
@@ -728,71 +730,97 @@ class Saliency3DPlotWidget(QWidget):
                 method=method,
                 absolute=absolute,
             ),
-            configure_worker=lambda worker: self._connect_worker(
-                worker,
-                result=lambda view, data: view._on_3d_engine_ready(
-                    worker,
-                    request_id,
-                    data,
-                    publication_generation=publication_generation,
-                    publication=publication,
-                    prepared_cache_key=prepared_cache_key,
-                ),
-                error=lambda view, exc: view._on_3d_engine_error(
-                    worker,
-                    request_id,
-                    exc,
-                    publication_generation=publication_generation,
-                ),
-                finished=lambda view: view._on_engine_worker_finished(worker),
-            ),
+            probe=False,
+            publication=publication,
+            prepared_cache_key=prepared_cache_key,
+        )
+
+    def _start_background_worker(
+        self,
+        request_id: int,
+        publication_generation: int | None,
+        *,
+        worker_factory: Callable[[], Worker],
+        probe: bool,
+        publication: SaliencyRenderPublication | None = None,
+        prepared_cache_key: tuple[object, ...] | None = None,
+    ) -> None:
+        """Start one probe or engine with the same lifetime and request checks."""
+        receiver = weakref.ref(self)
+
+        def connect(worker: Worker) -> None:
+            # Pool ownership outlives Qt. Signal closures must not capture self.
+            self._worker_pool_owner.retain(worker)
+
+            def on_result(data) -> None:
+                view = _live_qobject(receiver)
+                if view is None:
+                    return
+                if probe:
+                    view._on_interactive_3d_runtime_probe_result(
+                        worker,
+                        request_id,
+                        data,
+                        publication_generation=publication_generation,
+                    )
+                else:
+                    view._on_3d_engine_ready(
+                        worker,
+                        request_id,
+                        data,
+                        publication_generation=publication_generation,
+                        publication=publication,
+                        prepared_cache_key=prepared_cache_key,
+                    )
+
+            def on_error(error) -> None:
+                view = _live_qobject(receiver)
+                if view is not None:
+                    report = (
+                        view._on_interactive_3d_runtime_probe_error
+                        if probe
+                        else view._on_3d_engine_error
+                    )
+                    report(
+                        worker,
+                        request_id,
+                        error,
+                        publication_generation=publication_generation,
+                    )
+
+            def on_finished() -> None:
+                if (view := _live_qobject(receiver)) is not None:
+                    view._on_worker_finished(worker)
+
+            worker.signals.result.connect(on_result)
+            worker.signals.error.connect(on_error)
+            worker.signals.finished.connect(on_finished)
+
+        def retain(worker: Worker) -> None:
+            if probe:
+                self._runtime_probe_worker = worker
+            else:
+                self._engine_worker = worker
+
+        start_error = _start_worker_atomically(
+            worker_factory=worker_factory,
+            configure_worker=connect,
             thread_pool_factory=lambda: self._worker_pool_owner.thread_pool,
-            retain_worker=self._retain_engine_worker,
+            retain_worker=retain,
             release_worker=self._release_worker,
         )
         if start_error is not None and self._is_current_request(
-            request_id,
-            publication_generation,
+            request_id, publication_generation
         ):
-            self._active_scene_key = None
+            if not probe:
+                self._active_scene_key = None
             self.show_error(
                 _worker_start_failure_message(
-                    "3D engine renderer",
+                    "3D runtime probe" if probe else "3D engine renderer",
                     start_error,
                     "Try again or switch to a 2D saliency view.",
                 ),
             )
-
-    def _connect_worker(
-        self,
-        worker: Worker,
-        *,
-        result: Callable[[Saliency3DPlotWidget, Any], None],
-        error: Callable[[Saliency3DPlotWidget, tuple], None],
-        finished: Callable[[Saliency3DPlotWidget], None],
-    ) -> None:
-        """Keep pool ownership independent of a weak, possibly deleted receiver."""
-        self._worker_pool_owner.retain(worker)
-        receiver_ref = weakref.ref(self)
-
-        def on_result(data) -> None:
-            if (view := _live_qobject(receiver_ref)) is not None:
-                result(view, data)
-
-        def on_error(exc) -> None:
-            if (view := _live_qobject(receiver_ref)) is not None:
-                error(view, exc)
-
-        def on_finished() -> None:
-            if (view := _live_qobject(receiver_ref)) is not None:
-                finished(view)
-
-        worker.signals.result.connect(on_result)
-        worker.signals.error.connect(on_error)
-        worker.signals.finished.connect(on_finished)
-
-    def _retain_engine_worker(self, worker: Worker) -> None:
-        self._engine_worker = worker
 
     def _release_worker(self, worker: Worker) -> bool:
         """Probe and engine share one serial slot until the finished signal."""
@@ -912,7 +940,7 @@ class Saliency3DPlotWidget(QWidget):
         self._active_scene_key = None
         self.show_error(SALIENCY_RENDER_FAILED_TEXT)
 
-    def _on_engine_worker_finished(self, worker: Worker) -> None:
+    def _on_worker_finished(self, worker: Worker) -> None:
         if not self._release_worker(worker):
             return
         self._start_pending_worker()
@@ -1151,42 +1179,12 @@ class Saliency3DPlotWidget(QWidget):
                 )
             )
             return
-        start_error = _start_worker_atomically(
-            worker_factory=lambda: Worker(self._probe_interactive_3d_runtime),
-            configure_worker=lambda worker: self._connect_worker(
-                worker,
-                result=lambda view, data: view._on_interactive_3d_runtime_probe_result(
-                    worker,
-                    request_id,
-                    data,
-                    publication_generation=publication_generation,
-                ),
-                error=lambda view, exc: view._on_interactive_3d_runtime_probe_error(
-                    worker,
-                    request_id,
-                    exc,
-                    publication_generation=publication_generation,
-                ),
-                finished=lambda view: view._on_runtime_probe_worker_finished(worker),
-            ),
-            thread_pool_factory=lambda: self._worker_pool_owner.thread_pool,
-            retain_worker=self._retain_runtime_probe_worker,
-            release_worker=self._release_worker,
-        )
-        if start_error is not None and self._is_current_request(
+        self._start_background_worker(
             request_id,
             publication_generation,
-        ):
-            self.show_error(
-                _worker_start_failure_message(
-                    "3D runtime probe",
-                    start_error,
-                    "Try again or switch to a 2D saliency view.",
-                ),
-            )
-
-    def _retain_runtime_probe_worker(self, worker: Worker) -> None:
-        self._runtime_probe_worker = worker
+            worker_factory=lambda: Worker(self._probe_interactive_3d_runtime),
+            probe=True,
+        )
 
     def _on_interactive_3d_runtime_probe_result(
         self,
@@ -1231,11 +1229,6 @@ class Saliency3DPlotWidget(QWidget):
             formatted_traceback,
         )
         self.show_message(_RUNTIME_PROBE_FAILED_TEXT)
-
-    def _on_runtime_probe_worker_finished(self, worker: Worker) -> None:
-        if not self._release_worker(worker):
-            return
-        self._start_pending_worker()
 
     def _has_active_background_worker(self) -> bool:
         return self._engine_worker is not None or self._runtime_probe_worker is not None

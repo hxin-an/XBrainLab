@@ -64,7 +64,12 @@ from XBrainLab.ui.application_publication_renderer import (
     is_valid_application_view_publication,
 )
 from XBrainLab.ui.components.info_panel import AggregateInfoPanel
-from XBrainLab.ui.components.presentation import ElidingComboBox, ResponsiveControlsBar
+from XBrainLab.ui.components.presentation import (
+    ElidingComboBox,
+    ResponsiveControlsBar,
+    select_combo_option,
+    set_combo_options,
+)
 from XBrainLab.ui.core.base_panel import BasePanel
 from XBrainLab.ui.core.worker import PythonThreadWorker
 from XBrainLab.ui.panels.evaluation.confusion_matrix import ConfusionMatrixWidget
@@ -300,10 +305,10 @@ class EvaluationPanel(BasePanel):
             previous_fold = previous_run = None
 
         with QSignalBlocker(self.model_combo):
-            self.model_combo.clear()
+            folds = tuple(summary.fold_options())
+            set_combo_options(self.model_combo, folds)
             selected_index = 0
-            for index, (label, fold) in enumerate(summary.fold_options()):
-                self.model_combo.addItem(label, fold)
+            for index, (fold, _) in enumerate(folds):
                 if fold == previous_fold or (
                     isinstance(fold, FoldGroup)
                     and fold.plan_indexes == preferred_indexes
@@ -637,12 +642,7 @@ class EvaluationPanel(BasePanel):
         if options is None:
             self._show_no_data_available()
             return
-        with QSignalBlocker(self.run_combo):
-            self.run_combo.clear()
-            for i, (label, identity) in enumerate(options):
-                self.run_combo.addItem(label, identity)
-                if identity == preferred_run_identity:
-                    self.run_combo.setCurrentIndex(i)
+        select_combo_option(self.run_combo, options, preferred_run_identity)
         self._sync_split_options(preferred_split=preferred_split)
         self.update_views()
 
@@ -655,14 +655,11 @@ class EvaluationPanel(BasePanel):
         summary = self._evaluation_summary
         splits = summary.splits_for(self.run_combo.currentData()) if summary else ()
         with QSignalBlocker(self.split_combo):
-            self.split_combo.clear()
-            for split in splits:
-                self.split_combo.addItem(SPLIT_LABELS[split], split)
-            if splits:
-                preferred = preferred_split if preferred_split in splits else "test"
-                self.split_combo.setCurrentIndex(
-                    max(0, self.split_combo.findData(preferred))
-                )
+            select_combo_option(
+                self.split_combo,
+                [(split, SPLIT_LABELS[split]) for split in splits],
+                preferred_split if preferred_split in splits else "test",
+            )
             self.split_combo.setEnabled(bool(splits))
             self.split_combo.setToolTip(
                 ""

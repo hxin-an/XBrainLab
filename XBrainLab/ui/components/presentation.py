@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from PyQt6.QtCore import QEvent, QObject, QSize, Qt, QTimer
+from PyQt6.QtCore import QEvent, QObject, QSignalBlocker, QSize, Qt, QTimer
 from PyQt6.QtGui import QPaintEvent, QResizeEvent
 from PyQt6.QtWidgets import (
     QAbstractScrollArea,
@@ -67,6 +67,36 @@ class ElidingLabel(QLabel):
         )
         if self.text() != rendered:
             self.setText(rendered)
+
+
+def set_combo_options(combo: QComboBox, options: Sequence[tuple[object, str]]) -> None:
+    """Leave the Qt model intact when labels and their identities are unchanged."""
+    if combo.count() == len(options) and all(
+        combo.itemText(i) == label and combo.itemData(i) == identity
+        for i, (identity, label) in enumerate(options)
+    ):
+        return
+    combo.clear()
+    for identity, label in options:
+        combo.addItem(label, identity)
+
+
+def select_combo_option(
+    combo: QComboBox,
+    options: Sequence[tuple[object, str]],
+    preferred: object,
+    fallback_text: str = "",
+) -> None:
+    """Resolve identity across the full catalog before falling back to a label."""
+    with QSignalBlocker(combo):
+        set_combo_options(combo, options)
+        selected = -1
+        for index, (identity, _) in enumerate(options):
+            if identity == preferred:
+                selected = index
+        if selected < 0 and fallback_text:
+            selected = combo.findText(fallback_text)
+        combo.setCurrentIndex(max(0, selected))
 
 
 class ElidingComboBox(QComboBox):

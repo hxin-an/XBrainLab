@@ -621,6 +621,20 @@ def test_plan_publication_pools_only_finished_evaluation_arrays() -> None:
     assert publication.data.metrics["macro_avg"]["f1-score"] == 1.0
 
 
+def test_plan_publication_pools_strided_predictions_in_promoted_immutable_storage():
+    left = np.array([[2, 7, 1], [1, 8, 2]], dtype=np.float32)[:, ::2]
+    right = np.array([[3, 4]], dtype=np.float64)[:, ::-1]
+    runs = [_Run(np.array([0, 1], dtype=np.int8), left), _Run(np.array([0]), right)]
+    publisher = _publisher(_Runtime([_Plan(runs)]))
+    data = publisher.publish(_request(EvaluationPlanIdentity(plan_index=0))).data
+    left[:] = right[:] = 0
+    np.testing.assert_array_equal(data.outputs, [[2, 1], [1, 2], [4, 3]])
+    assert data.outputs.dtype == np.float64
+    assert data.labels.tolist() == [0, 1, 0]
+    with pytest.raises(ValueError):
+        data.outputs.setflags(write=True)
+
+
 def test_cross_fold_publication_pools_predictions_and_recomputes_metrics() -> None:
     epoch_data = _EpochData()
     config = SimpleNamespace(is_cross_validation=True)

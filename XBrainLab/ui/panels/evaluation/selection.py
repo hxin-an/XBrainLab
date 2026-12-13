@@ -155,25 +155,25 @@ class EvaluationChoices:
         for plan in self.plans:
             if any(run.finished for run in plan.runs):
                 yield (
-                    fold_display_label(plan.identity.plan_index, plan.name),
                     plan.identity,
+                    fold_display_label(plan.identity.plan_index, plan.name),
                 )
         for group in self.groups:
-            yield group.display_name, group
+            yield group, group.display_name
 
     def run_options(self, fold: EvaluationPlanIdentity | FoldGroup):
         if isinstance(fold, FoldGroup):
-            return [(choice.run_label, choice.identity) for choice in fold.choices]
+            return [(choice.identity, choice.run_label) for choice in fold.choices]
         if fold.plan_index >= len(self.plans):
             return None
         plan = self.plans[fold.plan_index]
-        options: list[tuple[str, EvaluationSelectionIdentity]] = [
-            (run_display_label(run.identity.run_index), run.identity)
+        options: list[tuple[EvaluationSelectionIdentity, str]] = [
+            (run.identity, run_display_label(run.identity.run_index))
             for run in plan.runs
             if run.finished
         ]
         if len(options) > 1:
-            options.append(("Summary", fold))
+            options.append((fold, "Summary"))
         return options
 
     def splits_for(self, selection: object) -> tuple[str, ...]:

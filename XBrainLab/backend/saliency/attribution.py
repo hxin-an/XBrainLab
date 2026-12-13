@@ -124,10 +124,13 @@ def evaluate_with_saliency(
     output_list = []
     label_list = []
 
-    batches: dict[str, list[np.ndarray]] = {method: [] for method in selected_methods}
+    by_class: dict[str, dict[int, list[np.ndarray]]] = {
+        method: {} for method in selected_methods
+    }
 
     noise_tunnel_inst = NoiseTunnel(Saliency(model)) if active_noise else None
 
+    previous_axes = None
     for inputs, labels in data_loader:
         check_cancelled()
         batch_inputs, batch_labels = move_batch_to_model_device(
@@ -156,17 +159,18 @@ def evaluate_with_saliency(
 
         if selected_methods:
             batch_inputs.requires_grad_(True)
-        target_labels = label_list[-1].tolist()
+        batch: dict[str, np.ndarray] = {}
 
         if compute_any_gradient:
             if compute_gradient:
-                batches["Gradient"].append(batch_gradient)
+                batch["Gradient"] = batch_gradient
             if compute_gradient_input:
                 batch_inputs_array = batch_inputs.detach().cpu().numpy()
-                batches["Gradient * Input"].append(
-                    np.multiply(batch_inputs_array, batch_gradient),
+                batch["Gradient * Input"] = np.multiply(
+                    batch_inputs_array, batch_gradient
                 )
         if noise_tunnel_inst is not None:
+            target_labels = label_list[-1].tolist()
             for method, noise_type in active_noise.items():
                 check_cancelled()
                 result = noise_tunnel_inst.attribute(
@@ -176,17 +180,36 @@ def evaluate_with_saliency(
                     abs=False,
                     **effective_parameters[method],
                 )
-                batches[method].append(_captum_output_to_numpy(result))
+                batch[method] = _captum_output_to_numpy(result)
+
+        # Keep evaluation order within each true label. Store only class rows,
+        # so even a large record never needs a full mixed-class attribution copy.
+        # Empty classes need one template. A new dtype or axis layout must
+        # still participate in NumPy's promotion and concatenation checks.
+        axes = {
+            method: (values.dtype, values.shape[1:]) for method, values in batch.items()
+        }
+        same_axes = axes == previous_axes
+        for index in range(outputs.shape[-1]):
+            mask = label_list[-1] == index
+            if same_axes and not mask.any():
+                continue
+            for method in batch:
+                by_class[method].setdefault(index, []).append(batch[method][mask])
+        previous_axes = axes
+        batch.clear()
 
     check_cancelled()
     labels = np.concatenate(label_list)
     outputs = np.concatenate(output_list)
-    stores = {}
-    for method, parts in batches.items():
-        values = np.concatenate(parts)
-        stores[method] = {
-            index: values[labels == index] for index in range(outputs.shape[-1])
-        }
+    stores: dict[str, dict[int, np.ndarray]] = {}
+    for method, classes in by_class.items():
+        stores[method] = {}
+        for index, parts in classes.items():
+            stores[method][index] = (
+                parts[0] if len(parts) == 1 else np.concatenate(parts)
+            )
+            parts.clear()
 
     return EvalRecord(
         labels,

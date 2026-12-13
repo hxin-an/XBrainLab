@@ -89,6 +89,7 @@ from XBrainLab.ui.components.modal_presentation import (
     ask_confirmation,
     show_alert,
 )
+from XBrainLab.ui.components.presentation import select_combo_option, set_combo_options
 from XBrainLab.ui.core.base_panel import BasePanel
 from XBrainLab.ui.core.worker import PythonThreadWorker
 from XBrainLab.ui.interaction_outcome import (
@@ -761,7 +762,7 @@ class VisualizationPanel(BasePanel):
         self.plan_combo.setEnabled(
             bool(self._choices.runs) and not self._saliency_busy()
         )
-        self._populate_selector(
+        select_combo_option(
             self.plan_combo,
             self._choices.folds,
             self._choices.newest_group(previous_choices) or previous_plan,
@@ -773,32 +774,6 @@ class VisualizationPanel(BasePanel):
             preferred_run_text=previous_run_text,
         )
 
-    @staticmethod
-    def _set_options(combo: QComboBox, options) -> None:
-        """Keep the Qt model intact when a render repeats the same catalog."""
-        if combo.count() == len(options) and all(
-            combo.itemText(i) == label and combo.itemData(i) == identity
-            for i, (identity, label) in enumerate(options)
-        ):
-            return
-        combo.clear()
-        for identity, label in options:
-            combo.addItem(label, identity)
-
-    def _populate_selector(
-        self, combo: QComboBox, options, preferred, fallback_text: str
-    ) -> None:
-        """Resolve identity across the full catalog before falling back to a label."""
-        with QSignalBlocker(combo):
-            self._set_options(combo, options)
-            selected = -1
-            for index, (identity, _) in enumerate(options):
-                if identity == preferred:
-                    selected = index
-            if selected < 0 and fallback_text:
-                selected = combo.findText(fallback_text)
-            combo.setCurrentIndex(max(0, selected))
-
     def on_plan_changed(self, text, preferred_run=None, preferred_run_text=""):
         """Update Run combo when Plan changes."""
         del text
@@ -808,9 +783,7 @@ class VisualizationPanel(BasePanel):
             if isinstance(plan, (SaliencyPlanIdentity, FoldGroup))
             else ()
         )
-        self._populate_selector(
-            self.run_combo, options, preferred_run, preferred_run_text
-        )
+        select_combo_option(self.run_combo, options, preferred_run, preferred_run_text)
         if preferred_run != self.run_combo.currentData():
             self._reset_subject_choices()
         self._refresh_selection_actions()
@@ -837,7 +810,7 @@ class VisualizationPanel(BasePanel):
     def _sync_subject_choices(self, publication: SaliencyRenderPublication) -> None:
         """Present only subjects admitted by the exact detached render result."""
         with QSignalBlocker(self.subject_combo):
-            self._set_options(
+            set_combo_options(
                 self.subject_combo,
                 ((None, "All subjects"), *publication.data.subject_choices),
             )
@@ -1246,7 +1219,7 @@ class VisualizationPanel(BasePanel):
                 for item in coverage.classes
                 if item.available
             ]
-            self._set_options(self.saliency_combo, [(None, "All classes"), *classes])
+            set_combo_options(self.saliency_combo, [(None, "All classes"), *classes])
             selected = self.saliency_combo.findData(previous)
             if (
                 selected <= 0
@@ -2481,7 +2454,7 @@ class VisualizationPanel(BasePanel):
         combo = self.method_combo
         options = renderable_methods or [_NO_COMPUTED_METHODS]
         with QSignalBlocker(combo):
-            self._set_options(combo, [(None, method) for method in options])
+            set_combo_options(combo, [(None, method) for method in options])
             if current_method in options:
                 combo.setCurrentText(current_method)
             else:

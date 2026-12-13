@@ -182,33 +182,29 @@ class AnalysisCommandService:
             available_views.extend(["confusion matrix", "metrics", "saliency setup"])
         if state.visualization.saliency_available:
             available_views.extend(["saliency map", "spectrogram"])
-            if state.visualization.channel_positions_available:
-                available_views.append("topographic map")
-            if state.visualization.three_dimensional_positions_available:
-                available_views.append("3D plot")
-            if not state.visualization.channel_positions_available:
-                preparation_state = state.visualization.montage_preparation_state
-                reason = (
-                    "Preparing electrode positions..."
-                    if preparation_state == "pending"
-                    else (
-                        "Configure Electrode Layout in Dataset before opening the "
-                        "topographic map."
-                    )
-                )
-                blocked_views["topographic map"] = [reason]
-            if not state.visualization.three_dimensional_positions_available:
-                preparation_state = state.visualization.montage_preparation_state
-                blocked_views["3D plot"] = [
-                    (
+            visualization = state.visualization
+            for view, ready, guidance in (
+                (
+                    "topographic map",
+                    visualization.channel_positions_available,
+                    "Configure Electrode Layout in Dataset before opening "
+                    "the topographic map.",
+                ),
+                (
+                    "3D plot",
+                    visualization.three_dimensional_positions_available,
+                    "Configure a 3D Electrode Layout in Dataset before opening "
+                    "the 3D plot.",
+                ),
+            ):
+                if ready:
+                    available_views.append(view)
+                else:
+                    blocked_views[view] = [
                         "Preparing electrode positions..."
-                        if preparation_state == "pending"
-                        else (
-                            "Configure a 3D Electrode Layout in Dataset before "
-                            "opening the 3D plot."
-                        )
-                    )
-                ]
+                        if visualization.montage_preparation_state == "pending"
+                        else guidance
+                    ]
         plot_views_available = bool(
             state.evaluation.finished_runs or state.visualization.saliency_available
         )

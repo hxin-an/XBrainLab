@@ -148,7 +148,6 @@ def estimate_saliency_resources(
 ) -> dict[str, Any]:
     """Estimate incremental saliency RAM and device working sets."""
     dataset_list = list(datasets or [])
-    holders = tuple(training_plan_holders)
     if not dataset_list:
         raise ValueError(
             "Saliency resource admission requires a generated training dataset."
@@ -163,12 +162,28 @@ def estimate_saliency_resources(
         raise ValueError(
             "Saliency resource admission requires at least one selected method."
         )
-    retained_holders = [
-        holder
-        for holder in holders
-        if any(getattr(holder, "dataset", None) is dataset for dataset in dataset_list)
-        and any(record.is_finished() for record in holder.get_plans())
-    ]
+    # A holder can outlive the active dataset list. Its model still contributes
+    # to the device estimate, but its records cannot select a split here.
+    dataset_ids = {id(dataset) for dataset in dataset_list}
+    finished: dict[int, list[tuple[Any, Any]]] = {}
+    retained_holders = []
+    all_records = []
+    for holder in training_plan_holders:
+        key = id(getattr(holder, "dataset", None))
+        if key not in dataset_ids:
+            records = read_optional_resource_input(holder, "get_plans")
+            if records is not None:
+                with suppress(TypeError):
+                    all_records.extend(list(records))
+            continue
+        matching = finished.setdefault(key, [])
+        before = len(matching)
+        for record in holder.get_plans():
+            all_records.append(record)
+            if record.is_finished():
+                matching.append((holder, record))
+        if len(matching) > before:
+            retained_holders.append(holder)
     execution_options = (
         [holder.option for holder in retained_holders]
         if retained_holders
@@ -198,7 +213,7 @@ def estimate_saliency_resources(
     model_estimate = _estimate_model_memory(
         model_holder,
         dataset_list,
-        holders,
+        all_records,
     )
 
     noise_details, peak_noise_partition = _noise_partition_details(
@@ -221,7 +236,7 @@ def estimate_saliency_resources(
             dataset,
             epoch_count=epoch_count,
             dataset_index=index,
-            holders=holders,
+            finished=finished.get(id(dataset)),
             repeat_count=repeat_count,
         )
         per_epoch_bytes = (
@@ -522,31 +537,23 @@ def _memory_check(
 def _estimate_model_memory(
     model_holder: Any,
     datasets: list[Any],
-    training_plan_holders: Iterable[Any],
+    records: Iterable[Any],
 ) -> _ModelMemoryEstimate:
     largest_bytes: int | None = None
-    for holder in training_plan_holders:
-        records = read_optional_resource_input(holder, "get_plans")
-        if records is None:
+    for record in records:
+        model = getattr(record, "model", None)
+        parameters = getattr(model, "parameters", None)
+        if not callable(parameters):
             continue
         try:
-            record_list = list(records)
-        except TypeError:
+            parameter_bytes = _parameter_bytes(parameters())
+        except Exception:
+            logger.debug(
+                "Saliency model parameter inspection failed",
+                exc_info=True,
+            )
             continue
-        for record in record_list:
-            model = getattr(record, "model", None)
-            parameters = getattr(model, "parameters", None)
-            if not callable(parameters):
-                continue
-            try:
-                parameter_bytes = _parameter_bytes(parameters())
-            except Exception:
-                logger.debug(
-                    "Saliency model parameter inspection failed",
-                    exc_info=True,
-                )
-                continue
-            largest_bytes = max(largest_bytes or 0, parameter_bytes)
+        largest_bytes = max(largest_bytes or 0, parameter_bytes)
     if largest_bytes is not None:
         return _ModelMemoryEstimate(largest_bytes, "finished_training_record")
     if model_holder is None:
@@ -620,7 +627,7 @@ def _evaluation_count(
     *,
     epoch_count: int,
     dataset_index: int,
-    holders: tuple[Any, ...],
+    finished: list[tuple[Any, Any]] | None,
     repeat_count: int,
 ) -> tuple[str, int, int]:
     test_count = _mask_count(
@@ -635,16 +642,11 @@ def _evaluation_count(
         label="validation",
         dataset_index=dataset_index,
     )
-    matching_holders = [
-        holder for holder in holders if getattr(holder, "dataset", None) is dataset
-    ]
-    if matching_holders:
+    if finished is not None:
         split_counts = {"test": test_count, "validation": validation_count}
         selected_splits = [
             split
-            for holder in matching_holders
-            for record in holder.get_plans()
-            if record.is_finished()
+            for holder, record in finished
             if (split := holder.get_saliency_evaluation_split(record)) is not None
         ]
         if not selected_splits:

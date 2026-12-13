@@ -34,7 +34,7 @@ from .owned_work import (
     OwnedOperationCancelledError,
     owned_work_checkpoint,
 )
-from .render_arrays import readonly_array
+from .render_arrays import readonly_array, readonly_concatenate
 from .training_runtime import TrainingProjectionReadPort
 from .view_publication import (
     ApplicationViewPublication,
@@ -634,8 +634,8 @@ class EvaluationRenderPublisher:
             total=total_records,
         )
         try:
-            labels = np.concatenate(label_parts)
-            outputs = np.concatenate(output_parts)
+            labels = readonly_concatenate(tuple(map(np.asarray, label_parts)))
+            outputs = readonly_concatenate(tuple(map(np.asarray, output_parts)))
             metrics = per_class_metrics(outputs, labels)
         except OwnedOperationCancelledError:
             raise

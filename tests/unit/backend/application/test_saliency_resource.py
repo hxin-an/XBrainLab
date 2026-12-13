@@ -213,3 +213,34 @@ def test_preflight_requires_confirmation_when_available_ram_is_unknown(
     assert result.risk_level.value == "unknown"
     assert "available RAM" in result.message
     assert result.diagnostics["ram_risk_level"] == "unknown"
+
+
+def test_resource_estimate_uses_retained_records_from_one_pass() -> None:
+    dataset = _Dataset((16, 8, 128), test_count=4)
+    empty = _Dataset((16, 8, 128), test_count=4)
+    dataset.val_mask[4:10] = [True] * 6
+
+    def holder(source, splits):
+        records = iter(
+            SimpleNamespace(model=_Model(), split=split, is_finished=lambda: True)
+            for split in splits
+        )
+        return SimpleNamespace(
+            dataset=source,
+            get_plans=lambda: records,
+            option=_option(),
+            model_holder=_ModelHolder(),
+            get_saliency_evaluation_split=lambda record: record.split,
+        )
+
+    estimate = saliency_resource.estimate_saliency_resources(
+        [dataset, empty],
+        _option(repeat_count=9),
+        None,
+        baseline_saliency_params(),
+        training_plan_holders=(
+            holder(dataset, ["test", "validation"]),
+            holder(empty, []),
+        ),
+    )
+    assert estimate["retained_attribution_bytes"] == 2 * 6 * 8 * 128 * 4 * 2
