@@ -16,7 +16,6 @@ from XBrainLab.backend.training.lifecycle import (
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingReadBoundary,
-    TrainingTerminalOutcome,
 )
 from XBrainLab.backend.utils.logger import logger
 
@@ -220,19 +219,23 @@ class StateSnapshotService:
             ),
         )
         post_training_saliency = self._post_training_saliency_status(read_errors)
-        saliency_output_available = any(
-            method.available and method.complete
-            for run in saliency_coverage
-            for method in run.methods
-        )
-
+        filenames = [self.data_filename(item) for item in raw_data]
+        extensions = {os.path.splitext(name)[1].lower() for name in filenames}
         raw = RawStateSnapshot(
             loaded=bool(raw_data),
             count=len(raw_data),
-            files=[self.data_filename(item) for item in raw_data],
-            formats=self._raw_formats(raw_data),
+            files=filenames,
+            formats=sorted(extensions - {""}),
             channels=self._raw_channels(raw_data),
-            metadata=self._raw_metadata(raw_data),
+            metadata=[
+                {
+                    "index": str(index),
+                    "file": filenames[index],
+                    "subject": self._safe_string_attr(item, "get_subject_name"),
+                    "session": self._safe_string_attr(item, "get_session_name"),
+                }
+                for index, item in enumerate(raw_data)
+            ],
             event_total=int(event_info.get("total", 0) or 0),
             unique_events=[
                 str(item) for item in event_info.get("unique_labels", []) or []
@@ -334,119 +337,20 @@ class StateSnapshotService:
                 getattr(self.training_state, "get_progress_text", None),
                 label="training.progress",
             ),
-            terminal_outcome=self._training_terminal_outcome(),
+            terminal_outcome=self.training_runtime.terminal_outcome(),
             missing_requirements=resolve_training_missing_requirements(
                 materialized_missing_requirements,
                 data_splitting_ready=dataset.split_spec_saved,
             ),
         )
 
-        saliency_params = training_configuration.saliency_params
-        montage_channels = list(epoch.channel_names)
-        montage_positions = self._epoch_montage_positions(
+        visualization, electrode_layout = self._visualization_snapshot(
             epoch_data,
             epoch.channel_names,
-        )
-        montage_source: str | None = "manual" if montage_positions else None
-        effective = None
-        if not montage_positions and epoch.channel_names:
-            effective = self._effective_montage()
-            montage_channels, montage_positions = self._positioned_channels(
-                effective,
-                epoch.channel_names,
-            )
-            if montage_positions:
-                montage_source = str(getattr(effective, "source", "bids"))
-        raw_coordinate_dimension = getattr(effective, "coordinate_dimension", 3)
-        coordinate_dimension: MontageCoordinateDimension = (
-            2 if raw_coordinate_dimension == 2 else 3
-        )
-        geometry = project_montage_geometry(
-            montage_positions,
-            coordinate_dimension=coordinate_dimension,
-        )
-        complete_layout = bool(epoch.channel_names) and (
-            len(montage_channels) == len(epoch.channel_names)
-            and len(montage_positions) == len(epoch.channel_names)
-        )
-        supports_topographic = complete_layout and geometry.supports_topographic
-        supports_three_dimensional = (
-            complete_layout and geometry.supports_three_dimensional
-        )
-        if effective is not None and montage_source == "bids":
-            supports_topographic = supports_topographic and bool(
-                getattr(effective, "supports_topographic", supports_topographic)
-            )
-            supports_three_dimensional = supports_three_dimensional and bool(
-                getattr(
-                    effective,
-                    "supports_three_dimensional",
-                    supports_three_dimensional,
-                )
-            )
-        preparation_state, preparation_reason = self._montage_preparation_status()
-        layout_names = epoch.channel_names or raw.channels
-        layout_effective = self._effective_montage()
-        layout_positions = self._positioned_channels(layout_effective, layout_names)
-        layout_positioned_names, _ = layout_positions
-        layout_source = (
-            str(getattr(layout_effective, "source", "")) or None
-            if layout_effective is not None
-            else None
-        )
-        layout_status = (
-            "ready"
-            if layout_source and len(layout_positioned_names) == len(layout_names)
-            else "limited"
-            if layout_source or preparation_state == "ready"
-            else preparation_state
-        )
-        if layout_status == "not_applicable":
-            layout_status = "not_configured"
-        coordinate_frame = (
-            getattr(layout_effective, "coordinate_frame", None)
-            if layout_effective is not None
-            else None
-        )
-        electrode_layout = ElectrodeLayoutStateSnapshot(
-            source=layout_source,
-            status=layout_status,
-            positioned_channel_count=len(layout_positioned_names),
-            channel_count=len(layout_names),
-            coordinate_summary=(str(coordinate_frame) if coordinate_frame else None),
-            name=(
-                str(layout_name)
-                if (layout_name := getattr(layout_effective, "name", None))
-                else None
-            )
-            if layout_effective is not None
-            else None,
-            bids_restore_available=bool(
-                self.bids_restore_available_provider()
-                if self.bids_restore_available_provider is not None
-                else False
-            ),
-            channel_names=list(getattr(layout_effective, "channel_names", ()) or ()),
-            electrode_names=list(
-                getattr(layout_effective, "electrode_names", ()) or ()
-            ),
-        )
-        visualization = VisualizationStateSnapshot(
-            saliency_configured=bool(saliency_params),
-            saliency_available=evaluation.finished_runs > 0
-            and saliency_output_available,
-            montage_available=bool(montage_positions),
-            channel_positions_available=supports_topographic,
-            three_dimensional_positions_available=supports_three_dimensional,
-            channel_count=len(epoch.channel_names),
-            saliency_params=self._json_mapping(saliency_params),
-            montage_channels=(montage_channels if montage_positions else []),
-            montage_positions=montage_positions,
-            montage_source=montage_source,
-            montage_preparation_state=preparation_state,
-            montage_preparation_reason=preparation_reason,
-            saliency_coverage=saliency_coverage,
-            post_training_saliency=post_training_saliency,
+            raw.channels,
+            training_configuration.saliency_params,
+            saliency_coverage,
+            post_training_saliency,
         )
         active_dataset = ActiveDatasetSnapshot(
             has_raw_data=raw.count > 0,
@@ -488,6 +392,102 @@ class StateSnapshotService:
             training_liveness_reliable=training_liveness_reliable,
             read_errors=sorted(read_errors),
         )
+
+    def _visualization_snapshot(
+        self,
+        epoch_data: Any,
+        epoch_channels: list[str],
+        raw_channels: list[str],
+        saliency_params: dict[str, Any] | None,
+        saliency_coverage: list[SaliencyRunCoverageSnapshot],
+        post_training_saliency: PostTrainingSaliencyStatus,
+    ) -> tuple[VisualizationStateSnapshot, ElectrodeLayoutStateSnapshot]:
+        """Project finished-run coverage and one shared electrode geometry."""
+        saliency_output_available = any(
+            method.available and method.complete
+            for run in saliency_coverage
+            for method in run.methods
+        )
+
+        effective = self._effective_montage()
+        layout_names = epoch_channels or raw_channels
+        positioned, coordinates = self._positioned_channels(effective, layout_names)
+        montage_channels = list(epoch_channels)
+        montage_positions = self._epoch_montage_positions(epoch_data, montage_channels)
+        montage_source = None
+        coordinate_dimension: MontageCoordinateDimension = 3
+        # Automatic BIDS positions may already have been projected onto the
+        # epoch. Only a distinct epoch layout overrides the effective geometry.
+        if montage_positions and montage_positions != coordinates:
+            montage_source = "manual"
+        elif epoch_channels and coordinates:
+            montage_channels, montage_positions = positioned, coordinates
+            montage_source = str(getattr(effective, "source", "bids"))
+            if getattr(effective, "coordinate_dimension", 3) == 2:
+                coordinate_dimension = 2
+        geometry = project_montage_geometry(
+            montage_positions,
+            coordinate_dimension=coordinate_dimension,
+        )
+        complete_layout = bool(epoch_channels) and (
+            len(montage_channels) == len(epoch_channels)
+            and len(montage_positions) == len(epoch_channels)
+        )
+        supports_topographic = complete_layout and geometry.supports_topographic
+        supports_three_dimensional = (
+            complete_layout and geometry.supports_three_dimensional
+        )
+        if montage_source == "bids":
+            supports_topographic = supports_topographic and bool(
+                getattr(effective, "supports_topographic", True)
+            )
+            supports_three_dimensional = supports_three_dimensional and bool(
+                getattr(effective, "supports_three_dimensional", True)
+            )
+        preparation_state, preparation_reason = self._montage_preparation_status()
+        layout_source = str(getattr(effective, "source", "")) or None
+        layout_status = (
+            "ready"
+            if layout_source and len(positioned) == len(layout_names)
+            else "limited"
+            if layout_source or preparation_state == "ready"
+            else preparation_state
+        )
+        if layout_status == "not_applicable":
+            layout_status = "not_configured"
+        coordinate_frame = getattr(effective, "coordinate_frame", None)
+        layout_name = getattr(effective, "name", None)
+        electrode_layout = ElectrodeLayoutStateSnapshot(
+            source=layout_source,
+            status=layout_status,
+            positioned_channel_count=len(positioned),
+            channel_count=len(layout_names),
+            coordinate_summary=(str(coordinate_frame) if coordinate_frame else None),
+            name=str(layout_name) if layout_name else None,
+            bids_restore_available=bool(
+                self.bids_restore_available_provider is not None
+                and self.bids_restore_available_provider()
+            ),
+            channel_names=list(getattr(effective, "channel_names", ()) or ()),
+            electrode_names=list(getattr(effective, "electrode_names", ()) or ()),
+        )
+        visualization = VisualizationStateSnapshot(
+            saliency_configured=bool(saliency_params),
+            saliency_available=saliency_output_available,
+            montage_available=bool(montage_positions),
+            channel_positions_available=supports_topographic,
+            three_dimensional_positions_available=supports_three_dimensional,
+            channel_count=len(epoch_channels),
+            saliency_params=self._json_mapping(saliency_params),
+            montage_channels=(montage_channels if montage_positions else []),
+            montage_positions=montage_positions,
+            montage_source=montage_source,
+            montage_preparation_state=preparation_state,
+            montage_preparation_reason=preparation_reason,
+            saliency_coverage=saliency_coverage,
+            post_training_saliency=post_training_saliency,
+        )
+        return visualization, electrode_layout
 
     @staticmethod
     def _epoch_context_readiness_diagnostics(
@@ -607,8 +607,9 @@ class StateSnapshotService:
         )
         return service.preview(context)
 
-    @staticmethod
+    @classmethod
     def _training_recommendation_context(
+        cls,
         *,
         epoch: EpochStateSnapshot,
         dataset: DatasetStateSnapshot,
@@ -618,29 +619,18 @@ class StateSnapshotService:
     ) -> TrainingRecommendationContext:
         split_summary = dataset.active_split_summary
         split_preview_summary = dataset.split_preview_summary
-        train_count = StateSnapshotService._positive_summary_count(
-            split_summary,
-            "train_count",
-        )
-        if train_count is None:
-            train_count = StateSnapshotService._positive_summary_count(
-                split_preview_summary,
-                "train_count",
-            )
-        validation_count = StateSnapshotService._positive_summary_count(
-            split_summary,
-            "val_count",
-            allow_zero=True,
+        train_count = cls._positive_summary_count(
+            split_summary, "train_count"
+        ) or cls._positive_summary_count(split_preview_summary, "train_count")
+        validation_count = cls._positive_summary_count(
+            split_summary, "val_count", allow_zero=True
         )
         if validation_count is None:
-            validation_count = StateSnapshotService._positive_summary_count(
-                split_preview_summary,
-                "validation_count",
-                allow_zero=True,
+            validation_count = cls._positive_summary_count(
+                split_preview_summary, "validation_count", allow_zero=True
             )
-        preview_dataset_count = StateSnapshotService._positive_summary_count(
-            split_preview_summary,
-            "dataset_count",
+        preview_dataset_count = cls._positive_summary_count(
+            split_preview_summary, "dataset_count"
         )
         return TrainingRecommendationContext(
             model_name=model_name,
@@ -671,10 +661,6 @@ class StateSnapshotService:
         if parsed > 0 or (allow_zero and parsed == 0):
             return parsed
         return None
-
-    def _training_terminal_outcome(self) -> TrainingTerminalOutcome:
-        """Read typed trainer truth; never infer it from progress display text."""
-        return self.training_runtime.terminal_outcome()
 
     def _post_training_saliency_status(
         self,
@@ -742,16 +728,6 @@ class StateSnapshotService:
         return project_training_history_rows(rows)
 
     @staticmethod
-    def _raw_formats(raw_data: list[Any]) -> list[str]:
-        formats = []
-        for item in raw_data:
-            filename = StateSnapshotService.data_filename(item)
-            _, ext = os.path.splitext(filename)
-            if ext:
-                formats.append(ext.lower())
-        return sorted(set(formats))
-
-    @staticmethod
     def _raw_channels(raw_data: list[Any]) -> list[str]:
         if not raw_data:
             return []
@@ -759,26 +735,6 @@ class StateSnapshotService:
             return [str(ch) for ch in raw_data[0].get_mne().ch_names]
         except Exception:
             return []
-
-    @staticmethod
-    def _raw_metadata(raw_data: list[Any]) -> list[dict[str, str]]:
-        metadata = []
-        for idx, item in enumerate(raw_data):
-            metadata.append(
-                {
-                    "index": str(idx),
-                    "file": StateSnapshotService.data_filename(item),
-                    "subject": StateSnapshotService._safe_string_attr(
-                        item,
-                        "get_subject_name",
-                    ),
-                    "session": StateSnapshotService._safe_string_attr(
-                        item,
-                        "get_session_name",
-                    ),
-                },
-            )
-        return metadata
 
     @staticmethod
     def _safe_string_attr(item: Any, method_name: str) -> str:
@@ -872,7 +828,7 @@ class StateSnapshotService:
             for run_index, run in enumerate(runs):
                 run_context = f"evaluation.plan[{plan_index}].run[{run_index}]"
                 try:
-                    is_finished = self._run_finished(run)
+                    is_finished = bool(run.is_finished())
                 except Exception as exc:
                     read_errors.append(f"{run_context}.is_finished: {exc}")
                     is_finished = False
@@ -886,10 +842,8 @@ class StateSnapshotService:
                 except Exception as exc:
                     read_errors.append(f"{run_context}.saliency_record: {exc}")
                     saliency_record = eval_record
-                if is_finished:
-                    finished_runs += 1
-                if eval_record is not None:
-                    metrics_available = True
+                finished_runs += int(is_finished)
+                metrics_available = metrics_available or eval_record is not None
                 if is_finished and saliency_record is not None:
                     try:
                         saliency_coverage.append(
@@ -935,10 +889,6 @@ class StateSnapshotService:
         model_holder = getattr(plan, "model_holder", None)
         target_model = getattr(model_holder, "target_model", None)
         return str(getattr(target_model, "__name__", "Unknown model"))
-
-    @staticmethod
-    def _run_finished(run: Any) -> bool:
-        return bool(run.is_finished())
 
     @staticmethod
     def _shape(value: Any) -> tuple[int, ...] | None:
@@ -1060,37 +1010,16 @@ class StateSnapshotService:
     def _epoch_channel_names(epoch_data: Any) -> list[str]:
         if epoch_data is None:
             return []
-        for method_name in ("get_channel_names",):
-            method = getattr(epoch_data, method_name, None)
-            if callable(method):
-                try:
-                    values = cast(Iterable[Any], method())
-                    return [str(ch) for ch in values]
-                except Exception:
-                    logger.debug("Epoch channel-name lookup failed", exc_info=True)
+        getter = getattr(epoch_data, "get_channel_names", None)
+        if callable(getter):
+            try:
+                return [str(ch) for ch in cast(Iterable[Any], getter())]
+            except Exception:
+                logger.debug("Epoch channel-name lookup failed", exc_info=True)
         try:
             return [str(ch) for ch in epoch_data.get_mne().ch_names]
         except Exception:
             return []
-
-    @staticmethod
-    def _montage_positions(epoch_data: Any) -> list[list[float]]:
-        if epoch_data is None:
-            return []
-        positions = getattr(epoch_data, "channel_position", None)
-        values: Iterable[Any]
-        if isinstance(positions, dict):
-            values = positions.values()
-        elif isinstance(positions, (list, tuple)):
-            values = positions
-        else:
-            return []
-        result: list[list[float]] = []
-        for position in values:
-            normalized = StateSnapshotService._float_position(position)
-            if normalized is not None:
-                result.append(normalized)
-        return result
 
     @classmethod
     def _epoch_montage_positions(
@@ -1110,7 +1039,13 @@ class StateSnapshotService:
                     return []
                 ordered.append(normalized)
             return ordered
-        values = cls._montage_positions(epoch_data)
+        if not isinstance(positions, (list, tuple)):
+            return []
+        values = [
+            row
+            for position in positions
+            if (row := cls._float_position(position)) is not None
+        ]
         return values if len(values) == len(names) else []
 
     def _effective_montage(self) -> Any | None:

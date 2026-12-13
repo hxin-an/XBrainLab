@@ -45,7 +45,6 @@ from XBrainLab.backend.application.training_recommendation import (
 )
 from XBrainLab.backend.application.training_runtime import (
     TrainingConfigurationSnapshot,
-    TrainingRuntimeContext,
 )
 from XBrainLab.backend.application.training_submission import (
     attach_training_submission_provenance,
@@ -54,6 +53,7 @@ from XBrainLab.backend.application.view_publication import (
     ApplicationViewCoordinator,
     ApplicationViewStore,
 )
+from XBrainLab.backend.training.manager import TrainingManager
 from XBrainLab.backend.training.record import TrainRecord
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
@@ -304,6 +304,7 @@ class _TrainingRuntime:
     ) -> None:
         self.study = study
         self.training = training
+        self.manager = TrainingManager()
         self.plans: list[Any] = []
         self._saliency_status = saliency_status or PostTrainingSaliencyStatus.idle()
         self._configuration = TrainingConfigurationSnapshot(
@@ -324,9 +325,6 @@ class _TrainingRuntime:
             saliency_params=params,
         )
 
-    def resource_context(self) -> TrainingRuntimeContext:
-        return TrainingRuntimeContext((), None, None)
-
     def terminal_outcome(self) -> TrainingTerminalOutcome:
         trainer = self.study.trainer
         if trainer is None:
@@ -343,39 +341,8 @@ class _TrainingRuntime:
         return self.study.trainer is not None
 
     def capture_read_boundary(self) -> TrainingReadBoundary:
-        trainer = self.study.trainer
-        if trainer is None:
-            return TrainingReadBoundary.no_trainer()
-        identity_getter = getattr(trainer, "get_state_snapshot_identity", None)
-        token_getter = getattr(trainer, "get_state_snapshot_token", None)
-        if not callable(identity_getter) or not callable(token_getter):
-            return TrainingReadBoundary(
-                trainer_identity=(
-                    f"untracked:{type(trainer).__module__}.{type(trainer).__qualname__}"
-                ),
-                token=TrainingStateToken(0, False),
-            )
-        try:
-            identity = identity_getter()
-            token = token_getter()
-        except Exception:
-            identity = None
-            token = None
-        if (
-            not isinstance(identity, str)
-            or not identity.strip()
-            or not isinstance(token, TrainingStateToken)
-        ):
-            return TrainingReadBoundary(
-                trainer_identity=(
-                    f"untracked:{type(trainer).__module__}.{type(trainer).__qualname__}"
-                ),
-                token=TrainingStateToken(0, False),
-            )
-        return TrainingReadBoundary(
-            trainer_identity=identity,
-            token=token,
-        )
+        self.manager.trainer = self.study.trainer
+        return self.manager.capture_training_read_boundary()
 
     def saliency_status(self) -> PostTrainingSaliencyStatus:
         return self._saliency_status
@@ -583,24 +550,23 @@ def test_state_snapshot_preserves_model_identity_and_detaches_configuration(
     assert service.build().training.model_params == {"dropout": 0.5}
 
 
-def test_state_snapshot_projects_partial_bids_geometry_without_hiding_channels() -> (
-    None
-):
+def test_partial_bids_geometry_and_layout_use_the_same_read() -> None:
+    montage = SimpleNamespace(
+        source="bids",
+        channel_names=("C3",),
+        positions_m=((0.0, 0.0, 0.08),),
+    )
+    layouts = iter((montage, None))
     service = _snapshot_service(
-        montage_snapshot_provider=lambda: SimpleNamespace(
-            state="ready",
-            reason=None,
-        ),
-        effective_montage_provider=lambda: SimpleNamespace(
-            source="bids",
-            channel_names=("C3",),
-            positions_m=((0.0, 0.0, 0.08),),
-        ),
+        montage_snapshot_provider=lambda: SimpleNamespace(state="ready"),
+        effective_montage_provider=lambda: next(layouts),
     )
 
     state = service.build()
 
     assert state.epoch.channel_names == ["C3", "C4"]
+    assert state.electrode_layout.source == "bids"
+    assert state.electrode_layout.positioned_channel_count == 1
     assert state.visualization.channel_count == 2
     assert state.visualization.channel_positions_available is False
     assert state.visualization.three_dimensional_positions_available is False
@@ -609,48 +575,63 @@ def test_state_snapshot_projects_partial_bids_geometry_without_hiding_channels()
     assert state.visualization.montage_positions == [[0.0, 0.0, 0.08]]
 
 
-def test_state_snapshot_exposes_current_layout_name_and_bids_restore_capability() -> (
-    None
-):
+@pytest.mark.parametrize(
+    ("source", "projected", "expected", "spatial"),
+    [
+        ("bids", True, "bids", False),
+        ("bids", False, "manual", True),
+        ("manual", True, "manual", True),
+    ],
+)
+def test_epoch_geometry_preserves_source_and_bids_restrictions(
+    source, projected, expected, spatial
+) -> None:
+    positions = (
+        (0.0, 0.0, 0.08),
+        (0.04, 0.0, 0.08),
+        (0.0, 0.04, 0.08),
+        (0.04, 0.04, 0.08),
+    )
+    epoch = _EpochWithManualGeometry(positions)
     service = _snapshot_service(
-        montage_snapshot_provider=lambda: SimpleNamespace(state="ready", reason=None),
         effective_montage_provider=lambda: SimpleNamespace(
-            source="manual",
-            name="standard_1020",
+            source=source,
+            channel_names=epoch.get_channel_names()[::-1],
+            positions_m=positions[::-1] if projected else positions,
+            supports_topographic=False,
+        )
+    )
+    service.study.epoch_data = epoch
+    view = service.build().visualization
+    assert view.montage_source == expected
+    assert view.channel_positions_available is spatial
+    assert view.montage_positions == [list(row) for row in positions]
+
+
+@pytest.mark.parametrize(
+    ("source", "name", "can_restore"),
+    [("manual", "standard_1020", True), ("bids", None, False)],
+)
+def test_layout_preserves_optional_name_and_restore_capability(
+    source, name, can_restore
+) -> None:
+    service = _snapshot_service(
+        montage_snapshot_provider=lambda: SimpleNamespace(state="ready"),
+        effective_montage_provider=lambda: SimpleNamespace(
+            source=source,
+            name=name,
             channel_names=("C3", "C4"),
             electrode_names=("C3", "C4"),
             positions_m=((0.0, 0.0, 0.08), (0.04, 0.0, 0.08)),
             coordinate_frame="head",
-            coordinate_dimension=3,
-            supports_topographic=True,
-            supports_three_dimensional=True,
         ),
-        bids_restore_available_provider=lambda: True,
+        bids_restore_available_provider=(lambda: True) if can_restore else None,
     )
 
     layout = service.build().electrode_layout
-
-    assert layout.name == "standard_1020"
-    assert layout.bids_restore_available is True
-
-
-def test_state_snapshot_preserves_missing_automatic_bids_layout_name_as_none() -> None:
-    service = _snapshot_service(
-        montage_snapshot_provider=lambda: SimpleNamespace(state="ready", reason=None),
-        effective_montage_provider=lambda: SimpleNamespace(
-            source="bids",
-            name=None,
-            channel_names=("C3", "C4"),
-            electrode_names=("C3", "C4"),
-            positions_m=((0.0, 0.0, 0.08), (0.04, 0.0, 0.08)),
-            coordinate_frame="head",
-            coordinate_dimension=3,
-            supports_topographic=True,
-            supports_three_dimensional=True,
-        ),
-    )
-
-    assert service.build().electrode_layout.name is None
+    assert layout.name == name
+    assert layout.source == source
+    assert layout.bids_restore_available is can_restore
 
 
 def test_partial_four_channel_layout_is_limited_and_not_spatially_ready() -> None:
@@ -1116,61 +1097,35 @@ def test_prior_finished_result_remains_available_after_later_training_failure() 
     assert state.training.terminal_outcome.state is TrainingOutcomeState.FAILED
 
 
-def test_state_snapshot_retries_when_training_changes_during_build(
-    monkeypatch,
-) -> None:
-    service = _snapshot_service()
-    baseline = service.build()
-    mixed = replace(baseline, pipeline_stage="training")
-    stable = replace(baseline, pipeline_stage="trained")
-    build_once = MagicMock(side_effect=[mixed, stable])
-    tokens = iter(
-        [
-            TrainingStateToken(1, True),
-            TrainingStateToken(2, True),
-            TrainingStateToken(2, True),
-            TrainingStateToken(2, True),
-        ]
-    )
+def test_state_snapshot_retries_when_training_changes_during_build() -> None:
+    tokens = iter((1, 2, 2, 2))
 
-    class _TokenTrainer:
-        def get_state_snapshot_identity(self) -> str:
-            return "trainer-state-test"
-
+    class _TokenTrainer(_StableTrainer):
         def get_state_snapshot_token(self) -> TrainingStateToken:
-            return next(tokens)
+            return TrainingStateToken(next(tokens), True)
 
+    service = _snapshot_service()
     service.study.trainer = _TokenTrainer()
-    monkeypatch.setattr(service, "_build_once", build_once, raising=False)
-
     state = service.build()
 
-    assert state == stable
-    assert build_once.call_count == 2
-
-
-def test_state_snapshot_fails_closed_when_training_never_stabilizes(
-    monkeypatch,
-) -> None:
-    service = _snapshot_service()
-    baseline = service.build()
-    monkeypatch.setattr(
-        service,
-        "_build_once",
-        MagicMock(return_value=baseline),
-        raising=False,
+    assert state.state_reliable
+    assert state.training.read_generation == 2
+    assert (
+        state.training.terminal_outcome == service.training_state.get_terminal_outcome()
     )
-    tokens = iter(TrainingStateToken(index, True) for index in range(6))
+    assert next(tokens, None) is None
 
-    class _ChangingTokenTrainer:
-        def get_state_snapshot_identity(self) -> str:
-            return "state-service-changing-trainer"
+
+def test_state_snapshot_fails_closed_when_training_never_stabilizes() -> None:
+    class _ChangingTokenTrainer(_StableTrainer):
+        generation = 0
 
         def get_state_snapshot_token(self) -> TrainingStateToken:
-            return next(tokens)
+            self.generation += 1
+            return TrainingStateToken(self.generation, True)
 
+    service = _snapshot_service()
     service.study.trainer = _ChangingTokenTrainer()
-
     state = service.build()
 
     assert state.state_reliable is False
@@ -1219,7 +1174,7 @@ def test_state_snapshot_without_trainer_publishes_unknown_terminal_outcome() -> 
 def test_state_snapshot_fails_closed_for_malformed_explicit_trainer_token(
     malformed_token,
 ) -> None:
-    class _MalformedTokenTrainer:
+    class _MalformedTokenTrainer(_StableTrainer):
         def get_state_snapshot_token(self):
             return malformed_token
 
@@ -1244,10 +1199,7 @@ def test_state_snapshot_fails_closed_for_untracked_active_trainer() -> None:
     assert "training state changed during snapshot" in state.read_errors
 
 
-@pytest.mark.parametrize("add_many", [False, True])
-def test_state_snapshot_retries_record_transition_for_added_plan(
-    add_many: bool,
-) -> None:
+def test_state_snapshot_retries_record_transition_for_added_plan(monkeypatch) -> None:
     """A record finishing mid-read must not publish a mixed evaluation state."""
     record = object.__new__(TrainRecord)
     record.epoch = 1
@@ -1269,29 +1221,26 @@ def test_state_snapshot_retries_record_transition_for_added_plan(
     )
 
     trainer = Trainer([])
-    if add_many:
-        trainer.add_training_plan_holders([holder])
-    else:
-        trainer.add_training_plan_holders([holder])
+    trainer.add_training_plan_holders([holder])
     service = _snapshot_service()
     service.study.trainer = trainer
     cast(_TrainingRuntime, service.training_runtime).plans = [holder]
 
     first_finished_read = threading.Event()
     allow_first_read_to_continue = threading.Event()
-    original_run_finished = service._run_finished
+    original_run_finished = record.is_finished
     call_count = 0
 
-    def pause_after_first_finished_read(run: Any) -> bool:
+    def pause_after_first_finished_read() -> bool:
         nonlocal call_count
-        result = original_run_finished(run)
+        result = original_run_finished()
         call_count += 1
         if call_count == 1:
             first_finished_read.set()
             assert allow_first_read_to_continue.wait(timeout=2.0)
         return result
 
-    service._run_finished = pause_after_first_finished_read
+    monkeypatch.setattr(record, "is_finished", pause_after_first_finished_read)
     built: list[ApplicationStateSnapshot] = []
     build_thread = threading.Thread(target=lambda: built.append(service.build()))
     build_thread.start()

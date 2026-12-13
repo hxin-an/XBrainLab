@@ -86,54 +86,50 @@ class ApplicationViewEventPublisher:
             with self._state_lock:
                 self._delivery_owner = caller
             try:
-                while True:
-                    with self._state_lock:
-                        # Enqueue owns a private copy. Only the callback needs
-                        # another copy so it cannot alter a retry.
-                        target = self._pending
-                        if target is None:
-                            return True
-                        if target.revision <= self._delivered_revision:
-                            self._pending = None
-                            return True
-                        if self._awaiting_ack_revision == target.revision:
-                            return False
-                        self._awaiting_ack_revision = target.revision
-
-                    delivery = self._deliver(deepcopy(target))
-                    if delivery is ObserverDeliveryStatus.DEFERRED:
-                        with self._state_lock:
-                            pending = self._pending
-                            if (
-                                pending is not None
-                                and pending.revision > target.revision
-                            ):
-                                continue
-                            return self._delivered_revision >= target.revision
-                    if (
-                        delivery is ObserverDeliveryStatus.NO_SUBSCRIBERS
-                        and self._allows_delivery_without_render()
-                    ):
-                        self.acknowledge(target.revision)
-                        continue
-                    if not (
-                        delivery is True or delivery is ObserverDeliveryStatus.DELIVERED
-                    ):
-                        with self._state_lock:
-                            if self._awaiting_ack_revision == target.revision:
-                                self._awaiting_ack_revision = None
-                        return False
-
-                    with self._state_lock:
-                        if self._acknowledgement_owner is not None:
-                            if self._delivered_revision >= target.revision:
-                                continue
-                            return False
-                    self.acknowledge(target.revision)
+                return self._drain_pending()
+            except BaseException:
+                # A raised callback left no deferred renderer to acknowledge it.
+                with self._state_lock:
+                    self._awaiting_ack_revision = None
+                raise
             finally:
                 with self._state_lock:
-                    if self._delivery_owner == caller:
-                        self._delivery_owner = None
+                    self._delivery_owner = None
+
+    def _drain_pending(self) -> bool:
+        """Run callbacks without the state lock so renderers may reenter."""
+        while True:
+            with self._state_lock:
+                target = self._pending
+                if target is None:
+                    return True
+                if self._awaiting_ack_revision == target.revision:
+                    return False
+                self._awaiting_ack_revision = target.revision
+
+            delivery = self._deliver(deepcopy(target))
+            with self._state_lock:
+                if delivery is ObserverDeliveryStatus.DEFERRED:
+                    if self._pending and self._pending.revision > target.revision:
+                        continue
+                    return self._delivered_revision >= target.revision
+
+                if delivery is ObserverDeliveryStatus.NO_SUBSCRIBERS:
+                    delivery = (
+                        self._unobserved_delivery_policy
+                        is UnobservedDeliveryPolicy.ACKNOWLEDGE_WITHOUT_RENDER
+                    )
+                if (
+                    delivery is not True
+                    and delivery is not ObserverDeliveryStatus.DELIVERED
+                ):
+                    self._awaiting_ack_revision = None
+                    return False
+                if self._acknowledgement_owner is not None:
+                    if self._delivered_revision < target.revision:
+                        return False
+                else:
+                    self._acknowledge_locked(target.revision)
 
     def require_acknowledging_subscriber(self, owner: object) -> None:
         """Claim sole acknowledgement ownership for the visible renderer."""
@@ -150,13 +146,6 @@ class ApplicationViewEventPublisher:
                 UnobservedDeliveryPolicy.REQUIRE_ACKNOWLEDGEMENT
             )
 
-    def _allows_delivery_without_render(self) -> bool:
-        with self._state_lock:
-            return (
-                self._unobserved_delivery_policy
-                is UnobservedDeliveryPolicy.ACKNOWLEDGE_WITHOUT_RENDER
-            )
-
     def acknowledge(self, revision: int, *, owner: object | None = None) -> bool:
         """Commit one UI-delivered revision after the consumer rendered it."""
         if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
@@ -169,16 +158,19 @@ class ApplicationViewEventPublisher:
                 and owner is not self._acknowledgement_owner
             ):
                 return False
-            self._delivered_revision = max(self._delivered_revision, revision)
-            pending = self._pending
-            if pending is not None and pending.revision <= self._delivered_revision:
-                self._pending = None
-            if (
-                self._awaiting_ack_revision is not None
-                and self._awaiting_ack_revision <= self._delivered_revision
-            ):
-                self._awaiting_ack_revision = None
+            self._acknowledge_locked(revision)
         return True
+
+    def _acknowledge_locked(self, revision: int) -> None:
+        self._delivered_revision = max(self._delivered_revision, revision)
+        pending = self._pending
+        if pending is not None and pending.revision <= self._delivered_revision:
+            self._pending = None
+        if (
+            self._awaiting_ack_revision is not None
+            and self._awaiting_ack_revision <= self._delivered_revision
+        ):
+            self._awaiting_ack_revision = None
 
     def has_delivered_revision(self, revision: int) -> bool:
         """Return whether a visible consumer acknowledged this revision."""

@@ -240,9 +240,7 @@ class ApplicationViewStore:
         self._lock = Lock()
         safe_state = deepcopy(initial_state)
         diagnostic_error = (
-            None
-            if safe_state.state_reliable
-            else self._unreliable_state_message(safe_state)
+            None if safe_state.state_reliable else _unreliable_state_message(safe_state)
         )
         if not safe_state.state_reliable:
             safe_state = self._fail_closed_state(safe_state)
@@ -314,14 +312,11 @@ class ApplicationViewStore:
                 and current.state == fail_closed_state
             ):
                 return deepcopy(current)
-            self._publication = ApplicationViewPublication(
-                generation=current.generation,
+            self._publication = replace(
+                current,
                 state=fail_closed_state,
                 capabilities=build_capability_policy(fail_closed_state),
                 revision=current.revision + 1,
-                training_boundary=deepcopy(current.training_boundary),
-                training_history=deepcopy(current.training_history),
-                data_summary_rows=deepcopy(current.data_summary_rows),
                 verified=False,
                 stale=True,
                 refresh_error=message,
@@ -353,14 +348,10 @@ class ApplicationViewStore:
                 raise RuntimeError(
                     "A different verified application publication is already current"
                 )
-            self._publication = ApplicationViewPublication(
-                generation=expected.generation,
-                state=expected.state,
+            self._publication = replace(
+                expected,
                 capabilities=build_capability_policy(expected.state),
                 revision=current.revision + 1,
-                training_boundary=expected.training_boundary,
-                training_history=expected.training_history,
-                data_summary_rows=expected.data_summary_rows,
                 verified=True,
                 stale=False,
                 refresh_error=None,
@@ -388,10 +379,10 @@ class ApplicationViewStore:
             read_errors=[PUBLIC_VIEW_UNAVAILABLE_MESSAGE],
         )
 
-    @staticmethod
-    def _unreliable_state_message(state: ApplicationStateSnapshot) -> str:
-        detail = "; ".join(dict.fromkeys(state.read_errors))
-        return detail or "application state snapshot is unreliable"
+
+def _unreliable_state_message(state: ApplicationStateSnapshot) -> str:
+    detail = "; ".join(dict.fromkeys(state.read_errors))
+    return detail or "application state snapshot is unreliable"
 
 
 class ApplicationViewCoordinator:
@@ -440,39 +431,26 @@ class ApplicationViewCoordinator:
     ) -> ApplicationStateSnapshot:
         """Build fresh state for verification and optionally publish it."""
         try:
-            state, after_boundary, training_history, data_summary_rows = (
-                self._build_with_stable_training_boundary()
-            )
-            if state.state_reliable:
-                return (
-                    self._store.publish(
-                        state,
-                        after_boundary,
-                        training_history=training_history,
-                        data_summary_rows=data_summary_rows,
-                    ).state
-                    if publish
-                    else deepcopy(state)
-                )
+            state, boundary, history, rows = self._build_with_stable_training_boundary()
+            if not state.state_reliable:
+                self._store.mark_stale(_unreliable_state_message(state))
+            elif publish:
+                return self._store.publish(
+                    state, boundary, training_history=history, data_summary_rows=rows
+                ).state
+            return deepcopy(state)
         except Exception as exc:
             self._store.mark_stale(exc)
             raise
-        self._store.mark_stale(self._unreliable_state_error(state))
-        return deepcopy(state)
 
     def refresh_opportunistic(self) -> ApplicationViewPublication:
         """Try to rebuild a usable publication without leaking read failures."""
         try:
-            state, after_boundary, training_history, data_summary_rows = (
-                self._build_with_stable_training_boundary()
-            )
+            state, boundary, history, rows = self._build_with_stable_training_boundary()
             if not state.state_reliable:
-                return self._store.mark_stale(self._unreliable_state_error(state))
+                return self._store.mark_stale(_unreliable_state_message(state))
             return self._store.publish(
-                state,
-                after_boundary,
-                training_history=training_history,
-                data_summary_rows=data_summary_rows,
+                state, boundary, training_history=history, data_summary_rows=rows
             )
         except Exception as exc:
             return self._store.mark_stale(exc)
@@ -485,58 +463,28 @@ class ApplicationViewCoordinator:
         tuple[dict[str, Any], ...] | None,
         tuple[dict[str, Any], ...] | None,
     ]:
-        """Retry only transient training-boundary drift during snapshot capture."""
-        state: ApplicationStateSnapshot | None = None
-        training_history: tuple[dict[str, Any], ...] | None = None
-        data_summary_rows: tuple[dict[str, Any], ...] | None = None
-        for _attempt in range(_STABLE_CAPTURE_ATTEMPTS):
+        """Retry boundary drift only, never an authoritative read failure."""
+        for attempt in range(_STABLE_CAPTURE_ATTEMPTS):
             with self._training_snapshot_read():
                 before = self._capture_training_boundary()
                 state = self._build_state()
-                training_history = (
-                    self._capture_training_history()
-                    if state.state_reliable and before.stable
-                    else None
-                )
-                data_summary_rows = (
-                    self._capture_data_summary_rows()
-                    if state.state_reliable and before.stable
-                    else None
-                )
+                history = rows = None
+                if state.state_reliable and before.stable:
+                    history = self._capture_rows(self._build_training_history)
+                    rows = self._capture_rows(self._build_data_summary_rows)
                 after = self._capture_training_boundary()
-            verified = self._state_with_verified_training_boundary(
-                state,
-                before=before,
-                after=after,
-            )
-            if verified.state_reliable:
-                return verified, after, training_history, data_summary_rows
             if before == after and after.stable:
-                return verified, after, training_history, data_summary_rows
-        if state is None:  # pragma: no cover - positive retry constant invariant
-            raise RuntimeError("Application state capture did not run.")
-        return (
-            self._state_with_verified_training_boundary(
-                state,
-                before=before,
-                after=after,
-            ),
-            after,
-            training_history,
-            data_summary_rows,
-        )
+                return state, after, history, rows
+            if attempt + 1 == _STABLE_CAPTURE_ATTEMPTS:
+                return self._unstable_snapshot(state), after, history, rows
+        raise RuntimeError("Application state capture did not run.")
 
-    def _capture_training_history(self) -> tuple[dict[str, Any], ...] | None:
-        """Detach Training rows inside the surrounding stable read boundary."""
-        if self._build_training_history is None:
-            return None
-        return tuple(deepcopy(self._build_training_history()))
-
-    def _capture_data_summary_rows(self) -> tuple[dict[str, Any], ...] | None:
-        """Detach aggregate summary rows inside the publication boundary."""
-        if self._build_data_summary_rows is None:
-            return None
-        return tuple(deepcopy(self._build_data_summary_rows()))
+    @staticmethod
+    def _capture_rows(
+        build: Callable[[], list[dict[str, Any]]] | None,
+    ) -> tuple[dict[str, Any], ...] | None:
+        """Detach mutable rows before the surrounding read boundary closes."""
+        return tuple(deepcopy(build())) if build is not None else None
 
     def mark_stale(self, reason: str) -> ApplicationViewPublication:
         """Mark the committed generation stale while a command owns mutation."""
@@ -552,19 +500,16 @@ class ApplicationViewCoordinator:
         before_boundary = self._capture_training_boundary()
         try:
             state = self._build_state()
-            training_history = self._capture_training_history()
-            data_summary_rows = self._capture_data_summary_rows()
+            training_history = self._capture_rows(self._build_training_history)
+            data_summary_rows = self._capture_rows(self._build_data_summary_rows)
             after_boundary = self._capture_training_boundary()
         except Exception as exc:
             self._store.mark_stale(exc)
             raise
-        state = self._state_with_verified_training_boundary(
-            state,
-            before=before_boundary,
-            after=after_boundary,
-        )
+        if before_boundary != after_boundary or not after_boundary.stable:
+            state = self._unstable_snapshot(state)
         if not state.state_reliable:
-            self._store.mark_stale(self._unreliable_state_error(state))
+            self._store.mark_stale(_unreliable_state_message(state))
             return deepcopy(state), False
         if (
             state != expected.state
@@ -577,19 +522,7 @@ class ApplicationViewCoordinator:
         return restored.state, True
 
     @staticmethod
-    def _unreliable_state_error(state: ApplicationStateSnapshot) -> RuntimeError:
-        detail = "; ".join(dict.fromkeys(state.read_errors))
-        return RuntimeError(detail or "application state snapshot is unreliable")
-
-    @staticmethod
-    def _state_with_verified_training_boundary(
-        state: ApplicationStateSnapshot,
-        *,
-        before: TrainingReadBoundary,
-        after: TrainingReadBoundary,
-    ) -> ApplicationStateSnapshot:
-        if before == after and after.stable:
-            return state
+    def _unstable_snapshot(state: ApplicationStateSnapshot) -> ApplicationStateSnapshot:
         detail = "training read boundary changed while application state was captured"
         return replace(
             state,

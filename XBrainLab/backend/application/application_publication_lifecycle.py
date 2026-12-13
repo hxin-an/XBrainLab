@@ -23,7 +23,9 @@ from .publication_event_ports import (
 from .state import ApplicationStateSnapshot
 from .state_service import StateSnapshotService
 from .training_publication_lifecycle import (
-    SaliencyTerminalDeliveryDisposition,
+    SaliencyTerminalDeliveryDisposition as Disposition,
+)
+from .training_publication_lifecycle import (
     SaliencyTerminalDeliveryPlan,
     TrainingPublicationLifecycleCoordinator,
 )
@@ -194,36 +196,27 @@ class ApplicationPublicationLifecycle:
         **_kwargs: Any,
     ) -> bool:
         """Commit terminal training truth from the backend monitor thread."""
-        lifecycle_event: TrainingLifecycleEvent | None = None
-        publication: ApplicationViewPublication | None = None
         try:
             with self._command_lock:
                 state = self._refresh_training_publication()
-                lifecycle_event = self.terminal_training_publication_event(state)
-                if lifecycle_event is not None and state.state_reliable:
-                    publication = self._committed_view_publication()
+                publication = self._committed_view_publication()
+                event = self._terminal_event(publication, state)
         except Exception:
             logger.exception("Could not publish terminal training state")
             return False
-        if lifecycle_event is None:
+        if event is None:
             return not state.training.terminal_outcome.is_terminal
-        view_delivered = publication is None or self._publish_view_changed(publication)
-        terminal_delivered = self.deliver_training_terminal_publication(lifecycle_event)
+        view_delivered = self._publish_view_changed(publication)
+        # Retain the terminal event even when the renderer has not acknowledged.
+        terminal_delivered = self.coordinator.publish_training_terminal(event)
         return view_delivered and terminal_delivered
 
-    def deliver_training_terminal_publication(
-        self,
-        lifecycle_event: TrainingLifecycleEvent,
-    ) -> bool:
-        """Delegate terminal acknowledgement ownership to the coordinator."""
-        return self.coordinator.publish_training_terminal(lifecycle_event)
-
-    def terminal_training_publication_event(
-        self,
+    @staticmethod
+    def _terminal_event(
+        publication: ApplicationViewPublication,
         state: ApplicationStateSnapshot,
     ) -> TrainingLifecycleEvent | None:
-        """Describe the exact committed terminal generation for UI delivery."""
-        publication = self._committed_view_publication()
+        """Use the exact publication that will be sent to the renderer."""
         boundary = publication.training_boundary
         outcome = state.training.terminal_outcome
         run = outcome.run
@@ -284,13 +277,6 @@ class ApplicationPublicationLifecycle:
         """Return the terminal identity awaiting delivery."""
         return self.coordinator.pending_saliency_terminal()
 
-    def clear_pending_saliency_terminal(
-        self,
-        status: PostTrainingSaliencyStatus,
-    ) -> None:
-        """Discard one exact delivery obligation."""
-        self.coordinator.discard_saliency_terminal(status)
-
     def reconcile_pending_saliency_terminal(
         self,
         *,
@@ -303,50 +289,23 @@ class ApplicationPublicationLifecycle:
         status = self.pending_saliency_terminal()
         if status is None:
             return True
-        notification: SaliencyTerminalNotification | None = None
-        discard_pending = False
-        command_acquired = self._command_lock.acquire(blocking=blocking)
-        if not command_acquired:
+        if not self._command_lock.acquire(blocking=blocking):
             return False
         admission_acquired = False
         try:
             admission_acquired = self._command_admission_lock.acquire(blocking=blocking)
             if not admission_acquired:
                 return False
-            if self._is_closed():
-                discard_pending = True
-            elif self._is_shutdown_fenced() and not allow_shutdown_fenced:
-                return False
-            else:
-                current = self._training_runtime.saliency_status()
-                if current != status:
-                    discard_pending = True
-                else:
-                    publication = self._committed_view_publication()
-                    published_status = (
-                        publication.state.visualization.post_training_saliency
-                    )
-                    analysis_event = None
-                    if published_status == status:
-                        analysis_event = self.terminal_training_publication_event(
-                            publication.state
-                        )
-                    if analysis_event is None:
-                        state = self._refresh_training_publication()
-                        if state.visualization.post_training_saliency != status:
-                            discard_pending = True
-                        else:
-                            analysis_event = self.terminal_training_publication_event(
-                                state
-                            )
-                    if analysis_event is not None:
-                        notification = SaliencyTerminalNotification(
-                            status=status,
-                            analysis_event=analysis_event,
-                            visualization_batch_generation=(
-                                self.visualization_batch_generation()
-                            ),
-                        )
+            plan = self._prepare_saliency_terminal(status, allow_shutdown_fenced)
+            notification = (
+                SaliencyTerminalNotification(
+                    status=status,
+                    analysis_event=plan.analysis_event,
+                    visualization_batch_generation=self.visualization_batch_generation(),
+                )
+                if plan.analysis_event is not None
+                else None
+            )
         except Exception:
             logger.exception("Could not publish terminal saliency state")
             return False
@@ -355,12 +314,37 @@ class ApplicationPublicationLifecycle:
                 self._command_admission_lock.release()
             self._command_lock.release()
 
-        if discard_pending:
-            self.clear_pending_saliency_terminal(status)
+        if plan.disposition is Disposition.DISCARD:
+            self.coordinator.discard_saliency_terminal(status)
             return True
         if notification is None:
             return False
         return self.coordinator.stage_saliency_notification(notification)
+
+    def _prepare_saliency_terminal(
+        self, status: PostTrainingSaliencyStatus, allow_shutdown_fenced: bool
+    ) -> SaliencyTerminalDeliveryPlan:
+        """Check the pending identity under both locks before staging delivery."""
+        if self._is_closed():
+            return SaliencyTerminalDeliveryPlan(Disposition.DISCARD)
+        if self._is_shutdown_fenced() and not allow_shutdown_fenced:
+            return SaliencyTerminalDeliveryPlan(Disposition.RETRY)
+        if self._training_runtime.saliency_status() != status:
+            return SaliencyTerminalDeliveryPlan(Disposition.DISCARD)
+
+        publication = self._committed_view_publication()
+        state = publication.state
+        event = None
+        if state.visualization.post_training_saliency == status:
+            event = self._terminal_event(publication, state)
+        if event is None:
+            state = self._refresh_training_publication()
+            if state.visualization.post_training_saliency != status:
+                return SaliencyTerminalDeliveryPlan(Disposition.DISCARD)
+            event = self._terminal_event(self._committed_view_publication(), state)
+        if event is None:
+            return SaliencyTerminalDeliveryPlan(Disposition.RETRY)
+        return SaliencyTerminalDeliveryPlan(Disposition.DELIVER, event)
 
     def plan_saliency_terminal_delivery(
         self,
@@ -368,9 +352,7 @@ class ApplicationPublicationLifecycle:
     ) -> SaliencyTerminalDeliveryPlan:
         """Resolve current backend truth without owning delivery progress."""
         if self._is_closed():
-            return SaliencyTerminalDeliveryPlan(
-                disposition=SaliencyTerminalDeliveryDisposition.DISCARD,
-            )
+            return SaliencyTerminalDeliveryPlan(Disposition.DISCARD)
         current = self._training_runtime.saliency_status()
         publication = self._committed_view_publication()
         retired_cancellation = (
@@ -379,25 +361,21 @@ class ApplicationPublicationLifecycle:
             and current.generation > notification.status.generation
         )
         if current != notification.status and not retired_cancellation:
-            return SaliencyTerminalDeliveryPlan(
-                disposition=SaliencyTerminalDeliveryDisposition.DISCARD,
-            )
+            return SaliencyTerminalDeliveryPlan(Disposition.DISCARD)
         if not retired_cancellation and (
             not publication.usable
             or publication.state.visualization.post_training_saliency
             != notification.status
         ):
-            return SaliencyTerminalDeliveryPlan(
-                disposition=SaliencyTerminalDeliveryDisposition.RETRY,
-            )
+            return SaliencyTerminalDeliveryPlan(Disposition.RETRY)
 
         analysis_event = notification.analysis_event
         if not retired_cancellation:
-            latest_event = self.terminal_training_publication_event(publication.state)
+            latest_event = self._terminal_event(publication, publication.state)
             if latest_event is not None:
                 analysis_event = latest_event
         return SaliencyTerminalDeliveryPlan(
-            disposition=SaliencyTerminalDeliveryDisposition.DELIVER,
+            disposition=Disposition.DELIVER,
             analysis_event=analysis_event,
         )
 

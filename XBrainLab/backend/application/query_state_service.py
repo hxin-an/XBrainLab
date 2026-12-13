@@ -36,33 +36,31 @@ class QueryStateCommandService:
         state = publication.state
         # The public serializer spends a shared node budget in insertion order.
         # Keep the state and capabilities ahead of publication metadata.
-        if command.query == "state":
-            diagnostics: dict[str, Any] = {
+        if command.query not in {"state", "data_summary"}:
+            raise ValueError(f"Unknown published query: {command.query}")
+        is_state = command.query == "state"
+        diagnostics: dict[str, Any] = (
+            {
                 "state": state.to_dict(),
                 "capabilities": publication.effective_capabilities.to_dict(),
-                "publication_generation": publication.generation,
-                "publication_revision": publication.revision,
-                "state_reliable": state.state_reliable,
-                "view_verified": publication.verified,
-                "view_stale": publication.stale,
             }
-            if publication.refresh_error is not None:
-                diagnostics["view_refresh_error"] = publication.refresh_error
-            unavailable = "Application state could not be verified. Retry shortly."
-        elif command.query == "data_summary":
-            diagnostics = {
-                "query": command.query,
-                "publication_generation": publication.generation,
-                "publication_revision": publication.revision,
-                "view_verified": publication.verified,
-                "view_stale": publication.stale,
-            }
-            unavailable = "Dataset summary is temporarily unavailable. Retry shortly."
-        else:
-            raise ValueError(f"Unknown published query: {command.query}")
+            if is_state
+            else {"query": command.query}
+        )
+        diagnostics.update(
+            publication_generation=publication.generation,
+            publication_revision=publication.revision,
+        )
+        if is_state:
+            diagnostics["state_reliable"] = state.state_reliable
+        diagnostics.update(
+            view_verified=publication.verified, view_stale=publication.stale
+        )
+        if is_state and publication.refresh_error is not None:
+            diagnostics["view_refresh_error"] = publication.refresh_error
 
-        if not publication.usable:
-            message = publication.unavailable_reason or unavailable
+        message = publication.public_unavailable_reason
+        if message is not None:
             return CommandResult.failure_result(
                 command_name=command.name.value,
                 message=message,
@@ -74,7 +72,7 @@ class QueryStateCommandService:
                 diagnostics=diagnostics,
             )
 
-        if command.query == "data_summary":
+        if not is_state:
             message = "Dataset summary ready."
             diagnostics = self.state_builder.data_summary_from_published_state(state)
         else:
