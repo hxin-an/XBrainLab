@@ -569,7 +569,7 @@ class TestDataSplittingPreviewDialogSplitters:
     def test_close_waits_for_preview_worker_ownership_release(self, dlg):
         from PyQt6.QtGui import QCloseEvent
 
-        dlg.timer = MagicMock()
+        dlg.timer.start()
         dlg.preview_canceller = MagicMock(return_value=True)
         dlg.preview_worker = MagicMock()
         dlg.preview_worker.is_alive.return_value = True
@@ -583,6 +583,7 @@ class TestDataSplittingPreviewDialogSplitters:
             dlg.closeEvent(QCloseEvent())
 
         assert event.isAccepted() is False
+        assert not dlg.timer.isActive()
         assert dlg.preview_worker is not None
         dlg.preview_canceller.assert_called()
         retry.assert_called_once()

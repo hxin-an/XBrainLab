@@ -13,12 +13,18 @@ import pytest
 from PyQt6 import QtWidgets
 from PyQt6.QtWidgets import QMainWindow
 
-from XBrainLab.backend.application import ErrorType, ReloadInterpretationRecipeCommand
+from XBrainLab.backend.application import (
+    ErrorType,
+    PreprocessCommand,
+    PreprocessOperation,
+    ReloadInterpretationRecipeCommand,
+)
 from XBrainLab.backend.application.view_publication import (
     InterpretationReviewIdentity,
 )
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.components import user_error_presentation
+from XBrainLab.ui.components.modal_presentation import AlertSeverity
 from XBrainLab.ui.components.user_error_presentation import (
     UnexpectedErrorContext,
     present_unexpected_error,
@@ -55,16 +61,6 @@ _PREPROCESS_MESSAGE = (
 )
 
 
-def _record_shared_alert(target: MagicMock):
-    """Preserve concise legacy assertions while checking shared alert metadata."""
-
-    def present(parent, *, severity, title, message):
-        target(parent, title, message)
-        target.severity = severity
-
-    return present
-
-
 _RESET_PREPROCESS_MESSAGE = (
     "XBrainLab could not reset preprocessing because of an unexpected problem. "
     "Review the current workflow state and try again."
@@ -87,6 +83,17 @@ _DATASET_APPLY_MESSAGE = (
 )
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _UI_ROOT = _REPO_ROOT / "XBrainLab" / "ui"
+
+
+@pytest.fixture
+def alert(monkeypatch):
+    show = MagicMock()
+    monkeypatch.setattr(user_error_presentation, "show_alert", show)
+    return show
+
+
+def _raise_unexpected(*_args, **_kwargs):
+    raise RuntimeError(_SENTINEL)
 
 
 def _training_widget(qtbot) -> TrainingSidebar:
@@ -141,42 +148,36 @@ def _capture_public_xbrainlab_logs(caplog):
 def test_training_start_unexpected_exception_is_private_and_actionable(
     qtbot,
     monkeypatch,
+    alert,
     caplog,
 ) -> None:
     sidebar = _training_widget(qtbot)
-    critical = MagicMock()
-    monkeypatch.setattr(
-        user_error_presentation, "show_alert", _record_shared_alert(critical)
-    )
     monkeypatch.setattr(
         training_sidebar,
         "get_command_capability",
-        MagicMock(side_effect=RuntimeError(_SENTINEL)),
+        _raise_unexpected,
     )
 
     with _capture_public_xbrainlab_logs(caplog):
         outcome = sidebar.start_training_ui_action()
 
     assert outcome is None
-    critical.assert_called_once()
-    assert critical.call_args.args[1:] == (
-        "Training could not start",
-        _TRAINING_MESSAGE,
+    alert.assert_called_once_with(
+        sidebar,
+        severity=AlertSeverity.CRITICAL,
+        title="Training could not start",
+        message=_TRAINING_MESSAGE,
     )
-    assert _SENTINEL not in critical.call_args.args[2]
     _assert_logged_exception(caplog)
 
 
 def test_training_start_async_exception_is_private_and_logged(
     qtbot,
     monkeypatch,
+    alert,
     caplog,
 ) -> None:
     sidebar = _training_widget(qtbot)
-    critical = MagicMock()
-    monkeypatch.setattr(
-        user_error_presentation, "show_alert", _record_shared_alert(critical)
-    )
     monkeypatch.setattr(
         training_sidebar,
         "get_command_capability",
@@ -203,18 +204,19 @@ def test_training_start_async_exception_is_private_and_logged(
         outcome = sidebar.start_training_ui_action()
 
     assert outcome is None
-    critical.assert_called_once()
-    assert critical.call_args.args[1:] == (
-        "Training could not start",
-        _TRAINING_MESSAGE,
+    alert.assert_called_once_with(
+        sidebar,
+        severity=AlertSeverity.CRITICAL,
+        title="Training could not start",
+        message=_TRAINING_MESSAGE,
     )
-    assert _SENTINEL not in critical.call_args.args[2]
     _assert_logged_exception(caplog)
 
 
 def test_data_import_unexpected_exception_keeps_failed_outcome_without_leaking(
     qtbot,
     monkeypatch,
+    alert,
     caplog,
 ) -> None:
     from XBrainLab.backend.study import Study
@@ -237,20 +239,15 @@ def test_data_import_unexpected_exception_keeps_failed_outcome_without_leaking(
 
     panel = QMainWindow()
     panel.study = Study()
-    panel.table = MagicMock()
     qtbot.addWidget(panel)
     handler = DatasetActionHandler(panel)
     handler._data_interpretation._source_chooser_dialog_class = lambda: (
         _AcceptedChooser
     )
-    critical = MagicMock()
-    monkeypatch.setattr(
-        user_error_presentation, "show_alert", _record_shared_alert(critical)
-    )
     monkeypatch.setattr(
         handler._data_interpretation,
         "_run_data_interpretation_import",
-        MagicMock(side_effect=RuntimeError(_SENTINEL)),
+        _raise_unexpected,
     )
 
     with _capture_public_xbrainlab_logs(caplog):
@@ -258,17 +255,18 @@ def test_data_import_unexpected_exception_keeps_failed_outcome_without_leaking(
 
     assert outcome.status is InteractionStatus.FAILED
     assert outcome.message == _IMPORT_MESSAGE
-    critical.assert_called_once()
-    assert critical.call_args.args[1:] == (
-        "Data import could not continue",
-        _IMPORT_MESSAGE,
+    alert.assert_called_once_with(
+        panel,
+        severity=AlertSeverity.CRITICAL,
+        title="Data import could not continue",
+        message=_IMPORT_MESSAGE,
     )
-    assert _SENTINEL not in critical.call_args.args[2]
     _assert_logged_exception(caplog)
 
 
 def test_data_import_review_payload_failure_is_private_and_stays_failed(
     monkeypatch,
+    alert,
     caplog,
 ) -> None:
     class BrokenReview(dict):
@@ -276,10 +274,6 @@ def test_data_import_review_payload_failure_is_private_and_stays_failed(
             raise ValueError(_SENTINEL)
 
     handler = DatasetActionHandler(MagicMock())
-    critical = MagicMock()
-    monkeypatch.setattr(
-        user_error_presentation, "show_alert", _record_shared_alert(critical)
-    )
     monkeypatch.setattr(
         handler._data_interpretation,
         "_read_interpretation_review",
@@ -298,25 +292,22 @@ def test_data_import_review_payload_failure_is_private_and_stays_failed(
 
     assert outcome.status is InteractionStatus.FAILED
     assert outcome.message == _REVIEW_MESSAGE
-    critical.assert_called_once()
-    assert critical.call_args.args[1:] == (
-        "Import review unavailable",
-        _REVIEW_MESSAGE,
+    alert.assert_called_once_with(
+        handler.panel,
+        severity=AlertSeverity.CRITICAL,
+        title="Import review unavailable",
+        message=_REVIEW_MESSAGE,
     )
-    assert _SENTINEL not in critical.call_args.args[2]
     _assert_logged_exception(caplog)
 
 
 def test_recipe_reload_worker_failure_is_private_and_logged(
     monkeypatch,
+    alert,
     caplog,
 ) -> None:
     panel = MagicMock()
     handler = DatasetActionHandler(panel)
-    critical = MagicMock()
-    monkeypatch.setattr(
-        user_error_presentation, "show_alert", _record_shared_alert(critical)
-    )
     monkeypatch.setattr(
         "XBrainLab.ui.application_capabilities.get_command_review_context",
         lambda *_args: SimpleNamespace(
@@ -349,25 +340,22 @@ def test_recipe_reload_worker_failure_is_private_and_logged(
         outcome = handler.reload_interpretation_recipe()
 
     assert outcome is None
-    critical.assert_called_once()
-    assert critical.call_args.args[1:] == (
-        "Recipe reload failed",
-        _RECIPE_MESSAGE,
+    alert.assert_called_once_with(
+        panel,
+        severity=AlertSeverity.CRITICAL,
+        title="Recipe reload failed",
+        message=_RECIPE_MESSAGE,
     )
-    assert _SENTINEL not in critical.call_args.args[2]
     _assert_logged_exception(caplog)
 
 
 def test_preprocess_async_exception_is_private_and_logged(
     qtbot,
     monkeypatch,
+    alert,
     caplog,
 ) -> None:
     sidebar, _study = _product_preprocess_widget(qtbot)
-    critical = MagicMock()
-    monkeypatch.setattr(
-        user_error_presentation, "show_alert", _record_shared_alert(critical)
-    )
 
     def dispatch(_context, _command, *, on_error, **_kwargs) -> bool:
         on_error(
@@ -387,31 +375,29 @@ def test_preprocess_async_exception_is_private_and_logged(
 
     with _capture_public_xbrainlab_logs(caplog):
         outcome = sidebar._execute_preprocess_command(
-            MagicMock(),
+            PreprocessCommand(
+                PreprocessOperation.BANDPASS, low_freq=1.0, high_freq=40.0
+            ),
             blocked_title="Filtering Blocked",
         )
 
     assert outcome.status is InteractionStatus.ACCEPTED
-    critical.assert_called_once_with(
+    alert.assert_called_once_with(
         sidebar,
-        "Preprocessing could not be applied",
-        _PREPROCESS_MESSAGE,
+        severity=AlertSeverity.CRITICAL,
+        title="Preprocessing could not be applied",
+        message=_PREPROCESS_MESSAGE,
     )
-    assert _SENTINEL not in critical.call_args.args[2]
     _assert_logged_exception(caplog)
 
 
 def test_preprocess_unscheduled_product_command_returns_stable_blocked_outcome(
     qtbot,
     monkeypatch,
-    caplog,
+    alert,
 ) -> None:
     sidebar, _study = _product_preprocess_widget(qtbot)
-    critical = MagicMock()
     warning = MagicMock()
-    monkeypatch.setattr(
-        user_error_presentation, "show_alert", _record_shared_alert(critical)
-    )
     monkeypatch.setattr(
         preprocess_sidebar,
         "execute_application_command_async",
@@ -420,7 +406,7 @@ def test_preprocess_unscheduled_product_command_returns_stable_blocked_outcome(
     monkeypatch.setattr(preprocess_sidebar, "show_warning", warning)
 
     outcome = sidebar._execute_preprocess_command(
-        MagicMock(),
+        PreprocessCommand(PreprocessOperation.BANDPASS, low_freq=1.0, high_freq=40.0),
         blocked_title="Filtering Blocked",
     )
 
@@ -434,12 +420,13 @@ def test_preprocess_unscheduled_product_command_returns_stable_blocked_outcome(
         "Filtering Blocked",
         preprocess_sidebar.CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
     )
-    critical.assert_not_called()
+    alert.assert_not_called()
 
 
 def test_reset_preprocess_sync_exception_is_private(
     qtbot,
     monkeypatch,
+    alert,
     caplog,
 ) -> None:
     sidebar, study = _product_preprocess_widget(qtbot)
@@ -447,10 +434,6 @@ def test_reset_preprocess_sync_exception_is_private(
     raw.get_filename.return_value = "sub-01_task-mi_raw.fif"
     study.data_manager.loaded_data_list = [raw]
     study.data_manager.preprocessed_data_list = [raw]
-    critical = MagicMock()
-    monkeypatch.setattr(
-        user_error_presentation, "show_alert", _record_shared_alert(critical)
-    )
     monkeypatch.setattr(
         preprocess_sidebar,
         "ask_confirmation",
@@ -459,18 +442,18 @@ def test_reset_preprocess_sync_exception_is_private(
     monkeypatch.setattr(
         preprocess_sidebar,
         "execute_application_command",
-        MagicMock(side_effect=RuntimeError(_SENTINEL)),
+        _raise_unexpected,
     )
 
     with _capture_public_xbrainlab_logs(caplog):
         sidebar.reset_preprocess()
 
-    critical.assert_called_once_with(
+    alert.assert_called_once_with(
         sidebar,
-        "Preprocessing could not be reset",
-        _RESET_PREPROCESS_MESSAGE,
+        severity=AlertSeverity.CRITICAL,
+        title="Preprocessing could not be reset",
+        message=_RESET_PREPROCESS_MESSAGE,
     )
-    assert _SENTINEL not in critical.call_args.args[2]
     _assert_logged_exception(caplog)
 
 
@@ -581,6 +564,7 @@ def test_worker_logging_failure_does_not_hide_stable_message(monkeypatch) -> Non
 def test_training_settings_unexpected_exception_uses_stable_warning(
     qtbot,
     monkeypatch,
+    alert,
     caplog,
 ) -> None:
     from XBrainLab.ui.dialogs.training import (
@@ -594,62 +578,56 @@ def test_training_settings_unexpected_exception_uses_stable_warning(
     )
     dialog = training_setting_dialog.TrainingSettingDialog(None)
     qtbot.addWidget(dialog)
-    warning = MagicMock()
-    monkeypatch.setattr(
-        user_error_presentation, "show_alert", _record_shared_alert(warning)
-    )
     monkeypatch.setattr(
         training_setting_dialog,
         "TrainingOption",
-        MagicMock(side_effect=RuntimeError(_SENTINEL)),
+        _raise_unexpected,
     )
 
     with _capture_public_xbrainlab_logs(caplog):
         dialog.accept()
 
-    warning.assert_called_once_with(
+    alert.assert_called_once_with(
         dialog,
-        "Training settings could not be applied",
-        _TRAINING_SETTINGS_MESSAGE,
+        severity=AlertSeverity.WARNING,
+        title="Training settings could not be applied",
+        message=_TRAINING_SETTINGS_MESSAGE,
     )
-    assert _SENTINEL not in warning.call_args.args[2]
     _assert_logged_exception(caplog)
 
 
 def test_saliency_settings_unexpected_exception_uses_stable_warning(
     qtbot,
     monkeypatch,
+    alert,
     caplog,
 ) -> None:
     from XBrainLab.ui.dialogs.visualization import saliency_setting_dialog
 
     dialog = saliency_setting_dialog.SaliencySettingDialog(None)
     qtbot.addWidget(dialog)
-    warning = MagicMock()
-    monkeypatch.setattr(
-        user_error_presentation, "show_alert", _record_shared_alert(warning)
-    )
     monkeypatch.setattr(
         dialog,
         "_editor_value",
-        MagicMock(side_effect=RuntimeError(_SENTINEL)),
+        _raise_unexpected,
     )
 
     with _capture_public_xbrainlab_logs(caplog):
         dialog.accept()
 
-    warning.assert_called_once_with(
+    alert.assert_called_once_with(
         dialog,
-        "Saliency settings could not be applied",
-        _SALIENCY_SETTINGS_MESSAGE,
+        severity=AlertSeverity.WARNING,
+        title="Saliency settings could not be applied",
+        message=_SALIENCY_SETTINGS_MESSAGE,
     )
-    assert _SENTINEL not in warning.call_args.args[2]
     _assert_logged_exception(caplog)
 
 
 def test_dataset_sidebar_electrode_layout_exception_returns_stable_outcome(
     qtbot,
     monkeypatch,
+    alert,
     caplog,
 ) -> None:
     from XBrainLab.ui.panels.dataset import sidebar as dataset_sidebar
@@ -685,11 +663,7 @@ def test_dataset_sidebar_electrode_layout_exception_returns_stable_outcome(
     monkeypatch.setattr(
         dataset_sidebar,
         "normalize_montage_positions",
-        MagicMock(side_effect=RuntimeError(_SENTINEL)),
-    )
-    critical = MagicMock()
-    monkeypatch.setattr(
-        user_error_presentation, "show_alert", _record_shared_alert(critical)
+        _raise_unexpected,
     )
 
     with _capture_public_xbrainlab_logs(caplog):
@@ -697,10 +671,11 @@ def test_dataset_sidebar_electrode_layout_exception_returns_stable_outcome(
 
     assert outcome.status is InteractionStatus.FAILED
     assert outcome.message == "Electrode layout could not be applied."
-    critical.assert_called_once_with(
+    alert.assert_called_once_with(
         sidebar,
-        "Montage setup could not be applied",
-        _MONTAGE_SETUP_MESSAGE,
+        severity=AlertSeverity.CRITICAL,
+        title="Montage setup could not be applied",
+        message=_MONTAGE_SETUP_MESSAGE,
     )
     _assert_logged_exception(caplog)
 

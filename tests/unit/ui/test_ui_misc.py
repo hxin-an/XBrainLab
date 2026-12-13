@@ -15,6 +15,7 @@ from XBrainLab.backend.application import (
     ChangedState,
     CommandName,
     CommandResult,
+    ReviewInterpretationCommand,
     ScanSourceCommand,
 )
 from XBrainLab.backend.application.saliency_render import (
@@ -30,6 +31,7 @@ from XBrainLab.backend.application.state import (
 )
 from XBrainLab.backend.application.view_publication import InterpretationReviewIdentity
 from XBrainLab.backend.study import Study
+from XBrainLab.ui import application_capabilities
 from XBrainLab.ui.interaction_outcome import InteractionOutcome, InteractionStatus
 from XBrainLab.ui.panels.dataset.actions import (
     DatasetActionHandler,
@@ -123,10 +125,6 @@ class TestDatasetActionHandler:
 
         del qtbot  # Ensure QApplication exists even when this fixture runs alone.
         panel = MagicMock()
-        panel.table = MagicMock()
-        panel.table.selectedIndexes.return_value = []
-        panel.table.rowCount.return_value = 3
-        panel.table.mapToGlobal.return_value = MagicMock()
         # This unit fixture has no real top-level QWidget. Mirror QWidget.window()
         # returning the panel itself so the coordinator correctly chooses an
         # unparented loading dialog instead of passing a MagicMock into Qt.
@@ -243,25 +241,21 @@ class TestDatasetActionHandler:
         handler.panel.study = main_window.study
 
         with (
-            patch(
-                "XBrainLab.ui.application_capabilities.get_command_capability",
-                return_value=SimpleNamespace(enabled=True, reasons=[]),
-            ),
-            patch(
-                "XBrainLab.ui.application_capabilities.execute_application_command_async",
+            patch.object(
+                application_capabilities,
+                "execute_application_command_async",
                 return_value=False,
-            ),
-            patch(
-                "XBrainLab.ui.panels.dataset.actions.execute_application_command",
-                side_effect=AssertionError(
-                    "real Study review must not fall back to sync",
-                ),
-            ) as mock_execute,
+            ) as dispatch,
+            patch.object(
+                application_capabilities.ApplicationUiRuntime, "execute"
+            ) as execute,
         ):
             outcome = handler.import_data()
 
         assert outcome.status is InteractionStatus.BLOCKED
-        mock_execute.assert_not_called()
+        dispatch.assert_called_once()
+        assert isinstance(dispatch.call_args.args[1], ReviewInterpretationCommand)
+        execute.assert_not_called()
         mock_mb.assert_called_once()
         assert mock_mb.call_args.args[1] == "Interpretation Blocked"
         assert "could not safely complete" in mock_mb.call_args.args[2]
@@ -370,7 +364,6 @@ class TestDatasetActionHandler:
         from PyQt6.QtCore import QTimer
 
         from XBrainLab.backend.application.state import ApplicationStateSnapshot
-        from XBrainLab.ui import application_capabilities
 
         panel = QWidget()
         qtbot.addWidget(panel)
@@ -388,6 +381,7 @@ class TestDatasetActionHandler:
 
         worker_started = threading.Event()
         worker_release = threading.Event()
+        gui_thread = threading.get_ident()
         worker_threads: list[int] = []
         result = CommandResult.success_result(
             command_name="apply_interpretation",
@@ -409,6 +403,7 @@ class TestDatasetActionHandler:
                 assert isinstance(command, ApplyInterpretationCommand)
                 self.commands.append(command)
                 worker_threads.append(threading.get_ident())
+                assert worker_threads[-1] != gui_thread
                 worker_started.set()
                 assert worker_release.wait(timeout=2.0)
                 return result
@@ -443,13 +438,7 @@ class TestDatasetActionHandler:
             },
         )
 
-        with (
-            patch.object(handler._data_interpretation, "_show_status") as show_status,
-            patch(
-                "XBrainLab.ui.panels.dataset.actions.execute_application_command",
-                side_effect=AssertionError("apply must not run on the GUI thread"),
-            ),
-        ):
+        with patch.object(handler._data_interpretation, "_show_status") as show_status:
             handled = handler._data_interpretation._continue_data_interpretation_import(
                 source=_ReviewSource("/tmp/sub-01_task-mi.fif", "auto"),
                 choices={},
@@ -461,7 +450,6 @@ class TestDatasetActionHandler:
             heartbeat: list[bool] = []
             QTimer.singleShot(0, lambda: heartbeat.append(True))
             qtbot.waitUntil(lambda: bool(heartbeat), timeout=1000)
-            assert worker_threads != [threading.get_ident()]
 
             worker_release.set()
             qtbot.waitUntil(
@@ -469,6 +457,8 @@ class TestDatasetActionHandler:
                 timeout=1000,
             )
 
+        assert len(worker_threads) == 1
+        assert gui_thread not in worker_threads
         assert panel_context.set_busy.call_args_list == [((True,),), ((False,),)]
         assert [record.args for record in show_status.call_args_list] == [
             ("Applied.",),
@@ -488,32 +478,46 @@ class TestDatasetActionHandler:
             "selected_eeg_files": ["/mnt/a/sub-01.fif", "/tmp/b/sub-02.fif"],
         }
 
-    def test_remove_files_real_study_requires_fresh_review(self, handler):
+    @pytest.mark.parametrize(
+        ("action", "title"),
+        [("remove", "Review File Removal Again"), ("session", "Review Metadata Again")],
+    )
+    def test_table_edits_real_study_require_fresh_review(self, handler, action, title):
         study = Study()
         study.data_manager.loaded_data_list = [MagicMock()]
         handler.panel.study = study
+        handler.panel.resolve_table_selection.return_value = None
+        selection = DatasetTableSelection(
+            publication_generation=1, canonical_paths=("/data/row-0.fif",)
+        )
 
         with (
-            patch("XBrainLab.ui.panels.dataset.actions.show_warning") as mock_mb,
+            patch("XBrainLab.ui.panels.dataset.actions.show_warning") as warning,
             patch(
-                "XBrainLab.ui.panels.dataset.actions.ask_confirmation",
-                return_value=True,
-            ),
-            patch(
-                "XBrainLab.ui.panels.dataset.actions.execute_application_command",
-                return_value=None,
-            ),
+                "XBrainLab.ui.panels.dataset.actions.execute_application_command"
+            ) as execute,
         ):
-            handler._remove_files(
-                DatasetTableSelection(
-                    publication_generation=1,
-                    canonical_paths=("/data/row-0.fif",),
-                )
-            )
+            if action == "remove":
+                with patch(
+                    "XBrainLab.ui.panels.dataset.actions.ask_confirmation",
+                    return_value=True,
+                ) as confirm:
+                    handler._remove_files(selection)
+                    confirm.assert_called_once()
+            else:
+                with patch(
+                    "XBrainLab.ui.panels.dataset.actions.QInputDialog.getText",
+                    return_value=("session-01", True),
+                ) as prompt:
+                    handler._batch_set(selection, "Session")
+                    prompt.assert_called_once()
 
-        mock_mb.assert_called_once()
-        assert mock_mb.call_args.args[1] == "Review File Removal Again"
-        assert "Refresh Dataset" in mock_mb.call_args.args[2]
+        handler.panel.resolve_table_selection.assert_called_once()
+        assert handler.panel.resolve_table_selection.call_args.args == (selection,)
+        execute.assert_not_called()
+        warning.assert_called_once()
+        assert warning.call_args.args[1] == title
+        assert "Refresh Dataset" in warning.call_args.args[2]
 
     def test_remove_files_uses_backend_capability_before_confirm(self, handler):
         handler.panel.study = Study()
@@ -556,36 +560,6 @@ class TestDatasetActionHandler:
         mock_input.getText.assert_not_called()
         mock_mb.assert_called_once()
         assert "Load raw data before updating metadata." in (mock_mb.call_args.args[2])
-
-    def test_batch_set_real_study_requires_fresh_review(self, handler):
-        study = Study()
-        study.data_manager.loaded_data_list = [MagicMock()]
-        handler.panel.study = study
-
-        with (
-            patch("XBrainLab.ui.panels.dataset.actions.QInputDialog") as mock_input,
-            patch("XBrainLab.ui.panels.dataset.actions.show_warning") as mock_mb,
-            patch(
-                "XBrainLab.ui.panels.dataset.actions.ask_confirmation",
-                return_value=True,
-            ),
-            patch(
-                "XBrainLab.ui.panels.dataset.actions.execute_application_command",
-                return_value=None,
-            ),
-        ):
-            mock_input.getText.return_value = ("session-01", True)
-            handler._batch_set(
-                DatasetTableSelection(
-                    publication_generation=1,
-                    canonical_paths=("/data/row-0.fif",),
-                ),
-                "Session",
-            )
-
-        mock_mb.assert_called_once()
-        assert mock_mb.call_args.args[1] == "Review Metadata Again"
-        assert "Refresh Dataset" in mock_mb.call_args.args[2]
 
 
 def test_topographic_view_without_montage_explains_missing_positions(qtbot):

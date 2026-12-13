@@ -187,10 +187,10 @@ def _review(monkeypatch, context, *, fallback=True):
         CommandCapability(command_name="saliency", enabled=True) if fallback else None
     )
     monkeypatch.setattr(
-        control_sidebar, "get_command_review_context", Mock(return_value=context)
+        control_sidebar, "get_command_review_context", lambda *_: context
     )
     monkeypatch.setattr(
-        control_sidebar, "get_command_capability", Mock(return_value=capability)
+        control_sidebar, "get_command_capability", lambda *_: capability
     )
 
 

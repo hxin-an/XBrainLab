@@ -272,6 +272,8 @@ def test_sidebar_reset_view_follows_detail_and_3d_scene_context(
     cast(Any, panel.tab_3d)._reset_camera.assert_called_once_with()
     panel.sidebar.btn_3d_electrodes.click()
     cast(Any, panel.tab_3d)._toggle_electrodes.assert_called_with(False)
+    panel.sidebar.btn_3d_head_surface.click()
+    cast(Any, panel.tab_3d)._toggle_head.assert_called_with(False)
 
     panel.tabs.setCurrentWidget(panel.tab_map)
 
@@ -283,8 +285,6 @@ def test_sidebar_reset_view_follows_detail_and_3d_scene_context(
 def test_sidebar_3d_actions_fit_the_fixed_width_sidebar(qtbot) -> None:
     panel = _make_panel(qtbot)
     cast(Any, panel.tab_3d).scene_ready = True
-    cast(Any, panel.tab_3d)._toggle_electrodes = MagicMock()
-    cast(Any, panel.tab_3d)._toggle_head = MagicMock()
     panel.tabs.setCurrentWidget(panel.tab_3d)
     panel.resize(640, 600)
     panel.show()

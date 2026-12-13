@@ -1796,10 +1796,6 @@ def test_evaluation_panel_rejects_non_identity_combo_state(
 ):
     """Foreign combo payloads must not be interpreted as backend objects."""
 
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.evaluation.panel.execute_application_command",
-        lambda *_args, **_kwargs: None,
-    )
     panel = EvaluationPanel(parent=StudyHost())
     qtbot.addWidget(panel)
     request_render = MagicMock(
@@ -1812,6 +1808,7 @@ def test_evaluation_panel_rejects_non_identity_combo_state(
     panel.run_combo.clear()
     panel.run_combo.addItem("Average", "average")
 
+    panel.metrics_table.setRowCount(1)
     panel.update_views()
 
     request_render.assert_not_called()

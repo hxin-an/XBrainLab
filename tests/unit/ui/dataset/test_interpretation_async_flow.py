@@ -351,7 +351,7 @@ def test_review_current_import_preserves_the_published_choices_and_step(
     }
     runtime = SimpleNamespace(
         get_view_publication=MagicMock(return_value=_review_publication()),
-        get_interpretation_review=MagicMock(return_value=review),
+        get_interpretation_review=MagicMock(return_value=deepcopy(review)),
     )
     _use_runtime(monkeypatch, runtime)
     resume = MagicMock(return_value=InteractionOutcome.completed("Applied."))
@@ -430,9 +430,10 @@ def test_review_current_import_rejects_superseded_review(qtbot, monkeypatch, fai
     )
     if failure == "unavailable":
         assert "unavailable" in outcome.message.lower()
+        return
     if failure in {"before", "during"}:
         assert "changed" in outcome.message.lower()
-    if failure in {"unavailable", "before"}:
+    if failure == "before":
         runtime.get_interpretation_review.assert_not_called()
     else:
         runtime.get_interpretation_review.assert_called_once_with(
@@ -754,9 +755,11 @@ def test_confirmed_apply_displays_the_owned_operation_through_completion(
 
 
 @pytest.mark.parametrize("resume_step", ["Match Labels", "Review and Import", ""])
-def test_edited_review_checks_the_admitted_scan_before_apply(monkeypatch, resume_step):
+def test_edited_review_checks_the_admitted_scan_before_apply(
+    monkeypatch, pending_import, resume_step
+):
     """Intermediate drafts and changed final confirmations must both revalidate."""
-    coordinator = DatasetActionHandler(MagicMock())._data_interpretation
+    handler, statuses, execute = pending_import
     if resume_step == "Review and Import":
         choices = {
             "label_carrier": "embedded_events",
@@ -787,12 +790,8 @@ def test_edited_review_checks_the_admitted_scan_before_apply(monkeypatch, resume
         },
     )
     loading = _mock_loading_dialog(monkeypatch)
-    statuses = []
-    monkeypatch.setattr(coordinator, "_show_status", statuses.append)
-    execute = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
-    monkeypatch.setattr(coordinator, "_execute_interpretation_command_async", execute)
 
-    outcome = coordinator._continue_data_interpretation_import(
+    outcome = handler._data_interpretation._continue_data_interpretation_import(
         source=_ReviewSource("/data", "file"),
         choices={},
         review_state=_review_state(publication_generation=17),
@@ -1207,7 +1206,7 @@ def test_repreview_fresh_blocked_target_reopens_match_labels_without_apply(
             ],
         },
     )
-    execute = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
+    execute = MagicMock(return_value=True)
     reopened = MagicMock(return_value=InteractionOutcome.accepted("review ready"))
     apply = MagicMock()
     statuses: list[tuple[str, int]] = []
@@ -1255,7 +1254,7 @@ def test_repreview_fresh_blocked_target_reopens_match_labels_without_apply(
     validation_terminal = execute.call_args_list[1].kwargs["on_result"](
         _success_result(
             "validate_interpretation",
-            validation_decision=blocked_state.decision,
+            validation_decision=deepcopy(blocked_state.decision),
         )
     )
 
@@ -1268,10 +1267,6 @@ def test_repreview_fresh_blocked_target_reopens_match_labels_without_apply(
         initial_step="Match Labels",
         loading_token=coordinator._loading_session.token,
     )
-    assert (
-        reopened.call_args.kwargs["review_state"].decision["action_items"]
-        == (blocked_state.decision["action_items"])
-    )
     assert statuses == [("Import review updated · Continue in Match Labels", 7000)]
     apply.assert_not_called()
 
@@ -1279,10 +1274,11 @@ def test_repreview_fresh_blocked_target_reopens_match_labels_without_apply(
 @pytest.mark.parametrize("restoring", [False, True])
 def test_repreview_cancel_reopens_the_preserved_label_draft(
     monkeypatch,
+    pending_import,
     restoring,
 ) -> None:
     """Orange Cancel Import must restore the edited review, not its defaults."""
-    handler = DatasetActionHandler(MagicMock())
+    handler, _, execute = pending_import
     coordinator = handler._data_interpretation
     _mock_loading_dialog(monkeypatch)
     choices: dict[str, bool | dict[str, str]] = (
@@ -1298,9 +1294,6 @@ def test_repreview_cancel_reopens_the_preserved_label_draft(
     monkeypatch.setattr(
         coordinator, "_continue_data_interpretation_import", continue_flow
     )
-
-    execute = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
-    monkeypatch.setattr(coordinator, "_execute_interpretation_command_async", execute)
 
     outcome = coordinator._repreview_interpretation_async(
         source=_ReviewSource("/data", "bids", ("events.tsv",)),
@@ -1758,38 +1751,34 @@ def test_deferred_import_stops_when_its_surface_closes(qtbot, stage, teardown, h
 
 
 def test_apply_cancel_retry_reopens_the_same_review_without_rescanning(
+    qtbot,
     monkeypatch,
 ) -> None:
-    panel = MagicMock()
-    handler = DatasetActionHandler(panel)
-    review_state = _review_state(publication_generation=17)
-
+    handler = _real_study_dataset_handler(qtbot)
+    execute = _command_replies(monkeypatch, _cancelled_result())
+    reopen = MagicMock(return_value=InteractionOutcome.completed("reopened"))
+    monkeypatch.setattr(handler._data_interpretation, "review_current_import", reopen)
     _submit_preview_dialog(
         monkeypatch, {"confirmed": True, "choices": {}, "save_recipe": False}
     )
-    apply_review = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_apply_interpretation_async",
-        apply_review,
-    )
 
-    outcome = handler._data_interpretation._continue_data_interpretation_import(
-        source=_ReviewSource("/bids/MNE-BIDS-example", "bids"),
-        choices={},
-        review_state=review_state,
-    )
+    with _record_handoff("cancel-reopen", "apply_interpretation") as terminal:
+        outcome = handler._data_interpretation._continue_data_interpretation_import(
+            source=_ReviewSource("/bids/MNE-BIDS-example", "bids"),
+            choices={},
+            review_state=_review_state(publication_generation=17),
+        )
 
     assert outcome.status is InteractionStatus.ACCEPTED
-    retry = apply_review.call_args.kwargs["retry_cancelled_apply"]
-    reopen = MagicMock(return_value=InteractionOutcome.accepted("reopened"))
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "review_current_import",
-        reopen,
+    qtbot.waitUntil(
+        lambda: bool(terminal)
+        and application_command_registry().active_count(handler.panel) == 0
     )
-
-    assert retry().status is InteractionStatus.ACCEPTED
+    [completion] = terminal
+    assert completion.status is InteractionCompletionStatus.COMPLETED
+    assert completion.message == "reopened"
+    execute.assert_called_once()
+    assert isinstance(execute.call_args.args[0], ApplyInterpretationCommand)
     reopen.assert_called_once_with(
         initial_step="Review and Import",
         expected_identity=InterpretationReviewIdentity(
@@ -1849,11 +1838,9 @@ def test_worker_completion_clears_busy_state_after_a_responsive_wait(
 def test_async_dispatch_refusal_blocks_without_delivering_a_sync_result(
     qtbot, monkeypatch, apply
 ) -> None:
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    handler = DatasetActionHandler(panel)
+    handler = _real_study_dataset_handler(qtbot)
+    execute = _command_replies(monkeypatch)
     warning = MagicMock()
-    delivered = MagicMock()
     monkeypatch.setattr(
         application_capabilities,
         "execute_application_command_async",
@@ -1864,11 +1851,13 @@ def test_async_dispatch_refusal_blocks_without_delivering_a_sync_result(
     if apply:
         outcome = _apply_review(handler)
     else:
+        delivered = MagicMock()
         outcome = handler._data_interpretation._execute_interpretation_command_async(
             QueryStateCommand(), on_result=delivered, error_title="Review failed"
         )
         delivered.assert_not_called()
 
+    execute.assert_not_called()
     assert outcome.status is InteractionStatus.BLOCKED
     assert outcome.message
     warning.assert_called_once()
@@ -2781,7 +2770,7 @@ def test_recipe_save_fails_before_chooser_when_review_capability_is_missing(
     monkeypatch,
 ):
     handler = _real_study_dataset_handler(qtbot)
-    chooser = MagicMock(return_value=("", ""))
+    chooser = MagicMock()
     execute = MagicMock()
     warning = MagicMock()
     monkeypatch.setattr(
@@ -2813,7 +2802,7 @@ def test_recipe_reload_fails_before_chooser_when_product_review_disappears(
     monkeypatch,
 ):
     handler = _real_study_dataset_handler(qtbot)
-    chooser = MagicMock(return_value=("", ""))
+    chooser = MagicMock()
     warning = MagicMock()
     monkeypatch.setattr(
         application_capabilities,

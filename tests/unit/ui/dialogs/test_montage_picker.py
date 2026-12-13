@@ -837,23 +837,23 @@ class TestMontageSelection:
         assert picker.table.cellWidget(2, 1).currentText() == ""
         assert picker.table.cellWidget(3, 1).currentText() == ""
 
-    def test_non_bids_tied_or_ambiguous_matches_stay_unselected(self, qtbot):
+    def test_non_bids_tied_or_ambiguous_matches_stay_unselected(
+        self, qtbot, monkeypatch
+    ):
         QSettings("XBrainLab", "MontagePicker").setValue("last_montage", "candidate-a")
         positions = {
             "candidate-a": {"ch_pos": {"C3": (0, 0, 0)}},
             "candidate-b": {"ch_pos": {"C3": (0, 0, 0)}},
         }
-        with (
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_builtin_montages",
-                return_value=list(positions),
-            ),
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
-                side_effect=lambda name: positions[name],
-            ),
-        ):
-            picker = PickMontageDialog(parent=None, channel_names=["C3"])
+        monkeypatch.setattr(
+            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_builtin_montages",
+            lambda: list(positions),
+        )
+        monkeypatch.setattr(
+            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
+            positions.__getitem__,
+        )
+        picker = PickMontageDialog(parent=None, channel_names=["C3"])
         qtbot.addWidget(picker)
 
         apply_button = picker.button_box.button(QDialogButtonBox.StandardButton.Ok)
@@ -869,11 +869,7 @@ class TestMontageSelection:
         assert picker.settings.value("last_montage", "") == "candidate-a"
         assert picker.settings.value("mapping_v2/candidate-a", {}) == before_mapping
 
-        with patch(
-            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
-            side_effect=lambda name: positions[name],
-        ):
-            picker.montage_combo.setCurrentText("candidate-a")
+        picker.montage_combo.setCurrentText("candidate-a")
         assert apply_button.isEnabled() is False
         combo = picker.table.cellWidget(0, 1)
         assert isinstance(combo, QComboBox)

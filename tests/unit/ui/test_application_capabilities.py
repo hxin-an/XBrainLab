@@ -21,6 +21,7 @@ from XBrainLab.backend.application import (
     ApplicationViewPublication,
     ChangedState,
     Command,
+    CommandCapability,
     CommandName,
     CommandResult,
     PreprocessCommand,
@@ -553,16 +554,15 @@ def test_epoch_dialog_context_resolves_runtime_before_service_is_cached(
     study = Study()
     widget = _study_widget(qtbot, study)
     expected = EpochDialogContext(
-        capability=MagicMock(),
+        capability=CommandCapability(CommandName.CREATE_EPOCH.value, True),
         epoch_handoff={"ready": True, "label_source": "bids_events"},
         epoch_setup={"available_events": []},
         publication_generation=9,
         usable=True,
         unavailable_reason=None,
     )
-    service = SimpleNamespace(
-        get_epoch_dialog_context=MagicMock(return_value=expected),
-    )
+    read_context = MagicMock(return_value=expected)
+    service = SimpleNamespace(get_epoch_dialog_context=read_context)
     locate_service = MagicMock(return_value=service)
     monkeypatch.setattr(application_runtime, "get_application_service", locate_service)
 
@@ -570,7 +570,7 @@ def test_epoch_dialog_context_resolves_runtime_before_service_is_cached(
 
     assert context is expected
     locate_service.assert_called_once_with(study)
-    service.get_epoch_dialog_context.assert_called_once_with()
+    read_context.assert_called_once_with()
 
 
 def test_execute_application_command_forwards_expected_publication_generation(

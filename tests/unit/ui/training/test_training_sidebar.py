@@ -974,6 +974,14 @@ def test_device_recommendation_uses_same_detached_publication_context(sidebar):
     ]
 
 
+def _select_conformer(model_dialog):
+    spec = get_model_spec("braindecode.eegconformer")
+    model_dialog.return_value.exec.return_value = True
+    model_dialog.return_value.get_result.return_value = ModelHolder(
+        spec.factory, {"n_filters_time": 40}, model_id=spec.model_id
+    )
+
+
 def test_configure_training_previews_selected_model_recommendation_before_commit(
     sidebar,
 ):
@@ -1002,11 +1010,6 @@ def test_configure_training_previews_selected_model_recommendation_before_commit
     )
     query_port.get_training_recommendation.return_value = attention_recommendation
     sidebar.panel._query_port = query_port
-    model_holder = MagicMock()
-    model_holder.model_id = "braindecode.eegconformer"
-    model_holder.model_params_map = {"n_filters_time": 40}
-    model_holder.pretrained_weight_path = None
-    model_holder.target_model.__name__ = "EEGConformer"
     completed = SimpleNamespace(status="completed")
     committed = False
     captured: dict[str, str] = {}
@@ -1038,8 +1041,7 @@ def test_configure_training_previews_selected_model_recommendation_before_commit
             sidebar, "_apply_training_configuration", side_effect=_commit
         ) as apply_configuration,
     ):
-        model_dialog.return_value.exec.return_value = True
-        model_dialog.return_value.get_result.return_value = model_holder
+        _select_conformer(model_dialog)
         outcome = sidebar.configure_training()
 
     assert outcome is completed
@@ -1070,11 +1072,6 @@ def test_training_dialog_queries_keep_one_model_and_publication_draft(
     )
     query_port.get_training_recommendation.return_value = None
     sidebar.panel._query_port = query_port
-    model_holder = MagicMock()
-    model_holder.model_id = "braindecode.eegconformer"
-    model_holder.model_params_map = {"n_filters_time": 40}
-    model_holder.pretrained_weight_path = None
-    model_holder.target_model.__name__ = "EEGConformer"
     publication = SimpleNamespace(
         generation=73,
         state=SimpleNamespace(
@@ -1107,13 +1104,15 @@ def test_training_dialog_queries_keep_one_model_and_publication_draft(
         ),
         patch.object(sidebar, "_apply_training_configuration") as apply_configuration,
     ):
-        model_dialog.return_value.exec.return_value = True
-        model_dialog.return_value.get_result.return_value = model_holder
+        if combined:
+            _select_conformer(model_dialog)
         open_dialog = (
             sidebar.configure_training if combined else sidebar.training_setting
         )
         outcome = open_dialog(suggested_values={"batch_size": "11"})
 
+    if not combined:
+        model_dialog.assert_not_called()
     context: dict[str, object] = {"expected_publication_generation": 73}
     if combined:
         context.update(

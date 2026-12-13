@@ -1715,32 +1715,18 @@ class TestAgentManagerMethods:
             "The assistant is still processing the previous request."
         )
 
-    def test_new_chat_preserves_real_application_workflow_snapshot(self, qtbot):
-        main_window = cast(Any, QMainWindow())
-        main_window.ai_btn = MagicMock()
-        qtbot.addWidget(main_window)
-        runtime = MagicMock(spec=AssistantRuntimeLifecycle)
-        runtime.controller = MagicMock()
-        runtime.current = AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id="test-model",
-        )
-        runtime.close.return_value = True
-        manager = cast(
-            Any,
-            AgentManager(main_window, Study(), runtime_lifecycle=runtime),
-        )
-        manager.chat_panel = MagicMock()
-        before = manager.application_service.get_view_publication()
+    def test_new_chat_preserves_real_application_workflow_snapshot(self, agent_mgr):
+        row = agent_mgr.chat_controller.add_user_message("Clear this request.")
+        assert agent_mgr.chat_controller.get_typed_history() == (row,)
+        before = agent_mgr.application_service.get_view_publication()
 
-        manager.start_new_conversation()
+        agent_mgr.start_new_conversation()
 
-        after = manager.application_service.get_view_publication()
+        agent_mgr.assistant_runtime.reset_conversation.assert_called_once_with()
+        assert agent_mgr.chat_controller.get_typed_history() == ()
+        after = agent_mgr.application_service.get_view_publication()
         assert after.generation == before.generation
         assert after.state == before.state
-        runtime.reset_conversation.assert_called_once_with()
 
     @pytest.mark.parametrize(
         "error",
@@ -2447,29 +2433,31 @@ class TestAgentManagerMethods:
             is cache_ready
         )
 
-    def test_inline_enable_persists_reloads_and_surfaces_activation_failure(
-        self, agent_mgr
+    def test_inline_enable_reloads_choice_and_surfaces_activation_failure(
+        self, agent_mgr, ready_panel
     ):
-        config = MagicMock()
-        reloaded = MagicMock()
-        agent_mgr._assistant_runtime.load_config.side_effect = [config, reloaded]
-        agent_mgr._assistant_runtime.apply_first_run_choice.return_value.action = (
-            RuntimeSetupAction.CONTINUE
+        ready_panel.set_runtime_state("failed")
+        config, reloaded = object(), object()
+        runtime = agent_mgr._assistant_runtime
+        runtime.load_config.side_effect = [config, reloaded]
+        runtime.apply_first_run_choice.return_value = RuntimeSetupOutcome(
+            action=RuntimeSetupAction.CONTINUE
         )
-        agent_mgr._assistant_runtime.activate.return_value = RuntimeActivationResult(
+        runtime.activate.return_value = RuntimeActivationResult(
             RuntimeActivationStatus.UNAVAILABLE, message="Model cache not found."
         )
-        agent_mgr.chat_panel = MagicMock()
-        agent_mgr.refresh_backend_status = MagicMock()
 
+        agent_mgr.refresh_backend_status = Mock(wraps=agent_mgr.refresh_backend_status)
+        ready_panel.show_runtime_notice = Mock(wraps=ready_panel.show_runtime_notice)
         agent_mgr._handle_inline_setup("enable")
 
-        agent_mgr._assistant_runtime.apply_first_run_choice.assert_called_once_with(
-            config, "enable"
-        )
-        agent_mgr._assistant_runtime.activate.assert_called_once_with(reloaded)
+        runtime.apply_first_run_choice.assert_called_once_with(config, "enable")
+        runtime.activate.assert_called_once_with(reloaded)
         agent_mgr.refresh_backend_status.assert_called_once()
-        agent_mgr.chat_panel.show_runtime_notice.assert_called_once()
+        ready_panel.show_runtime_notice.assert_called_once_with(MISSING_MODEL_NOTICE)
+        assert (
+            "selected local model is missing" in ready_panel.runtime_state_detail.text()
+        )
 
     def test_inline_open_settings_never_activates(self, agent_mgr):
         agent_mgr.open_settings_dialog = MagicMock()
@@ -2480,11 +2468,9 @@ class TestAgentManagerMethods:
         agent_mgr._assistant_runtime.activate.assert_not_called()
 
     def test_inline_setup_save_failure_is_visible_without_runtime_activation(
-        self, agent_mgr, qtbot
+        self, agent_mgr, ready_panel
     ):
-        panel = ChatPanel()
-        qtbot.addWidget(panel)
-        agent_mgr.chat_panel = panel
+        ready_panel.set_runtime_state("idle")
         agent_mgr._assistant_runtime.apply_first_run_choice.return_value = (
             RuntimeSetupOutcome(
                 action=RuntimeSetupAction.STOP,
@@ -2494,7 +2480,7 @@ class TestAgentManagerMethods:
         agent_mgr._handle_inline_setup("enable")
 
         agent_mgr._assistant_runtime.activate.assert_not_called()
-        visible = panel.runtime_state_detail.text()
+        visible = ready_panel.runtime_state_detail.text()
         assert "Assistant unavailable" in visible
         assert "assistant settings" in visible
 

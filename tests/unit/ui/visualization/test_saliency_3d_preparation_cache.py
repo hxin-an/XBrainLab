@@ -278,27 +278,28 @@ def test_cached_engine_failure_releases_scene_key_for_identical_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     publication = _publication(generation=33)
+    prepared = (object(), 2)
+    widget._active_scene_key = ("previous-scene",)
+    monkeypatch.setattr(plot_3d_view.pyvistaqt, "QtInteractor", QWidget)
     monkeypatch.setattr(
         widget,
         "_cached_prepared_engine",
-        MagicMock(side_effect=RuntimeError("cached engine unavailable")),
+        MagicMock(side_effect=[RuntimeError("cached engine unavailable"), prepared]),
     )
-    widget.show_error = MagicMock()
 
     widget.update_plot(publication, False)
 
     assert widget._active_scene_key is None
+    assert widget._current_publication_generation is None
+    widget._do_3d_plot_if_alive.assert_not_called()
 
-    prepared = (object(), 2)
-    monkeypatch.setattr(
-        widget,
-        "_cached_prepared_engine",
-        MagicMock(return_value=prepared),
-    )
     widget.update_plot(publication, False)
 
-    qtbot.waitUntil(lambda: widget._do_3d_plot_if_alive.call_count == 1)
+    qtbot.waitUntil(lambda: widget._do_3d_plot_if_alive.called)
     widget._do_3d_plot_if_alive.assert_called_once()
+    assert (
+        widget._do_3d_plot_if_alive.call_args.kwargs["prepared_engine"] is prepared[0]
+    )
 
 
 def test_cached_engine_failure_preserves_newer_scene_key(

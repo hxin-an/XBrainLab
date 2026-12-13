@@ -258,19 +258,6 @@ class TestPreprocessSidebar:
             ),
             publication_generation=62,
         )
-        calls = []
-
-        def execute_for(
-            _,
-            command,
-            *,
-            expected_publication_generation=None,
-        ):
-            calls.append((command, expected_publication_generation))
-            if isinstance(command, QueryStateCommand):
-                return _command_result(preprocessed_rows=[{"channels": ["Cz"]}])
-            raise AssertionError(f"unexpected command: {command!r}")
-
         with (
             patch.object(
                 preprocess,
@@ -292,17 +279,23 @@ class TestPreprocessSidebar:
                 preprocess,
                 "execute_application_command",
                 autospec=True,
-                side_effect=execute_for,
-            ),
+                return_value=_command_result(preprocessed_rows=[{"channels": ["Cz"]}]),
+            ) as query,
         ):
             dialog.return_value.exec.return_value = True
             dialog.return_value.get_result.return_value = ["Cz"]
 
             sidebar.open_rereference()
 
-        assert [type(command) for command, _ in calls] == [QueryStateCommand]
-        assert calls[0][1] == 62
-        assert isinstance(execute_async.call_args.args[1], PreprocessCommand)
+        query.assert_called_once_with(
+            sidebar,
+            QueryStateCommand(query="data_lists"),
+            expected_publication_generation=62,
+        )
+        execute_async.assert_called_once()
+        assert execute_async.call_args.args[1] == PreprocessCommand(
+            PreprocessOperation.REREFERENCE, channels=["Cz"]
+        )
         assert execute_async.call_args.kwargs["expected_publication_generation"] == 62
 
     def test_open_epoching_without_command_service_fails_closed(self, sidebar):
@@ -415,6 +408,7 @@ class TestPreprocessSidebar:
                 -0.5,
                 1.0,
             )
+            dialog.return_value.get_confirmation_receipt.return_value = "epoch-receipt"
             outcome = sidebar.open_epoching()
             assert outcome.status is InteractionStatus.ACCEPTED
             dialog.assert_called_once_with(
@@ -430,7 +424,7 @@ class TestPreprocessSidebar:
                 t_max=1.0,
                 baseline=baseline,
                 event_ids=events,
-                confirmation_receipt=dialog.return_value.get_confirmation_receipt.return_value,
+                confirmation_receipt="epoch-receipt",
             )
             dispatch = schedule.call_args.kwargs
             assert dispatch["busy_target"] is sidebar
@@ -1070,8 +1064,10 @@ class TestTrainingSidebar:
                 )
             dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
             dialog.return_value.get_result.return_value = selection
-            dialog.return_value.get_device_value.return_value = "cpu"
-            dialog.return_value.get_applied_resource_preview_receipt.return_value = None
+            if action == "training_setting":
+                dialog.return_value.get_device_value.return_value = "cpu"
+                dialog.return_value.get_edited_recommendation_fields.return_value = ()
+                dialog.return_value.get_applied_resource_preview_receipt.return_value = None
             outcome = getattr(sidebar, action)()
 
         execute.assert_called_once()

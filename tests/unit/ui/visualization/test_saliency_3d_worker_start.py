@@ -536,8 +536,8 @@ def test_3d_geometry_handoff_failure_is_typed_and_cleaned_once(
             side_effect=RuntimeError("OpenGL context initialization failed"),
         ),
     ):
-        workers[0].signals.result.emit((MagicMock(), 1))
-        workers[0].signals.result.emit((MagicMock(), 1))
+        workers[0].signals.result.emit((object(), 1))
+        workers[0].signals.result.emit((object(), 1))
 
     assert widget._engine_worker is workers[0]
     workers[0].signals.finished.emit()
@@ -608,7 +608,7 @@ def test_stale_3d_worker_callbacks_do_not_clear_newer_worker_or_mutate_ui(
         "QtInteractor",
         side_effect=AssertionError("stale engine result must not build geometry"),
     ):
-        first.signals.result.emit((MagicMock(), 1))
+        first.signals.result.emit((object(), 1))
 
     assert widget._engine_worker is first
     assert widget._engine_request_id == current_request_id
@@ -676,7 +676,7 @@ def test_3d_worker_is_owned_until_finished_and_serializes_replacement(
     if worker_kind == "engine":
         _start_engine_for_publication(widget, first_publication)
         first_worker = workers[0]
-        first_worker.signals.result.emit((MagicMock(), 1))
+        first_worker.signals.result.emit((object(), 1))
         _start_engine_for_publication(widget, second_publication)
         retained_worker = widget._engine_worker
     else:
