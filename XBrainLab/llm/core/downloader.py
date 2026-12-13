@@ -452,10 +452,9 @@ class DownloadWorker(QObject):
         self._last_reported_progress = bounded
         self.progress_update.emit(bounded, message)
 
-    def _download_deadline_exceeded(self, *, now: float | None = None) -> bool:
+    def _download_deadline_exceeded(self) -> bool:
         """Return whether this owned download exceeded its wall-clock budget."""
-        observed_at = time.monotonic() if now is None else float(now)
-        return observed_at - self._started_at >= self._deadline_seconds
+        return time.monotonic() - self._started_at >= self._deadline_seconds
 
     def _record_pending_success(self, path: str) -> None:
         if self._pending_terminal_kind is None:
@@ -671,22 +670,18 @@ class DownloadWorker(QObject):
         if callable(emit):
             emit(snapshot)
 
-    def _reap_process(
-        self,
-        max_attempts: int = PROCESS_CLEANUP_MAX_ATTEMPTS,
-    ) -> bool:
+    def _reap_process(self) -> bool:
         """Run a bounded cleanup cycle while retaining unresolved ownership."""
         process = self._process
         if not process:
             return True
 
-        attempt_limit = max(1, int(max_attempts))
-        for attempt_index in range(attempt_limit):
+        for attempt_index in range(PROCESS_CLEANUP_MAX_ATTEMPTS):
             if self._terminate_process():
                 return True
             if self._process is not process:
                 return self._process is None
-            if attempt_index + 1 < attempt_limit:
+            if attempt_index + 1 < PROCESS_CLEANUP_MAX_ATTEMPTS:
                 time.sleep(PROCESS_CLEANUP_RETRY_DELAY_SEC)
 
         last_diagnostic = self._cleanup_snapshot.diagnostic_message

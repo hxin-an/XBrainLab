@@ -159,30 +159,11 @@ def sanitize_untrusted_text(
     value: object,
     *,
     max_chars: int,
-    max_utf8_bytes: int | None = None,
 ) -> str:
     """Redact paths, neutralize role syntax, remove controls, and bound text."""
     bounded_max_chars = _exact_int(max_chars, name="max_chars", minimum=0)
-    bounded_max_bytes = (
-        None
-        if max_utf8_bytes is None
-        else _exact_int(
-            max_utf8_bytes,
-            name="max_utf8_bytes",
-            minimum=0,
-        )
-    )
     if type(value) is not str:
-        marker = _bounded_marker(
-            _UNSUPPORTED_VALUE_MARKER,
-            max_chars=bounded_max_chars,
-        )
-        if bounded_max_bytes is not None:
-            marker = _truncate_utf8(
-                marker,
-                max_bytes=bounded_max_bytes,
-            )
-        return marker
+        return _bounded_marker(_UNSUPPORTED_VALUE_MARKER, max_chars=bounded_max_chars)
     text = _redact_public_text_preserving_context_separators(value)
     text = "".join(
         " " if unicodedata.category(character).startswith("C") else character
@@ -196,11 +177,6 @@ def sanitize_untrusted_text(
         else:
             prefix_chars = bounded_max_chars - len(_TRUNCATION_MARKER)
             text = text[:prefix_chars].rstrip() + _TRUNCATION_MARKER
-    if bounded_max_bytes is not None:
-        text = _truncate_utf8(
-            text,
-            max_bytes=bounded_max_bytes,
-        )
     return text
 
 

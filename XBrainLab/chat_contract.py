@@ -21,13 +21,10 @@ def bounded_chat_string(
     *,
     field_name: str,
     maximum_length: int,
-    normalize_whitespace: bool = False,
 ) -> str:
     """Return one typed bounded string without allocating an oversized copy."""
     if not isinstance(value, str):
         raise TypeError(f"{field_name} must be a string.")
     if len(value) > maximum_length:
         raise ValueError(f"{field_name} maximum length is {maximum_length} characters.")
-    if normalize_whitespace:
-        return " ".join(value.split())
     return value

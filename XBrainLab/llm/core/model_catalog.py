@@ -506,10 +506,9 @@ def _directory_size_bytes(
     deadline: float | None = None,
     cancel_event: CacheScanCancellation | None = None,
     max_entries: int = CACHE_SCAN_MAX_ENTRIES,
-    max_depth: int = CACHE_SCAN_MAX_DEPTH,
 ) -> int:
     """Return hardlink-aware size within explicit scan resource bounds."""
-    if max_entries < 1 or max_depth < 0:
+    if max_entries < 1:
         raise CacheInspectionError("Cache scan limits must be positive.")
 
     def _check_budget() -> None:
@@ -548,13 +547,12 @@ def _directory_size_bytes(
             deadline=deadline,
             cancel_event=cancel_event,
             max_entries=max_entries,
-            max_depth=max_depth,
         )
     if not stat.S_ISDIR(root_stat.st_mode):
         return 0
 
     try:
-        return _scan_cache_tree(path, _check_budget, max_entries, max_depth)
+        return _scan_cache_tree(path, _check_budget, max_entries)
     except OSError as exc:
         raise CacheInspectionError(
             f"Could not measure local model cache {path}: {exc}"
@@ -562,7 +560,7 @@ def _directory_size_bytes(
 
 
 def _scan_cache_tree(
-    path: Path, check_budget: Callable[[], None], max_entries: int, max_depth: int
+    path: Path, check_budget: Callable[[], None], max_entries: int
 ) -> int:
     """Count regular files once per identity without following child links."""
     total = 0
@@ -587,7 +585,7 @@ def _scan_cache_tree(
                     total += entry_stat.st_size
                     continue
                 if stat.S_ISDIR(entry_stat.st_mode):
-                    if depth >= max_depth:
+                    if depth >= CACHE_SCAN_MAX_DEPTH:
                         raise CacheInspectionError(
                             "Cache scan exceeded its depth limit."
                         )
@@ -618,7 +616,6 @@ def cache_usage_bytes(
     deadline: float | None = None,
     cancel_event: CacheScanCancellation | None = None,
     max_entries: int = CACHE_SCAN_MAX_ENTRIES,
-    max_depth: int = CACHE_SCAN_MAX_DEPTH,
 ) -> int:
     """Return cache bytes while enforcing deadline, cancellation, and limits."""
     return _directory_size_bytes(
@@ -626,7 +623,6 @@ def cache_usage_bytes(
         deadline=deadline,
         cancel_event=cancel_event,
         max_entries=max_entries,
-        max_depth=max_depth,
     )
 
 
@@ -681,13 +677,10 @@ def available_disk_bytes(path: str) -> int:
 def inspect_model_download_consumption(
     repo_id: str,
     cache_dir: str,
-    *,
-    max_single_model_gb: float = MAX_SINGLE_MODEL_DOWNLOAD_GB,
-    max_total_cache_gb: float = MAX_TOTAL_MODEL_CACHE_GB,
 ) -> DownloadConsumptionResult:
     """Measure active download consumption and fail closed on every limit."""
-    max_single_bytes = _bytes_from_gb(max_single_model_gb)
-    max_total_bytes = _bytes_from_gb(max_total_cache_gb)
+    max_single_bytes = _bytes_from_gb(MAX_SINGLE_MODEL_DOWNLOAD_GB)
+    max_total_bytes = _bytes_from_gb(MAX_TOTAL_MODEL_CACHE_GB)
     minimum_reserve = _bytes_from_gb(MIN_DISK_FREE_AFTER_DOWNLOAD_GB)
     model_bytes = 0
     total_bytes = 0
@@ -770,13 +763,12 @@ def plan_model_download(
     repo_id: str,
     cache_dir: str,
     *,
-    max_single_model_gb: float = MAX_SINGLE_MODEL_DOWNLOAD_GB,
     max_total_cache_gb: float = MAX_TOTAL_MODEL_CACHE_GB,
 ) -> DownloadPreflightResult:
     """Check product download limits before starting a model download."""
     spec = model_download_spec(repo_id)
     policy_error = _download_policy_error(repo_id, cache_dir)
-    max_single_bytes = _bytes_from_gb(max_single_model_gb)
+    max_single_bytes = _bytes_from_gb(MAX_SINGLE_MODEL_DOWNLOAD_GB)
     max_total_bytes = _bytes_from_gb(max_total_cache_gb)
     free_bytes = available_disk_bytes(cache_dir)
 
@@ -855,7 +847,7 @@ def plan_model_download(
         return inspected_result(
             False,
             f"The cache for {repo_id} is larger than the "
-            f"{max_single_model_gb:.2f} GB per-model limit. "
+            f"{MAX_SINGLE_MODEL_DOWNLOAD_GB:.2f} GB per-model limit. "
             "Remove it before installing the model again.",
         )
 
@@ -886,7 +878,7 @@ def plan_model_download(
             False,
             f"Estimated download for {repo_id} is "
             f"{spec.estimated_download_gb:.2f} GB, "
-            f"above the {max_single_model_gb:.2f} GB per-model limit.",
+            f"above the {MAX_SINGLE_MODEL_DOWNLOAD_GB:.2f} GB per-model limit.",
         )
 
     minimum_free_after_download = _bytes_from_gb(MIN_DISK_FREE_AFTER_DOWNLOAD_GB)
