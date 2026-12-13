@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -13,14 +12,17 @@ import pytest
 
 from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.application.discovery_commands import run_discovery
+from tests.unit.backend.application.preprocess_test_support import (
+    _write_reviewed_epoch_fixture,
+)
 from tests.unit.backend.path_assertions import assert_filesystem_path_lists_equal
+from XBrainLab.backend.application import ApplicationService, resource_guard
 from XBrainLab.backend.application import (
     data_interpretation_service as service_module,
 )
 from XBrainLab.backend.application import (
     data_interpretation_state as state_module,
 )
-from XBrainLab.backend.application import resource_guard
 from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
     PreviewInterpretationCommand,
@@ -49,50 +51,18 @@ from XBrainLab.backend.application.state import (
 from XBrainLab.backend.dataset.state import DatasetStateService
 from XBrainLab.backend.load_data import scan as scan_module
 from XBrainLab.backend.load_data.candidate import (
+    InterpretationCandidate,
     build_interpretation_candidate,
 )
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.utils import filesystem_identity
 
 
-def test_apply_begin_only_captures_short_state_and_prepare_owns_resources() -> None:
-    begin_source = inspect.getsource(
-        DataInterpretationCommandService.begin_apply_interpretation
-    )
-    prepare_source = inspect.getsource(
-        DataInterpretationCommandService.prepare_apply_interpretation
-    )
-    guard_source = inspect.getsource(
-        DataInterpretationCommandService._ensure_apply_session_is_current
-    )
-
-    assert "_resolve_apply_resource_preflight" not in begin_source
-    assert "_admitted_reviewed_label_resources" not in begin_source
-    assert "checkpoint_apply_state" not in begin_source
-    assert "deepcopy(self.state)" not in begin_source
-    assert "session_identity" in begin_source
-    assert "_resolve_apply_resource_preflight" in prepare_source
-    assert "_admitted_reviewed_label_resources" in prepare_source
-    assert "_ensure_apply_session_is_current" in prepare_source
-    assert "session_identity_is_current" in guard_source
-
-
 def test_discovery_commit_publishes_prepared_state_without_commit_time_copy(
-    tmp_path: Path,
+    prepared_discovery,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    eeg_path = tmp_path / "sub-01_task-mi_raw.fif"
-    eeg_path.write_bytes(b"stable EEG header")
-    service, _dataset = _service()
-    plan = service.begin_interpretation_discovery(
-        ScanSourceCommand(source_path=str(eeg_path)),
-        application_boundary=PreparedCommandBoundary(
-            publication_generation=0,
-            publication_revision=0,
-            state=ApplicationStateSnapshot.empty(),
-        ),
-    )
-    prepared = service.prepare_interpretation_discovery(plan)
+    service, prepared = prepared_discovery
     assert service.state.snapshot().has_scan_result is False
 
     monkeypatch.setattr(
@@ -228,8 +198,11 @@ def test_apply_resource_preflight_publishes_scope_estimate_and_finalize_stages(
     eeg_path = tmp_path / "subject.bdf"
     eeg_path.write_bytes(b"header")
     service, _dataset = _service()
-    candidate = SimpleNamespace(
+    candidate = InterpretationCandidate(
         candidate_id="candidate-1",
+        scan_id="scan",
+        source_path=str(eeg_path),
+        source_kind="file",
         selected_eeg_files=[str(eeg_path)],
         label_carriers=[],
         content_identity={},
@@ -246,13 +219,12 @@ def test_apply_resource_preflight_publishes_scope_estimate_and_finalize_stages(
         lambda paths: _resource_preflight("safe", paths),
     )
 
-    preflight, receipt, reused = service._resolve_apply_resource_preflight(
+    preflight, reused = service._resolve_apply_resource_preflight(
         command=ApplyInterpretationCommand(candidate_id="candidate-1"),
         candidate=candidate,
     )
 
     assert preflight.risk_level is resource_guard.ResourceRiskLevel.SAFE
-    assert receipt is None
     assert reused is False
     assert stages == [
         "Binding reviewed import resource scope",
@@ -712,7 +684,7 @@ def test_review_blocks_bids_participants_before_scan_tsv_materialization(
     service, _dataset = _service()
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 100_000_000)
 
-    def _must_not_read_tsv(_path: Path) -> list[dict[str, str]]:
+    def _must_not_read_tsv(_path: Path) -> None:
         pytest.fail("participants.tsv was parsed before RAM admission")
 
     monkeypatch.setattr(
@@ -837,7 +809,7 @@ def test_reload_blocks_bids_channels_before_scan_tsv_materialization(
     service, _dataset = _service()
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 100_000_000)
 
-    def _must_not_read_tsv(_path: Path) -> list[dict[str, str]]:
+    def _must_not_read_tsv(_path: Path) -> None:
         pytest.fail("channels.tsv was parsed before RAM admission")
 
     monkeypatch.setattr(
@@ -1560,6 +1532,37 @@ def test_recipe_reload_compares_only_the_reviewed_recordings(tmp_path: Path) -> 
     assert summary["eeg_file_remap_options"] == []
 
 
+def test_apply_without_labels_clears_stale_embedded_choices_for_epoch(tmp_path: Path):
+    eeg = tmp_path / "subject_raw.fif"
+    _write_reviewed_epoch_fixture(eeg)
+    service = ApplicationService(Study())
+    try:
+        review = service.execute(
+            ReviewInterpretationCommand(
+                source_path=str(eeg),
+                choices={
+                    "skip_labels": True,
+                    "label_carrier": "embedded_events",
+                    "excluded_label_carriers": ["previous.csv"],
+                    "internal_event_selection": {"label_event_codes": ["left"]},
+                    "class_map": {"left": "Left"},
+                },
+            )
+        )
+        assert review.ok, review.message
+        result = service.execute(ApplyInterpretationCommand(confirmed=True))
+        assert result.ok, result.message
+        handoff = result.state.interpretation.epoch_handoff
+        assert handoff["label_source"] == "none"
+        applied = result.diagnostics["applied_interpretation"]
+        assert applied["skip_labels"] is True
+        assert applied["label_carrier"] == ""
+        assert applied["excluded_label_carriers"] == []
+        assert applied["class_map"] == {}
+    finally:
+        service.close()
+
+
 def test_reload_skip_label_recipe_does_not_rescan_external_label_sources(
     tmp_path: Path,
 ) -> None:
@@ -2164,7 +2167,6 @@ def test_apply_rechecks_resources_when_current_ram_invalidates_safe_review(
         service._resolve_apply_resource_preflight(
             command=ApplyInterpretationCommand(candidate_id=candidate.candidate_id),
             candidate=candidate,
-            reuse_safe_preview_admission=True,
         )
 
     assert checks == 1
@@ -2204,14 +2206,12 @@ def test_apply_rechecks_resources_when_platform_change_time_is_unreliable(
         _counted_check,
     )
 
-    preflight, receipt, reused = service._resolve_apply_resource_preflight(
+    preflight, reused = service._resolve_apply_resource_preflight(
         command=ApplyInterpretationCommand(candidate_id=candidate.candidate_id),
         candidate=candidate,
-        reuse_safe_preview_admission=True,
     )
 
     assert preflight.risk_level is resource_guard.ResourceRiskLevel.SAFE
-    assert receipt is None
     assert reused is False
     assert checks == 1
 
@@ -2251,14 +2251,12 @@ def test_apply_does_not_reuse_safe_review_for_different_resource_scope(
         _counted_check,
     )
 
-    preflight, receipt, reused = service._resolve_apply_resource_preflight(
+    preflight, reused = service._resolve_apply_resource_preflight(
         command=ApplyInterpretationCommand(candidate_id=candidate.candidate_id),
         candidate=changed_scope_candidate,
-        reuse_safe_preview_admission=True,
     )
 
     assert preflight.risk_level is resource_guard.ResourceRiskLevel.SAFE
-    assert receipt is None
     assert reused is False
     assert checks == 1
 
@@ -2382,8 +2380,10 @@ def test_repeated_preview_discards_admission_when_source_content_changes(
     assert payload["resource_preflight"]["admission_cache_reused"] is False
 
 
-def test_reusable_content_identity_matches_windows_paths_case_insensitively(
+@pytest.mark.parametrize("reliable", [False, True])
+def test_windows_reuses_case_insensitive_identity_only_with_reliable_change_time(
     monkeypatch: pytest.MonkeyPatch,
+    reliable: bool,
 ) -> None:
     service, _dataset = _service()
     candidate = SimpleNamespace(
@@ -2402,7 +2402,7 @@ def test_reusable_content_identity_matches_windows_paths_case_insensitively(
     monkeypatch.setattr(
         service_module,
         "_stat_change_time_is_reliable",
-        lambda: True,
+        lambda: reliable,
     )
     admission = SimpleNamespace(
         resource_reader=SimpleNamespace(
@@ -2412,50 +2412,9 @@ def test_reusable_content_identity_matches_windows_paths_case_insensitively(
     )
 
     reusable = service._latest_admitted_content_identities(
-        admission,
+        cast(Any, admission),
         expected_scan_id="scan-1",
     )
 
-    assert reusable == {
-        r"C:\Data\Subject\Run.set": {
-            "file_bytes": 123,
-            "sha256": "a" * 64,
-        }
-    }
-
-
-def test_windows_does_not_reuse_content_identity_without_reliable_change_time(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service, _dataset = _service()
-    candidate = SimpleNamespace(
-        scan_id="scan-1",
-        content_identity={
-            "files": [
-                {
-                    "path": r"C:\Data\Subject\Run.set",
-                    "file_bytes": 123,
-                    "sha256": "a" * 64,
-                }
-            ]
-        },
-    )
-    monkeypatch.setattr(service.state, "resolve_candidate", lambda _value: candidate)
-    monkeypatch.setattr(
-        service_module,
-        "_stat_change_time_is_reliable",
-        lambda: False,
-    )
-    admission = SimpleNamespace(
-        resource_reader=SimpleNamespace(
-            admitted_files={r"c:\data\subject\run.set": object()}
-        ),
-        bids_events_json_reader=SimpleNamespace(admitted_files={}),
-    )
-
-    reusable = service._latest_admitted_content_identities(
-        admission,
-        expected_scan_id="scan-1",
-    )
-
-    assert reusable == {}
+    expected = {r"C:\Data\Subject\Run.set": {"file_bytes": 123, "sha256": "a" * 64}}
+    assert reusable == (expected if reliable else {})

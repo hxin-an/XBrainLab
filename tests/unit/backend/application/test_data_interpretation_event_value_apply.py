@@ -14,6 +14,10 @@ from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.load_data.candidate import (
     InterpretationCandidate,
 )
+from XBrainLab.backend.load_data.event_values import (
+    derive_class_views,
+    external_label_decisions,
+)
 from XBrainLab.backend.load_data.label_carriers import (
     review_label_carriers,
 )
@@ -57,6 +61,84 @@ def test_apply_metadata_never_crosses_recordings_with_the_same_basename(
     )
     service.apply_candidate_metadata_to_loaded_data(candidate)
     assert [row.get_subject_name() for row in recordings] == expected
+
+
+@pytest.mark.parametrize("short_second", [False, True])
+def test_per_run_sequence_mapping_applies_as_one_batch(tmp_path, short_second):
+    recordings, plans, specs = [], [], []
+    for name in ("left", "right"):
+        folder = tmp_path / name
+        folder.mkdir()
+        path = str(folder / "same.fif")
+        carrier = folder / "same.csv"
+        carrier.write_text("classlabel\n1\n01\n", encoding="utf-8")
+        specs.append(
+            LabelResourceSpec(
+                path=str(carrier), label_field="classlabel", sequence_only=True
+            )
+        )
+        raw = Raw(
+            path,
+            mne.io.RawArray(
+                np.zeros((1, 100)), mne.create_info(["Cz"], 100, "eeg"), verbose=False
+            ),
+        )
+        events = np.array([[10, 0, 7], [20, 0, 7]])
+        raw.set_event(
+            events[:1] if short_second and name == "right" else events, {name: 7}
+        )
+        recordings.append(raw)
+        other = "right" if name == "left" else "left"
+        plans.append(
+            {
+                "path": str(carrier),
+                "format": "CSV",
+                "selected_target_file": path,
+                "placement_review": {"status": "ready"},
+                "time_model": "trial_order",
+                "granularity": "trial",
+                "selected_label_field": "classlabel",
+                "placement_method": "eeg_event",
+                "selected_target_event_codes": [name],
+                "value_decisions": external_label_decisions({"1": name, "01": other}),
+            }
+        )
+    class_map, mappings = derive_class_views(plans)
+    assert class_map == {}
+    paths = [spec.path for spec in specs]
+    candidate = InterpretationCandidate(
+        candidate_id="c",
+        scan_id="s",
+        source_path=str(tmp_path),
+        source_kind="folder",
+        selected_eeg_files=list(mappings),
+        label_carriers=paths,
+        label_carrier_plan=plans,
+        class_map=class_map,
+    )
+    recorded = []
+    service = DataInterpretationApplyService(
+        recordings,
+        data_filepath=lambda raw: raw.get_filepath(),
+        record_label_import=lambda **kwargs: recorded.append(kwargs["plan"]),
+    )
+    resources = admit_label_resources(specs, check_import_resource_preflight(paths))
+    result = service.apply_label_carriers(candidate, resources)
+    if short_second:
+        assert result["status"] == "failed"
+        assert not recorded
+        for raw, name in zip(recordings, ("left", "right"), strict=True):
+            assert not raw.is_labels_imported()
+            assert raw.get_event_list()[1] == {name: 7}
+    else:
+        assert result["status"] == "applied"
+        assert recorded[0].label_configs == {
+            path: {"target_event_codes": [Path(path).parent.name]} for path in paths
+        }
+        for raw, name in zip(recordings, ("left", "right"), strict=True):
+            other = "right" if name == "left" else "left"
+            assert raw.get_event_list()[1] == {name: 1, other: 2}
+            assert raw.get_event_list()[0][:, 0].tolist() == [10, 20]
 
 
 def test_generic_timestamp_apply_keeps_semantic_annotations_and_class_only_events(

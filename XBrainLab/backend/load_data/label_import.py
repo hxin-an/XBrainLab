@@ -35,39 +35,9 @@ class LabelImportService:
     Supports checked batch mapping and atomic label application.
     """
 
-    def apply_labels_batch_checked(
-        self,
-        target_files: Sequence[Any],
-        label_map: Mapping[str, LabelPayload],
-        file_mapping: Mapping[str, str],
-        mapping: Mapping[Any, str],
-        selected_event_names: Collection[str] | None = None,
-    ) -> int:
-        """Apply one atomic batch and preserve its validation failure contract."""
-        matched = self._mapped_label_targets(target_files, label_map, file_mapping)
-        if len(matched) != len(target_files):
-            logger.error(
-                "Atomic label batches require one valid label mapping for every "
-                "target; no labels were applied."
-            )
-            raise AtomicLabelApplyError(
-                operation_name="label batch",
-                phase="preparation",
-                cause=ValueError(
-                    "Each selected EEG file requires exactly one loaded label source."
-                ),
-            )
-        timestamp_matches = [
-            item for item in matched if self._is_timestamp_labels(item[2])
-        ]
-        if timestamp_matches and (
-            len(timestamp_matches) != len(matched)
-            or not all(isinstance(data, Raw) for data, _name, _labels in matched)
-        ):
-            logger.error(
-                "Timestamp label batches cannot mix placement modes or non-Raw "
-                "targets; no labels were applied."
-            )
+    def apply_labels_batch_checked(self, operations: list[LabelOperation]) -> int:
+        """Apply a fully paired sequence batch with per-recording decisions."""
+        if any(self._is_timestamp_labels(labels) for _, labels, _, _ in operations):
             raise AtomicLabelApplyError(
                 operation_name="label batch",
                 phase="preparation",
@@ -75,31 +45,9 @@ class LabelImportService:
                     "A label batch cannot mix timestamp and sequence placement modes."
                 ),
             )
-        mode = "timestamp" if timestamp_matches else "sequence"
-        operations = [
-            (target, labels, mapping, selected_event_names)
-            for target, _label_name, labels in matched
-        ]
         return self._apply_label_operations_atomically(
-            operations,
-            operation_name=f"{mode} label batch",
-            success_count=len(matched),
+            operations, operation_name="sequence label batch"
         )
-
-    @staticmethod
-    def _mapped_label_targets(
-        target_files: Sequence[Any],
-        label_map: Mapping[str, LabelPayload],
-        file_mapping: Mapping[str, str],
-    ) -> list[tuple[Any, str, LabelPayload]]:
-        matched: list[tuple[Any, str, LabelPayload]] = []
-        for data in target_files:
-            data_path = data.get_filepath()
-            label_name = file_mapping.get(data_path)
-            if label_name is None or label_name not in label_map:
-                continue
-            matched.append((data, label_name, label_map[label_name]))
-        return matched
 
     @staticmethod
     def _is_timestamp_labels(labels: LabelPayload) -> bool:
@@ -134,7 +82,6 @@ class LabelImportService:
         return self._apply_label_operations_atomically(
             prepared,
             operation_name=operation_name,
-            success_count=len(prepared),
         )
 
     def _apply_label_operations_atomically(
@@ -142,7 +89,6 @@ class LabelImportService:
         operations: list[LabelOperation],
         *,
         operation_name: str,
-        success_count: int,
     ) -> int:
         staged: list[tuple[Any, Any]] = []
         try:
@@ -197,7 +143,7 @@ class LabelImportService:
                 phase="commit",
                 cause=exc,
             ) from exc
-        return success_count
+        return len(operations)
 
     def _commit_staged_label_states_atomically(
         self,

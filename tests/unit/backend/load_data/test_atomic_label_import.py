@@ -151,51 +151,50 @@ class TestApplyLabelsToSingleFile:
 
 
 class TestApplyLabelsBatchChecked:
-    @pytest.mark.parametrize(
-        ("second_source", "second_labels", "reason"),
-        [
-            (
-                "second.csv",
-                [
-                    {"onset": 1.0, "duration": 0.0, "label": "left"},
-                    {"onset": 3.0, "duration": 0.0, "label": "left"},
-                ],
-                "outside",
-            ),
-            ("second.mat", [1], "mix timestamp and sequence"),
-        ],
-    )
-    def test_invalid_timestamp_batch_keeps_all_files_intact(
-        self, service, second_source, second_labels, reason
-    ):
+    def test_invalid_timestamp_batch_keeps_all_files_intact(self, service):
         first, second = _recording("first"), _recording("second")
+        valid = {"onset": 1.0, "duration": 0.0, "label": "left"}
+        outside = {**valid, "onset": 3.0}
         with pytest.raises(AtomicLabelApplyError) as raised:
-            service.apply_labels_batch_checked(
-                [first, second],
-                {
-                    "first.csv": [{"onset": 1.0, "duration": 0.0, "label": "left"}],
-                    second_source: second_labels,
-                },
-                {
-                    first.get_filepath(): "first.csv",
-                    second.get_filepath(): second_source,
-                },
-                {"left": "Left", 1: "Right"},
+            service.apply_timestamp_labels_atomically(
+                [
+                    (first, [valid], {"left": "Left"}),
+                    (second, [valid, outside], {"left": "Left"}),
+                ]
             )
-
         assert raised.value.phase == "preparation"
-        assert isinstance(raised.value.cause, ValueError)
-        assert reason in str(raised.value.cause)
+        assert "outside" in str(raised.value.cause)
+        _assert_unchanged(first, second)
+
+    def test_mixed_batch_fails_before_staging(self, service):
+        first, second = _recording("first"), _recording("second")
+        with (
+            patch.object(service, "apply_labels_to_single_file") as prepare,
+            pytest.raises(AtomicLabelApplyError) as raised,
+        ):
+            service.apply_labels_batch_checked(
+                [
+                    (first, [1, 2], {1: "A", 2: "B"}, {"trial"}),
+                    (
+                        second,
+                        [{"onset": 1.0, "duration": 0.0, "label": "left"}],
+                        {"left": "Left"},
+                        None,
+                    ),
+                ]
+            )
+        prepare.assert_not_called()
+        assert raised.value.phase == "preparation"
+        assert "mix timestamp and sequence" in str(raised.value.cause)
         _assert_unchanged(first, second)
 
     def test_batch_success(self, service):
         first, second = _recording("first"), _recording("second")
         result = service.apply_labels_batch_checked(
-            [first, second],
-            {"second.txt": [2, 1], "first.txt": [1, 2]},
-            {second.get_filepath(): "second.txt", first.get_filepath(): "first.txt"},
-            {1: "A", 2: "B"},
-            {"trial"},
+            [
+                (first, [1, 2], {1: "A", 2: "B"}, {"trial"}),
+                (second, [2, 1], {1: "A", 2: "B"}, {"trial"}),
+            ]
         )
         assert result == 2
         for target, expected in (
@@ -210,42 +209,20 @@ class TestApplyLabelsBatchChecked:
     def test_batch_accepts_numpy_sequence_labels(self, service):
         data = _recording("numpy")
         result = service.apply_labels_batch_checked(
-            [data],
-            {"labels.mat": np.asarray([1, 2, 1])},
-            {data.get_filepath(): "labels.mat"},
-            {1: "Left", 2: "Right"},
-            {"trial", "cue"},
+            [
+                (
+                    data,
+                    np.asarray([1, 2, 1]),
+                    {1: "Left", 2: "Right"},
+                    {"trial", "cue"},
+                ),
+            ]
         )
         assert result == 1
         assert data.is_labels_imported() is True
         events, event_id = data.get_event_list()
         np.testing.assert_array_equal(events, [[25, 0, 1], [60, 0, 2], [95, 0, 1]])
         assert event_id == {"Left": 1, "Right": 2}
-
-    @pytest.mark.parametrize("match", ["partial", "none", "unloaded"])
-    def test_incomplete_match_fails_before_preparation(self, service, match):
-        first = _recording("first")
-        targets = [first]
-        sources = {}
-        mapping = {}
-        if match == "partial":
-            targets.append(_recording("second"))
-            sources["labels.txt"] = [1, 2]
-            mapping[first.get_filepath()] = "labels.txt"
-        elif match == "unloaded":
-            mapping[first.get_filepath()] = "missing.txt"
-
-        with (
-            patch.object(service, "apply_labels_to_single_file") as prepare,
-            pytest.raises(AtomicLabelApplyError) as raised,
-        ):
-            service.apply_labels_batch_checked(
-                targets, sources, mapping, {1: "A", 2: "B"}, {"trial"}
-            )
-        prepare.assert_not_called()
-        assert raised.value.phase == "preparation"
-        assert isinstance(raised.value.cause, ValueError)
-        _assert_unchanged(*targets)
 
     @pytest.mark.parametrize("phase", ["preparation", "commit"])
     def test_batch_late_failure_restores_every_target(self, service, phase):
@@ -272,14 +249,10 @@ class TestApplyLabelsBatchChecked:
             pytest.raises(AtomicLabelApplyError) as raised,
         ):
             service.apply_labels_batch_checked(
-                [first, second],
-                {"first.mat": [1, 2], "second.mat": [2, 1]},
-                {
-                    first.get_filepath(): "first.mat",
-                    second.get_filepath(): "second.mat",
-                },
-                {1: "left", 2: "right"},
-                {"trial"},
+                [
+                    (first, [1, 2], {1: "left", 2: "right"}, {"trial"}),
+                    (second, [2, 1], {1: "left", 2: "right"}, {"trial"}),
+                ]
             )
 
         assert raised.value.phase == phase

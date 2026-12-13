@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import math
-from collections.abc import Callable, Iterable, Sequence
-from numbers import Real
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
 
@@ -13,7 +13,6 @@ import numpy as np
 
 from XBrainLab.backend.dataset.recording import (
     SOURCE_CONTENT_IDENTITY_RUNTIME_KEY,
-    Raw,
     normalize_source_content_identity,
 )
 from XBrainLab.backend.event_semantics import (
@@ -30,15 +29,19 @@ from XBrainLab.backend.load_data.bids import (
 )
 from XBrainLab.backend.load_data.bids_channels import apply_bids_channel_review
 from XBrainLab.backend.load_data.candidate import InterpretationCandidate
+from XBrainLab.backend.load_data.choices import carrier_targets, target_event_codes
 from XBrainLab.backend.load_data.content_identity import assert_review_content_unchanged
 from XBrainLab.backend.load_data.event_loader import timestamp_rows_from_sample_index
 from XBrainLab.backend.load_data.event_values import (
     class_map_from_value_decisions,
-    filter_kept_label_values,
+    kept_label_decision,
+    normalized_label_decisions,
 )
 from XBrainLab.backend.load_data.internal_events import resolve_run_event_mappings
 from XBrainLab.backend.load_data.label_import import (
     LabelImportService,
+    LabelOperation,
+    TimestampLabelOperation,
 )
 from XBrainLab.backend.load_data.label_resource_reader import (
     AdmittedLabelResourceReader,
@@ -97,6 +100,17 @@ class TimestampLabelStateUnknownError(ApplicationError):
                 "rollback_failures": rollback_failures,
             },
         )
+
+
+@dataclass
+class _LabelTarget:
+    """One recording and its own selection from a possibly shared carrier."""
+
+    recording: Any
+    path: str
+    plan: dict[str, Any]
+    class_map: dict[str, str]
+    labels: Any
 
 
 class DataInterpretationApplyService:
@@ -233,7 +247,10 @@ class DataInterpretationApplyService:
 
         groups: dict[str, list[dict[str, Any]]] = {}
         for item in candidate.label_carrier_plan:
-            placement = self._automatic_label_mode(item, candidate.class_map)
+            # Conflicting run meanings intentionally leave the global map empty.
+            placement = self._automatic_label_mode(
+                item, self._class_map_for_target(candidate, {}, item)
+            )
             if placement is not None:
                 groups.setdefault(placement, []).append(item)
         if not groups:
@@ -259,101 +276,22 @@ class DataInterpretationApplyService:
                 "Reviewed external labels require an admitted bounded reader."
             )
 
-        target_files = list(self._recordings)
-        if not target_files:
+        if not self._recordings:
             return {
                 "status": "skipped",
                 "reason": "Automatic label application found no loaded EEG files.",
             }
 
-        file_mapping, reason = self._reviewed_label_file_mapping(
-            applicable,
-            target_files,
-        )
-        if reason:
-            return {"status": "skipped", "reason": reason}
-
-        carrier_label = ", ".join(
-            str(item.get("path") or "").strip() for item in applicable
-        )
-        mapped_target_files = [
-            target
-            for target in target_files
-            if self._data_filepath(target) in file_mapping
-        ]
-        if not mapped_target_files:
-            return {
-                "status": "skipped",
-                "reason": "Reviewed label carriers did not map to any loaded EEG file.",
-            }
-
+        paths = [self._data_filepath(target) for target in self._recordings]
+        pairing = resolve_label_file_pairing(applicable, paths)
+        if not pairing.complete:
+            return {"status": "skipped", "reason": pairing.blocking_reason()}
+        file_mapping = pairing.file_mapping
         try:
             if recheck_content_identity:
                 self._assert_reviewed_label_content_is_current(candidate)
-            bids_placement: list[dict[str, Any]] = []
-            mapping = self._label_import_mapping_from_class_map(candidate.class_map)
-            if mode == "event_code":
-                label_map, count = self._apply_reviewed_event_code_label_map(
-                    mapped_target_files,
-                    applicable,
-                    file_mapping,
-                    candidate,
-                    label_resources,
-                )
-                selected_event_names = None
-            else:
-                label_map = self._load_reviewed_label_map(
-                    applicable,
-                    mode,
-                    label_resources,
-                )
-                selected_event_names = (
-                    self._selected_event_names_for_sequence_plans(applicable)
-                    if mode == "sequence"
-                    else None
-                )
-                count = 0
-            if mode in {"timestamp", "anchored"}:
-                count, bids_placement = self._apply_reviewed_timestamp_label_map(
-                    mapped_target_files,
-                    applicable,
-                    label_map,
-                    file_mapping,
-                    candidate,
-                )
-            elif mode == "sequence":
-                count = self._apply_reviewed_mapped_label_map(
-                    target_files=mapped_target_files,
-                    label_plans=applicable,
-                    label_map=label_map,
-                    file_mapping=file_mapping,
-                    default_mapping=mapping,
-                    selected_event_names=selected_event_names,
-                    candidate=candidate,
-                )
-            self._ensure_all_mapped_labels_applied(count, len(mapped_target_files))
-            plan = LabelImportPlan(
-                target_indices=list(range(len(mapped_target_files))),
-                label_paths=sorted(label_map),
-                mapping=mapping,
-                file_mapping=file_mapping,
-                mode=mode,
-            )
-            record = self._record_label_import(
-                plan=plan,
-                mode=mode,
-                target_files=mapped_target_files,
-                file_mapping=file_mapping,
-                selected_event_names=selected_event_names,
-                success_count=count,
-            )
-            self._record_epoch_hints(
-                candidate=candidate,
-                label_plans=applicable,
-                target_files=mapped_target_files,
-                file_mapping=file_mapping,
-                label_map=label_map,
-                mode=mode,
+            return self._apply_paired_labels(
+                candidate, applicable, mode, file_mapping, label_resources
             )
         except AtomicLabelStateUnknownError as exc:
             raise TimestampLabelStateUnknownError(exc) from exc
@@ -377,19 +315,71 @@ class DataInterpretationApplyService:
         except Exception as exc:
             logger.error(
                 "Failed to apply reviewed label carrier %s: %s",
-                carrier_label,
+                ", ".join(file_mapping.values()),
                 exc,
                 exc_info=True,
             )
             return {"status": "failed", "reason": str(exc), "success_count": 0}
 
-        if count <= 0:
-            return {
-                "status": "failed",
-                "reason": "Reviewed label carrier did not match any loaded EEG file.",
-                "success_count": 0,
-            }
+    def _apply_paired_labels(
+        self,
+        candidate: InterpretationCandidate,
+        applicable: list[dict[str, Any]],
+        mode: str,
+        file_mapping: dict[str, str],
+        label_resources: AdmittedLabelResourceReader,
+    ) -> dict[str, Any]:
+        target_files = list(self._recordings)
+        label_map = self._load_reviewed_label_map(applicable, mode, label_resources)
+        targets = self._label_targets(candidate, applicable, file_mapping, label_map)
+        selected_event_names: set[str] | None = None
+        configs: dict[str, dict[str, Any]] = {}
+        bids_placement: list[dict[str, Any]] = []
+        if mode == "event_code":
+            count = self._apply_reviewed_event_code_label_map(targets)
+        elif mode == "sequence":
+            operations: list[LabelOperation] = []
+            selected_event_names = set()
+            for target in targets:
+                names = self._sequence_target_event_names(target.plan)
+                selected_event_names.update(names)
+                if len(label_map) > 1:
+                    configs[file_mapping[target.path]] = {
+                        "target_event_codes": sorted(names)
+                    }
+                operations.append(
+                    (
+                        target.recording,
+                        target.labels,
+                        self._label_import_mapping_from_class_map(target.class_map),
+                        names,
+                    )
+                )
+            count = LabelImportService().apply_labels_batch_checked(operations)
+        else:
+            count, bids_placement = self._apply_reviewed_timestamp_label_map(targets)
+        if count != len(target_files):
+            raise ValueError(
+                f"Applied labels to {count}/{len(target_files)} mapped EEG file(s)."
+            )
         label_carriers = sorted(label_map)
+        plan = LabelImportPlan(
+            target_indices=list(range(len(target_files))),
+            label_paths=label_carriers,
+            label_configs=configs,
+            mapping=dict(candidate.class_map),
+            file_mapping=file_mapping,
+            mode=mode,
+        )
+        record = self._record_label_import(
+            plan=plan,
+            mode=mode,
+            target_files=target_files,
+            file_mapping=file_mapping,
+            selected_event_names=selected_event_names,
+            success_count=count,
+        )
+        self._record_epoch_hints(candidate, targets, mode)
         result = {
             "status": "applied",
             "success_count": int(count),
@@ -449,88 +439,77 @@ class DataInterpretationApplyService:
         path = str(plan.get("path") or "").strip()
         return Path(path).name if path else "unnamed label carrier"
 
-    @staticmethod
-    def _ensure_all_mapped_labels_applied(count: int, expected: int) -> None:
-        if count == expected:
-            return
-        raise ValueError(
-            f"Applied labels to {count}/{expected} mapped EEG file(s).",
-        )
-
-    def _apply_reviewed_event_code_label_map(
+    def _label_targets(
         self,
-        target_files: list[Any],
-        label_plans: list[dict[str, Any]],
-        file_mapping: dict[str, str],
         candidate: InterpretationCandidate,
-        label_resources: AdmittedLabelResourceReader,
-    ) -> tuple[dict[str, Any], int]:
-        label_map = self._load_event_code_label_map(
-            label_plans,
-            label_resources,
-        )
-        plan_by_path = {
-            str(plan.get("path") or "").strip(): plan for plan in label_plans
+        plans: list[dict[str, Any]],
+        file_mapping: dict[str, str],
+        label_map: dict[str, Any],
+    ) -> list[_LabelTarget]:
+        by_path = {str(plan["path"]).strip(): plan for plan in plans}
+        carriers = {
+            normalized_path_identity(path): carrier
+            for path, carrier in file_mapping.items()
         }
-        success_count = 0
-        for target in target_files:
-            data_path = self._data_filepath(target)
-            carrier_path = file_mapping.get(data_path)
-            if carrier_path is None:
-                continue
-            code_rows = label_map.get(carrier_path)
-            if not code_rows:
-                continue
-            mapping = self._mapping_for_target(
-                candidate,
-                target,
-                plan=plan_by_path.get(carrier_path),
+        selected = {
+            normalized_path_identity(path): path
+            for path in candidate.selected_eeg_files
+        }
+        runs = resolve_run_event_mappings(
+            candidate.selected_eeg_files,
+            candidate.run_event_mappings,
+            metadata=candidate.metadata,
+            carrier_targets={
+                path: carriers[key] for key, path in selected.items() if key in carriers
+            },
+            label_carriers=candidate.label_carriers,
+        )
+        targets = []
+        for recording in self._recordings:
+            path = self._data_filepath(recording)
+            carrier = file_mapping[path]
+            plan = bids_plan_for_target(by_path[carrier], path)
+            run = runs.get(selected.get(normalized_path_identity(path), ""), {})
+            targets.append(
+                _LabelTarget(
+                    recording,
+                    path,
+                    plan,
+                    self._class_map_for_target(candidate, run, plan),
+                    label_map[carrier],
+                )
             )
-            events, _event_id = target.get_event_list()
-            remapped_events, remapped_event_id = self._remap_events_by_label_codes(
-                events,
-                code_rows,
-                mapping,
+        return targets
+
+    def _apply_reviewed_event_code_label_map(self, targets: list[_LabelTarget]) -> int:
+        for target in targets:
+            events, _event_id = target.recording.get_event_list()
+            mapping = self._label_import_mapping_from_class_map(target.class_map)
+            target.recording.set_event(
+                *self._remap_events_by_label_codes(events, target.labels, mapping)
             )
-            target.set_event(remapped_events, remapped_event_id)
-            setter = getattr(target, "set_labels_imported", None)
+            setter = getattr(target.recording, "set_labels_imported", None)
             if callable(setter):
                 setter(True)
-            success_count += 1
-        return label_map, success_count
+        return len(targets)
 
-    def _load_event_code_label_map(
-        self,
-        label_plans: list[dict[str, Any]],
-        label_resources: AdmittedLabelResourceReader,
-    ) -> dict[str, list[dict[str, str]]]:
-        label_map: dict[str, list[dict[str, str]]] = {}
-        for carrier in label_plans:
-            carrier_path = str(carrier.get("path") or "").strip()
-            code_field = str(carrier.get("selected_anchor") or "").strip()
-            label_field = str(carrier.get("selected_label_field") or "").strip()
-            if not carrier_path or not code_field or not label_field:
-                raise ValueError(
-                    "Reviewed event-code label carrier is missing code or label field.",
-                )
-            loaded = label_resources.load(carrier_path)
-            if not isinstance(loaded, list) or not all(
-                isinstance(row, dict) for row in loaded
-            ):
-                raise ValueError(
-                    "Event-code label carrier did not produce row records."
-                )
-            rows = []
-            for item in loaded:
-                code = str(item.get("onset") or "").strip()
-                label = str(item.get("label") or "").strip()
-                if code and label:
-                    rows.append({"event_code": code, "label": label})
-            rows = self._filter_reviewed_label_values(rows, carrier)
-            if not rows:
-                raise ValueError("Event-code label carrier contains no usable rows.")
-            label_map[carrier_path] = rows
-        return label_map
+    def _event_code_rows(
+        self, loaded: Any, carrier: dict[str, Any]
+    ) -> list[dict[str, str]]:
+        if not isinstance(loaded, list) or not all(
+            isinstance(row, dict) for row in loaded
+        ):
+            raise ValueError("Event-code label carrier did not produce row records.")
+        rows = []
+        for item in loaded:
+            code = str(item.get("onset") or "").strip()
+            label = str(item.get("label") or "").strip()
+            if code and label:
+                rows.append({"event_code": code, "label": label})
+        rows = self._filter_reviewed_label_values(rows, carrier)
+        if not rows:
+            raise ValueError("Event-code label carrier contains no usable rows.")
+        return rows
 
     @staticmethod
     def _remap_events_by_label_codes(
@@ -548,26 +527,20 @@ class DataInterpretationApplyService:
             if existing is not None and existing != label:
                 raise ValueError(f"Event code {code} maps to multiple labels.")
             code_to_label[code] = label
-        event_array = events.copy()
         selected_rows: list[Any] = []
-        label_to_code: dict[str, int] = {}
         event_id: dict[str, int] = {}
-        for row in event_array:
+        for row in events:
             event_code = str(row[-1]).strip()
             if event_code not in code_to_label:
                 continue
             label_value = code_to_label[event_code]
             display_name = str(mapping.get(label_value, label_value)).strip()
-            if display_name not in label_to_code:
-                next_code = len(label_to_code) + 1
-                label_to_code[display_name] = next_code
-                event_id[display_name] = next_code
             updated = row.copy()
-            updated[-1] = label_to_code[display_name]
+            updated[-1] = event_id.setdefault(display_name, len(event_id) + 1)
             selected_rows.append(updated)
         if not selected_rows:
             raise ValueError("No EEG events matched reviewed event-code labels.")
-        return np.asarray(selected_rows, dtype=event_array.dtype), event_id
+        return np.asarray(selected_rows, dtype=events.dtype), event_id
 
     def record_internal_epoch_hints(
         self,
@@ -601,8 +574,7 @@ class DataInterpretationApplyService:
                 continue
             class_map = self._class_map_for_target(
                 candidate,
-                data,
-                run_mapping=run_mappings.get(
+                run_mappings.get(
                     normalized_path_identity(self._data_filepath(data)), {}
                 ),
             )
@@ -643,8 +615,8 @@ class DataInterpretationApplyService:
 
         return sorted_event_codes(values)
 
-    @staticmethod
     def _load_reviewed_label_map(
+        self,
         label_plans: list[dict[str, Any]],
         mode: str,
         label_resources: AdmittedLabelResourceReader,
@@ -654,83 +626,64 @@ class DataInterpretationApplyService:
             carrier_path = str(carrier.get("path") or "").strip()
             label_field = str(carrier.get("selected_label_field") or "").strip()
             anchor = str(carrier.get("selected_anchor") or "").strip()
-            needs_anchor = mode in {"timestamp", "anchored"}
+            needs_anchor = mode != "sequence"
             if not carrier_path or not label_field or (needs_anchor and not anchor):
+                if mode == "event_code":
+                    raise ValueError(
+                        "Reviewed event-code label carrier is missing "
+                        "code or label field."
+                    )
                 raise ValueError(
                     "Reviewed label carrier is missing label field or anchor.",
                 )
             labels = label_resources.load(carrier_path)
-            label_map[carrier_path] = (
-                labels
-                if mode == "timestamp"
-                else DataInterpretationApplyService._filter_reviewed_label_values(
-                    labels,
-                    carrier,
-                )
-            )
+            if mode == "event_code":
+                labels = self._event_code_rows(labels, carrier)
+            elif mode == "sequence":
+                labels = self._filter_reviewed_label_values(labels, carrier)
+            label_map[carrier_path] = labels
         return label_map
 
     def _apply_reviewed_timestamp_label_map(
-        self,
-        target_files: list[Any],
-        label_plans: list[dict[str, Any]],
-        label_map: dict[str, Any],
-        file_mapping: dict[str, str],
-        candidate: InterpretationCandidate,
+        self, targets: list[_LabelTarget]
     ) -> tuple[int, list[dict[str, Any]]]:
-        plan_by_path = {
-            str(plan.get("path") or "").strip(): plan for plan in label_plans
-        }
         placement_records: list[dict[str, Any]] = []
-        prepared: list[tuple[Any, str, str, dict[str, Any], list[dict[str, Any]]]] = []
-        source_label_map = dict(label_map)
-        for target in target_files:
-            data_path = self._data_filepath(target)
-            carrier_path = file_mapping.get(data_path)
-            if not carrier_path or carrier_path not in label_map:
-                continue
-            plan = bids_plan_for_target(plan_by_path.get(carrier_path, {}), data_path)
-            labels = source_label_map[carrier_path]
+        operations: list[TimestampLabelOperation] = []
+        for target in targets:
+            plan = target.plan
             labels, placement_record = prepare_bids_timestamp_rows_for_placement(
-                labels,
-                plan,
+                target.labels, plan
             )
-            labels = self._filter_reviewed_label_values(labels, plan)
-            labels = self._timestamp_row_records(labels)
-            labels = self._timestamp_rows_with_value_decisions(labels, plan)
-            if self._plan_uses_sample_index(plan):
+            labels = self._timestamp_rows_with_value_decisions(
+                self._timestamp_row_records(labels), plan
+            )
+            if str(plan.get("time_model") or "").strip().lower() == "sample_index":
                 labels = timestamp_rows_from_sample_index(
                     labels,
-                    sfreq=self._target_sample_frequency(target),
-                    first_samp=self._target_first_sample(target),
+                    sfreq=self._target_sample_frequency(target.recording),
+                    first_samp=self._target_first_sample(target.recording),
                     sample_index_base=str(plan.get("sample_index_base") or ""),
                     sample_index_origin=str(plan.get("sample_index_origin") or ""),
                 )
-            label_map[carrier_path] = labels
+            target.labels = labels
             if placement_record is not None:
                 placement_records.append(placement_record)
-            prepared.append(
+            operations.append(
                 (
-                    target,
-                    data_path,
-                    carrier_path,
-                    self._mapping_for_target(candidate, target, plan=plan),
+                    target.recording,
                     labels,
+                    self._label_import_mapping_from_class_map(target.class_map),
                 )
             )
-        success_count = self._apply_timestamp_targets_atomically(prepared)
-        return success_count, placement_records
-
-    @staticmethod
-    def _plan_uses_sample_index(plan: dict[str, Any]) -> bool:
-        return str(plan.get("time_model") or "").strip().lower() == "sample_index"
+        count = LabelImportService().apply_timestamp_labels_atomically(operations)
+        return count, placement_records
 
     @staticmethod
     def _timestamp_row_records(labels: Any) -> list[dict[str, Any]]:
         if isinstance(labels, list):
             if not all(isinstance(item, dict) for item in labels):
                 raise ValueError("Timestamp label payload contains a non-row value.")
-            return [dict(item) for item in labels]
+            return labels
         array = np.asarray(labels)
         if array.ndim != 2 or array.shape[1] != 3:
             raise ValueError("Sample-anchored labels are not MNE event rows.")
@@ -751,28 +704,14 @@ class DataInterpretationApplyService:
         raw_decisions = plan.get("value_decisions")
         if not isinstance(raw_decisions, dict):
             return [dict(row) for row in labels]
-        decisions = {
-            DataInterpretationApplyService._label_value_key(key): value
-            for key, value in raw_decisions.items()
-            if DataInterpretationApplyService._label_value_key(key)
-            and isinstance(value, dict)
-        }
+        decisions = normalized_label_decisions(raw_decisions)
         enriched: list[dict[str, Any]] = []
-        for row_index, item in enumerate(labels, start=1):
+        for item in labels:
+            decision = kept_label_decision(item.get("label"), decisions)
+            if decision is None:
+                continue
+            row_index = len(enriched) + 1
             row = dict(item)
-            raw_value = DataInterpretationApplyService._label_value_key(
-                row.get("label")
-            )
-            decision = decisions.get(raw_value)
-            if not isinstance(decision, dict) or decision.get("decision") != "resolved":
-                raise ValueError(
-                    f"Timestamp label row {row_index} has no resolved semantic "
-                    f"decision for {raw_value or 'an empty value'}.",
-                )
-            if decision.get("keep_event") is not True:
-                raise ValueError(
-                    "Timestamp semantic enrichment received an excluded label row.",
-                )
             use_as_class = decision.get("use_as_class")
             if not isinstance(use_as_class, bool):
                 raise ValueError(
@@ -790,31 +729,9 @@ class DataInterpretationApplyService:
             enriched.append(row)
         return enriched
 
-    def _apply_timestamp_targets_atomically(
-        self,
-        prepared: list[tuple[Any, str, str, dict[Any, str], list[dict[str, Any]]]],
-    ) -> int:
-        if not prepared:
-            return 0
-        operations = [
-            (cast(Raw, target), labels, mapping)
-            for target, _data_path, _carrier_path, mapping, labels in prepared
-        ]
-        return LabelImportService().apply_timestamp_labels_atomically(operations)
-
     @staticmethod
     def _python_scalar(value: Any) -> Any:
         return value.item() if isinstance(value, np.generic) else value
-
-    @staticmethod
-    def _label_value_key(value: Any) -> str:
-        value = DataInterpretationApplyService._python_scalar(value)
-        if isinstance(value, Real) and not isinstance(value, bool):
-            numeric = float(value)
-            if not math.isfinite(numeric):
-                return ""
-            return str(int(numeric)) if numeric.is_integer() else str(value).strip()
-        return str(value or "").strip()
 
     @staticmethod
     def _target_sample_frequency(target: Any) -> float:
@@ -847,40 +764,23 @@ class DataInterpretationApplyService:
 
     def _record_epoch_hints(
         self,
-        *,
         candidate: InterpretationCandidate,
-        label_plans: list[dict[str, Any]],
-        target_files: list[Any],
-        file_mapping: dict[str, str],
-        label_map: dict[str, Any],
+        targets: list[_LabelTarget],
         mode: str,
     ) -> None:
-        plan_by_path = {
-            str(plan.get("path") or "").strip(): plan for plan in label_plans
-        }
-        for target in target_files:
-            setter = getattr(target, "set_runtime_detail", None)
-            if not callable(setter):
-                continue
-            carrier_path = file_mapping.get(self._data_filepath(target), "")
-            plan = plan_by_path.get(carrier_path)
-            if not plan:
-                continue
-            plan = bids_plan_for_target(plan, self._data_filepath(target))
-            setter(
-                EPOCH_HINT_KEY,
-                self._epoch_hint_from_label_plan(
-                    plan,
-                    candidate=candidate,
-                    class_map=self._class_map_for_target(
-                        candidate,
-                        target,
-                        plan=plan,
+        for target in targets:
+            setter = getattr(target.recording, "set_runtime_detail", None)
+            if callable(setter):
+                setter(
+                    EPOCH_HINT_KEY,
+                    self._epoch_hint_from_label_plan(
+                        target.plan,
+                        candidate=candidate,
+                        class_map=target.class_map,
+                        labels=target.labels,
+                        mode=mode,
                     ),
-                    labels=label_map.get(carrier_path),
-                    mode=mode,
-                ),
-            )
+                )
 
     def _epoch_hint_from_label_plan(
         self,
@@ -965,14 +865,9 @@ class DataInterpretationApplyService:
             return None
         row_evidence = review.get("row_evidence")
         if not isinstance(row_evidence, list):
-            return {
-                "duration_stats": {},
-                "placement_event_count": 0,
-                "unknown_duration_count": 0,
-                "unknown_duration_rows": [],
-            }
+            row_evidence = []
         values: list[float] = []
-        selected_rows: list[dict[str, Any]] = []
+        selected_count = 0
         unknown_rows: list[int] = []
         for row in row_evidence:
             if not isinstance(row, dict) or row.get("placement_status") != "usable":
@@ -983,34 +878,22 @@ class DataInterpretationApplyService:
                 or value_decision.get("use_as_class") is not True
             ):
                 continue
-            selected_rows.append(row)
-            if row.get("duration_provenance") != "known":
-                if row.get("row") is not None:
-                    unknown_rows.append(int(row["row"]))
-                continue
-            raw_duration = row.get(
-                "placement_duration_seconds", row.get("raw_duration")
-            )
-            if raw_duration is None:
-                if row.get("row") is not None:
-                    unknown_rows.append(int(row["row"]))
-                continue
-            try:
-                value = float(cast(Any, raw_duration))
-            except (TypeError, ValueError):
-                if row.get("row") is not None:
-                    unknown_rows.append(int(row["row"]))
-                continue
-            if np.isfinite(value):
-                values.append(value)
-            elif row.get("row") is not None:
+            selected_count += 1
+            if row.get("duration_provenance") == "known":
+                raw = row.get("placement_duration_seconds", row.get("raw_duration"))
+                with contextlib.suppress(TypeError, ValueError):
+                    value = float(cast(Any, raw))
+                    if math.isfinite(value):
+                        values.append(value)
+                        continue
+            if row.get("row") is not None:
                 unknown_rows.append(int(row["row"]))
         return {
             "duration_stats": (
                 DataInterpretationApplyService._duration_stats_from_values(values)
             ),
-            "placement_event_count": len(selected_rows),
-            "unknown_duration_count": len(selected_rows) - len(values),
+            "placement_event_count": selected_count,
+            "unknown_duration_count": selected_count - len(values),
             "unknown_duration_rows": unknown_rows,
         }
 
@@ -1030,90 +913,14 @@ class DataInterpretationApplyService:
             "max": max(values),
         }
 
-    def _apply_reviewed_mapped_label_map(
-        self,
-        *,
-        target_files: list[Any],
-        label_plans: list[dict[str, Any]],
-        label_map: dict[str, Any],
-        file_mapping: dict[str, str],
-        default_mapping: dict[Any, str],
-        selected_event_names: set[str] | None,
-        candidate: InterpretationCandidate,
-    ) -> int:
-        applicable_file_mapping: dict[str, str] = {}
-        for target in target_files:
-            data_path = self._data_filepath(target)
-            carrier_path = file_mapping.get(data_path)
-            if carrier_path and carrier_path in label_map:
-                applicable_file_mapping[data_path] = carrier_path
-        applicable_label_map = {
-            carrier_path: label_map[carrier_path]
-            for carrier_path in applicable_file_mapping.values()
-        }
-        applicable_targets = [
-            target
-            for target in target_files
-            if self._data_filepath(target) in applicable_file_mapping
-        ]
-        if not applicable_targets:
-            return 0
-        label_import = LabelImportService()
-        if self._has_per_run_mapping(candidate, label_plans):
-            plan_by_path = {
-                str(plan.get("path") or "").strip(): plan for plan in label_plans
-            }
-            count = 0
-            for target in applicable_targets:
-                data_path = self._data_filepath(target)
-                carrier_path = applicable_file_mapping[data_path]
-                plan = plan_by_path.get(carrier_path, {})
-                count += int(
-                    label_import.apply_labels_batch_checked(
-                        [target],
-                        {carrier_path: label_map[carrier_path]},
-                        {data_path: carrier_path},
-                        self._mapping_for_target(candidate, target, plan=plan),
-                        selected_event_names,
-                    )
-                )
-            return count
-        return int(
-            label_import.apply_labels_batch_checked(
-                applicable_targets,
-                applicable_label_map,
-                applicable_file_mapping,
-                default_mapping,
-                selected_event_names,
-            ),
-        )
-
-    def _mapping_for_target(
-        self,
-        candidate: InterpretationCandidate,
-        target: Any,
-        *,
-        plan: dict[str, Any] | None = None,
-    ) -> dict[Any, str]:
-        class_map = self._class_map_for_target(
-            candidate,
-            target,
-            plan=plan,
-        )
-        return self._label_import_mapping_from_class_map(class_map)
-
+    @staticmethod
     def _class_map_for_target(
-        self,
         candidate: InterpretationCandidate,
-        target: Any,
-        *,
+        run_mapping: dict[str, str],
         plan: dict[str, Any] | None = None,
-        run_mapping: dict[str, str] | None = None,
     ) -> dict[str, str]:
         if isinstance(plan, dict) and isinstance(plan.get("value_decisions"), dict):
             return class_map_from_value_decisions(plan["value_decisions"])
-        if run_mapping is None:
-            run_mapping = self._run_mapping_for_target(candidate, target, plan=plan)
         result = dict(candidate.class_map)
         if isinstance(plan, dict):
             plan_mapping = plan.get("run_class_map")
@@ -1139,6 +946,8 @@ class DataInterpretationApplyService:
         if not isinstance(decisions, dict):
             return labels
 
+        normalized = normalized_label_decisions(decisions)
+
         def is_kept(item: Any) -> bool:
             raw_value: Any = item
             if isinstance(item, dict):
@@ -1147,7 +956,7 @@ class DataInterpretationApplyService:
                 if len(item) == 0:
                     raise ValueError("Reviewed label row is empty.")
                 raw_value = item[-1]
-            return bool(filter_kept_label_values([raw_value], decisions))
+            return kept_label_decision(raw_value, normalized) is not None
 
         if isinstance(labels, np.ndarray):
             if labels.ndim == 0:
@@ -1160,96 +969,13 @@ class DataInterpretationApplyService:
             return tuple(item for item in labels if is_kept(item))
         raise ValueError("Reviewed label payload has an unsupported value shape.")
 
-    def _run_mapping_for_target(
-        self,
-        candidate: InterpretationCandidate,
-        target: Any,
-        *,
-        plan: dict[str, Any] | None,
-    ) -> dict[str, str]:
-        target_path = self._data_filepath(target)
-        selected_path = next(
-            (
-                path
-                for path in candidate.selected_eeg_files
-                if normalized_path_identity(path)
-                == normalized_path_identity(target_path)
-            ),
-            None,
-        )
-        if selected_path is None:
-            return {}
-        carrier_path = str((plan or {}).get("path") or "").strip()
-        return resolve_run_event_mappings(
-            candidate.selected_eeg_files,
-            candidate.run_event_mappings,
-            metadata=candidate.metadata,
-            carrier_targets={selected_path: carrier_path},
-            label_carriers=candidate.label_carriers,
-        )[selected_path]
-
-    @staticmethod
-    def _has_per_run_mapping(
-        candidate: InterpretationCandidate,
-        label_plans: list[dict[str, Any]],
-    ) -> bool:
-        if candidate.run_event_mappings:
-            return True
-        signatures = {
-            tuple(sorted((str(key), str(value)) for key, value in mapping.items()))
-            for plan in label_plans
-            if isinstance((mapping := plan.get("run_class_map")), dict) and mapping
-        }
-        return len(signatures) > 1
-
-    @staticmethod
-    def _selected_event_names_for_sequence_plans(
-        label_plans: list[dict[str, Any]],
-    ) -> set[str] | None:
-        selected: set[str] = set()
-        for carrier in label_plans:
-            if str(carrier.get("placement_method") or "").strip() not in {
-                "",
-                "eeg_event",
-            }:
-                continue
-            target_events = DataInterpretationApplyService._sequence_target_event_names(
-                carrier,
-            )
-            if not target_events:
-                return None
-            selected.update(target_events)
-        return selected or None
-
     @staticmethod
     def _sequence_target_event_names(plan: dict[str, Any]) -> set[str]:
-        raw_values = plan.get("selected_target_event_codes")
-        if isinstance(raw_values, str):
-            values: Iterable[Any] = raw_values.split(",")
-        elif isinstance(raw_values, (list, tuple, set)):
-            values = raw_values
-        else:
-            values = []
-        selected = {
-            text
-            for value in values
-            if (text := str(value).strip()) and text != "trial order"
-        }
-        if selected:
-            return selected
-        anchor = str(plan.get("selected_anchor") or "").strip()
-        return {anchor} if anchor and anchor != "trial order" else set()
-
-    def _reviewed_label_file_mapping(
-        self,
-        label_plans: list[dict[str, Any]],
-        target_files: list[Any],
-    ) -> tuple[dict[str, str], str | None]:
-        target_paths = [self._data_filepath(target) for target in target_files]
-        pairing = resolve_label_file_pairing(label_plans, target_paths)
-        return (
-            dict(pairing.file_mapping),
-            None if pairing.complete else pairing.blocking_reason(),
+        codes = carrier_targets(plan.get("selected_target_event_codes"))
+        return set(
+            target_event_codes(
+                [c for c in codes if c != "trial order"], plan.get("selected_anchor")
+            )
         )
 
     def _safe_data_filepath(self, data: Any) -> str:
@@ -1304,10 +1030,12 @@ class DataInterpretationApplyService:
     def _label_import_mapping_from_class_map(
         class_map: dict[str, str],
     ) -> dict[Any, str]:
-        mapping: dict[Any, str] = {}
+        # Text carriers keep exact categories (including "01"). MAT payloads
+        # can carry the same canonical decimal keys as numeric scalars.
+        mapping: dict[Any, str] = dict(class_map)
         for key, value in class_map.items():
-            normalized_key: Any = key
             with contextlib.suppress(ValueError):
-                normalized_key = int(key)
-            mapping[normalized_key] = str(value)
+                code = int(key)
+                if str(code) == key:
+                    mapping[code] = value
         return mapping

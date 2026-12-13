@@ -7,7 +7,8 @@ from XBrainLab.backend.load_data.event_values import (
     class_map_from_value_decisions,
     class_targets_from_event_catalog,
     derive_class_views,
-    filter_kept_label_values,
+    kept_label_decision,
+    normalized_label_decisions,
     review_event_values,
 )
 
@@ -217,7 +218,8 @@ def test_filtering_keeps_non_class_events_but_class_targets_only_include_classes
     }
     values = ["left", "button_press", "bad_segment", "left"]
 
-    assert filter_kept_label_values(values, decisions) == [
+    choices = normalized_label_decisions(decisions)
+    assert [v for v in values if kept_label_decision(v, choices)] == [
         "left",
         "button_press",
         "left",
@@ -262,10 +264,9 @@ def test_filtering_excludes_canonical_missing_values_absent_from_review() -> Non
         "#N/A": _class_decision("Hash N/A category", count=1),
     }
 
-    assert filter_kept_label_values(
-        ["None", "n/a", "#N/A", "null", "nan", "na"],
-        decisions,
-    ) == ["None", "#N/A"]
+    values = ["None", "n/a", "#N/A", "null", "nan", "na"]
+    choices = normalized_label_decisions(decisions)
+    assert [v for v in values if kept_label_decision(v, choices)] == ["None", "#N/A"]
 
 
 def _class_decision(name: str, *, count: int = 1) -> dict[str, object]:

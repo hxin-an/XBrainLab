@@ -53,6 +53,7 @@ from XBrainLab.backend.load_data.path_identity import (
 from XBrainLab.backend.load_data.placement import placement_blocked_reasons
 from XBrainLab.backend.load_data.recipe import (
     IMPORT_RECIPE_MAX_BYTES,
+    ImportRecipe,
     ImportRecipeTooLargeError,
     build_import_recipe,
     choices_from_import_recipe,
@@ -97,6 +98,7 @@ from .data_interpretation_apply_preparation import (
     capture_source_file_boundaries,
 )
 from .data_interpretation_discovery_preparation import (
+    DiscoveryCommand,
     InterpretationDiscoveryPlan,
     PreparedInterpretationDiscovery,
 )
@@ -115,7 +117,6 @@ from .owned_work import owned_work_checkpoint, owned_work_commit_boundary
 from .pipeline_transaction import PipelineStateTransaction
 from .resource_guard import (
     RAM_WARNING_RATIO,
-    ResourceConfirmationRequiredError,
     ResourcePreflightResult,
     ResourceRiskLevel,
     available_ram_bytes,
@@ -123,19 +124,12 @@ from .resource_guard import (
     enforce_resource_preflight,
 )
 from .resource_receipt import (
-    DEFAULT_RESOURCE_RECEIPT_LIMIT,
-    DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS,
     PreflightReceiptAuthority,
-    ResourceReceiptAuthority,
-    ResourceReceiptRecord,
     fingerprint_resource_preflight,
     fingerprint_resource_scope,
 )
 from .results import ErrorType, HandlerResult
 from .state import InterpretationStateSnapshot, PreparedCommandBoundary
-
-IMPORT_PREFLIGHT_RECEIPT_TTL_SECONDS = DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS
-IMPORT_PREFLIGHT_RECEIPT_LIMIT = DEFAULT_RESOURCE_RECEIPT_LIMIT
 
 
 def _deduplicate_resource_paths(paths: list[str]) -> list[str]:
@@ -159,7 +153,20 @@ def _stat_change_time_is_reliable() -> bool:
     return os.name != "nt"
 
 
-_ImportPreflightReceipt = ResourceReceiptRecord[ResourcePreflightResult]
+@dataclass(frozen=True, slots=True)
+class _PreviewRequest:
+    """Keep review choices, confirmation and recipe identity together."""
+
+    command: (
+        ReviewInterpretationCommand
+        | PreviewInterpretationCommand
+        | ReloadInterpretationRecipeCommand
+    )
+    authority: PreflightReceiptAuthority
+    choices: dict[str, Any]
+    candidate_id: str | None = None
+    recipe_path: str | None = None
+    recipe_scope: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -207,12 +214,8 @@ class DataInterpretationCommandService:
         self.state = DataInterpretationSessionState(
             data_filepath=self._data_filepath,
         )
-        self._import_preflight_receipts = ResourceReceiptAuthority[
-            ResourcePreflightResult
-        ](
+        self._import_preflight_receipts = PreflightReceiptAuthority(
             command_name="apply_interpretation",
-            ttl_seconds=IMPORT_PREFLIGHT_RECEIPT_TTL_SECONDS,
-            max_receipts=IMPORT_PREFLIGHT_RECEIPT_LIMIT,
             clock=lambda: time.monotonic(),
         )
         self._preview_preflight_receipts = PreflightReceiptAuthority(
@@ -235,27 +238,23 @@ class DataInterpretationCommandService:
 
     def begin_interpretation_discovery(
         self,
-        command: (
-            ScanSourceCommand
-            | ReviewInterpretationCommand
-            | PreviewInterpretationCommand
-            | ValidateInterpretationCommand
-        ),
+        command: DiscoveryCommand,
         *,
         application_boundary: PreparedCommandBoundary,
     ) -> InterpretationDiscoveryPlan:
         """Capture immutable review state before detached filesystem work."""
         owned_work_checkpoint("Preparing selected EEG data")
-        interpretation_identity = self.state.session_identity()
-        return InterpretationDiscoveryPlan.capture(
-            command,
+        if not isinstance(command, DiscoveryCommand):
+            raise TypeError("command must be a Data Interpretation review command")
+        return InterpretationDiscoveryPlan(
+            command=deepcopy(command),
             application=application_boundary,
-            interpretation_identity=interpretation_identity,
+            interpretation_identity=self.state.session_identity(),
             staged_state=StagedInterpretationSessionState(
                 self.state.checkpoint_session_state()
             ),
-            safe_preview_admissions=self._safe_preview_admissions,
-            bids_dataset_indexes=self._bids_dataset_indexes,
+            safe_preview_admissions=tuple(self._safe_preview_admissions.items()),
+            bids_dataset_indexes=tuple(self._bids_dataset_indexes.items()),
         )
 
     def prepare_interpretation_discovery(
@@ -298,9 +297,7 @@ class DataInterpretationCommandService:
         """Publish one exact detached review after final cancellation admission."""
         if not isinstance(prepared, PreparedInterpretationDiscovery):
             raise TypeError("prepared must be PreparedInterpretationDiscovery")
-        if not self.state.session_identity_is_current(
-            prepared.plan.interpretation_identity
-        ):
+        if not self.discovery_plan_is_current(prepared.plan):
             raise PreconditionError(
                 "Data Import review state changed while discovery was prepared. "
                 "Review the current source and retry.",
@@ -359,7 +356,7 @@ class DataInterpretationCommandService:
                     "Catalog-only discovery requires an auto or BIDS source."
                 )
             if source_hint == "bids":
-                bids_index = self._bids_index_for_source(command.source_path)
+                bids_index = self._bids_index_for_hint(command.source_path, "bids")
                 catalog = inspect_bids_subject_catalog(
                     command.source_path,
                     bids_index=bids_index,
@@ -472,17 +469,17 @@ class DataInterpretationCommandService:
     ) -> tuple[str, dict[str, Any]]:
         """Build and validate a review in the detached session."""
         scan, admission = self._scan_after_resource_preflight(
-            scan_id=None,
+            request=_PreviewRequest(
+                command, self._review_preflight_receipts, command.choices
+            ),
             source_path=command.source_path,
             source_hint=command.source_hint,
             label_sources=command.label_sources,
-            choices=command.choices,
-            confirmed=command.resource_preflight_confirmed,
-            token=command.resource_preflight_token,
-            receipt_authority=self._review_preflight_receipts,
-            configuration_scope={"choices": command.choices},
         )
-        candidate, preview = self._build_candidate_preview(scan, command, admission)
+        owned_work_checkpoint("Preparing interpretation candidate")
+        candidate, preview = self._build_candidate_preview(
+            scan, command.choices, admission
+        )
         # Candidate construction just bound the exact admitted carrier content.
         # Explicit Validate and Apply commands perform the later freshness checks.
         decision = validate_interpretation_candidate(
@@ -510,8 +507,10 @@ class DataInterpretationCommandService:
     ) -> tuple[str, dict[str, Any]]:
         """Build one preview in the detached session."""
         scan = self.state.resolve_scan(command.scan_id)
+        request = _PreviewRequest(
+            command, self._preview_preflight_receipts, command.choices, scan.scan_id
+        )
         replace_scan = False
-        preserve_discovery_scan = False
         selected_eeg_files = {
             str(Path(path).expanduser().resolve(strict=False))
             for path in selected_eeg_paths(command.choices).values()
@@ -523,7 +522,7 @@ class DataInterpretationCommandService:
         selected_scope_changed = not selected_eeg_files.issubset(scanned_eeg_files)
         if not bool(scan.bids.get("metadata_materialized")) or selected_scope_changed:
             # Keep discovery available when the preview selects a subset.
-            preserve_discovery_scan = bool(
+            replace_scan = not (
                 selected_eeg_files
                 and scanned_eeg_files
                 and selected_eeg_files != scanned_eeg_files
@@ -540,25 +539,18 @@ class DataInterpretationCommandService:
                     source_path=scan.source_path,
                     source_hint=scan.source_hint,
                     label_sources=list(scan.label_sources),
-                    choices=command.choices,
-                    confirmed=command.resource_preflight_confirmed,
-                    token=command.resource_preflight_token,
-                    receipt_authority=self._preview_preflight_receipts,
-                    configuration_scope={"choices": command.choices},
+                    request=request,
                 )
-            replace_scan = True
         else:
             admission = self._resolve_preview_resource_preflight(
                 scan=scan,
-                choices=command.choices,
-                confirmed=command.resource_preflight_confirmed,
-                token=command.resource_preflight_token,
-                receipt_authority=self._preview_preflight_receipts,
-                configuration_scope={"choices": command.choices},
-                receipt_candidate_id=scan.scan_id,
+                request=request,
+                scope=resolve_interpretation_resource_scope(scan, command.choices),
             )
-        candidate, preview = self._build_candidate_preview(scan, command, admission)
-        if replace_scan and not preserve_discovery_scan:
+        candidate, preview = self._build_candidate_preview(
+            scan, command.choices, admission
+        )
+        if replace_scan:
             self.state.record_scan(scan)
         self.state.record_preview(candidate, preview)
         return (
@@ -574,28 +566,31 @@ class DataInterpretationCommandService:
     def _build_candidate_preview(
         self,
         scan: ScanResult,
-        command: ReviewInterpretationCommand | PreviewInterpretationCommand,
+        choices: dict[str, Any],
         admission: _PreviewResourceAdmission,
+        *,
+        recipe: ImportRecipe | None = None,
     ) -> tuple[InterpretationCandidate, InterpretationPreview]:
         candidate_id = self.state.next_id("candidate")
         preview_id = self.state.next_id("preview")
-        if isinstance(command, ReviewInterpretationCommand):
-            owned_work_checkpoint("Preparing interpretation candidate")
         candidate = build_interpretation_candidate(
             candidate_id=candidate_id,
             scan=scan,
-            choices=command.choices,
+            choices=choices,
             known_label_carriers=admission.known_label_carriers,
             bids_events_json_reader=admission.bids_events_json_reader,
             resource_reader=admission.resource_reader,
             resource_scope=admission.resource_scope,
             admitted_content_identities=admission.reusable_content_identities,
         )
-        self._remember_safe_apply_resource_admission(candidate, admission)
+        if recipe is None:
+            self._remember_safe_apply_resource_admission(candidate, admission)
         preview = build_interpretation_preview(
             preview_id=preview_id,
             candidate=candidate,
             scan=scan,
+            recipe=recipe,
+            remap_scan=admission.scan_preflight_scope if recipe is not None else None,
             resource_preflight=admission.to_diagnostics(),
         )
         return candidate, preview
@@ -681,12 +676,8 @@ class DataInterpretationCommandService:
         decision = detached_state.resolve_validation_decision(candidate.candidate_id)
         if decision is None:
             raise PreconditionError("Validate an interpretation before applying it.")
-        preflight, _preflight_receipt, receipt_reused = (
-            self._resolve_apply_resource_preflight(
-                command=plan.command,
-                candidate=candidate,
-                reuse_safe_preview_admission=True,
-            )
+        preflight, receipt_reused = self._resolve_apply_resource_preflight(
+            command=plan.command, candidate=candidate
         )
         self._ensure_apply_session_is_current(plan)
         owned_work_checkpoint("Admitting reviewed label resources")
@@ -763,14 +754,6 @@ class DataInterpretationCommandService:
                 label_resources,
                 recheck_content_identity=False,
             )
-            if self._label_apply_blocks_interpretation(candidate, label_apply):
-                # Normal two-phase Apply performs one final full identity pass after
-                # detached preparation.  A changed label payload can fail semantic
-                # materialization before that pass, so classify that failure against
-                # the reviewed bytes now rather than misreporting changed content as
-                # invalid user choices.  This branch is terminal and therefore still
-                # performs exactly one full identity check for the attempt.
-                self._reviewed_content_identity(candidate)
             owned_work_checkpoint("Recording reviewed epoch hints")
             internal_epoch_hints = detached_apply.record_internal_epoch_hints(candidate)
             self._ensure_label_apply_succeeded(candidate, label_apply)
@@ -837,15 +820,7 @@ class DataInterpretationCommandService:
             or PipelineStateIdentity.from_snapshot(current_pipeline)
             != plan.pipeline_identity
         ):
-            raise PreconditionError(
-                "Data Import state changed while recordings were prepared. "
-                "Review the current interpretation and retry.",
-                diagnostics={
-                    "code": "stale_prepared_interpretation_apply",
-                    "stale_prepared_interpretation_apply": True,
-                    "state_preserved": True,
-                },
-            )
+            raise self._stale_apply_error()
         self._assert_reviewed_bids_index_is_current(candidate)
         assert_source_content_boundaries_match(
             prepared.candidate.content_identity,
@@ -919,7 +894,11 @@ class DataInterpretationCommandService:
     ) -> None:
         if self.state.session_identity_is_current(plan.interpretation_identity):
             return
-        raise PreconditionError(
+        raise self._stale_apply_error()
+
+    @staticmethod
+    def _stale_apply_error() -> PreconditionError:
+        return PreconditionError(
             "Data Import state changed while recordings were prepared. "
             "Review the current interpretation and retry.",
             diagnostics={
@@ -1019,81 +998,34 @@ class DataInterpretationCommandService:
         *,
         command: ApplyInterpretationCommand,
         candidate: InterpretationCandidate,
-        reuse_safe_preview_admission: bool = False,
-    ) -> tuple[
-        ResourcePreflightResult,
-        _ImportPreflightReceipt | None,
-        bool,
-    ]:
+    ) -> tuple[ResourcePreflightResult, bool]:
         """Return one current preflight without trusting stale UI confirmation."""
         resource_paths = self._candidate_resource_paths(candidate)
         owned_work_checkpoint("Binding reviewed import resource scope")
-        fingerprint = self._resource_scope_fingerprint(resource_paths)
-        preflight = (
-            self._reusable_safe_apply_resource_preflight(
-                candidate=candidate,
-                resource_paths=resource_paths,
-            )
-            if reuse_safe_preview_admission
-            else None
+        fingerprint = fingerprint_resource_scope(
+            self._resource_scope_entries(resource_paths)
+        )
+        preflight = self._reusable_safe_apply_resource_preflight(
+            candidate=candidate,
+            resource_paths=resource_paths,
         )
         if preflight is None:
             owned_work_checkpoint("Estimating reviewed import resources")
             preflight = check_import_resource_preflight(resource_paths)
         owned_work_checkpoint("Finalizing reviewed import resource preflight")
-        preflight_fingerprint = fingerprint_resource_preflight(preflight)
-        receipt = self._matching_import_preflight_receipt(
-            command=command,
-            candidate_id=candidate.candidate_id,
-            scope_fingerprint=fingerprint,
-            preflight_fingerprint=preflight_fingerprint,
-        )
-        if receipt is not None:
-            if receipt.payload.requires_confirmation and not (
-                command.resource_preflight_confirmed
-            ):
-                raise self._resource_confirmation_error(receipt)
-            enforce_resource_preflight(
-                preflight,
-                confirmed=command.resource_preflight_confirmed,
-            )
-            consumed = self._import_preflight_receipts.consume(
-                receipt.challenge.challenge_id,
-                scope_fingerprint=receipt.challenge.scope_fingerprint,
-                candidate_id=receipt.challenge.candidate_id,
-                preflight_fingerprint=receipt.challenge.preflight_fingerprint,
-            )
-            if consumed is None:
-                refreshed = self._store_import_preflight_receipt(
-                    candidate_id=candidate.candidate_id,
-                    scope_fingerprint=fingerprint,
-                    preflight=check_import_resource_preflight(resource_paths),
-                )
-                raise self._resource_confirmation_error(refreshed)
-            # Consume before the import mutation so one consent cannot authorize
-            # multiple attempts after a downstream loader failure.
-            return preflight, consumed, True
-
-        pending_receipt = self._import_preflight_receipts.pending(
-            candidate_id=candidate.candidate_id,
-            scope_fingerprint=fingerprint,
-            preflight_fingerprint=preflight_fingerprint,
-        )
-        if pending_receipt is not None and not command.resource_preflight_token:
-            raise self._resource_confirmation_error(pending_receipt)
-
-        if preflight.requires_confirmation:
-            receipt = self._store_import_preflight_receipt(
-                candidate_id=candidate.candidate_id,
-                scope_fingerprint=fingerprint,
-                preflight=preflight,
-            )
-            raise self._resource_confirmation_error(receipt)
-        enforce_resource_preflight(
+        reused = self._import_preflight_receipts.authorize_preflight(
             preflight,
-            confirmed=False,
+            confirmed=command.resource_preflight_confirmed,
+            token=command.resource_preflight_token,
+            reuse_pending=not command.resource_preflight_token,
+            candidate_id=candidate.candidate_id,
+            fingerprints={
+                "scope_fingerprint": fingerprint,
+                "configuration_fingerprint": "",
+                "preflight_fingerprint": fingerprint_resource_preflight(preflight),
+            },
         )
-        return preflight, None, False
+        return preflight, reused
 
     def _reusable_safe_apply_resource_preflight(
         self,
@@ -1178,30 +1110,21 @@ class DataInterpretationCommandService:
     def _resolve_preview_resource_preflight(
         self,
         *,
-        scan: Any,
-        choices: dict[str, Any],
-        confirmed: bool,
-        token: str | None,
-        receipt_authority: PreflightReceiptAuthority,
-        configuration_scope: dict[str, Any],
-        receipt_candidate_id: str | None = None,
-        additional_paths: list[str] | None = None,
-        resource_scope: InterpretationResourceScope | None = None,
+        scan: ScanResult,
+        request: _PreviewRequest,
+        scope: InterpretationResourceScope,
+        metadata_files: list[str] | None = None,
     ) -> _PreviewResourceAdmission:
         """Check all payloads before candidate preview may materialize labels."""
-        scope = resource_scope or resolve_interpretation_resource_scope(scan, choices)
-        resource_paths = _deduplicate_resource_paths(
-            [*scope.paths, *(additional_paths or [])]
-        )
+        paths = [*scope.paths, *(metadata_files or [])]
+        if request.recipe_path:
+            paths.append(request.recipe_path)
+        resource_paths = _deduplicate_resource_paths(paths)
+        receipt_authority = request.authority
         cache_key = self._preview_admission_cache_key(
             receipt_authority=receipt_authority,
             scan=scan,
-            resource_paths=(
-                scope.paths
-                if receipt_authority.command_name
-                in {"preview_interpretation", "review_interpretation"}
-                else resource_paths
-            ),
+            resource_paths=resource_paths if request.recipe_path else scope.paths,
         )
         cached_admission = self._reusable_safe_preview_admission(
             cache_key=cache_key,
@@ -1212,42 +1135,34 @@ class DataInterpretationCommandService:
             if cached_admission is not None
             else check_import_resource_preflight(resource_paths)
         )
-        configuration_fingerprint = fingerprint_resource_scope(
-            configuration_scope,
-        )
-        preflight_fingerprint = fingerprint_resource_preflight(preflight)
         context = {
-            "scan_id": str(getattr(scan, "scan_id", "") or ""),
-            "source_path": str(getattr(scan, "source_path", "") or ""),
-            "source_hint": str(getattr(scan, "source_hint", "") or ""),
-            "source_kind": str(getattr(scan, "source_kind", "") or ""),
-            "label_sources": list(getattr(scan, "label_sources", []) or []),
+            "scan_id": scan.scan_id,
+            "source_path": scan.source_path,
+            "source_hint": scan.source_hint,
+            "source_kind": scan.source_kind,
+            "label_sources": list(scan.label_sources),
         }
-        scope_fingerprint = (
-            self._interpretation_command_scope_fingerprint(
-                command_name=receipt_authority.command_name,
-                paths=resource_paths,
-                context=context,
-            )
-            if preflight.requires_confirmation
-            else fingerprint_resource_scope(
-                {
-                    "command": receipt_authority.command_name,
-                    "context": context,
-                    "resources": list(cache_key[2]),
-                }
-            )
+        scope_fingerprint = fingerprint_resource_scope(
+            {
+                "command": receipt_authority.command_name,
+                "context": context,
+                "resources": self._resource_scope_entries(resource_paths)
+                if preflight.requires_confirmation
+                else list(cache_key[2]),
+            }
         )
         receipt_reused = receipt_authority.authorize_preflight(
             preflight,
-            confirmed=confirmed,
-            token=token,
-            reuse_pending=not confirmed,
-            candidate_id=receipt_candidate_id,
+            confirmed=request.command.resource_preflight_confirmed,
+            token=request.command.resource_preflight_token,
+            reuse_pending=not request.command.resource_preflight_confirmed,
+            candidate_id=request.candidate_id,
             fingerprints={
                 "scope_fingerprint": scope_fingerprint,
-                "configuration_fingerprint": configuration_fingerprint,
-                "preflight_fingerprint": preflight_fingerprint,
+                "configuration_fingerprint": fingerprint_resource_scope(
+                    {"choices": request.choices, **(request.recipe_scope or {})}
+                ),
+                "preflight_fingerprint": fingerprint_resource_preflight(preflight),
             },
         )
         if cached_admission is not None:
@@ -1291,7 +1206,7 @@ class DataInterpretationCommandService:
     def _preview_admission_cache_key(
         *,
         receipt_authority: PreflightReceiptAuthority,
-        scan: Any,
+        scan: ScanResult,
         resource_paths: list[str],
     ) -> tuple[str, str, tuple[str, ...]]:
         normalized_paths = {
@@ -1301,18 +1216,18 @@ class DataInterpretationCommandService:
         }
         return (
             receipt_authority.command_name,
-            str(getattr(scan, "scan_id", "") or ""),
+            scan.scan_id,
             tuple(sorted(normalized_paths)),
         )
 
     def _materialize_cached_bids_scan(
         self,
         *,
-        scan: Any,
+        scan: ScanResult,
         choices: dict[str, Any],
-    ) -> tuple[Any, _PreviewResourceAdmission] | None:
+    ) -> tuple[ScanResult, _PreviewResourceAdmission] | None:
         """Materialize one unchanged BIDS scan without repeating discovery."""
-        if not bool(getattr(scan, "bids", {}).get("is_bids")):
+        if not scan.bids.get("is_bids"):
             return None
         scope = resolve_interpretation_resource_scope(scan, choices)
         cache_key = self._preview_admission_cache_key(
@@ -1460,32 +1375,19 @@ class DataInterpretationCommandService:
         source_hint: str,
     ) -> BidsDatasetIndex | None:
         normalized_hint = str(source_hint or "auto").strip().casefold()
-        if normalized_hint == "bids":
-            return self._bids_index_for_source(source_path)
-        if normalized_hint != "auto":
+        if normalized_hint not in {"auto", "bids"}:
             return None
-        cache_key = resolved_path_identity(source_path)
-        cached = self._bids_dataset_indexes.get(cache_key)
-        if cached is not None and cached.is_current():
-            return cached
-        self._bids_dataset_indexes.pop(cache_key, None)
-        registered = bids_index_module.current_bids_dataset_index_for_path(source_path)
-        if registered is not None and registered.matches_root(source_path):
-            self._remember_bids_index(registered)
-            return registered
-        return None
-
-    def _bids_index_for_source(self, source_path: str) -> BidsDatasetIndex:
         path = Path(source_path).expanduser()
         cache_key = resolved_path_identity(path)
         cached = self._bids_dataset_indexes.get(cache_key)
         if cached is not None and cached.matches_root(path) and cached.is_current():
             return cached
-        registered = bids_index_module.current_bids_dataset_index_for_path(path)
-        if registered is not None and registered.matches_root(path):
-            self._remember_bids_index(registered)
-            return registered
-        index = bids_index_module.build_bids_dataset_index(path)
+        self._bids_dataset_indexes.pop(cache_key, None)
+        index = bids_index_module.current_bids_dataset_index_for_path(path)
+        if index is None or not index.matches_root(path):
+            if normalized_hint != "bids":
+                return None
+            index = bids_index_module.build_bids_dataset_index(path)
         self._remember_bids_index(index)
         return index
 
@@ -1501,19 +1403,14 @@ class DataInterpretationCommandService:
     def _scan_after_resource_preflight(
         self,
         *,
-        scan_id: str | None,
+        request: _PreviewRequest,
         source_path: str,
         source_hint: str,
         label_sources: list[str],
-        choices: dict[str, Any],
-        confirmed: bool,
-        token: str | None,
-        receipt_authority: PreflightReceiptAuthority,
-        configuration_scope: dict[str, Any],
-        receipt_candidate_id: str | None = None,
-        additional_admission_paths: list[str] | None = None,
-    ) -> tuple[Any, _PreviewResourceAdmission]:
+        scan_id: str | None = None,
+    ) -> tuple[ScanResult, _PreviewResourceAdmission]:
         """Admit scan payloads and metadata before BIDS tables are parsed."""
+        choices = request.choices
         selected_eeg_files = list(selected_eeg_paths(choices).values())
         if str(source_hint).strip().lower() == "file" and selected_eeg_files:
             scope = discover_explicit_file_preflight_scope(
@@ -1539,17 +1436,9 @@ class DataInterpretationCommandService:
         )
         admission = self._resolve_preview_resource_preflight(
             scan=selection_scan,
-            choices=choices,
-            confirmed=confirmed,
-            token=token,
-            receipt_authority=receipt_authority,
-            configuration_scope=configuration_scope,
-            receipt_candidate_id=receipt_candidate_id or scan_id,
-            additional_paths=[
-                *scope.metadata_files,
-                *(additional_admission_paths or []),
-            ],
-            resource_scope=selection_resource_scope,
+            request=request,
+            metadata_files=scope.metadata_files,
+            scope=selection_resource_scope,
         )
         admitted_scan_id = scan_id or self.state.next_id("scan")
         scan = scan_source_path(
@@ -1579,7 +1468,7 @@ class DataInterpretationCommandService:
         if materialized_admission.preflight.risk_level is ResourceRiskLevel.SAFE:
             self._remember_safe_preview_admission(
                 self._preview_admission_cache_key(
-                    receipt_authority=receipt_authority,
+                    receipt_authority=request.authority,
                     scan=scan,
                     resource_paths=materialized_admission.resource_scope.paths,
                 ),
@@ -1605,73 +1494,6 @@ class DataInterpretationCommandService:
             ]
         )
 
-    def _matching_import_preflight_receipt(
-        self,
-        *,
-        command: ApplyInterpretationCommand,
-        candidate_id: str,
-        scope_fingerprint: str,
-        preflight_fingerprint: str,
-    ) -> _ImportPreflightReceipt | None:
-        token = str(command.resource_preflight_token or "").strip()
-        if not token:
-            return None
-        return self._import_preflight_receipts.peek(
-            token,
-            scope_fingerprint=scope_fingerprint,
-            candidate_id=candidate_id,
-            preflight_fingerprint=preflight_fingerprint,
-        )
-
-    def _store_import_preflight_receipt(
-        self,
-        *,
-        candidate_id: str,
-        scope_fingerprint: str,
-        preflight: ResourcePreflightResult,
-    ) -> _ImportPreflightReceipt:
-        preflight_fingerprint = fingerprint_resource_preflight(preflight)
-        return self._import_preflight_receipts.issue(
-            payload=preflight,
-            candidate_id=candidate_id,
-            scope_fingerprint=scope_fingerprint,
-            preflight_fingerprint=preflight_fingerprint,
-        )
-
-    @staticmethod
-    def _resource_confirmation_error(
-        receipt: _ImportPreflightReceipt,
-    ) -> ResourceConfirmationRequiredError:
-        return ResourceConfirmationRequiredError(
-            receipt.payload,
-            challenge=receipt.challenge,
-        )
-
-    @staticmethod
-    def _resource_scope_fingerprint(paths: list[str]) -> str:
-        """Fingerprint selected files without reading their EEG sample payload."""
-        return fingerprint_resource_scope(
-            DataInterpretationCommandService._resource_scope_entries(paths),
-        )
-
-    @staticmethod
-    def _interpretation_command_scope_fingerprint(
-        *,
-        command_name: str,
-        paths: list[str],
-        context: dict[str, Any],
-    ) -> str:
-        """Bind a receipt to one command, source context, and exact file scope."""
-        return fingerprint_resource_scope(
-            {
-                "command": command_name,
-                "context": context,
-                "resources": DataInterpretationCommandService._resource_scope_entries(
-                    paths,
-                ),
-            },
-        )
-
     @staticmethod
     def _resource_scope_entries(paths: list[str]) -> list[dict[str, Any]]:
         """Return deterministic file identities without reading EEG payloads."""
@@ -1682,9 +1504,8 @@ class DataInterpretationCommandService:
                 for raw_path in paths
             },
         )
-        for raw_path in normalized_paths:
-            path = Path(raw_path).expanduser()
-            resolved = str(path.resolve(strict=False))
+        for resolved in normalized_paths:
+            path = Path(resolved)
             try:
                 stat = path.stat()
                 changed_ns = filesystem_change_time_ns(path, stat)
@@ -1791,25 +1612,20 @@ class DataInterpretationCommandService:
                 "Confirm this interpretation before applying it.",
             )
 
-    @staticmethod
-    def _label_apply_blocks_interpretation(
-        candidate: InterpretationCandidate,
-        label_apply: dict[str, Any],
-    ) -> bool:
-        if not candidate.label_carrier_plan:
-            return False
-        if bool(candidate.choices.get("skip_labels")):
-            return False
-        return str(label_apply.get("status") or "") != "applied"
-
-    @classmethod
     def _ensure_label_apply_succeeded(
-        cls,
+        self,
         candidate: InterpretationCandidate,
         label_apply: dict[str, Any],
     ) -> None:
-        if not cls._label_apply_blocks_interpretation(candidate, label_apply):
+        if (
+            not candidate.label_carrier_plan
+            or candidate.choices.get("skip_labels")
+            or label_apply.get("status") == "applied"
+        ):
             return
+        # A rewritten payload may fail materialization before the final hash.
+        # Report changed bytes before interpreting this as a placement error.
+        self._reviewed_content_identity(candidate)
         raise ApplicationError(
             message=(
                 "Failed to apply interpretation without changing the active "
@@ -1837,23 +1653,25 @@ class DataInterpretationCommandService:
             if decision.decision == InterpretationDecision.NEEDS_CONFIRMATION.value
             else []
         )
+        skip_labels = bool(candidate.choices.get("skip_labels"))
+        label_choices = {} if skip_labels else candidate.choices
         return AppliedInterpretation(
             interpretation_id=interpretation_id,
             candidate_id=candidate.candidate_id,
             source_path=candidate.source_path,
             source_kind=candidate.source_kind,
             loaded_files=list(loaded_files),
-            label_sources=list(candidate.label_sources),
+            label_sources=[] if skip_labels else list(candidate.label_sources),
             label_carriers=list(candidate.label_carriers),
             bids=dict(candidate.bids),
             label_carrier_plan=[dict(item) for item in candidate.label_carrier_plan],
             metadata=list(candidate.metadata),
             format_capabilities=[dict(item) for item in candidate.format_capabilities],
-            skip_labels=bool(candidate.choices.get("skip_labels")),
-            label_carrier=str(candidate.choices.get("label_carrier") or ""),
+            skip_labels=skip_labels,
+            label_carrier=str(label_choices.get("label_carrier") or ""),
             excluded_label_carriers=[
                 str(item)
-                for item in candidate.choices.get("excluded_label_carriers", [])
+                for item in label_choices.get("excluded_label_carriers", [])
                 if str(item).strip()
             ],
             validation_decision=decision.decision,
@@ -1931,44 +1749,24 @@ class DataInterpretationCommandService:
             ) from exc
         choices = choices_from_import_recipe(recipe)
         scan, admission = self._scan_after_resource_preflight(
-            scan_id=None,
             source_path=recipe.source_path,
             source_hint=recipe.source_kind or "recipe",
             label_sources=recipe.label_sources,
-            choices=choices,
-            confirmed=command.resource_preflight_confirmed,
-            token=command.resource_preflight_token,
-            receipt_authority=self._reload_preflight_receipts,
-            configuration_scope={
-                "stage": "source_preview",
-                "recipe_content_sha256": recipe_content_fingerprint,
-                "recipe": recipe.to_dict(),
-                "choices": choices,
-            },
-            receipt_candidate_id=recipe.recipe_id,
-            additional_admission_paths=[recipe_path],
+            request=_PreviewRequest(
+                command,
+                self._reload_preflight_receipts,
+                choices,
+                candidate_id=recipe.recipe_id,
+                recipe_path=recipe_path,
+                recipe_scope={
+                    "stage": "source_preview",
+                    "recipe_content_sha256": recipe_content_fingerprint,
+                    "recipe": recipe.to_dict(),
+                },
+            ),
         )
-        candidate_id = self.state.next_id("candidate")
-        candidate = build_interpretation_candidate(
-            candidate_id=candidate_id,
-            scan=scan,
-            choices=choices,
-            known_label_carriers=admission.known_label_carriers,
-            bids_events_json_reader=admission.bids_events_json_reader,
-            resource_reader=admission.resource_reader,
-            resource_scope=admission.resource_scope,
-            admitted_content_identities=admission.reusable_content_identities,
-        )
-        preview_id = self.state.next_id("preview")
-        preview = build_interpretation_preview(
-            preview_id=preview_id,
-            candidate=candidate,
-            scan=scan,
-            # Discovery may also contain siblings the recipe never selected.
-            # Offer them as replacements without reporting them as changes.
-            remap_scan=admission.scan_preflight_scope,
-            recipe=recipe,
-            resource_preflight=admission.to_diagnostics(),
+        candidate, preview = self._build_candidate_preview(
+            scan, choices, admission, recipe=recipe
         )
         # Reload built a fresh candidate from newly admitted content. The saved
         # recipe diff remains reviewable; a later Validate/Apply rechecks bytes.

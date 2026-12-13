@@ -46,7 +46,7 @@ def review_event_values(
 ) -> EventValueReview:
     """Build one complete decision row for every currently observed raw value."""
     counts = _normalized_counts(value_counts)
-    choice_rows = _normalized_choice_rows(choices)
+    choice_rows = normalized_label_decisions(choices)
     suggestions = _normalized_string_mapping(suggested_names)
     observed_values = _sorted_values(counts)
     missing_values = _sorted_values(set(choice_rows) - set(counts))
@@ -247,30 +247,17 @@ def class_targets_from_event_catalog(
     return targets
 
 
-def filter_kept_label_values(
-    values: Iterable[Any],
-    decisions: Mapping[Any, Any],
-) -> list[Any]:
-    """Keep only values explicitly resolved with ``keep_event=true``."""
-    normalized = {
-        _normalized_raw_value(key): value
-        for key, value in decisions.items()
-        if _normalized_raw_value(key)
-    }
-    kept: list[Any] = []
-    for value in values:
-        raw_value = _normalized_raw_value(value)
-        if not raw_value:
-            # Canonical missing values are intentionally absent from Preview's
-            # decision set.  Apply must exclude the same rows instead of asking
-            # users to resolve a value that the review surface never displayed.
-            continue
-        decision = normalized.get(raw_value)
-        if not isinstance(decision, Mapping) or decision.get("decision") != RESOLVED:
-            raise ValueError(f"Event value has no resolved decision: {raw_value}.")
-        if decision.get("keep_event") is True:
-            kept.append(value)
-    return kept
+def kept_label_decision(
+    value: Any, decisions: Mapping[str, Any]
+) -> Mapping[str, Any] | None:
+    """Match one raw value against normalized decisions, as reviewed in preview."""
+    key = _normalized_raw_value(value)
+    if not key:
+        return None
+    decision = decisions.get(key)
+    if not isinstance(decision, Mapping) or decision.get("decision") != RESOLVED:
+        raise ValueError(f"Event value has no resolved decision: {key}.")
+    return decision if decision.get("keep_event") is True else None
 
 
 def unresolved_values_for_plan(plan: Mapping[str, Any]) -> list[str]:
@@ -365,7 +352,7 @@ def _normalized_counts(payload: Mapping[Any, Any]) -> dict[str, int]:
     return result
 
 
-def _normalized_choice_rows(
+def normalized_label_decisions(
     payload: Mapping[Any, Any] | None,
 ) -> dict[str, Mapping[str, Any]]:
     if not isinstance(payload, Mapping):

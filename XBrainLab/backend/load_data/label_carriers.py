@@ -35,7 +35,12 @@ from .bids_resources import (
     bids_events_json_resource_paths,
     is_bids_events_name,
 )
-from .choices import CARRIER_CHOICE_FIELDS, carrier_targets, target_event_codes
+from .choices import (
+    CARRIER_CHOICE_FIELDS,
+    VALUE_DECISION_FIELDS,
+    carrier_targets,
+    target_event_codes,
+)
 from .event_values import (
     RESOLVED,
     class_map_from_value_decisions,
@@ -88,7 +93,7 @@ _IDENTIFIER_DESCRIPTION_PATTERN = re.compile(
 
 def review_label_carriers(
     label_carriers: list[str],
-    choices_payload: Any,
+    choices_payload: dict[str, dict[str, Any]],
     *,
     known_carriers: list[str] | None = None,
     carrier_sources: dict[str, str] | None = None,
@@ -97,11 +102,11 @@ def review_label_carriers(
     recommend_bids_label_field: bool = False,
     selected_recordings: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], LabelPairingResult | None, dict[str, str]]:
-    """Pair reviewed targets and inspect each admitted carrier under one guard."""
+    """Bind normalized, remapped choices and inspect each carrier under one guard."""
     if not label_carriers:
         return [], None, {}
     choices = _bind_label_carrier_choices(
-        normalize_label_carrier_choices(choices_payload),
+        choices_payload,
         known_carriers if known_carriers is not None else label_carriers,
     )
     targets = {
@@ -987,17 +992,6 @@ def _tabular_fields(columns: list[str], *, bids: bool) -> _CarrierFields:
 def _normalize_value_decision_choices(payload: Any) -> dict[str, dict[str, Any]]:
     if not isinstance(payload, dict):
         return {}
-    allowed = {
-        "role",
-        "keep_event",
-        "use_as_class",
-        "class_name",
-        "suggested_name",
-        "decision",
-        "decision_source",
-        "provenance",
-        "count",
-    }
     result: dict[str, dict[str, Any]] = {}
     for raw_value, raw_decision in payload.items():
         value = str(raw_value).strip()
@@ -1006,7 +1000,7 @@ def _normalize_value_decision_choices(payload: Any) -> dict[str, dict[str, Any]]
         decision: dict[str, Any] = {}
         for raw_key, raw_item in raw_decision.items():
             key = str(raw_key)
-            if key not in allowed:
+            if key not in VALUE_DECISION_FIELDS:
                 continue
             if key in {"keep_event", "use_as_class"}:
                 if isinstance(raw_item, bool):

@@ -54,7 +54,6 @@ def test_timestamp_commit_with_incomplete_rollback_marks_state_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     targets = [_raw("/data/first.fif"), _raw("/data/second.fif")]
-    service = _service(targets)
 
     def stage_labels(
         _label_service: LabelImportService,
@@ -89,16 +88,14 @@ def test_timestamp_commit_with_incomplete_rollback_marks_state_unknown(
     prepared = [
         (
             target,
-            target.get_filepath(),
-            f"/labels/{index}.csv",
-            {"left": "Left hand"},
             [{"onset": 0.75, "duration": 0.0, "label": "left"}],
+            {"left": "Left hand"},
         )
-        for index, target in enumerate(targets)
+        for target in targets
     ]
 
     with pytest.raises(AtomicLabelStateUnknownError) as error:
-        service._apply_timestamp_targets_atomically(prepared)
+        LabelImportService().apply_timestamp_labels_atomically(prepared)
 
     assert error.value.state_unknown is True
     assert error.value.recoverable is False
@@ -109,20 +106,17 @@ def test_timestamp_commit_with_incomplete_rollback_marks_state_unknown(
 
 
 def test_timestamp_apply_rejects_runtime_without_atomic_staging() -> None:
-    target = _UnsupportedTimestampTarget()
-    service = _service([target])
+    target: Any = _UnsupportedTimestampTarget()
     prepared = [
         (
             target,
-            "/data/unsupported.eeg",
-            "/labels/unsupported.csv",
-            {"left": "Left hand"},
             [{"onset": 0.75, "duration": 0.0, "label": "left"}],
+            {"left": "Left hand"},
         )
     ]
 
     with pytest.raises(TypeError, match="Raw"):
-        service._apply_timestamp_targets_atomically(prepared)
+        LabelImportService().apply_timestamp_labels_atomically(prepared)
 
 
 def test_timestamp_internal_preparation_error_is_not_exposed_to_users(

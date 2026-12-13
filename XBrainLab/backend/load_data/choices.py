@@ -19,6 +19,20 @@ CARRIER_CHOICE_FIELDS = {
 }
 
 
+# These decision fields survive review and are bound to the content identity.
+VALUE_DECISION_FIELDS = (
+    "role",
+    "keep_event",
+    "use_as_class",
+    "class_name",
+    "suggested_name",
+    "decision",
+    "decision_source",
+    "provenance",
+    "count",
+)
+
+
 def choice_strings(values: Any) -> list[str]:
     """Keep the first occurrence of each nonblank entry in a saved list."""
     if not isinstance(values, list):

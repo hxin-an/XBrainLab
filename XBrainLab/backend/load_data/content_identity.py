@@ -22,6 +22,7 @@ from XBrainLab.backend.application.owned_work import (
     owned_work_checkpoint,
 )
 
+from .choices import VALUE_DECISION_FIELDS
 from .path_identity import (
     CanonicalPathIdentityScope,
     deduplicate_resolved_paths,
@@ -877,17 +878,6 @@ def _normalized_nested_mapping(payload: Any) -> dict[str, dict[str, str]]:
 def _normalized_value_decisions(payload: Any) -> dict[str, dict[str, Any]]:
     if not isinstance(payload, Mapping):
         return {}
-    fields = (
-        "role",
-        "keep_event",
-        "use_as_class",
-        "class_name",
-        "suggested_name",
-        "decision",
-        "decision_source",
-        "provenance",
-        "count",
-    )
     result: dict[str, dict[str, Any]] = {}
     for raw_value, raw_decision in sorted(
         payload.items(), key=lambda item: str(item[0])
@@ -895,7 +885,9 @@ def _normalized_value_decisions(payload: Any) -> dict[str, dict[str, Any]]:
         if not isinstance(raw_decision, Mapping):
             continue
         decision = {
-            field: raw_decision[field] for field in fields if field in raw_decision
+            field: raw_decision[field]
+            for field in VALUE_DECISION_FIELDS
+            if field in raw_decision
         }
         if decision:
             result[str(raw_value)] = decision
