@@ -151,7 +151,12 @@ def test_apply_review_choices_only_changes_visible_matching_controls(
     assert dialog.get_result()["choices"].get("event_roles", {}) == {}
 
 
-def test_apply_review_choices_completes_observed_label_values(qtbot) -> None:
+_LABEL_PATH = "/tmp/source/events.tsv"
+_CLASS_NAMES = {"left": "Left hand", "right": "Right hand"}
+
+
+def _event_review(qtbot, suggestions, *, count, run, carrier, selected=False):
+    raw_file = f"/tmp/source/sub-01_task-mi_run-{run}_raw.fif"
     decisions = {
         value: {
             "role": "unknown",
@@ -159,62 +164,94 @@ def test_apply_review_choices_completes_observed_label_values(qtbot) -> None:
             "use_as_class": None,
             "suggested_name": name,
             "decision": "unresolved",
-            "count": 3,
+            "count": count,
         }
-        for value, name in (("left", "Left hand"), ("right", "Right hand"))
+        for value, name in suggestions.items()
+    }
+    label = {
+        "path": _LABEL_PATH,
+        "name": "events.tsv",
+        "selected_label_field": "trial_type",
+        "value_decisions": decisions,
+        **carrier,
     }
     dialog = DataInterpretationPreviewDialog(
         parent=None,
         scan_result={
             "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_run-2_raw.fif"],
-            "label_carriers": ["/tmp/source/events.tsv"],
+            "eeg_files": [raw_file],
+            "label_carriers": [_LABEL_PATH],
         },
         preview={
-            "selected_eeg_files": ["/tmp/source/sub-01_task-mi_run-2_raw.fif"],
-            "label_carrier_preview": [
-                {
-                    "path": "/tmp/source/events.tsv",
-                    "name": "events.tsv",
-                    "format": "TSV",
-                    "selected_label_field": "trial_type",
-                    "role": "class cue labels",
-                    "value_decisions": decisions,
-                    "unresolved_values": ["left", "right"],
-                }
-            ],
+            "label_carrier_preview": [label],
+            **({"selected_eeg_files": [raw_file]} if selected else {}),
         },
         validation_decision={"decision": "blocked"},
     )
     qtbot.addWidget(dialog)
+    return dialog
 
-    replay_choices = apply_review_choices(dialog)
 
-    value_decisions = replay_choices["label_carrier_choices"]["/tmp/source/events.tsv"][
-        "value_decisions"
-    ]
-    assert {
-        value: {
-            "role": payload["role"],
-            "keep_event": payload["keep_event"],
-            "use_as_class": payload["use_as_class"],
-            "class_name": payload["class_name"],
-        }
-        for value, payload in value_decisions.items()
-    } == {
-        "left": {
-            "role": "stimulus",
-            "keep_event": True,
-            "use_as_class": True,
-            "class_name": "Left hand",
+def _assert_resolved_classes(choices, *, check_provenance=False):
+    resolved = choices["label_carrier_choices"][_LABEL_PATH]["value_decisions"]
+    assert set(resolved) == set(_CLASS_NAMES)
+    for raw_value, class_name in _CLASS_NAMES.items():
+        decision = resolved[raw_value]
+        assert decision["role"] == "stimulus"
+        assert decision["keep_event"] is True
+        assert decision["use_as_class"] is True
+        assert decision["class_name"] == class_name
+        if check_provenance:
+            assert decision["provenance"] == "ui_event_value_editor"
+
+
+def test_apply_review_choices_completes_observed_label_values(qtbot):
+    dialog = _event_review(
+        qtbot,
+        _CLASS_NAMES,
+        count=3,
+        run=2,
+        selected=True,
+        carrier={
+            "format": "TSV",
+            "role": "class cue labels",
+            "unresolved_values": ["left", "right"],
         },
-        "right": {
-            "role": "stimulus",
-            "keep_event": True,
-            "use_as_class": True,
-            "class_name": "Right hand",
+    )
+    _assert_resolved_classes(apply_review_choices(dialog))
+
+
+@pytest.mark.parametrize("other_value", ["right", "movement-artifact"])
+def test_apply_review_choices_checks_walkthrough_event_values(qtbot, other_value):
+    dialog = _event_review(
+        qtbot,
+        {"left": "left", other_value: other_value},
+        count=5,
+        run=1,
+        carrier={
+            "label_candidates": ["trial_type"],
+            "anchor_candidates": ["onset"],
+            "time_field_candidates": ["onset"],
+            "duration_candidates": ["duration"],
+            "selected_anchor": "onset",
+            "selected_duration_field": "duration",
+            "placement_method": "interval",
+            "time_model": "seconds",
+            "granularity": "event",
         },
-    }
+    )
+    editor = dialog.event_value_editor
+    assert editor is not None
+    assert editor.unresolved_values() == ["left", other_value]
+    if other_value != "right":
+        with pytest.raises(RuntimeError, match=other_value):
+            apply_review_choices(dialog)
+        assert editor.unresolved_values() == ["left", other_value]
+        return
+
+    apply_review_choices(dialog)
+    assert editor.unresolved_values() == []
+    _assert_resolved_classes(dialog.get_result()["choices"], check_provenance=True)
 
 
 def test_table_state_records_rows_and_resize_modes(qtbot) -> None:
@@ -226,20 +263,17 @@ def test_table_state_records_rows_and_resize_modes(qtbot) -> None:
     header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
     header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
     header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-    table.setItem(0, 0, table_item("sub-01.fif"))
-    table.setItem(0, 1, table_item("S01"))
-    table.setItem(0, 2, table_item("Events (6)"))
-    table.setItem(1, 0, table_item("sub-02.fif"))
-    table.setItem(1, 1, table_item("S02"))
-    table.setItem(1, 2, table_item("Labels (4)"))
-
-    state = table_state(table)
-
-    assert state["headers"] == ["File", "Subject", "Events"]
-    assert state["rows"] == [
+    rows = [
         ["sub-01.fif", "S01", "Events (6)"],
         ["sub-02.fif", "S02", "Labels (4)"],
     ]
+    for row, cells in enumerate(rows):
+        for col, text in enumerate(cells):
+            table.setItem(row, col, QTableWidgetItem(text))
+
+    state = table_state(table)
+    assert state["headers"] == ["File", "Subject", "Events"]
+    assert state["rows"] == rows
     assert state["resize_modes"] == [
         "Stretch",
         "ResizeToContents",
@@ -316,7 +350,8 @@ def test_replay_records_visible_six_row_import_review(qtbot) -> None:
     dialog.resize(760, 720)
     dialog.show()
     qtbot.wait(0)
-    _show_dialog_step(dialog, "Review and Import", qtbot)
+    dialog._go_to_step(dialog._step_titles.index("Review and Import"))
+    qtbot.wait(0)
     rows = review_summary_rows(dialog)
     assert [row[0] for row in rows] == [
         "EEG data",
@@ -332,12 +367,3 @@ def test_replay_records_visible_six_row_import_review(qtbot) -> None:
     assert "Interpretation candidate" not in flat_rows
     assert "scan:scan-1" not in flat_rows
     assert "candidate:candidate-1" not in flat_rows
-
-
-def table_item(text: str) -> QTableWidgetItem:
-    return QTableWidgetItem(text)
-
-
-def _show_dialog_step(dialog, step_title: str, qtbot) -> None:
-    dialog._go_to_step(dialog._step_titles.index(step_title))
-    qtbot.wait(0)

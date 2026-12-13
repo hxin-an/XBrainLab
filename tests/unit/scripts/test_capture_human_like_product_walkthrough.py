@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import tempfile
 from collections.abc import Mapping
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -77,9 +77,6 @@ from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_STOPPED_MESSAGE,
     ASSISTANT_WORKFLOW_CLARIFICATION_MESSAGE,
 )
-from scripts.validation.human_like_walkthrough.data_interpretation import (
-    apply_review_choices,
-)
 from scripts.validation.human_like_walkthrough.driver import (
     WalkthroughAssistantController,
     build_state_backed_assistant_response,
@@ -87,10 +84,13 @@ from scripts.validation.human_like_walkthrough.driver import (
     install_walkthrough_assistant,
 )
 from scripts.validation.human_like_walkthrough.evidence import (
+    _assistant_text_overflow,
     _evaluation_scroll_reachability,
     _overlapping_x_tick_labels,
     aggregate_info_readability_evidence,
+    assistant_error_evidence,
     assistant_main_window_evidence,
+    assistant_notice_evidence,
     assistant_runtime_evidence,
     chat_panel_geometry,
     evaluation_plot_readability_evidence,
@@ -108,6 +108,7 @@ from scripts.validation.human_like_walkthrough.resources import (
 )
 from scripts.validation.human_like_walkthrough.validation import (
     build_assistant_claim_contract_review,
+    build_assistant_contract_reviews,
     build_assistant_runtime_contract_review,
     build_assistant_settings_recovery_review,
     build_assistant_stage_copy_review,
@@ -132,7 +133,9 @@ from XBrainLab.llm.agent.turn import (
 )
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.model_catalog import PRIMARY_LOCAL_MODEL_ID
+from XBrainLab.ui.chat.controller import ChatController
 from XBrainLab.ui.chat.message_bubble import MessageBubble
+from XBrainLab.ui.chat.panel import ChatPanel
 from XBrainLab.ui.chat.presentation import (
     ChatTurnCancelability,
     ChatTurnPresentation,
@@ -140,9 +143,6 @@ from XBrainLab.ui.chat.presentation import (
 )
 from XBrainLab.ui.components.agent_manager import AgentManager
 from XBrainLab.ui.components.info_panel import AggregateInfoPanel
-from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
-    DataInterpretationPreviewDialog,
-)
 from XBrainLab.ui.panels.evaluation.panel import EvaluationPanel
 
 
@@ -504,6 +504,14 @@ class _WindowStub:
         self.dataset_panel = _DatasetPanelStub()
 
 
+@pytest.fixture
+def chat_panel(qtbot):
+    with patch("XBrainLab.ui.chat.panel.ToolDebugMode", return_value=None):
+        panel = ChatPanel()
+    qtbot.addWidget(panel)
+    return panel
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -512,16 +520,10 @@ class _WindowStub:
         "```python\nx = 1\n```",
     ],
 )
-def test_assistant_overflow_checks_every_rendered_prose_block(qtbot, text) -> None:
-    from scripts.validation.human_like_walkthrough.evidence import (
-        _assistant_text_overflow,
-    )
-    from XBrainLab.ui.chat.controller import ChatController
-    from XBrainLab.ui.chat.panel import ChatPanel
-
-    with patch("XBrainLab.ui.chat.panel.ToolDebugMode", return_value=None):
-        panel = ChatPanel()
-    qtbot.addWidget(panel)
+def test_assistant_overflow_checks_every_rendered_prose_block(
+    qtbot, text, chat_panel
+) -> None:
+    panel = chat_panel
     history = ChatController()
     panel.connect_controller(history)
     panel.resize(420, 780)
@@ -543,17 +545,8 @@ def test_assistant_overflow_checks_every_rendered_prose_block(qtbot, text) -> No
         assert len(bubble.code_blocks) == 1
 
 
-def test_inline_runtime_state_is_recorded_as_runtime_owned(qtbot) -> None:
-    from unittest.mock import patch
-
-    from scripts.validation.human_like_walkthrough.evidence import (
-        assistant_notice_evidence,
-    )
-    from XBrainLab.ui.chat.panel import ChatPanel
-
-    with patch("XBrainLab.ui.chat.panel.ToolDebugMode", return_value=None):
-        panel = ChatPanel()
-    qtbot.addWidget(panel)
+def test_inline_runtime_state_is_recorded_as_runtime_owned(chat_panel) -> None:
+    panel = chat_panel
     panel.show()
     panel.set_runtime_state(
         "failed",
@@ -569,18 +562,9 @@ def test_inline_runtime_state_is_recorded_as_runtime_owned(qtbot) -> None:
 
 def test_assistant_error_evidence_accepts_actionable_case_insensitive_copy(
     qtbot,
+    chat_panel,
 ) -> None:
-    from unittest.mock import patch
-
-    from scripts.validation.human_like_walkthrough.evidence import (
-        assistant_error_evidence,
-    )
-    from XBrainLab.ui.chat.controller import ChatController
-    from XBrainLab.ui.chat.panel import ChatPanel
-
-    with patch("XBrainLab.ui.chat.panel.ToolDebugMode", return_value=None):
-        panel = ChatPanel()
-    qtbot.addWidget(panel)
+    panel = chat_panel
     controller = ChatController()
     panel.connect_controller(controller)
     panel.show()
@@ -631,8 +615,6 @@ def test_aggregate_info_readability_gate_rejects_collapsed_key_column(qtbot) -> 
 def test_assistant_main_window_evidence_measures_visible_product_geometry(
     qtbot,
 ) -> None:
-    from XBrainLab.ui.chat.panel import ChatPanel
-
     window = QMainWindow()
     window.resize(900, 700)
     central = QWidget(window)
@@ -768,68 +750,73 @@ def test_assistant_claim_review_rejects_failed_command_with_success_copy() -> No
     assert "success language" in findings
 
 
-def test_settings_recovery_review_requires_real_dialog_save_and_runtime_sequence() -> (
-    None
+@pytest.mark.parametrize(
+    ("field", "damage", "expected"),
+    [
+        ("save_observed", False, "settings save"),
+        ("selected_model", "microsoft/Phi-4-mini-instruct", PRIMARY_LOCAL_MODEL_ID),
+        ("runtime_sequence", ["failed", "ready"], "failed -> loading -> ready"),
+    ],
+)
+def test_settings_recovery_requires_real_save_and_runtime_sequence(
+    field, damage, expected
 ):
+    recovery = {
+        "open_settings_clicked": True,
+        "dialog_opened": True,
+        "dialog_title": "Assistant Settings",
+        "activate_clicked": True,
+        "save_observed": True,
+        "isolated_config": True,
+        "host_config_unchanged": True,
+        "runtime_sequence": ["failed", "loading", "ready"],
+        "settings_screenshot": "assistant-settings.png",
+        "selected_model": PRIMARY_LOCAL_MODEL_ID,
+    }
     phase = {
         "phase": "assistant_runtime_ready",
-        "notes": {
-            "assistant_settings_recovery": {
-                "open_settings_clicked": True,
-                "dialog_opened": True,
-                "dialog_title": "Assistant Settings",
-                "activate_clicked": True,
-                "save_observed": True,
-                "isolated_config": True,
-                "host_config_unchanged": True,
-                "runtime_sequence": ["failed", "loading", "ready"],
-                "settings_screenshot": "assistant-settings.png",
-                "selected_model": PRIMARY_LOCAL_MODEL_ID,
-            }
-        },
+        "notes": {"assistant_settings_recovery": recovery},
     }
-
     assert build_assistant_settings_recovery_review([phase])["passed"] is True
-
-    phase["notes"]["assistant_settings_recovery"]["save_observed"] = False
+    recovery[field] = damage
     review = build_assistant_settings_recovery_review([phase])
-
     assert review["passed"] is False
-    assert "save" in "; ".join(review["findings"]).lower()
+    assert expected in "; ".join(review["findings"])
 
 
-def test_settings_recovery_review_rejects_non_primary_model_evidence() -> None:
-    phase = {
-        "phase": "assistant_runtime_ready",
-        "notes": {
-            "assistant_settings_recovery": {
-                "open_settings_clicked": True,
-                "dialog_opened": True,
-                "dialog_title": "Assistant Settings",
-                "activate_clicked": True,
-                "save_observed": True,
-                "isolated_config": True,
-                "host_config_unchanged": True,
-                "runtime_sequence": ["failed", "loading", "ready"],
-                "settings_screenshot": "assistant-settings.png",
-                "selected_model": "microsoft/Phi-4-mini-instruct",
-            }
-        },
-    }
-
-    review = build_assistant_settings_recovery_review([phase])
-
-    assert review["passed"] is False
-    assert PRIMARY_LOCAL_MODEL_ID in "; ".join(review["findings"])
+def test_duplicate_runtime_phases_fail_and_preserve_signal_evidence_order():
+    names = [
+        "assistant_runtime_ready",
+        "assistant_runtime_idle",
+        "assistant_runtime_ready",
+    ]
+    rows = [{"phase": name, "notes": {}} for name in names]
+    reviews = build_assistant_contract_reviews([{"phase": "app_startup"}, *rows])
+    runtime = reviews["assistant_runtime_contract_review"]
+    assert not runtime["passed"]
+    assert "assistant runtime contract requires one ready phase" in runtime["findings"]
+    assert "ready" not in runtime["evidence"]
+    signals = reviews["assistant_signal_path_review"]
+    assert signals["checked_phases"] == len(names)
+    assert [issue.split()[0] for issue in signals["findings"]] == names
 
 
-def test_walkthrough_request_traverses_real_agent_manager_and_qt_signals(qtbot) -> None:
+@contextmanager
+def _walkthrough_manager(qtbot):
+    """Close the runtime before pytest-qt starts tearing down its window."""
     window = QMainWindow()
     qtbot.addWidget(window)
     manager = AgentManager(window, Study())
     manager.init_ui()
     try:
-        controller = install_walkthrough_assistant(manager)
+        yield window, manager, install_walkthrough_assistant(manager)
+    finally:
+        manager.close()
+        qtbot.waitUntil(lambda: manager.assistant_runtime.state.value == "closed")
+
+
+def test_walkthrough_request_traverses_real_agent_manager_and_qt_signals(qtbot):
+    with _walkthrough_manager(qtbot) as (_, manager, controller):
         controller.publish_runtime("ready")
 
         drive_assistant_request(
@@ -842,16 +829,12 @@ def test_walkthrough_request_traverses_real_agent_manager_and_qt_signals(qtbot) 
             {
                 "role": "assistant",
                 "content": (
-                    "I can help interpret EEG data and prepare a training-ready "
-                    "dataset."
+                    "I can help interpret EEG data and prepare a training-ready dataset."
                 ),
             },
         ]
         assert f"request:{ASSISTANT_NORMAL_REQUEST}" in controller.events
         assert "response:ready" in controller.events
-    finally:
-        manager.close()
-        qtbot.waitUntil(lambda: manager.assistant_runtime.state.value == "closed")
 
 
 def test_walkthrough_navigation_reaches_real_main_window_once(qtbot, test_app):
@@ -964,13 +947,8 @@ def test_walkthrough_capture_records_actual_navigation_and_scripted_confirmation
         qtbot.waitUntil(lambda: manager.assistant_runtime.state.value == "closed")
 
 
-def test_runtime_semantics_traverse_agent_manager_qt_signals(qtbot) -> None:
-    window = QMainWindow()
-    qtbot.addWidget(window)
-    manager = AgentManager(window, Study())
-    manager.init_ui()
-    try:
-        controller = install_walkthrough_assistant(manager)
+def test_runtime_semantics_traverse_agent_manager_qt_signals(qtbot):
+    with _walkthrough_manager(qtbot) as (window, manager, controller):
         panel = manager.chat_panel
         assert panel is not None
         app = QApplication.instance()
@@ -1011,18 +989,10 @@ def test_runtime_semantics_traverse_agent_manager_qt_signals(qtbot) -> None:
         assert recovery["inline_state_title"] == "Retrying local assistant"
         assert recovery["setup_action_visible"] is False
         assert recovery["panel_processing"] is False
-    finally:
-        manager.close()
-        qtbot.waitUntil(lambda: manager.assistant_runtime.state.value == "closed")
 
 
-def test_walkthrough_processing_request_shows_workflow_feedback(qtbot) -> None:
-    window = QMainWindow()
-    qtbot.addWidget(window)
-    manager = AgentManager(window, Study())
-    manager.init_ui()
-    try:
-        controller = install_walkthrough_assistant(manager)
+def test_walkthrough_processing_request_shows_workflow_feedback(qtbot):
+    with _walkthrough_manager(qtbot) as (_, manager, controller):
         controller.publish_runtime("ready")
         panel = manager.chat_panel
         assert panel is not None
@@ -1051,9 +1021,6 @@ def test_walkthrough_processing_request_shows_workflow_feedback(qtbot) -> None:
         assert (
             manager.chat_controller.messages[-1]["content"] == ASSISTANT_STOPPED_MESSAGE
         )
-    finally:
-        manager.close()
-        qtbot.waitUntil(lambda: manager.assistant_runtime.state.value == "closed")
 
 
 def test_capture_named_settles_layout_before_recording(qtbot, tmp_path) -> None:
@@ -1984,8 +1951,6 @@ def test_assistant_loading_guard_requires_composer_and_send_to_be_painted(
     qtbot,
     tmp_path,
 ) -> None:
-    from XBrainLab.ui.chat.panel import ChatPanel
-
     panel = ChatPanel()
     qtbot.addWidget(panel)
     panel.set_runtime_state("ready")
@@ -2015,11 +1980,8 @@ def test_assistant_loading_guard_requires_composer_and_send_to_be_painted(
         _assert_assistant_dock_rendered(panel, complete)
 
 
-@pytest.mark.usefixtures("capture_cli_style")
-def test_assistant_processing_guard_rejects_send_for_non_cancelable_work(
-    qtbot,
-    tmp_path,
-) -> None:
+@pytest.fixture
+def processing_panel(qtbot):
     root = QWidget()
     qtbot.addWidget(root)
     root.resize(420, 180)
@@ -2034,36 +1996,30 @@ def test_assistant_processing_guard_rejects_send_for_non_cancelable_work(
     panel_state.input_field = input_field
     panel_state.send_btn = send
     panel_state.is_processing = True
+    return root, panel_state
+
+
+@pytest.mark.usefixtures("capture_cli_style")
+def test_assistant_processing_guard_rejects_send_for_non_cancelable_work(
+    qtbot, tmp_path, processing_panel
+):
+    root, _ = processing_panel
     root.show()
     qtbot.wait(20)
     screenshot = tmp_path / "assistant-processing-stale-send.png"
     assert root.grab().save(str(screenshot))
-
     with pytest.raises(RuntimeError, match="expected Working"):
         _assert_assistant_dock_rendered(root, screenshot)
 
 
 def test_assistant_processing_guard_accepts_typed_waiting_action(
-    qtbot,
-    tmp_path,
-) -> None:
-    root = QWidget()
-    qtbot.addWidget(root)
-    root.resize(420, 180)
-    panel = QWidget(root)
-    panel.setObjectName("AssistantPanel")
-    panel.setGeometry(0, 0, 420, 180)
-    input_field = QLineEdit(panel)
-    input_field.setGeometry(10, 70, 290, 40)
-    activity = QLabel("Waiting for your decision", panel)
+    qtbot, tmp_path, processing_panel
+):
+    root, panel_state = processing_panel
+    activity = QLabel("Waiting for your decision", panel_state)
     activity.setGeometry(10, 10, 260, 40)
-    send = QPushButton("Waiting", panel)
-    send.setGeometry(310, 120, 90, 34)
-    panel_state = cast(Any, panel)
-    panel_state.input_field = input_field
-    panel_state.send_btn = send
+    panel_state.send_btn.setText("Waiting")
     panel_state.turn_activity_widget = activity
-    panel_state.is_processing = True
     panel_state._turn_presentation = ChatTurnPresentation(
         phase=ChatTurnPresentationPhase.WAITING,
         primary_status="Waiting for your decision",
@@ -2170,8 +2126,9 @@ def test_failed_artifact_run_does_not_mix_with_latest_success(
     assert payload["artifact_run"]["screenshot_sha256"]["new"]
 
 
-def test_required_command_payload_reads_serializable_diagnostics() -> None:
-    result = SimpleNamespace(
+@pytest.fixture
+def scan_command():
+    return SimpleNamespace(
         success=True,
         command_name="scan_source",
         message="Scan ready.",
@@ -2182,52 +2139,37 @@ def test_required_command_payload_reads_serializable_diagnostics() -> None:
         },
     )
 
+
+def test_required_command_payload_reads_serializable_diagnostics(scan_command):
     payload = _required_command_payload(
-        result,
+        scan_command,
         expected_payload_type="scan_result",
         required_fields=("scan_result",),
     )
-
     assert payload["scan_result"]["scan_id"] == "scan:1"
 
 
-def test_required_command_payload_rejects_runtime_only_legacy_payload() -> None:
-    result = SimpleNamespace(
-        success=True,
-        command_name="scan_source",
-        message="Scan ready.",
-        error_type=SimpleNamespace(value="none"),
-        diagnostics={"payload_type": "scan_result"},
-        runtime={"scan_result": {"scan_id": "scan:1", "eeg_files": ["a.fif"]}},
+@pytest.mark.parametrize(
+    ("payload_type", "error"),
+    [
+        ("scan_result", r"missing required field\(s\): scan_result"),
+        (
+            "state_snapshot",
+            r"scan_source.*expected payload_type 'scan_result'.*state_snapshot",
+        ),
+    ],
+)
+def test_required_command_payload_rejects_missing_or_wrong_diagnostics(
+    scan_command, payload_type, error
+):
+    result = scan_command.diagnostics.pop("scan_result")
+    scan_command.runtime = (
+        {"scan_result": result} if payload_type == "scan_result" else {}
     )
-
-    with pytest.raises(
-        RuntimeError,
-        match=r"missing required field\(s\): scan_result",
-    ):
+    scan_command.diagnostics["payload_type"] = payload_type
+    with pytest.raises(RuntimeError, match=error):
         _required_command_payload(
-            result,
-            expected_payload_type="scan_result",
-            required_fields=("scan_result",),
-        )
-
-
-def test_required_command_payload_reports_contract_mismatch_without_key_error() -> None:
-    result = SimpleNamespace(
-        success=True,
-        command_name="scan_source",
-        message="Scan ready.",
-        error_type=SimpleNamespace(value="none"),
-        diagnostics={"payload_type": "state_snapshot"},
-        runtime={},
-    )
-
-    with pytest.raises(
-        RuntimeError,
-        match=r"scan_source.*expected payload_type 'scan_result'.*state_snapshot",
-    ):
-        _required_command_payload(
-            result,
+            scan_command,
             expected_payload_type="scan_result",
             required_fields=("scan_result",),
         )
@@ -2820,50 +2762,30 @@ def test_diagonal_glyphs_remain_distinct_at_foreground_threshold(
         )
 
 
-def test_assistant_stage_copy_review_rejects_retired_stage_specific_copy() -> None:
-    review = build_assistant_stage_copy_review(
-        [
-            {
-                "phase": "assistant_empty_state",
-                "visible_text": [
-                    "How can I help with your EEG workflow?",
-                    "Current workflow stage: Dataset ready.",
-                ],
-                "workflow_state": {
-                    "raw": {"loaded": True},
-                    "training": {"is_running": False},
-                    "evaluation": {"finished_runs": 1, "metrics_available": True},
-                },
-            }
-        ]
-    )
-
-    assert review["passed"] is False
-    assert review["findings"][0]["expected_heading"] == "Get started with XBrainLab"
-    assert review["findings"][0]["expected_intro"] == (
-        "Choose a prompt or ask your own question."
-    )
-
-
-def test_assistant_stage_copy_review_accepts_stable_onboarding_copy() -> None:
-    review = build_assistant_stage_copy_review(
-        [
-            {
-                "phase": "assistant_empty_state",
-                "visible_text": [
-                    "Get started with XBrainLab",
-                    "Choose a prompt or ask your own question.",
-                ],
-                "workflow_state": {
-                    "raw": {"loaded": True},
-                    "training": {"is_running": False},
-                    "evaluation": {"finished_runs": 1, "metrics_available": True},
-                },
-            }
-        ]
-    )
-
-    assert review == {"passed": True, "checked_states": 1, "findings": []}
+@pytest.mark.parametrize("retired", [False, True])
+def test_assistant_stage_copy_review_requires_stable_onboarding(retired):
+    heading = "Get started with XBrainLab"
+    intro = "Choose a prompt or ask your own question."
+    old_copy = [
+        "How can I help with your EEG workflow?",
+        "Current workflow stage: Dataset ready.",
+    ]
+    phase = {
+        "phase": "assistant_empty_state",
+        "visible_text": old_copy if retired else [heading, intro],
+        "workflow_state": {
+            "raw": {"loaded": True},
+            "training": {"is_running": False},
+            "evaluation": {"finished_runs": 1, "metrics_available": True},
+        },
+    }
+    review = build_assistant_stage_copy_review([phase])
+    if retired:
+        assert review["passed"] is False
+        assert review["findings"][0]["expected_heading"] == heading
+        assert review["findings"][0]["expected_intro"] == intro
+    else:
+        assert review == {"passed": True, "checked_states": 1, "findings": []}
 
 
 def test_resource_snapshot_distinguishes_stale_dummy_wrapper_from_live_thread() -> None:
@@ -3052,70 +2974,43 @@ def test_resource_smoke_rejects_live_foreign_thread_growth() -> None:
     assert summary["extra_os_thread_ids"] == [21, 22]
 
 
+def _native_thread(native_id, name, wait_channel):
+    return {"native_id": native_id, "name": name, "wait_channel": wait_channel}
+
+
 def test_resource_smoke_accepts_idle_qt_and_explicit_cuda_runtime_threads() -> None:
-    summary = build_resource_smoke_summary(
-        [
-            _resource_sample(
-                "start",
-                platform_name="linux",
-                os_thread_records=[
-                    {"native_id": 10, "name": "python", "wait_channel": "0"},
-                    {
-                        "native_id": 11,
-                        "name": "python",
-                        "wait_channel": "futex_wait_queue",
-                    },
-                ],
-                qt_max_threads=8,
-                cuda_runtime_initialized=False,
-            ),
-            _resource_sample(
-                "after_close",
-                live_ids=[10, 21],
-                os_ids=[10, 11, 21, 22, 23, 24],
-                platform_name="linux",
-                python_thread_records=[
-                    {
-                        "native_id": 21,
-                        "kind": "_DummyThread",
-                        "backed_by_os_thread": True,
-                    }
-                ],
-                os_thread_records=[
-                    {"native_id": 10, "name": "python", "wait_channel": "0"},
-                    {
-                        "native_id": 11,
-                        "name": "python",
-                        "wait_channel": "futex_wait_queue",
-                    },
-                    {
-                        "native_id": 21,
-                        "name": "Thread (pooled)",
-                        "wait_channel": "futex_wait_queue",
-                    },
-                    {
-                        "native_id": 22,
-                        "name": "cuda00004800013",
-                        "wait_channel": "do_sys_poll",
-                    },
-                    {
-                        "native_id": 23,
-                        "name": "pt_autograd_0",
-                        "wait_channel": "futex_wait_queue",
-                    },
-                    {
-                        "native_id": 24,
-                        "name": "cuda-EvtHandlr",
-                        "wait_channel": "do_sys_poll",
-                    },
-                ],
-                qt_max_threads=8,
-                cuda_runtime_initialized=True,
-                max_rss_kb=120,
-                current_rss_kb=120,
-            ),
-        ]
+    base = [
+        _native_thread(10, "python", "0"),
+        _native_thread(11, "python", "futex_wait_queue"),
+    ]
+    extra = [
+        _native_thread(21, "Thread (pooled)", "futex_wait_queue"),
+        _native_thread(22, "cuda00004800013", "do_sys_poll"),
+        _native_thread(23, "pt_autograd_0", "futex_wait_queue"),
+        _native_thread(24, "cuda-EvtHandlr", "do_sys_poll"),
+    ]
+    start = _resource_sample(
+        "start",
+        platform_name="linux",
+        os_thread_records=base,
+        qt_max_threads=8,
+        cuda_runtime_initialized=False,
     )
+    end = _resource_sample(
+        "after_close",
+        live_ids=[10, 21],
+        os_ids=[10, 11, 21, 22, 23, 24],
+        platform_name="linux",
+        python_thread_records=[
+            {"native_id": 21, "kind": "_DummyThread", "backed_by_os_thread": True}
+        ],
+        os_thread_records=base + extra,
+        qt_max_threads=8,
+        cuda_runtime_initialized=True,
+        max_rss_kb=120,
+        current_rss_kb=120,
+    )
+    summary = build_resource_smoke_summary([start, end])
 
     assert summary["passed"] is True
     assert summary["unexpected_extra_os_thread_ids"] == []
@@ -3177,11 +3072,7 @@ def _linux_dormant_qt_resource_notes(
             platform_name="linux",
             os_threads=len(start_ids) + len(extra_ids),
             os_thread_records=[
-                {
-                    "native_id": native_id,
-                    "name": thread_name,
-                    "wait_channel": wait_channel,
-                }
+                _native_thread(native_id, thread_name, wait_channel)
                 for native_id in extra_ids
             ],
             qt_active_threads=qt_active_threads,
@@ -3317,10 +3208,7 @@ def test_resource_smoke_accepts_bounded_anonymous_qt_pool_on_darwin(blank_record
 
     def sample(label, ids):
         records = (
-            [
-                {"native_id": native_id, "name": "", "wait_channel": ""}
-                for native_id in ids
-            ]
+            [_native_thread(native_id, "", "") for native_id in ids]
             if blank_records
             else []
         )
@@ -3343,88 +3231,51 @@ def test_resource_smoke_accepts_bounded_anonymous_qt_pool_on_darwin(blank_record
 
 
 @pytest.mark.parametrize(
-    ("platform_name", "qt_active_threads", "extra_live_ids", "record_name"),
+    (
+        "platform_name",
+        "qt_active_threads",
+        "extra_live_ids",
+        "record_name",
+        "extra_count",
+        "limit",
+    ),
     [
-        ("linux", 0, [], ""),
-        ("win32", 0, [], ""),
-        ("darwin", 1, [], ""),
-        ("darwin", 0, [21], ""),
-        ("darwin", 0, [], "QThread"),
+        ("linux", 0, [], "", 6, 4),
+        ("win32", 0, [], "", 6, 4),
+        ("darwin", 1, [], "", 6, 4),
+        ("darwin", 0, [21], "", 6, 4),
+        ("darwin", 0, [], "QThread", 6, 4),
+        pytest.param("darwin", 0, [], "", 13, 16, id="darwin-above-cap"),
     ],
 )
 def test_resource_smoke_rejects_unproven_anonymous_runtime_threads(
-    platform_name: str,
-    qt_active_threads: int,
-    extra_live_ids: list[int],
-    record_name: str,
-) -> None:
-    summary = build_resource_smoke_summary(
-        [
-            _resource_sample(
-                "start",
-                os_ids=[10],
-                platform_name=platform_name,
-                os_thread_records=[],
-                qt_max_threads=4,
-            ),
-            _resource_sample(
-                "after_close",
-                live_ids=[10, *extra_live_ids],
-                os_ids=[10, 21, 22, 23, 24, 25, 26],
-                platform_name=platform_name,
-                live_python_threads=1 + len(extra_live_ids),
-                os_thread_records=[
-                    {
-                        "native_id": native_id,
-                        "name": record_name,
-                        "wait_channel": "",
-                    }
-                    for native_id in [21, 22, 23, 24, 25, 26]
-                ],
-                qt_active_threads=qt_active_threads,
-                qt_max_threads=4,
-                max_rss_kb=120,
-                current_rss_kb=120,
-            ),
-        ]
+    platform_name, qt_active_threads, extra_live_ids, record_name, extra_count, limit
+):
+    extra_ids = list(range(21, 21 + extra_count))
+    start = _resource_sample(
+        "start",
+        os_ids=[10],
+        platform_name=platform_name,
+        os_thread_records=[],
+        qt_max_threads=limit,
     )
+    end = _resource_sample(
+        "after_close",
+        live_ids=[10, *extra_live_ids],
+        os_ids=[10, *extra_ids],
+        platform_name=platform_name,
+        os_thread_records=[_native_thread(i, record_name, "") for i in extra_ids],
+        qt_active_threads=qt_active_threads,
+        qt_max_threads=limit,
+        max_rss_kb=120,
+        current_rss_kb=120,
+    )
+    summary = build_resource_smoke_summary([start, end])
 
     assert summary["passed"] is False
     assert summary["limited_introspection_os_thread_ids"] == []
     if extra_live_ids:
         assert summary["extra_live_python_thread_native_ids"] == extra_live_ids
-    assert summary["unexpected_extra_os_thread_ids"] == [21, 22, 23, 24, 25, 26]
-
-
-def test_resource_smoke_rejects_darwin_anonymous_threads_above_cap() -> None:
-    extra_ids = list(range(21, 34))
-    summary = build_resource_smoke_summary(
-        [
-            _resource_sample(
-                "start",
-                os_ids=[10],
-                platform_name="darwin",
-                os_thread_records=[],
-                qt_max_threads=16,
-            ),
-            _resource_sample(
-                "after_close",
-                os_ids=[10, *extra_ids],
-                platform_name="darwin",
-                os_threads=1 + len(extra_ids),
-                os_thread_records=[
-                    {"native_id": native_id, "name": "", "wait_channel": ""}
-                    for native_id in extra_ids
-                ],
-                qt_max_threads=16,
-                max_rss_kb=120,
-                current_rss_kb=120,
-            ),
-        ]
-    )
-
-    assert summary["passed"] is False
-    assert summary["limited_introspection_os_thread_ids"] == []
     assert summary["unexpected_extra_os_thread_ids"] == extra_ids
 
 
@@ -3433,17 +3284,7 @@ def test_resource_smoke_limited_introspection_is_visible_in_markdown() -> None:
     payload["pass_fail_summary"]["resource_smoke"] = {
         "checked": True,
         "passed": True,
-        "limited_introspection_os_thread_ids": [
-            21,
-            22,
-            23,
-            24,
-            25,
-            26,
-            27,
-            28,
-            29,
-        ],
+        "limited_introspection_os_thread_ids": list(range(21, 30)),
         "limited_introspection_os_thread_limit": 12,
         "boundary": "macOS limited native-thread introspection",
     }
@@ -3478,9 +3319,9 @@ def test_resource_smoke_limited_introspection_is_visible_in_markdown() -> None:
 def test_cuda_runtime_does_not_hide_unattributed_or_unbounded_threads(
     thread_names, persistent_ids, unexpected_ids
 ):
-    main = {"native_id": 10, "name": "python", "wait_channel": "0"}
+    main = _native_thread(10, "python", "0")
     extra = [
-        {"native_id": i, "name": name, "wait_channel": "do_sys_poll"}
+        _native_thread(i, name, "do_sys_poll")
         for i, name in enumerate(thread_names, start=21)
     ]
     summary = build_resource_smoke_summary(
@@ -3829,77 +3670,3 @@ def test_dataset_page_geometry_includes_aggregate_info_table(qtbot) -> None:
     assert "aggregate_info" in geometry
     assert len(geometry["aggregate_info"]["rows"]) == 13
     assert geometry["aggregate_info"]["partial_visible_rows"] == []
-
-
-@pytest.mark.parametrize("other_value", ["right", "movement-artifact"])
-def test_apply_review_choices_checks_walkthrough_event_values(
-    qtbot, other_value
-) -> None:
-    label_path = "/tmp/source/events.tsv"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_run-1_raw.fif"],
-            "label_carriers": [label_path],
-        },
-        preview={
-            "label_carrier_preview": [
-                {
-                    "path": label_path,
-                    "name": "events.tsv",
-                    "label_candidates": ["trial_type"],
-                    "anchor_candidates": ["onset"],
-                    "time_field_candidates": ["onset"],
-                    "duration_candidates": ["duration"],
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "selected_duration_field": "duration",
-                    "placement_method": "interval",
-                    "time_model": "seconds",
-                    "granularity": "event",
-                    "value_decisions": {
-                        "left": {
-                            "role": "unknown",
-                            "keep_event": None,
-                            "use_as_class": None,
-                            "suggested_name": "left",
-                            "decision": "unresolved",
-                            "count": 5,
-                        },
-                        other_value: {
-                            "role": "unknown",
-                            "keep_event": None,
-                            "use_as_class": None,
-                            "suggested_name": other_value,
-                            "decision": "unresolved",
-                            "count": 5,
-                        },
-                    },
-                }
-            ],
-        },
-        validation_decision={"decision": "blocked"},
-    )
-    qtbot.addWidget(dialog)
-    assert dialog.event_value_editor is not None
-    assert dialog.event_value_editor.unresolved_values() == ["left", other_value]
-    if other_value != "right":
-        with pytest.raises(RuntimeError, match=other_value):
-            apply_review_choices(dialog)
-        assert dialog.event_value_editor.unresolved_values() == ["left", other_value]
-        return
-
-    apply_review_choices(dialog)
-
-    assert dialog.event_value_editor.unresolved_values() == []
-    choices = dialog.get_result()["choices"]["label_carrier_choices"][label_path]
-    decisions = choices["value_decisions"]
-    assert set(decisions) == {"left", "right"}
-    expected_class_names = {"left": "Left hand", "right": "Right hand"}
-    for raw_value, class_name in expected_class_names.items():
-        assert decisions[raw_value]["class_name"] == class_name
-        assert decisions[raw_value]["role"] == "stimulus"
-        assert decisions[raw_value]["keep_event"] is True
-        assert decisions[raw_value]["use_as_class"] is True
-        assert decisions[raw_value]["provenance"] == "ui_event_value_editor"
