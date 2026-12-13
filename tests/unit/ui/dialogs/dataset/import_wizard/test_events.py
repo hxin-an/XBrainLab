@@ -20,8 +20,10 @@ from .controls import (
     _click_button,
     _gdf_scan,
     _make_dialog,
+    _metadata,
     _review_action,
     _show_step,
+    _show_wizard,
     _validation_decision,
     _visible_class_editors,
     _visible_step_text,
@@ -39,9 +41,7 @@ def test_match_labels_internal_source_hides_loaded_label_setup(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    dialog.resize(1040, 760)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog)
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
 
@@ -350,13 +350,7 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
         scan_result=_gdf_scan(),
         preview={
             "metadata_preview": [
-                {
-                    "file": "A01T.gdf",
-                    "subject": {"value": "", "decision": "needs_confirmation"},
-                    "session": {"value": "", "decision": "safe"},
-                    "task": {"value": "", "decision": "safe"},
-                    "run": {"value": "", "decision": "safe"},
-                }
+                _metadata("A01T.gdf", subject=("", "needs_confirmation"))
             ],
             "internal_event_preview": {
                 "candidate_label_events": [
@@ -416,15 +410,7 @@ def _embedded_event_dialog(qtbot, *, mapped=True):
         preview={
             "class_map": {"769": "left", "770": "right"} if mapped else {},
             "class_map_source": "internal_events",
-            "metadata_preview": [
-                {
-                    "file": "A01T.gdf",
-                    "subject": {"value": "01", "decision": "safe"},
-                    "session": {"value": "", "decision": "safe"},
-                    "task": {"value": "", "decision": "safe"},
-                    "run": {"value": "", "decision": "safe"},
-                }
-            ],
+            "metadata_preview": [_metadata("A01T.gdf", subject="01")],
             "internal_event_preview": {
                 "candidate_label_events": [
                     {"event_code": "769", "event_count": 72},
@@ -606,13 +592,12 @@ def test_cancelled_physionet_revalidation_restores_staged_event_draft(qtbot):
         preview={
             "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
-                {
-                    "file": Path(source).name,
-                    "subject": {"value": "S008", "decision": "safe"},
-                    "session": {"value": "", "decision": "safe"},
-                    "task": {"value": "motor imagery", "decision": "safe"},
-                    "run": {"value": "04", "decision": "safe"},
-                }
+                _metadata(
+                    Path(source).name,
+                    subject="S008",
+                    task="motor imagery",
+                    run="04",
+                )
             ],
             "internal_event_preview": {
                 "pattern_status": "Run-dependent event names need review",
@@ -638,9 +623,7 @@ def test_cancelled_physionet_revalidation_restores_staged_event_draft(qtbot):
         initial_step="Review and Import",
         choices=staged_choices,
     )
-    dialog.resize(1040, 760)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog)
 
     assert dialog.step_stack.currentIndex() == dialog._step_titles.index(
         "Review and Import"
@@ -885,9 +868,7 @@ def test_match_labels_step_keeps_bids_decisions_without_duplicate_event_card(qtb
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    dialog.resize(1040, 820)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog, 1040, 820)
 
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
@@ -1055,13 +1036,13 @@ def test_bids_value_decisions_are_returned_to_backend_choices(qtbot):
         },
         preview={
             "metadata_preview": [
-                {
-                    "file": "sub-01_task-mi_eeg.vhdr",
-                    "subject": {"value": "01", "decision": "resolved"},
-                    "session": {"value": "", "decision": "optional"},
-                    "task": {"value": "mi", "decision": "resolved"},
-                    "run": {"value": "", "decision": "optional"},
-                }
+                _metadata(
+                    "sub-01_task-mi_eeg.vhdr",
+                    subject=("01", "resolved"),
+                    session=("", "optional"),
+                    task=("mi", "resolved"),
+                    run=("", "optional"),
+                )
             ],
             "label_carrier_preview": [
                 {
@@ -1108,9 +1089,7 @@ def test_bids_value_decisions_are_returned_to_backend_choices(qtbot):
             ],
         ),
     )
-    dialog.resize(752, 752)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog, 752, 752)
 
     assert dialog.rule_use_as_combo.currentData() == "external labels"
     for step_title in ("Review Metadata", "Match Labels", "Review and Import"):
@@ -1297,13 +1276,13 @@ def test_completed_event_values_can_recheck_with_only_optional_metadata_missing(
         },
         preview={
             "metadata_preview": [
-                {
-                    "file": "sub-01_task-mi_eeg.vhdr",
-                    "subject": {"value": "01", "decision": "resolved"},
-                    "session": {"value": "", "decision": "optional"},
-                    "task": {"value": "", "decision": "blocked"},
-                    "run": {"value": "", "decision": "optional"},
-                }
+                _metadata(
+                    "sub-01_task-mi_eeg.vhdr",
+                    subject=("01", "resolved"),
+                    session=("", "optional"),
+                    task=("", "blocked"),
+                    run=("", "optional"),
+                )
             ],
             "label_carrier_preview": [
                 {
@@ -1393,9 +1372,7 @@ def test_regular_folder_events_tsv_uses_general_label_flow(qtbot):
         },
         validation_decision=_validation_decision("safe"),
     )
-    dialog.resize(1040, 820)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog, 1040, 820)
 
     _show_step(dialog, "Choose EEG Data")
     choose_text = _visible_step_text(dialog, "Choose EEG Data")
@@ -1439,13 +1416,12 @@ def test_bids_preset_uses_compact_actionable_first_layer(qtbot):
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "source_selection": "BIDS folder",
             "metadata_preview": [
-                {
-                    "file": "sub-01_task-mi_run-01_raw.fif",
-                    "subject": {"value": "01", "decision": "safe"},
-                    "session": {"value": "", "decision": "safe"},
-                    "task": {"value": "mi", "decision": "safe"},
-                    "run": {"value": "01", "decision": "safe"},
-                }
+                _metadata(
+                    "sub-01_task-mi_run-01_raw.fif",
+                    subject="01",
+                    task="mi",
+                    run="01",
+                )
             ],
             "label_carrier_preview": [
                 {
@@ -1486,9 +1462,7 @@ def test_bids_preset_uses_compact_actionable_first_layer(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    dialog.resize(1040, 820)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog, 1040, 820)
 
     _show_step(dialog, "Choose EEG Data")
     choose_text = _visible_step_text(dialog, "Choose EEG Data")
@@ -1635,13 +1609,7 @@ def test_bids_review_blocks_when_one_selected_run_has_no_events_tsv(qtbot):
             "source_selection": "BIDS folder",
             "selected_eeg_files": [eeg_1, eeg_2],
             "metadata_preview": [
-                {
-                    "file": eeg.rsplit("/", 1)[-1],
-                    "subject": {"value": "01", "decision": "safe"},
-                    "session": {"value": "", "decision": "safe"},
-                    "task": {"value": "mi", "decision": "safe"},
-                    "run": {"value": run, "decision": "safe"},
-                }
+                _metadata(eeg.rsplit("/", 1)[-1], subject="01", task="mi", run=run)
                 for eeg, run in ((eeg_1, "01"), (eeg_2, "02"))
             ],
             "label_carrier_preview": [
@@ -1753,9 +1721,7 @@ def test_data_interpretation_preview_dialog_event_rows_fit_after_class_map_previ
         preview={"class_map": {"left": "left", "right": "right"}},
         validation_decision={"decision": "needs_confirmation"},
     )
-    dialog.resize(1040, 760)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog)
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
     editors = _visible_class_editors(dialog)

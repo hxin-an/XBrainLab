@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QSize, Qt, QTimer
-from PyQt6.QtGui import QColor, QPalette, QWheelEvent
+from PyQt6.QtCore import QSignalBlocker, QSize, Qt, QTimer
+from PyQt6.QtGui import QColor, QPalette, QStandardItem, QStandardItemModel, QWheelEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -160,7 +160,6 @@ class DataInterpretationPreviewDialog(
         self.placement_method_option_frames: dict[str, QFrame]
         self.target_event_buttons: dict[str, QCheckBox]
         self.target_event_option_frames: dict[str, QFrame]
-        self.class_map_rows_widget: QWidget | None = None
         self.event_value_editor: EventValueDecisionEditor | None = None
         self.save_recipe_check: QPushButton
         self.file_tree: RecordingMetadataTable
@@ -873,7 +872,6 @@ class DataInterpretationPreviewDialog(
             self.event_group.setTitle("")
             self._add_event_section_title("Class names")
             class_map_rows_widget = self._build_class_map_rows_widget()
-            self.class_map_rows_widget = class_map_rows_widget
             self.event_layout.addWidget(class_map_rows_widget)
             self._event_detail_widgets.append(class_map_rows_widget)
             class_map_rows_widget.setVisible(True)
@@ -891,7 +889,6 @@ class DataInterpretationPreviewDialog(
             self.internal_event_status_label.setText(self._internal_event_status_text())
 
     def _clear_event_detail_widgets(self) -> None:
-        self.class_map_rows_widget = None
         for widget in list(self._event_detail_widgets):
             self._delete_event_detail_widget(widget)
         self._event_detail_widgets.clear()
@@ -924,6 +921,8 @@ class DataInterpretationPreviewDialog(
         layout.addWidget(self.label_pairing_rows_widget)
 
     def _populate_pairing_rows(self) -> None:
+        for selector in self._eeg_label_widgets.values():
+            selector.blockSignals(True)
         self._eeg_label_widgets.clear()
         self._eeg_label_status_widgets.clear()
         self._clear_layout(self.label_pairing_rows_layout)
@@ -943,15 +942,23 @@ class DataInterpretationPreviewDialog(
                 )
             )
             return
-        self.label_pairing_rows_layout.addWidget(self._pairing_header_row())
+        header = self._pairing_header_row()
+        self.label_pairing_rows_layout.addWidget(header)
+        # Options belong to this set of rows. Only the selection is per recording.
+        options = QStandardItemModel(header)
         keys = file_choice_keys(self._carrier_plans)
-        label_options = [
-            (key, key if keys[key] == key else self._label_file_display(draft.original))
-            for key, draft in self._carrier_plans.items()
-        ]
+        placeholder = QStandardItem("Choose label file")
+        placeholder.setData("", Qt.ItemDataRole.UserRole)
+        options.appendRow(placeholder)
+        for key, draft in self._carrier_plans.items():
+            name = key if keys[key] == key else self._label_file_display(draft.original)
+            option = QStandardItem(name)
+            option.setData(key, Qt.ItemDataRole.UserRole)
+            options.appendRow(option)
+        indices = self._pairing_indices()
         for eeg_file in eeg_files:
             self.label_pairing_rows_layout.addWidget(
-                self._pairing_row(eeg_file, label_options)
+                self._pairing_row(eeg_file, options, indices.get(eeg_file, 0))
             )
         unassigned_labels = self._unassigned_label_file_names()
         if unassigned_labels:
@@ -992,7 +999,7 @@ class DataInterpretationPreviewDialog(
         return label
 
     def _pairing_row(
-        self, eeg_file: str, label_options: list[tuple[str, str]]
+        self, eeg_file: str, options: QStandardItemModel, index: int
     ) -> QFrame:
         row = QFrame()
         row.setObjectName("DataImportPairingRow")
@@ -1005,7 +1012,11 @@ class DataInterpretationPreviewDialog(
         eeg_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(eeg_label, stretch=3)
 
-        selector = self._label_file_selector(eeg_file, label_options)
+        selector = QComboBox(self.label_pairing_rows_widget)
+        self._prepare_table_combo(selector)
+        selector.setToolTip("Choose the label file that applies to this EEG file.")
+        selector.setModel(options)
+        selector.setCurrentIndex(index)
         self._eeg_label_widgets[eeg_file] = selector
         selector.currentIndexChanged.connect(
             lambda _index, eeg=eeg_file, widget=selector: self._assign_label_to_eeg(
@@ -1025,21 +1036,13 @@ class DataInterpretationPreviewDialog(
         layout.addWidget(badge)
         return row
 
-    def _label_file_selector(
-        self, eeg_file: str, label_options: list[tuple[str, str]]
-    ) -> QComboBox:
-        selector = QComboBox(self.label_pairing_rows_widget)
-        self._prepare_table_combo(selector)
-        selector.setToolTip("Choose the label file that applies to this EEG file.")
-        selector.addItem("Choose label file", "")
-        for key, display in label_options:
-            selector.addItem(display, key)
-        current_key = self._label_key_for_eeg(eeg_file)
-        if current_key:
-            index = selector.findData(current_key)
-            if index >= 0:
-                selector.setCurrentIndex(index)
-        return selector
+    def _pairing_indices(self) -> dict[str, int]:
+        # Index zero is the placeholder. Preserve the first matching file.
+        indices: dict[str, int] = {}
+        for index, draft in enumerate(self._carrier_plans.values(), 1):
+            if draft.target:
+                indices.setdefault(draft.target, index)
+        return indices
 
     def _assign_label_to_eeg(self, eeg_file: str, selector: QComboBox) -> None:
         selected_key = str(selector.currentData() or "")
@@ -1050,33 +1053,23 @@ class DataInterpretationPreviewDialog(
                 draft.target = ""
         self._refresh_pairing_status()
 
-    def _label_key_for_eeg(self, eeg_file: str) -> str:
-        return next(
-            (
-                key
-                for key, draft in self._carrier_plans.items()
-                if draft.target == eeg_file
-            ),
-            "",
-        )
-
     @staticmethod
     def _label_file_display(original: dict[str, Any]) -> str:
         return str(original.get("name") or Path(str(original.get("path") or "")).name)
 
     def _refresh_pairing_status(self) -> None:
-        for eeg_file, selector in getattr(self, "_eeg_label_widgets", {}).items():
-            expected_key = self._label_key_for_eeg(eeg_file)
-            if str(selector.currentData() or "") != expected_key:
-                previous = selector.blockSignals(True)
-                self._set_combo_current_data(selector, expected_key)
-                selector.blockSignals(previous)
+        indices = self._pairing_indices()
+        for eeg_file, selector in self._eeg_label_widgets.items():
+            index = indices.get(eeg_file, 0)
+            if selector.currentIndex() != index:
+                with QSignalBlocker(selector):
+                    selector.setCurrentIndex(index)
         if hasattr(self, "pairing_status_label"):
             self.pairing_status_label.setText(self._pairing_summary_text())
         self._refresh_label_rule_status()
 
     def _refresh_pairing_badges(self) -> None:
-        for eeg_file, selector in getattr(self, "_eeg_label_widgets", {}).items():
+        for eeg_file, selector in self._eeg_label_widgets.items():
             badge = self._eeg_label_status_widgets.get(eeg_file)
             if badge is None:
                 continue
@@ -1124,19 +1117,16 @@ class DataInterpretationPreviewDialog(
         return " · ".join(parts)
 
     def _matched_eeg_pair_count(self) -> int:
-        return sum(
-            1 for name in self._recording_keys.values() if self._label_key_for_eeg(name)
-        )
+        targets = self._pairing_indices()
+        return sum(name in targets for name in self._recording_keys.values())
 
     def _unassigned_label_file_names(self) -> list[str]:
-        result: list[str] = []
         targets = set(self._recording_keys.values())
-        for draft in self._carrier_plans.values():
-            original = draft.original
-            if draft.target in targets:
-                continue
-            result.append(self._label_file_display(original))
-        return result
+        return [
+            self._label_file_display(draft.original)
+            for draft in self._carrier_plans.values()
+            if draft.target not in targets
+        ]
 
     @staticmethod
     def _step_panel() -> tuple[QWidget, QVBoxLayout]:

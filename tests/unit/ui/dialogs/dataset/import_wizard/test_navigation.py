@@ -19,8 +19,10 @@ from .controls import (
     _gdf_scan,
     _group_text,
     _make_dialog,
+    _metadata,
     _review_action,
     _show_step,
+    _show_wizard,
     _validation_decision,
     _visible_class_editors,
     _visible_group_titles,
@@ -100,13 +102,13 @@ def test_data_interpretation_preview_dialog_renders_payload(qtbot):
             "summary": "Found 1 EEG file(s).",
             "source_selection": "Single file",
             "metadata_preview": [
-                {
-                    "file": "sub-01_task-mi.fif",
-                    "subject": {"value": "01", "decision": "safe"},
-                    "session": {"value": None, "decision": "needs_confirmation"},
-                    "task": {"value": "mi", "decision": "safe"},
-                    "run": {"value": None, "decision": "needs_confirmation"},
-                },
+                _metadata(
+                    "sub-01_task-mi.fif",
+                    subject="01",
+                    session=(None, "needs_confirmation"),
+                    task="mi",
+                    run=(None, "needs_confirmation"),
+                ),
             ],
             "warnings": ["Review metadata."],
             "confirmation_items": ["Confirm session metadata."],
@@ -204,13 +206,13 @@ def test_data_interpretation_preview_dialog_uses_one_panel_per_step(qtbot):
         preview={
             "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
-                {
-                    "file": "sub-01_task-mi_raw.fif",
-                    "subject": {"value": "01", "decision": "safe"},
-                    "session": {"value": "01", "decision": "safe"},
-                    "task": {"value": "mi", "decision": "safe"},
-                    "run": {"value": "1", "decision": "safe"},
-                },
+                _metadata(
+                    "sub-01_task-mi_raw.fif",
+                    subject="01",
+                    session="01",
+                    task="mi",
+                    run="1",
+                ),
             ],
             "label_carrier_preview": [
                 {
@@ -229,9 +231,7 @@ def test_data_interpretation_preview_dialog_uses_one_panel_per_step(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    dialog.resize(960, 640)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog, 960, 640)
 
     ok_button = dialog.apply_button
     cancel_button = dialog.cancel_button
@@ -368,13 +368,12 @@ def test_cancelled_revalidation_restores_staged_metadata_draft(qtbot):
         scan_result={"source_path": source, "eeg_files": [source]},
         preview={
             "metadata_preview": [
-                {
-                    "file": Path(source).name,
-                    "subject": {"value": "", "decision": "missing"},
-                    "session": {"value": "", "decision": "safe"},
-                    "task": {"value": "", "decision": "missing"},
-                    "run": {"value": "04", "decision": "safe"},
-                }
+                _metadata(
+                    Path(source).name,
+                    subject=("", "missing"),
+                    task=("", "missing"),
+                    run="04",
+                )
             ],
             "internal_event_preview": {
                 "candidate_label_events": [
@@ -443,20 +442,20 @@ def test_data_interpretation_preview_dialog_prefers_preview_counts(qtbot):
             "file_count": 2,
             "label_carrier_count": 0,
             "metadata_preview": [
-                {
-                    "file": "sub-01.fif",
-                    "subject": {"value": "01", "decision": "safe"},
-                    "session": {"value": None, "decision": "safe"},
-                    "task": {"value": None, "decision": "safe"},
-                    "run": {"value": None, "decision": "safe"},
-                },
-                {
-                    "file": "sub-03.fif",
-                    "subject": {"value": "03", "decision": "safe"},
-                    "session": {"value": None, "decision": "safe"},
-                    "task": {"value": None, "decision": "safe"},
-                    "run": {"value": None, "decision": "safe"},
-                },
+                _metadata(
+                    "sub-01.fif",
+                    subject="01",
+                    session=None,
+                    task=None,
+                    run=None,
+                ),
+                _metadata(
+                    "sub-03.fif",
+                    subject="03",
+                    session=None,
+                    task=None,
+                    run=None,
+                ),
             ],
         },
         validation_decision={"decision": "safe"},
@@ -469,13 +468,13 @@ def test_data_interpretation_preview_dialog_prefers_preview_counts(qtbot):
 
 def test_data_interpretation_preview_dialog_keeps_apply_actions_visible(qtbot):
     metadata_preview = [
-        {
-            "file": f"sub-{index:02d}_task-mi_raw.fif",
-            "subject": {"value": f"{index:02d}", "decision": "safe"},
-            "session": {"value": "01", "decision": "safe"},
-            "task": {"value": "mi", "decision": "safe"},
-            "run": {"value": "1", "decision": "safe"},
-        }
+        _metadata(
+            f"sub-{index:02d}_task-mi_raw.fif",
+            subject=f"{index:02d}",
+            session="01",
+            task="mi",
+            run="1",
+        )
         for index in range(1, 18)
     ]
     dialog = _make_dialog(
@@ -504,9 +503,7 @@ def test_data_interpretation_preview_dialog_keeps_apply_actions_visible(qtbot):
             ],
         },
     )
-    dialog.resize(1040, 520)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog, 1040, 520)
 
     scroll_areas = dialog.findChildren(QScrollArea)
     assert scroll_areas
@@ -549,9 +546,7 @@ def test_data_interpretation_preview_dialog_tables_fit_product_layout(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    dialog.resize(1040, 760)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog)
     dialog._fit_all_tree_columns_to_viewport()
     qtbot.wait(0)
 
@@ -588,13 +583,13 @@ def test_data_interpretation_preview_dialog_tables_shrink_without_overflow(qtbot
         },
         preview={
             "metadata_preview": [
-                {
-                    "file": "sub-01_task-mi_run-01.fif",
-                    "subject": {"value": "01", "decision": "safe"},
-                    "session": {"value": "session-01", "decision": "safe"},
-                    "task": {"value": "motor-imagery", "decision": "safe"},
-                    "run": {"value": "01", "decision": "safe"},
-                },
+                _metadata(
+                    "sub-01_task-mi_run-01.fif",
+                    subject="01",
+                    session="session-01",
+                    task="motor-imagery",
+                    run="01",
+                ),
             ],
             "label_carrier_preview": [
                 {
@@ -615,9 +610,7 @@ def test_data_interpretation_preview_dialog_tables_shrink_without_overflow(qtbot
         },
         validation_decision=_validation_decision("safe"),
     )
-    dialog.resize(760, 720)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog, 760, 720)
 
     rendered_step_labels = [label.text() for label in dialog.step_labels]
     full_step_labels = [
@@ -728,13 +721,13 @@ def test_data_interpretation_preview_dialog_skip_labels_keeps_metadata_edits(qtb
         choices={"metadata_overrides": {recording: {"subject": "01"}}},
         preview={
             "metadata_preview": [
-                {
-                    "file": "sub-01_task-mi.fif",
-                    "subject": {"value": "01", "decision": "safe"},
-                    "session": {"value": None, "decision": "needs_confirmation"},
-                    "task": {"value": "mi", "decision": "safe"},
-                    "run": {"value": None, "decision": "needs_confirmation"},
-                },
+                _metadata(
+                    "sub-01_task-mi.fif",
+                    subject="01",
+                    session=(None, "needs_confirmation"),
+                    task="mi",
+                    run=(None, "needs_confirmation"),
+                ),
             ],
             "class_map": {"1": "left", "2": "right"},
         },
@@ -764,13 +757,13 @@ def test_data_interpretation_preview_dialog_applies_smart_parse_task_and_run(qtb
         scan_result={"source_path": "/tmp/source"},
         preview={
             "metadata_preview": [
-                {
-                    "file": "sub-01_task-mi_run-02_raw.fif",
-                    "subject": {"value": None, "decision": "needs_confirmation"},
-                    "session": {"value": None, "decision": "needs_confirmation"},
-                    "task": {"value": None, "decision": "needs_confirmation"},
-                    "run": {"value": None, "decision": "needs_confirmation"},
-                },
+                _metadata(
+                    "sub-01_task-mi_run-02_raw.fif",
+                    subject=(None, "needs_confirmation"),
+                    session=(None, "needs_confirmation"),
+                    task=(None, "needs_confirmation"),
+                    run=(None, "needs_confirmation"),
+                ),
             ],
         },
         validation_decision={"decision": "needs_confirmation"},

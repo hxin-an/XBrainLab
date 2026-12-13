@@ -811,48 +811,28 @@ class DataSplittingPreviewDialog(BaseDialog):
             publication = self.preview_provider(request)
             publication = self._validated_preview_publication(publication, request)
         except KeyboardInterrupt:
-            self._set_preview_state(
-                generation_id,
-                PREVIEW_STATUS_CANCELLED,
-            )
-        except PreconditionError as exc:
-            if self._cancel_was_requested(generation_id):
-                self._set_preview_state(
-                    generation_id,
-                    PREVIEW_STATUS_CANCELLED,
-                )
-            else:
-                self._set_preview_state(
-                    generation_id,
-                    PREVIEW_STATUS_FAILED,
-                    _public_split_failure(exc, fallback=_PREVIEW_FAILURE_MESSAGE),
-                )
+            self._set_preview_state(generation_id, PREVIEW_STATUS_CANCELLED)
+            return
         except Exception as exc:
-            if self._cancel_was_requested(generation_id):
-                self._set_preview_state(
-                    generation_id,
-                    PREVIEW_STATUS_CANCELLED,
-                )
-            else:
-                logger.exception("Data-splitting preview generation failed")
+            if not self._cancel_was_requested(generation_id):
+                if not isinstance(exc, PreconditionError):
+                    logger.exception("Data-splitting preview generation failed")
                 self._set_preview_state(
                     generation_id,
                     PREVIEW_STATUS_FAILED,
                     _public_split_failure(exc, fallback=_PREVIEW_FAILURE_MESSAGE),
                 )
+                return
         else:
-            if self._cancel_was_requested(generation_id):
-                self._set_preview_state(
-                    generation_id,
-                    PREVIEW_STATUS_CANCELLED,
-                )
-            else:
+            if not self._cancel_was_requested(generation_id):
                 self._set_preview_state(
                     generation_id,
                     PREVIEW_STATUS_SUCCEEDED,
                     rows=publication.rows,
                     receipt=publication.receipt,
                 )
+                return
+        self._set_preview_state(generation_id, PREVIEW_STATUS_CANCELLED)
 
     @staticmethod
     def _validated_preview_publication(
@@ -876,26 +856,19 @@ class DataSplittingPreviewDialog(BaseDialog):
     ) -> None:
         """Publish one generation result without letting stale workers overwrite it."""
         with self._preview_state_lock:
-            if generation_id != self._preview_generation_id:
-                # Edits invalidate results before their worker can finish.
-                active = self._active_preview_request
-                if (
-                    active
-                    and active[0] == generation_id
-                    and status != PREVIEW_STATUS_RUNNING
-                ):
-                    self._active_preview_request = None
-                    self._cancel_requested_generations.discard(generation_id)
-                return
-            self._preview_status = status
-            self._preview_error = error
-            self._preview_rows = tuple(rows)
-            self._preview_receipt = receipt
+            # A retired worker releases only its own request. Its rows, errors
+            # and receipt can never replace the current generation.
             if status != PREVIEW_STATUS_RUNNING:
                 active = self._active_preview_request
                 if active is not None and active[0] == generation_id:
                     self._active_preview_request = None
                 self._cancel_requested_generations.discard(generation_id)
+            if generation_id != self._preview_generation_id:
+                return
+            self._preview_status = status
+            self._preview_error = error
+            self._preview_rows = tuple(rows)
+            self._preview_receipt = receipt
 
     def _preview_state(
         self,

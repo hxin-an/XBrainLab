@@ -32,6 +32,28 @@ def _visible_class_editors(dialog):
     return {}
 
 
+def _metadata(file, *, subject, session="", task="", run=""):
+    """Plain values have a safe decision. Pass a pair to model another decision."""
+
+    def field(item):
+        value, decision = item if isinstance(item, tuple) else (item, "safe")
+        return {"value": value, "decision": decision}
+
+    return {
+        "file": file,
+        "subject": field(subject),
+        "session": field(session),
+        "task": field(task),
+        "run": field(run),
+    }
+
+
+def _show_wizard(qtbot, dialog, width=1040, height=760):
+    dialog.resize(width, height)
+    dialog.show()
+    qtbot.wait(0)
+
+
 def _make_dialog(qtbot, **options):
     dialog = DataInterpretationPreviewDialog(**options)
     qtbot.addWidget(dialog)

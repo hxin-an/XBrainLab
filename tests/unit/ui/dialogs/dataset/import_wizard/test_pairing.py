@@ -74,6 +74,13 @@ def test_pair_and_reopen_same_named_recordings(qtbot):
         selector = row.findChild(QComboBox)
         selector.setCurrentIndex(selector.findData(label))
 
+    first, second = (row.findChild(QComboBox) for row in rows)
+    assert first.model() is second.model()
+    first.setCurrentIndex(first.findData(labels[1]))
+    assert second.currentData() == ""
+    assert "1/2 EEG files paired" in dialog.pairing_status_label.text()
+    first.setCurrentIndex(first.findData(labels[0]))
+    second.setCurrentIndex(second.findData(labels[1]))
     assert "2/2 EEG files paired" in dialog.pairing_status_label.text()
     choices = dialog.get_result()["choices"]
     assert {

@@ -58,6 +58,15 @@ from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.load_data import (
     internal_events as data_interpretation_internal_events,
 )
+from XBrainLab.backend.load_data.metadata import (
+    file_metadata_from_dict,
+    metadata_for_file,
+)
+from XBrainLab.backend.load_data.recipe import (
+    ImportRecipe,
+    choices_from_import_recipe,
+    load_import_recipe,
+)
 from XBrainLab.backend.study import Study
 from XBrainLab.ui import application_capabilities, async_command_runner
 from XBrainLab.ui.application_capabilities import CommandReviewContext
@@ -445,6 +454,24 @@ def test_review_current_import_opens_identity_checked_runtime_publication(
     )
 
 
+def _attempt_current_review(monkeypatch, handler):
+    continue_review = MagicMock()
+    monkeypatch.setattr(
+        handler._data_interpretation,
+        "_continue_data_interpretation_import",
+        continue_review,
+    )
+
+    outcome = handler.review_current_import(
+        expected_identity=InterpretationReviewIdentity(
+            publication_generation=9,
+            scan_id="scan-1",
+            candidate_id="candidate-2",
+        )
+    )
+    return outcome, continue_review
+
+
 def test_review_current_import_identity_mismatch_fails_closed(
     monkeypatch,
 ) -> None:
@@ -464,20 +491,7 @@ def test_review_current_import_identity_mismatch_fails_closed(
     )
     warning = MagicMock()
     monkeypatch.setattr(modal_presentation, "show_warning", warning)
-    continue_review = MagicMock()
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_continue_data_interpretation_import",
-        continue_review,
-    )
-
-    outcome = handler.review_current_import(
-        expected_identity=InterpretationReviewIdentity(
-            publication_generation=9,
-            scan_id="scan-1",
-            candidate_id="candidate-2",
-        )
-    )
+    outcome, continue_review = _attempt_current_review(monkeypatch, handler)
 
     assert outcome.status is InteractionStatus.BLOCKED
     assert "changed" in outcome.message.lower()
@@ -513,20 +527,7 @@ def test_review_current_import_rejects_identity_change_during_read(
         lambda _panel: runtime,
     )
     monkeypatch.setattr(modal_presentation, "show_warning", MagicMock())
-    continue_review = MagicMock()
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_continue_data_interpretation_import",
-        continue_review,
-    )
-
-    outcome = handler.review_current_import(
-        expected_identity=InterpretationReviewIdentity(
-            publication_generation=9,
-            scan_id="scan-1",
-            candidate_id="candidate-2",
-        )
-    )
+    outcome, continue_review = _attempt_current_review(monkeypatch, handler)
 
     assert outcome.status is InteractionStatus.BLOCKED
     assert runtime.view_reads == 2
@@ -544,20 +545,7 @@ def test_review_current_import_without_runtime_fails_closed(monkeypatch) -> None
     )
     warning = MagicMock()
     monkeypatch.setattr(modal_presentation, "show_warning", warning)
-    continue_review = MagicMock()
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_continue_data_interpretation_import",
-        continue_review,
-    )
-
-    outcome = handler.review_current_import(
-        expected_identity=InterpretationReviewIdentity(
-            publication_generation=9,
-            scan_id="scan-1",
-            candidate_id="candidate-2",
-        )
-    )
+    outcome, continue_review = _attempt_current_review(monkeypatch, handler)
 
     assert outcome.status is InteractionStatus.BLOCKED
     assert "unavailable" in outcome.message.lower()
@@ -1072,17 +1060,9 @@ def test_review_continuation_survives_gc_before_deferred_delete(
     assert dialogs[0]() is None
 
 
-def test_confirm_import_revalidation_worker_failure_replaces_preparing_status(
-    monkeypatch,
-) -> None:
-    panel = MagicMock()
-    revised_choices = {"class_map": {"1": "Target"}}
+def _observe_pending_command(monkeypatch, handler):
+    """Capture progress and let the test deliver one chosen worker outcome."""
     statuses: list[tuple[str, int]] = []
-    warning = MagicMock()
-    monkeypatch.setattr(modal_presentation, "show_warning", warning)
-    handler = DatasetActionHandler(panel)
-
-    _submit_preview_dialog(monkeypatch, {"confirmed": True, "choices": revised_choices})
     monkeypatch.setattr(
         handler._data_interpretation,
         "_show_status",
@@ -1094,6 +1074,20 @@ def test_confirm_import_revalidation_worker_failure_replaces_preparing_status(
         "_execute_interpretation_command_async",
         execute,
     )
+    return statuses, execute
+
+
+def test_confirm_import_revalidation_worker_failure_replaces_preparing_status(
+    monkeypatch,
+) -> None:
+    panel = MagicMock()
+    revised_choices = {"class_map": {"1": "Target"}}
+    warning = MagicMock()
+    monkeypatch.setattr(modal_presentation, "show_warning", warning)
+    handler = DatasetActionHandler(panel)
+
+    _submit_preview_dialog(monkeypatch, {"confirmed": True, "choices": revised_choices})
+    statuses, execute = _observe_pending_command(monkeypatch, handler)
 
     outcome = handler._data_interpretation._continue_data_interpretation_import(
         source_path="/data",
@@ -1122,20 +1116,9 @@ def test_confirm_import_resource_check_cancel_replaces_preparing_status(
     panel = MagicMock()
     handler = DatasetActionHandler(panel)
     revised_choices = {"class_map": {"1": "Target"}}
-    statuses: list[tuple[str, int]] = []
 
     _submit_preview_dialog(monkeypatch, {"confirmed": True, "choices": revised_choices})
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_show_status",
-        lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
-    )
-    execute = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_execute_interpretation_command_async",
-        execute,
-    )
+    statuses, execute = _observe_pending_command(monkeypatch, handler)
     monkeypatch.setattr(
         modal_presentation, "ask_confirmation", lambda *_args, **_kwargs: False
     )
@@ -2008,18 +1991,7 @@ def test_chained_recipe_save_stale_retry_keeps_interaction_session_open(
 def test_apply_leaves_in_flight_status_to_owned_operation_presenter(monkeypatch):
     panel = MagicMock()
     handler = DatasetActionHandler(panel)
-    statuses: list[tuple[str, int]] = []
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_show_status",
-        lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
-    )
-    execute = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_execute_interpretation_command_async",
-        execute,
-    )
+    statuses, execute = _observe_pending_command(monkeypatch, handler)
 
     outcome = handler._data_interpretation._apply_interpretation_async(
         _review_state(publication_generation=17),
@@ -2046,18 +2018,7 @@ def test_apply_failure_explains_that_existing_data_was_preserved(
 ):
     panel = MagicMock()
     handler = DatasetActionHandler(panel)
-    statuses: list[tuple[str, int]] = []
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_show_status",
-        lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
-    )
-    execute = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_execute_interpretation_command_async",
-        execute,
-    )
+    statuses, execute = _observe_pending_command(monkeypatch, handler)
     critical = MagicMock()
     monkeypatch.setattr(modal_presentation, "show_error", critical)
 
@@ -2084,18 +2045,7 @@ def test_apply_failure_explains_that_existing_data_was_preserved(
 def test_apply_replaces_loading_status_when_the_worker_fails(monkeypatch):
     panel = MagicMock()
     handler = DatasetActionHandler(panel)
-    statuses: list[tuple[str, int]] = []
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_show_status",
-        lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
-    )
-    execute = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_execute_interpretation_command_async",
-        execute,
-    )
+    statuses, execute = _observe_pending_command(monkeypatch, handler)
     present_error = MagicMock()
     monkeypatch.setattr(
         import_flow,
@@ -3138,10 +3088,6 @@ def test_restore_labels_in_skipped_recipe_reopens_original_source_before_apply(
     qtbot, monkeypatch, tmp_path: Path
 ) -> None:
     from tests.integration.ui.data_import_wizard_harness import build_dataset_panel
-    from XBrainLab.backend.load_data.metadata import (
-        file_metadata_from_dict,
-    )
-    from XBrainLab.backend.load_data.recipe import ImportRecipe
     from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
         DataInterpretationPreviewDialog,
     )
@@ -3218,12 +3164,6 @@ def test_same_named_recordings_keep_independent_subjects_through_review_and_reci
 
     from tests.integration.ui.data_import_wizard_harness import build_dataset_panel
     from XBrainLab import Session
-    from XBrainLab.backend.load_data.metadata import metadata_for_file
-    from XBrainLab.backend.load_data.recipe import (
-        ImportRecipe,
-        choices_from_import_recipe,
-        load_import_recipe,
-    )
 
     source = tmp_path / "recordings"
     raw = mne.io.RawArray(
@@ -3320,7 +3260,6 @@ def test_recipe_remap_requires_review_of_replacement_before_import(
     qtbot, monkeypatch, tmp_path, accept_replacement
 ):
     from tests.integration.ui.data_import_wizard_harness import build_dataset_panel
-    from XBrainLab.backend.load_data.recipe import ImportRecipe
 
     source = tmp_path / "recordings"
     source.mkdir()

@@ -41,19 +41,11 @@ from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
 
 
 @dataclass(frozen=True)
-class DatasetTableRowIdentity:
-    """Stable identity for one row in a published Dataset table."""
-
-    canonical_filepath: str
-    rendered_row: int
-
-
-@dataclass(frozen=True)
 class DatasetTableSelection:
     """Rows selected from one immutable Dataset-table publication."""
 
     publication_generation: int
-    rows: tuple[DatasetTableRowIdentity, ...]
+    canonical_paths: tuple[str, ...]
 
 
 class DatasetActionHandler:
@@ -165,156 +157,100 @@ class DatasetActionHandler:
         if callable(update_panel):
             update_panel()
 
-    def _batch_set(
+    def _can_edit(self, command: CommandName, title: str, fallback: str) -> bool:
+        review = get_command_review_context(self.panel, command)
+        if review is None and not has_real_application_context(self.panel):
+            return True
+        capability = getattr(review, "capability", None)
+        if capability is not None and capability.enabled:
+            return True
+        message = (
+            CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
+            if capability is None
+            else blocked_reason(capability, fallback)
+        )
+        show_warning(self.panel, title, message)
+        return False
+
+    def _commit_table_edit(
         self,
         selection: DatasetTableSelection,
-        attr,
-    ):
-        review_context = get_command_review_context(
+        command: UpdateMetadataCommand | RemoveFilesCommand,
+        *,
+        blocked_title: str,
+        stale_title: str,
+    ) -> None:
+        result = execute_application_command(
             self.panel,
+            command,
+            expected_publication_generation=selection.publication_generation,
+        )
+        if result is None:
+            show_warning(
+                self.panel, blocked_title, CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
+            )
+        elif result.failed:
+            if is_stale_publication_result(result):
+                show_warning(self.panel, stale_title, result.message)
+            else:
+                show_error(self.panel, "Error", result.message)
+
+    def _batch_set(self, selection: DatasetTableSelection, attr: str) -> None:
+        blocked_title = "Metadata Update Blocked"
+        stale_title = "Review Metadata Again"
+        if not self._can_edit(
             CommandName.UPDATE_METADATA,
-        )
-        if review_context is None and has_real_application_context(self.panel):
-            show_warning(
-                self.panel,
-                "Metadata Update Blocked",
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-            )
+            blocked_title,
+            "Load raw data before updating metadata.",
+        ):
             return
-        metadata_capability = (
-            getattr(review_context, "capability", None)
-            if review_context is not None
-            else None
-        )
-        if review_context is not None and metadata_capability is None:
-            show_warning(
-                self.panel,
-                "Metadata Update Blocked",
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-            )
-            return
-        if metadata_capability is not None and not metadata_capability.enabled:
-            show_warning(
-                self.panel,
-                "Metadata Update Blocked",
-                blocked_reason(
-                    metadata_capability,
-                    "Load raw data before updating metadata.",
-                ),
-            )
-            return
-
         text, ok = QInputDialog.getText(self.panel, f"Set {attr}", f"Enter {attr}:")
-        if ok and text:
-            rows = self._resolve_table_selection(
-                selection,
-                stale_title="Review Metadata Again",
-                action_description="edit metadata",
-            )
-            if rows is None:
-                return
-            updates = []
-            for row in rows:
-                if attr == "Subject":
-                    updates.append(MetadataUpdate(index=row, subject=text))
-                elif attr == "Session":
-                    updates.append(MetadataUpdate(index=row, session=text))
-            result = execute_application_command(
-                self.panel,
-                UpdateMetadataCommand(updates=updates),
-                expected_publication_generation=selection.publication_generation,
-            )
-            if result is None:
-                show_warning(
-                    self.panel,
-                    "Metadata Update Blocked",
-                    CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-                )
-                return
-            elif result.failed:
-                if is_stale_publication_result(result):
-                    show_warning(
-                        self.panel,
-                        "Review Metadata Again",
-                        result.message,
-                    )
-                else:
-                    show_error(self.panel, "Error", result.message)
-                return
+        if not ok or not text:
+            return
+        rows = self._resolve_table_selection(
+            selection, stale_title=stale_title, action_description="edit metadata"
+        )
+        if rows is None:
+            return
+        updates = []
+        for row in rows:
+            if attr == "Subject":
+                updates.append(MetadataUpdate(index=row, subject=text))
+            elif attr == "Session":
+                updates.append(MetadataUpdate(index=row, session=text))
+        self._commit_table_edit(
+            selection,
+            UpdateMetadataCommand(updates=updates),
+            blocked_title=blocked_title,
+            stale_title=stale_title,
+        )
 
-    def _remove_files(
-        self,
-        selection: DatasetTableSelection,
-    ):
-        review_context = get_command_review_context(
-            self.panel,
+    def _remove_files(self, selection: DatasetTableSelection) -> None:
+        blocked_title = "Remove Files Blocked"
+        stale_title = "Review File Removal Again"
+        if not self._can_edit(
             CommandName.REMOVE_FILES,
-        )
-        if review_context is None and has_real_application_context(self.panel):
-            show_warning(
-                self.panel,
-                "Remove Files Blocked",
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-            )
+            blocked_title,
+            "Load raw data before removing files.",
+        ):
             return
-        remove_capability = (
-            getattr(review_context, "capability", None)
-            if review_context is not None
-            else None
-        )
-        if review_context is not None and remove_capability is None:
-            show_warning(
-                self.panel,
-                "Remove Files Blocked",
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-            )
-            return
-        if remove_capability is not None and not remove_capability.enabled:
-            show_warning(
-                self.panel,
-                "Remove Files Blocked",
-                blocked_reason(
-                    remove_capability,
-                    "Load raw data before removing files.",
-                ),
-            )
-            return
-
-        if ask_confirmation(
+        if not ask_confirmation(
             self.panel,
             severity=AlertSeverity.WARNING,
             title="Confirm",
-            message=f"Remove {len(selection.rows)} files?",
+            message=f"Remove {len(selection.canonical_paths)} files?",
             confirm_text="Remove files",
             cancel_text="Cancel",
             destructive=True,
         ):
-            rows = self._resolve_table_selection(
+            return
+        rows = self._resolve_table_selection(
+            selection, stale_title=stale_title, action_description="remove files"
+        )
+        if rows is not None:
+            self._commit_table_edit(
                 selection,
-                stale_title="Review File Removal Again",
-                action_description="remove files",
-            )
-            if rows is None:
-                return
-            result = execute_application_command(
-                self.panel,
                 RemoveFilesCommand(indices=list(rows)),
-                expected_publication_generation=selection.publication_generation,
+                blocked_title=blocked_title,
+                stale_title=stale_title,
             )
-            if result is None:
-                show_warning(
-                    self.panel,
-                    "Remove Files Blocked",
-                    CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-                )
-                return
-            elif result.failed:
-                if is_stale_publication_result(result):
-                    show_warning(
-                        self.panel,
-                        "Review File Removal Again",
-                        result.message,
-                    )
-                else:
-                    show_error(self.panel, "Error", result.message)
-                return

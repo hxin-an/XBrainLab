@@ -7,7 +7,18 @@ import numpy as np
 import pytest
 from PyQt6.QtWidgets import QLabel, QPushButton, QWidget
 
-from XBrainLab.backend.application import ApplyMontageCommand, QueryStateCommand
+from XBrainLab.backend.application import (
+    ApplyMontageCommand,
+    ChangedState,
+    CommandName,
+    CommandResult,
+    ErrorType,
+    PreprocessCommand,
+    QueryStateCommand,
+    get_application_service,
+)
+from XBrainLab.backend.study import Study
+from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import PickMontageDialog
 from XBrainLab.ui.interaction_outcome import InteractionStatus
 from XBrainLab.ui.panels.dataset.sidebar import (
     _ACTION_TEXT_HORIZONTAL_PADDING,
@@ -266,9 +277,6 @@ def test_replace_layout_accepts_numpy_positions_from_the_real_picker(
     sidebar, qtbot, monkeypatch
 ):
     """A reviewed picker result reaches the command spine instead of truth-testing ndarray."""
-    from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-        PickMontageDialog,
-    )
 
     montage_positions = {
         "C3": (0.0, 0.0, 0.08),
@@ -407,10 +415,6 @@ def test_layout_status_projects_loading_and_manual_partial_states(sidebar, monke
 def test_publication_refreshes_only_an_active_pending_electrode_summary(
     sidebar, qtbot, monkeypatch
 ):
-    from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-        PickMontageDialog,
-    )
-
     positions = {"C3": (0.0, 0.0, 0.08), "C4": (0.04, 0.0, 0.08)}
     with (
         patch(
@@ -466,9 +470,6 @@ def test_channel_selection_uses_neutral_action_style(sidebar):
 
 
 def test_update_sidebar_reads_one_atomic_capability_publication(qtbot):
-    from XBrainLab.backend.application import get_application_service
-    from XBrainLab.backend.study import Study
-
     panel = MagicMock()
     panel.action_handler = MagicMock()
     panel.action_handler._data_interpretation.is_busy = False
@@ -501,9 +502,6 @@ def test_update_sidebar_reads_one_atomic_capability_publication(qtbot):
 
 def test_update_sidebar_refuses_real_study_no_capability_lock_data_fallback(qtbot):
     from types import SimpleNamespace
-
-    from XBrainLab.backend.application import QueryStateCommand
-    from XBrainLab.backend.study import Study
 
     panel_mock = MagicMock()
     panel_mock.action_handler = MagicMock()
@@ -541,8 +539,6 @@ def test_update_sidebar_refuses_real_study_no_capability_lock_data_fallback(qtbo
 def test_update_sidebar_missing_publication_fails_closed(
     qtbot,
 ):
-    from XBrainLab.backend.study import Study
-
     panel = MagicMock()
     panel.action_handler = MagicMock()
     panel.action_handler._data_interpretation.is_busy = False
@@ -571,8 +567,6 @@ def test_update_sidebar_missing_publication_fails_closed(
 
 
 def test_deferred_startup_real_study_missing_publication_fails_closed(qtbot):
-    from XBrainLab.backend.study import Study
-
     panel = MagicMock()
     panel.action_handler = MagicMock()
     panel.action_handler._data_interpretation.is_busy = False
@@ -599,8 +593,6 @@ def test_deferred_startup_real_study_missing_publication_fails_closed(qtbot):
 
 
 def test_open_channel_selection_refuses_real_study_preflight_fallback(qtbot):
-    from XBrainLab.backend.study import Study
-
     panel_mock = MagicMock()
     panel_mock.action_handler = MagicMock()
     panel_mock.action_handler._data_interpretation.is_busy = False
@@ -636,9 +628,6 @@ def test_open_channel_selection_refuses_real_study_preflight_fallback(qtbot):
 
 @pytest.fixture
 def reviewed_channels(qtbot):
-    from XBrainLab.backend.application import get_application_service
-    from XBrainLab.backend.study import Study
-
     study = Study()
     raw = MagicMock()
     raw.get_filename.return_value = "sub-01_task-mi_raw.fif"
@@ -657,8 +646,6 @@ def reviewed_channels(qtbot):
 def test_channel_selection_binds_reviewed_publication_without_false_warning(
     reviewed_channels,
 ):
-    from XBrainLab.backend.application import PreprocessCommand
-
     widget, raw, publication = reviewed_channels
     success_result = MagicMock(failed=False)
 
@@ -703,12 +690,10 @@ def test_channel_selection_binds_reviewed_publication_without_false_warning(
 def test_channel_selection_uses_captured_channels_when_montage_settles(
     qtbot,
 ):
-    from XBrainLab.backend.application import get_application_service
     from XBrainLab.backend.application.bids_montage_preparation import (
         MontagePreparationSnapshot,
     )
     from XBrainLab.backend.dataset.recording import Raw
-    from XBrainLab.backend.study import Study
 
     study = Study()
     raw = Raw(
@@ -777,14 +762,6 @@ def test_channel_selection_uses_captured_channels_when_montage_settles(
 def test_channel_selection_warns_about_changed_review(
     reviewed_channels, stale_diagnostic, raw_change, warning_subject
 ):
-    from XBrainLab.backend.application import (
-        ChangedState,
-        CommandName,
-        CommandResult,
-        ErrorType,
-        PreprocessCommand,
-    )
-
     widget, raw, publication = reviewed_channels
     state = publication.state
     if raw_change:

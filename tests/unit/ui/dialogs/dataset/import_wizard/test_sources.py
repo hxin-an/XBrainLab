@@ -20,8 +20,10 @@ from .controls import (
     _gdf_scan,
     _group_text,
     _make_dialog,
+    _metadata,
     _review_action,
     _show_step,
+    _show_wizard,
     _validation_decision,
     _visible_group_titles,
     _visible_step_text,
@@ -182,15 +184,7 @@ def test_cancelled_revalidation_restores_staged_external_label_draft(qtbot):
             "label_carriers": [label],
         },
         preview={
-            "metadata_preview": [
-                {
-                    "file": Path(eeg).name,
-                    "subject": {"value": "A01", "decision": "safe"},
-                    "session": {"value": "", "decision": "safe"},
-                    "task": {"value": "mi", "decision": "safe"},
-                    "run": {"value": "", "decision": "safe"},
-                }
-            ],
+            "metadata_preview": [_metadata(Path(eeg).name, subject="A01", task="mi")],
             "label_carrier_preview": [
                 {
                     "path": label,
@@ -762,13 +756,13 @@ def test_data_interpretation_preview_dialog_add_label_folder_requests_rescan(
         preview={
             "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
-                {
-                    "file": "sub-01_task-mi_raw.fif",
-                    "subject": {"value": "01", "decision": "safe"},
-                    "session": {"value": "", "decision": "needs_confirmation"},
-                    "task": {"value": "mi", "decision": "safe"},
-                    "run": {"value": "1", "decision": "safe"},
-                },
+                _metadata(
+                    "sub-01_task-mi_raw.fif",
+                    subject="01",
+                    session=("", "needs_confirmation"),
+                    task="mi",
+                    run="1",
+                ),
             ],
             "label_carrier_preview": [
                 {
@@ -1379,7 +1373,5 @@ def _click_source_scope_button(dialog, text: str) -> None:
 
 
 def _visible_group_titles_after_show(qtbot, dialog) -> list[str]:
-    dialog.resize(960, 640)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog, 960, 640)
     return _visible_group_titles(dialog)

@@ -174,8 +174,8 @@ def test_dataset_table_stores_detached_identity_not_live_raw(rendered_dataset) -
     assert name_item is not None
     assert name_item.data(Qt.ItemDataRole.UserRole) is None
     identity = name_item.data(panel._ROW_IDENTITY_ROLE)
-    assert isinstance(identity, actions.DatasetTableRowIdentity)
-    assert identity.canonical_filepath.endswith("sub-01_task-mi_run-01_raw.fif")
+    assert isinstance(identity, str)
+    assert identity.endswith("sub-01_task-mi_run-01_raw.fif")
     assert current["data"][0] is not identity
 
 
@@ -295,12 +295,7 @@ def test_table_mutations_fail_before_prompt_without_product_review(
     handler = actions.DatasetActionHandler(panel)
     selection = actions.DatasetTableSelection(
         publication_generation=17,
-        rows=(
-            actions.DatasetTableRowIdentity(
-                canonical_filepath="/data/sub-01_raw.fif",
-                rendered_row=0,
-            ),
-        ),
+        canonical_paths=("/data/sub-01_raw.fif",),
     )
     input_dialog = MagicMock(return_value=("", False))
     confirmation = MagicMock(return_value=False)

@@ -18,12 +18,19 @@ from .controls import (
     _click_button,
     _gdf_scan,
     _make_dialog,
+    _metadata,
     _review_action,
     _show_step,
+    _show_wizard,
     _validation_decision,
     _visible_class_editors,
     _visible_step_text,
 )
+
+
+def _unconfirmed_metadata(file, *, subject):
+    pending = ("", "needs_confirmation")
+    return _metadata(file, subject=subject, session=pending, task=pending, run=pending)
 
 
 def test_review_and_import_renders_structured_resource_preflight(qtbot):
@@ -46,13 +53,7 @@ def test_review_and_import_renders_structured_resource_preflight(qtbot):
             "summary": "Found 1 EEG file(s).",
             "selected_eeg_files": ["/tmp/source/A01T.gdf"],
             "metadata_preview": [
-                {
-                    "file": "A01T.gdf",
-                    "subject": {"value": "A01", "decision": "safe"},
-                    "session": {"value": "", "decision": "safe"},
-                    "task": {"value": "mi", "decision": "safe"},
-                    "run": {"value": "", "decision": "safe"},
-                },
+                _metadata("A01T.gdf", subject="A01", task="mi"),
             ],
             "label_carrier_preview": [
                 {
@@ -140,13 +141,13 @@ def test_edited_draft_cannot_recheck_legacy_blocker_without_typed_actions(qtbot)
         scan_result=_gdf_scan(),
         preview={
             "metadata_preview": [
-                {
-                    "file": "A01T.gdf",
-                    "subject": {"value": "", "decision": "blocked"},
-                    "session": {"value": "", "decision": "optional"},
-                    "task": {"value": "mi", "decision": "safe"},
-                    "run": {"value": "01", "decision": "safe"},
-                }
+                _metadata(
+                    "A01T.gdf",
+                    subject=("", "blocked"),
+                    session=("", "optional"),
+                    task="mi",
+                    run="01",
+                )
             ],
             "class_map": {"769": "left hand"},
             "event_roles": {"internal_events": "class cue"},
@@ -235,13 +236,7 @@ def test_review_and_import_describes_a_load_only_recipe(qtbot):
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "selected_eeg_files": ["/tmp/source/A01T.gdf"],
             "metadata_preview": [
-                {
-                    "file": "A01T.gdf",
-                    "subject": {"value": "A01", "decision": "safe"},
-                    "session": {"value": "T", "decision": "safe"},
-                    "task": {"value": "mi", "decision": "safe"},
-                    "run": {"value": "01", "decision": "safe"},
-                },
+                _metadata("A01T.gdf", subject="A01", session="T", task="mi", run="01"),
             ],
             "label_carrier_preview": [
                 {
@@ -263,9 +258,7 @@ def test_review_and_import_describes_a_load_only_recipe(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    dialog.resize(1040, 760)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog)
     _show_step(dialog, "Review and Import")
     qtbot.wait(0)
 
@@ -297,20 +290,18 @@ def test_review_and_import_metadata_summary_uses_manual_edits(qtbot):
         preview={
             "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
-                {
-                    "file": "A01T.gdf",
-                    "subject": {"value": "", "decision": "needs_confirmation"},
-                    "session": {"value": "", "decision": "needs_confirmation"},
-                    "task": {"value": "mi", "decision": "safe"},
-                    "run": {"value": "01", "decision": "safe"},
-                },
+                _metadata(
+                    "A01T.gdf",
+                    subject=("", "needs_confirmation"),
+                    session=("", "needs_confirmation"),
+                    task="mi",
+                    run="01",
+                ),
             ],
         },
         validation_decision=_validation_decision("safe"),
     )
-    dialog.resize(1040, 760)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog)
     _show_step(dialog, "Review Metadata")
     qtbot.wait(0)
 
@@ -337,13 +328,7 @@ def test_save_recipe_and_import_do_not_require_optional_task_or_epoch_setup(qtbo
         preview={
             "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
-                {
-                    "file": "A01T.gdf",
-                    "subject": {"value": "", "decision": "needs_confirmation"},
-                    "session": {"value": "", "decision": "needs_confirmation"},
-                    "task": {"value": "", "decision": "needs_confirmation"},
-                    "run": {"value": "", "decision": "needs_confirmation"},
-                },
+                _unconfirmed_metadata("A01T.gdf", subject=("", "needs_confirmation")),
             ],
             "class_map": {"769": "left hand"},
             "event_roles": {"internal_events": "event role candidates"},
@@ -392,15 +377,7 @@ def test_bids_optional_task_and_run_do_not_block_import_or_recipe(qtbot):
         preview={
             "summary": "Found 1 EEG file(s).",
             "selected_eeg_files": ["/tmp/bids/sub-01_eeg.edf"],
-            "metadata_preview": [
-                {
-                    "file": "sub-01_eeg.edf",
-                    "subject": {"value": "01", "decision": "safe"},
-                    "session": {"value": "", "decision": "needs_confirmation"},
-                    "task": {"value": "", "decision": "needs_confirmation"},
-                    "run": {"value": "", "decision": "needs_confirmation"},
-                }
-            ],
+            "metadata_preview": [_unconfirmed_metadata("sub-01_eeg.edf", subject="01")],
             "class_map": {"1": "class 1"},
             "event_roles": {"internal_events": "event role candidates"},
             "internal_event_preview": {
@@ -441,15 +418,7 @@ def test_review_recipe_action_is_optional_and_reports_pending_selection(
         preview={
             "summary": "Found 1 EEG file(s).",
             "selected_eeg_files": ["/tmp/source/A01T.gdf"],
-            "metadata_preview": [
-                {
-                    "file": "A01T.gdf",
-                    "subject": {"value": "A01", "decision": "safe"},
-                    "session": {"value": "", "decision": "needs_confirmation"},
-                    "task": {"value": "", "decision": "needs_confirmation"},
-                    "run": {"value": "", "decision": "needs_confirmation"},
-                }
-            ],
+            "metadata_preview": [_unconfirmed_metadata("A01T.gdf", subject="A01")],
             "class_map": {"769": "left hand"},
             "event_roles": {"internal_events": "event role candidates"},
         },
@@ -524,15 +493,7 @@ def test_skipped_labels_review_keeps_metadata_notes_and_resource_estimate(qtbot)
             "label_carrier_preview": [
                 {"path": events, "name": Path(events).name, "format": "BIDS events"}
             ],
-            "metadata_preview": [
-                {
-                    "file": "A01T.gdf",
-                    "subject": {"value": "A01", "decision": "safe"},
-                    "session": {"value": "", "decision": "needs_confirmation"},
-                    "task": {"value": "", "decision": "needs_confirmation"},
-                    "run": {"value": "", "decision": "needs_confirmation"},
-                }
-            ],
+            "metadata_preview": [_unconfirmed_metadata("A01T.gdf", subject="A01")],
             "class_map": {"769": "left hand"},
             "event_roles": {"internal_events": "event role candidates"},
             "resource_preflight": {
@@ -594,13 +555,7 @@ def test_review_and_import_optional_task_uses_compact_note_row(qtbot):
         preview={
             "summary": "Found 3 EEG file(s).",
             "metadata_preview": [
-                {
-                    "file": f"A0{index}T.gdf",
-                    "subject": {"value": f"A0{index}", "decision": "safe"},
-                    "session": {"value": "", "decision": "needs_confirmation"},
-                    "task": {"value": "", "decision": "needs_confirmation"},
-                    "run": {"value": "", "decision": "needs_confirmation"},
-                }
+                _unconfirmed_metadata(f"A0{index}T.gdf", subject=f"A0{index}")
                 for index in range(1, 4)
             ],
             "action_items": [
@@ -614,9 +569,7 @@ def test_review_and_import_optional_task_uses_compact_note_row(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    dialog.resize(1040, 760)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog)
     _show_step(dialog, "Review and Import")
     qtbot.wait(0)
 
@@ -655,15 +608,7 @@ def test_review_and_import_status_badges_share_geometry(qtbot):
         scan_result=_gdf_scan(),
         preview={
             "summary": "Found 1 EEG file(s).",
-            "metadata_preview": [
-                {
-                    "file": "A01T.gdf",
-                    "subject": {"value": "A01", "decision": "safe"},
-                    "session": {"value": "", "decision": "needs_confirmation"},
-                    "task": {"value": "", "decision": "needs_confirmation"},
-                    "run": {"value": "", "decision": "needs_confirmation"},
-                }
-            ],
+            "metadata_preview": [_unconfirmed_metadata("A01T.gdf", subject="A01")],
             "class_map": {"769": "left hand"},
             "event_roles": {"internal_events": "event role candidates"},
         },
@@ -699,13 +644,13 @@ def test_review_and_import_drops_stale_metadata_action_after_manual_edits(qtbot)
         preview={
             "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
-                {
-                    "file": "A01T.gdf",
-                    "subject": {"value": "", "decision": "needs_confirmation"},
-                    "session": {"value": "", "decision": "needs_confirmation"},
-                    "task": {"value": "mi", "decision": "safe"},
-                    "run": {"value": "01", "decision": "safe"},
-                },
+                _metadata(
+                    "A01T.gdf",
+                    subject=("", "needs_confirmation"),
+                    session=("", "needs_confirmation"),
+                    task="mi",
+                    run="01",
+                ),
             ],
             "action_items": [
                 {
@@ -718,9 +663,7 @@ def test_review_and_import_drops_stale_metadata_action_after_manual_edits(qtbot)
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    dialog.resize(1040, 760)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog)
     _show_step(dialog, "Review Metadata")
     qtbot.wait(0)
 
@@ -802,9 +745,7 @@ def test_actionable_label_warning_is_visible_in_label_source_row(qtbot):
             ],
         ),
     )
-    dialog.resize(1040, 760)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog)
     _show_step(dialog, "Review and Import")
     qtbot.wait(0)
 
@@ -875,13 +816,7 @@ def test_review_step_compacts_and_restores_the_wizard_height(qtbot):
         preview={
             "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
-                {
-                    "file": "A01T.gdf",
-                    "subject": {"value": "A01", "decision": "safe"},
-                    "session": {"value": None, "decision": "safe"},
-                    "task": {"value": None, "decision": "safe"},
-                    "run": {"value": None, "decision": "safe"},
-                },
+                _metadata("A01T.gdf", subject="A01", session=None, task=None, run=None),
             ],
             "class_map": {"769": "left", "770": "right"},
         },
@@ -921,21 +856,13 @@ def test_review_geometry_is_stable_when_reopened(qtbot):
         preview={
             "summary": "Found 3 EEG files.",
             "metadata_preview": [
-                {
-                    "file": f"A0{index}T.gdf",
-                    "subject": {"value": f"A0{index}", "decision": "safe"},
-                    "session": {"value": "", "decision": "safe"},
-                    "task": {"value": "", "decision": "safe"},
-                    "run": {"value": "", "decision": "safe"},
-                }
+                _metadata(f"A0{index}T.gdf", subject=f"A0{index}")
                 for index in range(1, 4)
             ],
         },
         validation_decision={"decision": "safe"},
     )
-    dialog.resize(1040, 760)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog)
     _show_step(dialog, "Review and Import")
     qtbot.wait(0)
 
@@ -968,13 +895,7 @@ def test_review_opened_before_show_fits_card_and_footer(qtbot):
         preview={
             "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
-                {
-                    "file": "A01T.gdf",
-                    "subject": {"value": "A01", "decision": "safe"},
-                    "session": {"value": None, "decision": "safe"},
-                    "task": {"value": "mi", "decision": "safe"},
-                    "run": {"value": None, "decision": "safe"},
-                },
+                _metadata("A01T.gdf", subject="A01", session=None, task="mi", run=None),
             ],
             "class_map": {"769": "left", "770": "right"},
         },
@@ -1074,9 +995,7 @@ def test_review_and_import_primary_actions_exclude_informational_notes(qtbot):
             ],
         ),
     )
-    dialog.resize(1040, 760)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog)
     _show_step(dialog, "Review and Import")
     qtbot.wait(0)
 
@@ -1244,13 +1163,13 @@ def test_data_interpretation_preview_dialog_returns_review_edits(qtbot):
         scan_result={"source_path": "/tmp/source"},
         preview={
             "metadata_preview": [
-                {
-                    "file": "sub-01_task-mi.fif",
-                    "subject": {"value": "01", "decision": "safe"},
-                    "session": {"value": None, "decision": "needs_confirmation"},
-                    "task": {"value": "mi", "decision": "safe"},
-                    "run": {"value": None, "decision": "needs_confirmation"},
-                },
+                _metadata(
+                    "sub-01_task-mi.fif",
+                    subject="01",
+                    session=(None, "needs_confirmation"),
+                    task="mi",
+                    run=(None, "needs_confirmation"),
+                ),
             ],
             "class_map": {"1": "left", "2": "right"},
         },
@@ -1545,9 +1464,7 @@ def test_recipe_replacements_disambiguate_same_named_files(qtbot, kind, name, ta
         ),
         initial_step="Review and Import",
     )
-    dialog.resize(752, 700)
-    dialog.show()
-    qtbot.wait(0)
+    _show_wizard(qtbot, dialog, 752, 700)
     assert dialog.scroll_area.horizontalScrollBar().maximum() == 0
     summaries = dialog.import_review_card
     selectors = [

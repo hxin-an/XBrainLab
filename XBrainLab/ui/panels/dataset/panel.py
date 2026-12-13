@@ -57,7 +57,6 @@ from XBrainLab.ui.table_sizing import scaled_column_widths
 
 from .actions import (
     DatasetActionHandler,
-    DatasetTableRowIdentity,
     DatasetTableSelection,
 )
 from .sidebar import DatasetSidebar
@@ -419,15 +418,18 @@ class DatasetPanel(BasePanel):
             self._application_view_publication
         )
 
+    def _clear_dataset_table(self) -> None:
+        self._clear_table_render_identity()
+        self.table.clearContents()
+        self.table.setRowCount(0)
+        self._show_dataset_empty_state()
+        self._fit_table_columns_to_viewport()
+        self._schedule_table_column_fit()
+
     def _update_panel_content(self) -> bool:
         """Refresh the sidebar and table from committed application truth."""
         if is_application_runtime_deferred(self):
-            self._clear_table_render_identity()
-            self.table.clearContents()
-            self.table.setRowCount(0)
-            self._show_dataset_empty_state()
-            self._fit_table_columns_to_viewport()
-            self._schedule_table_column_fit()
+            self._clear_dataset_table()
             return True
 
         # Publication/capability reads must wait until startup owns a runtime.
@@ -436,12 +438,7 @@ class DatasetPanel(BasePanel):
 
         publication = self._read_application_publication()
         if publication is None or not publication.usable:
-            self._clear_table_render_identity()
-            self.table.clearContents()
-            self.table.setRowCount(0)
-            self._show_dataset_empty_state()
-            self._fit_table_columns_to_viewport()
-            self._schedule_table_column_fit()
+            self._clear_dataset_table()
             return True
 
         render_generation = int(publication.generation)
@@ -511,81 +508,27 @@ class DatasetPanel(BasePanel):
         if data_rows:
             self.table.setRowCount(len(data_rows))
             for row, data in enumerate(data_rows):
-                row_identity = self._row_identity_for_render(data, row)
+                row_identity = self._canonical_path_text(data.get("filepath"))
                 # Filename (Read-only)
                 item_name = QTableWidgetItem(str(data.get("filename", "")))
-                item_name.setFlags(item_name.flags() ^ Qt.ItemFlag.ItemIsEditable)
+                item_name.setFlags(item_name.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.table.setItem(row, 0, item_name)
 
-                # Subject
-                self.table.setItem(
-                    row,
-                    1,
-                    self._metadata_item(
-                        str(data.get("subject", "")),
+                for column, key in enumerate(("subject", "session"), start=1):
+                    item = self._metadata_item(
+                        str(data.get(key, "")),
                         editable=metadata_editable and row_identity is not None,
                         blocked_tooltip=metadata_block_reason,
-                    ),
-                )
-
-                # Session
-                self.table.setItem(
-                    row,
-                    2,
-                    self._metadata_item(
-                        str(data.get("session", "")),
-                        editable=metadata_editable and row_identity is not None,
-                        blocked_tooltip=metadata_block_reason,
-                    ),
-                )
-
-                # Channels (Read-only)
-                item_ch = QTableWidgetItem(self._display_row_value(data, "n_channels"))
-                item_ch.setFlags(item_ch.flags() ^ Qt.ItemFlag.ItemIsEditable)
-                self.table.setItem(row, 3, item_ch)
-
-                # Sfreq (Read-only)
-                item_sf = QTableWidgetItem(
-                    self._display_row_value(data, "sampling_frequency")
-                )
-                item_sf.setFlags(item_sf.flags() ^ Qt.ItemFlag.ItemIsEditable)
-                self.table.setItem(row, 4, item_sf)
-
-                # Epochs (Read-only)
-                item_ep = QTableWidgetItem(
-                    self._display_row_value(data, "epochs_length")
-                )
-                item_ep.setFlags(item_ep.flags() ^ Qt.ItemFlag.ItemIsEditable)
-                self.table.setItem(row, 5, item_ep)
-
-                event_summary = data.get("event", {})
-                if not isinstance(event_summary, dict):
-                    event_summary = {}
-                if event_summary.get("available"):
-                    count = event_summary.get("count")
-                    count_str = "?" if count is None else str(count)
-                    if data.get("labels_imported") is True:
-                        item_ev = QTableWidgetItem(f"Labels ({count_str})")
-                        item_ev.setForeground(QBrush(QColor(Theme.TEXT_MUTED)))
-                        item_ev.setToolTip(
-                            "External labels are attached to this recording."
-                        )
-                    else:
-                        item_ev = QTableWidgetItem(f"Events ({count_str})")
-                        item_ev.setToolTip("Events detected in the recording.")
-                elif event_summary.get("scanned") is False:
-                    item_ev = QTableWidgetItem("Events not scanned")
-                    item_ev.setForeground(QBrush(QColor(Theme.TEXT_SECONDARY)))
-                    item_ev.setToolTip(
-                        "Event count is deferred to keep the dataset table responsive."
                     )
-                else:
-                    item_ev = QTableWidgetItem("No events")
-                    item_ev.setForeground(QBrush(QColor(Theme.TEXT_SECONDARY)))
-                    item_ev.setToolTip("No events or labels detected.")
+                    self.table.setItem(row, column, item)
 
-                item_ev.setFlags(item_ev.flags() ^ Qt.ItemFlag.ItemIsEditable)
-                self.table.setItem(row, 6, item_ev)
+                measurements = ("n_channels", "sampling_frequency", "epochs_length")
+                for column, key in enumerate(measurements, start=3):
+                    item = QTableWidgetItem(self._display_row_value(data, key))
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    self.table.setItem(row, column, item)
+
+                self.table.setItem(row, 6, self._event_item(data))
 
                 if row_identity is not None:
                     item_name.setData(self._ROW_IDENTITY_ROLE, row_identity)
@@ -598,6 +541,35 @@ class DatasetPanel(BasePanel):
         self._fit_table_columns_to_viewport()
         self._schedule_table_column_fit()
         return True
+
+    @staticmethod
+    def _event_item(data: dict[str, Any]) -> QTableWidgetItem:
+        event_summary = data.get("event", {})
+        if not isinstance(event_summary, dict):
+            event_summary = {}
+        if event_summary.get("available"):
+            count = event_summary.get("count")
+            count_str = "?" if count is None else str(count)
+            if data.get("labels_imported") is True:
+                item_ev = QTableWidgetItem(f"Labels ({count_str})")
+                item_ev.setForeground(QBrush(QColor(Theme.TEXT_MUTED)))
+                item_ev.setToolTip("External labels are attached to this recording.")
+            else:
+                item_ev = QTableWidgetItem(f"Events ({count_str})")
+                item_ev.setToolTip("Events detected in the recording.")
+        elif event_summary.get("scanned") is False:
+            item_ev = QTableWidgetItem("Events not scanned")
+            item_ev.setForeground(QBrush(QColor(Theme.TEXT_SECONDARY)))
+            item_ev.setToolTip(
+                "Event count is deferred to keep the dataset table responsive."
+            )
+        else:
+            item_ev = QTableWidgetItem("No events")
+            item_ev.setForeground(QBrush(QColor(Theme.TEXT_SECONDARY)))
+            item_ev.setToolTip("No events or labels detected.")
+
+        item_ev.setFlags(item_ev.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        return item_ev
 
     def _show_dataset_empty_state(
         self,
@@ -671,6 +643,8 @@ class DatasetPanel(BasePanel):
 
     @staticmethod
     def _canonical_path_text(raw_path: Any) -> str | None:
+        if raw_path is None:
+            return None
         raw_path = str(raw_path).strip()
         if not raw_path:
             return None
@@ -681,19 +655,6 @@ class DatasetPanel(BasePanel):
         except (OSError, RuntimeError):
             return str(Path(raw_path).expanduser().absolute())
 
-    def _row_identity_for_render(
-        self,
-        data: dict[str, Any],
-        row: int,
-    ) -> DatasetTableRowIdentity | None:
-        canonical_filepath = self._canonical_path_text(data.get("filepath"))
-        if canonical_filepath is None:
-            return None
-        return DatasetTableRowIdentity(
-            canonical_filepath=canonical_filepath,
-            rendered_row=row,
-        )
-
     def capture_table_selection(
         self,
         rows: list[int] | tuple[int, ...],
@@ -701,18 +662,18 @@ class DatasetPanel(BasePanel):
         """Capture stable file identities from the currently rendered table."""
         if self._table_publication_generation is None:
             return None
-        identities: list[DatasetTableRowIdentity] = []
+        identities: list[str] = []
         for row in rows:
             name_item = self.table.item(int(row), 0)
             if name_item is None:
                 return None
             identity = name_item.data(self._ROW_IDENTITY_ROLE)
-            if not isinstance(identity, DatasetTableRowIdentity):
+            if not isinstance(identity, str) or not identity:
                 return None
             identities.append(identity)
         return DatasetTableSelection(
             publication_generation=self._table_publication_generation,
-            rows=tuple(identities),
+            canonical_paths=tuple(identities),
         )
 
     @staticmethod
@@ -729,19 +690,13 @@ class DatasetPanel(BasePanel):
     ) -> list[int] | None:
         """Resolve rendered file identities against the same backend publication."""
         generation = selection.publication_generation
-        if generation is None:
-            self._reject_stale_table_action(
-                stale_title,
-                action_description,
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
+        result = None
+        if generation is not None:
+            result = execute_application_command(
+                self,
+                QueryStateCommand(query="data_lists"),
+                expected_publication_generation=generation,
             )
-            return None
-
-        result = execute_application_command(
-            self,
-            QueryStateCommand(query="data_lists"),
-            expected_publication_generation=generation,
-        )
         if result is None:
             self._reject_stale_table_action(
                 stale_title,
@@ -783,8 +738,8 @@ class DatasetPanel(BasePanel):
                 indices_by_path.setdefault(canonical_filepath, []).append(index)
 
         resolved: list[int] = []
-        for identity in selection.rows:
-            matches = indices_by_path.get(identity.canonical_filepath, [])
+        for path in selection.canonical_paths:
+            matches = indices_by_path.get(path, [])
             if len(matches) != 1:
                 self._reject_stale_table_action(
                     stale_title,
@@ -818,10 +773,6 @@ class DatasetPanel(BasePanel):
         if selection is not None:
             self._metadata_edit_selections[id(item)] = selection
 
-    def _restore_rejected_metadata_edit(self) -> None:
-        """Restore the published row after an edit was blocked or became stale."""
-        self.update_panel()
-
     @staticmethod
     def _metadata_item(
         value: str,
@@ -846,13 +797,7 @@ class DatasetPanel(BasePanel):
         col = item.column()
 
         name_item = self.table.item(row, 0)
-        if not (
-            name_item
-            and isinstance(
-                name_item.data(self._ROW_IDENTITY_ROLE),
-                DatasetTableRowIdentity,
-            )
-        ):
+        if not (name_item and isinstance(name_item.data(self._ROW_IDENTITY_ROLE), str)):
             return
         if col not in (1, 2):
             return
@@ -918,7 +863,7 @@ class DatasetPanel(BasePanel):
                 "Metadata blocked",
                 CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
             )
-            self._restore_rejected_metadata_edit()
+            self.update_panel()
         elif result.failed:
             title = (
                 "Refresh Dataset and Edit Again"
@@ -926,4 +871,4 @@ class DatasetPanel(BasePanel):
                 else "Metadata blocked"
             )
             show_warning(self, title, result.message)
-            self._restore_rejected_metadata_edit()
+            self.update_panel()

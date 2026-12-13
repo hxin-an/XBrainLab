@@ -17,13 +17,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.application_capabilities import application_ui_runtime
 from XBrainLab.ui.chat.panel import ChatPanel
 from XBrainLab.ui.components.info_panel_service import InfoPanelService
 from XBrainLab.ui.panels.dataset.actions import (
     DatasetActionHandler,
-    DatasetTableRowIdentity,
 )
 from XBrainLab.ui.panels.dataset.panel import DatasetPanel
 from XBrainLab.ui.panels.dataset.sidebar import _ACTION_TEXT_HORIZONTAL_PADDING
@@ -254,8 +254,6 @@ def test_dataset_panel_empty_and_loaded_summary_scale_matrix(
     """Exercise the dock, table and summary with an actual Study publication."""
     import mne
     import numpy as np
-
-    from XBrainLab.backend.dataset.recording import Raw
 
     study = Study()
     filename = "sub-01_task-mi_run-01_eeg.fif"
@@ -603,8 +601,6 @@ def test_dataset_panel_refits_table_after_loaded_rows_settle(
     import mne
     import numpy as np
 
-    from XBrainLab.backend.dataset.recording import Raw
-
     study = Study()
     rows = [
         Raw(
@@ -794,8 +790,6 @@ def test_dataset_panel_metadata_edit_commits_through_real_application(qtbot):
     import mne
     import numpy as np
 
-    from XBrainLab.backend.dataset.recording import Raw
-
     study = Study()
     raw = Raw(
         "recording_raw.fif",
@@ -847,10 +841,7 @@ def test_dataset_panel_metadata_edit_refuses_real_study_controller_fallback(qtbo
     name_item = QTableWidgetItem("file.set")
     name_item.setData(
         panel._ROW_IDENTITY_ROLE,
-        DatasetTableRowIdentity(
-            canonical_filepath="/data/file.set",
-            rendered_row=0,
-        ),
+        "/data/file.set",
     )
     panel.table.setItem(0, 0, name_item)
     subject_item = QTableWidgetItem("S02")

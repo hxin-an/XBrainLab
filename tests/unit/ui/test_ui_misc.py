@@ -10,6 +10,13 @@ import numpy as np
 import pytest
 from PyQt6.QtWidgets import QDialog, QMainWindow, QWidget
 
+from XBrainLab.backend.application import (
+    ApplyInterpretationCommand,
+    ChangedState,
+    CommandName,
+    CommandResult,
+    ScanSourceCommand,
+)
 from XBrainLab.backend.application.saliency_render import (
     SaliencyPlanIdentity,
     SaliencyRenderData,
@@ -22,7 +29,19 @@ from XBrainLab.backend.application.state import (
     SaliencyMethodCoverageSnapshot,
 )
 from XBrainLab.backend.application.view_publication import InterpretationReviewIdentity
+from XBrainLab.backend.study import Study
 from XBrainLab.ui.interaction_outcome import InteractionOutcome, InteractionStatus
+from XBrainLab.ui.panels.dataset.actions import (
+    DatasetActionHandler,
+    DatasetTableSelection,
+)
+from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
+    _dataset_dialog_start_directory,
+    _InterpretationReviewState,
+)
+from XBrainLab.ui.panels.visualization.saliency_views.topomap_view import (
+    SaliencyTopographicMapWidget,
+)
 
 
 def _command_result(**diagnostics):
@@ -100,7 +119,6 @@ class TestDatasetActionHandler:
         from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
             EegSourceSelection,
         )
-        from XBrainLab.ui.panels.dataset.actions import DatasetActionHandler
 
         del qtbot  # Ensure QApplication exists even when this fixture runs alone.
         panel = MagicMock()
@@ -127,8 +145,6 @@ class TestDatasetActionHandler:
         self,
         handler,
     ):
-        from XBrainLab.backend.application import ScanSourceCommand
-
         commands = []
 
         def fake_async(_panel, command, *, on_result, **_kwargs):
@@ -207,10 +223,6 @@ class TestDatasetActionHandler:
         tmp_path,
         monkeypatch,
     ):
-        from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
-            _dataset_dialog_start_directory,
-        )
-
         (tmp_path / "datasets" / "bids").mkdir(parents=True)
         monkeypatch.setenv("XBRAINLAB_DATA_DIR", str(tmp_path))
 
@@ -223,8 +235,6 @@ class TestDatasetActionHandler:
         handler,
         qtbot,
     ):
-        from XBrainLab.backend.study import Study
-
         main_window = cast(Any, QMainWindow())
         qtbot.addWidget(main_window)
         main_window.study = Study()
@@ -259,8 +269,6 @@ class TestDatasetActionHandler:
         self,
         handler,
     ):
-        from XBrainLab.backend.study import Study
-
         handler.panel.study = Study()
 
         with (
@@ -289,8 +297,6 @@ class TestDatasetActionHandler:
         handler,
         real_study,
     ):
-        from XBrainLab.backend.study import Study
-
         if real_study:
             handler.panel.study = Study()
 
@@ -321,7 +327,6 @@ class TestDatasetActionHandler:
     def test_blocked_recipe_reload_explains_reason_before_file_selection(
         self, handler, has_publication, expected_reason
     ):
-        from XBrainLab.backend.application import CommandName
         from XBrainLab.backend.application.capabilities import CommandCapability
 
         name = CommandName.RELOAD_INTERPRETATION_RECIPE
@@ -363,18 +368,8 @@ class TestDatasetActionHandler:
 
         from PyQt6.QtCore import QTimer
 
-        from XBrainLab.backend.application import (
-            ApplyInterpretationCommand,
-            ChangedState,
-            CommandResult,
-        )
         from XBrainLab.backend.application.state import ApplicationStateSnapshot
-        from XBrainLab.backend.study import Study
         from XBrainLab.ui import application_capabilities
-        from XBrainLab.ui.panels.dataset.actions import DatasetActionHandler
-        from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
-            _InterpretationReviewState,
-        )
 
         panel = QWidget()
         qtbot.addWidget(panel)
@@ -495,12 +490,6 @@ class TestDatasetActionHandler:
         }
 
     def test_remove_files_real_study_requires_fresh_review(self, handler):
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.panels.dataset.actions import (
-            DatasetTableRowIdentity,
-            DatasetTableSelection,
-        )
-
         study = Study()
         study.data_manager.loaded_data_list = [MagicMock()]
         handler.panel.study = study
@@ -519,12 +508,7 @@ class TestDatasetActionHandler:
             handler._remove_files(
                 DatasetTableSelection(
                     publication_generation=1,
-                    rows=(
-                        DatasetTableRowIdentity(
-                            canonical_filepath="/data/row-0.fif",
-                            rendered_row=0,
-                        ),
-                    ),
+                    canonical_paths=("/data/row-0.fif",),
                 )
             )
 
@@ -533,12 +517,6 @@ class TestDatasetActionHandler:
         assert "Refresh Dataset" in mock_mb.call_args.args[2]
 
     def test_remove_files_uses_backend_capability_before_confirm(self, handler):
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.panels.dataset.actions import (
-            DatasetTableRowIdentity,
-            DatasetTableSelection,
-        )
-
         handler.panel.study = Study()
 
         with (
@@ -550,9 +528,9 @@ class TestDatasetActionHandler:
             handler._remove_files(
                 DatasetTableSelection(
                     publication_generation=1,
-                    rows=(
-                        DatasetTableRowIdentity("/data/row-0.fif", 0),
-                        DatasetTableRowIdentity("/data/row-1.fif", 1),
+                    canonical_paths=(
+                        "/data/row-0.fif",
+                        "/data/row-1.fif",
                     ),
                 )
             )
@@ -562,12 +540,6 @@ class TestDatasetActionHandler:
         assert "Load raw data before removing files." in mock_mb.call_args.args[2]
 
     def test_batch_set_uses_backend_capability_before_prompt(self, handler):
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.panels.dataset.actions import (
-            DatasetTableRowIdentity,
-            DatasetTableSelection,
-        )
-
         handler.panel.study = Study()
 
         with (
@@ -577,7 +549,7 @@ class TestDatasetActionHandler:
             handler._batch_set(
                 DatasetTableSelection(
                     publication_generation=1,
-                    rows=(DatasetTableRowIdentity("/data/row-0.fif", 0),),
+                    canonical_paths=("/data/row-0.fif",),
                 ),
                 "Session",
             )
@@ -587,12 +559,6 @@ class TestDatasetActionHandler:
         assert "Load raw data before updating metadata." in (mock_mb.call_args.args[2])
 
     def test_batch_set_real_study_requires_fresh_review(self, handler):
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.panels.dataset.actions import (
-            DatasetTableRowIdentity,
-            DatasetTableSelection,
-        )
-
         study = Study()
         study.data_manager.loaded_data_list = [MagicMock()]
         handler.panel.study = study
@@ -613,7 +579,7 @@ class TestDatasetActionHandler:
             handler._batch_set(
                 DatasetTableSelection(
                     publication_generation=1,
-                    rows=(DatasetTableRowIdentity("/data/row-0.fif", 0),),
+                    canonical_paths=("/data/row-0.fif",),
                 ),
                 "Session",
             )
@@ -624,10 +590,6 @@ class TestDatasetActionHandler:
 
 
 def test_topographic_view_without_montage_explains_missing_positions(qtbot):
-    from XBrainLab.ui.panels.visualization.saliency_views.topomap_view import (
-        SaliencyTopographicMapWidget,
-    )
-
     widget = SaliencyTopographicMapWidget()
     qtbot.addWidget(widget)
     widget.set_saliency_coverage(_complete_saliency_coverage("Gradient"))
@@ -644,9 +606,6 @@ def test_saliency_view_installs_figure_from_publication(qtbot, view):
     )
     from XBrainLab.ui.panels.visualization.saliency_views.spectrogram_view import (
         SaliencySpectrogramWidget,
-    )
-    from XBrainLab.ui.panels.visualization.saliency_views.topomap_view import (
-        SaliencyTopographicMapWidget,
     )
 
     widget = {
