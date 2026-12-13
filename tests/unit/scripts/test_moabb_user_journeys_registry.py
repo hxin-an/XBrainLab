@@ -225,6 +225,16 @@ def test_registry_rejects_unapproved_sources(field):
         validate_registry(registry, repo_root=REPO_ROOT)
 
 
+def test_registry_rejects_accuracy_only_for_p300() -> None:
+    registry = load_registry().payload
+    p300 = next(row for row in registry["datasets"] if row["paradigm"] == "p300_erp")
+    for rule in p300["workflow"]["quality_acceptance"]["rules"]:
+        rule["metric"] = "accuracy"
+
+    with pytest.raises(ValueError, match="imbalance-aware metric"):
+        validate_registry(registry, repo_root=REPO_ROOT)
+
+
 def test_registry_rejects_one_epoch_showcase() -> None:
     registry = load_registry().payload
     registry["datasets"][0]["workflow"]["training_profiles"]["showcase"]["epochs"] = 1

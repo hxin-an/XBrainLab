@@ -4,7 +4,7 @@
 
 ## Progressive loading
 
-1. 先讀 `AGENTS.md` 與任務直接涉及的 canonical source。
+1. 依 `AGENTS.md` 先讀計畫與相關權威文件。獨立覆核先取範圍、限制與驗收，擬案後再讀作者結論及證據。
 2. 使用者點名的 skill 必須載入；否則先載入處理目前 phase 所需的 primary skill，只有實際跨領域
    時才加入其他 skill。
 3. 當某個 workflow 的程序治理目前工作時才載入它；不要以步數、skill 數或 routine task 強制載入。

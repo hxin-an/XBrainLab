@@ -1,7 +1,8 @@
 # Workflow: Refactor Slice
 
 Use the active plan for scope and dependencies. Resume outstanding outcomes across phases.
-Parallelize disjoint changes. For a project-wide cleanup, estimate deletions less replacement
+For disjoint work apply the [delegation criteria](../README.md#delegation-and-review).
+For a project-wide cleanup, estimate deletions less replacement
 cost across the whole scope before implementation, counting shared work once. Separate behavior
 verification from the challenge to simplify the remaining implementation, including unchanged
 paths. Keep acceptance until the whole scope is ready.
@@ -19,11 +20,12 @@ paths. Keep acceptance until the whole scope is ready.
    For each retained difference identify a distinguishing input, failure or consumer. Check
    [cleanup completeness](../skills/code-reviewer/SKILL.md#cleanup-completeness) separately from
    regressions. A file-level purpose cannot justify every function.
-5. Have a non-author challenge the simplest alternative and the scope before reading the author's
-   conclusions. Inspect the actual diff and evidence. Resolve gaps and recheck similar sites, including
+5. For project-wide cleanup and other work requiring independent review, have a non-author
+   challenge the simplest alternative and scope before reading the author's conclusions.
+   Inspect the actual diff and evidence. Resolve gaps and recheck similar sites, including
    previously reviewed phases. Leave a phase open while anything is unread, unresolved or untested.
-6. In the active plan record the decision and a discriminating check with separate tracked file:line
-   references, author and reviewer. Reject placeholders, self-review and unrelated citations on
-   inspection. Examples anchor the review, never substitute for full scope.
+6. For project-wide cleanup, record the decision and a discriminating check in the plan with
+   separate tracked file:line references, author and reviewer. Reject placeholders, self-review
+   and unrelated citations on inspection. Examples cannot substitute for full coverage.
    At final review bind the record to the last commit excluding the plan and use the
    [handoff workflow](handoff-candidate.md).
