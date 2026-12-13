@@ -10,17 +10,16 @@ import numpy as np
 import pytest
 from PyQt6.QtWidgets import QScrollArea, QWidget
 
+from XBrainLab.ui.panels.evaluation import confusion_matrix, metrics_bar_chart
+from XBrainLab.ui.panels.evaluation.confusion_matrix import ConfusionMatrixWidget
+from XBrainLab.ui.panels.evaluation.metrics_bar_chart import MetricsBarChartWidget
+
 # ============ ConfusionMatrix & MetricsBarChart ============
 
 
 class TestConfusionMatrix:
     def test_update_none_releases_previous_canvas_and_children(self, qtbot):
         from PyQt6.QtWidgets import QLabel
-
-        from XBrainLab.ui.panels.evaluation import confusion_matrix
-        from XBrainLab.ui.panels.evaluation.confusion_matrix import (
-            ConfusionMatrixWidget,
-        )
 
         class CleanupLabel(QLabel):
             deleted = False
@@ -70,9 +69,6 @@ class TestConfusionMatrix:
             EvaluationPlanIdentity,
             EvaluationRenderData,
             EvaluationSummaryIdentity,
-        )
-        from XBrainLab.ui.panels.evaluation.confusion_matrix import (
-            ConfusionMatrixWidget,
         )
 
         plan = EvaluationPlanIdentity(plan_index=0)
@@ -152,10 +148,6 @@ class TestConfusionMatrix:
         assert max(bounds.y1 for bounds in decorated_bounds) <= widget.canvas.height()
 
     def test_placeholder_resets_canvas_minimum_without_layout_warnings(self, qtbot):
-        from XBrainLab.ui.panels.evaluation.confusion_matrix import (
-            ConfusionMatrixWidget,
-        )
-
         widget = ConfusionMatrixWidget()
         qtbot.addWidget(widget)
         assert widget.canvas is not None
@@ -173,10 +165,6 @@ class TestConfusionMatrix:
 
 class TestMetricsBarChart:
     def test_update_plot_draws_without_queued_qt_callback(self, qtbot):
-        from XBrainLab.ui.panels.evaluation.metrics_bar_chart import (
-            MetricsBarChartWidget,
-        )
-
         w = MetricsBarChartWidget()
         qtbot.addWidget(w)
         assert w.canvas is not None
@@ -195,10 +183,6 @@ class TestMetricsBarChart:
     def test_close_releases_figure_and_canvas(self, qtbot):
         import matplotlib.pyplot as plt
         from PyQt6.QtGui import QCloseEvent
-
-        from XBrainLab.ui.panels.evaluation.metrics_bar_chart import (
-            MetricsBarChartWidget,
-        )
 
         w = MetricsBarChartWidget()
         qtbot.addWidget(w)
@@ -225,10 +209,6 @@ class TestMetricsBarChart:
 
         from PyQt6 import sip
         from PyQt6.QtCore import QCoreApplication, QEvent
-
-        from XBrainLab.ui.panels.evaluation.metrics_bar_chart import (
-            MetricsBarChartWidget,
-        )
 
         figure_refs = []
         metrics = {
@@ -270,11 +250,6 @@ class TestMetricsBarChart:
     def test_transient_canvas_draw_failure_preserves_metrics_without_error_log(
         self, qtbot
     ):
-        from XBrainLab.ui.panels.evaluation import metrics_bar_chart
-        from XBrainLab.ui.panels.evaluation.metrics_bar_chart import (
-            MetricsBarChartWidget,
-        )
-
         w = MetricsBarChartWidget()
         qtbot.addWidget(w)
         assert w.canvas is not None
@@ -296,9 +271,6 @@ class TestMetricsBarChart:
         assert len(w.ax.patches) == 6
 
     def test_update_plot_styles_per_class_metric_text_for_dark_theme(self, qtbot):
-        from XBrainLab.ui.panels.evaluation.metrics_bar_chart import (
-            MetricsBarChartWidget,
-        )
         from XBrainLab.ui.styles.theme import Theme
 
         w = MetricsBarChartWidget()

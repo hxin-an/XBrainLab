@@ -11,14 +11,40 @@ import pytest
 from PyQt6.QtWidgets import QBoxLayout, QDialog, QGroupBox, QMainWindow
 
 from tests.unit.ui.data_split_test_support import split_config_payload
-from XBrainLab.backend.application import CommandCapability, CommandName
+from XBrainLab.backend.application import (
+    ChangedState,
+    ClearTrainingHistoryCommand,
+    CommandCapability,
+    CommandName,
+    CommandResult,
+    ConfigureTrainingCommand,
+    CreateEpochCommand,
+    ErrorType,
+    PreprocessCommand,
+    QueryStateCommand,
+    ResetPreprocessCommand,
+    SaveDatasetSplitCommand,
+    StopTrainingCommand,
+    TrainCommand,
+    get_application_service,
+)
+from XBrainLab.backend.application.capabilities import CapabilityPolicy
+from XBrainLab.backend.application.commands import PreprocessOperation
+from XBrainLab.backend.application.epoch_context import EpochDialogContext
+from XBrainLab.backend.study import Study
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
     CommandReviewContext,
+    application_ui_runtime,
     execute_application_command,
 )
 from XBrainLab.ui.components.modal_presentation import AlertSeverity
 from XBrainLab.ui.interaction_outcome import InteractionStatus
+from XBrainLab.ui.panels.dataset.sidebar import DatasetSidebar
+from XBrainLab.ui.panels.preprocess.sidebar import PreprocessSidebar
+from XBrainLab.ui.panels.training.sidebar import TrainingSidebar
 
 
 def _command_result(**diagnostics):
@@ -31,8 +57,6 @@ def _command_result(**diagnostics):
 
 
 def _stale_publication_result(command: CommandName, *, state=None):
-    from XBrainLab.backend.application import ChangedState, CommandResult, ErrorType
-
     return CommandResult.failure_result(
         command_name=command.value,
         message=(
@@ -50,9 +74,6 @@ def _stale_publication_result(command: CommandName, *, state=None):
 def _usable_epoch_dialog_context(
     epoch_handoff: dict[str, Any] | None = None,
 ):
-    from XBrainLab.backend.application import CommandCapability
-    from XBrainLab.backend.application.epoch_context import EpochDialogContext
-
     return EpochDialogContext(
         capability=CommandCapability(command_name="create_epoch", enabled=True),
         epoch_handoff=dict(epoch_handoff or {}),
@@ -67,8 +88,6 @@ def _usable_epoch_dialog_context(
 
 
 def _command_failure(command: CommandName, message: str):
-    from XBrainLab.backend.application import ChangedState, CommandResult, ErrorType
-
     return CommandResult.failure_result(
         command_name=command.value,
         message=message,
@@ -91,7 +110,6 @@ def _make_panel_mock():
 
 def _running_trainer():
     """Return a contract-valid trainer whose liveness reads as active."""
-    from XBrainLab.backend.training.trainer import Trainer
 
     trainer = Trainer([])
     cast(Any, trainer).is_running = MagicMock(return_value=True)
@@ -103,9 +121,7 @@ def loaded_publication(sidebar):
     import mne
     import numpy as np
 
-    from XBrainLab.backend.application import get_application_service
     from XBrainLab.backend.dataset.recording import Raw
-    from XBrainLab.backend.study import Study
 
     study = Study()
     sidebar.panel.main_window.study = study
@@ -124,8 +140,6 @@ def loaded_publication(sidebar):
 class TestPreprocessSidebar:
     @pytest.fixture
     def sidebar(self, qtbot):
-        from XBrainLab.ui.panels.preprocess.sidebar import PreprocessSidebar
-
         panel = _make_panel_mock()
         sb = PreprocessSidebar(panel)
         qtbot.addWidget(sb)
@@ -156,9 +170,6 @@ class TestPreprocessSidebar:
         warning.assert_not_called()
 
     def test_right_sidebars_keep_operation_area_at_consistent_y(self, qtbot):
-        from XBrainLab.ui.panels.dataset.sidebar import DatasetSidebar
-        from XBrainLab.ui.panels.preprocess.sidebar import PreprocessSidebar
-        from XBrainLab.ui.panels.training.sidebar import TrainingSidebar
         from XBrainLab.ui.panels.visualization.control_sidebar import ControlSidebar
         from XBrainLab.ui.styles.stylesheets import Stylesheets
 
@@ -190,9 +201,6 @@ class TestPreprocessSidebar:
             )
 
     def test_update_sidebar_reads_one_atomic_capability_publication(self, sidebar):
-        from XBrainLab.backend.application import get_application_service
-        from XBrainLab.backend.study import Study
-
         publication = get_application_service(Study()).get_view_publication()
 
         class Runtime:
@@ -215,9 +223,6 @@ class TestPreprocessSidebar:
     def test_open_filtering_dispatches_reviewed_parameters_asynchronously(
         self, sidebar, loaded_publication
     ):
-        from XBrainLab.backend.application import PreprocessCommand
-        from XBrainLab.backend.application.commands import PreprocessOperation
-
         with (
             patch("XBrainLab.ui.panels.preprocess.sidebar.FilteringDialog") as dialog,
             patch(
@@ -249,13 +254,6 @@ class TestPreprocessSidebar:
         self,
         sidebar,
     ):
-        from XBrainLab.backend.application import (
-            CommandCapability,
-            PreprocessCommand,
-            QueryStateCommand,
-        )
-        from XBrainLab.ui.application_capabilities import CommandReviewContext
-
         review_context = CommandReviewContext(
             capability=CommandCapability(
                 command_name="preprocess",
@@ -399,8 +397,6 @@ class TestPreprocessSidebar:
         self,
         sidebar,
     ):
-        from XBrainLab.backend.application import CreateEpochCommand
-
         with (
             patch(
                 "XBrainLab.ui.panels.preprocess.sidebar.get_epoch_dialog_context",
@@ -536,8 +532,6 @@ class TestPreprocessSidebar:
         self,
         sidebar,
     ):
-        from XBrainLab.backend.application.epoch_context import EpochDialogContext
-
         unavailable = EpochDialogContext(
             capability=None,
             epoch_handoff=None,
@@ -613,9 +607,6 @@ class TestPreprocessSidebar:
         self,
         sidebar,
     ):
-        from XBrainLab.backend.application import get_application_service
-        from XBrainLab.backend.study import Study
-
         study = Study()
         raw = MagicMock()
         raw.get_filename.return_value = "sub-01_task-mi_raw.fif"
@@ -657,8 +648,6 @@ class TestPreprocessSidebar:
         self,
         sidebar,
     ):
-        from XBrainLab.backend.study import Study
-
         study = Study()
         raw_data = MagicMock()
         raw_data.is_raw.return_value = True
@@ -683,7 +672,6 @@ class TestPreprocessSidebar:
 
         mock_question.assert_called_once()
         mock_warning.assert_not_called()
-        from XBrainLab.backend.application import ResetPreprocessCommand
 
         assert isinstance(mock_execute.call_args.args[1], ResetPreprocessCommand)
         sidebar.panel.update_panel.assert_not_called()
@@ -692,8 +680,6 @@ class TestPreprocessSidebar:
         self,
         sidebar,
     ):
-        from XBrainLab.backend.study import Study
-
         sidebar.panel.main_window.study = Study()
         with (
             patch(
@@ -719,10 +705,6 @@ class TestPreprocessSidebar:
 class TestTrainingSidebar:
     @pytest.fixture
     def sidebar(self, qtbot):
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.application_capabilities import application_ui_runtime
-        from XBrainLab.ui.panels.training.sidebar import TrainingSidebar
-
         panel = _make_panel_mock()
         # Explicit ports keep these component tests on the same publication/query/action boundary
         # as MainWindow's production wiring; individual tests patch only the
@@ -772,7 +754,6 @@ class TestTrainingSidebar:
     @pytest.fixture
     def split_service(self, sidebar):
         from tests.split_data import split_epochs
-        from XBrainLab.backend.application import get_application_service
 
         study = sidebar.panel.main_window.study
         service = get_application_service(study)
@@ -809,13 +790,11 @@ class TestTrainingSidebar:
         self, sidebar, split_service
     ):
         from tests.split_data import materialized_dataset
-        from XBrainLab.backend.application import SaveDatasetSplitCommand
         from XBrainLab.backend.application.dataset_split_preview import (
             DatasetSplitContext,
             DatasetSplitPreviewRequest,
         )
         from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
-        from XBrainLab.backend.training.trainer import Trainer
 
         study = split_service.study
         dataset = materialized_dataset(study.data_manager.epoch_data)
@@ -1041,9 +1020,7 @@ class TestTrainingSidebar:
     ):
         import torch
 
-        from XBrainLab.backend.application import get_application_service
         from XBrainLab.backend.model_base.EEGNet import EEGNet
-        from XBrainLab.backend.training.model_holder import ModelHolder
 
         study = sidebar.panel.main_window.study
         existing_model = ModelHolder(
@@ -1089,9 +1066,7 @@ class TestTrainingSidebar:
     def test_configure_training_handoff_commits_both_choices_once(
         self, sidebar, training_option
     ):
-        from XBrainLab.backend.application import ConfigureTrainingCommand
         from XBrainLab.backend.model_base.EEGNet import EEGNet
-        from XBrainLab.backend.training.model_holder import ModelHolder
 
         model_holder = ModelHolder(EEGNet, {"dropout": 0.25}, "/tmp/eegnet.pt")
         option = training_option
@@ -1191,12 +1166,7 @@ class TestTrainingSidebar:
     ):
         from copy import copy
 
-        from XBrainLab.backend.application import (
-            ConfigureTrainingCommand,
-            get_application_service,
-        )
         from XBrainLab.backend.model_base.EEGNet import EEGNet
-        from XBrainLab.backend.training.model_holder import ModelHolder
 
         study = sidebar.panel.main_window.study
         service = get_application_service(study)
@@ -1285,8 +1255,6 @@ class TestTrainingSidebar:
     def test_running_study_blocks_configuration_before_dialog(
         self, sidebar, action, dialog_name
     ):
-        from XBrainLab.backend.application.runtime import get_application_service
-
         study = sidebar.panel.main_window.study
         study.training_manager.trainer = _running_trainer()
         assert get_application_service(study).get_state().active_training.is_running
@@ -1322,8 +1290,6 @@ class TestTrainingSidebar:
     def test_configuration_requires_published_capability(
         self, sidebar, action, dialog_name, title, partial
     ):
-        from XBrainLab.backend.application.capabilities import CapabilityPolicy
-
         if partial:
             publication = replace(
                 sidebar.panel._publication_port.get_view_publication(),
@@ -1357,9 +1323,6 @@ class TestTrainingSidebar:
         dispatch.assert_not_called()
 
     def test_stop_training_uses_backend_capability(self, sidebar):
-        from XBrainLab.backend.application import StopTrainingCommand
-        from XBrainLab.backend.application.runtime import get_application_service
-
         study = sidebar.panel.main_window.study
         study.training_manager.trainer = _running_trainer()
         assert get_application_service(study).get_state().active_training.is_running
@@ -1390,8 +1353,6 @@ class TestTrainingSidebar:
     def test_training_controls_require_their_published_capability(
         self, sidebar, partial, action, title
     ):
-        from XBrainLab.backend.application.capabilities import CapabilityPolicy
-
         publication = (
             replace(
                 sidebar.panel._publication_port.get_view_publication(),
@@ -1449,9 +1410,6 @@ class TestTrainingSidebar:
     def test_clear_history_requires_confirmation_for_reviewed_generation(
         self, sidebar, response
     ):
-        from XBrainLab.backend.application import ClearTrainingHistoryCommand
-        from XBrainLab.backend.application.capabilities import CapabilityPolicy
-
         command_name = CommandName.CLEAR_TRAINING_HISTORY
         capability = CommandCapability(
             command_name=command_name.value,
@@ -1635,8 +1593,6 @@ class TestTrainingSidebar:
     def test_reviewed_start_dispatches_exactly_once_without_second_prompt(
         self, sidebar, scheduled
     ):
-        from XBrainLab.backend.application import TrainCommand
-
         review = CommandReviewContext(
             capability=CommandCapability(
                 command_name=CommandName.TRAIN.value,
@@ -1689,8 +1645,6 @@ class TestTrainingSidebar:
 class TestDatasetSidebar:
     @pytest.fixture
     def sidebar(self, qtbot):
-        from XBrainLab.ui.panels.dataset.sidebar import DatasetSidebar
-
         panel = _make_panel_mock()
         sidebar = DatasetSidebar(panel)
         qtbot.addWidget(sidebar)
@@ -1720,8 +1674,6 @@ class TestDatasetSidebar:
     def test_channel_selection_blocks_before_dialog(
         self, sidebar, missing_port, message
     ):
-        from XBrainLab.backend.study import Study
-
         if not missing_port:
             sidebar.panel.main_window.study = Study()
         with (
@@ -1747,9 +1699,6 @@ class TestDatasetSidebar:
     def test_channel_selection_dispatches_only_reviewed_channels(
         self, sidebar, loaded_publication, available
     ):
-        from XBrainLab.backend.application import PreprocessCommand
-        from XBrainLab.backend.application.commands import PreprocessOperation
-
         with (
             patch(
                 "XBrainLab.ui.panels.dataset.sidebar.ChannelSelectionDialog"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -13,6 +13,7 @@ from PyQt6 import sip
 from PyQt6.QtCore import QObject, Qt, pyqtSignal
 from PyQt6.QtWidgets import QLabel, QPushButton
 
+from tests.unit.ui.visualization.render_view_spy import method_coverage
 from XBrainLab.backend.application.saliency_render import (
     SaliencyPlanIdentity,
     SaliencyRenderData,
@@ -24,30 +25,26 @@ from XBrainLab.backend.application.state import (
     SaliencyClassCoverageSnapshot,
     SaliencyMethodCoverageSnapshot,
 )
-
-if TYPE_CHECKING:
-    from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
-
-
-def _published_method_coverage(
-    method: str = "Gradient",
-    **classes: bool,
-) -> SaliencyMethodCoverageSnapshot:
-    class_availability = classes or {"left": True}
-    published_classes = [
-        SaliencyClassCoverageSnapshot(
-            class_index=index,
-            display_name=name,
-            available=available,
-        )
-        for index, (name, available) in enumerate(class_availability.items())
-    ]
-    return SaliencyMethodCoverageSnapshot(
-        method=method,
-        available=any(class_availability.values()),
-        complete=all(class_availability.values()),
-        classes=published_classes,
-    )
+from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
+from XBrainLab.ui.panels.visualization.saliency_views import (
+    base_saliency_view,
+    plot_3d_view,
+)
+from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import (
+    _RenderOutcome,
+    fit_figure_subplots_to_canvas,
+)
+from XBrainLab.ui.panels.visualization.saliency_views.map_view import SaliencyMapWidget
+from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_head import Saliency3D
+from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
+    Saliency3DPlotWidget,
+)
+from XBrainLab.ui.panels.visualization.saliency_views.spectrogram_view import (
+    SaliencySpectrogramWidget,
+)
+from XBrainLab.ui.panels.visualization.saliency_views.topomap_view import (
+    SaliencyTopographicMapWidget,
+)
 
 
 def _render_publication(
@@ -104,10 +101,6 @@ class TestSaliency3DEngine:
         with patch(
             "XBrainLab.backend.visualization.saliency_3d_engine.Saliency3DEngine._load_models"
         ):
-            from XBrainLab.backend.visualization.saliency_3d_engine import (
-                Saliency3DEngine,
-            )
-
             engine = Saliency3DEngine()
 
         assert not isinstance(engine, QObject)
@@ -117,10 +110,6 @@ class TestSaliency3DEngine:
         with patch(
             "XBrainLab.backend.visualization.saliency_3d_engine.Saliency3DEngine._load_models"
         ):
-            from XBrainLab.backend.visualization.saliency_3d_engine import (
-                Saliency3DEngine,
-            )
-
             engine = Saliency3DEngine(mesh_scale_scalar=0.8)
             assert engine.mesh_scale_scalar == 0.8
             assert engine.head_mesh is None
@@ -130,19 +119,11 @@ class TestSaliency3DEngine:
         with patch(
             "XBrainLab.backend.visualization.saliency_3d_engine.Saliency3DEngine._load_models"
         ):
-            from XBrainLab.backend.visualization.saliency_3d_engine import (
-                Saliency3DEngine,
-            )
-
             engine = Saliency3DEngine()
             result = engine.update_scalars(0)
             assert result is None
 
     def test_missing_3d_models_do_not_start_network_download(self, tmp_path):
-        from XBrainLab.backend.visualization.saliency_3d_engine import (
-            Saliency3DEngine,
-        )
-
         with (
             patch(
                 "XBrainLab.backend.visualization.saliency_3d_engine.os.path.dirname",
@@ -163,10 +144,6 @@ class TestSaliency3DEngine:
         with patch(
             "XBrainLab.backend.visualization.saliency_3d_engine.Saliency3DEngine._load_models"
         ):
-            from XBrainLab.backend.visualization.saliency_3d_engine import (
-                Saliency3DEngine,
-            )
-
             eval_record = MagicMock()
             eval_record.gradient = {
                 0: np.zeros((2, 4, 16)),
@@ -187,10 +164,6 @@ class TestSaliency3DEngine:
         with patch(
             "XBrainLab.backend.visualization.saliency_3d_engine.Saliency3DEngine._load_models"
         ):
-            from XBrainLab.backend.visualization.saliency_3d_engine import (
-                Saliency3DEngine,
-            )
-
             translated = Saliency3DEngine._translated_channel_position(
                 (0.1, 0.2, 0.3),
                 [-0.01, 0.02, 0.03],
@@ -199,8 +172,6 @@ class TestSaliency3DEngine:
         assert np.allclose(translated, np.array([0.09, 0.22, 0.33]))
 
     def test_process_data_maps_tuple_montage_positions_without_type_error(self):
-        from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
-
         with patch.object(Saliency3DEngine, "_load_models", _load_test_meshes):
             engine = Saliency3DEngine()
             data = SaliencyRenderData(
@@ -224,8 +195,6 @@ class TestSaliency3DEngine:
         assert engine.pos_on_3d.shape == (3, 3)
 
     def test_process_data_uses_selected_method_and_absolute_value(self):
-        from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
-
         with patch.object(Saliency3DEngine, "_load_models", _load_test_meshes):
             engine = Saliency3DEngine()
             values = np.array(
@@ -274,16 +243,6 @@ class _RenderSource(QObject):
 
 
 def test_2d_saliency_views_require_published_coverage(qtbot):
-    from XBrainLab.ui.panels.visualization.saliency_views.map_view import (
-        SaliencyMapWidget,
-    )
-    from XBrainLab.ui.panels.visualization.saliency_views.spectrogram_view import (
-        SaliencySpectrogramWidget,
-    )
-    from XBrainLab.ui.panels.visualization.saliency_views.topomap_view import (
-        SaliencyTopographicMapWidget,
-    )
-
     for view_type in (
         SaliencyMapWidget,
         SaliencySpectrogramWidget,
@@ -299,23 +258,15 @@ def test_2d_saliency_views_require_published_coverage(qtbot):
 
 class TestSaliencyMapWidget:
     def test_creates(self, qtbot):
-        from XBrainLab.ui.panels.visualization.saliency_views.map_view import (
-            SaliencyMapWidget,
-        )
-
         w = SaliencyMapWidget()
         qtbot.addWidget(w)
-        w.set_saliency_coverage(_published_method_coverage())
+        w.set_saliency_coverage(method_coverage())
         assert isinstance(w, SaliencyMapWidget)
 
     def test_update_plot_rejects_invalid_publication(self, qtbot):
-        from XBrainLab.ui.panels.visualization.saliency_views.map_view import (
-            SaliencyMapWidget,
-        )
-
         w = SaliencyMapWidget()
         qtbot.addWidget(w)
-        w.set_saliency_coverage(_published_method_coverage())
+        w.set_saliency_coverage(method_coverage())
         source = _RenderSource()
         source.published.connect(w.update_plot)
         source.published.emit(None, False)
@@ -326,13 +277,9 @@ class TestSaliencyMapWidget:
 
         from matplotlib.figure import Figure
 
-        from XBrainLab.ui.panels.visualization.saliency_views.map_view import (
-            SaliencyMapWidget,
-        )
-
         w = SaliencyMapWidget()
         qtbot.addWidget(w)
-        w.set_saliency_coverage(_published_method_coverage())
+        w.set_saliency_coverage(method_coverage())
 
         publication = _render_publication()
 
@@ -373,10 +320,6 @@ class TestSaliencyMapWidget:
         assert not w.error_label.isVisible()
 
     def test_overview_tile_emits_exact_canonical_class_key(self, qtbot):
-        from XBrainLab.ui.panels.visualization.saliency_views.map_view import (
-            SaliencyMapWidget,
-        )
-
         widget = SaliencyMapWidget()
         qtbot.addWidget(widget)
         canonical_key = ("subject", 7)
@@ -394,13 +337,9 @@ class TestSaliencyMapWidget:
         assert selected == [canonical_key]
 
     def test_update_plot_blocks_partial_class_coverage_before_renderer(self, qtbot):
-        from XBrainLab.ui.panels.visualization.saliency_views.map_view import (
-            SaliencyMapWidget,
-        )
-
         widget = SaliencyMapWidget()
         qtbot.addWidget(widget)
-        widget.set_saliency_coverage(_published_method_coverage(left=True, right=False))
+        widget.set_saliency_coverage(method_coverage(left=True, right=False))
         publication = _render_publication(class_names=("left", "right"))
 
         with patch.object(widget, "_render_figure_async") as render:
@@ -412,11 +351,6 @@ class TestSaliencyMapWidget:
 
     def test_close_releases_figure_and_canvas(self, qtbot):
         from PyQt6.QtGui import QCloseEvent
-
-        from XBrainLab.ui.panels.visualization.saliency_views import base_saliency_view
-        from XBrainLab.ui.panels.visualization.saliency_views.map_view import (
-            SaliencyMapWidget,
-        )
 
         w = SaliencyMapWidget()
         qtbot.addWidget(w)
@@ -431,13 +365,6 @@ class TestSaliencyMapWidget:
 
     def test_old_publication_result_cannot_overwrite_new_render(self, qtbot):
         from matplotlib.figure import Figure
-
-        from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import (
-            _RenderOutcome,
-        )
-        from XBrainLab.ui.panels.visualization.saliency_views.map_view import (
-            SaliencyMapWidget,
-        )
 
         widget = SaliencyMapWidget()
         qtbot.addWidget(widget)
@@ -478,11 +405,6 @@ class TestSaliencyMapWidget:
     def test_replace_figure_releases_previous_canvas(self, qtbot):
         from matplotlib.figure import Figure
 
-        from XBrainLab.ui.panels.visualization.saliency_views import base_saliency_view
-        from XBrainLab.ui.panels.visualization.saliency_views.map_view import (
-            SaliencyMapWidget,
-        )
-
         w = SaliencyMapWidget()
         qtbot.addWidget(w)
         old_fig = w.fig
@@ -504,10 +426,6 @@ class TestSaliencyMapWidget:
         from matplotlib.backends.backend_agg import FigureCanvasAgg
         from matplotlib.figure import Figure
 
-        from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import (
-            fit_figure_subplots_to_canvas,
-        )
-
         figure = Figure(figsize=(2, 2), dpi=100)
         canvas = FigureCanvasAgg(figure)
         axis = figure.add_subplot(111)
@@ -528,19 +446,11 @@ class TestSaliencyMapWidget:
 
 class TestSaliencySpectrogramWidget:
     def test_creates(self, qtbot):
-        from XBrainLab.ui.panels.visualization.saliency_views.spectrogram_view import (
-            SaliencySpectrogramWidget,
-        )
-
         w = SaliencySpectrogramWidget()
         qtbot.addWidget(w)
         assert isinstance(w, SaliencySpectrogramWidget)
 
     def test_update_plot_rejects_invalid_publication(self, qtbot):
-        from XBrainLab.ui.panels.visualization.saliency_views.spectrogram_view import (
-            SaliencySpectrogramWidget,
-        )
-
         w = SaliencySpectrogramWidget()
         qtbot.addWidget(w)
         source = _RenderSource()
@@ -556,13 +466,9 @@ class TestSaliencySpectrogramWidget:
         qtbot,
         changed_identity,
     ):
-        from XBrainLab.ui.panels.visualization.saliency_views.spectrogram_view import (
-            SaliencySpectrogramWidget,
-        )
-
         widget = SaliencySpectrogramWidget()
         qtbot.addWidget(widget)
-        widget.set_saliency_coverage(_published_method_coverage())
+        widget.set_saliency_coverage(method_coverage())
         publication = _render_publication()
         publication = replace(
             publication,
@@ -624,7 +530,7 @@ class TestSaliencySpectrogramWidget:
                 display_mode="single",
             )
             widget.set_saliency_coverage(
-                _published_method_coverage(changed_publication.data.method)
+                method_coverage(changed_publication.data.method)
             )
             widget.update_plot(
                 changed_publication,
@@ -666,19 +572,11 @@ class TestSaliencySpectrogramWidget:
 
 class TestSaliencyTopographicMapWidget:
     def test_creates(self, qtbot):
-        from XBrainLab.ui.panels.visualization.saliency_views.topomap_view import (
-            SaliencyTopographicMapWidget,
-        )
-
         w = SaliencyTopographicMapWidget()
         qtbot.addWidget(w)
         assert isinstance(w, SaliencyTopographicMapWidget)
 
     def test_update_plot_rejects_invalid_publication(self, qtbot):
-        from XBrainLab.ui.panels.visualization.saliency_views.topomap_view import (
-            SaliencyTopographicMapWidget,
-        )
-
         w = SaliencyTopographicMapWidget()
         qtbot.addWidget(w)
         source = _RenderSource()
@@ -708,10 +606,6 @@ class _HeadPlotter:
 
 
 def _head_scene(plotter):
-    from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_head import (
-        Saliency3D,
-    )
-
     scene = Saliency3D.__new__(Saliency3D)
     cast(Any, scene).engine = SimpleNamespace(
         saliency_cap=object(), brain_scaled=object(), scalar_bar_range=[0.0, 1.0]
@@ -724,13 +618,6 @@ def _head_scene(plotter):
 
 class TestSaliency3DPlotWidget:
     def test_prepared_scene_uses_owned_plotter_and_sidebar_toggles(self, qtbot):
-        from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_head import (
-            Saliency3D,
-        )
-        from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-            Saliency3DPlotWidget,
-        )
-
         engine = SimpleNamespace(
             cmap_name="coolwarm",
             pos_on_3d=None,
@@ -776,10 +663,6 @@ class TestSaliency3DPlotWidget:
         with patch(
             "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
         ):
-            from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-                Saliency3DPlotWidget,
-            )
-
             w = Saliency3DPlotWidget(parent=None)
             qtbot.addWidget(w)
             assert isinstance(w, Saliency3DPlotWidget)
@@ -788,10 +671,6 @@ class TestSaliency3DPlotWidget:
         with patch(
             "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
         ):
-            from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-                Saliency3DPlotWidget,
-            )
-
             widget = Saliency3DPlotWidget(parent=None)
             qtbot.addWidget(widget)
             with patch.object(widget, "_start_3d_engine_worker") as start_engine:
@@ -807,10 +686,6 @@ class TestSaliency3DPlotWidget:
 
     def test_show_error_replaces_status_message(self, qtbot):
         from PyQt6.QtWidgets import QSizePolicy
-
-        from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-            Saliency3DPlotWidget,
-        )
 
         widget = Saliency3DPlotWidget(parent=None)
         qtbot.addWidget(widget)
@@ -830,10 +705,6 @@ class TestSaliency3DPlotWidget:
     def test_clear_plot_twice_releases_children_and_closes_plotter_once(self, qtbot):
         from PyQt6.QtCore import QCoreApplication, QEvent
         from PyQt6.QtWidgets import QWidget
-
-        from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-            Saliency3DPlotWidget,
-        )
 
         class CleanupPlotter(QWidget):
             def __init__(self):
@@ -880,10 +751,6 @@ class TestSaliency3DPlotWidget:
         with patch(
             "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
         ):
-            from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-                Saliency3DPlotWidget,
-            )
-
             widget = Saliency3DPlotWidget(parent=None)
             qtbot.addWidget(widget)
             widget.resize(900, 600)
@@ -897,14 +764,10 @@ class TestSaliency3DPlotWidget:
         with patch(
             "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
         ):
-            from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-                Saliency3DPlotWidget,
-            )
-
             widget = Saliency3DPlotWidget(parent=None)
             qtbot.addWidget(widget)
             publication = _render_publication()
-            widget.set_saliency_coverage(_published_method_coverage())
+            widget.set_saliency_coverage(method_coverage())
             with (
                 patch.object(
                     widget,
@@ -925,10 +788,6 @@ class TestSaliency3DPlotWidget:
         with patch(
             "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
         ):
-            from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-                Saliency3DPlotWidget,
-            )
-
             widget = Saliency3DPlotWidget(parent=None)
             qtbot.addWidget(widget)
             classes = [
@@ -972,13 +831,9 @@ class TestSaliency3DPlotWidget:
         ) as pyvistaqt:
             from PyQt6.QtWidgets import QLabel
 
-            from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-                Saliency3DPlotWidget,
-            )
-
             w = Saliency3DPlotWidget(parent=None)
             qtbot.addWidget(w)
-            w.set_saliency_coverage(_published_method_coverage())
+            w.set_saliency_coverage(method_coverage())
 
             w.update_plot(_render_publication(), False)
 
@@ -996,13 +851,9 @@ class TestSaliency3DPlotWidget:
         with patch(
             "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
         ):
-            from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-                Saliency3DPlotWidget,
-            )
-
             w = Saliency3DPlotWidget(parent=None)
             qtbot.addWidget(w)
-            w.set_saliency_coverage(_published_method_coverage(left=True, right=True))
+            w.set_saliency_coverage(method_coverage(left=True, right=True))
             publication = _render_publication(class_names=("left", "right"))
 
             with (
@@ -1030,13 +881,9 @@ class TestSaliency3DPlotWidget:
         with patch(
             "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
         ):
-            from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-                Saliency3DPlotWidget,
-            )
-
             w = Saliency3DPlotWidget(parent=None)
             qtbot.addWidget(w)
-            w.set_saliency_coverage(_published_method_coverage(left=True, right=False))
+            w.set_saliency_coverage(method_coverage(left=True, right=False))
             publication = _render_publication(class_names=("left", "right"))
             if requested_key is not None:
                 w.select_class_key(requested_key)
@@ -1054,7 +901,7 @@ class TestSaliency3DPlotWidget:
             assert start_engine.call_count == 1
             assert start_engine.call_args.args[1] == 0
 
-            w.set_saliency_coverage(_published_method_coverage(left=True, right=True))
+            w.set_saliency_coverage(method_coverage(left=True, right=True))
             w.select_class_key(1)
             with (
                 patch.object(
@@ -1076,9 +923,6 @@ class TestSaliency3DPlotWidget:
         import sys
 
         from PyQt6.QtWidgets import QWidget
-
-        from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
-        from XBrainLab.ui.panels.visualization.saliency_views import plot_3d_view
 
         monkeypatch.setenv("QT_QPA_PLATFORM", "wayland")
         monkeypatch.setenv("DISPLAY", ":0")
@@ -1134,7 +978,7 @@ class TestSaliency3DPlotWidget:
         monkeypatch.setattr(plot_3d_view.pyvistaqt, "QtInteractor", create_interactor)
         widget = plot_3d_view.Saliency3DPlotWidget(parent=None)
         qtbot.addWidget(widget)
-        widget.set_saliency_coverage(_published_method_coverage())
+        widget.set_saliency_coverage(method_coverage())
         widget.show()
 
         source = _render_publication()
@@ -1190,10 +1034,6 @@ class TestSaliency3DPlotWidget:
         ):
             from PyQt6.QtWidgets import QLabel, QWidget
 
-            from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-                Saliency3DPlotWidget,
-            )
-
             class FailedSaliency:
                 def __init__(self, *_args, **_kwargs):
                     raise RuntimeError("private scene preparation detail")
@@ -1240,10 +1080,6 @@ class TestSaliency3DPlotWidget:
         ):
             from PyQt6.QtWidgets import QWidget
 
-            from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-                Saliency3DPlotWidget,
-            )
-
             w = Saliency3DPlotWidget(parent=None)
             plotter = QWidget()
             cast(Any, w).plotter_widget = plotter
@@ -1267,10 +1103,6 @@ class TestSaliency3DPlotWidget:
             "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
         ):
             from PyQt6.QtWidgets import QWidget
-
-            from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-                Saliency3DPlotWidget,
-            )
 
             widget = Saliency3DPlotWidget(parent=None)
             qtbot.addWidget(widget)
@@ -1300,10 +1132,6 @@ class TestSaliency3DPlotWidget:
             "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.pyvistaqt"
         ):
             from PyQt6.QtWidgets import QWidget
-
-            from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-                Saliency3DPlotWidget,
-            )
 
             captured_kwargs = {}
             engine = SimpleNamespace(
@@ -1423,10 +1251,6 @@ class TestSaliency3DPlotWidget:
 
     def test_3d_widget_coalesces_orientation_refresh_after_resize(self, qtbot):
         from PyQt6.QtWidgets import QWidget
-
-        from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-            Saliency3DPlotWidget,
-        )
 
         class SceneStub:
             def __init__(self):

@@ -17,7 +17,21 @@ from PyQt6.QtWidgets import (
     QTableWidget,
 )
 
+from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import PickMontageDialog
 from XBrainLab.ui.styles.theme import Theme
+
+
+def _bids_dialog(qtbot, channel_names, layout=None):
+    if layout is None:
+        layout = {"source": "bids", "status": "ready"}
+    dialog = PickMontageDialog(
+        parent=None,
+        channel_names=channel_names,
+        is_bids_source=True,
+        current_layout=layout,
+    )
+    qtbot.addWidget(dialog)
+    return dialog
 
 
 @pytest.fixture
@@ -54,10 +68,6 @@ def dialog(qtbot, channel_names, montage_positions):
             return_value={"ch_pos": montage_positions},
         ),
     ):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
-
         dlg = PickMontageDialog(
             parent=None,
             channel_names=channel_names,
@@ -72,10 +82,6 @@ def test_large_mapping_batches_style_updates_and_keeps_live_feedback(
     qtbot, monkeypatch, channel_count
 ):
     from mne.channels import make_standard_montage
-
-    from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-        PickMontageDialog,
-    )
 
     standard = make_standard_montage("standard_1005")
     channels = standard.ch_names[:channel_count]
@@ -202,10 +208,6 @@ class TestPickMontageInit:
         assert dialog.windowTitle() == "Electrode Layout"
 
     def test_empty_channel_rejection_keeps_apply_sync_safe(self, qtbot):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
-
         errors = []
         rejected = []
 
@@ -278,15 +280,10 @@ class TestPickMontageInit:
     def test_bids_summary_expands_and_returns_without_persisting_changes(
         self, dialog, qtbot, channel_names
     ):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
-
-        bids_dialog = PickMontageDialog(
-            parent=None,
-            channel_names=channel_names,
-            is_bids_source=True,
-            current_layout={
+        bids_dialog = _bids_dialog(
+            qtbot,
+            channel_names,
+            {
                 "source": "bids",
                 "name": "BIDS coordinates",
                 "status": "ready",
@@ -295,7 +292,6 @@ class TestPickMontageInit:
                 "coordinate_summary": "head",
             },
         )
-        qtbot.addWidget(bids_dialog)
         before = bids_dialog.settings.allKeys()
 
         assert bids_dialog.summary_page.isHidden() is False
@@ -327,9 +323,6 @@ class TestPickMontageInit:
         self, dialog, qtbot, channel_names, monkeypatch
     ):
         """Changing pages must not ask a native window for min-width > max-width."""
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
 
         changes = []
         original_set_minimum_width = PickMontageDialog.setMinimumWidth
@@ -345,13 +338,7 @@ class TestPickMontageInit:
 
         monkeypatch.setattr(PickMontageDialog, "setMinimumWidth", record_minimum_width)
         monkeypatch.setattr(PickMontageDialog, "setMaximumWidth", record_maximum_width)
-        bids_dialog = PickMontageDialog(
-            parent=None,
-            channel_names=channel_names,
-            is_bids_source=True,
-            current_layout={"source": "bids", "status": "ready"},
-        )
-        qtbot.addWidget(bids_dialog)
+        bids_dialog = _bids_dialog(qtbot, channel_names)
         bids_dialog.show()
         qtbot.waitExposed(bids_dialog)
 
@@ -368,9 +355,6 @@ class TestPickMontageInit:
         self, dialog, qtbot, channel_names, monkeypatch
     ):
         """A native mapping window must not first resize below its visible layout."""
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
 
         requests = []
         original_set_minimum_height = PickMontageDialog.setMinimumHeight
@@ -382,13 +366,7 @@ class TestPickMontageInit:
         monkeypatch.setattr(
             PickMontageDialog, "setMinimumHeight", record_minimum_height
         )
-        bids_dialog = PickMontageDialog(
-            parent=None,
-            channel_names=channel_names,
-            is_bids_source=True,
-            current_layout={"source": "bids", "status": "ready"},
-        )
-        qtbot.addWidget(bids_dialog)
+        bids_dialog = _bids_dialog(qtbot, channel_names)
         bids_dialog.show()
         qtbot.waitExposed(bids_dialog)
 
@@ -404,17 +382,7 @@ class TestPickMontageInit:
     def test_bids_summary_has_one_primary_change_action(
         self, dialog, qtbot, channel_names
     ):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
-
-        bids_dialog = PickMontageDialog(
-            parent=None,
-            channel_names=channel_names,
-            is_bids_source=True,
-            current_layout={"source": "bids", "status": "ready"},
-        )
-        qtbot.addWidget(bids_dialog)
+        bids_dialog = _bids_dialog(qtbot, channel_names)
 
         assert bids_dialog.btn_change_layout.text() == "Change layout…"
         assert bids_dialog.btn_change_layout.property("primaryAction") is True
@@ -473,17 +441,9 @@ class TestPickMontageInit:
     def test_ready_automatic_bids_without_name_uses_natural_fallback(
         self, dialog, qtbot, channel_names
     ):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
+        bids_dialog = _bids_dialog(
+            qtbot, channel_names, {"source": "bids", "status": "ready", "name": None}
         )
-
-        bids_dialog = PickMontageDialog(
-            parent=None,
-            channel_names=channel_names,
-            is_bids_source=True,
-            current_layout={"source": "bids", "status": "ready", "name": None},
-        )
-        qtbot.addWidget(bids_dialog)
 
         title = bids_dialog.findChild(QLabel, "ElectrodeLayoutSummaryTitle")
         assert title is not None
@@ -493,21 +453,15 @@ class TestPickMontageInit:
     def test_pending_bids_summary_never_uses_manual_or_unconfigured_copy(
         self, dialog, qtbot, channel_names
     ):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
-
-        bids_dialog = PickMontageDialog(
-            parent=None,
-            channel_names=channel_names,
-            is_bids_source=True,
-            current_layout={
+        bids_dialog = _bids_dialog(
+            qtbot,
+            channel_names,
+            {
                 "source": None,
                 "status": "pending",
                 "preparation_reason": "Reading electrodes.tsv",
             },
         )
-        qtbot.addWidget(bids_dialog)
 
         context = bids_dialog.findChild(QLabel, "ElectrodeLayoutSummaryContext")
         title = bids_dialog.findChild(QLabel, "ElectrodeLayoutSummaryTitle")
@@ -541,17 +495,7 @@ class TestPickMontageInit:
     def test_unavailable_bids_summary_keeps_eyebrow_and_actions_visible(
         self, dialog, qtbot, channel_names, unavailable_layout
     ):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
-
-        bids_dialog = PickMontageDialog(
-            parent=None,
-            channel_names=channel_names,
-            is_bids_source=True,
-            current_layout=unavailable_layout,
-        )
-        qtbot.addWidget(bids_dialog)
+        bids_dialog = _bids_dialog(qtbot, channel_names, unavailable_layout)
         bids_dialog.show()
         qtbot.waitExposed(bids_dialog)
 
@@ -562,17 +506,9 @@ class TestPickMontageInit:
     def test_pending_summary_refreshes_but_mapping_page_is_not_replaced(
         self, dialog, qtbot, channel_names
     ):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
+        bids_dialog = _bids_dialog(
+            qtbot, channel_names, {"source": None, "status": "pending"}
         )
-
-        bids_dialog = PickMontageDialog(
-            parent=None,
-            channel_names=channel_names,
-            is_bids_source=True,
-            current_layout={"source": None, "status": "pending"},
-        )
-        qtbot.addWidget(bids_dialog)
         bids_dialog.refresh_bids_layout(
             {"source": "bids", "status": "ready", "name": None}
         )
@@ -601,21 +537,15 @@ class TestPickMontageInit:
     def test_shown_summary_refresh_reflows_long_then_short_content(
         self, dialog, qtbot, channel_names, unavailable_layout
     ):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
-
-        bids_dialog = PickMontageDialog(
-            parent=None,
-            channel_names=channel_names,
-            is_bids_source=True,
-            current_layout={
+        bids_dialog = _bids_dialog(
+            qtbot,
+            channel_names,
+            {
                 "source": None,
                 "status": "pending",
                 "preparation_reason": "Reading electrodes.tsv",
             },
         )
-        qtbot.addWidget(bids_dialog)
         bids_dialog.show()
         qtbot.waitExposed(bids_dialog)
 
@@ -649,15 +579,10 @@ class TestPickMontageInit:
     def test_manual_override_wins_over_stale_bids_preparation_failure(
         self, dialog, qtbot, channel_names
     ):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
-
-        bids_dialog = PickMontageDialog(
-            parent=None,
-            channel_names=channel_names,
-            is_bids_source=True,
-            current_layout={
+        bids_dialog = _bids_dialog(
+            qtbot,
+            channel_names,
+            {
                 "source": "manual",
                 "status": "ready",
                 "name": "standard_1020",
@@ -666,7 +591,6 @@ class TestPickMontageInit:
                 "bids_restore_available": True,
             },
         )
-        qtbot.addWidget(bids_dialog)
 
         context = bids_dialog.findChild(QLabel, "ElectrodeLayoutSummaryContext")
         title = bids_dialog.findChild(QLabel, "ElectrodeLayoutSummaryTitle")
@@ -679,15 +603,10 @@ class TestPickMontageInit:
     def test_manual_override_keeps_change_layout_as_the_single_primary_action(
         self, dialog, qtbot, channel_names
     ):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
-
-        restore_dialog = PickMontageDialog(
-            parent=None,
-            channel_names=channel_names,
-            is_bids_source=True,
-            current_layout={
+        restore_dialog = _bids_dialog(
+            qtbot,
+            channel_names,
+            {
                 "source": "manual",
                 "status": "ready",
                 "name": "standard_1020",
@@ -697,7 +616,6 @@ class TestPickMontageInit:
                 "bids_restore_available": True,
             },
         )
-        qtbot.addWidget(restore_dialog)
 
         assert restore_dialog.btn_change_layout.text() == "Change layout…"
         assert restore_dialog.btn_change_layout.property("primaryAction") is True
@@ -757,17 +675,7 @@ class TestPickMontageInit:
     def test_bids_summary_replace_and_restore_intents_are_distinct(
         self, dialog, qtbot, channel_names
     ):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
-
-        replace_dialog = PickMontageDialog(
-            parent=None,
-            channel_names=channel_names,
-            is_bids_source=True,
-            current_layout={"source": "bids", "status": "ready"},
-        )
-        qtbot.addWidget(replace_dialog)
+        replace_dialog = _bids_dialog(qtbot, channel_names)
         replace_dialog.show_mapping_page()
         combo = replace_dialog.table.cellWidget(0, 1)
         assert isinstance(combo, QComboBox)
@@ -779,17 +687,15 @@ class TestPickMontageInit:
         assert positions is not None
         assert replace_dialog.restore_bids_requested() is False
 
-        restore_dialog = PickMontageDialog(
-            parent=None,
-            channel_names=channel_names,
-            is_bids_source=True,
-            current_layout={
+        restore_dialog = _bids_dialog(
+            qtbot,
+            channel_names,
+            {
                 "source": "manual",
                 "status": "ready",
                 "bids_restore_available": True,
             },
         )
-        qtbot.addWidget(restore_dialog)
         restore_dialog.restore_bids()
 
         assert restore_dialog.restore_bids_requested() is True
@@ -798,10 +704,6 @@ class TestPickMontageInit:
     def test_bids_summary_disables_replace_and_restore_while_training(
         self, dialog, qtbot, channel_names
     ):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
-
         bids_dialog = PickMontageDialog(
             parent=None,
             channel_names=channel_names,
@@ -836,10 +738,6 @@ class TestPickMontageInit:
     def test_cancel_after_editing_keeps_saved_mapping_unchanged(
         self, dialog, qtbot, channel_names
     ):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
-
         montage_name = dialog.montage_combo.currentText()
         saved_mapping = {
             "channel_schema": list(channel_names),
@@ -847,13 +745,7 @@ class TestPickMontageInit:
         }
         dialog.settings.setValue(f"mapping_v2/{montage_name}", saved_mapping)
         dialog.settings.setValue("last_montage", montage_name)
-        bids_dialog = PickMontageDialog(
-            parent=None,
-            channel_names=channel_names,
-            is_bids_source=True,
-            current_layout={"source": "bids", "status": "ready"},
-        )
-        qtbot.addWidget(bids_dialog)
+        bids_dialog = _bids_dialog(qtbot, channel_names)
         bids_dialog.show_mapping_page()
         combo = bids_dialog.table.cellWidget(0, 1)
         assert isinstance(combo, QComboBox)
@@ -862,13 +754,7 @@ class TestPickMontageInit:
         assert combo.currentText() == "F3"
         bids_dialog.reject()
 
-        reopened = PickMontageDialog(
-            parent=None,
-            channel_names=channel_names,
-            is_bids_source=True,
-            current_layout={"source": "bids", "status": "ready"},
-        )
-        qtbot.addWidget(reopened)
+        reopened = _bids_dialog(qtbot, channel_names)
         reopened_combo = reopened.table.cellWidget(0, 1)
         assert isinstance(reopened_combo, QComboBox)
         assert reopened_combo.currentText() == "Fp1"
@@ -893,10 +779,6 @@ class TestPickMontageInit:
                 return_value={"ch_pos": montage_positions},
             ),
         ):
-            from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-                PickMontageDialog,
-            )
-
             dlg = PickMontageDialog(
                 parent=None,
                 channel_names=["F3", "F4", "C3", "C4", "P3"],
@@ -927,10 +809,6 @@ class TestMontageSelection:
         assert second.currentText() == ""
 
     def test_non_bids_unique_best_prefills_only_safe_one_to_one_matches(self, qtbot):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
-
         positions = {
             "candidate-a": {"ch_pos": {"C3": (0, 0, 0), "C4": (1, 0, 0)}},
             "candidate-b": {"ch_pos": {"F3": (0, 0, 0)}},
@@ -958,10 +836,6 @@ class TestMontageSelection:
         assert picker.table.cellWidget(3, 1).currentText() == ""
 
     def test_non_bids_tied_or_ambiguous_matches_stay_unselected(self, qtbot):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
-
         QSettings("XBrainLab", "MontagePicker").setValue("last_montage", "candidate-a")
         positions = {
             "candidate-a": {"ch_pos": {"C3": (0, 0, 0)}},
@@ -1008,10 +882,6 @@ class TestMontageSelection:
         assert picker.settings.value("mapping_v2/candidate-a", {}) == before_mapping
 
     def test_non_bids_no_match_stays_unselected_and_cannot_save(self, qtbot):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
-
         QSettings("XBrainLab", "MontagePicker").setValue("last_montage", "candidate")
         with (
             patch(
@@ -1040,10 +910,6 @@ class TestMontageSelection:
         assert picker.settings.value("mapping_v2/candidate", {}) == before_mapping
 
     def test_saved_mapping_requires_exact_ordered_channel_schema(self, qtbot):
-        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-            PickMontageDialog,
-        )
-
         with (
             patch(
                 "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_builtin_montages",

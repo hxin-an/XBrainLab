@@ -21,8 +21,13 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import QDockWidget, QLabel, QWidget
 
-from XBrainLab.backend.application import StopTrainingCommand
+from XBrainLab.backend.application import (
+    StopTrainingCommand,
+    TrainCommand,
+    get_application_service,
+)
 from XBrainLab.backend.application.capabilities import build_capability_policy
+from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.application.state import (
     ActiveDatasetSnapshot,
     ActiveTrainingSnapshot,
@@ -31,6 +36,7 @@ from XBrainLab.backend.application.state import (
     DatasetStateSnapshot,
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
+from XBrainLab.backend.study import Study
 from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.application_publication_renderer import (
     DESKTOP_PUBLICATION_RENDER_MAX_ATTEMPTS,
@@ -409,9 +415,6 @@ def test_switch_page_preserves_revisioned_publication_status(main_window):
 def test_page_activation_restores_cached_publication_after_opening_status(
     main_window,
 ):
-    from XBrainLab.backend.application.service import ApplicationService
-    from XBrainLab.backend.study import Study
-
     service = ApplicationService(Study())
     publication = service.get_view_publication()
     main_window._last_rendered_application_publication = publication
@@ -440,8 +443,6 @@ def test_publication_status_waits_for_transient_action_feedback(
     qtbot,
 ):
     """Committed state must not immediately erase visible command feedback."""
-    from XBrainLab.backend.application.service import ApplicationService
-    from XBrainLab.backend.study import Study
 
     service = ApplicationService(Study())
     publication = service.get_view_publication()
@@ -1278,7 +1279,6 @@ def test_runtime_wrapper_panel_blocks_desktop_revision_until_ledger_commits(
     main_window,
 ):
     from XBrainLab.backend.application.runtime import get_application_service
-    from XBrainLab.backend.study import Study
     from XBrainLab.ui.application_capabilities import application_ui_runtime
 
     study = Study()
@@ -1308,8 +1308,6 @@ def test_runtime_wrapper_panel_blocks_desktop_revision_until_ledger_commits(
 def test_desktop_renderer_recovers_from_long_panel_deferral_without_false_error(
     main_window,
 ):
-    from XBrainLab.backend.application.service import ApplicationService
-    from XBrainLab.backend.study import Study
     from XBrainLab.ui.components.info_panel_service import InfoPanelService
 
     study = Study()
@@ -1595,9 +1593,6 @@ def test_force_shutdown_bypasses_failed_state_verification(main_window):
 
 
 def test_close_stop_ack_does_not_rebuild_unavailable_mutable_state(qtbot):
-    from XBrainLab.backend.application import get_application_service
-    from XBrainLab.backend.study import Study
-
     study = Study()
     window = _window_without_background_startup(study, qtbot)
     dock = QDockWidget("Assistant", window)
@@ -1652,9 +1647,6 @@ def test_close_does_not_wait_for_application_command_lock(qtbot):
 
     from PyQt6.QtCore import QTimer
 
-    from XBrainLab.backend.application import get_application_service
-    from XBrainLab.backend.study import Study
-
     study = Study()
     window = _window_without_background_startup(study, qtbot)
     service = get_application_service(study)
@@ -1697,9 +1689,6 @@ def test_close_does_not_wait_for_application_command_lock(qtbot):
 
 
 def test_close_fences_headless_training_before_async_stop_dispatch(qtbot):
-    from XBrainLab.backend.application import TrainCommand, get_application_service
-    from XBrainLab.backend.study import Study
-
     study = Study()
     window = _window_without_background_startup(study, qtbot)
     service = get_application_service(study)
@@ -1727,8 +1716,6 @@ def test_close_fences_headless_training_before_async_stop_dispatch(qtbot):
 
 
 def test_close_before_runtime_initialization_does_not_construct_service(qtbot):
-    from XBrainLab.backend.study import Study
-
     study = Study()
     window = _window_without_background_startup(study, qtbot)
     window.show()

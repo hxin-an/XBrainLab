@@ -8,6 +8,7 @@ import pytest
 from PyQt6 import sip
 from PyQt6.QtCore import QObject
 
+from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.components.info_panel_service import InfoPanelService
 
@@ -37,8 +38,6 @@ def test_register_and_notify_fail_closed_before_first_publication(service):
 
 
 def test_notify_all_replays_latest_publication_without_second_state_query():
-    from XBrainLab.backend.application.service import ApplicationService
-
     study = Study()
     application_service = ApplicationService(study)
     publication = replace(
@@ -64,8 +63,6 @@ def test_notify_all_replays_latest_publication_without_second_state_query():
 
 
 def test_missing_publication_rows_fail_closed_without_second_state_query():
-    from XBrainLab.backend.application.service import ApplicationService
-
     study = Study()
     application_service = ApplicationService(study)
     publication = replace(
@@ -102,8 +99,6 @@ def test_absent_publication_fails_closed_without_state_query(qtbot):
 
 
 def test_deleted_qobject_runtime_error_is_terminal_cleanup():
-    from XBrainLab.backend.application.service import ApplicationService
-
     class DeletedAggregatePanel(QObject):
         def update_info(self, **_kwargs) -> None:
             self.objectName()

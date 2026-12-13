@@ -24,14 +24,13 @@ from XBrainLab.backend.saliency.policy import (
     MAX_SALIENCY_NT_SAMPLES_BATCH_SIZE,
     MIN_SALIENCY_NT_SAMPLES,
 )
+from XBrainLab.ui.dialogs.visualization.saliency_setting_dialog import (
+    SaliencySettingDialog,
+)
 
 
 @pytest.fixture
 def dialog(qtbot):
-    from XBrainLab.ui.dialogs.visualization.saliency_setting_dialog import (
-        SaliencySettingDialog,
-    )
-
     dlg = SaliencySettingDialog(parent=None, saliency_params=None)
     qtbot.addWidget(dlg)
     return dlg
@@ -39,10 +38,6 @@ def dialog(qtbot):
 
 @pytest.fixture
 def dialog_with_params(qtbot):
-    from XBrainLab.ui.dialogs.visualization.saliency_setting_dialog import (
-        SaliencySettingDialog,
-    )
-
     params = {
         "methods": ["SmoothGrad"],
         "SmoothGrad": {"nt_samples": 7, "nt_samples_batch_size": 2, "stdevs": 0.3},
@@ -313,10 +308,6 @@ class TestSaliencySettingMethods:
         self,
         qtbot,
     ):
-        from XBrainLab.ui.dialogs.visualization.saliency_setting_dialog import (
-            SaliencySettingDialog,
-        )
-
         configured = {
             "_profile": "advanced",
             "_methods": ["VarGrad"],

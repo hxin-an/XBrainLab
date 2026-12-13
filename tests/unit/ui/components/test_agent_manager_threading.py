@@ -16,6 +16,7 @@ from PyQt6 import sip
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import QApplication, QMainWindow
 
+from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantTurnActivity,
     AssistantTurnActivityPhase,
@@ -25,6 +26,7 @@ from XBrainLab.llm.agent.confirmation import (
     AgentConfirmationResolution,
     AgentConfirmationResolutionStatus,
 )
+from XBrainLab.llm.agent.controller import LLMController
 from XBrainLab.llm.agent.response_presentation import (
     AssistantPanelNavigationRequest,
     AssistantPanelTarget,
@@ -44,6 +46,10 @@ from XBrainLab.llm.agent.ui_handoff import (
     WorkflowUiHandoffRequest,
     WorkflowUiHandoffResolution,
     WorkflowUiHandoffResolutionStatus,
+)
+from XBrainLab.ui.components.assistant_command_dispatcher import (
+    AssistantCommandDispatcher,
+    AssistantCommandDispatcherState,
 )
 
 
@@ -284,7 +290,6 @@ def _ready_local_config():
 @contextmanager
 def _ready_manager_runtime(qtbot, controller: QObject) -> Iterator[Any]:
     """Mount the real dock with a controlled controller and local cache."""
-    from XBrainLab.backend.study import Study
     from XBrainLab.ui.components.agent_manager import AgentManager
 
     main_window = cast(Any, QMainWindow())
@@ -309,9 +314,6 @@ def _ready_manager_runtime(qtbot, controller: QObject) -> Iterator[Any]:
 
 def _finish_dispatcher_close(qtbot, dispatcher, *, timeout: int = 5_000) -> None:
     """Drive one asynchronous dispatcher cleanup to its terminal contract."""
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcherState,
-    )
 
     dispatcher.close()
     qtbot.waitUntil(
@@ -527,10 +529,6 @@ def test_typed_panel_navigation_signal_reaches_existing_main_window(qtbot):
 
 
 def test_typed_ui_handoff_resolution_runs_on_controller_command_thread(qtbot):
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-    )
-
     app = QApplication.instance()
     assert isinstance(app, QApplication)
     controller = _ThreadedAgentController()
@@ -557,10 +555,6 @@ def test_typed_ui_handoff_resolution_runs_on_controller_command_thread(qtbot):
 
 
 def test_typed_confirmation_resolution_runs_on_controller_command_thread(qtbot):
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-    )
-
     app = QApplication.instance()
     assert isinstance(app, QApplication)
     controller = _ThreadedAgentController()
@@ -602,11 +596,6 @@ def test_close_is_idempotent_after_queued_shutdown(qtbot):
 
 
 def test_dispatcher_close_does_not_block_the_gui_event_loop(qtbot):
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-        AssistantCommandDispatcherState,
-    )
-
     controller = _BlockingCloseController()
     dispatcher = AssistantCommandDispatcher()
     dispatcher.bind(controller)
@@ -632,9 +621,6 @@ def test_dispatcher_close_does_not_block_the_gui_event_loop(qtbot):
 
 def test_dispatcher_rejects_invalid_contract_before_starting_command_thread(qtbot):
     del qtbot
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-    )
 
     class InvalidController(QObject):
         def __init__(self) -> None:
@@ -664,10 +650,6 @@ def test_dispatcher_rejects_invalid_contract_before_starting_command_thread(qtbo
 
 
 def test_dispatcher_source_forbids_nested_event_loops_and_thread_waits():
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-    )
-
     tree = ast.parse(inspect.getsource(AssistantCommandDispatcher))
     forbidden = []
     for node in ast.walk(tree):
@@ -684,12 +666,6 @@ def test_dispatcher_source_forbids_nested_event_loops_and_thread_waits():
 
 
 def test_real_controller_worker_shutdown_runs_through_qt_owner_thread(qtbot):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.llm.agent.controller import LLMController
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-    )
-
     controller = LLMController(Study())
     worker = controller.worker
     assert worker is not None
@@ -708,12 +684,6 @@ def test_real_controller_worker_shutdown_runs_through_qt_owner_thread(qtbot):
 
 
 def test_real_controller_can_be_created_and_disposed_repeatedly(qtbot):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.llm.agent.controller import LLMController
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-    )
-
     for _index in range(2):
         controller = LLMController(Study())
         worker = controller.worker
@@ -727,11 +697,6 @@ def test_real_controller_can_be_created_and_disposed_repeatedly(qtbot):
 
 
 def test_failed_shutdown_retains_thread_ownership_for_retry(qtbot):
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-        AssistantCommandDispatcherState,
-    )
-
     controller = _RetryShutdownController()
     dispatcher = AssistantCommandDispatcher()
     dispatcher.bind(controller)
@@ -769,11 +734,6 @@ def test_terminal_controller_close_rejects_commands_while_thread_cleanup_retries
     qtbot,
     monkeypatch,
 ):
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-        AssistantCommandDispatcherState,
-    )
-
     controller = _TerminalCloseController()
     dispatcher = AssistantCommandDispatcher()
     dispatcher.bind(controller)
@@ -814,10 +774,6 @@ def test_terminal_controller_close_rejects_commands_while_thread_cleanup_retries
 
 
 def test_close_treats_an_already_deleted_command_thread_as_released(qtbot):
-    from XBrainLab.ui.components.assistant_command_dispatcher import (
-        AssistantCommandDispatcher,
-    )
-
     controller = _ThreadedAgentController()
     dispatcher = AssistantCommandDispatcher()
     dispatcher.bind(controller)

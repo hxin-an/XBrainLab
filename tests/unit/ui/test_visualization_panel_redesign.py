@@ -19,8 +19,11 @@ from PyQt6.QtWidgets import (
 
 from tests.unit.ui.visualization.render_view_spy import (
     isolated_render_views,
+    method_coverage,
     panel_render_service,
+    publish_panel_state,
     render_publication,
+    wait_for_plot,
 )
 from XBrainLab.backend.application import (
     SaliencyCommand,
@@ -61,6 +64,16 @@ from XBrainLab.ui.interaction_outcome import (
     InteractionStatus,
     bind_interaction_completion,
 )
+from XBrainLab.ui.panels.visualization import panel as panel_module
+from XBrainLab.ui.panels.visualization.panel import (
+    VisualizationPanel,
+    _NativeRenderBinding,
+    _SaliencyRenderTask,
+)
+from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import (
+    BaseSaliencyView,
+)
+from XBrainLab.ui.styles.stylesheets import Stylesheets
 
 
 class StudyHost(QWidget):
@@ -85,7 +98,7 @@ def _panel_with_saliency(qtbot, status, coverage=None, *, training_is_running=Fa
                 )
             ],
         )
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _application_query_with_saliency_state(
             status, coverage, training_is_running=training_is_running
@@ -105,13 +118,8 @@ def _make_panel(qtbot, *, parent=None, real_3d=False):
         ),
         isolated_render_views(real_3d=real_3d),
     ):
-        from XBrainLab.ui.panels.visualization.panel import (
-            VisualizationPanel,
-            application_ui_runtime,
-        )
-
         runtime_port = cast(
-            Any, application_ui_runtime(parent) or panel_render_service()
+            Any, panel_module.application_ui_runtime(parent) or panel_render_service()
         )
         publication_port = cast(
             Any,
@@ -197,8 +205,6 @@ def test_visualization_controls_remain_readable_through_live_resize(
     sidebar_visible,
     embedded,
 ) -> None:
-    from XBrainLab.ui.styles.stylesheets import Stylesheets
-
     host = QWidget()
     panel = _make_panel(SimpleNamespace(addWidget=lambda _widget: None))
     panel.setStyleSheet(Stylesheets.MAIN_WINDOW)
@@ -312,7 +318,7 @@ def test_switching_to_3d_from_all_classes_selects_the_first_renderable_class(
 ) -> None:
     panel = _make_panel(qtbot)
     coverage = replace(
-        _complete_coverage("Gradient", "left", "right"),
+        method_coverage("Gradient", left=True, right=True),
         classes=[
             SaliencyClassCoverageSnapshot(
                 class_index=index,
@@ -327,7 +333,7 @@ def test_switching_to_3d_from_all_classes_selects_the_first_renderable_class(
         PostTrainingSaliencyStatus.idle(),
         coverage,
     )
-    _publish_panel_state(panel, result)
+    publish_panel_state(panel, result)
     panel.on_update()
 
     assert panel.method_combo.currentText() == "Gradient"
@@ -387,11 +393,11 @@ def test_saliency_render_worker_start_failure_terminalizes_and_allows_retry(
     monkeypatch,
 ) -> None:
     panel = _make_panel(qtbot)
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _application_query_with_saliency_state(
             PostTrainingSaliencyStatus.idle(),
-            _complete_coverage(),
+            method_coverage(),
         ),
     )
     task = panel._current_saliency_render_task()
@@ -428,26 +434,6 @@ def test_saliency_render_worker_start_failure_terminalizes_and_allows_retry(
     panel._on_saliency_render_finished(retry_worker)
     assert runtime.get_owned_operation(retry_id).phase is OwnedWorkPhase.CANCELLED
     assert panel.native_render_work_idle()
-
-
-def _complete_coverage(
-    method: str = "Gradient",
-    *class_names: str,
-) -> SaliencyMethodCoverageSnapshot:
-    names = class_names or ("left",)
-    return SaliencyMethodCoverageSnapshot(
-        method=method,
-        available=True,
-        complete=True,
-        classes=[
-            SaliencyClassCoverageSnapshot(
-                class_index=index,
-                display_name=name,
-                available=True,
-            )
-            for index, name in enumerate(names)
-        ],
-    )
 
 
 def _post_training_saliency_status(
@@ -534,20 +520,6 @@ def _application_query_with_saliency_state(
     )
 
 
-def _publish_panel_state(panel, result: CommandResult) -> None:
-    """Exact test helper for the immutable Application publication boundary."""
-    assert isinstance(result.state, ApplicationStateSnapshot)
-    publication = ApplicationViewStore(
-        result.state,
-        TrainingReadBoundary.no_trainer(),
-    ).read()
-    assert panel._accept_application_publication(publication) is True
-    panel.last_application_query = result
-    panel._application_summary_dirty = False
-    with patch.object(panel, "on_update"):
-        panel.refresh_combos()
-
-
 def _motor_imagery_run() -> SaliencyRunCoverageSnapshot:
     return SaliencyRunCoverageSnapshot(
         plan_index=0,
@@ -555,12 +527,12 @@ def _motor_imagery_run() -> SaliencyRunCoverageSnapshot:
         plan_name="motor-imagery",
         model_name="EEGNet",
         run_name="Run 1",
-        methods=[_complete_coverage()],
+        methods=[method_coverage()],
     )
 
 
 def _publish_run_for_settings(panel):
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _result_with_run_coverages(
             SaliencyRunCoverageSnapshot(
@@ -743,7 +715,7 @@ def test_visualization_panel_keeps_aggregation_tooltip_without_extra_row(qtbot):
     panel.tabs.setCurrentIndex(2)
     assert panel.tabs.toolTip() == "True class · Mean over EEG epochs and time"
 
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _result_with_run_coverages(
             _motor_imagery_run(),
@@ -757,7 +729,7 @@ def test_visualization_panel_keeps_aggregation_tooltip_without_extra_row(qtbot):
         "motor-imagery · Fold 1 (motor-imagery) · Run 1 · True class · Mean over EEG epochs"
     )
 
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _result_with_run_coverages(
             _motor_imagery_run(),
@@ -773,7 +745,7 @@ def test_visualization_panel_keeps_aggregation_tooltip_without_extra_row(qtbot):
 
 def test_visualization_panel_clears_result_identity_after_publication_rejection(qtbot):
     panel = _make_panel(qtbot)
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _result_with_run_coverages(
             _motor_imagery_run(),
@@ -801,7 +773,7 @@ def test_visualization_panel_invalidates_rendered_views_when_runtime_disappears(
     qtbot,
 ):
     panel = _make_panel(qtbot)
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _result_with_run_coverages(
             _motor_imagery_run(),
@@ -830,13 +802,13 @@ def test_visualization_panel_invalidates_rendered_views_when_publication_read_fa
     qtbot,
 ):
     panel = _make_panel(qtbot)
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _result_with_run_coverages(
             SaliencyRunCoverageSnapshot(
                 plan_index=0,
                 run_index=0,
-                methods=[_complete_coverage()],
+                methods=[method_coverage()],
             ),
         ),
     )
@@ -882,13 +854,13 @@ def test_visualization_panel_keeps_nonnegative_method_absolute_visible_but_disab
     qtbot,
 ):
     panel = _make_panel(qtbot)
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _result_with_run_coverages(
             SaliencyRunCoverageSnapshot(
                 plan_index=0,
                 run_index=0,
-                methods=[_complete_coverage("SmoothGrad_Squared")],
+                methods=[method_coverage("SmoothGrad_Squared")],
             ),
         ),
     )
@@ -908,11 +880,11 @@ def test_visualization_panel_keeps_nonnegative_method_absolute_visible_but_disab
 
 def test_spectrogram_normalize_uses_raw_publication_and_display_transform(qtbot):
     panel = _make_panel(qtbot)
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _application_query_with_saliency_state(
             PostTrainingSaliencyStatus.idle(),
-            _complete_coverage(),
+            method_coverage(),
         ),
     )
     publish = panel._query_port.get_saliency_render
@@ -991,8 +963,6 @@ def test_visualization_panel_defers_service_queries_until_opened(
     qtbot,
     monkeypatch,
 ):
-    from XBrainLab.backend.application import SaliencyCommand, VisualizeCommand
-
     calls = []
 
     def fake_execute(_panel, command, **_kwargs):
@@ -1065,7 +1035,7 @@ def test_visualization_panel_does_not_attribute_other_fold_success_to_missing_ru
     """A global terminal status cannot make another selected run incomplete."""
     panel = _make_panel(qtbot)
     missing = SaliencyMethodCoverageSnapshot(method="Gradient")
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _result_with_run_coverages(
             SaliencyRunCoverageSnapshot(
@@ -1078,7 +1048,7 @@ def test_visualization_panel_does_not_attribute_other_fold_success_to_missing_ru
                 plan_index=1,
                 run_index=0,
                 model_name="EEGNet",
-                methods=[_complete_coverage()],
+                methods=[method_coverage()],
             ),
             post_training_saliency=_post_training_saliency_status(
                 PostTrainingSaliencyPhase.SUCCEEDED,
@@ -1119,7 +1089,7 @@ def test_visualization_panel_keeps_invalid_selected_payload_recompute_action(qtb
             ),
         ],
     )
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _application_query_with_saliency_state(
             _post_training_saliency_status(PostTrainingSaliencyPhase.SUCCEEDED),
@@ -1142,8 +1112,8 @@ def test_visualization_panel_keeps_invalid_selected_payload_recompute_action(qtb
 
 def test_visualization_panel_populates_controls_for_published_runs(qtbot):
     panel = _make_panel(qtbot)
-    complete = _complete_coverage()
-    _publish_panel_state(
+    complete = method_coverage()
+    publish_panel_state(
         panel,
         _result_with_run_coverages(
             SaliencyRunCoverageSnapshot(
@@ -1184,8 +1154,8 @@ def test_visualization_panel_populates_controls_for_published_runs(qtbot):
 
 def test_visualization_panel_dispatches_default_run_when_fold_changes(qtbot):
     panel = _make_panel(qtbot)
-    complete = _complete_coverage()
-    _publish_panel_state(
+    complete = method_coverage()
+    publish_panel_state(
         panel,
         _result_with_run_coverages(
             SaliencyRunCoverageSnapshot(
@@ -1224,8 +1194,8 @@ def test_visualization_panel_dispatches_default_run_when_fold_changes(qtbot):
 
 def test_visualization_panel_dispatches_plot_update_to_active_tab(qtbot):
     panel = _make_panel(qtbot)
-    complete = _complete_coverage()
-    _publish_panel_state(
+    complete = method_coverage()
+    publish_panel_state(
         panel,
         _application_query_with_saliency_state(
             PostTrainingSaliencyStatus.idle(),
@@ -1240,11 +1210,7 @@ def test_visualization_panel_dispatches_plot_update_to_active_tab(qtbot):
     current_widget.update_plot.reset_mock()
 
     panel.on_update()
-    qtbot.waitUntil(
-        lambda: current_widget.update_plot.call_count == 1
-        and panel.native_render_work_idle(),
-        timeout=3000,
-    )
+    wait_for_plot(qtbot, panel, current_widget)
 
     current_widget.set_saliency_coverage.assert_called_with(complete)
     current_widget.update_plot.assert_called_once()
@@ -1258,25 +1224,9 @@ def test_visualization_panel_filters_methods_by_selected_run_coverage(qtbot):
     panel = _make_panel(qtbot)
 
     panel.refresh_combos()
-    gradient = SaliencyMethodCoverageSnapshot(
-        method="Gradient",
-        available=True,
-        complete=False,
-        classes=[
-            SaliencyClassCoverageSnapshot(
-                class_index=0,
-                display_name="left",
-                available=True,
-            ),
-            SaliencyClassCoverageSnapshot(
-                class_index=1,
-                display_name="right",
-                available=False,
-            ),
-        ],
-    )
-    gradient_input = _complete_coverage("Gradient * Input", "left", "right")
-    _publish_panel_state(
+    gradient = method_coverage(left=True, right=False)
+    gradient_input = method_coverage("Gradient * Input", left=True, right=True)
+    publish_panel_state(
         panel,
         _application_query_with_saliency_state(
             PostTrainingSaliencyStatus.idle(),
@@ -1304,27 +1254,23 @@ def test_visualization_panel_filters_methods_by_selected_run_coverage(qtbot):
     current_widget = _current_mock_widget(panel)
     current_widget.update_plot.reset_mock()
     panel.on_update()
-    qtbot.waitUntil(
-        lambda: current_widget.update_plot.call_count == 1
-        and panel.native_render_work_idle(),
-        timeout=3000,
-    )
+    wait_for_plot(qtbot, panel, current_widget)
 
     current_widget.update_plot.assert_called_once()
 
 
 def test_visualization_panel_replaces_computed_methods_in_canonical_order(qtbot):
     panel = _make_panel(qtbot)
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _result_with_run_coverages(
             SaliencyRunCoverageSnapshot(
                 plan_index=0,
                 run_index=0,
                 methods=[
-                    _complete_coverage("VarGrad"),
-                    _complete_coverage("Gradient * Input"),
-                    _complete_coverage("Gradient"),
+                    method_coverage("VarGrad"),
+                    method_coverage("Gradient * Input"),
+                    method_coverage("Gradient"),
                 ],
             ),
         ),
@@ -1338,13 +1284,13 @@ def test_visualization_panel_replaces_computed_methods_in_canonical_order(qtbot)
         for index in range(panel.method_combo.count())
     ] == ["Gradient", "Gradient * Input", "VarGrad"]
 
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _result_with_run_coverages(
             SaliencyRunCoverageSnapshot(
                 plan_index=0,
                 run_index=0,
-                methods=[_complete_coverage("SmoothGrad")],
+                methods=[method_coverage("SmoothGrad")],
             ),
         ),
     )
@@ -1388,7 +1334,7 @@ def test_visualization_panel_prefers_published_run_coverage(qtbot):
             ],
         ),
     )
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         CommandResult.success_result(
             "visualize",
@@ -1469,7 +1415,7 @@ def test_visualization_panel_owns_unavailable_status_in_real_3d_view(
         if phase is PostTrainingSaliencyPhase.IDLE
         else _post_training_saliency_status(phase)
     )
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _application_query_with_saliency_state(
             status,
@@ -1501,10 +1447,10 @@ def test_visualization_panel_unavailable_status_survives_late_3d_probe(
     view = panel.tab_3d
     with QSignalBlocker(panel.tabs):
         panel.tabs.setCurrentWidget(view)
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _application_query_with_saliency_state(
-            PostTrainingSaliencyStatus.idle(), _complete_coverage()
+            PostTrainingSaliencyStatus.idle(), method_coverage()
         ),
     )
     entered = Event()
@@ -1526,7 +1472,7 @@ def test_visualization_panel_unavailable_status_survives_late_3d_probe(
             panel.on_update()
             qtbot.waitUntil(entered.is_set, timeout=3000)
             assert "Checking 3D runtime" in view.plot_container.findChild(QLabel).text()
-            _publish_panel_state(
+            publish_panel_state(
                 panel,
                 _application_query_with_saliency_state(
                     _post_training_saliency_status(PostTrainingSaliencyPhase.RUNNING),
@@ -1593,23 +1539,7 @@ def test_visualization_panel_reports_terminal_background_saliency_action(
 
 
 def test_visualization_panel_partial_coverage_reports_running_not_no_data(qtbot):
-    partial = SaliencyMethodCoverageSnapshot(
-        method="Gradient",
-        available=True,
-        complete=False,
-        classes=[
-            SaliencyClassCoverageSnapshot(
-                class_index=0,
-                display_name="left",
-                available=True,
-            ),
-            SaliencyClassCoverageSnapshot(
-                class_index=1,
-                display_name="right",
-                available=False,
-            ),
-        ],
-    )
+    partial = method_coverage(left=True, right=False)
     panel, current_widget = _panel_with_saliency(
         qtbot,
         _post_training_saliency_status(PostTrainingSaliencyPhase.RUNNING),
@@ -1625,7 +1555,7 @@ def test_visualization_panel_partial_coverage_reports_running_not_no_data(qtbot)
 
 
 def test_visualization_panel_renders_complete_coverage_after_background_failure(qtbot):
-    complete = _complete_coverage()
+    complete = method_coverage()
     panel, current_widget = _panel_with_saliency(
         qtbot,
         _post_training_saliency_status(PostTrainingSaliencyPhase.FAILED),
@@ -1634,11 +1564,7 @@ def test_visualization_panel_renders_complete_coverage_after_background_failure(
     current_widget.update_plot.reset_mock()
 
     panel.on_update()
-    qtbot.waitUntil(
-        lambda: current_widget.update_plot.call_count == 1
-        and panel.native_render_work_idle(),
-        timeout=3000,
-    )
+    wait_for_plot(qtbot, panel, current_widget)
 
     assert panel.method_combo.currentText() == "Gradient"
     assert not panel.saliency_action_bar.isVisibleTo(panel)
@@ -1839,7 +1765,7 @@ def test_explicit_saliency_busy_state_keeps_visible_cancel_operable(
     window = BusyMainWindow()
     qtbot.addWidget(window)
     panel = _make_panel(qtbot, parent=window)
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _result_with_run_coverages(
             SaliencyRunCoverageSnapshot(
@@ -1913,7 +1839,7 @@ def test_saliency_busy_state_tolerates_minimal_sidebar(qtbot, has_results) -> No
             else [],
         ),
     )
-    _publish_panel_state(
+    publish_panel_state(
         panel, CommandResult.success_result("visualize", "Ready", state, ChangedState())
     )
     full_sidebar = panel.sidebar
@@ -1952,7 +1878,7 @@ def test_visualization_panel_converts_stored_saliency_params_before_compute(
     monkeypatch,
 ):
     panel = _make_panel(qtbot)
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _result_with_run_coverages(
             SaliencyRunCoverageSnapshot(
@@ -2019,8 +1945,8 @@ def test_staged_method_waits_for_publication_through_failed_and_cancelled_retrie
 ):
     panel = _make_panel(qtbot)
     runtime = panel._action_port
-    coverage = _complete_coverage("Gradient")
-    _publish_panel_state(
+    coverage = method_coverage("Gradient")
+    publish_panel_state(
         panel,
         _application_query_with_saliency_state(
             PostTrainingSaliencyStatus.idle(), coverage
@@ -2096,11 +2022,11 @@ def test_staged_method_waits_for_publication_through_failed_and_cancelled_retrie
         assert not runtime.owned_work.active_snapshots()
         assert panel.method_combo.findText("VarGrad") == -1
 
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _application_query_with_saliency_state(
             PostTrainingSaliencyStatus.idle(),
-            _complete_coverage("VarGrad"),
+            method_coverage("VarGrad"),
             additional_coverages=(coverage,),
         ),
     )
@@ -2118,7 +2044,7 @@ def test_staged_saliency_settings_follow_the_reviewed_generation(
     qtbot, monkeypatch, change
 ):
     panel = _make_panel(qtbot)
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _result_with_run_coverages(
             *(
@@ -2196,8 +2122,6 @@ def test_stale_saliency_compute_requests_settings_review(qtbot):
 
 @pytest.mark.parametrize("reply", ["error", "failed_result", "cancelled_result"])
 def test_retired_saliency_reply_cannot_fail_the_next_compute(qtbot, monkeypatch, reply):
-    from XBrainLab.ui.panels.visualization import panel as panel_module
-
     panel = _make_panel(qtbot)
     callbacks = []
     operations = []
@@ -2301,7 +2225,7 @@ def test_scheduled_saliency_handoff_waits_for_matching_terminal_publication(qtbo
 
     result = _application_query_with_saliency_state(
         _post_training_saliency_status(PostTrainingSaliencyPhase.SUCCEEDED),
-        _complete_coverage(),
+        method_coverage(),
     )
     assert isinstance(result.state, ApplicationStateSnapshot)
     publication = ApplicationViewStore(
@@ -2329,11 +2253,11 @@ def test_native_render_terminal_does_not_reclassify_successful_compute(
 ):
     panel = _make_panel(qtbot)
     view = getattr(panel, view_name)
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _application_query_with_saliency_state(
             _post_training_saliency_status(PostTrainingSaliencyPhase.SUCCEEDED),
-            _complete_coverage(),
+            method_coverage(),
         ),
     )
     publication = panel._application_view_publication
@@ -2388,11 +2312,11 @@ def test_native_render_terminal_does_not_reclassify_successful_compute(
 
 def test_summary_failure_releases_post_compute_action_from_on_update(qtbot):
     panel = _make_panel(qtbot)
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _application_query_with_saliency_state(
             _post_training_saliency_status(PostTrainingSaliencyPhase.SUCCEEDED),
-            _complete_coverage(),
+            method_coverage(),
         ),
     )
     publication = panel._application_view_publication
@@ -2495,7 +2419,7 @@ def test_old_terminal_does_not_release_new_saliency_operation(qtbot):
             PostTrainingSaliencyPhase.SUCCEEDED,
             generation=3,
         ),
-        _complete_coverage(),
+        method_coverage(),
     )
     assert isinstance(old_result.state, ApplicationStateSnapshot)
     old_publication = ApplicationViewStore(
@@ -2518,7 +2442,7 @@ def test_old_terminal_does_not_release_new_saliency_operation(qtbot):
             PostTrainingSaliencyPhase.SUCCEEDED,
             generation=4,
         ),
-        _complete_coverage(),
+        method_coverage(),
     )
     assert isinstance(new_result.state, ApplicationStateSnapshot)
     new_publication = ApplicationViewStore(
@@ -2536,7 +2460,7 @@ def test_reset_publication_releases_default_compute_without_staged_settings(qtbo
     panel = _make_panel(qtbot)
     running = _application_query_with_saliency_state(
         _post_training_saliency_status(PostTrainingSaliencyPhase.RUNNING),
-        _complete_coverage(),
+        method_coverage(),
     )
     publication = ApplicationViewStore(
         running.state, TrainingReadBoundary.no_trainer()
@@ -2565,7 +2489,7 @@ def test_terminal_saliency_publication_wins_over_late_schedule_receipt(qtbot):
     panel._active_saliency_minimum_generation = 3
     terminal = _application_query_with_saliency_state(
         _post_training_saliency_status(PostTrainingSaliencyPhase.SUCCEEDED),
-        _complete_coverage(),
+        method_coverage(),
     )
     assert isinstance(terminal.state, ApplicationStateSnapshot)
     publication = ApplicationViewStore(
@@ -3170,7 +3094,7 @@ def test_visualization_panel_missing_saliency_worker_shows_actionable_message(
 
 def test_visualization_panel_preserves_selection_across_publication_refresh(qtbot):
     panel = _make_panel(qtbot)
-    complete = _complete_coverage()
+    complete = method_coverage()
     result = _result_with_run_coverages(
         SaliencyRunCoverageSnapshot(
             plan_index=0,
@@ -3191,7 +3115,7 @@ def test_visualization_panel_preserves_selection_across_publication_refresh(qtbo
             methods=[complete],
         ),
     )
-    _publish_panel_state(panel, result)
+    publish_panel_state(panel, result)
     panel.plan_combo.setCurrentIndex(panel.plan_combo.findText("Fold 2"))
     panel.run_combo.setCurrentIndex(1)
 
@@ -3199,7 +3123,7 @@ def test_visualization_panel_preserves_selection_across_publication_refresh(qtbo
     assert panel.run_combo.currentText() == "Run 2"
 
     panel.mark_refresh_dirty()
-    _publish_panel_state(panel, result)
+    publish_panel_state(panel, result)
 
     assert panel.plan_combo.currentText() == "Fold 2"
     assert panel.run_combo.currentText() == "Run 2"
@@ -3277,8 +3201,6 @@ def test_visualization_panel_shows_setup_message_without_training_results(
     qtbot,
     monkeypatch,
 ):
-    from XBrainLab.backend.application import SaliencyCommand, VisualizeCommand
-
     def fake_execute(_panel, command, **_kwargs):
         if isinstance(command, SaliencyCommand):
             return CommandResult.success_result(
@@ -3326,24 +3248,9 @@ def test_visualization_panel_shows_setup_message_without_training_results(
 
 
 def test_base_saliency_view_uses_only_injected_application_coverage(qtbot):
-    from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import (
-        BaseSaliencyView,
-    )
-
     view = BaseSaliencyView()
     qtbot.addWidget(view)
-    complete = SaliencyMethodCoverageSnapshot(
-        method="Gradient",
-        available=True,
-        complete=True,
-        classes=[
-            SaliencyClassCoverageSnapshot(
-                class_index=0,
-                display_name="left",
-                available=True,
-            )
-        ],
-    )
+    complete = method_coverage()
 
     with pytest.raises(ValueError, match="has not been published"):
         view.require_complete_saliency_coverage("Gradient")
@@ -3353,10 +3260,6 @@ def test_base_saliency_view_uses_only_injected_application_coverage(qtbot):
 
 
 def test_visualization_placeholder_wraps_inside_narrow_view(qtbot):
-    from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import (
-        BaseSaliencyView,
-    )
-
     view = BaseSaliencyView()
     qtbot.addWidget(view)
     message = (
@@ -3441,11 +3344,11 @@ def test_visualization_panel_uses_typed_render_boundary(
     monkeypatch,
 ):
     panel = _make_panel(qtbot, parent=StudyHost())
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _application_query_with_saliency_state(
             PostTrainingSaliencyStatus.idle(),
-            _complete_coverage(),
+            method_coverage(),
         ),
     )
     from XBrainLab.backend.application.runtime import get_application_service
@@ -3458,11 +3361,7 @@ def test_visualization_panel_uses_typed_render_boundary(
     current_widget = _current_mock_widget(panel)
     current_widget.update_plot.reset_mock()
     panel.on_update()
-    qtbot.waitUntil(
-        lambda: current_widget.update_plot.call_count == 1
-        and panel.native_render_work_idle(),
-        timeout=3000,
-    )
+    wait_for_plot(qtbot, panel, current_widget)
 
     current_widget.update_plot.assert_called_once()
     assert isinstance(
@@ -3494,8 +3393,6 @@ def test_visualization_panel_unpublished_state_uses_detached_summary_query(
     qtbot,
     monkeypatch,
 ):
-    from XBrainLab.backend.application import VisualizeCommand
-
     commands = []
 
     def fake_execute(_panel, command, **_kwargs):
@@ -3570,11 +3467,6 @@ def test_visualization_panel_refuses_real_study_query_none_domain_fallback(
 def test_saliency_render_loader_only_returns_expected_stale_errors(
     monkeypatch, expected_stale
 ):
-    from XBrainLab.ui.panels.visualization.panel import (
-        VisualizationPanel,
-        _SaliencyRenderTask,
-    )
-
     task = _SaliencyRenderTask(
         SaliencyRenderRequest(
             publication_generation=1,
@@ -3610,8 +3502,6 @@ def test_saliency_render_loader_only_returns_expected_stale_errors(
 def test_saliency_render_errors_follow_current_lineage_and_release_busy(
     qtbot, monkeypatch, kind
 ):
-    from XBrainLab.ui.panels.visualization.panel import _SaliencyRenderTask
-
     panel = _make_panel(qtbot)
     request = SaliencyRenderRequest(
         publication_generation=1,
@@ -3690,14 +3580,14 @@ def test_subject_selector_is_reachable_and_dark_at_all_widths(qtbot, width):
 @pytest.fixture
 def subject_panel(qtbot):
     panel = _make_panel(qtbot)
-    coverage = _complete_coverage("Gradient", "left", "right")
+    coverage = method_coverage("Gradient", left=True, right=True)
     coverage = replace(
         coverage,
         classes=[
             replace(item, store_key=item.class_index) for item in coverage.classes
         ],
     )
-    _publish_panel_state(
+    publish_panel_state(
         panel,
         _application_query_with_saliency_state(
             PostTrainingSaliencyStatus.idle(),
@@ -3810,8 +3700,6 @@ def test_subject_resets_for_changed_run_but_survives_catalog_refresh(
 
 
 def test_subject_stale_result_cannot_replace_new_selection(subject_panel):
-    from XBrainLab.ui.panels.visualization.panel import _SaliencyRenderTask
-
     panel, _requests = subject_panel
     old_publication = panel.tab_map.update_plot.call_args.args[0]
     with QSignalBlocker(panel.subject_combo):
@@ -3839,7 +3727,6 @@ def test_subject_change_cancels_bound_native_render_before_update(
 ):
     panel, _requests = subject_panel
     publication = panel.tab_map.update_plot.call_args.args[0]
-    from XBrainLab.ui.panels.visualization.panel import _NativeRenderBinding
 
     operation_id = panel._query_port.begin_saliency_render(
         publication.request
@@ -3911,7 +3798,6 @@ def test_first_computed_subject_choices_enable_at_native_terminal(qtbot, subject
     panel._sync_subject_choices(rendered)
     assert panel.subject_combo.count() == 3
     assert not panel.subject_combo.isEnabled()
-    from XBrainLab.ui.panels.visualization.panel import _NativeRenderBinding
 
     operation_id = panel._query_port.begin_saliency_render(
         rendered.request
@@ -3929,8 +3815,6 @@ def test_subject_controls_fit_720_pixels_with_linux_fallback_font(qtbot):
 
     from matplotlib import get_data_path
     from PyQt6.QtGui import QFontDatabase
-
-    from XBrainLab.ui.styles.stylesheets import Stylesheets
 
     panel = _make_panel(qtbot)
     font_path = Path(get_data_path()) / "fonts" / "ttf" / "DejaVuSans.ttf"

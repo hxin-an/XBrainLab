@@ -10,12 +10,73 @@ from PyQt6.QtWidgets import QWidget
 
 from XBrainLab.backend.application import (
     ApplicationService,
+    ApplicationViewPublication,
+    CommandResult,
     SaliencyRenderData,
     SaliencyRenderPublication,
 )
 from XBrainLab.backend.application.saliency_render_work import (
     SaliencyRenderWorkController,
 )
+from XBrainLab.backend.application.state import (
+    ApplicationStateSnapshot,
+    SaliencyClassCoverageSnapshot,
+    SaliencyMethodCoverageSnapshot,
+)
+from XBrainLab.backend.application.view_publication import ApplicationViewStore
+from XBrainLab.backend.training.state import TrainingReadBoundary
+
+
+def method_coverage(
+    method: str = "Gradient",
+    **classes: bool,
+) -> SaliencyMethodCoverageSnapshot:
+    class_availability = classes or {"left": True}
+    published_classes = [
+        SaliencyClassCoverageSnapshot(
+            class_index=index,
+            display_name=name,
+            available=available,
+        )
+        for index, (name, available) in enumerate(class_availability.items())
+    ]
+    return SaliencyMethodCoverageSnapshot(
+        method=method,
+        available=any(class_availability.values()),
+        complete=all(class_availability.values()),
+        classes=published_classes,
+    )
+
+
+def publish_panel_state(
+    panel,
+    result: CommandResult,
+    *,
+    publication: ApplicationViewPublication | None = None,
+) -> ApplicationViewPublication:
+    """Install one exact application publication and populate its selectors."""
+    assert isinstance(result.state, ApplicationStateSnapshot)
+    publication = (
+        publication
+        or ApplicationViewStore(
+            result.state,
+            TrainingReadBoundary.no_trainer(),
+        ).read()
+    )
+    assert panel._accept_application_publication(publication) is True
+    panel.last_application_query = result
+    panel._application_summary_dirty = False
+    with patch.object(panel, "on_update"):
+        panel.refresh_combos()
+    return publication
+
+
+def wait_for_plot(qtbot, panel, current_widget):
+    qtbot.waitUntil(
+        lambda: current_widget.update_plot.call_count == 1
+        and panel.native_render_work_idle(),
+        timeout=3000,
+    )
 
 
 def render_data(method="Gradient"):

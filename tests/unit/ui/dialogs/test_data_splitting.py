@@ -19,18 +19,27 @@ from tests.unit.ui.data_split_test_support import (
     dialog_context_kwargs,
     split_context,
 )
-from XBrainLab.backend.splitting.config import DataSplitter
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
+    SplitByType,
+    TrainingType,
+    ValSplitByType,
+)
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.backend.study import Study
+from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
+    DataSplittingDialog,
+    DrawColor,
+    PreviewCanvas,
+    _Region,
+)
+from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
+    DataSplittingPreviewDialog,
+)
 
 
 class TestPreviewCanvas:
     def test_adjacent_color_blocks_do_not_leave_background_gaps(self, qtbot):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DrawColor,
-            PreviewCanvas,
-            _Region,
-        )
-
         canvas = PreviewCanvas(None)
         qtbot.addWidget(canvas)
         canvas.subject_num = 1
@@ -59,8 +68,6 @@ class TestPreviewCanvas:
         assert row_colors <= expected_colors
 
     def test_large_grid_thins_lines_without_changing_exact_dimensions(self, qtbot):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import PreviewCanvas
-
         canvas = PreviewCanvas(None)
         qtbot.addWidget(canvas)
         canvas.subject_num = 40
@@ -79,10 +86,6 @@ class TestDataSplittingDialog:
     def test_settings_hierarchy_fits_default_dialog_without_horizontal_clipping(
         self, qtbot, monkeypatch
     ):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
         dialog = DataSplittingDialog(None, **dialog_context_kwargs())
         qtbot.addWidget(dialog)
         # Offscreen has a 800 px screen; exercise the normal desktop layout here.
@@ -138,10 +141,6 @@ class TestDataSplittingDialog:
     def test_split_popup_has_no_white_bands_and_keeps_keyboard_selection(
         self, qtbot, name
     ):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
         dialog = DataSplittingDialog(None, **dialog_context_kwargs())
         qtbot.addWidget(dialog)
         dialog.show()
@@ -173,9 +172,6 @@ class TestDataSplittingDialog:
         session_count,
     ):
         """The illustration must not invent a fixed five-by-five cohort."""
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
 
         dialog = DataSplittingDialog(
             None,
@@ -205,10 +201,6 @@ class TestDataSplittingDialog:
         qtbot,
     ):
         """A user cannot select retired Independent/Subject test modes."""
-        from XBrainLab.backend.splitting.options import TrainingType
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
 
         dialog = DataSplittingDialog(None, **dialog_context_kwargs())
         qtbot.addWidget(dialog)
@@ -227,10 +219,6 @@ class TestDataSplittingDialog:
     def test_validation_options_follow_test_coarseness_and_preserve_valid_selection(
         self, qtbot, training_mode
     ):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
         dialog = DataSplittingDialog(None, **dialog_context_kwargs())
         qtbot.addWidget(dialog)
         dialog.train_type_combo.setCurrentText(training_mode)
@@ -267,11 +255,6 @@ class TestDataSplittingDialog:
         self,
         qtbot,
     ):
-        from XBrainLab.backend.splitting.options import TrainingType
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
         context = split_context()
         dialog = DataSplittingDialog(
             None,
@@ -319,12 +302,6 @@ class TestDataSplittingDialog:
     def test_reopen_saved_split_keeps_strategy_and_preview_fingerprint(
         self, qtbot, mode, strategy, expected_mode, expected_strategy
     ):
-        from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-            DataSplittingPreviewDialog,
-        )
-
         saved = DatasetSplitSpecification.from_payload(
             {
                 "train_type": mode,
@@ -377,10 +354,6 @@ class TestDataSplittingDialog:
         qtbot,
     ):
         """Application-owned state wins when a dialog is reopened from a draft."""
-        from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
 
         specification = DatasetSplitSpecification.from_payload(
             {
@@ -434,11 +407,6 @@ class TestDataSplittingDialog:
         assert step_two.val_splitters[0].value == "0.2"
 
     def test_back_preserves_the_unconfirmed_step_two_draft(self, qtbot):
-        from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
         original = DatasetSplitSpecification.from_payload(
             {
                 "train_type": "Full Data",
@@ -479,10 +447,6 @@ class TestDataSplittingDialog:
         self,
         qtbot,
     ):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
         dialog = DataSplittingDialog(
             None,
             **dialog_context_kwargs(),
@@ -505,10 +469,6 @@ class TestDataSplittingDialog:
         qtbot,
         available_width,
     ):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
         dlg = DataSplittingDialog(None, **dialog_context_kwargs())
         qtbot.addWidget(dlg)
         dlg.resize(available_width, 700)
@@ -555,9 +515,6 @@ class TestDataSplittingDialog:
         expected_direction,
     ):
         """Every editable Step 1 control is reachable in its real viewport."""
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
 
         dialog = DataSplittingDialog(None, **dialog_context_kwargs())
         qtbot.addWidget(dialog)
@@ -599,10 +556,6 @@ class TestDataSplittingDialog:
         assert dialog.content_layout.direction() == expected_direction
 
     def test_real_study_requires_explicit_service_context(self, qtbot):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
         class RealStudyParent(QWidget):
             def __init__(self) -> None:
                 super().__init__()
@@ -626,10 +579,6 @@ class TestDataSplittingDialog:
         self,
         qtbot,
     ):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
         dlg = DataSplittingDialog(
             None,
             **dialog_context_kwargs(context=split_context(epoch_available=False)),
@@ -646,12 +595,6 @@ class TestDataSplittingDialog:
         assert dlg.get_result() is None
 
     def test_preview_dialog_rejects_missing_epoch_data(self, qtbot):
-        from XBrainLab.backend.splitting.config import DataSplittingConfig
-        from XBrainLab.backend.splitting.options import TrainingType
-        from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
-            DataSplittingPreviewDialog,
-        )
-
         config = DataSplittingConfig(
             train_type=TrainingType.FULL,
             is_cross_validation=False,
@@ -671,16 +614,6 @@ class TestDataSplittingDialog:
             )
 
     def test_preview_dialog_uses_frameless_summary_cards(self, qtbot):
-        from XBrainLab.backend.splitting.config import DataSplittingConfig
-        from XBrainLab.backend.splitting.options import (
-            SplitByType,
-            TrainingType,
-            ValSplitByType,
-        )
-        from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
-            DataSplittingPreviewDialog,
-        )
-
         config = DataSplittingConfig(
             train_type=TrainingType.FULL,
             is_cross_validation=True,
@@ -755,10 +688,6 @@ class TestDataSplittingDialog:
         self,
         qtbot,
     ):
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
         dlg = DataSplittingDialog(None, **dialog_context_kwargs())
         qtbot.addWidget(dlg)
 
@@ -776,19 +705,6 @@ class TestDataSplittingDialog:
         self,
         qtbot,
     ):
-        from XBrainLab.backend.splitting.config import DataSplittingConfig
-        from XBrainLab.backend.splitting.options import (
-            SplitByType,
-            TrainingType,
-            ValSplitByType,
-        )
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-        from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
-            DataSplittingPreviewDialog,
-        )
-
         dialog = DataSplittingDialog(None, **dialog_context_kwargs())
         qtbot.addWidget(dialog)
 
@@ -823,11 +739,6 @@ class TestDataSplittingDialog:
         self,
         qtbot,
     ):
-        from XBrainLab.backend.splitting.options import SplitByType
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
-
         dlg = DataSplittingDialog(None, **dialog_context_kwargs())
         qtbot.addWidget(dlg)
 
@@ -848,10 +759,6 @@ class TestDataSplittingDialog:
         qtbot,
     ):
         """Disable is canonical absence, not a truthy disabled splitter."""
-        from XBrainLab.backend.splitting.options import ValSplitByType
-        from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
-            DataSplittingDialog,
-        )
 
         dialog = DataSplittingDialog(None, **dialog_context_kwargs())
         qtbot.addWidget(dialog)

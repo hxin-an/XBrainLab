@@ -15,6 +15,14 @@ from XBrainLab.backend.application import (
     ErrorType,
 )
 from XBrainLab.backend.application.capabilities import CommandCapability
+from XBrainLab.backend.application.dataset_split_preview import (
+    DatasetSplitContext,
+    DatasetSplitContextPublication,
+    DatasetSplitContextRequest,
+    DatasetSplitPreviewPublication,
+    DatasetSplitPreviewRequest,
+    DatasetSplitPreviewRow,
+)
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.owned_work import OwnedWorkRegistry
 from XBrainLab.backend.application.resource_guard import (
@@ -44,6 +52,7 @@ from XBrainLab.backend.application.training_submission import (
     training_submission_resource_preview_receipt,
 )
 from XBrainLab.backend.model_base.model_catalog import get_model_spec
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import (
@@ -53,8 +62,11 @@ from XBrainLab.backend.training.option import (
 )
 from XBrainLab.ui.application_capabilities import (
     CommandReviewContext,
+    DatasetSplitDialogBinding,
     application_ui_runtime,
+    get_dataset_split_dialog_binding,
 )
+from XBrainLab.ui.interaction_outcome import InteractionStatus
 from XBrainLab.ui.panels.training.sidebar import TrainingSidebar
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 
@@ -1877,19 +1889,6 @@ def test_clear_history_fails_before_confirmation_when_publication_disappears(
 
 
 def test_dataset_split_dialog_binding_uses_typed_runtime_callbacks():
-    from XBrainLab.backend.application.dataset_split_preview import (
-        DatasetSplitContext,
-        DatasetSplitContextPublication,
-        DatasetSplitContextRequest,
-        DatasetSplitPreviewPublication,
-        DatasetSplitPreviewRequest,
-        DatasetSplitPreviewRow,
-    )
-    from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
-    from XBrainLab.ui.application_capabilities import (
-        get_dataset_split_dialog_binding,
-    )
-
     generation = 91
     context_request = DatasetSplitContextRequest(
         publication_generation=generation,
@@ -1967,11 +1966,6 @@ def test_split_data_passes_typed_detached_binding_to_dialog(
     sidebar,
 ):
     from PyQt6.QtWidgets import QDialog
-
-    from XBrainLab.backend.application.dataset_split_preview import DatasetSplitContext
-    from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
-    from XBrainLab.ui.application_capabilities import DatasetSplitDialogBinding
-    from XBrainLab.ui.interaction_outcome import InteractionStatus
 
     generation = 92
     capability = CommandCapability(
@@ -2131,10 +2125,6 @@ def test_split_data_warns_and_allows_reconfigure_for_invalid_saved_specification
 ):
     from PyQt6.QtWidgets import QDialog
 
-    from XBrainLab.backend.application.dataset_split_preview import DatasetSplitContext
-    from XBrainLab.ui.application_capabilities import DatasetSplitDialogBinding
-    from XBrainLab.ui.interaction_outcome import InteractionStatus
-
     generation = 94
     capability = CommandCapability(
         command_name=CommandName.CONFIGURE_DATASET_SPLIT.value,
@@ -2174,15 +2164,6 @@ def test_split_data_warns_and_allows_reconfigure_for_invalid_saved_specification
 
 def test_split_confirmation_keeps_model_and_training_settings_responsive(sidebar):
     from PyQt6.QtWidgets import QDialog
-
-    from XBrainLab.backend.application.dataset_split_preview import (
-        DatasetSplitContext,
-        DatasetSplitPreviewPublication,
-        DatasetSplitPreviewRequest,
-        DatasetSplitPreviewRow,
-    )
-    from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
-    from XBrainLab.ui.application_capabilities import DatasetSplitDialogBinding
 
     generation = 93
     capability = CommandCapability(

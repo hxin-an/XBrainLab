@@ -16,11 +16,13 @@ from PyQt6.QtWidgets import QApplication, QLabel, QWidget
 
 from tests.unit.ui.visualization.render_view_spy import (
     isolated_render_views,
+    method_coverage,
     panel_render_service,
+    publish_panel_state,
+    wait_for_plot,
 )
 from tests.unit.ui.visualization.render_view_spy import render_data as _render_data
 from XBrainLab.backend.application import (
-    ApplicationViewPublication,
     SaliencyCrossFoldIdentity,
     SaliencyPlanIdentity,
     SaliencyRenderData,
@@ -43,6 +45,12 @@ from XBrainLab.backend.application.state import (
 from XBrainLab.backend.application.view_publication import ApplicationViewStore
 from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.ui.interaction_outcome import InteractionStatus
+from XBrainLab.ui.panels.visualization.panel import (
+    VisualizationPanel,
+    _SaliencyRenderTask,
+)
+from XBrainLab.ui.panels.visualization.saliency_views import plot_3d_view
+from XBrainLab.ui.panels.visualization.saliency_views.map_view import SaliencyMapWidget
 
 
 def _complete_coverage(method: str = "Gradient") -> SaliencyMethodCoverageSnapshot:
@@ -155,31 +163,8 @@ def _single_run_result() -> CommandResult:
     )
 
 
-def _publish_panel_state(
-    panel,
-    result: CommandResult,
-    *,
-    publication: ApplicationViewPublication | None = None,
-) -> ApplicationViewPublication:
-    """Install one exact application publication and populate its selectors."""
-    assert isinstance(result.state, ApplicationStateSnapshot)
-    publication = (
-        publication
-        or ApplicationViewStore(
-            result.state,
-            TrainingReadBoundary.no_trainer(),
-        ).read()
-    )
-    assert panel._accept_application_publication(publication) is True
-    panel.last_application_query = result
-    panel._application_summary_dirty = False
-    with patch.object(panel, "on_update"):
-        panel.refresh_combos()
-    return publication
-
-
 def _publish_eegnet_run(panel):
-    return _publish_panel_state(panel, _single_run_result())
+    return publish_panel_state(panel, _single_run_result())
 
 
 def _select_run(panel, run_identity: SaliencyRunIdentity) -> None:
@@ -214,8 +199,6 @@ def _make_panel(qtbot, *, application_runtime=None, parent=None):
         "XBrainLab.ui.panels.visualization.panel.ControlSidebar",
         _SidebarStub,
     ):
-        from XBrainLab.ui.panels.visualization.panel import VisualizationPanel
-
         runtime = panel_render_service()
         if application_runtime is not None:
             runtime._execute_command = application_runtime.execute
@@ -339,7 +322,7 @@ def test_overview_class_activation_invalidates_existing_native_binding(
         )
     )
     panel = visualization_panel
-    publication = _publish_panel_state(panel, result)
+    publication = publish_panel_state(panel, result)
     service = panel._query_port
     data = replace(
         _render_data(),
@@ -394,11 +377,6 @@ def test_overview_class_activation_invalidates_existing_native_binding(
     ("channel_time", "topographic_map", "three_dimensional"),
 )
 def test_normalized_render_worker_claims_the_raw_operation_identity(view) -> None:
-    from XBrainLab.ui.panels.visualization.panel import (
-        VisualizationPanel,
-        _SaliencyRenderTask,
-    )
-
     service = panel_render_service()
     normalized_request = SaliencyRenderRequest(
         publication_generation=7,
@@ -544,9 +522,6 @@ def test_real_panel_close_ignores_global_pool_saturation_before_submission(
     monkeypatch,
 ):
     from XBrainLab.ui.main_window import MainWindow
-    from XBrainLab.ui.panels.visualization.saliency_views.map_view import (
-        SaliencyMapWidget,
-    )
 
     result = _single_run_result()
     assert isinstance(result.state, ApplicationStateSnapshot)
@@ -628,7 +603,7 @@ def test_real_panel_close_ignores_global_pool_saturation_before_submission(
         parent=window,
     )
     cast(Any, window).visualization_panel = panel
-    _publish_panel_state(panel, result, publication=publication)
+    publish_panel_state(panel, result, publication=publication)
     window.show()
     blocker = _GlobalBlocker()
     pool.start(blocker)
@@ -726,7 +701,7 @@ def test_identical_fold_labels_preserve_exact_cohort_and_reset_subject(
     first = _two_fold_saliency_choice()
     second = {**first, "identity": _finished_evaluation_choice()["identity"]}
     result = _visualization_result(cross_fold_choices=(first, second))
-    _publish_panel_state(panel, result)
+    publish_panel_state(panel, result)
     assert panel.plan_combo.itemText(0) == panel.plan_combo.itemText(1)
     with patch.object(panel, "on_update"):
         panel.subject_combo.addItem("Subject 9", 9)
@@ -737,14 +712,13 @@ def test_identical_fold_labels_preserve_exact_cohort_and_reset_subject(
     )
     assert panel.run_combo.currentData() == expected
     assert panel.subject_combo.currentData() is None
-    _publish_panel_state(panel, result)
+    publish_panel_state(panel, result)
     assert panel.run_combo.currentData() == expected
 
 
 @pytest.fixture
 def active_render(visualization_panel):
     """Keep a real application operation owned until the queued finish arrives."""
-    from XBrainLab.ui.panels.visualization.panel import _SaliencyRenderTask
 
     panel = visualization_panel
     request = SaliencyRenderRequest(
@@ -985,10 +959,6 @@ def test_cancelled_shutdown_resubmits_2d_publication_to_true_worker(
     qtbot,
     monkeypatch,
 ):
-    from XBrainLab.ui.panels.visualization.saliency_views.map_view import (
-        SaliencyMapWidget,
-    )
-
     panel = _make_panel(qtbot)
     _publish_eegnet_run(panel)
     assert panel._query_port is not None
@@ -1038,8 +1008,6 @@ def test_cancelled_shutdown_resubmits_3d_publication_to_true_worker(
     qtbot,
     monkeypatch,
 ):
-    from XBrainLab.ui.panels.visualization.saliency_views import plot_3d_view
-
     panel = _make_panel(qtbot)
     _publish_eegnet_run(panel)
     assert panel._query_port is not None
@@ -1113,8 +1081,6 @@ def test_cancelled_shutdown_resubmits_3d_publication_to_true_worker(
 
 
 def test_shared_saliency_selector_drives_real_3d_worker(qtbot, monkeypatch):
-    from XBrainLab.ui.panels.visualization.saliency_views import plot_3d_view
-
     panel = _make_panel(qtbot)
     coverage = SaliencyMethodCoverageSnapshot(
         method="Gradient",
@@ -1131,7 +1097,7 @@ def test_shared_saliency_selector_drives_real_3d_worker(qtbot, monkeypatch):
             for index, name in enumerate(("left", "right"))
         ],
     )
-    publication = _publish_panel_state(
+    publication = publish_panel_state(
         panel,
         _visualization_result(
             _run_coverage(
@@ -1205,7 +1171,7 @@ class TestRefreshCombos:
     ):
         panel = visualization_panel
         result = _single_run_result()
-        _publish_panel_state(panel, result)
+        publish_panel_state(panel, result)
         assert panel.plan_combo.isEnabled()
         setattr(panel, busy_field, True)
         panel._active_saliency_operation_id = "saliency-operation-1"
@@ -1237,23 +1203,7 @@ class TestRefreshCombos:
     ):
         """The four visible views retain their distinct partial-coverage policy."""
         panel = visualization_panel
-        partial = SaliencyMethodCoverageSnapshot(
-            method="Gradient",
-            available=True,
-            complete=False,
-            classes=[
-                SaliencyClassCoverageSnapshot(
-                    class_index=0,
-                    display_name="left",
-                    available=True,
-                ),
-                SaliencyClassCoverageSnapshot(
-                    class_index=1,
-                    display_name="right",
-                    available=False,
-                ),
-            ],
-        )
+        partial = method_coverage(left=True, right=False)
         coverage = {partial.method: partial}
 
         assert [panel.tabs.tabText(index) for index in range(panel.tabs.count())] == [
@@ -1278,7 +1228,7 @@ class TestRefreshCombos:
     def test_empty_publication_has_no_selectable_fold(self, visualization_panel):
         panel = visualization_panel
 
-        publication = _publish_panel_state(panel, _visualization_result())
+        publication = publish_panel_state(panel, _visualization_result())
 
         assert publication.usable is True
         assert panel.plan_combo.count() == 0
@@ -1320,7 +1270,7 @@ class TestRefreshCombos:
             ),
         )
 
-        _publish_panel_state(panel, result)
+        publish_panel_state(panel, result)
 
         plan_zero = SaliencyPlanIdentity(plan_index=0)
         plan_one = SaliencyPlanIdentity(plan_index=1)
@@ -1367,7 +1317,7 @@ class TestRefreshCombos:
             choice["identity"]["members"].append(None)
         else:
             choice["identity"]["members"][0] = invalid_member
-        _publish_panel_state(
+        publish_panel_state(
             visualization_panel,
             _visualization_result(
                 _run_coverage(plan_index=0, run_index=0, model_name="EEGNet"),
@@ -1389,7 +1339,7 @@ class TestRefreshCombos:
             _run_coverage(plan_index=1, run_index=0, model_name="EEGNet"),
             cross_fold_choices=(cross_choice,),
         )
-        publication = _publish_panel_state(panel, result)
+        publication = publish_panel_state(panel, result)
 
         all_folds_index = panel.plan_combo.findText("All Folds")
         assert all_folds_index > 0
@@ -1476,7 +1426,7 @@ class TestRefreshCombos:
             evaluation_cross_fold_choices=(admitted,),
         )
 
-        _publish_panel_state(panel, result)
+        publish_panel_state(panel, result)
 
         fold_set_index = panel.plan_combo.findText("Fold Set 2")
         assert fold_set_index > 0
@@ -1502,7 +1452,7 @@ class TestRefreshCombos:
             publication = store.publish(
                 summary.state, TrainingReadBoundary.no_trainer()
             )
-            _publish_panel_state(panel, summary, publication=publication)
+            publish_panel_state(panel, summary, publication=publication)
 
         publish(result)
         assert panel.plan_combo.currentText() == "Fold Set 2"
@@ -1546,7 +1496,7 @@ class TestRefreshCombos:
             ),
             evaluation_cross_fold_choices=(admitted,),
         )
-        publication = _publish_panel_state(panel, result)
+        publication = publish_panel_state(panel, result)
         identity = panel.run_combo.currentData()
         assert isinstance(identity, SaliencyCrossFoldIdentity)
         assert panel.compute_saliency_btn.isEnabled()
@@ -1589,7 +1539,7 @@ class TestRefreshCombos:
             _run_coverage(plan_index=1, run_index=0, model_name="EEGNet"),
             cross_fold_choices=(cross_choice,),
         )
-        publication = _publish_panel_state(panel, result)
+        publication = publish_panel_state(panel, result)
         panel.plan_combo.blockSignals(True)
         panel.plan_combo.setCurrentIndex(panel.plan_combo.findText("All Folds"))
         panel.plan_combo.blockSignals(False)
@@ -1626,11 +1576,7 @@ class TestRefreshCombos:
                 assert render_started.wait(timeout=2.0)
                 panel.normalize_check.setChecked(not initial_normalize)
                 release_render.set()
-                qtbot.waitUntil(
-                    lambda: current_widget.update_plot.call_count == 1
-                    and panel.native_render_work_idle(),
-                    timeout=3000,
-                )
+                wait_for_plot(qtbot, panel, current_widget)
         finally:
             release_render.set()
 
@@ -1675,7 +1621,7 @@ class TestRefreshCombos:
             TrainingReadBoundary.no_trainer(),
         )
         first_publication = store.read()
-        _publish_panel_state(
+        publish_panel_state(
             panel,
             initial_result,
             publication=first_publication,
@@ -1713,7 +1659,7 @@ class TestRefreshCombos:
         )
         assert second_publication.generation == first_publication.generation + 1
 
-        _publish_panel_state(
+        publish_panel_state(
             panel,
             updated_result,
             publication=second_publication,
@@ -1744,7 +1690,7 @@ class TestRefreshCombos:
             ),
             evaluation_cross_fold_choices=(_finished_evaluation_choice(),),
         )
-        accepted = _publish_panel_state(panel, result)
+        accepted = publish_panel_state(panel, result)
         rejected = replace(accepted, verified=verified, stale=stale)
         assert rejected.usable is False
         # Count invalidation for rejection, separately from initial/run setup.
@@ -1776,7 +1722,7 @@ class TestRefreshCombos:
                 model_name="EEGNet",
             ),
         )
-        accepted = _publish_panel_state(panel, result)
+        accepted = publish_panel_state(panel, result)
         unreliable = replace(
             accepted,
             state=replace(accepted.state, state_reliable=False),
@@ -1807,7 +1753,7 @@ class TestOnPlanChanged:
                 model_name="EEGNet",
             ),
         )
-        _publish_panel_state(panel, result)
+        publish_panel_state(panel, result)
 
         panel.run_combo.clear()
         with patch.object(panel, "on_update"):
@@ -1865,7 +1811,7 @@ class TestOnUpdate:
         qtbot,
     ):
         panel = _make_panel(qtbot)
-        _publish_panel_state(panel, _visualization_result())
+        publish_panel_state(panel, _visualization_result())
         _assert_placeholder(panel, "Select a fold and run to continue.")
 
     def test_without_run_identity_shows_placeholder(
@@ -1926,19 +1872,8 @@ class TestOnUpdate:
         qtbot,
     ):
         panel = _make_panel(qtbot)
-        unavailable = SaliencyMethodCoverageSnapshot(
-            method="Gradient",
-            available=False,
-            complete=False,
-            classes=[
-                SaliencyClassCoverageSnapshot(
-                    class_index=0,
-                    display_name="left",
-                    available=False,
-                ),
-            ],
-        )
-        _publish_panel_state(
+        unavailable = method_coverage(left=False)
+        publish_panel_state(
             panel,
             _visualization_result(
                 _run_coverage(
@@ -1964,7 +1899,7 @@ class TestOnUpdate:
     ):
         panel = visualization_panel
         coverage = _complete_coverage()
-        publication = _publish_panel_state(
+        publication = publish_panel_state(
             panel,
             _visualization_result(
                 _run_coverage(
@@ -2009,11 +1944,7 @@ class TestOnUpdate:
             panel._query_port.get_saliency_render, "side_effect", get_render
         ):
             panel.on_update()
-            qtbot.waitUntil(
-                lambda: current_widget.update_plot.call_count == 1
-                and panel.native_render_work_idle(),
-                timeout=3000,
-            )
+            wait_for_plot(qtbot, panel, current_widget)
 
         assert requests == [expected_request]
         assert render_thread_ids and render_thread_ids[0] != gui_thread_id
@@ -2067,11 +1998,7 @@ class TestOnUpdate:
             panel._query_port.get_saliency_render, "side_effect", get_render
         ):
             panel.on_update()
-            qtbot.waitUntil(
-                lambda: current_widget.update_plot.call_count == 1
-                and panel.native_render_work_idle(),
-                timeout=3000,
-            )
+            wait_for_plot(qtbot, panel, current_widget)
 
             for checkbox, checked in (
                 (panel.abs_check, True),

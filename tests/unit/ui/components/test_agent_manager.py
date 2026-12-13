@@ -40,6 +40,7 @@ from XBrainLab.backend.application.state import (
     TrainingStateSnapshot,
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
+from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import (
     TrainingLifecycleEvent,
     TrainingOutcomeState,
@@ -59,6 +60,7 @@ from XBrainLab.llm.agent.confirmation import (
     AgentConfirmationResolution,
     AgentConfirmationResolutionStatus,
 )
+from XBrainLab.llm.agent.controller import LLMController
 from XBrainLab.llm.agent.response_presentation import (
     AssistantPanelNavigationRequest,
     AssistantPanelTarget,
@@ -91,11 +93,13 @@ from XBrainLab.ui.chat.controller import (
     ChatMessagePresentationKind,
 )
 from XBrainLab.ui.chat.message_bubble import MessageBubble
+from XBrainLab.ui.chat.panel import ChatPanel
 from XBrainLab.ui.chat.presentation import (
     ChatTurnCancelability,
     ChatTurnPresentationPhase,
 )
 from XBrainLab.ui.chat.turn_state import AssistantUiTurnPhase
+from XBrainLab.ui.components.agent_manager import AgentManager
 from XBrainLab.ui.components.assistant_runtime_lifecycle import (
     AssistantRuntimeLifecycle,
     RuntimeActivationResult,
@@ -104,6 +108,9 @@ from XBrainLab.ui.components.assistant_runtime_lifecycle import (
     RuntimeCommandAdmissionStatus,
     RuntimeSetupAction,
     RuntimeSetupOutcome,
+)
+from XBrainLab.ui.components.assistant_status_projection import (
+    build_assistant_status_projection,
 )
 
 
@@ -238,8 +245,6 @@ class _ReadyTestRuntime(QObject):
 @pytest.fixture
 def agent_mgr(qtbot) -> Any:
     with patch("XBrainLab.ui.components.agent_manager.ChatController"):
-        from XBrainLab.ui.components.agent_manager import AgentManager
-
         # main_window must be a real QWidget (parent in super().__init__)
         main_window = cast(Any, QMainWindow())
         main_window.ai_btn = MagicMock()
@@ -350,8 +355,6 @@ def _status_publication(state):
 class TestAgentManagerInit:
     def test_subprocesses_remain_owned_until_controller_release(self, agent_mgr, qtbot):
         from tests.qt_lifecycle import close_controller_and_wait
-        from XBrainLab.backend.study import Study
-        from XBrainLab.llm.agent.controller import LLMController
 
         runtime = agent_mgr.assistant_runtime
         rag = SimpleNamespace(has_active_process=True, close=lambda: True)
@@ -473,9 +476,6 @@ class TestAgentManagerInit:
         assert not sender_queries
 
     def test_live_controller_releases_destroyed_manager(self, qtbot):
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.components.agent_manager import AgentManager
-
         window = QMainWindow()
         qtbot.addWidget(window)
         controller = _FakeAgentController()
@@ -489,9 +489,6 @@ class TestAgentManagerInit:
         assert controller.receivers(controller.application_command_started) == 0
 
     def test_restart_started_clears_only_assistant_after_turn_terminal(self, qtbot):
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.components.agent_manager import AgentManager
-
         window = QMainWindow()
         qtbot.addWidget(window)
         manager = AgentManager(window, Study())
@@ -520,9 +517,6 @@ class TestAgentManagerInit:
     def test_runtime_deactivation_signal_preserves_workflow_and_updates_transcript(
         self, qtbot, succeeded
     ):
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.components.agent_manager import AgentManager
-
         window = QMainWindow()
         qtbot.addWidget(window)
         manager = AgentManager(window, Study())
@@ -572,8 +566,6 @@ class TestAgentManagerMethods:
     def test_refresh_failure_preserves_visible_tooltip_with_real_panel(
         self, agent_mgr, qtbot
     ):
-        from XBrainLab.ui.chat.panel import ChatPanel
-
         panel = ChatPanel()
         qtbot.addWidget(panel)
         agent_mgr.chat_panel = panel
@@ -2025,9 +2017,6 @@ class TestAgentManagerMethods:
         )
 
     def test_new_chat_preserves_real_application_workflow_snapshot(self, qtbot):
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.components.agent_manager import AgentManager
-
         main_window = cast(Any, QMainWindow())
         main_window.ai_btn = MagicMock()
         qtbot.addWidget(main_window)
@@ -2604,8 +2593,6 @@ class TestAgentManagerMethods:
     def test_activation_entrypoints_preserve_visible_notice_and_ready_differences(
         self, agent_mgr, qtbot, entry, outcome
     ):
-        from XBrainLab.ui.chat.panel import ChatPanel
-
         panel = ChatPanel()
         qtbot.addWidget(panel)
         panel.set_runtime_state("idle")
@@ -2747,9 +2734,6 @@ class TestAgentManagerMethods:
         qtbot,
         monkeypatch,
     ) -> None:
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.components.agent_manager import AgentManager
-
         window = QMainWindow()
         qtbot.addWidget(window)
         agent_mgr = AgentManager(window, Study())
@@ -2877,8 +2861,6 @@ class TestAgentManagerMethods:
     def test_inline_setup_save_failure_is_visible_without_runtime_activation(
         self, agent_mgr, qtbot
     ):
-        from XBrainLab.ui.chat.panel import ChatPanel
-
         panel = ChatPanel()
         qtbot.addWidget(panel)
         agent_mgr.chat_panel = panel
@@ -2992,7 +2974,6 @@ class TestAgentManagerMethods:
             AssistantDockTitleBar,
             AssistantDockView,
         )
-        from XBrainLab.ui.components.agent_manager import AgentManager
 
         main_window = QMainWindow()
         monkeypatch.setattr(
@@ -3060,8 +3041,6 @@ class TestAgentManagerMethods:
         assert dock_view.isHidden()
 
     def test_fixed_right_dock_ignores_titlebar_double_click_and_reopens(self, qtbot):
-        from XBrainLab.ui.components.agent_manager import AgentManager
-
         main_window = cast(Any, QMainWindow())
         main_window.ai_btn = MagicMock()
         qtbot.addWidget(main_window)
@@ -3128,9 +3107,6 @@ class TestAgentManagerMethods:
     def test_debug_tool_flow_surfaces_backend_blocked_result(self, qtbot):
         """UI -> agent -> backend command flow reports shared blocked reason."""
         from tests.qt_lifecycle import close_controller_and_wait
-        from XBrainLab.backend.study import Study
-        from XBrainLab.llm.agent.controller import LLMController
-        from XBrainLab.ui.components.agent_manager import AgentManager
 
         main_window = cast(Any, QMainWindow())
         main_window.ai_btn = MagicMock()
@@ -3338,9 +3314,6 @@ class _FakeAgentController(QObject):
 def _make_real_manager_with_fake_controller(
     qtbot,
 ) -> tuple[Any, _FakeAgentController]:
-    from XBrainLab.backend.study import Study
-    from XBrainLab.ui.components.agent_manager import AgentManager
-
     main_window = cast(Any, QMainWindow())
     main_window.ai_btn = MagicMock()
     qtbot.addWidget(main_window)
@@ -3469,10 +3442,6 @@ class TestAgentManagerProductChatFlow:
 
     def test_product_next_steps_use_data_interpretation_in_empty_state(self):
         from XBrainLab.backend.application import ApplicationService
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.components.assistant_status_projection import (
-            build_assistant_status_projection,
-        )
 
         service = ApplicationService(Study())
 
@@ -3487,9 +3456,6 @@ class TestAgentManagerProductChatFlow:
     def test_product_next_steps_leave_raw_preparation_choice_open(self):
         from XBrainLab.backend.application.view_publication import (
             ApplicationViewPublication,
-        )
-        from XBrainLab.ui.components.assistant_status_projection import (
-            build_assistant_status_projection,
         )
 
         state = replace(
@@ -3558,9 +3524,6 @@ class TestAgentManagerProductChatFlow:
         assert new_chat_requests == []
 
     def test_local_unavailable_first_open_is_visible_with_real_panel(self, qtbot):
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.components.agent_manager import AgentManager
-
         main_window = cast(Any, QMainWindow())
         main_window.ai_btn = MagicMock()
         qtbot.addWidget(main_window)

@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
 )
 
 from XBrainLab.backend.application.epoch_context import build_epoching_context
+from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
 
 # ============ ChannelSelectionDialog ============
 
@@ -59,8 +60,6 @@ class TestChannelSelectionDialog:
 class TestEpochingDialog:
     @pytest.fixture
     def dlg(self, qtbot):
-        from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
-
         data_list = [MagicMock()]
         data_list[0].get_events_from_annotations.return_value = (
             {"left": 1, "right": 2},
@@ -254,8 +253,6 @@ class TestEpochingDialog:
     def test_baseline_first_layer_does_not_restore_legacy_checkbox_copy(self):
         from inspect import getsource
 
-        from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
-
         assert 'QCheckBox("Apply baseline correction")' not in getsource(
             EpochingDialog.init_ui
         )
@@ -274,8 +271,6 @@ class TestEpochingDialog:
         )
 
     def test_content_scrolls_above_fixed_footer(self, qtbot):
-        from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
-
         dialog = EpochingDialog(
             None,
             epoch_context={
@@ -312,8 +307,6 @@ class TestEpochingDialog:
         assert footer.isVisibleTo(dialog)
 
     def test_import_handoff_preselects_epoch_targets(self, qtbot):
-        from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
-
         data = MagicMock()
         data.get_event_list.return_value = (
             None,
@@ -361,7 +354,6 @@ class TestEpochingDialog:
 
     def test_epoch_event_table_exposes_applied_nonclass_event_catalog(self, qtbot):
         """The visible epoch surface must retain Apply's non-class semantics."""
-        from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
 
         data = MagicMock()
         data.get_event_list.return_value = (None, {"left": 1, "right": 2})
@@ -440,8 +432,6 @@ class TestEpochingDialog:
         ]
 
     def test_assistant_handoff_prefills_explicit_event_and_window(self, qtbot):
-        from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
-
         data = MagicMock()
         data.get_event_list.return_value = (
             None,
@@ -468,8 +458,6 @@ class TestEpochingDialog:
         assert dialog.tmax_spin.value() == pytest.approx(0.8)
 
     def test_bids_epoch_dialog_surfaces_duration_policy(self, qtbot):
-        from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
-
         data = MagicMock()
         data.get_event_list.return_value = (
             None,
@@ -520,8 +508,6 @@ class TestEpochingDialog:
         assert not dialog.baseline_check.isChecked()
 
     def test_import_handoff_uses_checked_events_not_stale_selection(self, qtbot):
-        from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
-
         data = MagicMock()
         data.get_event_list.return_value = (
             None,
@@ -565,8 +551,6 @@ class TestEpochingDialog:
         assert dialog.get_result() is None
 
     def test_rejects_baseline_outside_epoch_window(self, qtbot):
-        from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
-
         data = MagicMock()
         data.get_event_list.return_value = (
             None,
@@ -595,8 +579,6 @@ class TestEpochingDialog:
         assert dialog.get_result() is None
 
     def test_import_handoff_blockers_override_epoch_defaults(self, qtbot):
-        from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
-
         data = MagicMock()
         data.get_event_list.return_value = (
             None,
