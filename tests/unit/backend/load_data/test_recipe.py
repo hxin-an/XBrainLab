@@ -4,6 +4,7 @@ import pytest
 
 from tests.unit.backend.recording_fixtures import stub_internal_event_counts
 from XBrainLab.backend.load_data import recipe as recipe_module
+from XBrainLab.backend.load_data.applied import AppliedInterpretation
 from XBrainLab.backend.load_data.candidate import build_interpretation_candidate
 from XBrainLab.backend.load_data.metadata import (
     FileMetadataResolution,
@@ -187,7 +188,8 @@ def test_recipe_preserves_reviewed_label_content_identity(tmp_path):
         ],
         "bindings": [{"path": "/data/events.tsv"}],
     }
-    applied = SimpleNamespace(
+    applied = AppliedInterpretation(
+        candidate_id="candidate",
         interpretation_id="interp-identity",
         source_path="/data",
         source_kind="folder",
@@ -468,6 +470,26 @@ def test_recipe_loader_uses_one_bounded_binary_read(tmp_path, monkeypatch) -> No
     assert read_sizes == [recipe_module.IMPORT_RECIPE_MAX_BYTES + 1]
 
 
+def _metadata(path: str, *, task: str | None, explicit: bool) -> FileMetadataResolution:
+    def field(name: str, value: str | None = None):
+        return MetadataFieldResolution(
+            field=name,
+            value=value,
+            source="user_override" if value else "missing",
+            decision="safe" if value else "needs_confirmation",
+            reason="confirmed" if value else "missing",
+            override=value if explicit else None,
+        )
+
+    return FileMetadataResolution(
+        file=path,
+        subject=field("subject", "S01"),
+        session=field("session"),
+        task=field("task", task),
+        run=field("run"),
+    )
+
+
 def test_choices_from_import_recipe_recreates_review_choices():
     recipe = ImportRecipe(
         recipe_id="recipe-1",
@@ -490,41 +512,7 @@ def test_choices_from_import_recipe_recreates_review_choices():
                 "role": "class cue labels",
             }
         ],
-        metadata=[
-            FileMetadataResolution(
-                file="/data/sub-01.fif",
-                subject=MetadataFieldResolution(
-                    field="subject",
-                    value="S01",
-                    source="user_override",
-                    decision="safe",
-                    reason="confirmed",
-                    override="S01",
-                ),
-                session=MetadataFieldResolution(
-                    field="session",
-                    value=None,
-                    source="missing",
-                    decision="needs_confirmation",
-                    reason="missing",
-                ),
-                task=MetadataFieldResolution(
-                    field="task",
-                    value="motor-imagery",
-                    source="user_override",
-                    decision="safe",
-                    reason="confirmed",
-                    override="motor-imagery",
-                ),
-                run=MetadataFieldResolution(
-                    field="run",
-                    value=None,
-                    source="missing",
-                    decision="needs_confirmation",
-                    reason="missing",
-                ),
-            )
-        ],
+        metadata=[_metadata("/data/sub-01.fif", task="motor-imagery", explicit=True)],
         event_roles={"trial_type": "class cue"},
         class_map={"1": "left", "2": "right"},
         run_event_mappings={
@@ -614,40 +602,7 @@ def test_choices_from_import_recipe_skip_labels_suppresses_label_choices():
         label_sources=["/external-labels"],
         label_carriers=["/data/events.tsv"],
         label_carrier_plan=[{"path": "/data/events.tsv"}],
-        metadata=[
-            FileMetadataResolution(
-                file="/data/sub-01.fif",
-                subject=MetadataFieldResolution(
-                    field="subject",
-                    value="S01",
-                    source="user_override",
-                    decision="safe",
-                    reason="confirmed",
-                    override="S01",
-                ),
-                session=MetadataFieldResolution(
-                    field="session",
-                    value=None,
-                    source="missing",
-                    decision="needs_confirmation",
-                    reason="missing",
-                ),
-                task=MetadataFieldResolution(
-                    field="task",
-                    value=None,
-                    source="missing",
-                    decision="needs_confirmation",
-                    reason="missing",
-                ),
-                run=MetadataFieldResolution(
-                    field="run",
-                    value=None,
-                    source="missing",
-                    decision="needs_confirmation",
-                    reason="missing",
-                ),
-            )
-        ],
+        metadata=[_metadata("/data/sub-01.fif", task=None, explicit=True)],
         event_roles={"trial_type": "class cue"},
         class_map={"1": "left", "2": "right"},
         run_event_mappings={
@@ -664,6 +619,7 @@ def test_choices_from_import_recipe_skip_labels_suppresses_label_choices():
     assert choices["selected_eeg_files"] == ["/data/sub-01.fif"]
     assert choices["metadata_overrides"] == {"sub-01.fif": {"subject": "S01"}}
     assert choices["skip_labels"] is True
+    assert recipe_module.required_label_carriers_from_recipe(recipe) == []
     for key in (
         "label_sources",
         "label_carrier",
@@ -713,41 +669,30 @@ def test_import_recipe_to_dict_is_json_ready():
         interpretation_id="interp-1",
         source_path="/data",
         source_kind="file",
-        metadata=[
-            FileMetadataResolution(
-                file="/data/sample.fif",
-                subject=MetadataFieldResolution(
-                    field="subject",
-                    value="S01",
-                    source="user_override",
-                    decision="safe",
-                    reason="confirmed",
-                ),
-                session=MetadataFieldResolution(
-                    field="session",
-                    value=None,
-                    source="missing",
-                    decision="needs_confirmation",
-                    reason="missing",
-                ),
-                task=MetadataFieldResolution(
-                    field="task",
-                    value=None,
-                    source="missing",
-                    decision="needs_confirmation",
-                    reason="missing",
-                ),
-                run=MetadataFieldResolution(
-                    field="run",
-                    value=None,
-                    source="missing",
-                    decision="needs_confirmation",
-                    reason="missing",
-                ),
-            )
-        ],
+        metadata=[_metadata("/data/sample.fif", task=None, explicit=False)],
     )
 
     payload = recipe.to_dict()
 
     assert payload["metadata"][0]["subject"]["value"] == "S01"
+
+
+def test_legacy_summary_does_not_override_reviewed_per_file_events():
+    targets = {"a.mat": ["769"], "b.mat": ["770"]}
+    recipe = ImportRecipe(
+        recipe_id="legacy",
+        interpretation_id="old",
+        source_path="/raw",
+        source_kind="folder",
+        label_carrier_plan=[
+            {"path": path, "selected_target_event_codes": codes}
+            for path, codes in targets.items()
+        ],
+        label_imports=[
+            {"label_carriers": list(targets), "selected_event_names": ["769", "770"]}
+        ],
+    )
+    choices = choices_from_import_recipe(recipe)["label_carrier_choices"]
+    assert {
+        path: value["target_event_codes"] for path, value in choices.items()
+    } == targets

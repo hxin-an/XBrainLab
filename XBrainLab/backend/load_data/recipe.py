@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field as dc_field
-from enum import Enum
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
+from .applied import AppliedInterpretation, serialize_interpretation
 from .choices import CARRIER_CHOICE_FIELDS, nested_string_mapping, string_mapping
 from .event_values import external_label_decisions
 from .metadata import (
@@ -68,7 +68,7 @@ class ImportRecipe:
 
     def to_dict(self) -> dict[str, Any]:
         """Return all recipe fields, including complete in-memory review evidence."""
-        return _serialize(self)
+        return serialize_interpretation(self)
 
     def to_public_dict(self) -> dict[str, Any]:
         """Return a bounded representation for command diagnostics and clients."""
@@ -153,11 +153,9 @@ def load_import_recipe(path: str) -> ImportRecipe:
 
 def import_recipe_from_dict(payload: dict[str, Any]) -> ImportRecipe:
     """Build an import recipe from a serialized payload."""
-    metadata = [
-        file_metadata_from_dict(item)
-        for item in cast(list[dict[str, Any]], payload.get("metadata", []))
-    ]
     skip_labels = bool(payload.get("skip_labels", False))
+    # Older recipes can retain stale or malformed label fields after opting out.
+    labels = {} if skip_labels else payload
     return ImportRecipe(
         recipe_id=str(payload.get("recipe_id", "recipe-reloaded")),
         interpretation_id=str(payload.get("interpretation_id", "")),
@@ -166,113 +164,80 @@ def import_recipe_from_dict(payload: dict[str, Any]) -> ImportRecipe:
         selected_eeg_files=[
             str(item) for item in payload.get("selected_eeg_files", [])
         ],
-        label_sources=[]
-        if skip_labels
-        else [str(item) for item in payload.get("label_sources", [])],
-        label_carriers=[]
-        if skip_labels
-        else [str(item) for item in payload.get("label_carriers", [])],
-        bids=dict(payload.get("bids") or {})
-        if isinstance(payload.get("bids"), dict)
-        else {},
-        label_carrier_plan=[]
-        if skip_labels
-        else [
-            dict(item)
-            for item in payload.get("label_carrier_plan", [])
-            if isinstance(item, dict)
+        bids=_mapping_copy(payload.get("bids")),
+        metadata=[
+            file_metadata_from_dict(item) for item in payload.get("metadata", [])
         ],
-        metadata=metadata,
-        format_capabilities=[
-            dict(item)
-            for item in payload.get("format_capabilities", [])
-            if isinstance(item, dict)
-        ],
-        skip_labels=skip_labels,
-        label_carrier="" if skip_labels else str(payload.get("label_carrier", "")),
-        excluded_label_carriers=[]
-        if skip_labels
-        else [str(item) for item in payload.get("excluded_label_carriers", [])],
+        format_capabilities=_mapping_rows(payload.get("format_capabilities", [])),
         validation_decision=str(payload.get("validation_decision", "safe")),
         confirmations=[str(item) for item in payload.get("confirmations", [])],
-        event_roles={} if skip_labels else string_mapping(payload.get("event_roles")),
-        class_map={} if skip_labels else string_mapping(payload.get("class_map")),
-        internal_event_selection={}
-        if skip_labels
-        else dict(payload.get("internal_event_selection") or {})
-        if isinstance(payload.get("internal_event_selection"), dict)
-        else {},
-        run_event_mappings={}
-        if skip_labels
-        else nested_string_mapping(payload.get("run_event_mappings")),
-        label_imports=[]
-        if skip_labels
-        else [
-            dict(item)
-            for item in payload.get("label_imports", [])
-            if isinstance(item, dict)
-        ],
-        content_identity={}
-        if skip_labels
-        else dict(payload.get("content_identity") or {})
-        if isinstance(payload.get("content_identity"), dict)
-        else {},
         warnings=[str(item) for item in payload.get("warnings", [])],
         recipe_trace=[str(item) for item in payload.get("recipe_trace", [])],
+        skip_labels=skip_labels,
+        label_sources=[str(item) for item in labels.get("label_sources", [])],
+        label_carriers=[str(item) for item in labels.get("label_carriers", [])],
+        label_carrier_plan=_mapping_rows(labels.get("label_carrier_plan", [])),
+        label_carrier=str(labels.get("label_carrier", "")),
+        excluded_label_carriers=[
+            str(item) for item in labels.get("excluded_label_carriers", [])
+        ],
+        event_roles=string_mapping(labels.get("event_roles")),
+        class_map=string_mapping(labels.get("class_map")),
+        internal_event_selection=_mapping_copy(labels.get("internal_event_selection")),
+        run_event_mappings=nested_string_mapping(labels.get("run_event_mappings")),
+        label_imports=_mapping_rows(labels.get("label_imports", [])),
+        content_identity=_mapping_copy(labels.get("content_identity")),
     )
+
+
+def _mapping_rows(rows: list[Any]) -> list[dict[str, Any]]:
+    return [dict(item) for item in rows if isinstance(item, dict)]
+
+
+def _mapping_copy(value: object) -> dict[str, Any]:
+    return dict(value) if isinstance(value, dict) else {}
 
 
 def build_import_recipe(
     *,
     recipe_id: str,
-    applied: Any,
+    applied: AppliedInterpretation,
     warnings: list[str],
     content_identity: dict[str, Any] | None = None,
 ) -> ImportRecipe:
-    """Build a recipe from an applied interpretation-like object."""
-    skip_labels = bool(getattr(applied, "skip_labels", False))
-    return ImportRecipe(
+    """Snapshot replay inputs independently of any subsequent label changes."""
+    recipe = ImportRecipe(
         recipe_id=recipe_id,
-        interpretation_id=str(applied.interpretation_id),
-        source_path=str(applied.source_path),
-        source_kind=str(applied.source_kind),
+        interpretation_id=applied.interpretation_id,
+        source_path=applied.source_path,
+        source_kind=applied.source_kind,
         selected_eeg_files=list(applied.loaded_files),
-        label_sources=[]
-        if skip_labels
-        else list(getattr(applied, "label_sources", [])),
-        label_carriers=[] if skip_labels else list(applied.label_carriers),
-        bids=dict(getattr(applied, "bids", {}) or {}),
-        label_carrier_plan=[]
-        if skip_labels
-        else [dict(item) for item in applied.label_carrier_plan],
+        bids=dict(applied.bids),
         metadata=list(applied.metadata),
         format_capabilities=[dict(item) for item in applied.format_capabilities],
-        skip_labels=skip_labels,
-        label_carrier="" if skip_labels else str(getattr(applied, "label_carrier", "")),
-        excluded_label_carriers=[
-            str(item) for item in getattr(applied, "excluded_label_carriers", [])
-        ]
-        if not skip_labels
-        else [],
-        validation_decision=str(applied.validation_decision),
+        skip_labels=applied.skip_labels,
+        validation_decision=applied.validation_decision,
         confirmations=list(applied.confirmations),
-        event_roles={} if skip_labels else dict(applied.event_roles),
-        class_map={} if skip_labels else dict(applied.class_map),
-        internal_event_selection={}
-        if skip_labels
-        else dict(getattr(applied, "internal_event_selection", {}) or {}),
-        run_event_mappings={}
-        if skip_labels
-        else {
-            str(key): dict(value)
-            for key, value in getattr(applied, "run_event_mappings", {}).items()
-        },
-        label_imports=[]
-        if skip_labels
-        else [dict(item) for item in applied.label_imports],
-        content_identity={} if skip_labels else dict(content_identity or {}),
         warnings=list(warnings),
         recipe_trace=[*applied.recipe_trace, f"recipe:{recipe_id}"],
+    )
+    if applied.skip_labels:
+        return recipe
+    return replace(
+        recipe,
+        label_sources=list(applied.label_sources),
+        label_carriers=list(applied.label_carriers),
+        label_carrier_plan=[dict(item) for item in applied.label_carrier_plan],
+        label_carrier=applied.label_carrier,
+        excluded_label_carriers=list(applied.excluded_label_carriers),
+        event_roles=dict(applied.event_roles),
+        class_map=dict(applied.class_map),
+        internal_event_selection=dict(applied.internal_event_selection),
+        run_event_mappings={
+            str(key): dict(value) for key, value in applied.run_event_mappings.items()
+        },
+        label_imports=[dict(item) for item in applied.label_imports],
+        content_identity=dict(content_identity or {}),
     )
 
 
@@ -281,40 +246,38 @@ def choices_from_import_recipe(recipe: ImportRecipe) -> dict[str, Any]:
     choices: dict[str, Any] = {"recipe_id": recipe.recipe_id}
     if recipe.selected_eeg_files:
         choices["selected_eeg_files"] = list(recipe.selected_eeg_files)
-    include_label_choices = not recipe.skip_labels
-    if include_label_choices and recipe.label_sources:
-        choices["label_sources"] = list(recipe.label_sources)
-    if recipe.skip_labels:
-        choices["skip_labels"] = True
-    if include_label_choices and recipe.label_carrier:
-        choices["label_carrier"] = recipe.label_carrier
-    if include_label_choices and recipe.excluded_label_carriers:
-        choices["excluded_label_carriers"] = list(recipe.excluded_label_carriers)
-    required_label_carriers = (
-        required_label_carriers_from_recipe(recipe) if include_label_choices else []
-    )
-    if required_label_carriers:
-        choices["required_label_carriers"] = required_label_carriers
     metadata_overrides = _metadata_overrides_from_recipe(recipe.metadata)
     if metadata_overrides:
         choices["metadata_overrides"] = metadata_overrides
+    if recipe.skip_labels:
+        choices["skip_labels"] = True
+        return choices
+    if recipe.label_sources:
+        choices["label_sources"] = list(recipe.label_sources)
+    if recipe.label_carrier:
+        choices["label_carrier"] = recipe.label_carrier
+    if recipe.excluded_label_carriers:
+        choices["excluded_label_carriers"] = list(recipe.excluded_label_carriers)
+    required_label_carriers = required_label_carriers_from_recipe(recipe)
+    if required_label_carriers:
+        choices["required_label_carriers"] = required_label_carriers
     label_carrier_choices = _label_carrier_choices_from_recipe(
-        recipe.label_carrier_plan if include_label_choices else [],
+        recipe.label_carrier_plan,
         legacy_class_map=recipe.class_map,
-        label_imports=recipe.label_imports if include_label_choices else [],
+        label_imports=recipe.label_imports,
     )
     if label_carrier_choices:
         choices["label_carrier_choices"] = label_carrier_choices
-    if include_label_choices and recipe.event_roles:
+    if recipe.event_roles:
         choices["event_roles"] = dict(recipe.event_roles)
     internal_event_recipe = bool(recipe.internal_event_selection) or (
         recipe.label_carrier == "embedded_events"
     )
-    if include_label_choices and recipe.class_map and internal_event_recipe:
+    if recipe.class_map and internal_event_recipe:
         choices["class_map"] = dict(recipe.class_map)
-    if include_label_choices and recipe.internal_event_selection:
+    if recipe.internal_event_selection:
         choices["internal_event_selection"] = dict(recipe.internal_event_selection)
-    if include_label_choices and recipe.run_event_mappings:
+    if recipe.run_event_mappings:
         choices["run_event_mappings"] = {
             str(key): dict(value) for key, value in recipe.run_event_mappings.items()
         }
@@ -323,18 +286,16 @@ def choices_from_import_recipe(recipe: ImportRecipe) -> dict[str, Any]:
 
 def required_label_carriers_from_recipe(recipe: ImportRecipe | None) -> list[str]:
     """Read persisted carrier and plan identities together for replay and review."""
-    carriers: list[str] = []
-    for value in getattr(recipe, "label_carriers", []):
-        text = str(value or "").strip()
-        if text and text not in carriers:
-            carriers.append(text)
-    for item in getattr(recipe, "label_carrier_plan", []):
-        if not isinstance(item, dict):
-            continue
-        text = str(item.get("path") or "").strip()
-        if text and text not in carriers:
-            carriers.append(text)
-    return carriers
+    if recipe is None or recipe.skip_labels:
+        return []
+    paths = list(recipe.label_carriers)
+    paths.extend(
+        row.get("path", "")
+        for row in recipe.label_carrier_plan
+        if isinstance(row, dict)
+    )
+    normalized = (str(value or "").strip() for value in paths)
+    return list(dict.fromkeys(path for path in normalized if path))
 
 
 def _metadata_overrides_from_recipe(
@@ -420,6 +381,9 @@ def _merge_label_import_audit_choices(
     label_imports: list[dict[str, Any]],
 ) -> None:
     """Replay complete legacy label-import choices retained in recipe audit rows."""
+    reviewed_targets = {
+        path for path, fields in choices.items() if fields.get("target_event_codes")
+    }
     for record in label_imports:
         if not isinstance(record, dict):
             continue
@@ -493,7 +457,11 @@ def _merge_label_import_audit_choices(
                     carrier_choices["target_file"] = targets[0]
                 else:
                     carrier_choices.pop("target_file", None)
-            if "selected_event_names" in record:
+            # The audit summary is a union. A per-file selection takes precedence.
+            own_codes = config.get("target_event_codes")
+            if isinstance(own_codes, list) and own_codes:
+                carrier_choices["target_event_codes"] = list(own_codes)
+            elif carrier not in reviewed_targets and "selected_event_names" in record:
                 if selected_events:
                     carrier_choices["target_event_codes"] = selected_events
                 else:
@@ -508,19 +476,3 @@ def _merge_label_import_audit_choices(
                         else {}
                     ),
                 }
-
-
-def _serialize(value: Any) -> Any:
-    if isinstance(value, Enum):
-        return value.value
-    if is_dataclass(value):
-        return {k: _serialize(v) for k, v in asdict(cast(Any, value)).items()}
-    if hasattr(value, "to_dict") and callable(value.to_dict):
-        return _serialize(value.to_dict())
-    if hasattr(value, "__dict__") and not isinstance(value, type):
-        return {k: _serialize(v) for k, v in vars(value).items()}
-    if isinstance(value, dict):
-        return {str(k): _serialize(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_serialize(v) for v in value]
-    return value

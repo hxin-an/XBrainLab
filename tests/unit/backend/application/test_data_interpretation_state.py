@@ -28,6 +28,7 @@ from XBrainLab.backend.load_data.public_projection import (
 )
 from XBrainLab.backend.load_data.recipe import (
     ImportRecipe,
+    build_import_recipe,
     choices_from_import_recipe,
     load_import_recipe,
 )
@@ -152,18 +153,8 @@ def _recipe(
     state: DataInterpretationSessionState,
     applied: AppliedInterpretation,
 ) -> ImportRecipe:
-    return ImportRecipe(
-        recipe_id=state.next_id("recipe"),
-        interpretation_id=applied.interpretation_id,
-        source_path=applied.source_path,
-        source_kind=applied.source_kind,
-        selected_eeg_files=list(applied.loaded_files),
-        label_carriers=list(applied.label_carriers),
-        label_carrier_plan=[dict(item) for item in applied.label_carrier_plan],
-        validation_decision=applied.validation_decision,
-        confirmations=list(applied.confirmations),
-        event_roles=dict(applied.event_roles),
-        class_map=dict(applied.class_map),
+    return build_import_recipe(
+        recipe_id=state.next_id("recipe"), applied=applied, warnings=[]
     )
 
 
@@ -407,7 +398,9 @@ def test_snapshot_uses_latest_review_state_before_previous_applied_truth() -> No
     assert snapshot.class_map == {}
 
 
-def test_label_import_record_updates_applied_and_recipe_state(tmp_path: Path) -> None:
+def test_apply_does_not_overwrite_saved_recipe_with_matching_session_local_id(
+    tmp_path: Path,
+) -> None:
     state = _state()
     scan, candidate = _scanned_candidate(state)
     state.record_scan(scan)
@@ -445,7 +438,7 @@ def test_label_import_record_updates_applied_and_recipe_state(tmp_path: Path) ->
     )
     assert not state.session_identity_is_current(before)
     snapshot = state.snapshot()
-    latest_recipe = state.checkpoint_session_state().recipe
+    latest_recipe = _recipe(state, state.resolve_applied_interpretation())
 
     assert record is not None
     assert record["mode"] == "timestamp"
@@ -453,16 +446,15 @@ def test_label_import_record_updates_applied_and_recipe_state(tmp_path: Path) ->
     assert record["selected_event_names"] == ["left"]
     assert snapshot.label_import_count == 1
     assert snapshot.label_imports == [record]
-    assert snapshot.recipe_path is None
+    assert snapshot.recipe_path == str(path)
+    assert state.checkpoint_session_state().recipe == recipe
     assert load_import_recipe(str(path)).label_imports == []
     assert latest_recipe is not None
     assert latest_recipe.label_imports == [record]
-    assert latest_recipe.recipe_trace[-1] == "label_import:timestamp:1"
+    assert "label_import:timestamp:1" in latest_recipe.recipe_trace
 
 
-def test_external_label_import_supersedes_a_saved_skip_labels_decision(
-    tmp_path: Path,
-) -> None:
+def test_skipping_labels_cannot_reintroduce_a_previous_external_selection():
     state = _state()
     _, candidate = _scanned_candidate(state)
     applied = replace(
@@ -471,84 +463,21 @@ def test_external_label_import_supersedes_a_saved_skip_labels_decision(
         label_carriers=[],
         label_carrier_plan=[],
     )
-    recipe = replace(
-        _recipe(state, applied),
-        skip_labels=True,
-        label_carriers=[],
-        label_carrier_plan=[],
-    )
     state.record_applied(applied)
-    state.record_recipe(recipe, recipe_path=None)
-    source_path = tmp_path / "source"
-    label_path = str((source_path / "external-labels.tsv").resolve())
-    target_path = str((source_path / "sub-01_raw.fif").resolve())
-
-    record = state.record_label_import_for_recipe(
-        plan=LabelImportPlan(
-            target_indices=[0],
-            label_paths=[label_path],
-            label_configs={
-                label_path: {
-                    "label_field": "trial_type",
-                    "anchor": "onset",
-                    "duration_field": "duration",
-                }
-            },
-            mapping={1: "left hand", 2: "right hand"},
-            file_mapping={
-                target_path: label_path,
-            },
+    before = state.session_identity()
+    assert (
+        state.record_label_import_for_recipe(
+            plan=LabelImportPlan(label_paths=["external.tsv"]),
             mode="sequence",
-        ),
-        mode="sequence",
-        target_files=[_LoadedData(target_path)],
-        file_mapping={
-            target_path: label_path,
-        },
-        selected_event_names=None,
-        success_count=1,
+            target_files=[_LoadedData("recording.fif")],
+            file_mapping={"recording.fif": "external.tsv"},
+            selected_event_names={"769"},
+            success_count=1,
+        )
+        is None
     )
-
-    assert record is not None
-    assert record["label_configs"] == {
-        label_path: {
-            "label_field": "trial_type",
-            "anchor": "onset",
-            "duration_field": "duration",
-        }
-    }
-    updated_applied = state.resolve_applied_interpretation()
-    assert updated_applied.skip_labels is False
-    assert updated_applied.label_sources == [label_path]
-    assert updated_applied.label_carriers == [label_path]
-    assert updated_applied.class_map == {"1": "left hand", "2": "right hand"}
-    assert updated_applied.confirmations == applied.confirmations
-    [applied_carrier] = updated_applied.label_carrier_plan
-    assert applied_carrier["path"] == label_path
-    assert applied_carrier["selected_label_field"] == "trial_type"
-    assert applied_carrier["selected_anchor"] == "onset"
-    assert applied_carrier["selected_duration_field"] == "duration"
-    assert applied_carrier["selected_target_file"] == target_path
-
-    updated_recipe = state.checkpoint_session_state().recipe
-    assert updated_recipe.skip_labels is False
-    assert updated_recipe.label_sources == [label_path]
-    assert updated_recipe.label_carriers == [label_path]
-    assert updated_recipe.validation_decision == updated_applied.validation_decision
-    assert updated_recipe.confirmations == updated_applied.confirmations
-    assert updated_recipe.label_imports == [record]
-    choices = choices_from_import_recipe(updated_recipe)
-    assert choices["label_sources"] == [label_path]
-    assert choices["required_label_carriers"] == [label_path]
-    carrier_choices = choices["label_carrier_choices"][label_path]
-    assert carrier_choices["label_field"] == "trial_type"
-    assert carrier_choices["anchor"] == "onset"
-    assert carrier_choices["duration_field"] == "duration"
-    assert carrier_choices["target_file"] == target_path
-    assert {
-        raw_value: decision["class_name"]
-        for raw_value, decision in carrier_choices["value_decisions"].items()
-    } == {"1": "left hand", "2": "right hand"}
+    assert state.session_identity_is_current(before)
+    assert not state.resolve_applied_interpretation().label_imports
 
 
 def test_post_load_state_keeps_unproven_placement_blocked_across_projections() -> None:
@@ -562,29 +491,16 @@ def test_post_load_state_keeps_unproven_placement_blocked_across_projections() -
         class_map={},
         internal_event_preview={},
         confirmation_items=[],
-        choices={"skip_labels": True},
+        choices={},
     )
     preview = InterpretationPreview(
         preview_id=state.next_id("preview"),
         candidate_id=candidate.candidate_id,
-        summary="Labels skipped.",
+        summary="Awaiting review.",
         file_count=1,
         label_carrier_count=0,
     )
-    applied = replace(
-        _applied(state, candidate),
-        skip_labels=True,
-        label_carriers=[],
-        label_carrier_plan=[],
-        confirmations=[],
-    )
-    recipe = replace(
-        _recipe(state, applied),
-        skip_labels=True,
-        label_carriers=[],
-        label_carrier_plan=[],
-        confirmations=[],
-    )
+    applied = replace(_applied(state, candidate), confirmations=[])
     state.record_scan(scan)
     state.record_preview(candidate, preview)
     state.record_validation(
@@ -592,7 +508,6 @@ def test_post_load_state_keeps_unproven_placement_blocked_across_projections() -
         ValidationDecision(candidate_id=candidate.candidate_id, decision="safe"),
     )
     state.record_applied(applied)
-    state.record_recipe(recipe, recipe_path=None)
     target_path = candidate.selected_eeg_files[0]
     label_path = "/tmp/xbrainlab/source/external-labels.tsv"
 
@@ -617,7 +532,7 @@ def test_post_load_state_keeps_unproven_placement_blocked_across_projections() -
     updated_preview = state.current_review()["preview"]
     updated_decision = state.resolve_validation_decision(candidate.candidate_id)
     updated_applied = state.resolve_applied_interpretation()
-    updated_recipe = state.checkpoint_session_state().recipe
+    updated_recipe = _recipe(state, state.resolve_applied_interpretation())
     [carrier] = updated_candidate.label_carrier_plan
     assert carrier["placement_review"]["status"] == "blocked"
     assert updated_preview["label_carrier_preview"] == project_label_carrier_plan(
@@ -669,7 +584,6 @@ def test_post_load_recipe_anchor_comes_from_the_recording_that_received_labels(
     state.record_preview(candidate, _preview(candidate, state.next_id("preview")))
     applied = _applied(state, candidate)
     state.record_applied(applied)
-    state.record_recipe(_recipe(state, applied), recipe_path=None)
     recording = Raw(
         second,
         mne.io.RawArray(
@@ -694,11 +608,16 @@ def test_post_load_recipe_anchor_comes_from_the_recording_that_received_labels(
         selected_event_names=None,
         success_count=1,
     )
-    recipe = state.checkpoint_session_state().recipe
+    recipe = _recipe(state, state.resolve_applied_interpretation())
     assert recipe is not None
     output = tmp_path / "reviewed.json"
     recipe.write_json(str(output))
-    [carrier] = load_import_recipe(str(output)).label_carrier_plan
+    reloaded = load_import_recipe(str(output))
+    [carrier] = reloaded.label_carrier_plan
+    if own_code:
+        assert choices_from_import_recipe(reloaded)["label_carrier_choices"][label][
+            "target_event_codes"
+        ] == [own_code]
     assert carrier["selected_target_files"] == [second]
     assert carrier["selected_target_event_codes"] == ([own_code] if own_code else [])
     # Without matching evidence the previously reviewed anchor survives.
@@ -828,7 +747,6 @@ def test_external_label_recipe_round_trip_preserves_multi_target_pairing_and_eve
     )
     applied = _applied(state, candidate)
     state.record_applied(applied)
-    state.record_recipe(_recipe(state, applied), recipe_path=None)
     file_mapping = dict.fromkeys(target_paths, shared_labels)
 
     record = state.record_label_import_for_recipe(
@@ -856,7 +774,7 @@ def test_external_label_recipe_round_trip_preserves_multi_target_pairing_and_eve
     assert record is not None
     assert record["file_mapping"] == file_mapping
     assert record["selected_event_names"] == ["769", "770"]
-    recipe = state.checkpoint_session_state().recipe
+    recipe = _recipe(state, state.resolve_applied_interpretation())
     recipe_path = tmp_path / "multi-target-recipe.json"
     recipe.write_json(str(recipe_path))
     reloaded = load_import_recipe(str(recipe_path))

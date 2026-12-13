@@ -11,7 +11,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
-from XBrainLab.backend.event_semantics import sorted_event_codes
 from XBrainLab.backend.load_data.applied import (
     AppliedInterpretation,
     InterpretationDecision,
@@ -19,14 +18,9 @@ from XBrainLab.backend.load_data.applied import (
 from XBrainLab.backend.load_data.candidate import InterpretationCandidate
 from XBrainLab.backend.load_data.content_identity import build_review_content_identity
 from XBrainLab.backend.load_data.event_values import (
-    build_event_catalog,
-    class_targets_from_event_catalog,
-    derive_class_views,
     external_label_decisions,
-    unresolved_values_for_plan,
 )
 from XBrainLab.backend.load_data.formats import label_carrier_format
-from XBrainLab.backend.load_data.internal_events import resolve_run_event_mappings
 from XBrainLab.backend.load_data.path_identity import (
     deduplicate_resolved_paths,
     resolved_path_identity,
@@ -49,21 +43,12 @@ from XBrainLab.backend.load_data.review import (
     validate_interpretation_candidate,
 )
 from XBrainLab.backend.load_data.scan import ScanResult
-from XBrainLab.backend.supervised_readiness import (
-    has_minimum_usable_classes,
-    insufficient_usable_classes_message,
-    usable_class_labels,
-)
 
 from .commands import (
     LabelImportPlan,
     TableEdit,
 )
-from .epoch_handoff_blockers import (
-    EpochHandoffBlocker,
-    EpochHandoffBlockerCode,
-    serialize_epoch_handoff_blockers,
-)
+from .epoch_handoff import build_epoch_handoff, copy_run_event_mappings
 from .errors import PreconditionError
 from .state import InterpretationStateSnapshot
 
@@ -385,31 +370,25 @@ class DataInterpretationSessionState:
         )
         candidate_review = None if applied_review is not None else candidate
         preview_review = None if applied_review is not None else preview
-        source_path, source_kind = self._source_identity(scan, candidate)
-        warnings = self._warnings(scan, preview)
-        action_items = self._action_items(preview, decision)
-        label_carrier_plan = self._label_carrier_plan(
-            candidate_review,
-            preview_review,
-            applied_review,
+        # A scan alone has no class decisions. Use whole sources here so that
+        # an explicitly empty mapping never falls back to a previous import.
+        source = candidate or scan
+        labels = applied_review or source or applied
+        decisions = candidate_review or applied_review
+        review = decisions or preview_review
+        formats = candidate_review or preview_review or scan or applied_review
+        bids_source = review or scan or applied
+        label_carrier_plan = (
+            decisions.label_carrier_plan
+            if decisions
+            else preview_review.label_carrier_preview
+            if preview_review
+            else []
         )
-        format_capabilities = self._format_capabilities(
-            candidate_review,
-            preview_review,
-            scan,
-            applied_review,
-        )
-        event_roles = self._event_roles(
-            candidate_review,
-            preview_review,
-            applied_review,
-        )
-        class_map = self._class_map(candidate_review, preview_review, applied_review)
-        run_event_mappings = self._run_event_mappings(candidate_review, applied_review)
         # Epoching operates on the data already loaded into the active pipeline.
         # A newly opened scan/recipe review is pending state and must not replace
         # the applied interpretation until the user explicitly applies it.
-        epoch_handoff = self._epoch_handoff(candidate_review, applied)
+        epoch_handoff = build_epoch_handoff(candidate_review, applied)
         return InterpretationStateSnapshot(
             has_scan_result=scan is not None,
             has_candidate=candidate is not None,
@@ -425,19 +404,9 @@ class DataInterpretationSessionState:
             latest_recipe_id=self._session.recipe.recipe_id
             if self._session.recipe is not None
             else None,
-            source_path=source_path,
-            source_kind=source_kind,
-            label_sources=list(
-                applied_review.label_sources
-                if applied_review is not None
-                else candidate.label_sources
-                if candidate is not None
-                else scan.label_sources
-                if scan is not None
-                else applied.label_sources
-                if applied is not None
-                else []
-            ),
+            source_path=source.source_path if source else None,
+            source_kind=source.source_kind if source else None,
+            label_sources=list(labels.label_sources) if labels else [],
             validation_decision=decision.decision if decision else None,
             pending_confirmation=(
                 decision is not None
@@ -445,39 +414,19 @@ class DataInterpretationSessionState:
                 and applied_review is None
             ),
             blocked_reasons=list(decision.blocked_reasons if decision else []),
-            warnings=warnings,
-            action_items=action_items,
+            warnings=self._warnings(scan, preview),
+            action_items=self._action_items(preview, decision),
             summary=preview.summary if preview else None,
             metadata_preview=list(preview.metadata_preview if preview else []),
-            label_carriers=list(
-                applied_review.label_carriers
-                if applied_review is not None
-                else candidate.label_carriers
-                if candidate is not None
-                else scan.label_carriers
-                if scan is not None
-                else applied.label_carriers
-                if applied is not None
-                else []
-            ),
-            bids=project_bids_review(
-                applied_review.bids
-                if applied_review is not None
-                else candidate.bids
-                if candidate is not None
-                else preview.bids
-                if preview is not None
-                else scan.bids
-                if scan is not None
-                else applied.bids
-                if applied is not None
-                else {}
-            ),
+            label_carriers=list(labels.label_carriers) if labels else [],
+            bids=project_bids_review(bids_source.bids if bids_source else {}),
             label_carrier_plan=project_label_carrier_plan(label_carrier_plan),
-            format_capabilities=[dict(item) for item in format_capabilities],
-            event_roles=dict(event_roles),
-            class_map=dict(class_map),
-            run_event_mappings=run_event_mappings,
+            format_capabilities=[dict(item) for item in formats.format_capabilities]
+            if formats
+            else [],
+            event_roles=dict(review.event_roles) if review else {},
+            class_map=dict(review.class_map) if review else {},
+            run_event_mappings=copy_run_event_mappings(decisions),
             epoch_handoff=epoch_handoff,
             label_import_count=len(applied.label_imports) if applied else 0,
             label_imports=[dict(item) for item in applied.label_imports]
@@ -547,7 +496,7 @@ class DataInterpretationSessionState:
         if success_count <= 0 or success_count != len(target_files):
             return None
         applied = self._session.applied
-        if applied is None:
+        if applied is None or applied.skip_labels:
             return None
 
         try:
@@ -620,23 +569,8 @@ class DataInterpretationSessionState:
                 candidate.internal_event_preview,
                 candidate.selected_eeg_files,
             )
-        replace_skipped_label_truth = bool(applied.skip_labels)
-        superseded_carriers = (
-            self._label_path_values(
-                path
-                for path in scan.label_carriers
-                if self._label_path_key(path) not in label_carrier_identities
-            )
-            if replace_skipped_label_truth and scan is not None
-            else []
-        )
-        updated_carrier_plan = (
-            imported_carrier_plan
-            if replace_skipped_label_truth
-            else self._merge_label_carrier_plans(
-                applied.label_carrier_plan,
-                imported_carrier_plan,
-            )
+        updated_carrier_plan = self._merge_label_carrier_plans(
+            applied.label_carrier_plan, imported_carrier_plan
         )
         if candidate is not None:
             updated_carrier_plan = annotate_label_carrier_placements(
@@ -648,25 +582,17 @@ class DataInterpretationSessionState:
         updated_class_map = class_map or dict(applied.class_map)
         updated_draft = replace(
             applied,
-            skip_labels=False,
-            label_sources=(
-                label_carriers
-                if replace_skipped_label_truth
-                else self._label_path_values([*applied.label_sources, *label_carriers])
+            label_sources=self._label_path_values(
+                [*applied.label_sources, *label_carriers]
             ),
-            label_carriers=(
-                label_carriers
-                if replace_skipped_label_truth
-                else self._label_path_values([*applied.label_carriers, *label_carriers])
+            label_carriers=self._label_path_values(
+                [*applied.label_carriers, *label_carriers]
             ),
             label_carrier_plan=updated_carrier_plan,
             label_carrier="external_files",
             excluded_label_carriers=self._label_path_values(
                 path
-                for path in [
-                    *applied.excluded_label_carriers,
-                    *superseded_carriers,
-                ]
+                for path in applied.excluded_label_carriers
                 if self._label_path_key(path) not in label_carrier_identities
             ),
             event_roles=updated_event_roles,
@@ -722,34 +648,14 @@ class DataInterpretationSessionState:
             if updated_candidate is not None
             else None
         )
-        recipe = self._session.recipe
-        updated_recipe = (
-            replace(
-                recipe,
-                skip_labels=False,
-                label_sources=list(updated.label_sources),
-                label_carriers=list(updated.label_carriers),
-                label_carrier_plan=[dict(item) for item in updated.label_carrier_plan],
-                label_carrier=updated.label_carrier,
-                excluded_label_carriers=list(updated.excluded_label_carriers),
-                event_roles=dict(updated.event_roles),
-                class_map=dict(updated.class_map),
-                validation_decision=updated.validation_decision,
-                confirmations=list(updated.confirmations),
-                label_imports=[*recipe.label_imports, record],
-                content_identity=content_identity or dict(recipe.content_identity),
-                recipe_trace=[*recipe.recipe_trace, label_import_trace],
-            )
-            if recipe is not None
-            and recipe.interpretation_id == updated.interpretation_id
-            else None
-        )
+        # A loaded recipe is an immutable input. Interpretation IDs are local
+        # to one session and can repeat when another session replays the file.
         updated_preview = (
             build_interpretation_preview(
                 preview_id=preview.preview_id,
                 candidate=updated_candidate,
                 scan=scan,
-                recipe=updated_recipe or recipe,
+                recipe=self._session.recipe,
                 resource_preflight=preview.resource_preflight,
             )
             if preview is not None and updated_candidate is not None
@@ -767,10 +673,6 @@ class DataInterpretationSessionState:
             applied=updated,
             session_revision=session.session_revision + 1,
         )
-        if updated_recipe is not None:
-            updated_session = replace(
-                updated_session, recipe=updated_recipe, latest_recipe_path=None
-            )
         if updated_candidate is not None:
             updated_session.candidates[updated_candidate.candidate_id] = (
                 updated_candidate
@@ -807,17 +709,6 @@ class DataInterpretationSessionState:
         if not self._session.latest_preview_id:
             return None
         return self._session.previews.get(self._session.latest_preview_id)
-
-    @staticmethod
-    def _source_identity(
-        scan: ScanResult | None,
-        candidate: InterpretationCandidate | None,
-    ) -> tuple[str | None, str | None]:
-        if candidate is not None:
-            return candidate.source_path, candidate.source_kind
-        if scan is not None:
-            return scan.source_path, scan.source_kind
-        return None, None
 
     @staticmethod
     def _applied_for_current_review(
@@ -860,470 +751,6 @@ class DataInterpretationSessionState:
         return []
 
     @staticmethod
-    def _label_carrier_plan(
-        candidate: InterpretationCandidate | None,
-        preview: InterpretationPreview | None,
-        applied: AppliedInterpretation | None,
-    ) -> list[dict[str, Any]]:
-        if candidate is not None:
-            return list(candidate.label_carrier_plan)
-        if preview is not None:
-            return list(preview.label_carrier_preview)
-        if applied is not None:
-            return list(applied.label_carrier_plan)
-        return []
-
-    @staticmethod
-    def _format_capabilities(
-        candidate: InterpretationCandidate | None,
-        preview: InterpretationPreview | None,
-        scan: ScanResult | None,
-        applied: AppliedInterpretation | None,
-    ) -> list[dict[str, Any]]:
-        if candidate is not None:
-            return list(candidate.format_capabilities)
-        if preview is not None:
-            return list(preview.format_capabilities)
-        if scan is not None:
-            return list(scan.format_capabilities)
-        if applied is not None:
-            return list(applied.format_capabilities)
-        return []
-
-    @staticmethod
-    def _event_roles(
-        candidate: InterpretationCandidate | None,
-        preview: InterpretationPreview | None,
-        applied: AppliedInterpretation | None,
-    ) -> dict[str, str]:
-        if candidate is not None:
-            return dict(candidate.event_roles)
-        if preview is not None:
-            return dict(preview.event_roles)
-        if applied is not None:
-            return dict(applied.event_roles)
-        return {}
-
-    @staticmethod
-    def _class_map(
-        candidate: InterpretationCandidate | None,
-        preview: InterpretationPreview | None,
-        applied: AppliedInterpretation | None,
-    ) -> dict[str, str]:
-        if candidate is not None:
-            return dict(candidate.class_map)
-        if preview is not None:
-            return dict(preview.class_map)
-        if applied is not None:
-            return dict(applied.class_map)
-        return {}
-
-    @staticmethod
-    def _run_event_mappings(
-        candidate: InterpretationCandidate | None,
-        applied: AppliedInterpretation | None,
-    ) -> dict[str, dict[str, str]]:
-        source = candidate if candidate is not None else applied
-        if source is None:
-            return {}
-        return {
-            str(key): dict(value)
-            for key, value in getattr(source, "run_event_mappings", {}).items()
-        }
-
-    @staticmethod
-    def _epoch_handoff(
-        candidate: InterpretationCandidate | None,
-        applied: AppliedInterpretation | None,
-    ) -> dict[str, Any]:
-        source = applied if applied is not None else candidate
-        if source is None:
-            return {}
-        label_imports = [
-            dict(item) for item in getattr(applied, "label_imports", []) or []
-        ]
-        carrier_plan = [
-            dict(item) for item in getattr(source, "label_carrier_plan", []) or []
-        ]
-        has_value_contract = any(
-            isinstance(item.get("value_decisions"), dict) for item in carrier_plan
-        )
-        event_catalog = build_event_catalog(carrier_plan) if has_value_contract else []
-        class_targets = (
-            class_targets_from_event_catalog(event_catalog)
-            if has_value_contract
-            else []
-        )
-        placement_modes = sorted(
-            {
-                str(item.get("placement_method") or "").strip()
-                for item in carrier_plan
-                if str(item.get("placement_method") or "").strip()
-            }
-        )
-        internal_event_selection = dict(
-            getattr(source, "internal_event_selection", {}) or {}
-        )
-        internal_event_codes = sorted_event_codes(
-            {
-                str(name)
-                for name in internal_event_selection.get("label_event_codes", [])
-                if str(name).strip()
-            }
-        )
-        selected_event_names = sorted_event_codes(
-            {
-                str(name)
-                for item in label_imports
-                for name in item.get("selected_event_names", [])
-                if str(name).strip()
-            }
-            | set(internal_event_codes)
-        )
-        global_class_map = {
-            str(key): str(value)
-            for key, value in getattr(source, "class_map", {}).items()
-        }
-        if has_value_contract:
-            global_class_map, run_class_maps = derive_class_views(carrier_plan)
-        else:
-            run_class_maps = DataInterpretationSessionState._run_class_maps(
-                carrier_plan
-            )
-        run_class_signatures = {
-            tuple(sorted(mapping.items())) for mapping in run_class_maps.values()
-        }
-        run_dependent_carrier_mapping = len(run_class_signatures) > 1
-        run_event_mappings = {
-            str(key): dict(value)
-            for key, value in getattr(source, "run_event_mappings", {}).items()
-        }
-        resolved_internal_maps = (
-            resolve_run_event_mappings(
-                source.loaded_files
-                if isinstance(source, AppliedInterpretation)
-                else source.selected_eeg_files,
-                run_event_mappings,
-                metadata=source.metadata,
-            )
-            if not carrier_plan and run_event_mappings
-            else {}
-        )
-        internal_class_maps = [
-            {**global_class_map, **mapping}
-            for mapping in resolved_internal_maps.values()
-        ]
-        internal_signatures = {
-            tuple(sorted(mapping.items())) for mapping in internal_class_maps
-        }
-        run_dependent_internal_mapping = len(internal_signatures) > 1
-        if internal_class_maps and not run_dependent_internal_mapping:
-            global_class_map = internal_class_maps[0]
-        run_dependent_mapping = (
-            run_dependent_carrier_mapping or run_dependent_internal_mapping
-        )
-        class_map = {} if run_dependent_mapping else global_class_map
-        event_label_aliases = (
-            {}
-            if run_dependent_internal_mapping
-            else {
-                event_code: str(class_map.get(event_code) or event_code).strip()
-                for event_code in internal_event_codes
-                if str(class_map.get(event_code) or event_code).strip()
-            }
-        )
-        has_label_imports = bool(label_imports)
-        has_internal_selection = (
-            DataInterpretationSessionState._has_internal_label_selection(
-                internal_event_selection,
-            )
-        )
-        label_source = DataInterpretationSessionState._epoch_label_source(source)
-        default_epoch_events = selected_event_names
-        if has_value_contract:
-            default_epoch_events = sorted_event_codes(
-                {
-                    str(target.get("event") or "")
-                    for target in class_targets
-                    if str(target.get("event") or "").strip()
-                }
-            )
-        elif applied is not None and run_class_maps and has_label_imports:
-            default_epoch_events = sorted_event_codes(
-                {
-                    str(name)
-                    for mapping in run_class_maps.values()
-                    for name in mapping.values()
-                    if str(name).strip()
-                }
-            )
-        elif applied is not None and class_map and has_label_imports:
-            default_epoch_events = DataInterpretationSessionState._class_names_from_map(
-                class_map
-            )
-        elif applied is not None and has_internal_selection:
-            default_epoch_events = internal_event_codes
-        if has_value_contract:
-            usable_classes = usable_class_labels(
-                (
-                    target.get("class_name") or target.get("event"),
-                    target.get("count"),
-                )
-                for target in class_targets
-            )
-        elif has_internal_selection:
-            internal_aliases = {
-                str(code): str(global_class_map.get(str(code)) or code).strip()
-                for code in internal_event_codes
-            }
-            internal_event_counts = internal_event_selection.get("label_event_counts")
-            usable_internal_codes = set(internal_event_codes)
-            if isinstance(internal_event_counts, dict):
-                usable_internal_codes = set(
-                    usable_class_labels(
-                        (code, internal_event_counts.get(code))
-                        for code in internal_event_codes
-                    )
-                )
-            usable_classes = tuple(
-                sorted(
-                    {
-                        str(label).strip()
-                        for mapping in (internal_class_maps or [internal_aliases])
-                        for code, label in mapping.items()
-                        if code in usable_internal_codes and str(label).strip()
-                    },
-                    key=str.casefold,
-                )
-            )
-        else:
-            usable_classes = tuple(default_epoch_events)
-        supervised_blocker_records = (
-            DataInterpretationSessionState._epoch_supervised_blockers(
-                applied=applied,
-                carrier_plan=carrier_plan,
-                label_imports=label_imports,
-                internal_event_selection=internal_event_selection,
-                has_value_contract=has_value_contract,
-                event_catalog=event_catalog,
-                class_targets=class_targets,
-                usable_classes=usable_classes,
-            )
-        )
-        supervised_blockers, supervised_blocker_codes = (
-            serialize_epoch_handoff_blockers(supervised_blocker_records)
-        )
-        supervised_ready = bool(default_epoch_events) and not supervised_blockers
-        epoch_targets = DataInterpretationSessionState._epoch_targets_from_events(
-            default_epoch_events,
-            label_source=label_source,
-            event_label_aliases=event_label_aliases,
-        )
-        handoff: dict[str, Any] = {
-            "ready": bool(applied is not None and not supervised_blockers),
-            "supervised_ready": supervised_ready,
-            "supervised_blockers": supervised_blockers,
-            "supervised_blocker_codes": supervised_blocker_codes,
-            "label_source": label_source,
-            "source": "applied_interpretation" if applied is not None else "candidate",
-            "placement_modes": placement_modes,
-            "class_map": class_map,
-            "usable_class_labels": list(usable_classes),
-            "usable_class_count": len(usable_classes),
-            "default_epoch_events": default_epoch_events,
-            "epoch_targets": epoch_targets,
-            "selected_event_names": selected_event_names,
-            "run_event_mappings": run_event_mappings,
-            "run_dependent_mapping": run_dependent_mapping,
-        }
-        if has_value_contract:
-            handoff["event_catalog"] = event_catalog
-            handoff["class_targets"] = class_targets
-        if run_class_maps:
-            handoff["run_class_maps"] = run_class_maps
-        if event_label_aliases:
-            handoff["event_label_aliases"] = event_label_aliases
-        bids = getattr(source, "bids", {}) or {}
-        if isinstance(bids, dict) and bids:
-            handoff["bids"] = project_bids_review(bids)
-        if internal_event_selection:
-            handoff["internal_event_selection"] = internal_event_selection
-        if label_imports:
-            handoff["label_imports"] = label_imports
-        if carrier_plan:
-            handoff["label_carrier_plan"] = [
-                {
-                    key: item.get(key)
-                    for key in (
-                        "path",
-                        "selected_target_file",
-                        "selected_label_field",
-                        "selected_anchor",
-                        "selected_duration_field",
-                        "placement_method",
-                        "time_model",
-                        "value_decisions",
-                        "run_class_map",
-                    )
-                    if item.get(key) not in (None, "")
-                }
-                for item in carrier_plan
-            ]
-        return handoff
-
-    @staticmethod
-    def _epoch_label_source(source: Any) -> str:
-        if str(getattr(source, "source_kind", "") or "") == "bids":
-            for item in getattr(source, "label_carrier_plan", []) or []:
-                if str(item.get("format") or "") == "BIDS events":
-                    return "bids_events"
-        if (
-            getattr(source, "internal_event_selection", {})
-            or str(getattr(source, "label_carrier", "") or "") == "embedded_events"
-        ):
-            return "internal_events"
-        if getattr(source, "label_carrier_plan", []) or getattr(
-            source,
-            "label_imports",
-            [],
-        ):
-            return "loaded_label_files"
-        return "none"
-
-    @staticmethod
-    def _epoch_supervised_blockers(
-        *,
-        applied: AppliedInterpretation | None,
-        carrier_plan: list[dict[str, Any]],
-        label_imports: list[dict[str, Any]],
-        internal_event_selection: dict[str, Any],
-        has_value_contract: bool = False,
-        event_catalog: list[dict[str, Any]] | None = None,
-        class_targets: list[dict[str, Any]] | None = None,
-        usable_classes: tuple[str, ...] = (),
-    ) -> list[EpochHandoffBlocker]:
-        if applied is None:
-            return [
-                EpochHandoffBlocker(
-                    EpochHandoffBlockerCode.IMPORT_NOT_APPLIED,
-                    "Apply the reviewed import before creating supervised EEG epochs.",
-                )
-            ]
-        if has_value_contract:
-            unresolved = sorted(
-                {
-                    raw_value
-                    for plan in carrier_plan
-                    for raw_value in unresolved_values_for_plan(plan)
-                }
-            )
-            if unresolved:
-                return [
-                    EpochHandoffBlocker(
-                        EpochHandoffBlockerCode.UNRESOLVED_EXTERNAL_VALUES,
-                        "External event values remain unresolved: "
-                        + ", ".join(unresolved)
-                        + ".",
-                    )
-                ]
-            if not class_targets:
-                return [
-                    EpochHandoffBlocker(
-                        EpochHandoffBlockerCode.MISSING_REVIEWED_TARGET,
-                        "No reviewed class target is available for supervised "
-                        "EEG epoch defaults.",
-                    )
-                ]
-            if carrier_plan and not label_imports:
-                return [
-                    EpochHandoffBlocker(
-                        EpochHandoffBlockerCode.LABELS_NOT_APPLIED,
-                        "Reviewed labels were not applied to the loaded EEG data.",
-                    )
-                ]
-        else:
-            has_internal_selection = (
-                DataInterpretationSessionState._has_internal_label_selection(
-                    internal_event_selection,
-                )
-            )
-            if not label_imports and not has_internal_selection:
-                if carrier_plan:
-                    return [
-                        EpochHandoffBlocker(
-                            EpochHandoffBlockerCode.LABELS_NOT_APPLIED,
-                            "Reviewed labels were not applied to the loaded EEG data.",
-                        )
-                    ]
-                return [
-                    EpochHandoffBlocker(
-                        EpochHandoffBlockerCode.MISSING_CLASS_LABELS,
-                        "No class labels are available for supervised EEG "
-                        "epoch defaults.",
-                    )
-                ]
-        if not has_minimum_usable_classes(usable_classes):
-            return [
-                EpochHandoffBlocker(
-                    EpochHandoffBlockerCode.INSUFFICIENT_USABLE_CLASSES,
-                    insufficient_usable_classes_message(usable_classes),
-                )
-            ]
-        return []
-
-    @staticmethod
-    def _has_internal_label_selection(
-        internal_event_selection: dict[str, Any],
-    ) -> bool:
-        return bool(internal_event_selection.get("label_event_codes"))
-
-    @staticmethod
-    def _class_names_from_map(class_map: dict[str, str]) -> list[str]:
-        result: list[str] = []
-        for key in sorted_event_codes(set(class_map)):
-            value = str(class_map.get(key) or "").strip()
-            if value and value not in result:
-                result.append(value)
-        return result
-
-    @staticmethod
-    def _run_class_maps(
-        carrier_plan: list[dict[str, Any]],
-    ) -> dict[str, dict[str, str]]:
-        result: dict[str, dict[str, str]] = {}
-        for item in carrier_plan:
-            mapping = item.get("run_class_map")
-            if not isinstance(mapping, dict) or not mapping:
-                continue
-            target = str(
-                item.get("selected_target_file") or item.get("path") or ""
-            ).strip()
-            if not target:
-                continue
-            result[target] = {
-                str(code): str(label)
-                for code, label in mapping.items()
-                if str(code).strip() and str(label).strip()
-            }
-        return result
-
-    @staticmethod
-    def _epoch_targets_from_events(
-        events: list[str],
-        *,
-        label_source: str,
-        event_label_aliases: dict[str, str],
-    ) -> list[dict[str, str]]:
-        targets: list[dict[str, str]] = []
-        for event_name in events:
-            target = {"event": event_name, "source": label_source}
-            alias = str(event_label_aliases.get(event_name) or "").strip()
-            if alias and alias != event_name:
-                target["label"] = alias
-            targets.append(target)
-        return targets
-
-    @staticmethod
     def _label_mapping_for_recipe(mapping: Any) -> dict[str, str]:
         if not isinstance(mapping, dict):
             return {}
@@ -1339,6 +766,7 @@ class DataInterpretationSessionState:
             "anchor",
             "duration_field",
             "sequence_only",
+            "target_event_codes",
         }
         result: dict[str, dict[str, Any]] = {}
         raw_configs = plan.label_configs if isinstance(plan.label_configs, dict) else {}
@@ -1389,7 +817,7 @@ class DataInterpretationSessionState:
             target_files
         )
         normalized_mode = str(mode or "").strip().lower()
-        target_event_codes = sorted(
+        shared_event_codes = sorted(
             str(value).strip()
             for value in (selected_event_names or set())
             if str(value).strip()
@@ -1402,6 +830,7 @@ class DataInterpretationSessionState:
             targets.sort()
         for carrier in label_carriers:
             config = label_configs.get(carrier, {})
+            target_event_codes = config.get("target_event_codes", shared_event_codes)
             targets = targets_by_carrier.get(
                 DataInterpretationSessionState._label_path_key(carrier),
                 [],

@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
-import mne
-import numpy as np
 import pytest
 
+from tests.interpretation_choices import event_value_choice, mixed_bids_recording
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -21,6 +19,8 @@ from XBrainLab.backend.application import (
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
+
+CHANNELS = "name\tstatus\nC3\tgood\nC4\tbad\n"
 
 
 @pytest.fixture
@@ -36,7 +36,7 @@ def service_factory(request):
 def test_save_reload_apply_epoch_preserves_event_value_truth(
     tmp_path: Path, service_factory
 ) -> None:
-    bids_root, eeg, events = _bids_fixture(tmp_path)
+    bids_root, eeg, events = mixed_bids_recording(tmp_path, channels=CHANNELS)
     recipe_path = tmp_path / "mixed-events-recipe.json"
     choices = {
         "selected_eeg_files": [str(eeg)],
@@ -49,11 +49,13 @@ def test_save_reload_apply_epoch_preserves_event_value_truth(
                 "placement_method": "interval",
                 "granularity": "event",
                 "value_decisions": {
-                    "left": _value_choice("stimulus", True, "Left hand"),
-                    "right": _value_choice("stimulus", True, "Right hand"),
-                    "button_press": _value_choice("response", False),
-                    "bad_segment": _value_choice("artifact", False, keep_event=False),
-                    "boundary": _value_choice("boundary", False),
+                    "left": event_value_choice("stimulus", True, "Left hand"),
+                    "right": event_value_choice("stimulus", True, "Right hand"),
+                    "button_press": event_value_choice("response", False),
+                    "bad_segment": event_value_choice(
+                        "artifact", False, keep_event=False
+                    ),
+                    "boundary": event_value_choice("boundary", False),
                 },
             }
         },
@@ -155,7 +157,7 @@ def test_confirmed_apply_cannot_override_unresolved_bids_values(
     tmp_path: Path,
     service_factory,
 ) -> None:
-    bids_root, eeg, events = _bids_fixture(tmp_path)
+    bids_root, eeg, events = mixed_bids_recording(tmp_path, channels=CHANNELS)
     service = service_factory()
     assert service.execute(
         ScanSourceCommand(source_path=str(bids_root), source_hint="bids")
@@ -198,7 +200,7 @@ def test_confirmed_apply_cannot_override_unresolved_bids_values(
 def test_channels_name_mismatch_fails_apply_and_rolls_back(
     tmp_path: Path, service_factory
 ) -> None:
-    bids_root, eeg, events = _bids_fixture(tmp_path)
+    bids_root, eeg, events = mixed_bids_recording(tmp_path, channels=CHANNELS)
     events.with_name("sub-01_task-mi_channels.tsv").write_text(
         "name\tstatus\nC3\tgood\nPO10\tbad\n",
         encoding="utf-8",
@@ -219,13 +221,13 @@ def test_channels_name_mismatch_fails_apply_and_rolls_back(
                         "time_model": "seconds",
                         "placement_method": "interval",
                         "value_decisions": {
-                            "left": _value_choice("stimulus", True, "Left hand"),
-                            "right": _value_choice("stimulus", True, "Right hand"),
-                            "button_press": _value_choice("response", False),
-                            "bad_segment": _value_choice(
+                            "left": event_value_choice("stimulus", True, "Left hand"),
+                            "right": event_value_choice("stimulus", True, "Right hand"),
+                            "button_press": event_value_choice("response", False),
+                            "bad_segment": event_value_choice(
                                 "artifact", False, keep_event=False
                             ),
-                            "boundary": _value_choice("boundary", False),
+                            "boundary": event_value_choice("boundary", False),
                         },
                     }
                 },
@@ -239,68 +241,3 @@ def test_channels_name_mismatch_fails_apply_and_rolls_back(
     assert apply.ok is False
     assert "do not match" in str(apply.error_message)
     assert apply.state.raw.loaded is False
-
-
-def _bids_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
-    root = tmp_path / "bids"
-    eeg_dir = root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True)
-    (root / "dataset_description.json").write_text(
-        json.dumps({"Name": "mixed", "BIDSVersion": "1.9.0"}),
-        encoding="utf-8",
-    )
-    eeg = eeg_dir / "sub-01_task-mi_eeg.fif"
-    raw = mne.io.RawArray(
-        np.zeros((2, 1000)),
-        mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-        verbose=False,
-    )
-    raw.save(eeg, overwrite=True, verbose=False)
-    events = eeg_dir / "sub-01_task-mi_events.tsv"
-    events.write_text(
-        "onset\tduration\ttrial_type\tvalue\n"
-        "0.5\t0\tleft\t1\n"
-        "1.5\t0\tright\t2\n"
-        "2.5\t0\tbutton_press\t3\n"
-        "3.5\t0.2\tbad_segment\t4\n"
-        "4.5\t0\tboundary\t5\n",
-        encoding="utf-8",
-    )
-    (eeg_dir / "sub-01_task-mi_events.json").write_text(
-        json.dumps(
-            {
-                "trial_type": {
-                    "Levels": {
-                        "left": "Left hand",
-                        "right": "Right hand",
-                        "button_press": "Button press",
-                        "bad_segment": "Bad segment",
-                        "boundary": "Boundary",
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    (eeg_dir / "sub-01_task-mi_channels.tsv").write_text(
-        "name\tstatus\nC3\tgood\nC4\tbad\n",
-        encoding="utf-8",
-    )
-    return root, eeg.resolve(), events.resolve()
-
-
-def _value_choice(
-    role: str,
-    use_as_class: bool,
-    class_name: str = "",
-    *,
-    keep_event: bool = True,
-) -> dict[str, object]:
-    value: dict[str, object] = {
-        "role": role,
-        "keep_event": keep_event,
-        "use_as_class": use_as_class,
-    }
-    if class_name:
-        value["class_name"] = class_name
-    return value

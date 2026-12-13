@@ -8,6 +8,7 @@ from pathlib import Path
 import mne
 import numpy as np
 
+from tests.interpretation_choices import event_value_choice, mixed_bids_recording
 from XBrainLab.backend.load_data.candidate import (
     build_interpretation_candidate,
 )
@@ -18,6 +19,12 @@ from XBrainLab.backend.load_data.review import (
     validate_interpretation_candidate,
 )
 from XBrainLab.backend.load_data.scan import scan_source_path
+
+CHANNELS = (
+    "name\ttype\tunits\tstatus\tstatus_description\n"
+    "C3\tEEG\tuV\tgood\tn/a\n"
+    "C4\tEEG\tuV\tbad\tflat\n"
+)
 
 
 def test_label_carrier_plan_auto_resolves_generic_classlabel_series(
@@ -50,7 +57,7 @@ def test_label_carrier_plan_auto_resolves_generic_classlabel_series(
 def test_mixed_bids_values_require_complete_decisions_and_levels_only_suggest(
     tmp_path: Path,
 ) -> None:
-    bids_root, eeg, events = _mixed_bids_fixture(tmp_path)
+    bids_root, eeg, events = mixed_bids_recording(tmp_path, channels=CHANNELS)
     scan = scan_source_path(
         scan_id="scan-1",
         source_path=str(bids_root),
@@ -66,8 +73,8 @@ def test_mixed_bids_values_require_complete_decisions_and_levels_only_suggest(
                 str(events): {
                     **_carrier_placement_choices(),
                     "value_decisions": {
-                        "left": _value_choice("stimulus", True, "Left class"),
-                        "right": _value_choice("stimulus", True, "Right class"),
+                        "left": event_value_choice("stimulus", True, "Left class"),
+                        "right": event_value_choice("stimulus", True, "Right class"),
                     },
                 }
             },
@@ -108,13 +115,13 @@ def test_mixed_bids_values_require_complete_decisions_and_levels_only_suggest(
                 str(events): {
                     **_carrier_placement_choices(),
                     "value_decisions": {
-                        "left": _value_choice("stimulus", True, "Left class"),
-                        "right": _value_choice("stimulus", True, "Right class"),
-                        "button_press": _value_choice("response", False),
-                        "bad_segment": _value_choice(
+                        "left": event_value_choice("stimulus", True, "Left class"),
+                        "right": event_value_choice("stimulus", True, "Right class"),
+                        "button_press": event_value_choice("response", False),
+                        "bad_segment": event_value_choice(
                             "artifact", False, keep_event=False
                         ),
-                        "boundary": _value_choice("boundary", False),
+                        "boundary": event_value_choice("boundary", False),
                     },
                 }
             },
@@ -146,7 +153,7 @@ def test_mixed_bids_values_require_complete_decisions_and_levels_only_suggest(
 def test_channels_sidecar_change_after_preview_blocks_validation(
     tmp_path: Path,
 ) -> None:
-    bids_root, eeg, events = _mixed_bids_fixture(tmp_path)
+    bids_root, eeg, events = mixed_bids_recording(tmp_path, channels=CHANNELS)
     channels = events.with_name("sub-01_task-mi_channels.tsv")
     scan = scan_source_path(
         scan_id="scan-1",
@@ -154,11 +161,11 @@ def test_channels_sidecar_change_after_preview_blocks_validation(
         source_hint="bids",
     )
     decisions = {
-        "left": _value_choice("stimulus", True, "Left class"),
-        "right": _value_choice("stimulus", True, "Right class"),
-        "button_press": _value_choice("response", False),
-        "bad_segment": _value_choice("artifact", False, keep_event=False),
-        "boundary": _value_choice("boundary", False),
+        "left": event_value_choice("stimulus", True, "Left class"),
+        "right": event_value_choice("stimulus", True, "Right class"),
+        "button_press": event_value_choice("response", False),
+        "bad_segment": event_value_choice("artifact", False, keep_event=False),
+        "boundary": event_value_choice("boundary", False),
     }
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
@@ -225,12 +232,16 @@ def test_multi_run_same_raw_value_keeps_distinct_confirmed_semantics(
                 str(event_files[0]): {
                     **_carrier_placement_choices(),
                     "target_file": str(eeg_files[0]),
-                    "value_decisions": {"T1": _value_choice("stimulus", True, "left")},
+                    "value_decisions": {
+                        "T1": event_value_choice("stimulus", True, "left")
+                    },
                 },
                 str(event_files[1]): {
                     **_carrier_placement_choices(),
                     "target_file": str(eeg_files[1]),
-                    "value_decisions": {"T1": _value_choice("stimulus", True, "right")},
+                    "value_decisions": {
+                        "T1": event_value_choice("stimulus", True, "right")
+                    },
                 },
             },
         },
@@ -251,56 +262,6 @@ def test_multi_run_same_raw_value_keeps_distinct_confirmed_semantics(
     )
 
 
-def _mixed_bids_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
-    root = tmp_path / "bids"
-    eeg_dir = root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True)
-    (root / "dataset_description.json").write_text(
-        json.dumps({"Name": "mixed", "BIDSVersion": "1.9.0"}),
-        encoding="utf-8",
-    )
-    eeg = eeg_dir / "sub-01_task-mi_eeg.fif"
-    raw = mne.io.RawArray(
-        np.zeros((2, 1000)),
-        mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-        verbose=False,
-    )
-    raw.save(eeg, overwrite=True, verbose=False)
-    events = eeg_dir / "sub-01_task-mi_events.tsv"
-    events.write_text(
-        "onset\tduration\ttrial_type\tvalue\n"
-        "0.5\t0\tleft\t1\n"
-        "1.5\t0\tright\t2\n"
-        "2.5\t0\tbutton_press\t3\n"
-        "3.5\t0.2\tbad_segment\t4\n"
-        "4.5\t0\tboundary\t5\n",
-        encoding="utf-8",
-    )
-    (eeg_dir / "sub-01_task-mi_events.json").write_text(
-        json.dumps(
-            {
-                "trial_type": {
-                    "Levels": {
-                        "left": "Left hand",
-                        "right": "Right hand",
-                        "button_press": "Button press",
-                        "bad_segment": "Bad segment",
-                        "boundary": "Boundary",
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    (eeg_dir / "sub-01_task-mi_channels.tsv").write_text(
-        "name\ttype\tunits\tstatus\tstatus_description\n"
-        "C3\tEEG\tuV\tgood\tn/a\n"
-        "C4\tEEG\tuV\tbad\tflat\n",
-        encoding="utf-8",
-    )
-    return root, eeg.resolve(), events.resolve()
-
-
 def _carrier_placement_choices() -> dict[str, object]:
     return {
         "label_field": "trial_type",
@@ -310,20 +271,3 @@ def _carrier_placement_choices() -> dict[str, object]:
         "placement_method": "interval",
         "granularity": "event",
     }
-
-
-def _value_choice(
-    role: str,
-    use_as_class: bool,
-    class_name: str = "",
-    *,
-    keep_event: bool = True,
-) -> dict[str, object]:
-    choice: dict[str, object] = {
-        "role": role,
-        "keep_event": keep_event,
-        "use_as_class": use_as_class,
-    }
-    if class_name:
-        choice["class_name"] = class_name
-    return choice

@@ -46,16 +46,18 @@ class AppliedInterpretation:
     recipe_trace: list[str] = dc_field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return _serialize(self)
+        return serialize_interpretation(self)
 
 
-def _serialize(value: Any) -> Any:
+def serialize_interpretation(value: Any) -> Any:
     if isinstance(value, Enum):
         return value.value
     if is_dataclass(value):
-        return {k: _serialize(v) for k, v in asdict(cast(Any, value)).items()}
+        return {
+            k: serialize_interpretation(v) for k, v in asdict(cast(Any, value)).items()
+        }
     if isinstance(value, dict):
-        return {str(k): _serialize(v) for k, v in value.items()}
+        return {str(k): serialize_interpretation(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_serialize(v) for v in value]
+        return [serialize_interpretation(v) for v in value]
     return value
