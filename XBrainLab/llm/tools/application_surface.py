@@ -288,6 +288,19 @@ def build_agent_tool_policy(
     runtime: ApplicationToolRuntime | None = None,
 ) -> dict[str, ToolAvailability]:
     """Return agent tool availability from the ApplicationService policy."""
+    current = _policy_publication(study, runtime, publication)
+    capabilities = current.effective_capabilities
+    return {
+        name: _tool_availability(name, current, capabilities)
+        for name in (*TOOL_TO_COMMAND, "switch_panel")
+    }
+
+
+def _policy_publication(
+    study: Any,
+    runtime: ApplicationToolRuntime | None,
+    publication: ApplicationViewPublication | None = None,
+) -> ApplicationViewPublication:
     application_runtime = _resolve_application_tool_runtime(study, runtime)
     if application_runtime is None:
         raise CapabilityPolicyUnavailableError(
@@ -295,44 +308,32 @@ def build_agent_tool_policy(
             "ApplicationToolRuntime.",
         )
 
-    current = publication
-    if current is None:
-        current = application_runtime.get_view_publication()
-    return _build_agent_tool_policy_from_publication(current)
+    if publication is not None:
+        return publication
+    return application_runtime.get_view_publication()
 
 
-def _build_agent_tool_policy_from_publication(
+def _tool_availability(
+    tool_name: str,
     publication: ApplicationViewPublication,
-) -> dict[str, ToolAvailability]:
-    """Build one tool policy from a single committed application generation."""
-    app_policy = publication.effective_capabilities
-    tool_policy: dict[str, ToolAvailability] = {}
-    for tool_name, command_name in TOOL_TO_COMMAND.items():
-        capability = app_policy.get(command_name)
-        tool_policy[tool_name] = _from_capability(tool_name, command_name, capability)
-    tool_policy["switch_panel"] = ToolAvailability(
-        tool_name="switch_panel",
-        enabled=True,
-        read_only=True,
-    )
-    if not publication.usable:
-        reason = publication.public_unavailable_reason or (
-            PUBLIC_VIEW_UNAVAILABLE_MESSAGE
+    capabilities: CapabilityPolicy,
+) -> ToolAvailability:
+    if tool_name == "switch_panel":
+        return ToolAvailability(tool_name="switch_panel", enabled=True, read_only=True)
+    command = TOOL_TO_COMMAND.get(tool_name)
+    if command is None:
+        return ToolAvailability(
+            tool_name=tool_name,
+            enabled=False,
+            reasons=("Tool is not part of the unified ApplicationService surface.",),
         )
-        tool_policy = {
-            name: (
-                availability
-                if name == "switch_panel"
-                else replace(
-                    availability,
-                    enabled=False,
-                    reasons=(reason,),
-                    can_auto_execute=False,
-                )
-            )
-            for name, availability in tool_policy.items()
-        }
-    return tool_policy
+    availability = _from_capability(tool_name, command, capabilities.get(command))
+    if publication.usable:
+        return availability
+    reason = publication.public_unavailable_reason or PUBLIC_VIEW_UNAVAILABLE_MESSAGE
+    return replace(
+        availability, enabled=False, reasons=(reason,), can_auto_execute=False
+    )
 
 
 def get_application_context(
@@ -346,24 +347,15 @@ def get_application_context(
     if application_runtime is None:
         return None
     publication = application_runtime.get_view_publication()
-    policy = _build_agent_tool_policy_from_publication(publication)
-    availability = policy.get(
-        tool_name,
-        ToolAvailability(
-            tool_name=tool_name,
-            enabled=False,
-            reasons=("Tool is not part of the unified ApplicationService surface.",),
-        ),
-    )
-    policy_error = None
-    if not publication.usable:
-        policy_error = publication.public_unavailable_reason
+    capabilities = publication.effective_capabilities
     return ToolAvailabilityContext(
-        availability=availability,
+        availability=_tool_availability(tool_name, publication, capabilities),
         state=publication.state.to_dict(),
         generation=publication.generation,
-        policy_error=policy_error,
-        capabilities=publication.effective_capabilities,
+        policy_error=None
+        if publication.usable
+        else publication.public_unavailable_reason,
+        capabilities=capabilities,
     )
 
 
@@ -374,13 +366,9 @@ def get_tool_availability(
     runtime: ApplicationToolRuntime | None = None,
 ) -> ToolAvailability:
     """Return a single tool availability record."""
-    policy = build_agent_tool_policy(study, runtime=runtime)
-    if tool_name in policy:
-        return policy[tool_name]
-    return ToolAvailability(
-        tool_name=tool_name,
-        enabled=False,
-        reasons=("Tool is not part of the unified ApplicationService surface.",),
+    publication = _policy_publication(study, runtime)
+    return _tool_availability(
+        tool_name, publication, publication.effective_capabilities
     )
 
 

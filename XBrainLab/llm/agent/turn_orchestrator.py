@@ -175,10 +175,7 @@ class AssistantTurnOrchestrator:
         self.active_generation_id = None
         self.dispatch_phase = None
         self.dispatch_in_progress = False
-        self.stopping_generation_id = None
-        self.active_publication = PromptToolPublication.empty()
-        self.cancelled = False
-        self.cancellation_response_sent = False
+        self.reset_for_user_turn()
 
     def reset_conversation(self) -> None:
         """Reset non-active turn state after the host has admitted a reset."""

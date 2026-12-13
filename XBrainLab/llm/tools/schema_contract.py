@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from typing import Any
 
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
@@ -15,25 +14,15 @@ def tool_contract_for_llm(
     tool: BaseTool,
 ) -> dict[str, Any]:
     """Return a compact, schema-constrained tool definition for the LLM."""
-    payload: dict[str, Any] = {
+    # BaseTool.parameters returns a detached schema for each caller.
+    parameters = tool.parameters
+    _normalize_object_schema(parameters)
+    return {
         "name": tool.name,
         "taxonomy": TOOL_TAXONOMY.get(tool.name, "Workflow"),
         "description": tool.description,
-        "parameters": strict_prompt_parameters(tool.parameters),
+        "parameters": parameters,
     }
-    return payload
-
-
-def strict_prompt_parameters(schema: dict[str, Any]) -> dict[str, Any]:
-    """Normalize a JSON-like tool schema for prompt-visible tool contracts.
-
-    The runtime verifier still validates the actual arguments. This helper
-    makes the schema shown to local models explicit about object boundaries so
-    the prompt resembles structured-output/function-call contracts.
-    """
-    normalized = deepcopy(schema)
-    _normalize_object_schema(normalized)
-    return normalized
 
 
 def _normalize_object_schema(schema: dict[str, Any]) -> None:

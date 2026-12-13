@@ -8,12 +8,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from XBrainLab.backend.utils.public_diagnostics import (
-    PUBLIC_DIAGNOSTIC_TRUNCATED_MARKER,
-    PUBLIC_DIAGNOSTIC_UNSUPPORTED_MARKER,
-    DiagnosticTextLayout,
-    public_diagnostic_text,
-)
 from XBrainLab.llm.action_contracts import (
     AGENT_ACTION_CONTRACTS,
     AgentActionContract,
@@ -34,6 +28,7 @@ from XBrainLab.llm.tools.result_contract import (
     ToolCommandResult,
     UiRequest,
     UiRequestKind,
+    public_tool_name,
     recover_authoritative_failure_state,
     redact_public_text,
     safe_unexpected_failure,
@@ -45,24 +40,6 @@ from .tool_attempt_coordinator import ToolAttemptCoordinator
 from .tool_feedback import summarize_tool_result
 
 logger = logging.getLogger(__name__)
-_PUBLIC_TOOL_NAME_MAX_BYTES = 1024
-
-
-def _public_tool_name(value: object) -> str:
-    if type(value) is not str:
-        return PUBLIC_DIAGNOSTIC_UNSUPPORTED_MARKER
-    rendered = public_diagnostic_text(
-        value,
-        layout=DiagnosticTextLayout.SINGLE_LINE,
-    )
-    encoded = rendered.encode("utf-8")
-    if len(encoded) <= _PUBLIC_TOOL_NAME_MAX_BYTES:
-        return rendered
-    marker = PUBLIC_DIAGNOSTIC_TRUNCATED_MARKER.encode("utf-8")
-    prefix = encoded[: _PUBLIC_TOOL_NAME_MAX_BYTES - len(marker)].decode(
-        "utf-8", errors="ignore"
-    )
-    return f"{prefix}{PUBLIC_DIAGNOSTIC_TRUNCATED_MARKER}"
 
 
 def _ui_request(
@@ -129,7 +106,7 @@ class ToolExecutionCoordinator:
         context: ToolAvailabilityContext,
         expected_publication_generation: int | None = None,
     ) -> ToolExecutionOutcome:
-        command_name = _public_tool_name(command_name)
+        command_name = public_tool_name(command_name)
         if self.registry.get(command_name) is None:
             self._record(command_name, False, 0, "unknown tool")
             self._emit_status(f"Unknown tool: {command_name}")

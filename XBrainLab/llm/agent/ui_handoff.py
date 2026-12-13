@@ -183,51 +183,53 @@ class WorkflowUiHandoffRouteDescriptor:
             object.__setattr__(self, field_name, normalized)
 
 
+def _dialog_route(
+    command: CommandName,
+    panel: WorkflowUiHandoffPanel,
+    identity: WorkflowUiHandoffRouteIdentity,
+    title: str,
+) -> WorkflowUiHandoffRouteDescriptor:
+    return WorkflowUiHandoffRouteDescriptor(
+        command=command,
+        surface_kind=WorkflowUiHandoffSurfaceKind.DIALOG,
+        decision_owner=AssistantDecisionOwner.GUI_DIALOG,
+        target_panel=panel,
+        route_identity=identity,
+        presentation_step=f"Continue in {title}",
+        decision_copy=f"Finish or cancel in the open {title} dialog.",
+    )
+
+
 _WORKFLOW_UI_HANDOFF_ROUTES = (
-    WorkflowUiHandoffRouteDescriptor(
-        command=CommandName.SCAN_SOURCE,
-        surface_kind=WorkflowUiHandoffSurfaceKind.DIALOG,
-        decision_owner=AssistantDecisionOwner.GUI_DIALOG,
-        target_panel=WorkflowUiHandoffPanel.DATASET,
-        route_identity=WorkflowUiHandoffRouteIdentity.DATA_IMPORT_DIALOG,
-        presentation_step="Continue in Import EEG Data",
-        decision_copy="Finish or cancel in the open Import EEG Data dialog.",
+    _dialog_route(
+        CommandName.SCAN_SOURCE,
+        WorkflowUiHandoffPanel.DATASET,
+        WorkflowUiHandoffRouteIdentity.DATA_IMPORT_DIALOG,
+        "Import EEG Data",
     ),
-    WorkflowUiHandoffRouteDescriptor(
-        command=CommandName.PREPROCESS,
-        surface_kind=WorkflowUiHandoffSurfaceKind.DIALOG,
-        decision_owner=AssistantDecisionOwner.GUI_DIALOG,
-        target_panel=WorkflowUiHandoffPanel.DATASET,
-        route_identity=WorkflowUiHandoffRouteIdentity.CHANNEL_SELECTION_DIALOG,
-        presentation_step="Continue in Channel Selection",
-        decision_copy="Finish or cancel in the open Channel Selection dialog.",
+    _dialog_route(
+        CommandName.PREPROCESS,
+        WorkflowUiHandoffPanel.DATASET,
+        WorkflowUiHandoffRouteIdentity.CHANNEL_SELECTION_DIALOG,
+        "Channel Selection",
     ),
-    WorkflowUiHandoffRouteDescriptor(
-        command=CommandName.CREATE_EPOCH,
-        surface_kind=WorkflowUiHandoffSurfaceKind.DIALOG,
-        decision_owner=AssistantDecisionOwner.GUI_DIALOG,
-        target_panel=WorkflowUiHandoffPanel.PREPROCESS,
-        route_identity=WorkflowUiHandoffRouteIdentity.EPOCH_SETTINGS_DIALOG,
-        presentation_step="Continue in EEG Epoch Settings",
-        decision_copy="Finish or cancel in the open EEG Epoch Settings dialog.",
+    _dialog_route(
+        CommandName.CREATE_EPOCH,
+        WorkflowUiHandoffPanel.PREPROCESS,
+        WorkflowUiHandoffRouteIdentity.EPOCH_SETTINGS_DIALOG,
+        "EEG Epoch Settings",
     ),
-    WorkflowUiHandoffRouteDescriptor(
-        command=CommandName.CONFIGURE_DATASET_SPLIT,
-        surface_kind=WorkflowUiHandoffSurfaceKind.DIALOG,
-        decision_owner=AssistantDecisionOwner.GUI_DIALOG,
-        target_panel=WorkflowUiHandoffPanel.TRAINING,
-        route_identity=WorkflowUiHandoffRouteIdentity.DATASET_SPLIT_DIALOG,
-        presentation_step="Continue in Dataset Split Settings",
-        decision_copy="Finish or cancel in the open Dataset Split Settings dialog.",
+    _dialog_route(
+        CommandName.CONFIGURE_DATASET_SPLIT,
+        WorkflowUiHandoffPanel.TRAINING,
+        WorkflowUiHandoffRouteIdentity.DATASET_SPLIT_DIALOG,
+        "Dataset Split Settings",
     ),
-    WorkflowUiHandoffRouteDescriptor(
-        command=CommandName.CONFIGURE_TRAINING,
-        surface_kind=WorkflowUiHandoffSurfaceKind.DIALOG,
-        decision_owner=AssistantDecisionOwner.GUI_DIALOG,
-        target_panel=WorkflowUiHandoffPanel.TRAINING,
-        route_identity=WorkflowUiHandoffRouteIdentity.TRAINING_SETTINGS_DIALOG,
-        presentation_step="Continue in Training Settings",
-        decision_copy="Finish or cancel in the open Training Settings dialog.",
+    _dialog_route(
+        CommandName.CONFIGURE_TRAINING,
+        WorkflowUiHandoffPanel.TRAINING,
+        WorkflowUiHandoffRouteIdentity.TRAINING_SETTINGS_DIALOG,
+        "Training Settings",
     ),
     WorkflowUiHandoffRouteDescriptor(
         command=CommandName.SALIENCY,
@@ -240,14 +242,11 @@ _WORKFLOW_UI_HANDOFF_ROUTES = (
             "Wait for saliency computation to finish or cancel it in Visualization."
         ),
     ),
-    WorkflowUiHandoffRouteDescriptor(
-        command=CommandName.APPLY_MONTAGE,
-        surface_kind=WorkflowUiHandoffSurfaceKind.DIALOG,
-        decision_owner=AssistantDecisionOwner.GUI_DIALOG,
-        target_panel=WorkflowUiHandoffPanel.DATASET,
-        route_identity=WorkflowUiHandoffRouteIdentity.MONTAGE_SETTINGS_DIALOG,
-        presentation_step="Continue in Electrode Layout",
-        decision_copy="Finish or cancel in the open Electrode Layout dialog.",
+    _dialog_route(
+        CommandName.APPLY_MONTAGE,
+        WorkflowUiHandoffPanel.DATASET,
+        WorkflowUiHandoffRouteIdentity.MONTAGE_SETTINGS_DIALOG,
+        "Electrode Layout",
     ),
 )
 

@@ -25,7 +25,6 @@ from ..tools.application_surface import (
 from ..tools.schema_contract import tool_contract_for_llm
 from .confirmation import running_training_identity
 from .context_encoding import (
-    MAX_UNTRUSTED_CONTEXT_BYTES,
     MAX_UNTRUSTED_STRING_CHARS,
     UntrustedContextItem,
     UntrustedContextSource,
@@ -237,11 +236,9 @@ Each parameters schema describes the complete arguments needed to execute an act
         """Project non-callable registered targets from the same publication."""
         if not policy_read.policy_applies or policy_read.publication_error is not None:
             return {}
-        registered_targets = {
-            tool.name
-            for tool in self.registry.values()
-            if tool.name in AGENT_ACTION_CONTRACTS.tool_names()
-        }
+        registered_targets = AGENT_ACTION_CONTRACTS.tool_names().intersection(
+            tool.name for tool in self.registry.values()
+        )
         backend_reasons = policy_read.blocked_reason_map()
         unavailable: dict[str, str] = {}
         for tool_name in sorted(registered_targets - callable_tools):
@@ -508,12 +505,15 @@ Each parameters schema describes the complete arguments needed to execute an act
                     ),
                 }
             )
-        if self._serialized_utf8_size(messages) > MAX_CHAT_MODEL_REQUEST_UTF8_BYTES:
+        remaining = MAX_CHAT_MODEL_REQUEST_UTF8_BYTES - self._serialized_utf8_size(
+            messages
+        )
+        if remaining < 0:
             raise PreconditionError(LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE)
 
         if self.context_notes:
             context = self._fit_context_to_request(
-                self._context_note_items(allowed), messages
+                self._context_note_items(allowed), remaining
             )
             if context is not None:
                 messages.insert(1, {"role": "user", "content": context})
@@ -545,7 +545,7 @@ Each parameters schema describes the complete arguments needed to execute an act
     def _fit_context_to_request(
         self,
         context_items: list[UntrustedContextItem],
-        required: list[dict[str, str]],
+        remaining: int,
     ) -> str | None:
         """Pack intact ranked examples before optional runtime notes."""
         best: str | None = None
@@ -554,23 +554,19 @@ Each parameters schema describes the complete arguments needed to execute an act
         ranked = sorted(context_items, key=lambda item: item.item_type != "rag_example")
         for item in ranked:
             candidate_items = [*selected, item]
-            candidate = encode_untrusted_context(
-                candidate_items,
-                max_chars=MAX_UNTRUSTED_CONTEXT_BYTES,
-            )
-            decoded = decode_untrusted_context(candidate) or ()
-            if any(
-                example.item_type == "rag_example" and example not in decoded
-                for example in candidate_items
-            ):
+            candidate = encode_untrusted_context(candidate_items)
+            # Inserting a compact JSON message adds one separator. Measure
+            # the outer escaping too, without re-encoding the policy or request.
+            message = {"role": "user", "content": candidate}
+            if self._serialized_utf8_size(message) + 1 > remaining:
                 continue
-            messages = [
-                required[0],
-                {"role": "user", "content": candidate},
-                *required[1:],
+            examples = [
+                entry for entry in candidate_items if entry.item_type == "rag_example"
             ]
-            if self._serialized_utf8_size(messages) > MAX_CHAT_MODEL_REQUEST_UTF8_BYTES:
-                continue
+            if examples:
+                decoded = decode_untrusted_context(candidate) or ()
+                if any(example not in decoded for example in examples):
+                    continue
             selected.append(item)
             best = candidate
         return best

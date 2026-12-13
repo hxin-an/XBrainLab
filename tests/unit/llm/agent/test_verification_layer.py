@@ -111,54 +111,21 @@ def test_schema_valid_tool_inside_non_product_envelope_is_rejected(
     assert envelope.command is None
 
 
-def test_missing_direct_preprocess_parameters_are_typed_schema_failures() -> None:
+@pytest.mark.parametrize(
+    ("name", "params", "error"),
+    [
+        ("apply_bandpass_filter", {"low_freq": 4.0}, "high_freq"),
+        ("select_model", {"model_name": "EEGNet"}, "Unknown parameter"),
+        ("normalize_data", {"method": "robust"}, "method must be one of"),
+    ],
+)
+def test_registered_schema_rejects_invalid_model_parameters(name, params, error):
     from XBrainLab.llm.tools import tool_catalog
 
-    validator = ToolSchemaValidator(
-        {
-            "apply_bandpass_filter": next(
-                t.parameters
-                for t in tool_catalog().values()
-                if t.name == "apply_bandpass_filter"
-            )
-        },
-    )
-
-    result = validator.validate("apply_bandpass_filter", {"low_freq": 4.0})
-
+    tool = tool_catalog()[name]
+    result = ToolSchemaValidator({tool.name: tool.parameters}).validate(name, params)
     assert result.is_valid is False
-    assert "high_freq" in _error_message(result)
-
-
-def test_zero_parameter_gui_handoff_rejects_model_choices() -> None:
-    from XBrainLab.llm.tools import tool_catalog
-
-    tool = tool_catalog()["select_model"]
-    validator = ToolSchemaValidator({tool.name: tool.parameters})
-
-    result = validator.validate("select_model", {"model_name": "EEGNet"})
-
-    assert result.is_valid is False
-    assert "Unknown parameter" in _error_message(result)
-
-
-def test_normalize_method_is_limited_by_the_target_schema() -> None:
-    from XBrainLab.llm.tools import tool_catalog
-
-    validator = ToolSchemaValidator(
-        {
-            "normalize_data": next(
-                t.parameters
-                for t in tool_catalog().values()
-                if t.name == "normalize_data"
-            )
-        },
-    )
-
-    result = validator.validate("normalize_data", {"method": "robust"})
-
-    assert result.is_valid is False
-    assert "method must be one of" in _error_message(result)
+    assert error in _error_message(result)
 
 
 @pytest.mark.parametrize(
@@ -368,141 +335,100 @@ def test_malformed_tool_call_is_rejected(call):
     )
 
 
-class TestToolSchemaValidator:
-    def test_missing_required_param_rejected(self):
-        v = ToolSchemaValidator(
-            {
-                "scan_source": {
-                    "type": "object",
-                    "properties": {"source_path": {"type": "string"}},
-                    "required": ["source_path"],
-                }
-            }
-        )
-        r = v.validate("scan_source", {})
-        assert not r.is_valid
-        assert "Missing required" in _error_message(r)
-
-    def test_type_mismatch_rejected(self):
-        v = ToolSchemaValidator(
-            {
-                "epoch_data": {
-                    "type": "object",
-                    "properties": {"event_id": {"type": "array"}},
-                }
-            }
-        )
-        r = v.validate("epoch_data", {"event_id": 769})
-        assert not r.is_valid
-        assert "event_id must be array" in _error_message(r)
-
-    def test_enum_mismatch_rejected(self):
-        v = ToolSchemaValidator(
-            {
-                "configure_dataset_split": {
-                    "type": "object",
-                    "properties": {
-                        "split_strategy": {
-                            "type": "string",
-                            "enum": ["trial", "session", "subject"],
-                        }
-                    },
-                }
-            }
-        )
-        r = v.validate("configure_dataset_split", {"split_strategy": "individual"})
-        assert not r.is_valid
-        assert "split_strategy must be one of" in _error_message(r)
-
-    @pytest.mark.parametrize(
-        ("schema", "value"),
-        [
-            ({"type": ["integer", "number", "string"], "minimum": 1}, 0),
-            ({"type": ["number", "string"], "exclusiveMinimum": 0}, 0),
-            ({"type": ["number", "string"], "maximum": 1}, 2),
-            ({"type": ["number", "string"], "exclusiveMaximum": 1}, 1),
-        ],
-    )
-    def test_numeric_bounds_are_enforced(
-        self,
-        schema: dict[str, object],
-        value: object,
-    ) -> None:
-        validator = ToolSchemaValidator(
-            {
-                "configure": {
-                    "type": "object",
-                    "properties": {"value": schema},
-                }
-            }
-        )
-
-        result = validator.validate("configure", {"value": value})
-
-        assert not result.is_valid
-        assert "value" in _error_message(result)
-
-    def test_enum_accepts_case_variants(self):
-        v = ToolSchemaValidator(
-            {
-                "set_model": {
-                    "type": "object",
-                    "properties": {
-                        "model_name": {
-                            "type": "string",
-                            "enum": ["EEGNet", "ShallowConvNet", "SCCNet"],
-                        }
-                    },
-                }
-            }
-        )
-        r = v.validate("set_model", {"model_name": "eegnet"})
-        assert r.is_valid
-
-    def test_unknown_tool_rejected(self):
-        v = ToolSchemaValidator({"scan_source": {"type": "object"}})
-        r = v.validate("create_epoch", {})
-        assert not r.is_valid
-        assert "not registered" in _error_message(r)
-
-    def test_unknown_root_parameter_rejected_by_default(self):
-        v = ToolSchemaValidator(
-            {
-                "scan_source": {
-                    "type": "object",
-                    "properties": {"source_path": {"type": "string"}},
-                    "required": ["source_path"],
-                }
-            }
-        )
-        r = v.validate(
-            "scan_source",
+@pytest.mark.parametrize(
+    ("params", "error"),
+    [
+        ({}, "Missing required parameter(s) for scan_source: source_path"),
+        (
             {"source_path": "/data/A01T.gdf", "unexpected": True},
-        )
-        assert not r.is_valid
-        assert "Unknown parameter" in _error_message(r)
+            "Unknown parameter for scan_source: unexpected",
+        ),
+    ],
+)
+def test_required_and_unknown_root_parameters(params, error):
+    schema = {
+        "type": "object",
+        "properties": {"source_path": {"type": "string"}},
+        "required": ["source_path"],
+    }
+    result = ToolSchemaValidator({"scan_source": schema}).validate(
+        "scan_source", params
+    )
+    assert not result.is_valid
+    assert _error_message(result) == error
 
-    def test_nested_object_schema_rejects_unknown_preview_choice(self):
-        v = ToolSchemaValidator(
-            {
-                "preview_interpretation": {
-                    "type": "object",
-                    "properties": {
-                        "choices": {
-                            "type": "object",
-                            "properties": {"subject": {"type": "string"}},
-                            "additionalProperties": False,
-                        }
-                    },
-                }
-            }
-        )
-        r = v.validate(
+
+@pytest.mark.parametrize(
+    ("name", "field", "schema", "value", "error"),
+    [
+        ("epoch_data", "event_id", {"type": "array"}, 769, "event_id must be array"),
+        (
+            "configure_dataset_split",
+            "split_strategy",
+            {"type": "string", "enum": ["trial", "session", "subject"]},
+            "individual",
+            "split_strategy must be one of",
+        ),
+        (
+            "set_model",
+            "model_name",
+            {"type": "string", "enum": ["EEGNet", "ShallowConvNet", "SCCNet"]},
+            "eegnet",
+            None,
+        ),
+        (
             "preview_interpretation",
-            {"choices": {"subject": "S01", "debug_trace": "x"}},
-        )
-        assert not r.is_valid
-        assert "choices" in _error_message(r)
+            "choices",
+            {
+                "type": "object",
+                "properties": {"subject": {"type": "string"}},
+                "additionalProperties": False,
+            },
+            {"subject": "S01", "debug_trace": "x"},
+            "Unknown parameter for choices: debug_trace",
+        ),
+        (
+            "preview_interpretation",
+            "choices",
+            {"type": "object", "additionalProperties": {"type": "integer"}},
+            {"count": "one"},
+            "choices.count must be integer",
+        ),
+    ],
+)
+def test_parameter_schema(name, field, schema, value, error):
+    validator = ToolSchemaValidator(
+        {name: {"type": "object", "properties": {field: schema}}}
+    )
+    result = validator.validate(name, {field: value})
+    assert result.is_valid is (error is None)
+    if error:
+        assert error in _error_message(result)
+
+
+@pytest.mark.parametrize(
+    ("schema", "value"),
+    [
+        ({"type": ["integer", "number", "string"], "minimum": 1}, 0),
+        ({"type": ["number", "string"], "exclusiveMinimum": 0}, 0),
+        ({"type": ["number", "string"], "maximum": 1}, 2),
+        ({"type": ["number", "string"], "exclusiveMaximum": 1}, 1),
+    ],
+)
+def test_numeric_bounds_are_enforced(schema, value):
+    tool = {"type": "object", "properties": {"value": schema}}
+    result = ToolSchemaValidator({"configure": tool}).validate(
+        "configure", {"value": value}
+    )
+    assert not result.is_valid
+    assert "value" in _error_message(result)
+
+
+def test_unknown_tool_rejected():
+    v = ToolSchemaValidator({"scan_source": {"type": "object"}})
+    r = v.validate("create_epoch", {})
+    assert not r.is_valid
+    assert "not registered" in _error_message(r)
 
 
 def test_verification_boundary_redacts_public_error_and_validator_log(

@@ -324,6 +324,24 @@ def test_encoder_enforces_serialized_utf8_byte_cap_for_emoji() -> None:
     assert payload["truncated"] is True
 
 
+def test_utf8_cap_counts_escaped_items_separator_and_truncation_flag() -> None:
+    source = UntrustedContextSource("experiment")
+    items = [
+        UntrustedContextItem("data", source, {"value": text * 70})
+        for text in ('🧠"', '漢"')
+    ]
+    # At this size all three limits use four decimal digits.
+    complete = encode_untrusted_context(items, max_chars=1200)
+    size = len(complete.encode())
+    assert 1000 < size < 1200
+    for limit, expected in ((size, False), (size - 1, True)):
+        encoded = encode_untrusted_context(items, max_chars=limit)
+        payload = json.loads(encoded)
+        assert payload["truncated"] is expected
+        assert payload["items"] == json.loads(complete)["items"]
+        assert len(encoded.encode()) == limit
+
+
 def test_encoder_redacts_control_obfuscated_sensitive_keys() -> None:
     encoded = encode_untrusted_context(
         [

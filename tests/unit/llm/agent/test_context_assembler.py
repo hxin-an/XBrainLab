@@ -1176,6 +1176,21 @@ def test_total_model_request_is_utf8_bounded_without_truncating_policy_or_reques
     assert len(messages) == 2  # Optional notes do not fit beside required content.
 
 
+def test_optional_context_includes_outer_escaping_and_separator_in_byte_cap(
+    monkeypatch,
+):
+    assembler = ContextAssembler({}, Study())
+    assembler.add_context('A "quoted" 🧠 note.')
+    complete = _messages(assembler, "What comes next?")
+    assert len(complete) == 3
+    size = len(json.dumps(complete, ensure_ascii=False, separators=(",", ":")).encode())
+    cap = "XBrainLab.llm.agent.assembler.MAX_CHAT_MODEL_REQUEST_UTF8_BYTES"
+    monkeypatch.setattr(cap, size)
+    assert _messages(assembler, "What comes next?") == complete
+    monkeypatch.setattr(cap, size - 1)
+    assert _messages(assembler, "What comes next?") == [complete[0], complete[-1]]
+
+
 def test_history_rejects_hostile_outer_and_message_container_protocols() -> None:
     class HostileHistory(list):
         def __iter__(self):

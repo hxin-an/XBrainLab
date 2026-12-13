@@ -93,7 +93,7 @@ from .tool_execution_coordinator import (
     ToolExecutionCoordinator,
     ToolExecutionOutcome,
 )
-from .tool_feedback import format_tool_output, summarize_tool_result
+from .tool_feedback import execution_feedback, format_tool_output, summarize_tool_result
 from .turn import (
     AssistantDebugToolRequest,
     AssistantGenerationDispatchAcknowledgement,
@@ -962,14 +962,9 @@ class LLMController(QObject):
             message,
             kind=AssistantResponseKind.ERROR,
         )
-        self.status_update.emit("Empty response")
-        self._publish_activity(
-            AssistantTurnActivityPhase.NEEDS_ATTENTION,
-            message=message,
-            attention_kind=AssistantAttentionKind.ERROR,
+        self._finish_error_activity(
+            message, status="Empty response", outcome="empty_response"
         )
-        self.is_processing = False
-        self._emit_processing_finished("empty_response")
 
     def _handle_tool_envelope_failure(
         self,
@@ -1030,14 +1025,9 @@ class LLMController(QObject):
         message = STRICT_ENVELOPE_EXHAUSTED_MESSAGE
         self._publish_response(message, kind=AssistantResponseKind.ERROR)
         self.metrics.finish_turn()
-        self.status_update.emit("Invalid assistant action")
-        self._publish_activity(
-            AssistantTurnActivityPhase.NEEDS_ATTENTION,
-            message=message,
-            attention_kind=AssistantAttentionKind.ERROR,
+        self._finish_error_activity(
+            message, status="Invalid assistant action", outcome="invalid_action"
         )
-        self.is_processing = False
-        self._emit_processing_finished("invalid_action")
         return True
 
     def _process_tool_call(self, command: ToolCommand, response_text: str) -> None:
@@ -1202,10 +1192,6 @@ class LLMController(QObject):
         """Publish once, before any UI signal that can synchronously finish the turn."""
         cmd = decision.command_name
         success, result = outcome.success, outcome.result
-        self._tool_attempt_session.record_summary(
-            summarize_tool_result(cmd, success, result),
-            tool_result_response_kind(success, result),
-        )
         resource_boundary = self._tool_attempt_coordinator.resource_confirmation(
             decision,
             result,
@@ -1213,12 +1199,17 @@ class LLMController(QObject):
         if resource_boundary is not None and (
             resource_boundary.action is not ToolAttemptAction.CONFIRMATION_REQUIRED
         ):
+            self._tool_attempt_session.record_summary(
+                summarize_tool_result(cmd, success, result),
+                tool_result_response_kind(success, result),
+            )
             self._present_tool_attempt_boundary(resource_boundary)
             return
-        self._append_history(
-            "internal",
-            f"Tool Output: {format_tool_output(cmd, success, result)}",
+        summary, trace = execution_feedback(cmd, success, result)
+        self._tool_attempt_session.record_summary(
+            summary, tool_result_response_kind(success, result)
         )
+        self._append_history("internal", f"Tool Output: {trace}")
         if resource_boundary is not None:
             self._request_tool_confirmation(resource_boundary)
             return
@@ -1679,7 +1670,12 @@ class LLMController(QObject):
                 user_facing_generation_error(message),
                 kind=AssistantResponseKind.ERROR,
             )
-        self.status_update.emit("Error")
+        self._finish_error_activity(message, status="Error", outcome=outcome)
+
+    def _finish_error_activity(
+        self, message: str, *, status: str, outcome: str
+    ) -> None:
+        self.status_update.emit(status)
         self._publish_activity(
             AssistantTurnActivityPhase.NEEDS_ATTENTION,
             message=message,

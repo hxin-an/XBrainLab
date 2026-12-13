@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import math
 
+import pytest
+
 from XBrainLab.backend.application.commands import CommandName
 from XBrainLab.llm.agent.tool_feedback import (
     compact_state_summary,
+    execution_feedback,
     format_tool_output,
     summarize_tool_result,
 )
@@ -231,8 +234,9 @@ def test_success_summary_keeps_public_message_with_large_untrusted_payload() -> 
         },
     )
 
-    summary = summarize_tool_result("resample_data", True, result)
-    trace = format_tool_output("resample_data", True, result)
+    summary, trace = execution_feedback("resample_data", True, result)
+    assert summary == summarize_tool_result("resample_data", True, result)
+    assert trace == format_tool_output("resample_data", True, result)
 
     assert summary.startswith("Resampled to 128 Hz:")
     assert "[REDACTED_PATH]" in summary
@@ -243,54 +247,57 @@ def test_success_summary_keeps_public_message_with_large_untrusted_payload() -> 
     assert json.loads(trace)["state_summary"] == {"preprocessed": {"count": 1}}
 
 
-def test_training_precondition_shows_more_setup_and_the_first_requirement() -> None:
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        (
+            "Load raw data before training.",
+            "Save a valid data splitting specification before training.",
+            "Import EEG data.",
+        ),
+        (
+            "Select a model before training.",
+            "Configure training options before training.",
+            "Select a model.",
+        ),
+    ],
+)
+def test_training_precondition_shows_only_the_first_requirement(
+    first, second, expected
+):
     result = ToolCommandResult.failure(
         "start_training",
-        (
-            "Load raw data before training.; Save a valid data splitting "
-            "specification before training."
-        ),
+        f"{first}; {second}",
         command_name="train",
-        capability={
-            "reasons": [
-                "Load raw data before training.",
-                "Save a valid data splitting specification before training.",
-            ]
-        },
+        capability={"reasons": [first, second]},
         error_type="precondition",
     )
-
     summary = summarize_tool_result("start_training", False, result)
-
-    assert summary == (
-        "Training can't start yet.\n\n**Required first:** Import EEG data."
-    )
-    assert "data splitting specification" not in summary
+    assert summary == f"Training can't start yet.\n\n**Required first:** {expected}"
 
 
-def test_training_precondition_keeps_only_the_next_backend_requirement() -> None:
-    result = ToolCommandResult.failure(
+def test_public_feedback_honors_shared_budget_even_for_omitted_raw_data():
+    result = ToolCommandResult(
+        False,
         "start_training",
-        (
-            "Select a model before training.; Configure training options before "
-            "training."
-        ),
-        command_name="train",
-        capability={
-            "reasons": [
-                "Select a model before training.",
-                "Configure training options before training.",
-            ]
-        },
+        "Start training cannot run",
         error_type="precondition",
+        raw_result=[[str(i)] * 256 for i in range(12)],
+        capability={"enabled": False, "reasons": ["Headset disconnected."]},
+        state={"raw": {"count": 17}},
+        diagnostics={"view_verified": True},
     )
-
-    summary = summarize_tool_result("start_training", False, result)
-
-    assert summary == (
-        "Training can't start yet.\n\n**Required first:** Select a model."
+    summary, trace = execution_feedback("start_training", False, result)
+    assert (
+        summary
+        == "Training can't start yet.\n\n**Required first:** Start training cannot run"
     )
-    assert "Configure training options" not in summary
+    assert not {
+        "raw_result",
+        "capability",
+        "state_summary",
+        "diagnostics",
+    }.intersection(json.loads(trace))
 
 
 def test_direct_preprocess_precondition_uses_a_two_part_product_message() -> None:

@@ -204,31 +204,7 @@ class ToolSchemaValidator:
                 error_message=f"Tool is not registered: {name}",
             )
 
-        missing_result = self._validate_required(name, params, schema)
-        if not missing_result.is_valid:
-            return missing_result
-
-        properties = schema.get("properties", {})
-        if not isinstance(properties, dict):
-            return VerificationResult(is_valid=True)
-
-        for param_name, value in params.items():
-            property_schema = properties.get(param_name)
-            if not isinstance(property_schema, dict):
-                if self._host_authorized_parameter(name, param_name, value):
-                    continue
-                if not self._additional_properties_allowed(schema):
-                    return VerificationResult(
-                        is_valid=False,
-                        error_message=(f"Unknown parameter for {name}: {param_name}"),
-                    )
-                continue
-
-            result = self._validate_value(param_name, value, property_schema)
-            if not result.is_valid:
-                return result
-
-        return VerificationResult(is_valid=True)
+        return self._validate_object(name, params, schema, root=True)
 
     @staticmethod
     def _host_authorized_parameter(
@@ -246,26 +222,6 @@ class ToolSchemaValidator:
         )
 
         return isinstance(value, AuthoritativeConfirmationParameter)
-
-    @staticmethod
-    def _validate_required(
-        name: str,
-        params: dict[str, Any],
-        schema: dict[str, Any],
-    ) -> VerificationResult:
-        required = schema.get("required", [])
-        if not isinstance(required, list):
-            return VerificationResult(is_valid=True)
-        missing = [field for field in required if field not in params]
-        if missing:
-            return VerificationResult(
-                is_valid=False,
-                error_message=(
-                    f"Missing required parameter(s) for {name}: "
-                    f"{', '.join(str(field) for field in missing)}"
-                ),
-            )
-        return VerificationResult(is_valid=True)
 
     @classmethod
     def _validate_value(
@@ -300,9 +256,7 @@ class ToolSchemaValidator:
             return bounds_result
 
         if isinstance(value, dict):
-            nested_result = cls._validate_object(param_name, value, property_schema)
-            if not nested_result.is_valid:
-                return nested_result
+            return cls._validate_object(param_name, value, property_schema)
 
         if isinstance(value, list):
             item_schema = property_schema.get("items")
@@ -324,6 +278,8 @@ class ToolSchemaValidator:
         param_name: str,
         value: dict[str, Any],
         property_schema: dict[str, Any],
+        *,
+        root: bool = False,
     ) -> VerificationResult:
         required = property_schema.get("required", [])
         if isinstance(required, list):
@@ -337,46 +293,35 @@ class ToolSchemaValidator:
                     ),
                 )
 
-        nested_properties = property_schema.get("properties", {})
-        if not isinstance(nested_properties, dict):
+        properties = property_schema.get("properties", {})
+        if not isinstance(properties, dict):
             return VerificationResult(is_valid=True)
 
-        for key, nested_value in value.items():
-            nested_schema = nested_properties.get(key)
-            if not isinstance(nested_schema, dict):
+        for key, child in value.items():
+            schema = properties.get(key)
+            if not isinstance(schema, dict):
+                if root and cls._host_authorized_parameter(param_name, key, child):
+                    continue
                 additional = property_schema.get("additionalProperties")
                 if isinstance(additional, dict):
-                    extra_result = cls._validate_value(
-                        f"{param_name}.{key}",
-                        nested_value,
-                        additional,
-                    )
-                    if not extra_result.is_valid:
-                        return extra_result
+                    # Top-level extensions are open. Nested maps constrain values.
+                    if root:
+                        continue
+                    schema = additional
+                elif additional is True or (
+                    additional is not False and "properties" not in property_schema
+                ):
                     continue
-                if not cls._additional_properties_allowed(property_schema):
+                else:
                     return VerificationResult(
                         is_valid=False,
-                        error_message=(f"Unknown parameter for {param_name}: {key}"),
+                        error_message=f"Unknown parameter for {param_name}: {key}",
                     )
-                continue
-            result = cls._validate_value(
-                f"{param_name}.{key}",
-                nested_value,
-                nested_schema,
-            )
+            path = key if root else f"{param_name}.{key}"
+            result = cls._validate_value(path, child, schema)
             if not result.is_valid:
                 return result
         return VerificationResult(is_valid=True)
-
-    @staticmethod
-    def _additional_properties_allowed(schema: dict[str, Any]) -> bool:
-        additional = schema.get("additionalProperties")
-        if isinstance(additional, bool):
-            return additional
-        if isinstance(additional, dict):
-            return True
-        return not isinstance(schema.get("properties"), dict)
 
     @staticmethod
     def _validate_type(

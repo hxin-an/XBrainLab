@@ -336,16 +336,13 @@ class ToolAttemptCoordinator:
 
         tool = self._registry.get(command_name)
         params = dict(params)
-        if _needs_confirmation(tool, context.availability):
-            return ToolAttemptDecision(
-                ToolAttemptAction.CONFIRMATION_REQUIRED,
-                command_name,
-                params,
-                context=context,
-                tool=tool,
-            )
+        action = (
+            ToolAttemptAction.CONFIRMATION_REQUIRED
+            if _needs_confirmation(tool, context.availability)
+            else ToolAttemptAction.EXECUTE
+        )
         return ToolAttemptDecision(
-            ToolAttemptAction.EXECUTE,
+            action,
             command_name,
             params,
             context=context,
