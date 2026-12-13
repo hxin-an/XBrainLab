@@ -5,8 +5,8 @@ from threading import Event
 import mne
 import numpy as np
 import pytest
-import torch
 
+from tests.unit.backend.training.option_inputs import cpu_option_args
 from XBrainLab.backend.application import (
     ApplicationService,
     SaliencyCommand,
@@ -41,20 +41,11 @@ def real_saliency_service(tmp_path, request):
         verbose=False,
     )
     epoch_data = Epochs([Raw("saliency-repeat-epo.fif", epochs)])
-    option = TrainingOption(
-        output_dir=str(tmp_path),
-        optim=torch.optim.Adam,
-        optim_params={},
-        use_cpu=True,
-        gpu_idx=None,
-        epoch=1,
-        bs=getattr(request, "param", 4),
-        lr=0.001,
-        checkpoint_epoch=1,
-        evaluation_option=TrainingEvaluation.VAL_LOSS,
-        repeat_num=1,
-        seed=51,
+    args = cpu_option_args(str(tmp_path), bs=getattr(request, "param", 4))
+    args.update(
+        checkpoint_epoch=1, evaluation_option=TrainingEvaluation.VAL_LOSS, seed=51
     )
+    option = TrainingOption(**args)
     model_holder = ModelHolder(EEGNet, {"f1": 2, "f2": 4, "d": 1})
     holders = []
     for fold in range(2):

@@ -4,6 +4,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from tests.unit.backend.training.option_inputs import cpu_option_args
 from XBrainLab.backend.training.option import (
     TrainingEvaluation,
     TrainingOption,
@@ -30,19 +31,7 @@ def test_class_weighting_helpers_reject_invalid_custom_values_and_stabilize_map_
 
 @pytest.fixture
 def option_args():
-    return {
-        "output_dir": "ok",
-        "optim": torch.optim.Adam,
-        "optim_params": {},
-        "use_cpu": True,
-        "gpu_idx": None,
-        "epoch": 1,
-        "bs": 2,
-        "lr": 0.001,
-        "checkpoint_epoch": 0,
-        "evaluation_option": TrainingEvaluation.LAST_EPOCH,
-        "repeat_num": 1,
-    }
+    return cpu_option_args("ok", bs=2)
 
 
 def test_early_stopping_rejects_last_epoch_and_invalid_boundaries(

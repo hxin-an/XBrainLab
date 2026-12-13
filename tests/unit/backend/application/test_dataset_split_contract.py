@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from tests.unit.backend.application.split_inputs import split_rule
 from XBrainLab.backend.application.dataset_split_preview import DatasetSplitContext
 from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 
@@ -13,14 +14,7 @@ def _payload(**overrides: object) -> dict[str, object]:
         "train_type": "Full Data",
         "is_cross_validation": False,
         "val_splitters": [],
-        "test_splitters": [
-            {
-                "split_type": "By Trial",
-                "split_unit": "Ratio",
-                "value": "0.2",
-                "is_option": True,
-            }
-        ],
+        "test_splitters": [split_rule(is_option=True)],
     }
     payload.update(overrides)
     return payload
@@ -44,16 +38,7 @@ def test_split_specification_rejects_non_boolean_cross_validation(
 def test_split_specification_rejects_non_boolean_rule_enabled_flag() -> None:
     with pytest.raises(TypeError, match="is_option must be a bool"):
         DatasetSplitSpecification.from_payload(
-            _payload(
-                test_splitters=[
-                    {
-                        "split_type": "By Trial",
-                        "split_unit": "Ratio",
-                        "value": "0.2",
-                        "is_option": "false",
-                    }
-                ]
-            )
+            _payload(test_splitters=[split_rule(is_option="false")])
         )
 
 
@@ -80,18 +65,8 @@ def test_structured_split_payload_requires_explicit_train_type_and_cross_validat
 def test_structured_split_payload_rejects_inactive_rules() -> None:
     payload = _payload(
         test_splitters=[
-            {
-                "split_type": "By Trial",
-                "split_unit": "Ratio",
-                "value": "0.2",
-                "is_option": True,
-            },
-            {
-                "split_type": "By Session",
-                "split_unit": "Ratio",
-                "value": "0.2",
-                "is_option": False,
-            },
+            split_rule(is_option=True),
+            split_rule("By Session", is_option=False),
         ]
     )
 
@@ -106,16 +81,7 @@ def test_structured_split_payload_rejects_inactive_rules() -> None:
 def test_split_config_rejects_retired_test_strategies(split_type: str) -> None:
     with pytest.raises(ValueError, match="supported"):
         DatasetSplitSpecification.from_payload(
-            _payload(
-                test_splitters=[
-                    {
-                        "split_type": split_type,
-                        "split_unit": "Ratio",
-                        "value": "0.2",
-                        "is_option": True,
-                    }
-                ]
-            )
+            _payload(test_splitters=[split_rule(split_type, is_option=True)])
         ).to_config()
 
 
@@ -126,14 +92,7 @@ def test_split_config_rejects_retired_test_strategies(split_type: str) -> None:
 def test_individual_subject_split_is_rejected_for_test_or_validation(
     split_field: str,
 ) -> None:
-    splitters = [
-        {
-            "split_type": "By Subject",
-            "split_unit": "Ratio",
-            "value": "0.2",
-            "is_option": True,
-        }
-    ]
+    splitters = [split_rule("By Subject", is_option=True)]
     with pytest.raises(ValueError, match=r"Individual.*Subject"):
         DatasetSplitSpecification.from_payload(
             _payload(train_type="Individual", **{split_field: splitters})
@@ -151,14 +110,7 @@ def test_enabled_split_rule_requires_a_non_empty_supported_value(
     with pytest.raises(ValueError):
         DatasetSplitSpecification.from_payload(
             _payload(
-                test_splitters=[
-                    {
-                        "split_type": "By Trial",
-                        "split_unit": unit,
-                        "value": value,
-                        "is_option": True,
-                    }
-                ]
+                test_splitters=[split_rule(unit=unit, value=value, is_option=True)]
             )
         ).to_config()
 
@@ -202,21 +154,7 @@ def test_split_context_exposes_backend_owned_strategy_availability() -> None:
         DatasetSplitSpecification.from_payload(
             _payload(
                 is_cross_validation=True,
-                test_splitters=[
-                    {
-                        "split_type": "By Trial",
-                        "split_unit": "K Fold",
-                        "value": "2",
-                        "is_option": True,
-                    }
-                ],
-                val_splitters=[
-                    {
-                        "split_type": "By Trial",
-                        "split_unit": "Manual",
-                        "value": "0",
-                        "is_option": True,
-                    }
-                ],
+                test_splitters=[split_rule(unit="K Fold", value="2", is_option=True)],
+                val_splitters=[split_rule(unit="Manual", value="0", is_option=True)],
             )
         ).to_config()

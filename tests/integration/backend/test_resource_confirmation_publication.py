@@ -12,8 +12,10 @@ import mne
 import numpy as np
 import pytest
 
+from tests.integration.backend.training_inputs import one_epoch
 from tests.integration.data_interpretation_support import (
     import_recording_through_interpretation,
+    save_trial_split,
 )
 from XBrainLab.backend.application import (
     data_interpretation_service,
@@ -22,11 +24,9 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
     Command,
-    ConfigureTrainingCommand,
     PreviewInterpretationCommand,
     ReloadInterpretationRecipeCommand,
     ResetSessionCommand,
-    SaveDatasetSplitCommand,
     ScanSourceCommand,
     TrainCommand,
     ValidateInterpretationCommand,
@@ -224,25 +224,10 @@ def _prepare_train(
     service = ApplicationService(Study())
     assert import_recording_through_interpretation(service, eeg_path).ok
     _install_minimal_training_epoch(service)
-    saved = service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.2,
-            val_ratio=0.2,
-            split_strategy="trial",
-            training_mode="individual",
-        )
-    )
+    saved = save_trial_split(service)
     configured = service.execute(
-        ConfigureTrainingCommand(
-            model_name="EEGNet",
-            epoch=1,
-            batch_size=2,
-            learning_rate=0.001,
-            device="cpu",
-            output_dir=str(tmp_path / "training-output"),
-        )
+        one_epoch(tmp_path / "training-output", model_name="EEGNet", device="cpu")
     )
-    assert saved.ok, saved.message
     assert saved.state.dataset.split_spec_saved is True
     assert saved.state.dataset.available is False
     assert configured.ok, configured.message

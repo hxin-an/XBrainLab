@@ -11,10 +11,10 @@ from unittest.mock import MagicMock
 import mne
 import numpy as np
 
+from tests.integration.backend.training_inputs import one_epoch
+from tests.integration.data_interpretation_support import apply_reviewed, execute_ok
 from XBrainLab.backend.application import (
     ApplicationService,
-    ApplyInterpretationCommand,
-    ConfigureTrainingCommand,
     CreateEpochCommand,
     EvaluationPlanIdentity,
     EvaluationRenderRequest,
@@ -26,7 +26,6 @@ from XBrainLab.backend.application import (
     SaveDatasetSplitCommand,
     ScanSourceCommand,
     TrainCommand,
-    ValidateInterpretationCommand,
     training_service,
 )
 from XBrainLab.backend.application.evaluation_render import EvaluationRenderPublisher
@@ -229,20 +228,15 @@ def _run_reviewed_workflow(
 ) -> tuple[ApplicationService, dict[str, Any]]:
     service = ApplicationService()
     try:
-        scan = service.execute(
+        execute_ok(
+            service,
             ScanSourceCommand(
                 source_path=str(source_path or tmp_path),
                 source_hint=source_hint,
-            )
+            ),
+            PreviewInterpretationCommand(choices=choices),
         )
-        preview = service.execute(PreviewInterpretationCommand(choices=choices))
-        validation = service.execute(ValidateInterpretationCommand())
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-        assert scan.ok, scan.message
-        assert preview.ok, preview.message
-        assert validation.ok, validation.message
-        assert applied.ok, applied.message
+        applied = apply_reviewed(service)
         assert applied.state.interpretation.epoch_handoff["supervised_ready"] is True
 
         epoch = service.execute(CreateEpochCommand(t_min=0.0, t_max=0.25))
@@ -262,14 +256,7 @@ def _run_reviewed_workflow(
         assert service.study.datasets == []
 
         configured = service.execute(
-            ConfigureTrainingCommand(
-                model_name="EEGNet",
-                epoch=1,
-                batch_size=2,
-                learning_rate=0.001,
-                device="cpu",
-                output_dir=str(tmp_path / "training-output"),
-            )
+            one_epoch(tmp_path / "training-output", model_name="EEGNet", device="cpu")
         )
 
         def publish_training_identity(**_kwargs: Any) -> int:

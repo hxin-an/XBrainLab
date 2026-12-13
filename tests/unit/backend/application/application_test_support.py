@@ -14,6 +14,7 @@ import torch
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
 )
+from tests.unit.backend.training.option_inputs import cpu_option_args
 from XBrainLab.backend.application import (
     ApplicationService,
     CommandResult,
@@ -26,7 +27,7 @@ from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.model_holder import ModelHolder
-from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.option import TrainingOption
 from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
@@ -124,19 +125,7 @@ def _valid_model_holder() -> ModelHolder:
 
 
 def _valid_training_option(*, batch_size: int = 4) -> TrainingOption:
-    return TrainingOption(
-        output_dir="./test-output",
-        optim=torch.optim.Adam,
-        optim_params={},
-        use_cpu=True,
-        gpu_idx=None,
-        epoch=1,
-        bs=batch_size,
-        lr=0.001,
-        checkpoint_epoch=0,
-        evaluation_option=TrainingEvaluation.LAST_EPOCH,
-        repeat_num=1,
-    )
+    return TrainingOption(**cpu_option_args("./test-output", bs=batch_size))
 
 
 def _publish_mock_training_identity(service: ApplicationService) -> None:

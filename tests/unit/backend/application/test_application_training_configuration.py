@@ -198,6 +198,18 @@ def test_training_resource_preview_begin_is_nonblocking_and_exactly_owned() -> N
     service.close()
 
 
+def _small_eegnet():
+    return ConfigureTrainingCommand(
+        model_name="EEGNet",
+        model_params={"f1": 2, "f2": 4, "d": 1},
+        epoch=2,
+        batch_size=2,
+        learning_rate=0.001,
+        optimizer="Adam",
+        device="cpu",
+    )
+
+
 def test_lazy_training_service_import_configures_after_epoch_preparation() -> None:
     service = ApplicationService(Study())
     service.study.data_manager.epoch_data = _positive_epoch_data()
@@ -207,15 +219,7 @@ def test_lazy_training_service_import_configures_after_epoch_preparation() -> No
     assert "training_commands" not in vars(service)
 
     configured = service.execute(
-        ConfigureTrainingCommand(
-            model_name="EEGNet",
-            model_params={"f1": 2, "f2": 4, "d": 1},
-            epoch=2,
-            batch_size=2,
-            learning_rate=0.001,
-            optimizer="Adam",
-            device="cpu",
-        ),
+        _small_eegnet(),
         expected_publication_generation=publication.generation,
     )
 
@@ -231,14 +235,8 @@ def test_configure_training_rejects_early_stopping_without_proven_validation() -
     service = ApplicationService(Study())
 
     result = service.execute(
-        ConfigureTrainingCommand(
-            model_name="EEGNet",
-            model_params={"f1": 2, "f2": 4, "d": 1},
-            epoch=2,
-            batch_size=2,
-            learning_rate=0.001,
-            optimizer="Adam",
-            device="cpu",
+        replace(
+            _small_eegnet(),
             evaluation_option="Best validation loss",
             early_stopping_enabled=True,
         )

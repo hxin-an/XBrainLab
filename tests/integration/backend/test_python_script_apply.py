@@ -6,9 +6,9 @@ from tests.integration import script_study as scripts
 from tests.integration.backend.test_application_service_workflow import (
     _write_synthetic_raw_fif,
 )
+from tests.integration.backend.training_inputs import one_epoch
 from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
-    ConfigureTrainingCommand,
     EvaluateCommand,
     PreprocessCommand,
     PreviewInterpretationCommand,
@@ -215,14 +215,11 @@ def test_completed_pipeline_rollback_retry_and_read_after_source_closes(
         )
         scripts.split_trials(staged_session)
         for command in (
-            ConfigureTrainingCommand(
+            one_epoch(
+                tmp_path / "weights",
                 model_name="EEGNet",
-                epoch=1,
-                batch_size=2,
-                learning_rate=0.001,
                 seed=42,
                 device="cpu",
-                output_dir=str(tmp_path / "weights"),
                 evaluation_option="val_acc",
             ),
             TrainCommand(confirmed=True, interactive=False),

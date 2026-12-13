@@ -12,8 +12,11 @@ import pytest
 from scipy.io import savemat
 
 from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
+from tests.integration.backend.training_inputs import one_epoch
 from tests.integration.data_interpretation_support import (
+    execute_ok,
     import_recording_through_interpretation,
+    save_trial_split,
 )
 from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.application import (
@@ -717,14 +720,7 @@ def test_application_service_load_epoch_saved_split_workflow(tmp_path, service_f
     assert model_result.state.training.has_model is True
     assert service.get_capabilities().get(CommandName.TRAIN).available is False
 
-    training_result = service.execute(
-        ConfigureTrainingCommand(
-            epoch=1,
-            batch_size=2,
-            learning_rate=0.001,
-            output_dir=str(tmp_path / "training-output"),
-        ),
-    )
+    training_result = service.execute(one_epoch(tmp_path / "training-output"))
     assert training_result.ok is True
     assert training_result.state.training.has_training_option is True
     assert service.get_capabilities().get(CommandName.TRAIN).available is True
@@ -876,13 +872,7 @@ def test_montage_preserves_real_epoch_channels_and_locks_replacement_afterward(
     assert generated.ok is True
     assert generated.state.dataset.split_materialized is False
     assert service.execute(
-        ConfigureTrainingCommand(
-            model_name="EEGNet",
-            epoch=1,
-            batch_size=2,
-            learning_rate=0.001,
-            output_dir=str(tmp_path / "montage-lock-training-output"),
-        )
+        one_epoch(tmp_path / "montage-lock-training-output", model_name="EEGNet")
     ).ok
     trained = service.execute(TrainCommand(confirmed=True, interactive=False))
     assert trained.ok is True
@@ -920,8 +910,7 @@ def test_application_service_accepts_dialog_split_specification_and_updates_read
     fif_path = _write_synthetic_raw_fif(tmp_path)
 
     _apply_synthetic_internal_event_interpretation(service, fif_path)
-    assert service.execute(_normalize()).ok is True
-    assert service.execute(_motor_epochs(t_max=1.3)).ok is True
+    execute_ok(service, _normalize(), _motor_epochs(t_max=1.3))
 
     dialog_like_config = {
         "train_type": "Full Data",
@@ -954,17 +943,7 @@ def test_application_service_accepts_dialog_split_specification_and_updates_read
     assert dataset_result.state.dataset.active_split_summary == {}
 
     assert service.execute(ConfigureTrainingCommand(model_name="EEGNet")).ok is True
-    assert (
-        service.execute(
-            ConfigureTrainingCommand(
-                epoch=1,
-                batch_size=2,
-                learning_rate=0.001,
-                output_dir=str(tmp_path / "training-output"),
-            ),
-        ).ok
-        is True
-    )
+    execute_ok(service, one_epoch(tmp_path / "training-output"))
     assert service.get_capabilities().get(CommandName.TRAIN).available is True
 
 
@@ -975,18 +954,11 @@ def test_dataset_replacement_rejects_invalid_split_then_can_commit(
     fif_path = _write_synthetic_raw_fif(tmp_path)
 
     _apply_synthetic_internal_event_interpretation(service, fif_path)
-    assert service.execute(_normalize()).ok
-    assert service.execute(_motor_epochs(t_max=1.3)).ok
+    execute_ok(service, _normalize(), _motor_epochs(t_max=1.3))
     initial = service.execute(_individual_trial_split())
     assert initial.ok is True
     assert service.execute(
-        ConfigureTrainingCommand(
-            model_name="EEGNet",
-            epoch=1,
-            batch_size=2,
-            learning_rate=0.001,
-            output_dir=str(tmp_path / "replacement-training-output"),
-        )
+        one_epoch(tmp_path / "replacement-training-output", model_name="EEGNet")
     ).ok
     initial_train = service.execute(TrainCommand(confirmed=True, interactive=False))
     assert initial_train.ok is True
@@ -1019,16 +991,8 @@ def test_dataset_replacement_rejects_invalid_split_then_can_commit(
     assert invalid_specification.state.active_training == (
         before_replacement.active_training
     )
-    committed_specification = service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.2,
-            val_ratio=0.2,
-            split_strategy="trial",
-            training_mode="individual",
-        ),
-    )
+    committed_specification = save_trial_split(service)
 
-    assert committed_specification.ok is True
     assert committed_specification.state.dataset.split_materialized is False
     assert committed_specification.state.dataset.active_split_summary == old_summary
 
@@ -1060,27 +1024,15 @@ def test_dataset_replacement_fences_plan_generation_across_real_publication(
     fif_path = _write_synthetic_raw_fif(tmp_path)
 
     _apply_synthetic_internal_event_interpretation(service, fif_path)
-    assert service.execute(_normalize()).ok
-    assert service.execute(_motor_epochs(t_max=1.3)).ok
-    assert service.execute(_individual_trial_split()).ok
-    assert service.execute(ConfigureTrainingCommand(model_name="EEGNet")).ok
-    assert service.execute(
-        ConfigureTrainingCommand(
-            epoch=1,
-            batch_size=2,
-            learning_rate=0.001,
-            output_dir=str(tmp_path / "atomic-replacement-output"),
-        ),
-    ).ok
-    replacement_specification = service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.2,
-            val_ratio=0.2,
-            split_strategy="trial",
-            training_mode="individual",
-        )
+    execute_ok(
+        service,
+        _normalize(),
+        _motor_epochs(t_max=1.3),
+        _individual_trial_split(),
+        ConfigureTrainingCommand(model_name="EEGNet"),
+        one_epoch(tmp_path / "atomic-replacement-output"),
     )
-    assert replacement_specification.ok is True
+    replacement_specification = save_trial_split(service)
     assert replacement_specification.state.dataset.split_materialized is False
 
     manager = service.study.training_manager

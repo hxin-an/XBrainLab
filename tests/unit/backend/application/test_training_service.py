@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from tests.unit.backend.training import plan_fixtures
+from tests.unit.backend.training.option_inputs import cpu_option_args
 from XBrainLab.backend.application import resource_guard
 from XBrainLab.backend.application import (
     training_resource_receipt as training_receipt_module,
@@ -259,22 +260,14 @@ def _class_weighting_option(
     custom_class_weights: dict[str, float],
     fingerprint: str | None,
 ):
-    return training_option_module.TrainingOption(
-        output_dir="./tmp-output",
-        optim=torch.optim.Adam,
-        optim_params={},
-        use_cpu=True,
-        gpu_idx=None,
-        epoch=1,
-        bs=1,
-        lr=0.001,
-        checkpoint_epoch=0,
+    args = cpu_option_args("./tmp-output", bs=1)
+    args.update(
         evaluation_option=training_option_module.TrainingEvaluation.VAL_LOSS,
-        repeat_num=1,
         class_weight_mode=mode,
         custom_class_weights=custom_class_weights,
         class_map_fingerprint_value=fingerprint,
     )
+    return training_option_module.TrainingOption(**args)
 
 
 def test_training_service_configures_model_and_options() -> None:
@@ -325,19 +318,28 @@ def test_training_service_configures_model_and_options() -> None:
     }
 
 
+@pytest.fixture
+def optimizer_command(tmp_path):
+    return ConfigureTrainingCommand(
+        epoch=2,
+        batch_size=4,
+        learning_rate=0.01,
+        device="cpu",
+        output_dir=str(tmp_path),
+    )
+
+
 @pytest.mark.parametrize("optimizer", ["Adam", "AdamW", "SGD"])
-def test_real_service_accepts_supported_optimizer_settings(optimizer, tmp_path):
+def test_real_service_accepts_supported_optimizer_settings(
+    optimizer, optimizer_command
+):
     service = ApplicationService(Study())
     try:
         result = service.execute(
-            ConfigureTrainingCommand(
-                epoch=2,
-                batch_size=4,
-                learning_rate=0.01,
-                device="cpu",
+            replace(
+                optimizer_command,
                 optimizer=optimizer,
                 optimizer_params={"weight_decay": 0.1},
-                output_dir=str(tmp_path),
             )
         )
         assert result.ok, result.message
@@ -362,21 +364,14 @@ def test_real_service_accepts_supported_optimizer_settings(optimizer, tmp_path):
     ],
 )
 def test_real_service_rejects_invalid_optimizer_without_replacing_configuration(
-    optimizer, parameters, tmp_path
+    optimizer, parameters, optimizer_command
 ):
     service = ApplicationService(Study())
-    command = ConfigureTrainingCommand(
-        epoch=2,
-        batch_size=4,
-        learning_rate=0.01,
-        device="cpu",
-        output_dir=str(tmp_path),
-    )
     try:
-        assert service.execute(command).ok
+        assert service.execute(optimizer_command).ok
         before_snapshot = service.get_state().training.training_option
         result = service.execute(
-            replace(command, optimizer=optimizer, optimizer_params=parameters)
+            replace(optimizer_command, optimizer=optimizer, optimizer_params=parameters)
         )
         assert not result.ok
         assert service.get_state().training.training_option == before_snapshot
@@ -385,6 +380,18 @@ def test_real_service_rejects_invalid_optimizer_without_replacing_configuration(
         assert isinstance(retained.get_optim(torch.nn.Linear(1, 1)), torch.optim.Adam)
     finally:
         service.close()
+
+
+def _early_stopping_command():
+    return ConfigureTrainingCommand(
+        epoch=2,
+        batch_size=4,
+        learning_rate=0.001,
+        optimizer="Adam",
+        device="cpu",
+        evaluation_option="Best validation loss",
+        early_stopping_enabled=True,
+    )
 
 
 def test_configure_early_stopping_accepts_saved_unmaterialized_validation_preview() -> (
@@ -401,17 +408,7 @@ def test_configure_early_stopping_accepts_saved_unmaterialized_validation_previe
     service, _ = _service(get_state=lambda: state)
 
     message, _diagnostics = _expect_payload(
-        service.handle_configure_training(
-            ConfigureTrainingCommand(
-                epoch=2,
-                batch_size=4,
-                learning_rate=0.001,
-                optimizer="Adam",
-                device="cpu",
-                evaluation_option="Best validation loss",
-                early_stopping_enabled=True,
-            )
-        )
+        service.handle_configure_training(_early_stopping_command())
     )
 
     assert message == "Training configured."
@@ -448,17 +445,7 @@ def test_configure_early_stopping_fails_closed_on_authoritative_split_count(
     with pytest.raises(
         PreconditionError, match=r"^Early stopping requires a validation split$"
     ):
-        service.handle_configure_training(
-            ConfigureTrainingCommand(
-                epoch=2,
-                batch_size=4,
-                learning_rate=0.001,
-                optimizer="Adam",
-                device="cpu",
-                evaluation_option="Best validation loss",
-                early_stopping_enabled=True,
-            )
-        )
+        service.handle_configure_training(_early_stopping_command())
 
     assert training.training_option is None
 
@@ -526,14 +513,7 @@ def test_configure_custom_weights_require_the_current_reviewed_class_names() -> 
 
     with pytest.raises(PreconditionError, match="do not match"):
         service.handle_configure_training(
-            ConfigureTrainingCommand(
-                epoch=2,
-                batch_size=4,
-                learning_rate=0.001,
-                device="cpu",
-                class_weight_mode="custom",
-                custom_class_weights={"left": 1.0, "unknown": 2.0},
-            )
+            replace(command, custom_class_weights={"left": 1.0, "unknown": 2.0})
         )
 
 
@@ -1228,21 +1208,11 @@ def test_training_service_returns_warning_before_start_and_requires_confirmation
     }
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 90_000)
 
-    with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as raised:
-        service.handle_train(TrainCommand(confirmed=True))
-
+    receipt = _issue_receipt(service)
     assert training.started is False
-    assert raised.value.diagnostics["resource_preflight"]["risk_level"] == "warning"
-    token = raised.value.diagnostics["resource_preflight"]["confirmation_token"]
-
+    assert receipt["risk_level"] == "warning"
     message, payload = _expect_payload(
-        service.handle_train(
-            TrainCommand(
-                confirmed=True,
-                resource_preflight_confirmed=True,
-                resource_preflight_token=token,
-            ),
-        ),
+        service.handle_train(_confirmed_training(receipt["confirmation_token"]))
     )
 
     assert message == "Training started."

@@ -18,6 +18,7 @@ from tests.unit.backend.application.application_test_support import (
     _valid_training_option,
 )
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
+from tests.unit.backend.application.split_inputs import split_rule
 from XBrainLab.backend.application import (
     ApplicationService,
     CommandName,
@@ -70,20 +71,8 @@ def _specification(*, ratio: str = "0.2") -> DatasetSplitSpecification:
         {
             "train_type": "Individual",
             "is_cross_validation": False,
-            "val_splitters": [
-                {
-                    "split_type": "By Trial",
-                    "split_unit": "Ratio",
-                    "value": ratio,
-                }
-            ],
-            "test_splitters": [
-                {
-                    "split_type": "By Trial",
-                    "split_unit": "Ratio",
-                    "value": ratio,
-                }
-            ],
+            "val_splitters": [split_rule(value=ratio)],
+            "test_splitters": [split_rule(value=ratio)],
         }
     )
 
@@ -190,18 +179,12 @@ def _cross_validation_specification(
             "train_type": train_type.value,
             "is_cross_validation": True,
             "val_splitters": [
-                {
-                    "split_type": validation_type.value,
-                    "split_unit": SplitUnit.RATIO.value,
-                    "value": "0.25",
-                }
+                split_rule(
+                    validation_type.value, unit=SplitUnit.RATIO.value, value="0.25"
+                )
             ],
             "test_splitters": [
-                {
-                    "split_type": test_type.value,
-                    "split_unit": SplitUnit.KFOLD.value,
-                    "value": "2",
-                }
+                split_rule(test_type.value, unit=SplitUnit.KFOLD.value, value="2")
             ],
         }
     )
@@ -624,20 +607,19 @@ def test_mixed_trial_provenance_is_rejected_by_preview_and_unreviewed_prepare(
             "train_type": "Full Data",
             "is_cross_validation": False,
             "val_splitters": [
-                {
-                    "split_type": ValSplitByType.TRIAL.value,
-                    "split_unit": SplitUnit.RATIO.value,
-                    "value": "0.2",
-                    "is_option": True,
-                }
+                split_rule(
+                    ValSplitByType.TRIAL.value,
+                    unit=SplitUnit.RATIO.value,
+                    is_option=True,
+                )
             ],
             "test_splitters": [
-                {
-                    "split_type": SplitByType.SESSION.value,
-                    "split_unit": SplitUnit.RATIO.value,
-                    "value": "0.5",
-                    "is_option": True,
-                }
+                split_rule(
+                    SplitByType.SESSION.value,
+                    unit=SplitUnit.RATIO.value,
+                    value="0.5",
+                    is_option=True,
+                )
             ],
         }
     )
@@ -886,13 +868,7 @@ def test_recommendation_preserves_only_manual_fields_across_split_transition(
             "train_type": "Individual",
             "is_cross_validation": False,
             "val_splitters": [],
-            "test_splitters": [
-                {
-                    "split_type": "By Trial",
-                    "split_unit": "Ratio",
-                    "value": "0.2",
-                }
-            ],
+            "test_splitters": [split_rule()],
         }
     )
     next_generation = service.get_view_publication().generation

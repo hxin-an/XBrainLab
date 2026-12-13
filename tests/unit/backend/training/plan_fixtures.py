@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.unit.backend.training.option_inputs import cpu_option_args
 from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.splitting.allocation import DatasetGenerator
@@ -76,17 +77,12 @@ def model_holder():
 
 @pytest.fixture
 def training_option(tmp_path):
-    args = {
-        "output_dir": str(tmp_path / "training-output"),
-        "optim": torch.optim.Adam,
-        "optim_params": {},
-        "use_cpu": True,
-        "gpu_idx": None,
-        "epoch": 10,
-        "bs": BS,
-        "lr": 0.01,
-        "checkpoint_epoch": 2,
-        "evaluation_option": TrainingEvaluation.VAL_LOSS,
-        "repeat_num": 5,
-    }
+    args = cpu_option_args(str(tmp_path / "training-output"), bs=BS)
+    args.update(
+        epoch=10,
+        lr=0.01,
+        checkpoint_epoch=2,
+        evaluation_option=TrainingEvaluation.VAL_LOSS,
+        repeat_num=5,
+    )
     return TrainingOption(**args)

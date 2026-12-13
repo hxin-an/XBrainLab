@@ -12,6 +12,7 @@ from tests.unit.backend.application.application_test_support import (
     _positive_epoch_data,
 )
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
+from tests.unit.backend.application.split_inputs import split_rule
 from XBrainLab.backend.application import (
     ApplicationService,
     ClearDatasetsCommand,
@@ -216,14 +217,13 @@ def test_training_split_preparation_audits_custom_trial_protocol():
     generator = MagicMock()
     generator.generate.return_value = [dataset]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
-    rule = {"split_type": "By Trial", "split_unit": "Ratio", "value": "0.2"}
     saved = service.execute(
         SaveDatasetSplitCommand(
             split_config={
                 "train_type": "Individual",
                 "is_cross_validation": False,
-                "val_splitters": [dict(rule)],
-                "test_splitters": [dict(rule)],
+                "val_splitters": [split_rule()],
+                "test_splitters": [split_rule()],
             }
         )
     )

@@ -6,12 +6,13 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from tests.unit.backend.training.option_inputs import cpu_option_args
 from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.splitting.config import DataSplittingConfig
 from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.training.model_holder import ModelHolder
-from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.option import TrainingOption
 from XBrainLab.backend.training.state import TrainingOutcomeState
 from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import TrainingPlanHolder
@@ -65,19 +66,9 @@ def _real_holder(tmp_path: Path, name: str) -> TrainingPlanHolder:
     assert set(np.flatnonzero(dataset.train_mask)) == {0, 1}
     assert set(np.flatnonzero(dataset.val_mask)) == set()
 
-    option = TrainingOption(
-        output_dir=str(tmp_path / name),
-        optim=torch.optim.SGD,
-        optim_params={},
-        use_cpu=True,
-        gpu_idx=None,
-        epoch=1,
-        bs=2,
-        lr=0.1,
-        checkpoint_epoch=0,
-        evaluation_option=TrainingEvaluation.LAST_EPOCH,
-        repeat_num=1,
-    )
+    args = cpu_option_args(str(tmp_path / name), bs=2)
+    args.update(optim=torch.optim.SGD, lr=0.1)
+    option = TrainingOption(**args)
     return TrainingPlanHolder(
         ModelHolder(TinyClassifier, {}),
         dataset,

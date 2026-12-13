@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.unit.backend.training.option_inputs import cpu_option_args
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyMontageCommand,
@@ -104,19 +105,7 @@ class _SaliencyEpochData:
 
 
 def _training_option() -> TrainingOption:
-    return TrainingOption(
-        output_dir="./test-output",
-        optim=torch.optim.Adam,
-        optim_params={},
-        use_cpu=True,
-        gpu_idx=None,
-        epoch=1,
-        bs=1,
-        lr=0.001,
-        checkpoint_epoch=0,
-        evaluation_option=TrainingEvaluation.LAST_EPOCH,
-        repeat_num=1,
-    )
+    return TrainingOption(**cpu_option_args("./test-output", bs=1))
 
 
 def _eval_record(*, with_saliency: bool, saliency_value: float = 1.0) -> EvalRecord:
@@ -346,23 +335,17 @@ def test_real_mne_eegnet_all_finished_compute_republishes_coverage(
         list(channel_names),
         [tuple(channel["loc"][:3]) for channel in info["chs"]],
     )
-    option = TrainingOption(
-        output_dir=str(tmp_path),
-        optim=torch.optim.Adam,
-        optim_params={},
-        use_cpu=True,
-        gpu_idx=None,
+    args = cpu_option_args(str(tmp_path), bs=4)
+    args.update(
         epoch=5,
-        bs=4,
-        lr=0.001,
         checkpoint_epoch=1,
         evaluation_option=TrainingEvaluation.VAL_LOSS,
-        repeat_num=1,
         seed=20260906,
         early_stopping_enabled=True,
         early_stopping_patience=1,
         early_stopping_min_delta=1_000_000.0,
     )
+    option = TrainingOption(**args)
     model_holder = ModelHolder(EEGNet, {"f1": 2, "f2": 4, "d": 1})
     config = DataSplittingConfig(TrainingType.IND, True, [], [])
 
