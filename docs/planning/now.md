@@ -16,6 +16,18 @@
 缺陷修理後回到尚未完成的替換。正確性與剩餘複雜度分開審查，兩者都包含未改路徑。
 工作從原始入口追到輸出、取消及釋放。以變動的資料、可觀察失敗和獨立消費者判斷保留理由。
 
+## 整合阻擋與處理順序
+
+f28d8720 在 Linux、Windows 與 macOS CI 的巢狀暫存庫繼承上層 pytest 根目錄，十六個交付驗證案例在共用準備階段失敗。
+Windows 專案內目錄及 Linux 最小實例均重現。由暫存庫固定自身測試根目錄，保留正式選取器精確比對。
+修正後在 Windows 巢狀環境 222 項通過、外置 65 項通過，各略過兩項 POSIX 專屬測試。
+保留錯置案例名稱和偽造結果的拒絕測試。整合提交仍須通過三平台與 Linux 彙整。
+同批移除未接線斷言及未使用的切分操作，合併重複事件觀察、設定驗證及 Windows 原生宣告。
+釐清獨立審查的讀取順序、平行成本和正式模型記錄前置條件，補 MOABB 品質設定負例。
+清理結案另要求 Git 工作樹完全乾淨。一般交付紀錄允許的未暫存根目錄 settings.json 在這項檢查仍會阻擋。
+遇到此情況以同一提交的乾淨工作樹核對，保留原設定並揭露差異。
+保留 GUI、既有資料與指紋。只在整合版本核對同版全部交付要求後才進入集中手測。
+
 ## 已比對的設計
 
 - 共用發布由協調者核對前後世代，穩定讀取由四次降至兩次，持續失穩最多六次。
@@ -73,11 +85,11 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 目前為 **checkpoint**。表列已覆核的變更與可重驗的反例。第 0–9 階段各留一項跨檔保留理由的完整性核對，
 不得把抽樣覆核或未改檔的靜態盤點視作全檔放行。第 10 階段另有數量及同版整合驗證兩項未決。
 
-覆核版本 814903d2477f8a34bf9e994fbeb6fdb99d443982
+覆核版本 c23e9504083f29e0ae7bc5e8e10dabf5eafe7d26
 
 | 階段 | 施工內容 | 未決數 | 方案與證據 | 測試與觀察 | 作者 | 非作者覆核 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 0 | Harness、Skills、Workflow | 1 | .agents/workflows/refactor-slice.md:3 移除串行限制，先作整體估算再按依賴工作 | tests/unit/scripts/test_audit_agent_guidance.py:55 核對版本綁定，未宣稱新對話接手驗證 | root | tests_design 範圍覆核，待完整性核對 |
+| 0 | Harness、Skills、Workflow | 1 | .agents/workflows/refactor-slice.md:3 移除串行限制，先作整體估算再按依賴工作 | tests/unit/scripts/test_audit_agent_guidance.py:55 核對版本綁定，未宣稱新對話接手驗證 | root | desktop_design 覆核指引差異，待完整性核對 |
 | 1 | 架構及模組介面 | 1 | docs/architecture/README.md:22 分開 Study、服務、結果發布與 UI 進度 | tests/unit/test_architecture_compliance.py:102 保留禁止應用層直接取 controller 的規則 | root | desktop_design |
 | 2 | 腳本、CI、安裝 | 1 | scripts/dev/handoff_gate_spec.py:296 驗證與執行共用選取範圍 | tests/unit/scripts/test_handoff_evidence_recorder.py:807 拒收無關通過結果 | root | tests_design |
 | 3 | Study、Command、Query、發布 | 1 | XBrainLab/backend/application/view_publication.py:499 合併重試，保留不穩定時的拒絕 | tests/unit/backend/application/test_application_publication.py:275 狀態與能力同世代 | root | desktop_design |
@@ -88,6 +100,13 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 | 8 | Assistant、RAG、工具、Python | 1 | XBrainLab/llm/core/model_download_lifecycle.py:549 完成通知前釋放清除目標 | tests/unit/llm/core/test_model_download_lifecycle.py:647 失敗提示內重試可再啟動 | root | desktop_design |
 | 9 | 共用 UI、資源與非同步 | 1 | XBrainLab/ui/panels/evaluation/panel.py:204 由發布紀錄持有計時器 | tests/unit/ui/test_evaluation_publication_refresh.py:578 關閉時取消排隊刷新 | root | tests_design |
 | 10 | 跨模組整合與全域重複設計 | 2 | scripts/validation/run_ui_native_render_stress.py:642 實際觀察兩種工作完成訊號 | tests/unit/scripts/native_stress_probes.py:79 注入關閉後才送達的完成回呼 | desktop_design | tests_design |
+
+非作者按 f28d8720 的 109 個千行檔及 25 個高複雜度函式逐項挑戰保留理由。
+其中三個函式降到門檻內，移除未生效的斷言及切分測試分支。訓練輸入以 516 組比對，
+對話框以 48 組離屏影像比對。保留兩個結果面板各自的初始化，兩者查詢與訂閱型別不同，
+共用預設值接線須再傳遞三種介面和不同的發布回呼，無法簡化選取或接收策略。
+對修正差異另由 tests_design 覆核產品和測試，desktop_design 覆核指引及腳本測試。
+上述覆核不涵蓋每個較小函式的獨立去留判斷，尤其仍有 209 個高模擬訊號。
 
 ## 跨階段驗收範圍
 
@@ -130,21 +149,21 @@ python -m scripts.validation.run_public_cross_source_training_smoke --strict --f
 
 ## 尚未達成的目標
 
-以 814903d2 的 Git 內容核算。Python 共 473,599 行，產品 188,017、測試 238,346、腳本 47,236。
-相對 a5e88b57 共減 47,389 行（9.10%），分別減 12,390、27,130、7,869。20% 仍差 56,809 行。
+以 c23e9504 的 Git 內容核算。Python 共 473,513 行，產品 187,992、測試 238,285、腳本 47,236。
+相對 a5e88b57 共減 47,475 行（9.11%），分別減 12,415、27,191、7,869。20% 仍差 56,723 行。
 29,335 行固定上游模型計入產品分母。以下靜態候選計數排除該上游程式，C901 含 noqa。
 
-| 項目 | a5e88b57 | 5a933218 | 814903d2 |
+| 項目 | a5e88b57 | 5a933218 | c23e9504 |
 | --- | ---: | ---: | ---: |
 | 超過千行的檔案 | 129 | 112 | 109 |
-| C901 大於 15 的函式 | 71 | 27 | 25 |
-| 超過 60 行的函式 | 1,194 | 941 | 886 |
-| 含四次以上模擬或替換呼叫的測試函式，含 setattr 與輔助函式 | 321 | 244 | 210 |
+| C901 大於 15 的函式 | 71 | 27 | 22 |
+| 超過 60 行的函式 | 1,194 | 941 | 885 |
+| 含四次以上模擬或替換呼叫的測試函式，含 setattr 與輔助函式 | 321 | 244 | 209 |
 
 對 5a933218 無新增或惡化的千行檔及 C901 大於 15 的函式。高模擬訊號含真實外部依賴隔離。
 獨立檢視 767827be 的 6,584 個測試函式，同檔無完全相同的本體。忽略常數且把重複頂層敘述
 理想化為單行呼叫，毛差 4,144 行，尚未扣共用實作。產品及腳本中只有單一呼叫的函式共 4,195 行，
-包含公開入口及必要轉換。這些結果不足以證明可再刪 56,809 行，也沒有證明現況已最簡。
+包含公開入口及必要轉換。這些結果不足以證明可再刪 56,723 行，也沒有證明現況已最簡。
 
 下一步查同版 CI、134 個必要匯入案例、原生桌面及真模型。跨檔審查須區分已核對的替代方案、
 僅靜態掃描的部分與仍需判斷的責任。依結果回到相關階段，保留反例與適用範圍。
