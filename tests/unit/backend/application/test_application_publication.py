@@ -285,95 +285,64 @@ def test_view_publication_keeps_state_and_capabilities_on_one_generation() -> No
     assert after.capabilities == build_capability_policy(after.state)
 
 
+@pytest.mark.parametrize("source_hint", ["bids", "auto"])
 def test_bids_catalog_only_scan_preserves_application_publication(
-    tmp_path: Path,
+    tmp_path: Path, source_hint: str
 ) -> None:
-    bids_root = tmp_path / "bids"
-    eeg_dir = bids_root / "sub-01" / "eeg"
+    eeg_dir = tmp_path / "sub-01" / "eeg"
     eeg_dir.mkdir(parents=True)
-    (bids_root / "dataset_description.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "dataset_description.json").write_text("{}", encoding="utf-8")
     (eeg_dir / "sub-01_task-P300_eeg.set").write_bytes(b"catalog only")
     service = ApplicationService(Study())
     delivered = []
     service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, delivered.append)
     before = service.get_view_publication()
-
-    result = service.execute(
-        ScanSourceCommand(
-            source_path=str(bids_root),
-            source_hint="bids",
-            catalog_only=True,
-        )
+    command = ScanSourceCommand(
+        source_path=str(tmp_path), source_hint=source_hint, catalog_only=True
     )
-    after = service.get_view_publication()
+    try:
+        for attempt in range(2):
+            result = service.execute(command)
+            assert result.ok is True
+            if source_hint == "auto":
+                assert result.diagnostics["payload_type"] == "source_classification"
+                assert result.diagnostics["source_kind"] == "bids"
+            assert result.diagnostics["bids_subject_catalog"]["subject_count"] == 1
+            assert result.state == before.state
+            assert service.get_view_publication() == before
+            assert delivered == [before]
+            if attempt == 0:
+                assert service.acknowledge_view_publication_delivery(before.revision)
+    finally:
+        service.close()
 
-    assert result.ok is True
-    assert result.diagnostics["bids_subject_catalog"]["subject_count"] == 1
-    assert result.state == before.state
-    assert after == before
-    assert delivered == [before]
-    assert service.acknowledge_view_publication_delivery(before.revision) is True
 
-    repeated = service.execute(
-        ScanSourceCommand(
-            source_path=str(bids_root),
-            source_hint="bids",
-            catalog_only=True,
+@pytest.mark.parametrize("kind", ["file", "folder"])
+def test_auto_catalog_classifies_without_publication(tmp_path: Path, kind: str) -> None:
+    source = tmp_path
+    if kind == "file":
+        source = tmp_path / "recording.vhdr"
+        source.write_text(
+            "Brain Vision Data Exchange Header File Version 1.0", encoding="utf-8"
         )
-    )
-
-    assert repeated.ok is True
-    assert service.get_view_publication() == before
-    assert delivered == [before]
-
-
-def test_auto_catalog_only_scan_classifies_generic_folder_without_publication(
-    tmp_path: Path,
-) -> None:
-    source = tmp_path / "generic"
-    source.mkdir()
-    (source / "recording.edf").write_bytes(b"header only")
+    else:
+        (source / "recording.edf").write_bytes(b"header only")
     service = ApplicationService(Study())
-    before = service.get_view_publication()
-
-    result = service.execute(
-        ScanSourceCommand(
-            source_path=str(source),
-            source_hint="auto",
-            catalog_only=True,
+    try:
+        before = service.get_view_publication()
+        result = service.execute(
+            ScanSourceCommand(
+                source_path=str(source), source_hint="auto", catalog_only=True
+            )
         )
-    )
-
-    assert result.ok is True
-    assert result.diagnostics == {
-        "payload_type": "source_classification",
-        "source_kind": "folder",
-    }
-    assert service.get_view_publication() == before
-
-
-def test_auto_catalog_only_scan_classifies_one_file_without_publication(
-    tmp_path: Path,
-) -> None:
-    source = tmp_path / "recording.vhdr"
-    source.write_text(
-        "Brain Vision Data Exchange Header File Version 1.0",
-        encoding="utf-8",
-    )
-    service = ApplicationService(Study())
-    before = service.get_view_publication()
-
-    result = service.execute(
-        ScanSourceCommand(
-            source_path=str(source),
-            source_hint="auto",
-            catalog_only=True,
-        )
-    )
-
-    assert result.ok is True
-    assert result.diagnostics["source_kind"] == "file"
-    assert service.get_view_publication() == before
+        assert result.ok is True
+        assert result.diagnostics == {
+            "payload_type": "source_classification",
+            "source_kind": kind,
+        }
+        assert service.get_view_publication() == before
+    finally:
+        service.close()
 
 
 def test_auto_catalog_only_scan_missing_path_fails_without_partial_interpretation(
@@ -394,32 +363,6 @@ def test_auto_catalog_only_scan_missing_path_fails_without_partial_interpretatio
     after = service.get_view_publication()
     assert after.state.interpretation == before.state.interpretation
     assert after.state.raw == before.state.raw
-
-
-def test_auto_catalog_only_scan_classifies_bids_and_returns_subject_catalog(
-    tmp_path: Path,
-) -> None:
-    bids_root = tmp_path / "bids"
-    eeg_dir = bids_root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True)
-    (bids_root / "dataset_description.json").write_text("{}", encoding="utf-8")
-    (eeg_dir / "sub-01_task-P300_eeg.set").write_bytes(b"catalog only")
-    service = ApplicationService(Study())
-    before = service.get_view_publication()
-
-    result = service.execute(
-        ScanSourceCommand(
-            source_path=str(bids_root),
-            source_hint="auto",
-            catalog_only=True,
-        )
-    )
-
-    assert result.ok is True
-    assert result.diagnostics["payload_type"] == "source_classification"
-    assert result.diagnostics["source_kind"] == "bids"
-    assert result.diagnostics["bids_subject_catalog"]["subject_count"] == 1
-    assert service.get_view_publication() == before
 
 
 def test_view_publication_consumers_cannot_mutate_committed_state_or_policy() -> None:
@@ -849,27 +792,51 @@ def test_training_history_query_reuses_live_event_publication(
     assert build.call_count == 1
 
 
+@pytest.mark.parametrize("advance", ["before_admission", "after_admission"])
 def test_training_history_query_rejects_when_training_token_outgrows_publication(
-    monkeypatch,
+    monkeypatch, advance
 ) -> None:
     study = Study()
     trainer = Trainer([])
     study.training_manager.trainer = trainer
     service = ApplicationService(study)
+    published = service.get_view_publication()
     build = MagicMock(wraps=service.state_snapshot.build)
     monkeypatch.setattr(service.state_snapshot, "build", build)
 
-    trainer.add_training_plan_holders([])
-    result = service.execute(
-        QueryStateCommand(query="training_history"),
-    )
+    if advance == "before_admission":
+        trainer.add_training_plan_holders([])
+        result = service.execute(QueryStateCommand(query="training_history"))
+        assert result.diagnostics["query"] == "training_history"
+    else:
+        capture = service.state_snapshot.capture_training_read_boundary
+
+        def advance_after_capture():
+            boundary = capture()
+            monkeypatch.setattr(
+                service.state_snapshot, "capture_training_read_boundary", capture
+            )
+            trainer.add_training_plan_holders([])
+            return boundary
+
+        monkeypatch.setattr(
+            service.state_snapshot,
+            "capture_training_read_boundary",
+            advance_after_capture,
+        )
+        result = service.execute(
+            QueryStateCommand(query="training_history"),
+            expected_publication_generation=published.generation,
+        )
 
     assert result.failed is True
     assert result.error_type is ErrorType.PRECONDITION
     assert result.recoverable is True
     assert result.diagnostics["read_only_query"] is True
-    assert result.diagnostics["query"] == "training_history"
-    assert build.call_count == 0
+    assert result.diagnostics["training_state_changed"]
+    assert result.state == published.state
+    assert result.changed_state == ChangedState()
+    build.assert_not_called()
 
 
 def test_view_publication_health_and_policy_are_atomic_under_concurrent_reads() -> None:

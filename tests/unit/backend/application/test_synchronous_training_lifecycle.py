@@ -465,40 +465,52 @@ def test_start_phase_identity_cannot_be_overwritten_by_completion_diagnostics() 
     assert merged.diagnostics["terminal_outcome"] == "completed"
 
 
-def test_application_service_delegates_deferred_completion_to_coordinator() -> None:
+@pytest.mark.parametrize("interrupt", [None, "completion", "publication"])
+def test_application_service_keeps_training_admitted_until_delivery(
+    monkeypatch, interrupt
+):
     service = ApplicationService(Study())
+    lifecycle = service.synchronous_training_lifecycle
     started = _started_result(handoff_generation=29)
     completed = replace(
         started,
         message="Training completed.",
         diagnostics={"training_handoff_generation": 29},
     )
-    delegated: list[CommandResult] = []
-    background_generations: list[int | None] = []
-    service._execute_serialized = lambda _command: started  # type: ignore[method-assign]
-    service.synchronous_training_lifecycle.complete_deferred = (  # type: ignore[method-assign]
-        lambda result: (
-            delegated.append(result)
-            or (
-                pytest.fail("lifecycle admission lock leaked into deferred wait")
-                if service._synchronous_training_lifecycle_lock.locked()
-                else completed
-            )
-        )
-    )
-    service.wait_for_background_tasks = (  # type: ignore[method-assign]
-        lambda timeout=None, *, training_handoff_generation=None: (
-            pytest.fail("synchronous background wait must be bounded")
-            if timeout is None or timeout <= 0
-            else (background_generations.append(training_handoff_generation) or True)
-        )
-    )
+    stages = []
 
-    result = service.execute(TrainCommand(interactive=False))
+    def checkpoint(stage):
+        assert not lifecycle.wait_until_quiescent(timeout=0)
+        assert not service._synchronous_training_lifecycle_lock.locked()
+        stages.append(stage)
+        if stage == interrupt:
+            raise InterruptedError(stage)
 
-    assert result == completed
-    assert delegated == [started]
-    assert background_generations == [29]
+    def complete(result):
+        assert result is started
+        checkpoint("completion")
+        return completed
+
+    def wait(*, timeout, training_handoff_generation):
+        assert timeout > 0
+        assert training_handoff_generation == 29
+        checkpoint("handoff")
+        return True
+
+    monkeypatch.setattr(service, "_execute_serialized", lambda _command: started)
+    monkeypatch.setattr(lifecycle, "complete_deferred", complete)
+    monkeypatch.setattr(service, "wait_for_background_tasks", wait)
+    monkeypatch.setattr(
+        service, "_publish_committed_view", lambda: checkpoint("publication")
+    )
+    command = TrainCommand(interactive=False)
+    if interrupt:
+        with pytest.raises(InterruptedError, match=interrupt):
+            service.execute(command)
+    else:
+        assert service.execute(command) == completed
+        assert stages == ["completion", "handoff", "publication"]
+    assert lifecycle.wait_until_quiescent(timeout=0)
 
 
 def test_application_services_share_one_study_training_admission_lock() -> None:

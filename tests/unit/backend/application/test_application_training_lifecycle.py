@@ -381,52 +381,19 @@ def test_wait_for_background_tasks_waits_for_saliency_job() -> None:
     )
 
 
-def test_wait_for_background_tasks_retries_terminal_reconciliation_after_empty_ledger(
-    monkeypatch,
+@pytest.mark.parametrize("recovered", [False, True])
+def test_background_wait_requires_terminal_reconciliation_after_empty_ledger(
+    monkeypatch, recovered
 ) -> None:
-    """A transient monitor refresh failure cannot look like an idle success."""
+    """Only a successful retry can recover from a monitor refresh failure."""
     service = ApplicationService(Study())
-    reconcile = MagicMock(side_effect=[False, True])
+    reconcile = MagicMock(side_effect=[False, recovered])
     monkeypatch.setattr(
-        service.publication_lifecycle,
-        "publish_training_terminal_state",
-        reconcile,
+        service.publication_lifecycle, "publish_training_terminal_state", reconcile
     )
 
-    assert service.wait_for_background_tasks(timeout=1.0) is True
-
+    assert service.wait_for_background_tasks(timeout=1.0) is recovered
     assert reconcile.call_count == 2
-
-
-def test_wait_for_background_tasks_rejects_persistent_terminal_reconciliation_failure(
-    monkeypatch,
-) -> None:
-    service = ApplicationService(Study())
-    reconcile = MagicMock(return_value=False)
-    monkeypatch.setattr(
-        service.publication_lifecycle,
-        "publish_training_terminal_state",
-        reconcile,
-    )
-
-    assert service.wait_for_background_tasks(timeout=1.0) is False
-
-    assert reconcile.call_count == 2
-
-
-def test_synchronous_train_waits_for_application_background_tasks() -> None:
-    service = ApplicationService(Study())
-    expected = MagicMock(ok=True)
-    expected.diagnostics = {"training_handoff_generation": 7}
-    service._execute_serialized = MagicMock(return_value=expected)
-    service.wait_for_background_tasks = MagicMock(return_value=True)
-
-    result = service.execute(TrainCommand(interactive=False))
-
-    assert result is expected
-    service.wait_for_background_tasks.assert_called_once_with(
-        timeout=300.0, training_handoff_generation=7
-    )
 
 
 def test_synchronous_train_waits_for_real_monitor_terminal_handoff(monkeypatch) -> None:
@@ -941,7 +908,10 @@ def test_close_fences_train_queued_before_lifecycle_admission() -> None:
     service._execute_serialized.assert_not_called()
 
 
-def test_synchronous_train_reports_incomplete_background_delivery() -> None:
+@pytest.mark.parametrize("delivered", [False, True])
+def test_synchronous_train_requires_exact_terminal_delivery(
+    monkeypatch, delivered
+) -> None:
     service = ApplicationService(Study())
     expected = CommandResult.success_result(
         command_name=CommandName.TRAIN.value,
@@ -953,45 +923,44 @@ def test_synchronous_train_reports_incomplete_background_delivery() -> None:
             "training_handoff_generation": 61,
         },
     )
-    service._execute_serialized = MagicMock(return_value=expected)
-    service.wait_for_background_tasks = MagicMock(return_value=False)
+    wait = MagicMock(return_value=delivered)
+    monkeypatch.setattr(service, "_execute_serialized", lambda _command: expected)
+    monkeypatch.setattr(service, "wait_for_background_tasks", wait)
 
     result = service.execute(TrainCommand(interactive=False))
 
-    assert result.failed is True
-    assert result.error_type is ErrorType.INTERNAL
-    assert result.recoverable is True
-    assert result.diagnostics["background_delivery_incomplete"] is True
-    assert result.diagnostics["training_completed"] is True
-    service.wait_for_background_tasks.assert_called_once_with(
-        timeout=300.0, training_handoff_generation=61
+    wait.assert_called_once_with(timeout=300.0, training_handoff_generation=61)
+    if delivered:
+        assert result is expected
+    else:
+        assert result.failed is True
+        assert result.error_type is ErrorType.INTERNAL
+        assert result.recoverable is True
+        assert result.diagnostics["background_delivery_incomplete"] is True
+        assert result.diagnostics["training_completed"] is True
+
+
+def test_interactive_train_retries_terminal_delivery_without_waiting(
+    monkeypatch,
+) -> None:
+    service = ApplicationService(Study())
+    expected = CommandResult.success_result(
+        command_name=CommandName.TRAIN.value,
+        message="Training started.",
+        state=service.get_view_publication().state,
+        changed_state=ChangedState(),
+    )
+    retry = MagicMock(return_value=True)
+    wait = MagicMock()
+    monkeypatch.setattr(service, "_execute_serialized", lambda _command: expected)
+    monkeypatch.setattr(service, "wait_for_background_tasks", wait)
+    monkeypatch.setattr(
+        service.training_publications, "retry_training_terminal_delivery", retry
     )
 
-
-def test_interactive_train_returns_without_waiting_for_background_tasks() -> None:
-    service = ApplicationService(Study())
-    expected = MagicMock(ok=True)
-    service._execute_serialized = MagicMock(return_value=expected)
-    service.wait_for_background_tasks = MagicMock(return_value=True)
-
-    result = service.execute(TrainCommand(interactive=True))
-
-    assert result is expected
-    service.wait_for_background_tasks.assert_not_called()
-
-
-def test_non_query_command_retries_retained_training_terminal_delivery() -> None:
-    service = ApplicationService(Study())
-    expected = MagicMock(ok=True)
-    service._execute_serialized = MagicMock(return_value=expected)
-    service.training_publications.retry_training_terminal_delivery = MagicMock(
-        return_value=True
-    )
-
-    result = service.execute(TrainCommand(interactive=True))
-
-    assert result is expected
-    service.training_publications.retry_training_terminal_delivery.assert_called_once_with()
+    assert service.execute(TrainCommand(interactive=True)) is expected
+    retry.assert_called_once_with()
+    wait.assert_not_called()
 
 
 def test_published_state_query_does_not_retry_training_terminal_delivery() -> None:
