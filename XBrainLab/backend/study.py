@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import count
 from threading import Lock, RLock
 from typing import TYPE_CHECKING
 
@@ -48,6 +49,9 @@ class Study:
 
         self._application_service: ApplicationService | None = None
         self._application_service_lock = RLock()
+        # Confirmations can outlive a service. Never reuse a generation when
+        # the same Study opens a replacement service.
+        self._application_view_generations = count(1)
 
         logger.info("Study initialized (with DataManager + TrainingManager)")
 

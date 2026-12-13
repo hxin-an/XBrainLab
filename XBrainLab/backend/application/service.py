@@ -265,7 +265,8 @@ class ApplicationService(Observable):
                 self.bids_montage_preparation.can_restore_bids
             ),
         )
-        initial_training_boundary = self.state_snapshot.capture_training_read_boundary()
+        capture_boundary = self.state_snapshot.capture_training_read_boundary
+        initial_training_boundary = capture_boundary()
         initial_state = self.state_snapshot.build(last_error=self._last_error)
         initial_training_history = (
             tuple(self.state_snapshot.training_history())
@@ -277,18 +278,15 @@ class ApplicationService(Observable):
             if initial_state.state_reliable and initial_training_boundary.stable
             else None
         )
-        final_initial_training_boundary = (
-            self.state_snapshot.capture_training_read_boundary()
-        )
+        final_initial_training_boundary = capture_boundary()
         self._view_coordinator = ApplicationViewCoordinator(
             initial_state,
             initial_training_boundary=final_initial_training_boundary,
             build_state=lambda: self.state_snapshot.build(last_error=self._last_error),
             build_training_history=self.state_snapshot.training_history,
             build_data_summary_rows=self.dataset.get_active_data_rows,
-            capture_training_boundary=(
-                self.state_snapshot.capture_training_read_boundary
-            ),
+            capture_training_boundary=capture_boundary,
+            generations=self.study._application_view_generations,
             training_snapshot_read=self.training_runtime.snapshot_read,
             initial_training_history=initial_training_history,
             initial_data_summary_rows=initial_data_summary_rows,

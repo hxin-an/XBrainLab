@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from itertools import count
 from threading import Lock
 from typing import Any
 
@@ -234,10 +235,12 @@ class ApplicationViewStore:
         initial_state: ApplicationStateSnapshot,
         initial_training_boundary: TrainingReadBoundary,
         *,
+        generations: Iterator[int] | None = None,
         initial_training_history: tuple[dict[str, Any], ...] | None = None,
         initial_data_summary_rows: tuple[dict[str, Any], ...] | None = None,
     ) -> None:
         self._lock = Lock()
+        self._generations = count(1) if generations is None else generations
         safe_state = deepcopy(initial_state)
         diagnostic_error = (
             None if safe_state.state_reliable else _unreliable_state_message(safe_state)
@@ -245,7 +248,7 @@ class ApplicationViewStore:
         if not safe_state.state_reliable:
             safe_state = self._fail_closed_state(safe_state)
         self._publication = ApplicationViewPublication(
-            generation=1,
+            generation=next(self._generations),
             state=safe_state,
             capabilities=build_capability_policy(safe_state),
             revision=1,
@@ -286,7 +289,7 @@ class ApplicationViewStore:
             if unchanged and current.usable and current.refresh_error is None:
                 return deepcopy(current)
             self._publication = ApplicationViewPublication(
-                generation=current.generation if unchanged else current.generation + 1,
+                generation=current.generation if unchanged else next(self._generations),
                 state=safe_state,
                 capabilities=capabilities,
                 revision=current.revision + 1,
@@ -405,12 +408,14 @@ class ApplicationViewCoordinator:
         training_snapshot_read: Callable[[], AbstractContextManager[None]] = (
             nullcontext
         ),
+        generations: Iterator[int] | None = None,
         initial_training_history: tuple[dict[str, Any], ...] | None = None,
         initial_data_summary_rows: tuple[dict[str, Any], ...] | None = None,
     ) -> None:
         self._store = ApplicationViewStore(
             initial_state,
             initial_training_boundary,
+            generations=generations,
             initial_training_history=initial_training_history,
             initial_data_summary_rows=initial_data_summary_rows,
         )

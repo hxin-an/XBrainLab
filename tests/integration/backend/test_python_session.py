@@ -14,6 +14,7 @@ from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
     ApplyMontageCommand,
     ReloadInterpretationRecipeCommand,
+    ResetPreprocessCommand,
     SaveInterpretationRecipeCommand,
 )
 from XBrainLab.backend.application.errors import ApplicationError
@@ -67,6 +68,39 @@ def test_python_session_processes_reviewed_raw_and_preserves_rejected_state(tmp_
     finally:
         get_application_service(session.study).close()
         get_application_service(other.study).close()
+
+
+def test_reset_approval_cannot_cross_service_replacement(tmp_path):
+    """Repeat identical operations on a different recording in the same Study."""
+    with closing(Session()) as session:
+
+        def load_and_resample(name):
+            path = tmp_path / f"{name}-raw.fif"
+            path.write_bytes(EEG.read_bytes())
+            session.import_data(path, choices={"skip_labels": True}, confirmed=True)
+            session.resample(100)
+            return get_application_service(session.study)
+
+        original = load_and_resample("first")
+        reviewed = original.get_view_publication().generation
+        session.reset_preprocess(confirmed=True)
+        last_generation = original.get_view_publication().generation
+        session.close()
+
+        replacement = load_and_resample("second")
+        current = replacement.get_view_publication()
+        processed = session.study.preprocessed_data_list[0]
+        result = replacement.execute(
+            ResetPreprocessCommand(confirmed=True),
+            expected_publication_generation=reviewed,
+        )
+
+        assert not result.ok
+        assert result.diagnostics["stale_publication"] is True
+        assert current.generation > last_generation > reviewed
+        assert replacement.get_view_publication().generation == current.generation
+        assert session.study.preprocessed_data_list[0] is processed
+        assert processed.get_sfreq() == 100
 
 
 def _bids_import(tmp_path):
