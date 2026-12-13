@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -15,6 +16,7 @@ from tests.unit.backend.application.preprocess_test_support import (
 )
 from XBrainLab.backend.application import (
     ApplicationService,
+    CommandResult,
     SaveDatasetSplitCommand,
 )
 from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
@@ -25,6 +27,34 @@ from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 THREAD_WATCHDOG_SECONDS = 5.0
+
+
+@contextmanager
+def _paused_command(
+    service: ApplicationService,
+    command,
+    operation,
+    *,
+    started: Event,
+    release: Event,
+    name: str | None = None,
+):
+    """Always release a paused service command, even if a concurrent assertion fails."""
+    results: list[CommandResult] = []
+    worker = Thread(
+        target=lambda: results.append(
+            service.execute(command, operation_id=operation.operation_id)
+        ),
+        name=name,
+    )
+    worker.start()
+    try:
+        assert started.wait(timeout=THREAD_WATCHDOG_SECONDS)
+        yield results
+    finally:
+        release.set()
+        worker.join(timeout=THREAD_WATCHDOG_SECONDS)
+        assert not worker.is_alive()
 
 
 def _use_test_raw_factory(

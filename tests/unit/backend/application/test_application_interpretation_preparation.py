@@ -7,7 +7,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +15,7 @@ import pytest
 
 from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
+    _paused_command,
     _raw_mock,
     _use_test_raw_factory,
 )
@@ -32,7 +33,6 @@ from XBrainLab.backend.application import (
     ApplicationViewPublication,
     ApplyInterpretationCommand,
     ChangedState,
-    CommandResult,
     ErrorType,
     NewSessionCommand,
     PreviewInterpretationCommand,
@@ -51,6 +51,44 @@ from XBrainLab.backend.application.owned_work import (
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.trainer import Trainer
+
+
+def _pause_discovery(monkeypatch: pytest.MonkeyPatch, target_name: str):
+    from XBrainLab.backend.application import data_interpretation_service
+
+    started = Event()
+    release = Event()
+    original = getattr(data_interpretation_service, target_name)
+
+    def paused(*args, **kwargs):
+        if not release.is_set():
+            started.set()
+            assert release.wait(timeout=THREAD_WATCHDOG_SECONDS)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(data_interpretation_service, target_name, paused)
+    return started, release
+
+
+def _prepare_review(tmp_path: Path, command_kind: str):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "subject01_run1.fif").write_bytes(b"review fixture")
+    service = ApplicationService(Study())
+    assert service.execute(ScanSourceCommand(source_path=str(source))).ok
+    if command_kind == "preview":
+        command = PreviewInterpretationCommand(choices={"skip_labels": True})
+        target_name = "build_interpretation_candidate"
+    else:
+        preview = service.execute(
+            PreviewInterpretationCommand(choices={"skip_labels": True})
+        )
+        assert preview.ok
+        command = ValidateInterpretationCommand(
+            candidate_id=preview.diagnostics["candidate"]["candidate_id"]
+        )
+        target_name = "validate_interpretation_candidate"
+    return service, command, target_name
 
 
 def test_apply_interpretation_rolls_back_when_metadata_apply_raises(
@@ -389,21 +427,15 @@ def _pause_second_recording(
 
     service.dataset._read_recording = read_recording
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=started,
+        release=release,
         name="apply-interpretation-second-recording",
-    )
-    worker.start()
-    try:
-        assert started.wait(timeout=THREAD_WATCHDOG_SECONDS)
+    ) as results:
         yield operation, results
-    finally:
-        release.set()
-        worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-    assert not worker.is_alive()
 
 
 def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
@@ -481,22 +513,17 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
         _block_before_commit,
     )
     commit_operation = service.begin_owned_operation(command)
-    commit_results: list[CommandResult] = []
-    commit_worker = Thread(
-        target=lambda: commit_results.append(
-            service.execute(command, operation_id=commit_operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        commit_operation,
+        started=ready_to_commit,
+        release=release_commit_admission,
         name="apply-interpretation-commit-admission-cancel",
-    )
+    ) as commit_results:
+        assert study.data_manager.loaded_data_list == [old_raw]
+        assert service.cancel_owned_operation(commit_operation.operation_id) is True
 
-    commit_worker.start()
-    assert ready_to_commit.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    assert study.data_manager.loaded_data_list == [old_raw]
-    assert service.cancel_owned_operation(commit_operation.operation_id) is True
-    release_commit_admission.set()
-    commit_worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not commit_worker.is_alive()
     assert len(commit_results) == 1
     assert commit_results[0].error_type is ErrorType.CANCELLED
     assert commit_results[0].changed_state == ChangedState()
@@ -622,22 +649,17 @@ def test_apply_resource_admission_runs_without_holding_command_lock(
         )
     command = ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=admission_started,
+        release=release_admission,
         name="apply-interpretation-resource-preflight",
-    )
+    ) as results:
+        assert service._command_lock.acquire(blocking=False) is True
+        service._command_lock.release()
 
-    worker.start()
-    assert admission_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    assert service._command_lock.acquire(blocking=False) is True
-    service._command_lock.release()
-    release_admission.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
     assert len(results) == 1
     assert results[0].ok
 
@@ -746,25 +768,20 @@ def test_detached_apply_failure_preserves_concurrent_publication_truth(
         confirmed=True,
     )
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=second_load_started,
+        release=release_second_load,
         name=f"apply-interpretation-{failure_mode}-after-concurrent-command",
-    )
+    ) as results:
+        concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
+        assert concurrent.ok
+        concurrent_publication = service.get_view_publication()
+        if failure_mode == "cancel":
+            assert service.cancel_owned_operation(operation.operation_id) is True
 
-    worker.start()
-    assert second_load_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
-    assert concurrent.ok
-    concurrent_publication = service.get_view_publication()
-    if failure_mode == "cancel":
-        assert service.cancel_owned_operation(operation.operation_id) is True
-    release_second_load.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
     assert len(results) == 1
     failed = results[0]
     assert failed.failed
@@ -805,47 +822,24 @@ def test_import_discovery_heavy_prepare_cancel_preserves_and_can_retry(
     (source / "subject01_run2.fif").write_bytes(b"scan fixture two")
     service = ApplicationService(Study())
     before = service.get_view_publication()
-    scan_started = Event()
-    release_scan = Event()
-    should_block = Event()
-    should_block.set()
-    from XBrainLab.backend.application import data_interpretation_service
-
-    original_scan = data_interpretation_service.scan_source_path
-
-    def _blocking_scan(*args, **kwargs):
-        if should_block.is_set():
-            scan_started.set()
-            assert release_scan.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return original_scan(*args, **kwargs)
-
-    monkeypatch.setattr(
-        data_interpretation_service,
-        "scan_source_path",
-        _blocking_scan,
-    )
+    scan_started, release_scan = _pause_discovery(monkeypatch, "scan_source_path")
     command = command_factory(source)
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=scan_started,
+        release=release_scan,
         name="import-discovery-cancel",
-    )
+    ) as results:
+        command_lock_available = service._command_lock.acquire(blocking=False)
+        if command_lock_available:
+            service._command_lock.release()
+        started_at = time.monotonic()
+        cancelled = service.cancel_owned_operation(operation.operation_id)
+        cancel_elapsed = time.monotonic() - started_at
 
-    worker.start()
-    assert scan_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    command_lock_available = service._command_lock.acquire(blocking=False)
-    if command_lock_available:
-        service._command_lock.release()
-    started_at = time.monotonic()
-    cancelled = service.cancel_owned_operation(operation.operation_id)
-    cancel_elapsed = time.monotonic() - started_at
-    release_scan.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
     assert command_lock_available is True
     assert cancelled is True
     assert cancel_elapsed < 0.1
@@ -863,7 +857,6 @@ def test_import_discovery_heavy_prepare_cancel_preserves_and_can_retry(
     )
     assert service.get_state().interpretation == before.state.interpretation
 
-    should_block.clear()
     retry = service.begin_owned_operation(command)
     retried = service.execute(command, operation_id=retry.operation_id)
 
@@ -897,42 +890,22 @@ def test_import_discovery_rejects_prepare_staled_by_concurrent_session_reset(
     source.mkdir()
     (source / "subject01_run1.fif").write_bytes(b"scan fixture")
     service = ApplicationService(Study())
-    scan_started = Event()
-    release_scan = Event()
-    from XBrainLab.backend.application import data_interpretation_service
-
-    original_scan = data_interpretation_service.scan_source_path
-
-    def _blocking_scan(*args, **kwargs):
-        scan_started.set()
-        assert release_scan.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return original_scan(*args, **kwargs)
-
-    monkeypatch.setattr(
-        data_interpretation_service,
-        "scan_source_path",
-        _blocking_scan,
-    )
+    scan_started, release_scan = _pause_discovery(monkeypatch, "scan_source_path")
     command = command_factory(source)
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=scan_started,
+        release=release_scan,
         name="interpretation-review-stale",
-    )
+    ) as results:
+        assert service._command_lock.acquire(blocking=False) is True
+        service._command_lock.release()
+        concurrent = service.execute(NewSessionCommand(confirmed=True))
+        assert concurrent.ok
 
-    worker.start()
-    assert scan_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    assert service._command_lock.acquire(blocking=False) is True
-    service._command_lock.release()
-    concurrent = service.execute(NewSessionCommand(confirmed=True))
-    assert concurrent.ok
-    release_scan.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
     assert len(results) == 1
     stale = results[0]
     assert stale.failed
@@ -959,40 +932,20 @@ def test_import_discovery_merges_unrelated_concurrent_metadata_publication(
     source = tmp_path / "source"
     source.mkdir()
     (source / "subject01_run1.fif").write_bytes(b"scan fixture")
-    scan_started = Event()
-    release_scan = Event()
-    from XBrainLab.backend.application import data_interpretation_service
-
-    original_scan = data_interpretation_service.scan_source_path
-
-    def _blocking_scan(*args, **kwargs):
-        scan_started.set()
-        assert release_scan.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return original_scan(*args, **kwargs)
-
-    monkeypatch.setattr(
-        data_interpretation_service,
-        "scan_source_path",
-        _blocking_scan,
-    )
+    scan_started, release_scan = _pause_discovery(monkeypatch, "scan_source_path")
     command = ScanSourceCommand(source_path=str(source))
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=scan_started,
+        release=release_scan,
         name="interpretation-scan-concurrent-metadata",
-    )
+    ) as results:
+        concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
+        assert concurrent.ok
 
-    worker.start()
-    assert scan_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
-    assert concurrent.ok
-    release_scan.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
     assert len(results) == 1
     merged = results[0]
     assert merged.ok
@@ -1010,64 +963,25 @@ def test_interpretation_review_heavy_prepare_cancel_preserves_and_can_retry(
     monkeypatch: pytest.MonkeyPatch,
     command_kind: str,
 ) -> None:
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "subject01_run1.fif").write_bytes(b"review fixture")
-    service = ApplicationService(Study())
-    assert service.execute(ScanSourceCommand(source_path=str(source))).ok
-    if command_kind == "preview":
-        command = PreviewInterpretationCommand(choices={"skip_labels": True})
-        target_name = "build_interpretation_candidate"
-    else:
-        preview = service.execute(
-            PreviewInterpretationCommand(choices={"skip_labels": True})
-        )
-        assert preview.ok
-        command = ValidateInterpretationCommand(
-            candidate_id=preview.diagnostics["candidate"]["candidate_id"]
-        )
-        target_name = "validate_interpretation_candidate"
+    service, command, target_name = _prepare_review(tmp_path, command_kind)
     before = service.get_view_publication()
-    processing_started = Event()
-    release_processing = Event()
-    should_block = Event()
-    should_block.set()
-    from XBrainLab.backend.application import data_interpretation_service
-
-    original = getattr(data_interpretation_service, target_name)
-
-    def _blocking_review_work(*args, **kwargs):
-        if should_block.is_set():
-            processing_started.set()
-            assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(
-        data_interpretation_service,
-        target_name,
-        _blocking_review_work,
-    )
+    processing_started, release_processing = _pause_discovery(monkeypatch, target_name)
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=processing_started,
+        release=release_processing,
         name=f"interpretation-{command_kind}-cancel",
-    )
+    ) as results:
+        command_lock_available = service._command_lock.acquire(blocking=False)
+        if command_lock_available:
+            service._command_lock.release()
+        started_at = time.monotonic()
+        cancelled = service.cancel_owned_operation(operation.operation_id)
+        cancel_elapsed = time.monotonic() - started_at
 
-    worker.start()
-    assert processing_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    command_lock_available = service._command_lock.acquire(blocking=False)
-    if command_lock_available:
-        service._command_lock.release()
-    started_at = time.monotonic()
-    cancelled = service.cancel_owned_operation(operation.operation_id)
-    cancel_elapsed = time.monotonic() - started_at
-    release_processing.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
     assert command_lock_available is True
     assert operation.cancellable is True
     assert cancelled is True
@@ -1085,7 +999,6 @@ def test_interpretation_review_heavy_prepare_cancel_preserves_and_can_retry(
         OwnedWorkPhase.CANCELLED
     )
 
-    should_block.clear()
     retry = service.begin_owned_operation(command)
     retried = service.execute(command, operation_id=retry.operation_id)
 
@@ -1105,63 +1018,25 @@ def test_interpretation_review_rejects_prepare_staled_by_concurrent_reset(
     monkeypatch: pytest.MonkeyPatch,
     command_kind: str,
 ) -> None:
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "subject01_run1.fif").write_bytes(b"review fixture")
-    service = ApplicationService(Study())
-    assert service.execute(ScanSourceCommand(source_path=str(source))).ok
-    if command_kind == "preview":
-        command = PreviewInterpretationCommand(choices={"skip_labels": True})
-        target_name = "build_interpretation_candidate"
-    else:
-        preview = service.execute(
-            PreviewInterpretationCommand(choices={"skip_labels": True})
-        )
-        assert preview.ok
-        command = ValidateInterpretationCommand(
-            candidate_id=preview.diagnostics["candidate"]["candidate_id"]
-        )
-        target_name = "validate_interpretation_candidate"
-    processing_started = Event()
-    release_processing = Event()
-    from XBrainLab.backend.application import data_interpretation_service
-
-    original = getattr(data_interpretation_service, target_name)
-
-    def _blocking_review_work(*args, **kwargs):
-        processing_started.set()
-        assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(
-        data_interpretation_service,
-        target_name,
-        _blocking_review_work,
-    )
+    service, command, target_name = _prepare_review(tmp_path, command_kind)
+    processing_started, release_processing = _pause_discovery(monkeypatch, target_name)
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=processing_started,
+        release=release_processing,
         name=f"interpretation-{command_kind}-stale",
-    )
+    ) as results:
+        command_lock_available = service._command_lock.acquire(blocking=False)
+        if command_lock_available:
+            service._command_lock.release()
+        if not command_lock_available:
+            pytest.fail("review preparation retained the shared command lock")
+        concurrent = service.execute(NewSessionCommand(confirmed=True))
+        assert concurrent.ok
 
-    worker.start()
-    assert processing_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    command_lock_available = service._command_lock.acquire(blocking=False)
-    if command_lock_available:
-        service._command_lock.release()
-    if not command_lock_available:
-        release_processing.set()
-        worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-        pytest.fail("review preparation retained the shared command lock")
-    concurrent = service.execute(NewSessionCommand(confirmed=True))
-    assert concurrent.ok
-    release_processing.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
     assert len(results) == 1
     stale = results[0]
     assert stale.failed
@@ -1206,23 +1081,18 @@ def test_interpretation_review_failure_after_concurrent_reset_keeps_current_trut
         choices={"skip_labels": True},
     )
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=processing_started,
+        release=release_processing,
         name="interpretation-review-failure-after-reset",
-    )
+    ) as results:
+        concurrent = service.execute(NewSessionCommand(confirmed=True))
+        assert concurrent.ok
+        concurrent_publication = service.get_view_publication()
 
-    worker.start()
-    assert processing_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    concurrent = service.execute(NewSessionCommand(confirmed=True))
-    assert concurrent.ok
-    concurrent_publication = service.get_view_publication()
-    release_processing.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
     assert len(results) == 1
     failed = results[0]
     assert failed.failed
@@ -1270,21 +1140,16 @@ def test_validate_cancel_after_commit_admission_is_rejected_and_success_publishe
         _blocking_publish,
     )
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=commit_started,
+        release=release_commit,
         name="interpretation-validate-commit-admitted",
-    )
+    ) as results:
+        assert service.cancel_owned_operation(operation.operation_id) is False
 
-    worker.start()
-    assert commit_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    assert service.cancel_owned_operation(operation.operation_id) is False
-    release_commit.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
     assert len(results) == 1
     committed = results[0]
     assert committed.ok
@@ -1607,27 +1472,22 @@ def test_apply_interpretation_rehashes_content_before_short_commit_admission(
         confirmed=True,
     )
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=preparation_ready,
+        release=release_preparation,
         name="apply-interpretation-content-rehash",
-    )
+    ) as results:
+        eeg_path.write_bytes(rewritten_bytes)
+        os.utime(
+            eeg_path,
+            ns=(initial_stat.st_atime_ns, initial_stat.st_mtime_ns),
+        )
+        assert eeg_path.stat().st_size == initial_stat.st_size
+        assert eeg_path.stat().st_mtime_ns == initial_stat.st_mtime_ns
 
-    worker.start()
-    assert preparation_ready.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    eeg_path.write_bytes(rewritten_bytes)
-    os.utime(
-        eeg_path,
-        ns=(initial_stat.st_atime_ns, initial_stat.st_mtime_ns),
-    )
-    assert eeg_path.stat().st_size == initial_stat.st_size
-    assert eeg_path.stat().st_mtime_ns == initial_stat.st_mtime_ns
-    release_preparation.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
     assert len(results) == 1
     rejected = results[0]
     assert rejected.failed

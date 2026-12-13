@@ -13,6 +13,10 @@ import mne
 import numpy as np
 import pytest
 
+from tests.unit.backend.application.application_test_support import (
+    THREAD_WATCHDOG_SECONDS,
+    _paused_command,
+)
 from tests.unit.backend.application.preprocess_test_support import (
     _apply_reviewed_epoch_fixture,
     _minimal_raw,
@@ -45,8 +49,6 @@ from XBrainLab.backend.preprocessor.normalize import Normalize
 from XBrainLab.backend.preprocessor.time_epoch import TimeEpoch
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.trainer import Trainer
-
-THREAD_WATCHDOG_SECONDS = 5.0
 
 
 @pytest.mark.parametrize(
@@ -528,26 +530,21 @@ def _cancel_during_prepare(service, command, monkeypatch, processor):
     before = service.get_view_publication()
     processing_started, release_processing = _pause_processing(monkeypatch, processor)
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=processing_started,
+        release=release_processing,
         name=f"{processor.__name__}-cancel",
-    )
-    worker.start()
-    try:
-        assert processing_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
+    ) as results:
         progress = service.get_owned_operation(operation.operation_id)
         assert service._command_lock.acquire(blocking=False)
         service._command_lock.release()
         started_at = time.monotonic()
         assert service.cancel_owned_operation(operation.operation_id)
         assert time.monotonic() - started_at < 0.1
-    finally:
-        release_processing.set()
-        worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-    assert not worker.is_alive()
+
     (result,) = results
     assert result.failed
     assert result.error_type is ErrorType.CANCELLED
@@ -744,26 +741,21 @@ def test_preprocess_allows_background_montage_status_to_settle_during_prepare(
         method="z-score",
     )
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=processing_started,
+        release=release_processing,
         name="preprocess-montage-status-transition",
-    )
+    ) as results:
+        montage_status[0] = MontagePreparationSnapshot.not_applicable(
+            generation=1,
+            reason="No BIDS electrode-position sidecars apply to this recording.",
+        )
+        settled_state = service.get_state()
+        assert settled_state.visualization.montage_preparation_state == "not_applicable"
 
-    worker.start()
-    assert processing_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    montage_status[0] = MontagePreparationSnapshot.not_applicable(
-        generation=1,
-        reason="No BIDS electrode-position sidecars apply to this recording.",
-    )
-    settled_state = service.get_state()
-    assert settled_state.visualization.montage_preparation_state == "not_applicable"
-    release_processing.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
     assert len(results) == 1
     completed = results[0]
     assert completed.ok
@@ -1137,24 +1129,19 @@ def test_channel_selection_rejects_prepare_staled_by_concurrent_metadata(
         channels=["C3"],
     )
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=processing_started,
+        release=release_processing,
         name="channel-selection-stale",
-    )
+    ) as results:
+        assert service._command_lock.acquire(blocking=False) is True
+        service._command_lock.release()
+        concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
+        assert concurrent.ok
 
-    worker.start()
-    assert processing_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    assert service._command_lock.acquire(blocking=False) is True
-    service._command_lock.release()
-    concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
-    assert concurrent.ok
-    release_processing.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
     assert len(results) == 1
     stale = results[0]
     assert stale.failed
@@ -1310,24 +1297,19 @@ def test_epoch_rejects_prepare_staled_by_concurrent_mutation(
         event_ids=["left", "right"],
     )
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=processing_started,
+        release=release_processing,
         name="epoch-stale-prepare",
-    )
+    ) as results:
+        assert service._command_lock.acquire(blocking=False) is True
+        service._command_lock.release()
+        concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
+        assert concurrent.ok
 
-    worker.start()
-    assert processing_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    assert service._command_lock.acquire(blocking=False) is True
-    service._command_lock.release()
-    concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
-    assert concurrent.ok
-    release_processing.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
     assert len(results) == 1
     stale = results[0]
     assert stale.failed

@@ -7,6 +7,10 @@ from time import monotonic
 
 import pytest
 
+from tests.unit.backend.application.application_test_support import (
+    THREAD_WATCHDOG_SECONDS,
+    _paused_command,
+)
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
     _write_reviewed_epoch_fixture,
@@ -43,8 +47,6 @@ from XBrainLab.backend.training.state import (
     TrainingRunIdentity,
     TrainingTerminalOutcome,
 )
-
-_THREAD_WATCHDOG_SECONDS = 5.0
 
 
 def test_service_bulk_cancel_preserves_committed_and_terminal_operations() -> None:
@@ -297,24 +299,19 @@ def test_owned_read_result_is_suppressed_when_cancel_wins_before_completion(
 
     def _execute_read(_command, **_kwargs):
         handler_finished.set()
-        assert release_completion.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        assert release_completion.wait(timeout=THREAD_WATCHDOG_SECONDS)
         return computed
 
     monkeypatch.setattr(service, "_execute_command", _execute_read)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        )
-    )
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=handler_finished,
+        release=release_completion,
+    ) as results:
+        assert service.cancel_owned_operation(operation.operation_id) is True
 
-    worker.start()
-    assert handler_finished.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-    assert service.cancel_owned_operation(operation.operation_id) is True
-    release_completion.set()
-    worker.join(timeout=_THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
     assert len(results) == 1
     cancelled = results[0]
     assert cancelled.failed
@@ -716,7 +713,7 @@ def test_interactive_training_operation_stays_active_until_exact_run_completes(
     def block_after_complete(operation_id: str):
         completed = complete(operation_id)
         terminal_published.set()
-        assert release_monitor.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        assert release_monitor.wait(timeout=THREAD_WATCHDOG_SECONDS)
         return completed
 
     monkeypatch.setattr(service.owned_work, "complete", block_after_complete)
@@ -738,7 +735,7 @@ def test_interactive_training_operation_stays_active_until_exact_run_completes(
             is OwnedWorkPhase.FAILED
         )
         return
-    assert terminal_published.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+    assert terminal_published.wait(timeout=THREAD_WATCHDOG_SECONDS)
     assert (
         service.get_owned_operation(operation.operation_id).phase
         is OwnedWorkPhase.COMPLETED
@@ -832,7 +829,7 @@ def test_owned_saliency_monitor_rejects_mismatched_terminal_generation(
     def block_after_failure(operation_id: str, *, message: str):
         failed = fail(operation_id, message=message)
         terminal_published.set()
-        assert release_monitor.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        assert release_monitor.wait(timeout=THREAD_WATCHDOG_SECONDS)
         return failed
 
     monkeypatch.setattr(service.owned_work, "fail", block_after_failure)
@@ -840,7 +837,7 @@ def test_owned_saliency_monitor_rejects_mismatched_terminal_generation(
     observed = service.execute(command, operation_id=operation.operation_id)
 
     assert observed.ok
-    assert terminal_published.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+    assert terminal_published.wait(timeout=THREAD_WATCHDOG_SECONDS)
     terminal = service.get_owned_operation(operation.operation_id)
     assert terminal.phase is OwnedWorkPhase.FAILED
     assert "generation" in terminal.message.lower()
@@ -925,6 +922,6 @@ def test_owned_training_monitor_wait_rejects_its_own_thread(
     observed = service.execute(command, operation_id=operation.operation_id)
 
     assert observed.ok
-    assert self_wait_complete.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+    assert self_wait_complete.wait(timeout=THREAD_WATCHDOG_SECONDS)
     assert self_wait_result == {"idle": False}
     assert service.training_operation_monitor.wait_until_idle(timeout=1.0)

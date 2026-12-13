@@ -83,6 +83,24 @@ def _assert_groups_are_atomic(
         assert np.all(selected_mask[group_mask])
 
 
+def _kfold(training_type, split_by, folds, *, validation=None):
+    return DataSplittingConfig(
+        training_type,
+        True,
+        [] if validation is None else [validation],
+        [DataSplitter(split_by, str(folds), SplitUnit.KFOLD)],
+    )
+
+
+def _trial_ratios(*, validation, test):
+    return DataSplittingConfig(
+        TrainingType.FULL,
+        False,
+        [DataSplitter(ValSplitByType.TRIAL, validation, SplitUnit.RATIO)],
+        [DataSplitter(SplitByType.TRIAL, test, SplitUnit.RATIO)],
+    )
+
+
 def test_atomic_groups_include_transitive_overlap_but_not_adjacency_or_other_source():
     epoch_data = _atomic_epochs()
 
@@ -95,12 +113,7 @@ def test_atomic_groups_include_transitive_overlap_but_not_adjacency_or_other_sou
 
 def test_trial_kfold_rejects_one_fold_before_any_split_is_materialized():
     epoch_data = _atomic_epochs()
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        True,
-        [],
-        [DataSplitter(SplitByType.TRIAL, "1", SplitUnit.KFOLD)],
-    )
+    config = _kfold(TrainingType.FULL, SplitByType.TRIAL, 1)
 
     with pytest.raises(ValueError, match="Preview failed"):
         DatasetGenerator(epoch_data, config).generate()
@@ -142,12 +155,7 @@ def test_trial_kfold_generates_exact_disjoint_union_for_every_scope(
     fold_count: int,
 ) -> None:
     epoch_data = _multi_subject_kfold_epochs()
-    config = DataSplittingConfig(
-        training_type,
-        True,
-        [],
-        [DataSplitter(SplitByType.TRIAL, str(fold_count), SplitUnit.KFOLD)],
-    )
+    config = _kfold(training_type, SplitByType.TRIAL, fold_count)
 
     datasets = DatasetGenerator(epoch_data, config).generate()
 
@@ -171,12 +179,7 @@ def test_trial_kfold_generates_exact_disjoint_union_for_every_scope(
 def test_trial_kfold_blocks_when_one_individual_scope_has_too_few_groups():
     epoch_data = _multi_subject_kfold_epochs()
     epoch_data.trial_group[epoch_data.subject == 1] = 99
-    config = DataSplittingConfig(
-        TrainingType.IND,
-        True,
-        [],
-        [DataSplitter(SplitByType.TRIAL, "2", SplitUnit.KFOLD)],
-    )
+    config = _kfold(TrainingType.IND, SplitByType.TRIAL, 2)
 
     with pytest.raises(ValueError, match="requires at least 2 atomic groups"):
         DatasetGenerator(epoch_data, config).generate()
@@ -220,12 +223,7 @@ def test_five_subject_individual_kfold_is_exact_and_scope_isolated(split_type):
     if split_type is SplitByType.SESSION:
         epoch_data.session = np.tile(np.repeat(np.arange(7), [2, 1, 1, 1, 1, 1, 1]), 5)
         epoch_data.session_map = {index: f"ses-{index}" for index in range(7)}
-    config = DataSplittingConfig(
-        TrainingType.IND,
-        True,
-        [],
-        [DataSplitter(split_type, "3", SplitUnit.KFOLD)],
-    )
+    config = _kfold(TrainingType.IND, split_type, 3)
 
     datasets = DatasetGenerator(epoch_data, config).generate()
 
@@ -266,12 +264,7 @@ def test_session_kfold_generates_exact_folds_for_full_and_individual_scopes(
     session_values = np.tile(np.repeat(np.arange(7), [2, 1, 1, 1, 1, 1, 1]), 2)
     epoch_data.session = session_values
     epoch_data.session_map = {index: f"ses-{index}" for index in range(7)}
-    config = DataSplittingConfig(
-        training_type,
-        True,
-        [],
-        [DataSplitter(SplitByType.SESSION, str(fold_count), SplitUnit.KFOLD)],
-    )
+    config = _kfold(training_type, SplitByType.SESSION, fold_count)
 
     datasets = DatasetGenerator(epoch_data, config).generate()
 
@@ -327,12 +320,7 @@ def test_subject_kfold_generates_exact_folds_for_full_scope(fold_count: int) -> 
     epoch_data.subject_map = {index: f"S{index:02d}" for index in range(7)}
     epoch_data.session_map = {0: "ses-0"}
     epoch_data.label_map = {0: "class-a", 1: "class-b"}
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        True,
-        [],
-        [DataSplitter(SplitByType.SUBJECT, str(fold_count), SplitUnit.KFOLD)],
-    )
+    config = _kfold(TrainingType.FULL, SplitByType.SUBJECT, fold_count)
 
     datasets = DatasetGenerator(epoch_data, config).generate()
 
@@ -345,12 +333,7 @@ def test_subject_kfold_generates_exact_folds_for_full_scope(fold_count: int) -> 
 
 def test_generator_joint_high_trial_ratios_reject_oversized_targets():
     epoch_data = _multi_subject_kfold_epochs()
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        False,
-        [DataSplitter(ValSplitByType.TRIAL, "0.8", SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, "0.8", SplitUnit.RATIO)],
-    )
+    config = _trial_ratios(validation="0.8", test="0.8")
 
     with pytest.raises(ValueError):
         DatasetGenerator(epoch_data, config).generate()
@@ -359,12 +342,7 @@ def test_generator_joint_high_trial_ratios_reject_oversized_targets():
 def test_joint_ratio_allocation_rejects_oversized_targets_even_with_multilabel_train():
     epoch_data = _four_atomic_group_epochs([0, 1, 0, 1, 0, 1])
     epoch_data.trial_group = np.repeat(np.arange(3), 2)
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        False,
-        [DataSplitter(ValSplitByType.TRIAL, "0.8", SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, "0.8", SplitUnit.RATIO)],
-    )
+    config = _trial_ratios(validation="0.8", test="0.8")
 
     with pytest.raises(ValueError):
         DatasetGenerator(epoch_data, config).generate()
@@ -380,24 +358,14 @@ def test_generator_joint_high_ratios_reject_infeasible_fixed_targets():
             )
         ]
     )
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        False,
-        [DataSplitter(ValSplitByType.TRIAL, "0.8", SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, "0.8", SplitUnit.RATIO)],
-    )
+    config = _trial_ratios(validation="0.8", test="0.8")
     with pytest.raises(ValueError):
         DatasetGenerator(epoch_data, config).generate()
 
 
 def test_generator_split_masks_and_materialization_digest_are_deterministic():
     epoch_data = _multi_subject_kfold_epochs()
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        False,
-        [DataSplitter(ValSplitByType.TRIAL, "0.2", SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, "0.2", SplitUnit.RATIO)],
-    )
+    config = _trial_ratios(validation="0.2", test="0.2")
     from XBrainLab.backend.splitting.audit import materialization_digest
 
     first = DatasetGenerator(epoch_data, config).generate()
@@ -447,12 +415,7 @@ def test_large_non_cv_trial_ratio_preview_is_fast_and_uses_original_scope_target
 ) -> None:
     """Changing ratio must promptly recompute the original 1,719-group scope."""
     epoch_data = _many_balanced_atomic_trial_epochs()
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        False,
-        [DataSplitter(ValSplitByType.TRIAL, validation_ratio, SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, test_ratio, SplitUnit.RATIO)],
-    )
+    config = _trial_ratios(validation=validation_ratio, test=test_ratio)
 
     started = time.monotonic()
     dataset = DatasetGenerator(epoch_data, config).generate()[0]
@@ -577,12 +540,7 @@ def test_mixed_non_cv_trial_test_and_session_validation_is_rejected(
 
 def test_class_aware_kfold_rebalances_a_layout_that_round_robin_would_break():
     epoch_data = _four_atomic_group_epochs([1, 0, 1, 0])
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        True,
-        [],
-        [DataSplitter(SplitByType.TRIAL, "2", SplitUnit.KFOLD)],
-    )
+    config = _kfold(TrainingType.FULL, SplitByType.TRIAL, 2)
 
     datasets = DatasetGenerator(epoch_data, config).generate()
 
@@ -595,12 +553,7 @@ def test_class_aware_kfold_rebalances_a_layout_that_round_robin_would_break():
 def test_class_aware_kfold_repairs_a_greedy_three_group_counterexample():
     epoch_data = _four_atomic_group_epochs([0, 1, 0, 1])
     epoch_data.trial_group = np.asarray([0, 1, 2, 2])
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        True,
-        [],
-        [DataSplitter(SplitByType.TRIAL, "2", SplitUnit.KFOLD)],
-    )
+    config = _kfold(TrainingType.FULL, SplitByType.TRIAL, 2)
 
     datasets = DatasetGenerator(epoch_data, config).generate()
 
@@ -612,12 +565,7 @@ def test_class_aware_kfold_repairs_a_greedy_three_group_counterexample():
 
 def test_class_aware_kfold_blocks_when_no_atomic_assignment_can_keep_train_classes():
     epoch_data = _four_atomic_group_epochs([0, 0, 0, 1])
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        True,
-        [],
-        [DataSplitter(SplitByType.TRIAL, "2", SplitUnit.KFOLD)],
-    )
+    config = _kfold(TrainingType.FULL, SplitByType.TRIAL, 2)
 
     with pytest.raises(ValueError, match="Training split is missing"):
         DatasetGenerator(epoch_data, config).generate()
@@ -626,11 +574,11 @@ def test_class_aware_kfold_blocks_when_no_atomic_assignment_can_keep_train_class
 def test_cv_ratio_validation_rejects_infeasible_original_scope_target():
     epoch_data = _four_atomic_group_epochs([0, 1] * 4)
     epoch_data.trial_group = np.repeat(np.arange(4), 2)
-    config = DataSplittingConfig(
+    config = _kfold(
         TrainingType.FULL,
-        True,
-        [DataSplitter(ValSplitByType.TRIAL, "0.8", SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, "2", SplitUnit.KFOLD)],
+        SplitByType.TRIAL,
+        2,
+        validation=DataSplitter(ValSplitByType.TRIAL, "0.8", SplitUnit.RATIO),
     )
 
     with pytest.raises(ValueError):
@@ -646,11 +594,11 @@ def test_cv_kfold_swaps_fixed_capacity_test_groups_for_validation_feasibility():
         trial_groups=[0, 1, 1, 2, 3, 3],
         sessions=[0, 0, 0, 0, 0, 0],
     )
-    config = DataSplittingConfig(
+    config = _kfold(
         TrainingType.FULL,
-        True,
-        [DataSplitter(ValSplitByType.TRIAL, "0.25", SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, "2", SplitUnit.KFOLD)],
+        SplitByType.TRIAL,
+        2,
+        validation=DataSplitter(ValSplitByType.TRIAL, "0.25", SplitUnit.RATIO),
     )
 
     datasets = DatasetGenerator(epoch_data, config).generate()
@@ -679,12 +627,7 @@ def test_large_kfold_materializes_exact_disjoint_coverage_with_train_classes():
     epoch_data.subject_map = {0: "S01"}
     epoch_data.session_map = {0: "ses-0"}
     epoch_data.label_map = {0: "class-a", 1: "class-b"}
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        True,
-        [],
-        [DataSplitter(SplitByType.TRIAL, "100", SplitUnit.KFOLD)],
-    )
+    config = _kfold(TrainingType.FULL, SplitByType.TRIAL, 100)
 
     datasets = DatasetGenerator(epoch_data, config).generate()
 
@@ -728,12 +671,7 @@ def test_trial_test_and_validation_ratios_use_the_same_original_group_scope():
             )
         ]
     )
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        False,
-        [DataSplitter(ValSplitByType.TRIAL, "0.2", SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, "0.4", SplitUnit.RATIO)],
-    )
+    config = _trial_ratios(validation="0.2", test="0.4")
 
     dataset = DatasetGenerator(epoch_data, config).generate()[0]
 
@@ -779,15 +717,11 @@ def test_cv_validation_number_selects_exactly_one_unit_group_per_fold(
     epoch_data.session_map = {
         session: f"ses-{session}" for session in np.unique(epoch_data.session)
     }
-    config = DataSplittingConfig(
+    config = _kfold(
         TrainingType.FULL,
-        True,
-        [DataSplitter(validation_type, "1", SplitUnit.NUMBER)],
-        [
-            DataSplitter(
-                SplitByType(validation_type.value), str(fold_count), SplitUnit.KFOLD
-            )
-        ],
+        SplitByType(validation_type.value),
+        fold_count,
+        validation=DataSplitter(validation_type, "1", SplitUnit.NUMBER),
     )
 
     datasets = DatasetGenerator(epoch_data, config).generate()
@@ -842,11 +776,11 @@ def test_cv_trial_kfold_with_number_subject_validation_is_rejected(
     fold_count: int,
 ) -> None:
     epoch_data = _cv_subject_validation_epochs(session_count=3)
-    config = DataSplittingConfig(
+    config = _kfold(
         TrainingType.FULL,
-        True,
-        [DataSplitter(ValSplitByType.SUBJECT, "1", SplitUnit.NUMBER)],
-        [DataSplitter(SplitByType.TRIAL, str(fold_count), SplitUnit.KFOLD)],
+        SplitByType.TRIAL,
+        fold_count,
+        validation=DataSplitter(ValSplitByType.SUBJECT, "1", SplitUnit.NUMBER),
     )
 
     with pytest.raises(ValueError):
@@ -858,11 +792,11 @@ def test_cv_session_kfold_with_number_subject_validation_is_rejected(
     fold_count: int,
 ) -> None:
     epoch_data = _cv_subject_validation_epochs(session_count=3)
-    config = DataSplittingConfig(
+    config = _kfold(
         TrainingType.FULL,
-        True,
-        [DataSplitter(ValSplitByType.SUBJECT, "1", SplitUnit.NUMBER)],
-        [DataSplitter(SplitByType.SESSION, str(fold_count), SplitUnit.KFOLD)],
+        SplitByType.SESSION,
+        fold_count,
+        validation=DataSplitter(ValSplitByType.SUBJECT, "1", SplitUnit.NUMBER),
     )
 
     with pytest.raises(ValueError):
@@ -873,11 +807,11 @@ def test_dataset_generator_keeps_atomic_groups_across_kfold_test_val_and_train()
     epoch_data = _atomic_epochs()
     epoch_data.subject[:] = 0
     epoch_data.subject_map = {0: "S01"}
-    config = DataSplittingConfig(
+    config = _kfold(
         TrainingType.FULL,
-        True,
-        [DataSplitter(ValSplitByType.TRIAL, "0.2", SplitUnit.RATIO)],
-        [DataSplitter(SplitByType.TRIAL, "3", SplitUnit.KFOLD)],
+        SplitByType.TRIAL,
+        3,
+        validation=DataSplitter(ValSplitByType.TRIAL, "0.2", SplitUnit.RATIO),
     )
 
     datasets = DatasetGenerator(epoch_data, config).generate()

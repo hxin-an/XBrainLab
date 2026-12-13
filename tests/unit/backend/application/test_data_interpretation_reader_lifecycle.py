@@ -9,6 +9,7 @@ import mne
 import numpy as np
 import pytest
 
+from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import resource_guard
 from XBrainLab.backend.load_data import (
     internal_events as data_interpretation_internal_events,
@@ -88,17 +89,7 @@ def test_import_preflight_closes_raw_when_header_metadata_read_fails(
     source.write_bytes(b"header")
     raw = _FailingHeaderRaw()
     monkeypatch.setattr(mne.io, "read_raw_edf", lambda *_args, **_kwargs: raw)
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 10**12,
-                "used_bytes": 0,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch)
 
     preflight = resource_guard.check_import_resource_preflight([str(source)])
 

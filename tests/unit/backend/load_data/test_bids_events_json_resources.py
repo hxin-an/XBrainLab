@@ -11,6 +11,7 @@ import mne
 import numpy as np
 import pytest
 
+from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import (
     ApplicationService,
     CommandResult,
@@ -21,7 +22,6 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application import data_interpretation_service as service_module
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.resource_guard import (
-    ResourceChecker,
     ResourcePreflightResult,
 )
 from XBrainLab.backend.load_data import bids as data_interpretation_bids
@@ -57,16 +57,6 @@ def _write_bids_run(
         encoding="utf-8",
     )
     return eeg_path.resolve(), events_path.resolve()
-
-
-def _allow_fixture_memory(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {"available_bytes": 10**12, "total_bytes": 10**12, "used_bytes": 0}
-        ),
-    )
 
 
 def _safe_preflight(paths: list[str]) -> ResourcePreflightResult:
@@ -111,7 +101,7 @@ def _review_with_sidecar_tracking(
         "check_import_resource_preflight",
         _capture_preflight,
     )
-    _allow_fixture_memory(monkeypatch)
+    stub_system_ram(monkeypatch)
     monkeypatch.setattr(Path, "open", _observed_open)
 
     result = ApplicationService().execute(
@@ -519,7 +509,7 @@ def test_repeated_bids_preview_bounds_canonicalization_and_freshness_calls(
         json.dumps({"trial_type": {"Levels": {"left": "Left hand"}}}),
         encoding="utf-8",
     )
-    _allow_fixture_memory(monkeypatch)
+    stub_system_ram(monkeypatch)
     service, command = _preview_bids(root)
 
     fixture_root = root.absolute()
@@ -568,7 +558,7 @@ def test_repeated_subset_preview_reuses_materialized_scan_scope(
     root = tmp_path / "bids"
     selected_eeg, _selected_events = _write_bids_run(root, run=1)
     _other_eeg, _other_events = _write_bids_run(root, run=2)
-    _allow_fixture_memory(monkeypatch)
+    stub_system_ram(monkeypatch)
     service = ApplicationService()
     scan = service.execute(ScanSourceCommand(source_path=str(root), source_hint="bids"))
     command = PreviewInterpretationCommand(
@@ -613,7 +603,7 @@ def test_new_run_sidecar_after_scan_is_discovered_before_repeated_preview(
 ) -> None:
     root = tmp_path / "bids"
     _eeg_path, events_path = _write_bids_run(root)
-    _allow_fixture_memory(monkeypatch)
+    stub_system_ram(monkeypatch)
     service, command = _preview_bids(root)
 
     sidecar = events_path.with_suffix(".json")
@@ -663,7 +653,7 @@ def test_repeated_preview_rehashes_same_size_carrier_after_stat_identity_change(
 ) -> None:
     root = tmp_path / "bids"
     _eeg_path, events_path = _write_bids_run(root)
-    _allow_fixture_memory(monkeypatch)
+    stub_system_ram(monkeypatch)
     service, command = _preview_bids(root)
     interpretation = service.interpretation
     first_candidate = interpretation.state.resolve_candidate(None)

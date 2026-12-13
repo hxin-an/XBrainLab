@@ -52,6 +52,66 @@ def _raw_with_event_codes(filepath: Path, event_codes: list[int]) -> Raw:
     return raw
 
 
+def _sequence_preview(*paths: Path, target: Path | None = None):
+    return PreviewInterpretationCommand(
+        choices={
+            "label_carrier_choices": {
+                str(path): {
+                    **({"target_file": str(target)} if target is not None else {}),
+                    "label_field": "classlabel",
+                    "target_event_codes": ["768"],
+                    "placement_method": "eeg_event",
+                    "time_model": "trial_order",
+                    "granularity": "trial",
+                    "value_decisions": class_value_decisions(
+                        {"1": "left hand", "2": "right hand"}
+                    ),
+                }
+                for path in paths
+            }
+        }
+    )
+
+
+def _sample_preview(path: Path, *, event_roles=None, **fields):
+    choices = {
+        "label_carrier_choices": {
+            str(path): {
+                "label_field": "classlabel",
+                "anchor": "cue_onset",
+                "time_model": "sample_index",
+                "sample_index_base": "zero_based",
+                "sample_index_origin": "recording_relative",
+                "granularity": "trial",
+                "value_decisions": class_value_decisions(
+                    {"1": "left hand", "2": "right hand"}
+                ),
+                **fields,
+            }
+        }
+    }
+    if event_roles is not None:
+        choices["event_roles"] = event_roles
+    return PreviewInterpretationCommand(choices=choices)
+
+
+def _preview_rest_metadata(service, eeg_path):
+    return service.execute(
+        PreviewInterpretationCommand(
+            choices={
+                "metadata_overrides": {
+                    eeg_path.name: {
+                        "subject": "subject01",
+                        "session": "session-01",
+                        "task": "rest",
+                        "run": "1",
+                    }
+                }
+            }
+        )
+    )
+
+
 def test_data_interpretation_unresolved_sequence_target_cannot_be_confirmed(tmp_path):
     source_dir = tmp_path / "gdf_with_external_labels"
     source_dir.mkdir()
@@ -184,20 +244,7 @@ def test_safe_data_interpretation_cannot_be_applied_twice(tmp_path):
     load_raw = _use_test_raw_factory(service)
 
     service.execute(ScanSourceCommand(source_path=str(source_dir)))
-    service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "metadata_overrides": {
-                    eeg_path.name: {
-                        "subject": "subject01",
-                        "session": "session-01",
-                        "task": "rest",
-                        "run": "1",
-                    }
-                }
-            }
-        )
-    )
+    _preview_rest_metadata(service, eeg_path)
     validation = service.execute(ValidateInterpretationCommand())
     first_apply = service.execute(ApplyInterpretationCommand(confirmed=True))
     apply_capability = service.get_capabilities().get(CommandName.APPLY_INTERPRETATION)
@@ -224,20 +271,7 @@ def test_safe_recipe_reload_replaces_the_applied_candidate_in_same_service(tmp_p
     load_raw = _use_test_raw_factory(service)
 
     assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
-    assert service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "metadata_overrides": {
-                    eeg_path.name: {
-                        "subject": "subject01",
-                        "session": "session-01",
-                        "task": "rest",
-                        "run": "1",
-                    }
-                }
-            }
-        )
-    ).ok
+    assert _preview_rest_metadata(service, eeg_path).ok
     assert service.execute(ValidateInterpretationCommand()).ok
     first_apply = service.execute(ApplyInterpretationCommand(confirmed=True))
     assert first_apply.ok
@@ -394,24 +428,10 @@ def test_data_interpretation_label_carrier_choices_flow_into_recipe(tmp_path):
     service.execute(ScanSourceCommand(source_path=str(source_dir)))
     initial_preview = service.execute(PreviewInterpretationCommand())
     reviewed_preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(label_path): {
-                        "label_field": "classlabel",
-                        "anchor": "cue_onset",
-                        "time_model": "sample_index",
-                        "sample_index_base": "zero_based",
-                        "sample_index_origin": "recording_relative",
-                        "granularity": "trial",
-                        "role": "class cue labels",
-                        "value_decisions": class_value_decisions(
-                            {"1": "left hand", "2": "right hand"}
-                        ),
-                    }
-                },
-                "event_roles": {"cue_onset": "trial anchor"},
-            },
+        _sample_preview(
+            label_path,
+            role="class cue labels",
+            event_roles={"cue_onset": "trial anchor"},
         ),
     )
     service.execute(ValidateInterpretationCommand())
@@ -463,24 +483,7 @@ def test_data_interpretation_state_snapshot_preserves_import_review_truth(tmp_pa
 
     service.execute(ScanSourceCommand(source_path=str(source_dir)))
     service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(label_path): {
-                        "label_field": "classlabel",
-                        "anchor": "cue_onset",
-                        "time_model": "sample_index",
-                        "sample_index_base": "zero_based",
-                        "sample_index_origin": "recording_relative",
-                        "granularity": "trial",
-                        "role": "class labels",
-                        "value_decisions": class_value_decisions(
-                            {"1": "left hand", "2": "right hand"}
-                        ),
-                    },
-                },
-            },
-        ),
+        _sample_preview(label_path, role="class labels"),
     )
     service.execute(ValidateInterpretationCommand())
     apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
@@ -711,22 +714,7 @@ def test_apply_interpretation_applies_reviewed_csv_tsv_event_order_labels(
 
         service.execute(ScanSourceCommand(source_path=str(source_dir)))
         service.execute(
-            PreviewInterpretationCommand(
-                choices={
-                    "label_carrier_choices": {
-                        str(labels_path): {
-                            "label_field": "classlabel",
-                            "target_event_codes": ["768"],
-                            "placement_method": "eeg_event",
-                            "time_model": "trial_order",
-                            "granularity": "trial",
-                            "value_decisions": class_value_decisions(
-                                {"1": "left hand", "2": "right hand"}
-                            ),
-                        },
-                    },
-                },
-            ),
+            _sequence_preview(labels_path),
         )
         service.execute(ValidateInterpretationCommand())
         apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
@@ -915,22 +903,7 @@ def test_apply_interpretation_applies_reviewed_mat_sequence_label_carrier(
 
     service.execute(ScanSourceCommand(source_path=str(source_dir)))
     service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(label_path): {
-                        "label_field": "classlabel",
-                        "target_event_codes": ["768"],
-                        "placement_method": "eeg_event",
-                        "time_model": "trial_order",
-                        "granularity": "trial",
-                        "value_decisions": class_value_decisions(
-                            {"1": "left hand", "2": "right hand"}
-                        ),
-                    }
-                },
-            },
-        ),
+        _sequence_preview(label_path),
     )
     service.execute(ValidateInterpretationCommand())
     apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
@@ -1137,22 +1110,7 @@ def test_apply_interpretation_filters_sequence_labels_to_selected_event_codes(
 
     service.execute(ScanSourceCommand(source_path=str(source_dir)))
     service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(label_path): {
-                        "label_field": "classlabel",
-                        "target_event_codes": ["768"],
-                        "placement_method": "eeg_event",
-                        "time_model": "trial_order",
-                        "granularity": "trial",
-                        "value_decisions": class_value_decisions(
-                            {"1": "left hand", "2": "right hand"}
-                        ),
-                    }
-                },
-            },
-        ),
+        _sequence_preview(label_path),
     )
     service.execute(ValidateInterpretationCommand())
     apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
@@ -1187,24 +1145,7 @@ def test_apply_interpretation_applies_reviewed_mat_sample_anchor_label_carrier(
 
     service.execute(ScanSourceCommand(source_path=str(source_dir)))
     service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(label_path): {
-                        "label_field": "classlabel",
-                        "anchor": "cue_onset",
-                        "duration_field": "cue_duration",
-                        "time_model": "sample_index",
-                        "sample_index_base": "zero_based",
-                        "sample_index_origin": "recording_relative",
-                        "granularity": "trial",
-                        "value_decisions": class_value_decisions(
-                            {"1": "left hand", "2": "right hand"}
-                        ),
-                    }
-                },
-            },
-        ),
+        _sample_preview(label_path, duration_field="cue_duration"),
     )
     service.execute(ValidateInterpretationCommand())
     apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
@@ -1445,32 +1386,7 @@ def test_apply_interpretation_applies_reviewed_sequence_label_carriers_by_stem(
 
     service.execute(ScanSourceCommand(source_path=str(source_dir)))
     service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(label_1): {
-                        "label_field": "classlabel",
-                        "target_event_codes": ["768"],
-                        "placement_method": "eeg_event",
-                        "time_model": "trial_order",
-                        "granularity": "trial",
-                        "value_decisions": class_value_decisions(
-                            {"1": "left hand", "2": "right hand"}
-                        ),
-                    },
-                    str(label_2): {
-                        "label_field": "classlabel",
-                        "target_event_codes": ["768"],
-                        "placement_method": "eeg_event",
-                        "time_model": "trial_order",
-                        "granularity": "trial",
-                        "value_decisions": class_value_decisions(
-                            {"1": "left hand", "2": "right hand"}
-                        ),
-                    },
-                },
-            },
-        ),
+        _sequence_preview(label_1, label_2),
     )
     service.execute(ValidateInterpretationCommand())
     apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
@@ -1510,22 +1426,7 @@ def test_apply_interpretation_blocks_ambiguous_multi_file_sequence_labels(
 
     service.execute(ScanSourceCommand(source_path=str(source_dir)))
     service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(labels): {
-                        "label_field": "classlabel",
-                        "target_event_codes": ["768"],
-                        "placement_method": "eeg_event",
-                        "time_model": "trial_order",
-                        "granularity": "trial",
-                        "value_decisions": class_value_decisions(
-                            {"1": "left hand", "2": "right hand"}
-                        ),
-                    },
-                },
-            },
-        ),
+        _sequence_preview(labels),
     )
     service.execute(ValidateInterpretationCommand())
     apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
@@ -1563,23 +1464,7 @@ def test_apply_interpretation_blocks_partial_manual_sequence_label_mapping(
 
     service.execute(ScanSourceCommand(source_path=str(source_dir)))
     service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(labels): {
-                        "target_file": str(eeg_1),
-                        "label_field": "classlabel",
-                        "target_event_codes": ["768"],
-                        "placement_method": "eeg_event",
-                        "time_model": "trial_order",
-                        "granularity": "trial",
-                        "value_decisions": class_value_decisions(
-                            {"1": "left hand", "2": "right hand"}
-                        ),
-                    },
-                },
-            },
-        ),
+        _sequence_preview(labels, target=eeg_1),
     )
     service.execute(ValidateInterpretationCommand())
     apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))

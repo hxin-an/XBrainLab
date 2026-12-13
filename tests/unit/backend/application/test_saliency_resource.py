@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import saliency_resource
 from XBrainLab.backend.saliency.policy import (
     baseline_saliency_params,
@@ -130,17 +131,7 @@ def test_estimate_uses_shape_batch_methods_and_noise_partition() -> None:
 def test_preflight_allows_normal_recommended_defaults(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        saliency_resource.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 2 * 1024**3,
-                "total_bytes": 4 * 1024**3,
-                "used_bytes": 2 * 1024**3,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=2 * 1024**3, total=4 * 1024**3)
     params, _method = normalize_saliency_params(None, baseline_saliency_params())
 
     result = saliency_resource.check_saliency_resource_preflight(
@@ -173,17 +164,7 @@ def test_preflight_marks_near_capacity_saliency_as_warning(
     )
     required = estimate["estimated_ram_working_set_bytes"]
     available = required * 10 // 7
-    monkeypatch.setattr(
-        saliency_resource.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": available,
-                "total_bytes": available * 2,
-                "used_bytes": available,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=available, total=available * 2)
 
     result = saliency_resource.check_saliency_resource_preflight(
         [dataset],
@@ -217,17 +198,7 @@ def test_preflight_fails_closed_when_epoch_shape_is_unavailable() -> None:
 def test_preflight_requires_confirmation_when_available_ram_is_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        saliency_resource.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": None,
-                "total_bytes": None,
-                "used_bytes": None,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=None, total=None)
     params, _method = normalize_saliency_params(None, baseline_saliency_params())
 
     result = saliency_resource.check_saliency_resource_preflight(

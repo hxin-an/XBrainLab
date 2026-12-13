@@ -7,10 +7,10 @@ from tests.unit.backend.path_assertions import (
     assert_filesystem_paths_equal,
 )
 from tests.unit.backend.recording_fixtures import stub_internal_event_counts
+from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application.epoch_handoff import build_epoch_handoff
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.resource_guard import (
-    ResourceChecker,
     check_import_resource_preflight,
 )
 from XBrainLab.backend.load_data import (
@@ -83,20 +83,36 @@ def _scan(**overrides) -> ScanResult:
 
 
 def _admitted_reader(paths: list[str], monkeypatch) -> AdmittedResourceReader:
-    monkeypatch.setattr(
-        ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 10**12,
-                "used_bytes": 0,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch)
     return AdmittedResourceReader.from_resource_preflight(
         paths,
         check_import_resource_preflight(paths),
+    )
+
+
+def _unlabelled_folder(*files: str, **overrides) -> ScanResult:
+    return _scan(
+        source_kind="folder",
+        eeg_files=list(files),
+        label_carriers=[],
+        label_carrier_sources={},
+        bids={"is_bids": False, "events_files": []},
+        **overrides,
+    )
+
+
+def _events_scan(events: Path) -> ScanResult:
+    return _scan(
+        label_carriers=[str(events)],
+        bids={"is_bids": True, "events_files": [str(events)]},
+    )
+
+
+def _gdf_scan(label_path: Path) -> ScanResult:
+    return _scan(
+        eeg_files=["/data/A01T.gdf"],
+        label_carriers=[str(label_path)],
+        bids={"is_bids": False, "events_files": []},
     )
 
 
@@ -480,10 +496,7 @@ def test_build_interpretation_candidate_blocks_unresolved_bids_label_values(tmp_
 
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
-        scan=_scan(
-            label_carriers=[str(events)],
-            bids={"is_bids": True, "events_files": [str(events)]},
-        ),
+        scan=_events_scan(events),
     )
 
     assert candidate.label_carrier_plan[0]["selected_label_field"] == "trial_type"
@@ -675,14 +688,7 @@ def test_internal_event_confirmation_requires_complete_consistent_decisions(
 
     candidate = build_interpretation_candidate(
         candidate_id="internal",
-        scan=_scan(
-            source_kind="folder",
-            eeg_files=["/data/A01T.gdf"],
-            label_carriers=[],
-            label_carrier_sources={},
-            bids={"is_bids": False, "events_files": []},
-            metadata=[],
-        ),
+        scan=_unlabelled_folder("/data/A01T.gdf", metadata=[]),
         choices=choices,
     )
 
@@ -789,10 +795,7 @@ def test_build_interpretation_candidate_uses_bids_levels_as_suggestions_only(tmp
 
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
-        scan=_scan(
-            label_carriers=[str(events)],
-            bids={"is_bids": True, "events_files": [str(events)]},
-        ),
+        scan=_events_scan(events),
     )
 
     assert candidate.class_map == {}
@@ -814,10 +817,7 @@ def test_build_interpretation_candidate_surfaces_bids_events_review_items(tmp_pa
 
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
-        scan=_scan(
-            label_carriers=[str(events)],
-            bids={"is_bids": True, "events_files": [str(events)]},
-        ),
+        scan=_events_scan(events),
     )
 
     plan = candidate.label_carrier_plan[0]
@@ -979,10 +979,7 @@ def test_build_interpretation_candidate_reviews_bids_interval_placement(tmp_path
 
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
-        scan=_scan(
-            label_carriers=[str(events)],
-            bids={"is_bids": True, "events_files": [str(events)]},
-        ),
+        scan=_events_scan(events),
         choices={
             "label_carrier_choices": {
                 str(events): {
@@ -1014,10 +1011,7 @@ def test_bids_interval_preview_keeps_partial_nonnumeric_onset_under_review(tmp_p
 
     candidate = build_interpretation_candidate(
         candidate_id="candidate-partial-interval-onset",
-        scan=_scan(
-            label_carriers=[str(events)],
-            bids={"is_bids": True, "events_files": [str(events)]},
-        ),
+        scan=_events_scan(events),
         choices={
             "label_carrier_choices": {
                 str(events): {
@@ -1436,12 +1430,8 @@ def test_selected_recordings_keep_their_own_metadata_and_edits():
 def test_candidate_only_requires_subject_metadata_confirmation():
     candidate = build_interpretation_candidate(
         candidate_id="candidate-optional-metadata",
-        scan=_scan(
-            source_kind="folder",
-            eeg_files=["/data/signal.fif"],
-            label_carriers=[],
-            label_carrier_sources={},
-            bids={"is_bids": False, "events_files": []},
+        scan=_unlabelled_folder(
+            "/data/signal.fif",
             metadata=[
                 FileMetadataResolution(
                     file="/data/signal.fif",
@@ -1472,13 +1462,10 @@ def test_build_interpretation_candidate_resolves_relative_selected_file_to_scan_
 
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
-        scan=_scan(
+        scan=_unlabelled_folder(
+            str(selected_eeg),
+            str(sibling_eeg),
             source_path=str(source_dir),
-            source_kind="folder",
-            eeg_files=[str(selected_eeg), str(sibling_eeg)],
-            label_carriers=[],
-            label_carrier_sources={},
-            bids={"is_bids": False, "events_files": []},
             metadata=[
                 FileMetadataResolution(
                     file=str(selected_eeg),
@@ -1753,13 +1740,7 @@ def test_build_interpretation_candidate_uses_real_internal_event_evidence(
 
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
-        scan=_scan(
-            source_kind="folder",
-            eeg_files=["/data/A01T.gdf", "/data/A02T.gdf", "/data/A03T.gdf"],
-            label_carriers=[],
-            label_carrier_sources={},
-            bids={"is_bids": False, "events_files": []},
-        ),
+        scan=_unlabelled_folder("/data/A01T.gdf", "/data/A02T.gdf", "/data/A03T.gdf"),
         choices={
             "selected_eeg_files": [
                 "/data/A01T.gdf",
@@ -1813,11 +1794,7 @@ def test_build_interpretation_candidate_reviews_external_event_order_placement(
 
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
-        scan=_scan(
-            eeg_files=["/data/A01T.gdf"],
-            label_carriers=[str(label_path)],
-            bids={"is_bids": False, "events_files": []},
-        ),
+        scan=_gdf_scan(label_path),
         choices={
             "label_carrier_choices": {
                 str(label_path): {
@@ -1862,11 +1839,7 @@ def test_build_interpretation_candidate_reviews_multiple_event_order_targets(
 
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
-        scan=_scan(
-            eeg_files=["/data/A01T.gdf"],
-            label_carriers=[str(label_path)],
-            bids={"is_bids": False, "events_files": []},
-        ),
+        scan=_gdf_scan(label_path),
         choices={
             "label_carrier_choices": {
                 str(label_path): {
@@ -1913,11 +1886,7 @@ def test_build_interpretation_candidate_explains_event_order_count_mismatch(
 
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
-        scan=_scan(
-            eeg_files=["/data/A01T.gdf"],
-            label_carriers=[str(label_path)],
-            bids={"is_bids": False, "events_files": []},
-        ),
+        scan=_gdf_scan(label_path),
         choices={
             "label_carrier_choices": {
                 str(label_path): {
@@ -1966,11 +1935,7 @@ def test_build_interpretation_candidate_blocks_missing_event_order_target(
 
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
-        scan=_scan(
-            eeg_files=["/data/A01T.gdf"],
-            label_carriers=[str(label_path)],
-            bids={"is_bids": False, "events_files": []},
-        ),
+        scan=_gdf_scan(label_path),
         choices={
             "label_carrier_choices": {
                 str(label_path): {
@@ -2144,13 +2109,7 @@ def test_build_interpretation_candidate_uses_format_neutral_event_pattern(
 
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
-        scan=_scan(
-            source_kind="folder",
-            eeg_files=["/data/session.edf"],
-            label_carriers=[],
-            label_carrier_sources={},
-            bids={"is_bids": False, "events_files": []},
-        ),
+        scan=_unlabelled_folder("/data/session.edf"),
         choices={"label_carrier": "embedded_events"},
     )
 
@@ -2170,13 +2129,7 @@ def test_build_interpretation_candidate_preserves_run_dependent_event_mapping(
 
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
-        scan=_scan(
-            source_kind="folder",
-            eeg_files=["/data/S001R04.edf"],
-            label_carriers=[],
-            label_carrier_sources={},
-            bids={"is_bids": False, "events_files": []},
-        ),
+        scan=_unlabelled_folder("/data/S001R04.edf"),
         choices={
             "label_carrier": "embedded_events",
             "run_event_mappings": {
@@ -2204,13 +2157,7 @@ def test_build_interpretation_candidate_keeps_response_and_comment_events_out_of
 
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
-        scan=_scan(
-            source_kind="folder",
-            eeg_files=["/data/sub-01.vhdr"],
-            label_carriers=[],
-            label_carrier_sources={},
-            bids={"is_bids": False, "events_files": []},
-        ),
+        scan=_unlabelled_folder("/data/sub-01.vhdr"),
         choices={"label_carrier": "embedded_events"},
     )
 

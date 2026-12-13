@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import saliency_resource
 from XBrainLab.backend.application.analysis_service import (
     AnalysisCommandService,
@@ -956,16 +957,7 @@ def test_analysis_service_rejects_oversized_saliency_before_evaluator(
         visualization=visualization,
         get_state=lambda: _state(has_trainer=True, finished_runs=1),
     )
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.resource_guard.ResourceChecker.get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 2 * 1024**3,
-                "total_bytes": 4 * 1024**3,
-                "used_bytes": 2 * 1024**3,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=2 * 1024**3, total=4 * 1024**3)
     monkeypatch.setattr(
         "XBrainLab.backend.application.resource_guard.ResourceChecker.get_gpu_vram_status",
         staticmethod(

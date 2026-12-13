@@ -19,11 +19,13 @@ import torch
 
 from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
+    _paused_command,
     _positive_epoch_data,
     _raw_mock,
     _RecoveryBlockingPlan,
     _valid_training_option,
 )
+from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyMontageCommand,
@@ -46,9 +48,6 @@ from XBrainLab.backend.application.evaluation_render import (
 )
 from XBrainLab.backend.application.owned_work import (
     OwnedWorkPhase,
-)
-from XBrainLab.backend.application.resource_guard import (
-    ResourceChecker,
 )
 from XBrainLab.backend.application.state import (
     ActiveTrainingSnapshot,
@@ -93,6 +92,16 @@ SALIENCY_OOM_MESSAGE = (
     "Not enough GPU memory to recompute saliency. Existing evaluation results "
     "were kept. Reduce the selected saliency methods or sample count, then retry."
 )
+
+
+def _configure_eegnet(service):
+    service.study.training_manager.apply_configuration(
+        model_holder=ModelHolder(
+            type("EEGNet", (), {}),
+            {},
+        ),
+        training_option=_valid_training_option(),
+    )
 
 
 def test_evaluate_command_returns_typed_service_backed_summary():
@@ -233,43 +242,39 @@ def test_model_summary_shutdown_cancel_is_terminal_and_retryable(
     )
     operation = service.begin_owned_operation(command)
     before = service.get_view_publication()
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=summary_started,
+        release=release_summary,
         name="model-summary-shutdown-cancel",
-    )
-    worker.start()
-    assert summary_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    assert service.get_owned_operation(operation.operation_id).stage == (
-        "Building detailed model summary"
-    )
+    ) as results:
+        assert service.get_owned_operation(operation.operation_id).stage == (
+            "Building detailed model summary"
+        )
 
-    command_lock_available = service._command_lock.acquire(False)
-    if command_lock_available:
-        service._command_lock.release()
-    assert command_lock_available is True
+        command_lock_available = service._command_lock.acquire(False)
+        if command_lock_available:
+            service._command_lock.release()
+        assert command_lock_available is True
 
-    started_at = time.monotonic()
-    stop_result = service.execute(StopTrainingCommand())
-    stop_elapsed = time.monotonic() - started_at
-    assert stop_elapsed < 0.1
-    assert stop_result.ok
+        started_at = time.monotonic()
+        stop_result = service.execute(StopTrainingCommand())
+        stop_elapsed = time.monotonic() - started_at
+        assert stop_elapsed < 0.1
+        assert stop_result.ok
 
-    started_at = time.monotonic()
-    assert service.cancel_owned_operation(operation.operation_id) is True
-    owned_cancel_elapsed = time.monotonic() - started_at
-    assert owned_cancel_elapsed < 0.1
+        started_at = time.monotonic()
+        assert service.cancel_owned_operation(operation.operation_id) is True
+        owned_cancel_elapsed = time.monotonic() - started_at
+        assert owned_cancel_elapsed < 0.1
 
-    started_at = time.monotonic()
-    service.request_shutdown_fence()
-    fence_elapsed = time.monotonic() - started_at
-    release_summary.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
+        started_at = time.monotonic()
+        service.request_shutdown_fence()
+        fence_elapsed = time.monotonic() - started_at
 
     assert fence_elapsed < 0.1
-    assert not worker.is_alive()
     assert len(results) == 1
     cancelled = results[0]
     assert cancelled.error_type is ErrorType.CANCELLED
@@ -336,25 +341,19 @@ def test_model_summary_model_construction_does_not_hold_command_lock(
         )
     )
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=constructor_started,
+        release=release_constructor,
         name="model-summary-construction-lock-boundary",
-    )
-    worker.start()
-    try:
-        assert constructor_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
+    ) as results:
         acquired = service._command_lock.acquire(False)
         if acquired:
             service._command_lock.release()
         assert acquired is True
-    finally:
-        release_constructor.set()
-        worker.join(timeout=THREAD_WATCHDOG_SECONDS)
 
-    assert not worker.is_alive()
     assert len(results) == 1
     assert results[0].ok
     assert results[0].diagnostics["model_summary"]["text"] == "Summary"
@@ -489,13 +488,7 @@ def test_training_history_query_fails_when_generation_changes_mid_read() -> None
 def test_visualize_and_saliency_commands_return_typed_query_payloads():
     service = ApplicationService(Study())
     service.study.data_manager.epoch_data = MagicMock()
-    service.study.training_manager.apply_configuration(
-        model_holder=ModelHolder(
-            type("EEGNet", (), {}),
-            {},
-        ),
-        training_option=_valid_training_option(),
-    )
+    _configure_eegnet(service)
 
     visualize = service.execute(VisualizeCommand(view="summary"))
     saliency = service.execute(SaliencyCommand())
@@ -518,13 +511,7 @@ def test_visualize_and_saliency_commands_return_typed_query_payloads():
 def test_visualize_query_fails_when_training_generation_changes_mid_read() -> None:
     service = ApplicationService(Study())
     service.study.data_manager.epoch_data = MagicMock()
-    service.study.training_manager.apply_configuration(
-        model_holder=ModelHolder(
-            type("EEGNet", (), {}),
-            {},
-        ),
-        training_option=_valid_training_option(),
-    )
+    _configure_eegnet(service)
     trainer = Trainer([])
     service.study.training_manager.trainer = trainer
 
@@ -550,13 +537,7 @@ def test_visualize_query_fails_when_training_generation_changes_mid_read() -> No
 
 def test_saliency_command_can_configure_params():
     service = ApplicationService(Study())
-    service.study.training_manager.apply_configuration(
-        model_holder=ModelHolder(
-            type("EEGNet", (), {}),
-            {},
-        ),
-        training_option=_valid_training_option(),
-    )
+    _configure_eegnet(service)
 
     result = service.execute(SaliencyCommand(params={"method": "Gradient"}))
 
@@ -572,13 +553,7 @@ def test_saliency_command_can_configure_params():
 
 def test_manual_saliency_configuration_retries_failed_batched_view_delivery() -> None:
     service = ApplicationService(Study())
-    service.study.training_manager.apply_configuration(
-        model_holder=ModelHolder(
-            type("EEGNet", (), {}),
-            {},
-        ),
-        training_option=_valid_training_option(),
-    )
+    _configure_eegnet(service)
     attempts = 0
 
     def fail_once() -> None:
@@ -599,13 +574,7 @@ def test_manual_saliency_configuration_reports_persistent_view_delivery_failure(
     None
 ):
     service = ApplicationService(Study())
-    service.study.training_manager.apply_configuration(
-        model_holder=ModelHolder(
-            type("EEGNet", (), {}),
-            {},
-        ),
-        training_option=_valid_training_option(),
-    )
+    _configure_eegnet(service)
     attempts = 0
 
     def always_fail() -> None:
@@ -629,13 +598,7 @@ def test_concurrent_manual_saliency_commands_own_their_observer_acknowledgements
 ) -> None:
     """A waiting command must not join or erase another command's view batch."""
     service = ApplicationService(Study())
-    service.study.training_manager.apply_configuration(
-        model_holder=ModelHolder(
-            type("EEGNet", (), {}),
-            {},
-        ),
-        training_option=_valid_training_option(),
-    )
+    _configure_eegnet(service)
     first_in_handler = Event()
     release_first = Event()
     second_batch_entered = Event()
@@ -717,13 +680,7 @@ def test_concurrent_manual_saliency_commands_own_their_observer_acknowledgements
 
 def test_saliency_schedule_rejection_is_a_failed_command_result() -> None:
     service = ApplicationService(Study())
-    service.study.training_manager.apply_configuration(
-        model_holder=ModelHolder(
-            type("EEGNet", (), {}),
-            {},
-        ),
-        training_option=_valid_training_option(),
-    )
+    _configure_eegnet(service)
     target = PostTrainingSaliencyTarget(
         run=TrainingRunIdentity(trainer_id="retired-trainer", run_id=1),
         finished_runs_after=1,
@@ -1169,17 +1126,7 @@ def test_oversized_saliency_is_rejected_before_evaluator(
             test_mask=np.ones(epoch_count, dtype=bool),
         ),
     )
-    monkeypatch.setattr(
-        ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 2 * 1024**3,
-                "total_bytes": 4 * 1024**3,
-                "used_bytes": 2 * 1024**3,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=2 * 1024**3, total=4 * 1024**3)
 
     with patch.object(
         attribution,
@@ -1204,13 +1151,7 @@ def test_oversized_saliency_is_rejected_before_evaluator(
 
 def test_reconfiguring_saliency_marks_visualization_changed() -> None:
     service = ApplicationService(Study())
-    service.study.training_manager.apply_configuration(
-        model_holder=ModelHolder(
-            type("EEGNet", (), {}),
-            {},
-        ),
-        training_option=_valid_training_option(),
-    )
+    _configure_eegnet(service)
     first = service.execute(
         SaliencyCommand(method="SmoothGrad", params={"nt_samples": 2}),
     )
@@ -1279,13 +1220,7 @@ def test_reapplying_montage_with_new_positions_marks_visualization_changed() -> 
 
 def test_saliency_command_applies_exact_requested_params_to_authoritative_state():
     service = ApplicationService(Study())
-    service.study.training_manager.apply_configuration(
-        model_holder=ModelHolder(
-            type("EEGNet", (), {}),
-            {},
-        ),
-        training_option=_valid_training_option(),
-    )
+    _configure_eegnet(service)
 
     result = service.execute(
         SaliencyCommand(
@@ -1327,13 +1262,7 @@ def test_saliency_command_returns_typed_validation_failure_for_unsupported_reque
     params: dict[str, object] | None,
 ) -> None:
     service = ApplicationService(Study())
-    service.study.training_manager.apply_configuration(
-        model_holder=ModelHolder(
-            type("EEGNet", (), {}),
-            {},
-        ),
-        training_option=_valid_training_option(),
-    )
+    _configure_eegnet(service)
 
     result = service.execute(SaliencyCommand(method=method, params=params))
 

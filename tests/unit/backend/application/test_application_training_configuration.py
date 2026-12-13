@@ -48,6 +48,18 @@ from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingEvaluation
 
 
+def _cpu_preview_request(publication):
+    return TrainingResourcePreviewRequest(
+        request_generation=1,
+        publication_generation=publication.generation,
+        model_name=None,
+        model_params={},
+        device="cpu",
+        batch_size=16,
+        optimizer="Adam",
+    )
+
+
 def test_training_recommendation_previews_model_family_without_committing_model():
     service = ApplicationService(Study())
 
@@ -114,15 +126,7 @@ def test_training_recommendation_previews_device_in_backend_owned_context():
 def test_training_resource_preview_is_typed_generation_bound_and_non_mutating():
     service = ApplicationService(Study())
     publication = service.get_view_publication()
-    request = TrainingResourcePreviewRequest(
-        request_generation=1,
-        publication_generation=publication.generation,
-        model_name=None,
-        model_params={},
-        device="cpu",
-        batch_size=16,
-        optimizer="Adam",
-    )
+    request = _cpu_preview_request(publication)
 
     with pytest.raises(ApplicationError, match="requires prepared EEG epochs"):
         service.get_training_resource_preview(request)
@@ -140,15 +144,7 @@ def test_training_resource_preview_begin_is_nonblocking_and_exactly_owned() -> N
     service.study.data_manager.epoch_data = _positive_epoch_data()
     service.get_state()
     publication = service.get_view_publication()
-    request = TrainingResourcePreviewRequest(
-        request_generation=1,
-        publication_generation=publication.generation,
-        model_name=None,
-        model_params={},
-        device="cpu",
-        batch_size=16,
-        optimizer="Adam",
-    )
+    request = _cpu_preview_request(publication)
 
     def estimate(draft, _context):
         estimate_started.set()
@@ -278,15 +274,7 @@ def test_training_resource_preview_rejects_epoch_mutation_after_estimation() -> 
     service.study.data_manager.epoch_data = _positive_epoch_data()
     service.get_state()
     publication = service.get_view_publication()
-    request = TrainingResourcePreviewRequest(
-        request_generation=1,
-        publication_generation=publication.generation,
-        model_name=None,
-        model_params={},
-        device="cpu",
-        batch_size=16,
-        optimizer="Adam",
-    )
+    request = _cpu_preview_request(publication)
 
     def estimate(draft, _context):
         estimate_started.set()
@@ -334,15 +322,7 @@ def test_resource_adjusted_batch_provenance_survives_configure_snapshot_and_reop
     service.study.data_manager.epoch_data = _positive_epoch_data()
     service.get_state()
     publication = service.get_view_publication()
-    request = TrainingResourcePreviewRequest(
-        request_generation=1,
-        publication_generation=publication.generation,
-        model_name=None,
-        model_params={},
-        device="cpu",
-        batch_size=16,
-        optimizer="Adam",
-    )
+    request = _cpu_preview_request(publication)
     refinement = TrainingResourceRefinement.batch_size(
         requested=16,
         refined=4,
@@ -398,15 +378,7 @@ def test_matching_configuration_without_preview_receipt_is_not_resource_adjusted
     service.study.data_manager.epoch_data = _positive_epoch_data()
     service.get_state()
     publication = service.get_view_publication()
-    request = TrainingResourcePreviewRequest(
-        request_generation=1,
-        publication_generation=publication.generation,
-        model_name=None,
-        model_params={},
-        device="cpu",
-        batch_size=16,
-        optimizer="Adam",
-    )
+    request = _cpu_preview_request(publication)
     service.training_resource_preview._estimate = lambda draft, _context: (
         TrainingResourcePreviewResult(
             request_generation=draft.request_generation,

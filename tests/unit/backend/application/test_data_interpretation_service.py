@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
@@ -56,6 +57,28 @@ from XBrainLab.backend.load_data.candidate import (
 )
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.utils import filesystem_identity
+
+
+def _track_preflight(
+    monkeypatch: pytest.MonkeyPatch, *, risk: str | None = None
+) -> Mock:
+    check = Mock(wraps=service_module.check_import_resource_preflight)
+    if risk is not None:
+        check.side_effect = lambda paths: _resource_preflight(risk, paths)
+    monkeypatch.setattr(service_module, "check_import_resource_preflight", check)
+    return check
+
+
+def _confirm_review(service, source: Path, challenge: dict, **options) -> HandlerResult:
+    return run_discovery(
+        service,
+        ReviewInterpretationCommand(
+            source_path=str(source),
+            resource_preflight_confirmed=True,
+            resource_preflight_token=challenge["challenge_id"],
+            **options,
+        ),
+    )
 
 
 def test_discovery_commit_publishes_prepared_state_without_commit_time_copy(
@@ -994,14 +1017,11 @@ def test_review_warning_requires_confirmation_before_materializing_deduped_label
     assert challenge["command_name"] == "review_interpretation"
 
     _message, payload = _expect_payload(
-        run_discovery(
+        _confirm_review(
             service,
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                label_sources=[str(label_path), str(source_dir)],
-                resource_preflight_confirmed=True,
-                resource_preflight_token=challenge["challenge_id"],
-            ),
+            eeg_path,
+            challenge,
+            label_sources=[str(label_path), str(source_dir)],
         ),
     )
 
@@ -1049,27 +1069,13 @@ def test_review_warning_naked_boolean_and_replay_fail_closed_with_fresh_receipt(
     assert materialized == 0
 
     _message, payload = _expect_payload(
-        run_discovery(
-            service,
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=naked_challenge["challenge_id"],
-            ),
-        )
+        _confirm_review(service, eeg_path, naked_challenge)
     )
     assert payload["resource_preflight"]["confirmation_receipt_reused"] is True
     assert materialized == 1
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as replayed:
-        run_discovery(
-            service,
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=naked_challenge["challenge_id"],
-            ),
-        )
+        _confirm_review(service, eeg_path, naked_challenge)
     replay_challenge = _resource_challenge(replayed.value)
     assert replay_challenge["challenge_id"] != naked_challenge["challenge_id"]
     assert materialized == 1
@@ -1094,26 +1100,10 @@ def test_review_warning_receipt_is_discarded_when_presented_on_safe_retry(
         run_discovery(service, ReviewInterpretationCommand(source_path=str(eeg_path)))
     first_challenge = _resource_challenge(first.value)
 
-    _expect_payload(
-        run_discovery(
-            service,
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=first_challenge["challenge_id"],
-            ),
-        )
-    )
+    _expect_payload(_confirm_review(service, eeg_path, first_challenge))
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as stale:
-        run_discovery(
-            service,
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=first_challenge["challenge_id"],
-            ),
-        )
+        _confirm_review(service, eeg_path, first_challenge)
 
     assert (
         _resource_challenge(stale.value)["challenge_id"]
@@ -1141,14 +1131,8 @@ def test_review_warning_receipt_is_bound_to_deterministic_choices(
     first_challenge = _resource_challenge(first.value)
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as changed:
-        run_discovery(
-            service,
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                choices={"skip_labels": True},
-                resource_preflight_confirmed=True,
-                resource_preflight_token=first_challenge["challenge_id"],
-            ),
+        _confirm_review(
+            service, eeg_path, first_challenge, choices={"skip_labels": True}
         )
     changed_challenge = _resource_challenge(changed.value)
 
@@ -1224,14 +1208,7 @@ def test_review_warning_receipt_rejects_changed_source_scope(
     first_challenge = _resource_challenge(first.value)
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as changed:
-        run_discovery(
-            service,
-            ReviewInterpretationCommand(
-                source_path=str(second_eeg),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=first_challenge["challenge_id"],
-            ),
-        )
+        _confirm_review(service, second_eeg, first_challenge)
     changed_challenge = _resource_challenge(changed.value)
 
     assert changed_challenge["challenge_id"] != first_challenge["challenge_id"]
@@ -1331,14 +1308,7 @@ def test_review_warning_receipts_evict_oldest_after_authority_limit(
 
     oldest_path, oldest_challenge = challenges[0]
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as evicted:
-        run_discovery(
-            service,
-            ReviewInterpretationCommand(
-                source_path=str(oldest_path),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=oldest_challenge["challenge_id"],
-            ),
-        )
+        _confirm_review(service, oldest_path, oldest_challenge)
 
     assert (
         _resource_challenge(evicted.value)["challenge_id"]
@@ -1400,24 +1370,10 @@ def test_review_warning_receipt_is_consumed_before_candidate_build_failure(
 
     monkeypatch.setattr(service_module, "build_interpretation_candidate", _fail_build)
     with pytest.raises(RuntimeError, match="candidate build failed"):
-        run_discovery(
-            service,
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=challenge["challenge_id"],
-            ),
-        )
+        _confirm_review(service, eeg_path, challenge)
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as replayed:
-        run_discovery(
-            service,
-            ReviewInterpretationCommand(
-                source_path=str(eeg_path),
-                resource_preflight_confirmed=True,
-                resource_preflight_token=challenge["challenge_id"],
-            ),
-        )
+        _confirm_review(service, eeg_path, challenge)
     assert (
         _resource_challenge(replayed.value)["challenge_id"] != challenge["challenge_id"]
     )
@@ -2113,24 +2069,12 @@ def test_repeated_safe_preview_reuses_admission_after_identity_check(
     run_discovery(service, ScanSourceCommand(source_path=str(eeg_path)))
     choices = {"selected_eeg_files": [str(eeg_path.resolve())]}
     run_discovery(service, PreviewInterpretationCommand(choices=choices))
-    original_check = service_module.check_import_resource_preflight
-    checks = 0
-
-    def _counted_check(paths: list[str]) -> ResourcePreflightResult:
-        nonlocal checks
-        checks += 1
-        return original_check(paths)
-
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _counted_check,
-    )
+    check = _track_preflight(monkeypatch)
     _message, payload = _expect_payload(
         run_discovery(service, PreviewInterpretationCommand(choices=choices))
     )
 
-    assert checks == 0
+    assert check.call_count == 0
     assert payload["resource_preflight"]["admission_cache_reused"] is True
 
 
@@ -2149,19 +2093,8 @@ def test_apply_rechecks_resources_when_current_ram_invalidates_safe_review(
         ),
     )
     candidate = service.state.resolve_candidate(None)
-    checks = 0
-
-    def _blocking_check(paths: list[str]) -> ResourcePreflightResult:
-        nonlocal checks
-        checks += 1
-        return _resource_preflight("blocking", paths)
-
     monkeypatch.setattr(service_module, "available_ram_bytes", lambda: 0)
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _blocking_check,
-    )
+    check = _track_preflight(monkeypatch, risk="blocking")
 
     with pytest.raises(ApplicationError):
         service._resolve_apply_resource_preflight(
@@ -2169,7 +2102,7 @@ def test_apply_rechecks_resources_when_current_ram_invalidates_safe_review(
             candidate=candidate,
         )
 
-    assert checks == 1
+    assert check.call_count == 1
 
 
 def test_apply_rechecks_resources_when_platform_change_time_is_unreliable(
@@ -2187,24 +2120,12 @@ def test_apply_rechecks_resources_when_platform_change_time_is_unreliable(
         ),
     )
     candidate = service.state.resolve_candidate(None)
-    original_check = service_module.check_import_resource_preflight
-    checks = 0
-
-    def _counted_check(paths: list[str]) -> ResourcePreflightResult:
-        nonlocal checks
-        checks += 1
-        return original_check(paths)
-
     monkeypatch.setattr(
         service_module,
         "_stat_change_time_is_reliable",
         lambda: False,
     )
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _counted_check,
-    )
+    check = _track_preflight(monkeypatch)
 
     preflight, reused = service._resolve_apply_resource_preflight(
         command=ApplyInterpretationCommand(candidate_id=candidate.candidate_id),
@@ -2213,7 +2134,7 @@ def test_apply_rechecks_resources_when_platform_change_time_is_unreliable(
 
     assert preflight.risk_level is resource_guard.ResourceRiskLevel.SAFE
     assert reused is False
-    assert checks == 1
+    assert check.call_count == 1
 
 
 def test_apply_does_not_reuse_safe_review_for_different_resource_scope(
@@ -2237,19 +2158,7 @@ def test_apply_does_not_reuse_safe_review_for_different_resource_scope(
         candidate,
         selected_eeg_files=[*candidate.selected_eeg_files, str(extra_path.resolve())],
     )
-    original_check = service_module.check_import_resource_preflight
-    checks = 0
-
-    def _counted_check(paths: list[str]) -> ResourcePreflightResult:
-        nonlocal checks
-        checks += 1
-        return original_check(paths)
-
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _counted_check,
-    )
+    check = _track_preflight(monkeypatch)
 
     preflight, reused = service._resolve_apply_resource_preflight(
         command=ApplyInterpretationCommand(candidate_id=candidate.candidate_id),
@@ -2258,7 +2167,7 @@ def test_apply_does_not_reuse_safe_review_for_different_resource_scope(
 
     assert preflight.risk_level is resource_guard.ResourceRiskLevel.SAFE
     assert reused is False
-    assert checks == 1
+    assert check.call_count == 1
 
 
 def test_first_safe_preview_reuses_matching_scan_admission(
@@ -2283,19 +2192,7 @@ def test_first_safe_preview_reuses_matching_scan_admission(
     run_discovery(
         service, ScanSourceCommand(source_path=str(bids_root), source_hint="bids")
     )
-    original_check = service_module.check_import_resource_preflight
-    checks = 0
-
-    def _counted_check(paths: list[str]) -> ResourcePreflightResult:
-        nonlocal checks
-        checks += 1
-        return original_check(paths)
-
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _counted_check,
-    )
+    check = _track_preflight(monkeypatch)
     monkeypatch.setattr(
         service_module,
         "discover_source_preflight_scope",
@@ -2311,7 +2208,7 @@ def test_first_safe_preview_reuses_matching_scan_admission(
         )
     )
 
-    assert checks == 0
+    assert check.call_count == 0
     assert payload["resource_preflight"]["admission_cache_reused"] is True
 
 
@@ -2322,18 +2219,7 @@ def test_scan_does_not_cache_warning_resource_admission(
     eeg_path = tmp_path / "sub-01_task-mi_raw.fif"
     eeg_path.write_bytes(b"stable EEG header")
     service, _dataset = _service()
-    checks = 0
-
-    def _warning_check(paths: list[str]) -> ResourcePreflightResult:
-        nonlocal checks
-        checks += 1
-        return _resource_preflight("warning", paths)
-
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _warning_check,
-    )
+    check = _track_preflight(monkeypatch, risk="warning")
     run_discovery(service, ScanSourceCommand(source_path=str(eeg_path)))
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError):
@@ -2344,7 +2230,7 @@ def test_scan_does_not_cache_warning_resource_admission(
             ),
         )
 
-    assert checks == 2
+    assert check.call_count == 2
 
 
 def test_repeated_preview_discards_admission_when_source_content_changes(
@@ -2357,26 +2243,14 @@ def test_repeated_preview_discards_admission_when_source_content_changes(
     run_discovery(service, ScanSourceCommand(source_path=str(eeg_path)))
     choices = {"selected_eeg_files": [str(eeg_path.resolve())]}
     run_discovery(service, PreviewInterpretationCommand(choices=choices))
-    original_check = service_module.check_import_resource_preflight
-    checks = 0
-
-    def _counted_check(paths: list[str]) -> ResourcePreflightResult:
-        nonlocal checks
-        checks += 1
-        return original_check(paths)
-
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _counted_check,
-    )
+    check = _track_preflight(monkeypatch)
     eeg_path.write_bytes(b"other EEG header")
 
     _message, payload = _expect_payload(
         run_discovery(service, PreviewInterpretationCommand(choices=choices))
     )
 
-    assert checks == 1
+    assert check.call_count == 1
     assert payload["resource_preflight"]["admission_cache_reused"] is False
 
 

@@ -49,12 +49,27 @@ def _use_trainer_for_plan_generation(
     service.study.generate_plan = generate_plan  # type: ignore[method-assign]
 
 
-def test_synchronous_train_command_allows_stop_command_to_reach_active_worker() -> None:
+def _configured_training_service() -> ApplicationService:
     service = ApplicationService(Study())
     _prepare_saved_training_split(service)
     service.study.training_manager.apply_configuration(
         model_holder=_valid_model_holder(), training_option=_valid_training_option()
     )
+    return service
+
+
+def _train_synchronously(service):
+    return service.execute(
+        TrainCommand(
+            confirmed=True,
+            interactive=False,
+            resource_preflight_confirmed=True,
+        ),
+    )
+
+
+def test_synchronous_train_command_allows_stop_command_to_reach_active_worker() -> None:
+    service = _configured_training_service()
     plan = _RecoveryBlockingPlan()
     trainer = Trainer([cast(TrainingPlanHolder, plan)])
 
@@ -62,15 +77,7 @@ def test_synchronous_train_command_allows_stop_command_to_reach_active_worker() 
     train_results: list[CommandResult] = []
     stop_results: list[CommandResult] = []
     train_thread = Thread(
-        target=lambda: train_results.append(
-            service.execute(
-                TrainCommand(
-                    confirmed=True,
-                    interactive=False,
-                    resource_preflight_confirmed=True,
-                )
-            )
-        )
+        target=lambda: train_results.append(_train_synchronously(service))
     )
     stop_thread = Thread(
         target=lambda: stop_results.append(
@@ -144,11 +151,7 @@ def test_train_command_blocked_until_backend_ready():
 
 
 def test_train_command_requires_confirmation_before_long_running_start():
-    service = ApplicationService(Study())
-    _prepare_saved_training_split(service)
-    service.study.training_manager.apply_configuration(
-        model_holder=_valid_model_holder(), training_option=_valid_training_option()
-    )
+    service = _configured_training_service()
     service.training.start_training = MagicMock(return_value=1)
 
     result = service.execute(TrainCommand())
@@ -199,11 +202,7 @@ def test_synchronous_train_command_returns_failed_result_for_plan_failure(
     failure_message: str,
     is_oom: bool,
 ) -> None:
-    service = ApplicationService(Study())
-    _prepare_saved_training_split(service)
-    service.study.training_manager.apply_configuration(
-        model_holder=_valid_model_holder(), training_option=_valid_training_option()
-    )
+    service = _configured_training_service()
 
     def install_failing_plan(
         *,
@@ -217,13 +216,7 @@ def test_synchronous_train_command_returns_failed_result_for_plan_failure(
 
     service.study.generate_plan = install_failing_plan  # type: ignore[method-assign]
 
-    result = service.execute(
-        TrainCommand(
-            confirmed=True,
-            interactive=False,
-            resource_preflight_confirmed=True,
-        ),
-    )
+    result = _train_synchronously(service)
 
     assert result.ok is False
     assert result.failed is True
@@ -239,11 +232,7 @@ def test_synchronous_training_failure_waits_for_exact_terminal_handoff(
     monkeypatch,
 ) -> None:
     """Worker failure is not returned until its monitor publication is terminal."""
-    service = ApplicationService(Study())
-    _prepare_saved_training_split(service)
-    service.study.training_manager.apply_configuration(
-        model_holder=_valid_model_holder(), training_option=_valid_training_option()
-    )
+    service = _configured_training_service()
     failure_message = "training data loader failed"
     plan = _SynchronousFailingTrainingPlan(failure_message)
     trainer = Trainer([cast(TrainingPlanHolder, plan)])
@@ -272,15 +261,7 @@ def test_synchronous_training_failure_waits_for_exact_terminal_handoff(
         controlled_monitor_wait,
     )
     train_thread = Thread(
-        target=lambda: results.append(
-            service.execute(
-                TrainCommand(
-                    confirmed=True,
-                    interactive=False,
-                    resource_preflight_confirmed=True,
-                )
-            )
-        ),
+        target=lambda: results.append(_train_synchronously(service)),
         name="synchronous-failing-train",
     )
 
@@ -450,11 +431,7 @@ def test_synchronous_train_waits_for_application_background_tasks() -> None:
 
 def test_synchronous_train_waits_for_real_monitor_terminal_handoff(monkeypatch) -> None:
     """Worker exit alone is not completion until monitor callbacks have returned."""
-    service = ApplicationService(Study())
-    _prepare_saved_training_split(service)
-    service.study.training_manager.apply_configuration(
-        model_holder=_valid_model_holder(), training_option=_valid_training_option()
-    )
+    service = _configured_training_service()
     plan = _SlowCancellationPlan()
     trainer = Trainer([cast(TrainingPlanHolder, plan)])
     monitor_waiting = Event()
@@ -470,15 +447,7 @@ def test_synchronous_train_waits_for_real_monitor_terminal_handoff(monkeypatch) 
 
     def execute_train() -> None:
         try:
-            results.append(
-                service.execute(
-                    TrainCommand(
-                        confirmed=True,
-                        interactive=False,
-                        resource_preflight_confirmed=True,
-                    )
-                )
-            )
+            results.append(_train_synchronously(service))
         except BaseException as exc:  # pragma: no cover - asserted below
             failures.append(exc)
 
@@ -755,26 +724,14 @@ def test_close_stops_worker_blocking_synchronous_training_completion() -> None:
 
 
 def test_close_does_not_commit_while_real_synchronous_worker_ignores_stop() -> None:
-    service = ApplicationService(Study())
-    _prepare_saved_training_split(service)
-    service.study.training_manager.apply_configuration(
-        model_holder=_valid_model_holder(), training_option=_valid_training_option()
-    )
+    service = _configured_training_service()
     plan = _SlowCancellationPlan()
     trainer = Trainer([cast(TrainingPlanHolder, plan)])
     results: list[CommandResult] = []
 
     _use_trainer_for_plan_generation(service, trainer)
     train_thread = Thread(
-        target=lambda: results.append(
-            service.execute(
-                TrainCommand(
-                    confirmed=True,
-                    interactive=False,
-                    resource_preflight_confirmed=True,
-                )
-            )
-        ),
+        target=lambda: results.append(_train_synchronously(service)),
         name="stubborn-synchronous-train",
     )
 
@@ -840,11 +797,7 @@ def test_close_retries_without_releasing_runtime_when_preview_is_not_quiescent(
 def test_close_waits_for_synchronous_completion_publication_to_quiesce(
     monkeypatch,
 ) -> None:
-    service = ApplicationService(Study())
-    _prepare_saved_training_split(service)
-    service.study.training_manager.apply_configuration(
-        model_holder=_valid_model_holder(), training_option=_valid_training_option()
-    )
+    service = _configured_training_service()
     plan = _SlowCancellationPlan()
     trainer = Trainer([cast(TrainingPlanHolder, plan)])
     completion_wait_entered = Event()
@@ -883,15 +836,7 @@ def test_close_waits_for_synchronous_completion_publication_to_quiesce(
         observe_publication,
     )
     train_thread = Thread(
-        target=lambda: results.append(
-            service.execute(
-                TrainCommand(
-                    confirmed=True,
-                    interactive=False,
-                    resource_preflight_confirmed=True,
-                )
-            )
-        ),
+        target=lambda: results.append(_train_synchronously(service)),
         name="late-synchronous-completion",
     )
     close_thread = Thread(

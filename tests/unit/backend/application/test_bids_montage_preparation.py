@@ -82,6 +82,10 @@ def _prepare(
     )
 
 
+def _write_cz(directory: Path, stem: str, *, x: str = "0.1"):
+    return _write_geometry(directory, stem, rows=(("Cz", x, "0", "0"),))
+
+
 @pytest.mark.parametrize(
     ("units", "coordinate", "expected_meters"),
     [("m", "0.1", 0.1), ("cm", "10", 0.1), ("mm", "100", 0.1)],
@@ -133,15 +137,9 @@ def test_more_specific_run_resources_override_inherited_resources(
     root = tmp_path / "bids"
     _write_bids_dataset(root)
     recording = _write_recording(root, "01")
-    _write_geometry(
-        root,
-        "task-rest_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
-    local_electrodes, local_coordsystem = _write_geometry(
-        recording.parent,
-        "sub-01_task-rest_run-1_",
-        rows=(("Cz", "0.2", "0", "0"),),
+    _write_cz(root, "task-rest_")
+    local_electrodes, local_coordsystem = _write_cz(
+        recording.parent, "sub-01_task-rest_run-1_", x="0.2"
     )
 
     snapshot = _prepare(recording)
@@ -160,11 +158,7 @@ def test_montage_inheritance_consumes_current_index_without_rewalking_root(
     root = tmp_path / "bids"
     _write_bids_dataset(root)
     recording = _write_recording(root, "01")
-    inherited = _write_geometry(
-        root,
-        "task-rest_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
+    inherited = _write_cz(root, "task-rest_")
     index = build_bids_dataset_index(root)
 
     def _forbid_rewalk(_path: Path):
@@ -189,11 +183,7 @@ def test_new_recording_geometry_is_detected_even_when_directory_times_collide(
     root = tmp_path / "bids"
     _write_bids_dataset(root)
     recording = _write_recording(root, "01")
-    _write_geometry(
-        root,
-        "task-rest_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
+    _write_cz(root, "task-rest_")
     index = build_bids_dataset_index(root)
     request = BidsMontageRecordingRequest(str(recording), ("Cz",))
     receipt = admit_bids_montage_resources((request,), bids_index=index)
@@ -209,11 +199,7 @@ def test_new_recording_geometry_is_detected_even_when_directory_times_collide(
         return original_stat(path, follow_symlinks=follow_symlinks)
 
     monkeypatch.setattr(Path, "stat", same_directory_status)
-    _write_geometry(
-        recording.parent,
-        "sub-01_task-rest_run-1_",
-        rows=(("Cz", "0.2", "0", "0"),),
-    )
+    _write_cz(recording.parent, "sub-01_task-rest_run-1_", x="0.2")
 
     if consumer == "explicit":
         snapshot = prepare_bids_montage((request,), generation=2, bids_index=index)
@@ -235,13 +221,11 @@ def test_first_automatic_montage_rejects_index_changed_during_discovery(
 ) -> None:
     _write_bids_dataset(tmp_path)
     recording = _write_recording(tmp_path, "01")
-    _write_geometry(tmp_path, "task-rest_", rows=(("Cz", "0.1", "0", "0"),))
+    _write_cz(tmp_path, "task-rest_")
     revalidate = _ScanBudget.revalidate_traversed_directories
 
     def add_override_after_discovery(budget):
-        _write_geometry(
-            recording.parent, "sub-01_task-rest_run-1_", rows=(("Cz", "0.2", "0", "0"),)
-        )
+        _write_cz(recording.parent, "sub-01_task-rest_run-1_", x="0.2")
         return revalidate(budget)
 
     with monkeypatch.context() as scoped:
@@ -259,7 +243,7 @@ def test_first_automatic_montage_rejects_index_changed_during_discovery(
 def test_montage_rejects_still_current_but_incomplete_index(tmp_path: Path) -> None:
     _write_bids_dataset(tmp_path)
     recording = _write_recording(tmp_path, "01")
-    _write_geometry(tmp_path, "task-rest_", rows=(("Cz", "0.1", "0", "0"),))
+    _write_cz(tmp_path, "task-rest_")
     (tmp_path / "deep" / "a" / "b" / "c").mkdir(parents=True)
     index = build_bids_dataset_index(tmp_path, _scan_budget=_ScanBudget(max_depth=3))
     assert not index.completeness.traversal_complete
@@ -279,11 +263,7 @@ def test_montage_registry_chooses_nested_exact_bids_root(tmp_path: Path) -> None
     nested = parent / "sourcedata" / "nested-bids"
     _write_bids_dataset(nested)
     recording = _write_recording(nested, "01")
-    inherited = _write_geometry(
-        nested,
-        "task-rest_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
+    inherited = _write_cz(nested, "task-rest_")
     parent_index = build_bids_dataset_index(parent)
 
     request = BidsMontageRecordingRequest(str(recording), ("Cz",))
@@ -302,11 +282,7 @@ def test_admitted_receipt_rejects_same_size_sidecar_change_before_parser_entry(
     root = tmp_path / "bids"
     _write_bids_dataset(root)
     recording = _write_recording(root, "01")
-    electrodes, _coordsystem = _write_geometry(
-        recording.parent,
-        "sub-01_task-rest_run-1_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
+    electrodes, _coordsystem = _write_cz(recording.parent, "sub-01_task-rest_run-1_")
     request = BidsMontageRecordingRequest(str(recording), ("Cz",))
     receipt = admit_bids_montage_resources((request,))
     original_bytes = electrodes.read_bytes()
@@ -343,15 +319,9 @@ def test_receipt_does_not_fall_back_to_another_recordings_admitted_resources(
     _write_bids_dataset(root)
     first = _write_recording(root, "01")
     second = _write_recording(root, "02")
-    _write_geometry(
-        root,
-        "task-rest_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
-    local_electrodes, local_coordsystem = _write_geometry(
-        first.parent,
-        "sub-01_task-rest_run-1_",
-        rows=(("Cz", "0.2", "0", "0"),),
+    _write_cz(root, "task-rest_")
+    local_electrodes, local_coordsystem = _write_cz(
+        first.parent, "sub-01_task-rest_run-1_", x="0.2"
     )
     requests = (
         BidsMontageRecordingRequest(str(first), ("Cz",)),
@@ -397,16 +367,8 @@ def test_recording_without_space_prefers_unspaced_inherited_geometry(
     root = tmp_path / "bids"
     _write_bids_dataset(root)
     recording = _write_recording(root, "01")
-    unspaced, _ = _write_geometry(
-        recording.parent,
-        "sub-01_task-rest_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
-    _write_geometry(
-        recording.parent,
-        "sub-01_task-rest_space-CapTrak_",
-        rows=(("Cz", "0.2", "0", "0"),),
-    )
+    unspaced, _ = _write_cz(recording.parent, "sub-01_task-rest_")
+    _write_cz(recording.parent, "sub-01_task-rest_space-CapTrak_", x="0.2")
 
     snapshot = _prepare(recording)
 
@@ -617,16 +579,8 @@ def test_aggregate_geometry_is_exposed_only_when_all_recordings_match(
     _write_bids_dataset(root)
     first = _write_recording(root, "01")
     second = _write_recording(root, "02")
-    _write_geometry(
-        first.parent,
-        "sub-01_task-rest_run-1_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
-    _write_geometry(
-        second.parent,
-        "sub-02_task-rest_run-1_",
-        rows=(("Cz", second_x, "0", "0"),),
-    )
+    _write_cz(first.parent, "sub-01_task-rest_run-1_")
+    _write_cz(second.parent, "sub-02_task-rest_run-1_", x=second_x)
 
     snapshot = prepare_bids_montage(
         (
@@ -669,11 +623,7 @@ def test_lifecycle_rejects_stale_results_after_import_reset_and_manual_override(
     first_recording = _write_recording(root, "01")
     second_recording = _write_recording(root, "02")
     for recording, subject in ((first_recording, "01"), (second_recording, "02")):
-        _write_geometry(
-            recording.parent,
-            f"sub-{subject}_task-rest_run-1_",
-            rows=(("Cz", "0.1", "0", "0"),),
-        )
+        _write_cz(recording.parent, f"sub-{subject}_task-rest_run-1_")
 
     lifecycle = MontagePreparationLifecycle()
     first = lifecycle.begin(
@@ -838,11 +788,7 @@ def test_restore_availability_is_cleared_by_new_begin_and_reset(tmp_path: Path) 
     root = tmp_path / "bids"
     _write_bids_dataset(root)
     recording = _write_recording(root, "01")
-    _write_geometry(
-        recording.parent,
-        "sub-01_task-rest_run-1_",
-        rows=(("Cz", "0.1", "0", "0"),),
-    )
+    _write_cz(recording.parent, "sub-01_task-rest_run-1_")
     lifecycle = MontagePreparationLifecycle()
     work = lifecycle.begin((BidsMontageRecordingRequest(str(recording), ("Cz",)),))
     assert lifecycle.publish(

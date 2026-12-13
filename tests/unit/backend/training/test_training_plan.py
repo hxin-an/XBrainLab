@@ -207,6 +207,16 @@ def training_option(tmp_path):
     return TrainingOption(**args)
 
 
+def _gradient_training_manager(base_holder):
+    trainer = Trainer([base_holder])
+    manager = TrainingManager()
+    manager.trainer = trainer
+    old_params = {"_methods": ["Gradient"]}
+    manager.saliency_params = old_params
+    base_holder.saliency_params = old_params
+    return manager, trainer, old_params
+
+
 def test_training_manager_installs_each_fold_and_appends_without_losing_previous_runs(
     epochs, model_holder, training_option
 ):
@@ -1663,12 +1673,7 @@ def test_post_training_saliency_computes_all_finished_records_off_thread(
     base_holder,
 ):
     records, old_eval_records = _mark_finished_records(base_holder, 2)
-    trainer = Trainer([base_holder])
-    manager = TrainingManager()
-    manager.trainer = trainer
-    old_params = {"_methods": ["Gradient"]}
-    manager.saliency_params = old_params
-    base_holder.saliency_params = old_params
+    manager, trainer, _old_params = _gradient_training_manager(base_holder)
     run, outcome = _completed_saliency_run()
     target = PostTrainingSaliencyTarget(
         run=run,
@@ -1710,12 +1715,7 @@ def test_post_training_saliency_computes_all_finished_records_off_thread(
 
 def test_post_training_saliency_append_race_discards_prepared_result(base_holder):
     records, old_eval_records = _mark_finished_records(base_holder, 2)
-    trainer = Trainer([base_holder])
-    manager = TrainingManager()
-    manager.trainer = trainer
-    old_params = {"_methods": ["Gradient"]}
-    manager.saliency_params = old_params
-    base_holder.saliency_params = old_params
+    manager, trainer, old_params = _gradient_training_manager(base_holder)
     run, outcome = _completed_saliency_run()
     target = PostTrainingSaliencyTarget(
         run=run,
@@ -1757,12 +1757,7 @@ def test_post_training_saliency_append_race_discards_prepared_result(base_holder
 )
 def test_post_training_saliency_never_schedules_non_completed_run(base_holder, state):
     _records, old_eval_records = _mark_finished_records(base_holder, 1)
-    trainer = Trainer([base_holder])
-    manager = TrainingManager()
-    manager.trainer = trainer
-    old_params = {"_methods": ["Gradient"]}
-    manager.saliency_params = old_params
-    base_holder.saliency_params = old_params
+    manager, trainer, old_params = _gradient_training_manager(base_holder)
     run, _completed = _completed_saliency_run()
     outcome = TrainingTerminalOutcome(state=state, run=run)
     target = PostTrainingSaliencyTarget(
@@ -1790,12 +1785,7 @@ def test_post_training_saliency_never_schedules_non_completed_run(base_holder, s
 
 def test_post_training_saliency_publishes_multiple_records_atomically(base_holder):
     records, old_eval_records = _mark_finished_records(base_holder, 2)
-    trainer = Trainer([base_holder])
-    manager = TrainingManager()
-    manager.trainer = trainer
-    old_params = {"_methods": ["Gradient"]}
-    manager.saliency_params = old_params
-    base_holder.saliency_params = old_params
+    manager, trainer, _old_params = _gradient_training_manager(base_holder)
     run, outcome = _completed_saliency_run()
     target = PostTrainingSaliencyTarget(
         run=run,
@@ -1827,12 +1817,7 @@ def test_post_training_saliency_publishes_multiple_records_atomically(base_holde
 
 def test_post_training_saliency_oom_preserves_existing_record_state(base_holder):
     records, old_eval_records = _mark_finished_records(base_holder, 1)
-    trainer = Trainer([base_holder])
-    manager = TrainingManager()
-    manager.trainer = trainer
-    old_params = {"_methods": ["Gradient"]}
-    manager.saliency_params = old_params
-    base_holder.saliency_params = old_params
+    manager, trainer, old_params = _gradient_training_manager(base_holder)
     run, outcome = _completed_saliency_run()
     target = PostTrainingSaliencyTarget(
         run=run,
@@ -1870,12 +1855,7 @@ def test_noncooperative_saliency_cancel_is_bounded_and_never_publishes(
     base_holder,
 ):
     records, old_eval_records = _mark_finished_records(base_holder, 1)
-    trainer = Trainer([base_holder])
-    manager = TrainingManager()
-    manager.trainer = trainer
-    old_params = {"_methods": ["Gradient"]}
-    manager.saliency_params = old_params
-    base_holder.saliency_params = old_params
+    manager, trainer, old_params = _gradient_training_manager(base_holder)
     run, outcome = _completed_saliency_run()
     target = PostTrainingSaliencyTarget(
         run=run,

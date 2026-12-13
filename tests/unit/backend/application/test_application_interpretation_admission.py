@@ -142,6 +142,16 @@ def _review_prepared_apply_candidate(
     return candidate_id
 
 
+def _expect_apply_precondition(service: ApplicationService, candidate_id: str):
+    rejected = service.execute(
+        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
+    )
+
+    assert rejected.failed
+    assert rejected.error_type is ErrorType.PRECONDITION
+    return rejected
+
+
 def test_prepared_apply_imports_only_the_reviewed_selected_file(
     tmp_path: Path,
 ) -> None:
@@ -254,12 +264,7 @@ def test_prepared_apply_rejects_reviewed_resource_changed_before_publication(
     )
 
     _mutate_file_same_size(mutation_target)
-    rejected = service.execute(
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    )
-
-    assert rejected.failed
-    assert rejected.error_type is ErrorType.PRECONDITION
+    rejected = _expect_apply_precondition(service, candidate_id)
     assert rejected.diagnostics["reason"] == "reviewed_content_or_contract_changed"
     # The two-phase path may load into a detached holder before the final
     # identity check.  The safety contract is that no changed input reaches
@@ -305,12 +310,7 @@ def test_prepared_apply_rejects_reviewed_resource_changed_during_materialization
     load_mock = MagicMock(side_effect=load)
     service.dataset._read_recording = load_mock
 
-    rejected = service.execute(
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    )
-
-    assert rejected.failed
-    assert rejected.error_type is ErrorType.PRECONDITION
+    rejected = _expect_apply_precondition(service, candidate_id)
     assert rejected.diagnostics["reason"] == "reviewed_content_or_contract_changed"
     assert load_mock.call_count == 1
     assert study.data_manager.loaded_data_list == [old_raw]
@@ -365,12 +365,7 @@ def test_prepared_apply_rejects_label_content_changed_before_or_during_detached_
             DataInterpretationApplyService, "apply_label_carriers", apply_then_mutate
         )
 
-    rejected = service.execute(
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    )
-
-    assert rejected.failed
-    assert rejected.error_type is ErrorType.PRECONDITION
+    rejected = _expect_apply_precondition(service, candidate_id)
     assert rejected.diagnostics["reason"] == "reviewed_content_or_contract_changed"
     assert study.data_manager.loaded_data_list == [old_raw]
     assert rejected.state.interpretation.has_applied_interpretation is False
@@ -609,12 +604,7 @@ def test_prepared_apply_preflight_includes_admitted_external_label_carrier(
         lambda: False,
     )
 
-    rejected = service.execute(
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    )
-
-    assert rejected.failed
-    assert rejected.error_type is ErrorType.PRECONDITION
+    rejected = _expect_apply_precondition(service, candidate_id)
     assert observed_scopes == [(str(eeg_path), str(label_path))]
     load.assert_not_called()
 
@@ -738,12 +728,7 @@ def test_prepared_apply_confirmation_cannot_override_sequence_placement_needing_
     [carrier] = preview.diagnostics["candidate"]["label_carrier_plan"]
     assert carrier["placement_review"]["status"] == "needs_review"
     assert validation.diagnostics["validation_decision"]["decision"] == "blocked"
-    rejected = service.execute(
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    )
-
-    assert rejected.failed
-    assert rejected.error_type is ErrorType.PRECONDITION
+    rejected = _expect_apply_precondition(service, candidate_id)
     assert "selected EEG event has no label" in rejected.message
     load.assert_not_called()
 
@@ -822,12 +807,7 @@ def test_prepared_apply_blocking_preflight_never_materializes_data(
         lambda: False,
     )
 
-    rejected = service.execute(
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    )
-
-    assert rejected.failed
-    assert rejected.error_type is ErrorType.PRECONDITION
+    rejected = _expect_apply_precondition(service, candidate_id)
     load.assert_not_called()
     assert service.study.data_manager.loaded_data_list == []
 
@@ -935,12 +915,7 @@ def test_apply_invalidates_safe_review_admission_when_content_changes(
     )
     eeg_path.write_bytes(b"reviewed EEG identity b")
 
-    rejected = service.execute(
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    )
-
-    assert rejected.failed
-    assert rejected.error_type is ErrorType.PRECONDITION
+    rejected = _expect_apply_precondition(service, candidate_id)
     assert rejected.diagnostics["reason"] == "reviewed_content_or_contract_changed"
     assert preflight_calls == 1
     assert study.data_manager.loaded_data_list == []

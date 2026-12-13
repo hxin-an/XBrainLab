@@ -250,6 +250,24 @@ def _publish_training_identity(service: ApplicationService) -> int:
     return 1
 
 
+def _allow_training_resources(monkeypatch):
+    monkeypatch.setattr(
+        "XBrainLab.backend.application.training_service.check_training_resource_preflight",
+        lambda *_args, **_kwargs: ResourcePreflightResult(
+            issues=(), diagnostics={"risk_level": "safe"}
+        ),
+    )
+
+
+def _save_split(service, specification, generation, receipt=None):
+    return service.execute(
+        SaveDatasetSplitCommand(
+            split_config=specification.to_payload(), preview_receipt=receipt
+        ),
+        expected_publication_generation=generation,
+    )
+
+
 def test_split_confirmation_saves_typed_summary_without_materializing_masks(
     service_factory,
 ) -> None:
@@ -260,13 +278,7 @@ def test_split_confirmation_saves_typed_summary_without_materializing_masks(
         side_effect=AssertionError("split confirmation must not create a generator")
     )
 
-    result = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=specification.to_payload(),
-            preview_receipt=None,
-        ),
-        expected_publication_generation=generation,
-    )
+    result = _save_split(service, specification, generation)
 
     assert result.ok is True
     assert result.message == "Data splitting specification saved."
@@ -337,13 +349,7 @@ def test_saved_split_publishes_consistent_training_readiness_before_materializat
     specification = _specification()
     generation = service.get_view_publication().generation
 
-    saved = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=specification.to_payload(),
-            preview_receipt=None,
-        ),
-        expected_publication_generation=generation,
-    )
+    saved = _save_split(service, specification, generation)
     assert saved.ok is True
     _configure_training(service)
 
@@ -375,13 +381,7 @@ def test_first_split_save_after_reading_training_recommendation(
         )
     )
 
-    saved = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=specification.to_payload(),
-            preview_receipt=preview.receipt,
-        ),
-        expected_publication_generation=generation,
-    )
+    saved = _save_split(service, specification, generation, receipt=preview.receipt)
 
     assert saved.ok is True, saved.message
     assert saved.state.dataset.split_specification == specification.to_payload()
@@ -430,23 +430,12 @@ def test_real_preview_receipt_round_trips_to_deferred_materialization(
         )
     )
 
-    saved = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=specification.to_payload(),
-            preview_receipt=preview.receipt,
-        ),
-        expected_publication_generation=generation,
-    )
+    saved = _save_split(service, specification, generation, receipt=preview.receipt)
     _configure_training(service)
     service.training.start_training = MagicMock(
         side_effect=lambda **_kwargs: _publish_training_identity(service)
     )
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.training_service.check_training_resource_preflight",
-        lambda *_args, **_kwargs: ResourcePreflightResult(
-            issues=(), diagnostics={"risk_level": "safe"}
-        ),
-    )
+    _allow_training_resources(monkeypatch)
 
     trained = service.execute(TrainCommand(confirmed=True))
 
@@ -574,13 +563,7 @@ def test_real_cross_split_preview_save_and_preparation_preserve_reviewed_members
     # generation command service or mutate its saved/materialized state.
     assert "dataset_generation" not in vars(service)
 
-    saved = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=specification.to_payload(),
-            preview_receipt=preview.receipt,
-        ),
-        expected_publication_generation=generation,
-    )
+    saved = _save_split(service, specification, generation, receipt=preview.receipt)
     candidate = service.dataset_generation.prepare_saved_split_candidate()
 
     assert saved.ok is True, saved.message
@@ -689,12 +672,7 @@ def test_mixed_trial_provenance_is_rejected_by_preview_and_unreviewed_prepare(
             )
         )
 
-    saved = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=specification.to_payload(), preview_receipt=None
-        ),
-        expected_publication_generation=generation,
-    )
+    saved = _save_split(service, specification, generation)
     assert saved.ok is True
     with pytest.raises(ApplicationError, match="failed split audit"):
         service.dataset_generation.prepare_saved_split_candidate()
@@ -715,12 +693,7 @@ def test_training_blocks_same_count_materialization_with_different_membership(
             specification=specification,
         )
     )
-    saved = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=specification.to_payload(), preview_receipt=preview.receipt
-        ),
-        expected_publication_generation=generation,
-    )
+    saved = _save_split(service, specification, generation, receipt=preview.receipt)
     assert saved.ok is True
     _configure_training(service)
 
@@ -777,24 +750,13 @@ def test_training_blocks_tampered_preview_coverage_evidence_even_when_digest_mat
         preview.receipt,
         rows=(tampered_row, *preview.receipt.rows[1:]),
     )
-    saved = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=specification.to_payload(),
-            preview_receipt=tampered_receipt,
-        ),
-        expected_publication_generation=generation,
-    )
+    saved = _save_split(service, specification, generation, receipt=tampered_receipt)
     assert saved.ok is True
     _configure_training(service)
     service.training.start_training = MagicMock(
         side_effect=lambda **_kwargs: _publish_training_identity(service)
     )
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.training_service.check_training_resource_preflight",
-        lambda *_args, **_kwargs: ResourcePreflightResult(
-            issues=(), diagnostics={"risk_level": "safe"}
-        ),
-    )
+    _allow_training_resources(monkeypatch)
 
     trained = service.execute(TrainCommand(confirmed=True))
 
@@ -856,13 +818,7 @@ def test_recommendation_preserves_only_manual_fields_across_split_transition(
     service, epoch = service_factory()
     initial_specification = _specification()
     initial_generation = service.get_view_publication().generation
-    initial_saved = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=initial_specification.to_payload(),
-            preview_receipt=None,
-        ),
-        expected_publication_generation=initial_generation,
-    )
+    initial_saved = _save_split(service, initial_specification, initial_generation)
     assert initial_saved.ok is True
     initial = service.get_training_recommendation(
         prospective_model_name="EEGNet",
@@ -903,13 +859,7 @@ def test_recommendation_preserves_only_manual_fields_across_split_transition(
         }
     )
     next_generation = service.get_view_publication().generation
-    changed = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=no_validation_specification.to_payload(),
-            preview_receipt=None,
-        ),
-        expected_publication_generation=next_generation,
-    )
+    changed = _save_split(service, no_validation_specification, next_generation)
     assert changed.ok is True
 
     refreshed = service.get_training_recommendation(
@@ -934,12 +884,7 @@ def test_recommendation_preserves_only_manual_fields_across_split_transition(
     service.training.start_training = MagicMock(
         side_effect=lambda **_kwargs: _publish_training_identity(service)
     )
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.training_service.check_training_resource_preflight",
-        lambda *_args, **_kwargs: ResourcePreflightResult(
-            issues=(), diagnostics={"risk_level": "safe"}
-        ),
-    )
+    _allow_training_resources(monkeypatch)
 
     trained = service.execute(TrainCommand(confirmed=True))
     final_recommendation = service.get_training_recommendation(
@@ -959,13 +904,7 @@ def test_train_materializes_once_and_state_reads_skip_epoch_payload(
     service, epoch = service_factory()
     specification = _specification()
     generation = service.get_view_publication().generation
-    saved = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=specification.to_payload(),
-            preview_receipt=None,
-        ),
-        expected_publication_generation=generation,
-    )
+    saved = _save_split(service, specification, generation)
     assert saved.ok is True
     _configure_training(service)
     train_capability = service.get_capabilities().get(CommandName.TRAIN)
@@ -999,12 +938,7 @@ def test_train_materializes_once_and_state_reads_skip_epoch_payload(
         return real_audit(*args, **kwargs)
 
     monkeypatch.setattr(split_service, "audit_dataset_splits", counting_audit)
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.training_service.check_training_resource_preflight",
-        lambda *_args, **_kwargs: ResourcePreflightResult(
-            issues=(), diagnostics={"risk_level": "safe"}
-        ),
-    )
+    _allow_training_resources(monkeypatch)
 
     first = service.execute(TrainCommand(confirmed=True))
     original_epoch_getter = dataset.get_epoch_data
@@ -1019,13 +953,7 @@ def test_train_materializes_once_and_state_reads_skip_epoch_payload(
     dataset.get_epoch_data = original_epoch_getter  # type: ignore[method-assign]
 
     unchanged_generation = service.get_view_publication().generation
-    unchanged = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=specification.to_payload(),
-            preview_receipt=None,
-        ),
-        expected_publication_generation=unchanged_generation,
-    )
+    unchanged = _save_split(service, specification, unchanged_generation)
     second = service.execute(TrainCommand(confirmed=True))
 
     assert first.ok is True
@@ -1051,13 +979,7 @@ def test_changed_split_spec_invalidates_materialized_masks_without_regeneration(
     service, epoch = service_factory()
     first_spec = _specification(ratio="0.2")
     generation = service.get_view_publication().generation
-    service.execute(
-        SaveDatasetSplitCommand(
-            split_config=first_spec.to_payload(),
-            preview_receipt=None,
-        ),
-        expected_publication_generation=generation,
-    )
+    _save_split(service, first_spec, generation)
     _configure_training(service)
     generator = MagicMock()
     generator.generate.return_value = [materialized_dataset(epoch)]
@@ -1065,12 +987,7 @@ def test_changed_split_spec_invalidates_materialized_masks_without_regeneration(
     service.training.start_training = MagicMock(
         side_effect=lambda **_kwargs: _publish_training_identity(service)
     )
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.training_service.check_training_resource_preflight",
-        lambda *_args, **_kwargs: ResourcePreflightResult(
-            issues=(), diagnostics={"risk_level": "safe"}
-        ),
-    )
+    _allow_training_resources(monkeypatch)
     assert service.execute(TrainCommand(confirmed=True)).ok is True
     previous_datasets = list(service.study.datasets)
     previous_trainer = service.study.training_manager.trainer
@@ -1078,13 +995,7 @@ def test_changed_split_spec_invalidates_materialized_masks_without_regeneration(
 
     next_spec = _specification(ratio="0.25")
     next_generation = service.get_view_publication().generation
-    changed = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=next_spec.to_payload(),
-            preview_receipt=None,
-        ),
-        expected_publication_generation=next_generation,
-    )
+    changed = _save_split(service, next_spec, next_generation)
 
     assert changed.ok is True
     assert changed.state.dataset.split_spec_saved is True
@@ -1125,13 +1036,7 @@ def test_changed_epoch_invalidates_saved_split_and_train_capability(
     service, _epoch = service_factory()
     specification = _specification()
     generation = service.get_view_publication().generation
-    saved = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=specification.to_payload(),
-            preview_receipt=None,
-        ),
-        expected_publication_generation=generation,
-    )
+    saved = _save_split(service, specification, generation)
     assert saved.ok is True
 
     service.study.data_manager.epoch_data = split_epochs(stride=64)
@@ -1154,16 +1059,11 @@ def test_mismatched_preview_receipt_is_rejected_without_saving_stale_rows(
     previewed = _specification(ratio="0.2")
     submitted = _specification(ratio="0.25")
 
-    result = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=submitted.to_payload(),
-            preview_receipt=_receipt(
-                previewed,
-                generation=generation,
-                epoch=epoch,
-            ),
-        ),
-        expected_publication_generation=generation,
+    result = _save_split(
+        service,
+        submitted,
+        generation,
+        receipt=_receipt(previewed, generation=generation, epoch=epoch),
     )
 
     assert result.failed is True
@@ -1186,12 +1086,8 @@ def test_stale_publication_and_epoch_preview_receipts_are_rejected(
     _configure_training(service)
     current_generation = service.get_view_publication().generation
 
-    stale_publication = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=specification.to_payload(),
-            preview_receipt=publication_receipt,
-        ),
-        expected_publication_generation=current_generation,
+    stale_publication = _save_split(
+        service, specification, current_generation, receipt=publication_receipt
     )
 
     epoch_generation = service.get_view_publication().generation
@@ -1201,12 +1097,8 @@ def test_stale_publication_and_epoch_preview_receipts_are_rejected(
         epoch=epoch,
     )
     service.study.data_manager.epoch_data = split_epochs(stride=64)
-    stale_epoch = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=specification.to_payload(),
-            preview_receipt=epoch_receipt,
-        ),
-        expected_publication_generation=epoch_generation,
+    stale_epoch = _save_split(
+        service, specification, epoch_generation, receipt=epoch_receipt
     )
 
     assert stale_publication.failed is True
@@ -1225,12 +1117,7 @@ def test_commands_save_split_then_train_materializes_once(
     service.training.start_training = MagicMock(
         side_effect=lambda **_kwargs: _publish_training_identity(service)
     )
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.training_service.check_training_resource_preflight",
-        lambda *_args, **_kwargs: ResourcePreflightResult(
-            issues=(), diagnostics={"risk_level": "safe"}
-        ),
-    )
+    _allow_training_resources(monkeypatch)
 
     saved = service.execute(
         SaveDatasetSplitCommand(split_config=_specification().to_payload()),
@@ -1261,13 +1148,7 @@ def test_train_failure_result_and_state_share_bounded_audit_and_preserve_old_sta
     service, epoch = service_factory()
     specification = _specification()
     generation = service.get_view_publication().generation
-    saved = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=specification.to_payload(),
-            preview_receipt=None,
-        ),
-        expected_publication_generation=generation,
-    )
+    saved = _save_split(service, specification, generation)
     assert saved.ok is True
     _configure_training(service)
 
@@ -1355,13 +1236,7 @@ def _save_split_and_configure_training(
 ) -> None:
     specification = _specification()
     generation = service.get_view_publication().generation
-    saved = service.execute(
-        SaveDatasetSplitCommand(
-            split_config=specification.to_payload(),
-            preview_receipt=None,
-        ),
-        expected_publication_generation=generation,
-    )
+    saved = _save_split(service, specification, generation)
     assert saved.ok is True
     _configure_training(service)
 
@@ -1555,12 +1430,7 @@ def test_real_deferred_start_failure_restores_saliency_and_pipeline_identities(
     assert service.execute(
         SaveDatasetSplitCommand(split_config=replacement_specification.to_payload())
     ).ok
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.training_service.check_training_resource_preflight",
-        lambda *_args, **_kwargs: ResourcePreflightResult(
-            issues=(), diagnostics={"risk_level": "safe"}
-        ),
-    )
+    _allow_training_resources(monkeypatch)
     failed_trainers: list[Trainer] = []
 
     def fail_after_real_plan_generation(*, interact: bool = False) -> None:
@@ -1655,12 +1525,7 @@ def test_real_append_restart_failure_removes_only_new_training_plans(
     generator = MagicMock()
     generator.generate.return_value = [candidate]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.training_service.check_training_resource_preflight",
-        lambda *_args, **_kwargs: ResourcePreflightResult(
-            issues=(), diagnostics={"risk_level": "safe"}
-        ),
-    )
+    _allow_training_resources(monkeypatch)
     real_start_training = service.training.start_training
     service.training.start_training = MagicMock(
         side_effect=lambda **_kwargs: _publish_training_identity(service)
@@ -1711,12 +1576,7 @@ def test_cleanup_failure_keeps_candidate_dataset_and_trainer_paired(
         raise RuntimeError("training startup failed")
 
     service.training.start_training = MagicMock(side_effect=fail_after_replacement)
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.training_service.check_training_resource_preflight",
-        lambda *_args, **_kwargs: ResourcePreflightResult(
-            issues=(), diagnostics={"risk_level": "safe"}
-        ),
-    )
+    _allow_training_resources(monkeypatch)
 
     result = service.execute(TrainCommand(confirmed=True))
 

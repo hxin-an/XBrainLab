@@ -12,9 +12,9 @@ from tests.unit.backend.path_assertions import (
     assert_filesystem_path_lists_equal,
     assert_filesystem_paths_equal,
 )
+from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.resource_guard import (
-    ResourceChecker,
     check_import_resource_preflight,
 )
 from XBrainLab.backend.load_data import (
@@ -27,17 +27,7 @@ from XBrainLab.backend.utils import filesystem_identity
 
 
 def _preflight(paths: list[str], monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(
-        ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 10**12,
-                "used_bytes": 0,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch)
     return check_import_resource_preflight(paths)
 
 

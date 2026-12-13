@@ -38,6 +38,12 @@ class _LogRecordCollector(logging.Handler):
         self.records.append(record)
 
 
+def _small_log_handler(path: Path, *, backups: int = 1) -> SafeRotatingFileHandler:
+    return SafeRotatingFileHandler(
+        path, maxBytes=80, backupCount=backups, encoding="utf-8"
+    )
+
+
 def test_default_mne_product_logging_hides_routine_metadata_but_keeps_warnings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -687,12 +693,7 @@ def test_logger_does_not_materialize_untrusted_record_objects() -> None:
 
 def test_single_oversized_record_cannot_exceed_handler_file_bound(temp_log_dir):
     log_file = os.path.join(temp_log_dir, "oversized-record.log")
-    handler = SafeRotatingFileHandler(
-        log_file,
-        maxBytes=80,
-        backupCount=1,
-        encoding="utf-8",
-    )
+    handler = _small_log_handler(log_file)
     handler.setFormatter(logging.Formatter("%(message)s"))
     logger = logging.getLogger(f"OversizedRecordLogger_{uuid.uuid4()}")
     logger.setLevel(logging.INFO)
@@ -723,12 +724,7 @@ def test_bounded_handler_honors_utf8_limit_with_real_formatter(
     message,
 ):
     log_file = os.path.join(temp_log_dir, f"utf8-{uuid.uuid4()}.log")
-    handler = SafeRotatingFileHandler(
-        log_file,
-        maxBytes=80,
-        backupCount=1,
-        encoding="utf-8",
-    )
+    handler = _small_log_handler(log_file)
     handler.setFormatter(formatter)
     logger = logging.getLogger(f"Utf8BoundedLogger_{uuid.uuid4()}")
     logger.setLevel(logging.INFO)
@@ -748,12 +744,7 @@ def test_bounded_handler_honors_utf8_limit_with_real_formatter(
 
 def test_bounded_handler_uses_encoded_size_across_multiple_records(temp_log_dir):
     log_file = os.path.join(temp_log_dir, "multi-record-utf8.log")
-    handler = SafeRotatingFileHandler(
-        log_file,
-        maxBytes=80,
-        backupCount=1,
-        encoding="utf-8",
-    )
+    handler = _small_log_handler(log_file)
     handler.setFormatter(logging.Formatter("%(message)s"))
     logger = logging.getLogger(f"MultiRecordUtf8Logger_{uuid.uuid4()}")
     logger.setLevel(logging.INFO)
@@ -847,12 +838,7 @@ def test_rollover_failure_disables_file_logging_instead_of_growing_unbounded(
     monkeypatch,
 ):
     log_file = os.path.join(temp_log_dir, "rollover-failure.log")
-    handler = SafeRotatingFileHandler(
-        log_file,
-        maxBytes=80,
-        backupCount=1,
-        encoding="utf-8",
-    )
+    handler = _small_log_handler(log_file)
     handler.setFormatter(logging.Formatter("%(message)s"))
     logger = logging.getLogger(f"RolloverFailureLogger_{uuid.uuid4()}")
     logger.setLevel(logging.INFO)
@@ -884,12 +870,7 @@ def test_rollover_permission_hardening_failure_disables_file_logging(
     from XBrainLab.backend.utils import logger as logger_module
 
     log_file = os.path.join(temp_log_dir, "rollover-permission.log")
-    handler = SafeRotatingFileHandler(
-        log_file,
-        maxBytes=80,
-        backupCount=1,
-        encoding="utf-8",
-    )
+    handler = _small_log_handler(log_file)
     handler.setFormatter(logging.Formatter("%(message)s"))
     logger = logging.getLogger(f"RolloverPermissionLogger_{uuid.uuid4()}")
     logger.setLevel(logging.INFO)
@@ -917,12 +898,7 @@ def test_log_size_probe_failure_disables_file_logging(
     monkeypatch,
 ) -> None:
     log_file = os.path.join(temp_log_dir, "size-probe-failure.log")
-    handler = SafeRotatingFileHandler(
-        log_file,
-        maxBytes=80,
-        backupCount=1,
-        encoding="utf-8",
-    )
+    handler = _small_log_handler(log_file)
     handler.setFormatter(logging.Formatter("%(message)s"))
     configured = logging.getLogger(f"SizeProbeFailureLogger_{uuid.uuid4()}")
     configured.setLevel(logging.INFO)
@@ -953,12 +929,7 @@ def test_existing_log_family_is_bounded_when_handler_opens(temp_log_dir) -> None
     Path(f"{log_file}.3").write_bytes(b"d" * 350)
     Path(f"{log_file}.99").write_bytes(b"e" * 400)
 
-    handler = SafeRotatingFileHandler(
-        log_file,
-        maxBytes=80,
-        backupCount=2,
-        encoding="utf-8",
-    )
+    handler = _small_log_handler(log_file, backups=2)
     handler.setFormatter(logging.Formatter("%(message)s"))
 
     assert log_file.stat().st_size <= 80
@@ -1094,12 +1065,7 @@ def test_existing_log_family_removes_noncanonical_and_excess_numeric_backups(
     huge_backup = Path(f"{log_file}.{2**128}")
     huge_backup.write_bytes(b"f" * 200)
 
-    handler = SafeRotatingFileHandler(
-        log_file,
-        maxBytes=80,
-        backupCount=2,
-        encoding="utf-8",
-    )
+    handler = _small_log_handler(log_file, backups=2)
 
     retained = [log_file, Path(f"{log_file}.1"), Path(f"{log_file}.2")]
     assert not Path(f"{log_file}.01").exists()
@@ -1121,12 +1087,7 @@ def test_active_log_symlink_fails_closed_without_touching_target(temp_log_dir) -
     log_file.symlink_to(target)
 
     with pytest.raises(OSError):
-        SafeRotatingFileHandler(
-            log_file,
-            maxBytes=80,
-            backupCount=1,
-            encoding="utf-8",
-        )
+        _small_log_handler(log_file)
 
     assert log_file.is_symlink()
     assert target.read_bytes() == original
@@ -1146,12 +1107,7 @@ def test_active_log_hard_link_fails_closed_without_touching_target(
     os.link(target, log_file)
 
     with pytest.raises(OSError, match=r"regular file without links"):
-        SafeRotatingFileHandler(
-            log_file,
-            maxBytes=80,
-            backupCount=1,
-            encoding="utf-8",
-        )
+        _small_log_handler(log_file)
 
     assert target.read_bytes() == original
     assert target.stat().st_mode == original_mode
@@ -1167,12 +1123,7 @@ def test_symlinked_parent_log_directory_fails_closed(temp_log_dir) -> None:
     linked_directory.symlink_to(target, target_is_directory=True)
 
     with pytest.raises(OSError, match=r"directory.*links|symlink"):
-        SafeRotatingFileHandler(
-            linked_directory / "app.log",
-            maxBytes=80,
-            backupCount=1,
-            encoding="utf-8",
-        )
+        _small_log_handler(linked_directory / "app.log")
 
     assert not (target / "app.log").exists()
 
@@ -1207,12 +1158,7 @@ def test_backup_log_symlink_disables_handler_without_touching_target(
     log_file.write_bytes(b"active")
     Path(f"{log_file}.1").symlink_to(target)
 
-    handler = SafeRotatingFileHandler(
-        log_file,
-        maxBytes=80,
-        backupCount=1,
-        encoding="utf-8",
-    )
+    handler = _small_log_handler(log_file)
 
     assert handler.disabled_after_rollover_failure is True
     assert Path(f"{log_file}.1").is_symlink()
@@ -1235,12 +1181,7 @@ def test_backup_log_hard_link_fails_closed_without_touching_target(
     os.link(target, Path(f"{log_file}.1"))
 
     with pytest.raises(OSError, match=r"regular file without links"):
-        SafeRotatingFileHandler(
-            log_file,
-            maxBytes=80,
-            backupCount=1,
-            encoding="utf-8",
-        )
+        _small_log_handler(log_file)
 
     assert target.read_bytes() == original
     assert target.stat().st_mode == original_mode

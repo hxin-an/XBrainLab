@@ -19,6 +19,33 @@ from XBrainLab.backend.load_data.bids_channels import (
 )
 
 
+def _review_channels(eeg, channels):
+    return review_bids_channel_sidecars(
+        bids={
+            "is_bids": True,
+            "layout": [
+                {
+                    "file": str(eeg),
+                    "channels_file": str(channels),
+                }
+            ],
+        },
+        selected_eeg_files=[str(eeg)],
+    )
+
+
+def _apply_channels(review, raws):
+    return apply_bids_channel_review(
+        review=review, loaded_data=raws, data_filepath=lambda item: item.get_filepath()
+    )
+
+
+def _eeg_raw(path: Path, channels: list[str], *, samples: int = 100) -> Raw:
+    info = mne.create_info(channels, sfreq=100.0, ch_types="eeg")
+    data = np.zeros((len(channels), samples))
+    return Raw(str(path), mne.io.RawArray(data, info, verbose=False))
+
+
 def test_apply_indexes_85_alias_aware_runs_before_channel_mutation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -27,14 +54,7 @@ def test_apply_indexes_85_alias_aware_runs_before_channel_mutation(
     alias_root = tmp_path / "aliases"
     alias_root.mkdir()
     raws = [
-        Raw(
-            str(eeg_root / f"sub-01_run-{index:02}_eeg.edf"),
-            mne.io.RawArray(
-                np.zeros((1, 2)),
-                mne.create_info(["C3"], sfreq=100.0, ch_types="eeg"),
-                verbose=False,
-            ),
-        )
+        _eeg_raw(eeg_root / f"sub-01_run-{index:02}_eeg.edf", ["C3"], samples=2)
         for index in range(85)
     ]
     runs = [
@@ -75,22 +95,8 @@ def test_apply_indexes_85_alias_aware_runs_before_channel_mutation(
 def test_apply_prefers_exact_path_over_ambiguous_basename(tmp_path: Path) -> None:
     first_path = tmp_path / "first" / "sub-01_eeg.edf"
     second_path = tmp_path / "second" / "sub-01_eeg.edf"
-    first = Raw(
-        str(first_path),
-        mne.io.RawArray(
-            np.zeros((1, 2)),
-            mne.create_info(["C3"], sfreq=100.0, ch_types="eeg"),
-            verbose=False,
-        ),
-    )
-    second = Raw(
-        str(second_path),
-        mne.io.RawArray(
-            np.zeros((1, 2)),
-            mne.create_info(["C3"], sfreq=100.0, ch_types="eeg"),
-            verbose=False,
-        ),
-    )
+    first = _eeg_raw(first_path, ["C3"], samples=2)
+    second = _eeg_raw(second_path, ["C3"], samples=2)
 
     apply_bids_channel_review(
         review={
@@ -108,22 +114,8 @@ def test_apply_prefers_exact_path_over_ambiguous_basename(tmp_path: Path) -> Non
 def test_apply_basename_fallback_requires_a_unique_loaded_run(tmp_path: Path) -> None:
     first_path = tmp_path / "first" / "sub-01_eeg.edf"
     second_path = tmp_path / "second" / "sub-01_eeg.edf"
-    first = Raw(
-        str(first_path),
-        mne.io.RawArray(
-            np.zeros((1, 2)),
-            mne.create_info(["C3"], sfreq=100.0, ch_types="eeg"),
-            verbose=False,
-        ),
-    )
-    second = Raw(
-        str(second_path),
-        mne.io.RawArray(
-            np.zeros((1, 2)),
-            mne.create_info(["C3"], sfreq=100.0, ch_types="eeg"),
-            verbose=False,
-        ),
-    )
+    first = _eeg_raw(first_path, ["C3"], samples=2)
+    second = _eeg_raw(second_path, ["C3"], samples=2)
     review = {
         "status": "ready",
         "runs": [
@@ -134,18 +126,10 @@ def test_apply_basename_fallback_requires_a_unique_loaded_run(tmp_path: Path) ->
         ],
     }
 
-    apply_bids_channel_review(
-        review=review,
-        loaded_data=[first],
-        data_filepath=lambda item: item.get_filepath(),
-    )
+    _apply_channels(review, [first])
     assert first.get_mne().info["bads"] == ["C3"]
     with pytest.raises(ValueError, match="exactly one"):
-        apply_bids_channel_review(
-            review=review,
-            loaded_data=[first, second],
-            data_filepath=lambda item: item.get_filepath(),
-        )
+        _apply_channels(review, [first, second])
 
 
 def test_apply_rejects_duplicate_exact_canonical_paths(tmp_path: Path) -> None:
@@ -153,14 +137,7 @@ def test_apply_rejects_duplicate_exact_canonical_paths(tmp_path: Path) -> None:
     alias_root = tmp_path / "aliases"
     alias_root.mkdir()
     raws = [
-        Raw(
-            str(path),
-            mne.io.RawArray(
-                np.zeros((1, 2)),
-                mne.create_info(["C3"], sfreq=100.0, ch_types="eeg"),
-                verbose=False,
-            ),
-        )
+        _eeg_raw(path, ["C3"], samples=2)
         for path in (eeg_path, alias_root / ".." / "eeg" / "sub-01_eeg.edf")
     ]
 
@@ -187,18 +164,7 @@ def test_review_marks_missing_required_columns_as_ready_with_warnings(
         encoding="utf-8",
     )
 
-    review = review_bids_channel_sidecars(
-        bids={
-            "is_bids": True,
-            "layout": [
-                {
-                    "file": str(eeg),
-                    "channels_file": str(channels),
-                }
-            ],
-        },
-        selected_eeg_files=[str(eeg)],
-    )
+    review = _review_channels(eeg, channels)
 
     assert review.status == "ready_with_warnings"
     assert review.blocked_reasons == []
@@ -223,14 +189,7 @@ def test_apply_sets_exact_run_bads_and_rejects_channel_name_mismatch(
     tmp_path: Path,
 ) -> None:
     eeg = tmp_path / "sub-01_task-mi_eeg.fif"
-    raw = Raw(
-        str(eeg),
-        mne.io.RawArray(
-            np.zeros((2, 100)),
-            mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-            verbose=False,
-        ),
-    )
+    raw = _eeg_raw(eeg, ["C3", "C4"])
     review = {
         "status": "ready",
         "runs": [
@@ -246,11 +205,7 @@ def test_apply_sets_exact_run_bads_and_rejects_channel_name_mismatch(
         ],
     }
 
-    applied = apply_bids_channel_review(
-        review=review,
-        loaded_data=[raw],
-        data_filepath=lambda item: item.get_filepath(),
-    )
+    applied = _apply_channels(review, [raw])
 
     assert raw.get_mne().info["bads"] == ["C4"]
     assert applied[0]["bad_channels"] == ["C4"]
@@ -259,11 +214,7 @@ def test_apply_sets_exact_run_bads_and_rejects_channel_name_mismatch(
     review["runs"][0]["channel_statuses"] = {"C3": "good", "PO10": "bad"}
     review["runs"][0]["bad_channels"] = ["PO10"]
     with pytest.raises(ValueError, match="do not match"):
-        apply_bids_channel_review(
-            review=review,
-            loaded_data=[raw],
-            data_filepath=lambda item: item.get_filepath(),
-        )
+        _apply_channels(review, [raw])
 
 
 @pytest.mark.parametrize("reviewed_status", ["unspecified", "n/a"])
@@ -272,14 +223,7 @@ def test_unknown_or_unavailable_status_preserves_loader_bad_channels(
     reviewed_status: str,
 ) -> None:
     eeg = tmp_path / "sub-01_task-mi_eeg.fif"
-    raw = Raw(
-        str(eeg),
-        mne.io.RawArray(
-            np.zeros((2, 100)),
-            mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-            verbose=False,
-        ),
-    )
+    raw = _eeg_raw(eeg, ["C3", "C4"])
     raw.get_mne().info["bads"] = ["C3"]
     review = {
         "status": "ready_with_warnings",
@@ -295,11 +239,7 @@ def test_unknown_or_unavailable_status_preserves_loader_bad_channels(
         ],
     }
 
-    applied = apply_bids_channel_review(
-        review=review,
-        loaded_data=[raw],
-        data_filepath=lambda item: item.get_filepath(),
-    )
+    applied = _apply_channels(review, [raw])
 
     assert raw.get_mne().info["bads"] == ["C3"]
     assert applied[0]["bad_channels"] == ["C3"]
@@ -315,13 +255,7 @@ def test_review_accepts_na_status_without_clearing_existing_quality(
         encoding="utf-8",
     )
 
-    review = review_bids_channel_sidecars(
-        bids={
-            "is_bids": True,
-            "layout": [{"file": str(eeg), "channels_file": str(channels)}],
-        },
-        selected_eeg_files=[str(eeg)],
-    )
+    review = _review_channels(eeg, channels)
 
     assert review.status == "ready"
     assert review.runs[0]["channel_statuses"] == {
@@ -335,22 +269,8 @@ def test_multi_run_apply_rolls_back_earlier_channel_mutations_on_failure(
 ) -> None:
     first_path = tmp_path / "sub-01_task-mi_run-1_eeg.fif"
     second_path = tmp_path / "sub-01_task-mi_run-2_eeg.fif"
-    first = Raw(
-        str(first_path),
-        mne.io.RawArray(
-            np.zeros((1, 100)),
-            mne.create_info(["C3"], sfreq=100.0, ch_types="eeg"),
-            verbose=False,
-        ),
-    )
-    second = Raw(
-        str(second_path),
-        mne.io.RawArray(
-            np.zeros((1, 100)),
-            mne.create_info(["C4"], sfreq=100.0, ch_types="eeg"),
-            verbose=False,
-        ),
-    )
+    first = _eeg_raw(first_path, ["C3"])
+    second = _eeg_raw(second_path, ["C4"])
     review = {
         "status": "ready",
         "runs": [
@@ -368,11 +288,7 @@ def test_multi_run_apply_rolls_back_earlier_channel_mutations_on_failure(
     }
 
     with pytest.raises(ValueError, match="not-a-channel-type"):
-        apply_bids_channel_review(
-            review=review,
-            loaded_data=[first, second],
-            data_filepath=lambda item: item.get_filepath(),
-        )
+        _apply_channels(review, [first, second])
 
     assert first.get_mne().get_channel_types() == ["eeg"]
     assert first.get_mne().info["bads"] == []
@@ -391,31 +307,10 @@ def test_apply_sets_reviewed_bids_types_units_and_status_on_mne_raw(
         "Temp\tTEMP\toC\tbad\n",
         encoding="utf-8",
     )
-    review = review_bids_channel_sidecars(
-        bids={
-            "is_bids": True,
-            "layout": [{"file": str(eeg), "channels_file": str(channels)}],
-        },
-        selected_eeg_files=[str(eeg)],
-    )
-    raw = Raw(
-        str(eeg),
-        mne.io.RawArray(
-            np.zeros((3, 100)),
-            mne.create_info(
-                ["Cz", "EOG horizontal", "Temp"],
-                sfreq=100.0,
-                ch_types="eeg",
-            ),
-            verbose=False,
-        ),
-    )
+    review = _review_channels(eeg, channels)
+    raw = _eeg_raw(eeg, ["Cz", "EOG horizontal", "Temp"])
 
-    applied = apply_bids_channel_review(
-        review=review,
-        loaded_data=[raw],
-        data_filepath=lambda item: item.get_filepath(),
-    )
+    applied = _apply_channels(review, [raw])
 
     run_review = review.runs[0]
     assert run_review["channel_types"] == {
@@ -458,27 +353,10 @@ def test_unmapped_bids_type_and_unit_remain_explicit_without_guessing(
         "name\ttype\tunits\tstatus\nAux\tVENDOR_AUX\tvendor-unit\tgood\n",
         encoding="utf-8",
     )
-    review = review_bids_channel_sidecars(
-        bids={
-            "is_bids": True,
-            "layout": [{"file": str(eeg), "channels_file": str(channels)}],
-        },
-        selected_eeg_files=[str(eeg)],
-    )
-    raw = Raw(
-        str(eeg),
-        mne.io.RawArray(
-            np.zeros((1, 100)),
-            mne.create_info(["Aux"], sfreq=100.0, ch_types="eeg"),
-            verbose=False,
-        ),
-    )
+    review = _review_channels(eeg, channels)
+    raw = _eeg_raw(eeg, ["Aux"])
 
-    applied = apply_bids_channel_review(
-        review=review,
-        loaded_data=[raw],
-        data_filepath=lambda item: item.get_filepath(),
-    )
+    applied = _apply_channels(review, [raw])
 
     assert review.runs[0]["unmapped_type_channels"] == ["Aux"]
     assert review.runs[0]["unmapped_unit_channels"] == ["Aux"]
@@ -497,13 +375,7 @@ def test_review_blocks_unknown_channel_status(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    review = review_bids_channel_sidecars(
-        bids={
-            "is_bids": True,
-            "layout": [{"file": str(eeg), "channels_file": str(channels)}],
-        },
-        selected_eeg_files=[str(eeg)],
-    )
+    review = _review_channels(eeg, channels)
 
     assert review.status == "blocked"
     assert review.runs[0]["status"] == "blocked"

@@ -11,6 +11,7 @@ from typing import Any
 import pandas as pd
 import pytest
 
+from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import resource_guard
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
@@ -161,17 +162,7 @@ def test_epoch_ram_estimate_uses_selected_events_channels_window_and_dtype() -> 
 
 
 def test_epoch_ram_check_blocks_at_available_memory_threshold(monkeypatch) -> None:
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10_000,
-                "total_bytes": 20_000,
-                "used_bytes": 10_000,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=10_000, total=20_000)
 
     result = resource_guard.ResourceChecker.check_epoch_materialization_safe(
         [_EpochSource()],
@@ -194,13 +185,7 @@ def test_dataset_ram_check_blocks_large_file_size_fallback(
 ) -> None:
     path = tmp_path / "large.unknown"
     path.write_bytes(b"0" * 100)
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {"available_bytes": 400, "total_bytes": 1_000, "used_bytes": 600}
-        ),
-    )
+    stub_system_ram(monkeypatch, available=400, total=1_000)
 
     result = resource_guard.ResourceChecker.check_dataset_load_safe([str(path)])
 
@@ -406,17 +391,7 @@ def test_compressed_eeglab_without_reachable_data_header_blocks_before_load(
         },
         do_compression=True,
     )
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 10**12,
-                "used_bytes": 0,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch)
 
     preflight = resource_guard.check_import_resource_preflight([str(set_path)])
 
@@ -451,17 +426,7 @@ def test_complex_embedded_eeglab_data_is_blocking_unknown(
         },
         do_compression=False,
     )
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 10**12,
-                "used_bytes": 0,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch)
 
     preflight = resource_guard.check_import_resource_preflight([str(set_path)])
 
@@ -534,17 +499,7 @@ def test_eeglab_external_fdt_shape_size_mismatch_is_blocking(
         },
         do_compression=False,
     )
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 10**12,
-                "used_bytes": 0,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch)
 
     preflight = resource_guard.check_import_resource_preflight([str(set_path)])
 
@@ -610,17 +565,7 @@ def test_dataset_ram_thresholds_use_strict_greater_than_semantics(
         "estimate_dataset_ram",
         lambda _paths: {"estimated_ram_working_set_bytes": required_bytes},
     )
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 1_000,
-                "total_bytes": 2_000,
-                "used_bytes": 1_000,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=1_000, total=2_000)
 
     result = resource_guard.ResourceChecker.check_dataset_load_safe(["test.edf"])
 
@@ -865,17 +810,7 @@ def test_import_preflight_shares_one_mat_byte_budget_across_300_files(
         byte_budget,
     )
     monkeypatch.setattr(label_estimation, "open", _observed_open, raising=False)
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 10**12,
-                "used_bytes": 0,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch)
 
     preflight = resource_guard.check_import_resource_preflight(mat_paths)
     diagnostics = preflight.to_diagnostics()
@@ -902,17 +837,7 @@ def test_dataset_ram_check_warns_for_external_label_working_set(
     estimate = import_resource_estimation.estimate_dataset_ram(paths)
     required = estimate["estimated_ram_working_set_bytes"]
     available = int(required / 0.70)
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": available,
-                "total_bytes": available * 2,
-                "used_bytes": available,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=available, total=available * 2)
 
     result = resource_guard.ResourceChecker.check_dataset_load_safe(paths)
 
@@ -954,17 +879,7 @@ def test_many_tiny_csv_labels_share_one_sequential_parser_transient(
 def test_dataset_ram_check_warns_without_blocking(tmp_path, monkeypatch) -> None:
     path = tmp_path / "warning.unknown"
     path.write_bytes(b"0" * 100)
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 2_000_000,
-                "total_bytes": 4_000_000,
-                "used_bytes": 2_000_000,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=2_000_000, total=4_000_000)
 
     preflight = resource_guard.check_import_resource_preflight([str(path)])
 
@@ -979,17 +894,7 @@ def test_resource_preflight_exposes_typed_confirmation_contract(
 ) -> None:
     path = tmp_path / "warning.unknown"
     path.write_bytes(b"0" * 100)
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 2_000_000,
-                "total_bytes": 4_000_000,
-                "used_bytes": 2_000_000,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=2_000_000, total=4_000_000)
 
     preflight = resource_guard.check_import_resource_preflight([str(path)])
 
@@ -1001,17 +906,7 @@ def test_resource_preflight_exposes_typed_confirmation_contract(
 
 
 def test_resource_preflight_keeps_unknown_explicit(monkeypatch) -> None:
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": None,
-                "total_bytes": None,
-                "used_bytes": None,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=None, total=None)
 
     preflight = resource_guard.check_import_resource_preflight(["missing.edf"])
 
@@ -1027,17 +922,7 @@ def test_safe_resource_preflight_proceeds_without_confirmation(
 ) -> None:
     path = tmp_path / "safe.unknown"
     path.write_bytes(b"0" * 100)
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10_000_000,
-                "total_bytes": 12_000_000,
-                "used_bytes": 2_000_000,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=10_000_000, total=12_000_000)
 
     preflight = resource_guard.check_import_resource_preflight([str(path)])
 
@@ -1072,17 +957,7 @@ def test_import_resource_preflight_publishes_truthful_per_resource_progress(
         "_estimate_eeg_file_from_header",
         _blocked_header,
     )
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 1_000_000,
-                "total_bytes": 2_000_000,
-                "used_bytes": 1_000_000,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=1_000_000, total=2_000_000)
     registry = OwnedWorkRegistry()
     operation = registry.begin(OwnedWorkKind.IMPORT_APPLY, cancellable=True)
     results: list[resource_guard.ResourcePreflightResult] = []
@@ -1193,17 +1068,7 @@ def test_training_preflight_keeps_warning_and_unknown_details(monkeypatch) -> No
     labels = _ArrayLike(nbytes=1_000, shape=(10,))
     datasets = [_Dataset(_EpochData(data, labels))]
     option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=4, optim=object)
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 90_000,
-                "total_bytes": 180_000,
-                "used_bytes": 90_000,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=90_000, total=180_000)
     monkeypatch.setattr(
         resource_guard.ResourceChecker,
         "get_gpu_vram_status",
@@ -1337,17 +1202,7 @@ def test_training_preflight_materializes_dataset_iterable_once(monkeypatch) -> N
     labels = _ArrayLike(nbytes=1_000, shape=(10,))
     dataset = _Dataset(_EpochData(data, labels))
     option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=4, optim=object)
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10_000_000,
-                "total_bytes": 20_000_000,
-                "used_bytes": 10_000_000,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=10_000_000, total=20_000_000)
     monkeypatch.setattr(
         resource_guard.ResourceChecker,
         "get_gpu_vram_status",
@@ -1391,17 +1246,7 @@ def test_training_vram_check_uses_peak_batch_not_fold_sum(monkeypatch) -> None:
             },
         ),
     )
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10_000_000,
-                "total_bytes": 20_000_000,
-                "used_bytes": 10_000_000,
-            },
-        ),
-    )
+    stub_system_ram(monkeypatch, available=10_000_000, total=20_000_000)
 
     result = resource_guard.ResourceChecker.check_training_config_safe(
         resource_guard.estimate_training_resources(
@@ -1501,17 +1346,7 @@ def test_training_ram_preflight_blocks_retained_plan_history(
         optim=object,
         repeat_num=9,
     )
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 1_000_000,
-                "total_bytes": 2_000_000,
-                "used_bytes": 1_000_000,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, available=1_000_000, total=2_000_000)
 
     preflight = resource_guard.check_training_resource_preflight(
         datasets,

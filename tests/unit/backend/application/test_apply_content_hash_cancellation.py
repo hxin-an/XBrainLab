@@ -14,6 +14,10 @@ import mne
 import numpy as np
 import pytest
 
+from tests.unit.backend.application.application_test_support import (
+    THREAD_WATCHDOG_SECONDS,
+    _paused_command,
+)
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -39,7 +43,6 @@ from XBrainLab.backend.load_data.content_identity import (
 )
 from XBrainLab.backend.study import Study
 
-_THREAD_WATCHDOG_SECONDS = 5.0
 _HASH_STAGE = "Hashing reviewed import content"
 _VERIFY_STAGE = "Verifying reviewed import content"
 _FINALIZE_STAGE = "Finalizing reviewed import content"
@@ -94,7 +97,7 @@ class _BlockingDigest:
             self._updates.append(len(payload))
             if len(self._updates) >= 2:
                 self._started.set()
-        assert self._release.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        assert self._release.wait(timeout=THREAD_WATCHDOG_SECONDS)
         self._delegate.update(payload)
 
     def hexdigest(self) -> str:
@@ -213,14 +216,14 @@ def test_parallel_content_hash_workers_inherit_only_the_owned_operation_and_canc
 
     worker = Thread(target=fingerprint, name="apply-content-hash-owner")
     worker.start()
-    assert started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+    assert started.wait(timeout=THREAD_WATCHDOG_SECONDS)
     hashing = registry.snapshot(operation.operation_id)
 
     started_at = monotonic()
     assert registry.cancel(operation.operation_id) is True
     cancel_elapsed = monotonic() - started_at
     release.set()
-    worker.join(timeout=_THREAD_WATCHDOG_SECONDS)
+    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
 
     assert cancel_elapsed < 0.1
     assert not worker.is_alive()
@@ -324,13 +327,13 @@ def test_content_hash_leaves_complete_byte_progress_before_finalization_and_seal
         real_checkpoint(stage, **kwargs)
         if stage == _VERIFY_STAGE:
             verification_started.set()
-            assert release_verification.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+            assert release_verification.wait(timeout=THREAD_WATCHDOG_SECONDS)
 
     real_files_payload = data_interpretation_content_identity._files_identity_payload
 
     def blocking_files_payload(*args, **kwargs):
         finalization_started.set()
-        assert release_finalization.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        assert release_finalization.wait(timeout=THREAD_WATCHDOG_SECONDS)
         return real_files_payload(*args, **kwargs)
 
     monkeypatch.setattr(
@@ -361,7 +364,7 @@ def test_content_hash_leaves_complete_byte_progress_before_finalization_and_seal
     worker = Thread(target=fingerprint, name="apply-content-hash-owner")
     worker.start()
     try:
-        assert verification_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        assert verification_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
         verifying = registry.snapshot(operation.operation_id)
         assert verifying.stage == _VERIFY_STAGE
         assert verifying.indeterminate is True
@@ -369,7 +372,7 @@ def test_content_hash_leaves_complete_byte_progress_before_finalization_and_seal
         assert verifying.total is None
 
         release_verification.set()
-        assert finalization_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        assert finalization_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
         finalizing = registry.snapshot(operation.operation_id)
         assert finalizing.stage == _FINALIZE_STAGE
         assert finalizing.indeterminate is True
@@ -378,7 +381,7 @@ def test_content_hash_leaves_complete_byte_progress_before_finalization_and_seal
     finally:
         release_verification.set()
         release_finalization.set()
-        worker.join(timeout=_THREAD_WATCHDOG_SECONDS)
+        worker.join(timeout=THREAD_WATCHDOG_SECONDS)
 
     assert not worker.is_alive()
     assert failures == []
@@ -397,26 +400,21 @@ def test_apply_hash_close_fence_is_immediate_preserves_state_and_allows_retry(
     )
     started, release, updates = _block_content_worker_digests(monkeypatch)
     operation = service.begin_owned_operation(command)
-    results = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=started,
+        release=release,
         name="apply-content-hash-command",
-    )
+    ) as results:
+        hashing = service.get_owned_operation(operation.operation_id)
 
-    worker.start()
-    assert started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-    hashing = service.get_owned_operation(operation.operation_id)
-
-    started_at = monotonic()
-    service.request_shutdown_fence()
-    fence_elapsed = monotonic() - started_at
-    release.set()
-    worker.join(timeout=_THREAD_WATCHDOG_SECONDS)
+        started_at = monotonic()
+        service.request_shutdown_fence()
+        fence_elapsed = monotonic() - started_at
 
     assert fence_elapsed < 0.1
-    assert not worker.is_alive()
     assert hashing.stage == _HASH_STAGE
     assert hashing.completed == 0
     assert hashing.total == total_bytes
