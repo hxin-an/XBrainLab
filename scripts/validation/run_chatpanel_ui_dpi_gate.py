@@ -7,6 +7,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__" and not __package__:
@@ -51,6 +52,7 @@ NARROW_CROP_SCREENSHOTS = (
     "responsive-320-idle.png",
     "narrow-message-content-boundaries.png",
 )
+_DPI_WIDTHS = dict(zip(DPI_CONTENT_SCREENSHOTS, DPI_CONTENT_WIDTHS, strict=True))
 _SCREEN_GROUPS = {
     "full_window_dock": FULL_WINDOW_DOCK_SCREENSHOTS,
     "narrow_crops": NARROW_CROP_SCREENSHOTS,
@@ -84,20 +86,19 @@ def _sequence(value: object) -> Sequence[object]:
     return ()
 
 
-def _positive_dimensions(value: object) -> bool:
+def _positive_dimensions(
+    value: object, *, width: int | None = None
+) -> TypeGuard[list[int]]:
     return bool(
         isinstance(value, list)
         and len(value) == 2
+        and (width is None or value[0] == width)
         and all(isinstance(item, int) and item > 0 for item in value)
     )
 
 
 def _is_sha256(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == 64
-        and all(digit in "0123456789abcdef" for digit in value)
-    )
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
 
 
 def _matches_scale(
@@ -111,41 +112,29 @@ def _matches_scale(
         return False
 
 
-def _surface_record(payload: Mapping[str, Any], filename: str) -> Mapping[str, Any]:
-    if filename == FIRST_PAINT_SCREEN_FILES[1]:
-        first_paint = _mapping(payload.get("first_paint_320_contract"))
-        record = _mapping(first_paint.get("real_dock"))
-        return record if record.get("file") == filename else {}
-    for value in _sequence(payload.get("screens")):
-        record = _mapping(value)
-        if record.get("file") == filename:
-            return record
-    return {}
+def _index_screens(values: object, key: str) -> dict[str, Mapping[str, Any]]:
+    """Keep the first observation of each file, even for duplicate entries."""
+    screens: dict[str, Mapping[str, Any]] = {}
+    for record in map(_mapping, _sequence(values)):
+        if isinstance(filename := record.get(key), str):
+            screens.setdefault(filename, record)
+    return screens
 
 
-def _surface_evidence(
-    payload: Mapping[str, Any],
-    filenames: Sequence[str],
-) -> list[dict[str, Any]]:
-    evidence: list[dict[str, Any]] = []
-    for filename in filenames:
-        record = _surface_record(payload, filename)
-        evidence.append(
-            {
-                "source_file": filename,
-                "record_name": str(record.get("name") or record.get("surface") or ""),
-                "logical_size": list(record.get("logical_size") or []),
-                "pixel_size": list(record.get("pixel_size") or []),
-                "capture_method": record.get("capture_method"),
-                "capture_device_pixel_ratio": record.get("capture_device_pixel_ratio"),
-                "image_sha256": record.get("image_sha256"),
-                "message_kinds": list(record.get("message_kinds") or []),
-                "visible_messages": list(record.get("visible_messages") or []),
-                "confirmation": dict(_mapping(record.get("confirmation"))),
-                "render_content": dict(_mapping(record.get("render_content"))),
-            }
-        )
-    return evidence
+def _compact_surface(filename: str, record: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "source_file": filename,
+        "record_name": str(record.get("name") or record.get("surface") or ""),
+        "logical_size": list(_sequence(record.get("logical_size"))),
+        "pixel_size": list(_sequence(record.get("pixel_size"))),
+        "capture_method": record.get("capture_method"),
+        "capture_device_pixel_ratio": record.get("capture_device_pixel_ratio"),
+        "image_sha256": record.get("image_sha256"),
+        "message_kinds": list(_sequence(record.get("message_kinds"))),
+        "visible_messages": list(_sequence(record.get("visible_messages"))),
+        "confirmation": dict(_mapping(record.get("confirmation"))),
+        "render_content": dict(_mapping(record.get("render_content"))),
+    }
 
 
 def _validate_full_window_record(filename: str, record: Mapping[str, Any]) -> list[str]:
@@ -171,7 +160,7 @@ def _validate_full_window_record(filename: str, record: Mapping[str, Any]) -> li
         failures.append(f"full-window dock logical size is missing: {filename}")
     if any(checks.get(name) is not True for name in FULL_WINDOW_CHECKS):
         failures.append(f"full-window dock contract failed: {filename}")
-    if list(record.get("failures") or []):
+    if record.get("failures"):
         failures.append(f"full-window dock record has failures: {filename}")
     return failures
 
@@ -180,17 +169,11 @@ def _validate_narrow_record(filename: str, record: Mapping[str, Any]) -> list[st
     if not record:
         return [f"narrow crop evidence is missing: {filename}"]
     failures: list[str] = []
-    logical_size = record.get("logical_size")
-    valid_narrow_viewport = bool(
-        _positive_dimensions(logical_size)
-        and isinstance(logical_size, list)
-        and logical_size[0] == 320
-    )
-    if not valid_narrow_viewport:
+    if not _positive_dimensions(record.get("logical_size"), width=320):
         failures.append(f"narrow crop logical viewport is invalid: {filename}")
     if not _positive_dimensions(record.get("pixel_size")):
         failures.append(f"narrow crop pixel size is missing: {filename}")
-    if list(record.get("failures") or []):
+    if record.get("failures"):
         failures.append(f"narrow crop record has failures: {filename}")
     return failures
 
@@ -206,17 +189,13 @@ def _validate_dpi_content_record(
         return [f"{width}px DPI content evidence is missing: {filename}"]
     failures: list[str] = []
     logical_size = record.get("logical_size")
-    if (
-        not _positive_dimensions(logical_size)
-        or not isinstance(logical_size, list)
-        or logical_size[0] != width
-    ):
+    if not _positive_dimensions(logical_size, width=width):
         failures.append(f"{filename}: logical width is not {width}px")
         return failures
     expected_pixel_size = [
         qt_physical_dimension(int(value), observed_dpr) for value in logical_size
     ]
-    if list(record.get("pixel_size") or []) != expected_pixel_size:
+    if list(_sequence(record.get("pixel_size"))) != expected_pixel_size:
         failures.append(
             f"{filename}: physical capture size does not reflect observed DPR"
         )
@@ -257,8 +236,9 @@ def _validate_dpi_content_record(
     return failures
 
 
-def validate_scale_payload(
+def _scale_failures(
     payload: Mapping[str, Any],
+    screens: Mapping[str, Mapping[str, Any]],
     *,
     expected_scale: float,
 ) -> list[str]:
@@ -287,26 +267,47 @@ def validate_scale_payload(
         failures.append("capture source fingerprint is missing")
     for filename in FULL_WINDOW_DOCK_SCREENSHOTS:
         failures.extend(
-            _validate_full_window_record(filename, _surface_record(payload, filename))
+            _validate_full_window_record(filename, screens.get(filename, {}))
         )
     for filename in NARROW_CROP_SCREENSHOTS:
-        failures.extend(
-            _validate_narrow_record(filename, _surface_record(payload, filename))
-        )
-    for width, filename in zip(
-        DPI_CONTENT_WIDTHS,
-        DPI_CONTENT_SCREENSHOTS,
-        strict=True,
-    ):
+        failures.extend(_validate_narrow_record(filename, screens.get(filename, {})))
+    for filename, width in _DPI_WIDTHS.items():
         failures.extend(
             _validate_dpi_content_record(
                 filename=filename,
                 width=width,
-                record=_surface_record(payload, filename),
+                record=screens.get(filename, {}),
                 observed_dpr=float(observed),
             )
         )
     return failures
+
+
+def _scale_record(
+    payload: Mapping[str, Any], scale: float, returncode: int
+) -> dict[str, Any]:
+    """Validate the same observations we retain, including the separate dock paint."""
+    screens = _index_screens(payload.get("screens"), "file")
+    first = _mapping(_mapping(payload.get("first_paint_320_contract")).get("real_dock"))
+    dock_name = FIRST_PAINT_SCREEN_FILES[1]
+    screens[dock_name] = first if first.get("file") == dock_name else {}
+    failures = _scale_failures(payload, screens, expected_scale=scale)
+    if returncode != 0:
+        failures.append(f"capture subprocess exited with {returncode}")
+    return {
+        "scale": scale,
+        "failures": failures,
+        "configured_qt_scale_factor": payload.get("configured_qt_scale_factor"),
+        "observed_screen_device_pixel_ratio": payload.get(
+            "observed_screen_device_pixel_ratio"
+        ),
+        "source_fingerprint": payload.get("source_fingerprint", ""),
+        **{
+            role: [_compact_surface(name, screens.get(name, {})) for name in names]
+            for role, names in _SCREEN_GROUPS.items()
+        },
+        "subprocess_returncode": returncode,
+    }
 
 
 def validate_cross_scale_records(
@@ -314,21 +315,14 @@ def validate_cross_scale_records(
 ) -> list[str]:
     """Reject content captures whose PNG identity is unchanged across DPRs."""
     failures: list[str] = []
+    by_scale = [
+        _index_screens(record.get("dpi_content"), "source_file") for record in records
+    ]
     for filename in DPI_CONTENT_SCREENSHOTS:
-        fingerprints: list[str] = []
-        for record in records:
-            content = _sequence(record.get("dpi_content"))
-            screen = next(
-                (
-                    _mapping(item)
-                    for item in content
-                    if _mapping(item).get("source_file") == filename
-                ),
-                {},
-            )
-            if _is_sha256(screen.get("image_sha256")):
-                fingerprints.append(str(screen["image_sha256"]))
-        if len(fingerprints) != len(records):
+        fingerprints = [
+            screens.get(filename, {}).get("image_sha256") for screens in by_scale
+        ]
+        if not all(map(_is_sha256, fingerprints)):
             failures.append(
                 f"{filename}: cross-scale fingerprint evidence is incomplete"
             )
@@ -380,6 +374,19 @@ def _run_scale_capture(
     return completed, payload
 
 
+def _scale_environment(platform: str, scales: Sequence[float]) -> dict[str, Any]:
+    return {
+        "platform": platform,
+        "qt_platform": "offscreen",
+        "required_scales": list(REQUIRED_QT_SCALE_FACTORS),
+        "selected_scales": list(scales),
+        "scale_variable": "QT_SCALE_FACTOR",
+        "full_window_dock_surfaces": list(FULL_WINDOW_DOCK_SCREENSHOTS),
+        "narrow_crop_surfaces": list(NARROW_CROP_SCREENSHOTS),
+        "dpi_content_surfaces": list(DPI_CONTENT_SCREENSHOTS),
+    }
+
+
 def run_dpi_gate(
     output_dir: Path,
     *,
@@ -406,41 +413,22 @@ def run_dpi_gate(
                 scale=scale,
                 output_dir=scale_dir,
             )
-            failures = validate_scale_payload(capture_payload, expected_scale=scale)
-            if completed.returncode != 0:
-                failures.append(
-                    f"capture subprocess exited with {completed.returncode}"
-                )
+            record = _scale_record(capture_payload, scale, completed.returncode)
             retained: list[str] = []
             for filename in SELECTED_SCREENSHOTS:
                 source = scale_dir / filename
                 destination_name = f"scale-{dpi_scale_label(scale)}-{filename}"
                 if not source.is_file():
-                    failures.append(f"missing selected screenshot: {filename}")
+                    record["failures"].append(
+                        f"missing selected screenshot: {filename}"
+                    )
                     continue
                 shutil.copy2(source, publication_dir / destination_name)
                 retained.append(destination_name)
-                retained_filenames.append(destination_name)
-            records.append(
-                {
-                    "scale": scale,
-                    "status": "passed" if not failures else "failed",
-                    "failures": failures,
-                    "configured_qt_scale_factor": capture_payload.get(
-                        "configured_qt_scale_factor"
-                    ),
-                    "observed_screen_device_pixel_ratio": capture_payload.get(
-                        "observed_screen_device_pixel_ratio"
-                    ),
-                    "source_fingerprint": capture_payload.get("source_fingerprint", ""),
-                    **{
-                        role: _surface_evidence(capture_payload, names)
-                        for role, names in _SCREEN_GROUPS.items()
-                    },
-                    "selected_screenshots": retained,
-                    "subprocess_returncode": completed.returncode,
-                }
-            )
+            record["status"] = "failed" if record["failures"] else "passed"
+            record["selected_screenshots"] = retained
+            records.append(record)
+            retained_filenames.extend(retained)
 
         failures = [
             f"scale {record['scale']:g}: {failure}"
@@ -472,16 +460,7 @@ def run_dpi_gate(
                 capture_started_at=capture_started_at,
                 completed_at=completed_at,
             ),
-            "capture_environment": {
-                "platform": sys.platform,
-                "qt_platform": "offscreen",
-                "required_scales": list(REQUIRED_QT_SCALE_FACTORS),
-                "selected_scales": list(selected_scales),
-                "scale_variable": "QT_SCALE_FACTOR",
-                "full_window_dock_surfaces": list(FULL_WINDOW_DOCK_SCREENSHOTS),
-                "narrow_crop_surfaces": list(NARROW_CROP_SCREENSHOTS),
-                "dpi_content_surfaces": list(DPI_CONTENT_SCREENSHOTS),
-            },
+            "capture_environment": _scale_environment(sys.platform, selected_scales),
             "capture_scope": {
                 "complete": selected_scales == REQUIRED_QT_SCALE_FACTORS,
                 "required_scales": list(REQUIRED_QT_SCALE_FACTORS),
@@ -531,12 +510,43 @@ def _retained_surface_failure(
             if role == "dpi_content":
                 failures = _validate_dpi_content_record(
                     filename=name,
-                    width=DPI_CONTENT_WIDTHS[names.index(name)],
+                    width=_DPI_WIDTHS[name],
                     record=entry,
                     observed_dpr=float(record["observed_screen_device_pixel_ratio"]),
                 )
                 if failures:
                     return failures[0]
+    return ""
+
+
+def _scale_records_failure(
+    payload: Mapping[str, Any], screenshots: Mapping[str, Any]
+) -> str:
+    records = list(map(_mapping, _sequence(payload.get("records"))))
+    if [record.get("scale") for record in records] != list(REQUIRED_QT_SCALE_FACTORS):
+        return "DPI scale records are incomplete or out of order."
+    for scale, record in zip(REQUIRED_QT_SCALE_FACTORS, records, strict=True):
+        if (
+            record.get("status") != "passed"
+            or record.get("failures") != []
+            or record.get("subprocess_returncode") != 0
+            or not _matches_scale(record.get("configured_qt_scale_factor"), scale, 0.01)
+            or not _matches_scale(
+                record.get("observed_screen_device_pixel_ratio"), scale, 0.02
+            )
+        ):
+            return f"DPI capture status or scale observation failed at {scale:g}."
+        if (
+            record.get("source_fingerprint")
+            != payload["source_identity"]["source_digest"]
+        ):
+            return f"DPI capture at {scale:g} used a different source."
+        reason = _retained_surface_failure(record, scale, screenshots)
+        if reason:
+            return reason
+    if failures := validate_cross_scale_records(records):
+        return failures[0]
+
     return ""
 
 
@@ -568,19 +578,12 @@ def validate_dpi_manifest(
 
     environment = _mapping(payload.get("capture_environment"))
     scope = _mapping(payload.get("capture_scope"))
+    expected = _scale_environment("linux", REQUIRED_QT_SCALE_FACTORS)
     if (
-        environment.get("platform") != "linux"
-        or environment.get("qt_platform") != "offscreen"
-        or environment.get("scale_variable") != "QT_SCALE_FACTOR"
-        or environment.get("selected_scales") != list(REQUIRED_QT_SCALE_FACTORS)
-        or scope.get("required_scales") != list(REQUIRED_QT_SCALE_FACTORS)
-        or environment.get("required_scales") != list(REQUIRED_QT_SCALE_FACTORS)
-        or environment.get("full_window_dock_surfaces")
-        != list(FULL_WINDOW_DOCK_SCREENSHOTS)
-        or environment.get("narrow_crop_surfaces") != list(NARROW_CROP_SCREENSHOTS)
-        or environment.get("dpi_content_surfaces") != list(DPI_CONTENT_SCREENSHOTS)
+        any(environment.get(key) != value for key, value in expected.items())
         or scope.get("complete") is not True
-        or scope.get("selected_scales") != list(REQUIRED_QT_SCALE_FACTORS)
+        or scope.get("selected_scales") != expected["selected_scales"]
+        or scope.get("required_scales") != expected["required_scales"]
     ):
         return False, "DPI environment, scale, or viewport contract is incomplete."
     if (
@@ -591,37 +594,9 @@ def validate_dpi_manifest(
     if payload.get("limitations") != list(LIMITATIONS):
         return False, "DPI limitations are missing or unsupported."
 
-    records = list(_sequence(payload.get("records")))
-    if [record.get("scale") for record in map(_mapping, records)] != list(
-        REQUIRED_QT_SCALE_FACTORS
-    ):
-        return False, "DPI scale records are incomplete or out of order."
     screenshots = _mapping(payload.get("screenshots"))
-    for scale, value in zip(REQUIRED_QT_SCALE_FACTORS, records, strict=True):
-        record = _mapping(value)
-        if (
-            record.get("status") != "passed"
-            or record.get("failures") != []
-            or record.get("subprocess_returncode") != 0
-            or not _matches_scale(record.get("configured_qt_scale_factor"), scale, 0.01)
-            or not _matches_scale(
-                record.get("observed_screen_device_pixel_ratio"), scale, 0.02
-            )
-        ):
-            return (
-                False,
-                f"DPI capture status or scale observation failed at {scale:g}.",
-            )
-        if (
-            record.get("source_fingerprint")
-            != payload["source_identity"]["source_digest"]
-        ):
-            return False, f"DPI capture at {scale:g} used a different source."
-        reason = _retained_surface_failure(record, scale, screenshots)
-        if reason:
-            return False, reason
-    if failures := validate_cross_scale_records(list(map(_mapping, records))):
-        return False, failures[0]
+    if reason := _scale_records_failure(payload, screenshots):
+        return False, reason
 
     expected_filenames = {
         f"scale-{dpi_scale_label(scale)}-{filename}"

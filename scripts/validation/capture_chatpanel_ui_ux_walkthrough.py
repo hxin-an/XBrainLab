@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from io import BytesIO
 from itertools import pairwise
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -46,7 +47,7 @@ from PyQt6.QtCore import (
     pyqtSignal,
     pyqtSlot,
 )
-from PyQt6.QtTest import QTest
+from PyQt6.QtTest import QSignalSpy, QTest
 from PyQt6.QtWidgets import (
     QAbstractButton,
     QAbstractSpinBox,
@@ -223,40 +224,20 @@ class _TeardownProbeController(QObject):
         super().__init__()
         self.worker_thread = QThread.currentThread()
 
-    @pyqtSlot(object)
-    def initialize(self, _payload: object) -> None:
-        return None
-
-    def handle_user_turn(self, _payload: object) -> bool:
-        return True
-
+    # Bind the real dispatcher without faking execution of model commands.
     @pyqtSlot()
-    def stop_generation(self) -> None:
-        return None
+    def _unused(self) -> None:
+        pass
 
-    @pyqtSlot(object)
-    def set_model(self, _payload: object) -> None:
-        return None
-
-    @pyqtSlot()
-    def reset_conversation(self) -> None:
-        return None
-
-    @pyqtSlot(object)
-    def on_user_confirmation_resolved(self, _payload: object) -> None:
-        return None
-
-    @pyqtSlot(object)
-    def on_workflow_ui_handoff_resolved(self, _payload: object) -> None:
-        return None
-
-    @pyqtSlot(object, bool)
-    def on_panel_navigation_resolved(self, _request: object, _success: bool) -> None:
-        return None
-
-    @pyqtSlot(str, object)
-    def execute_debug_tool(self, _name: str, _params: object) -> None:
-        return None
+    initialize = _unused
+    stop_generation = _unused
+    set_model = _unused
+    reset_conversation = _unused
+    on_user_confirmation_resolved = _unused
+    on_workflow_ui_handoff_resolved = _unused
+    on_panel_navigation_resolved = _unused
+    execute_debug_tool = _unused
+    handle_user_turn = _unused
 
     def close(self) -> bool:
         # Keep the owned command thread busy long enough to observe that the GUI
@@ -275,58 +256,43 @@ class _AssistantSettingsCaptureLifecycle(QObject):
     cache_cleanup_finished = pyqtSignal(object)
     inspection_finished = pyqtSignal(object)
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.idle = True
-        self.active_target: ModelDownloadTarget | None = None
-        self.inspection_requests: list[ModelStatusInspectionRequest] = []
+    active_target: ModelDownloadTarget | None = None
+    inspection: ModelStatusInspectionRequest | None = None
 
-    def request_model_inspection(
-        self,
-        request: ModelStatusInspectionRequest,
-    ) -> bool:
-        self.inspection_requests.append(request)
+    def request_model_inspection(self, request: ModelStatusInspectionRequest) -> bool:
+        self.inspection = request
         return True
 
     def start_download(self, repo_id: str, cache_dir: str) -> bool:
-        if not self.idle:
+        if not self.is_idle():
             return False
-        self.idle = False
         self.active_target = ModelDownloadTarget.create(repo_id, cache_dir)
         return True
 
-    def ensure_download(self, repo_id: str, cache_dir: str) -> bool:
-        # The isolated Settings fixture has no preinstalled model.
-        return self.start_download(repo_id, cache_dir)
-
-    def request_cancel(self) -> bool:
-        self.idle = True
-        self.active_target = None
-        return self.idle
+    # No preinstalled model or mutable model cache in this fixture.
+    ensure_download = start_download
 
     def request_shutdown(self) -> bool:
         return True
 
     def request_cache_removal(
-        self,
-        repo_id: str,
-        cache_dir: str,
-        *,
-        reason: ModelCacheCleanupReason,
+        self, repo_id: str, cache_dir: str, *, reason: ModelCacheCleanupReason
     ) -> bool:
-        del repo_id, cache_dir, reason
         return False
 
+    def request_cancel(self) -> bool:
+        self.active_target = None
+        return True
+
     def is_idle(self) -> bool:
-        return self.idle
+        return self.active_target is None
 
     def publish_inspection(self, *, installed: bool) -> None:
-        if not self.inspection_requests:
+        if self.inspection is None:
             raise RuntimeError("Assistant Settings did not request model inspection.")
-        request = self.inspection_requests[-1]
         self.inspection_finished.emit(
             ModelStatusInspectionResult(
-                request=request,
+                request=self.inspection,
                 installed=installed,
                 runtime_ready=installed,
                 runtime_message=(
@@ -349,7 +315,6 @@ class _AssistantSettingsCaptureLifecycle(QObject):
         target = self.active_target
         if target is None:
             raise RuntimeError("Assistant Settings has no active download target.")
-        self.idle = True
         self.active_target = None
         self.failed.emit(
             ModelDownloadOutcome(
@@ -375,25 +340,6 @@ class _AssistantSettingsCaptureRuntime(QObject):
     def publish(self, snapshot: AssistantRuntimeSnapshot) -> None:
         self.current = snapshot
         self.runtime_snapshot_changed.emit(snapshot)
-
-    def active_local_runtime_blocks_model_deletion(self) -> bool:
-        return self.current.phase in {
-            AssistantRuntimePhase.LOADING,
-            AssistantRuntimePhase.READY,
-        }
-
-
-class _AssistantSettingsCaptureAgentManager(QObject):
-    """Expose only Settings' existing runtime and deletion contracts."""
-
-    assistant_deactivation_finished = pyqtSignal(bool, str)
-
-    def __init__(self, runtime: _AssistantSettingsCaptureRuntime) -> None:
-        super().__init__()
-        self.assistant_runtime = runtime
-
-    def prepare_model_deletion(self, _model_name: str) -> bool:
-        return not self.assistant_runtime.active_local_runtime_blocks_model_deletion()
 
 
 def _start_conversation(
@@ -870,17 +816,19 @@ def _settle_layout(app: QApplication, widget: QWidget) -> None:
 
 
 def _layout_bubbles(panel: ChatPanel) -> list[MessageBubble]:
+    layout = panel.transcript_view.content_layout
     return [
-        cast(MessageBubble, item.widget())
-        for index in range(panel.transcript_view.content_layout.count())
-        if (item := panel.transcript_view.content_layout.itemAt(index)) is not None
-        and isinstance(item.widget(), MessageBubble)
-        and cast(MessageBubble, item.widget()).isVisible()
+        bubble
+        for index in range(layout.count())
+        if (item := layout.itemAt(index)) is not None
+        and isinstance(bubble := item.widget(), MessageBubble)
+        and bubble.isVisible()
     ]
 
 
 def _button_evidence(panel: ChatPanel) -> tuple[list[dict[str, Any]], list[str]]:
     records: list[dict[str, Any]] = []
+    viewport = panel.transcript_view.viewport()
     outside: list[str] = []
     for index, button in enumerate(panel.findChildren(QAbstractButton)):
         if not button.isVisibleTo(panel):
@@ -889,31 +837,25 @@ def _button_evidence(panel: ChatPanel) -> tuple[list[dict[str, Any]], list[str]]
         origin = button.mapTo(panel, QPoint(0, 0))
         inside_scroll_content = panel.transcript_view.isAncestorOf(button)
         if inside_scroll_content:
-            viewport = panel.transcript_view.viewport()
-            if viewport is None:
-                inside = False
-            else:
-                viewport_origin = button.mapTo(viewport, QPoint(0, 0))
-                inside = (
-                    viewport_origin.x() >= 0
-                    and viewport_origin.x() + button.width() <= viewport.width()
-                )
+            inside = viewport is not None and (
+                0
+                <= button.mapTo(viewport, QPoint()).x()
+                <= viewport.width() - button.width()
+            )
         else:
             inside = human_evidence._widget_inside(panel, button)
         text = " ".join(str(button.text() or "").split())
         text_measurement = human_evidence.button_visible_text_measurement(button)
-        text_rendered = bool(text_measurement["text_rendered"])
-        text_fits = bool(text_measurement["fits"])
         records.append(
             {
                 "name": name,
                 "text": text,
-                "text_rendered": text_rendered,
+                "text_rendered": bool(text_measurement["text_rendered"]),
                 "enabled": button.isEnabled(),
                 "bounds": [origin.x(), origin.y(), button.width(), button.height()],
                 "inside_panel": inside,
                 "inside_scroll_content": inside_scroll_content,
-                "text_fits": text_fits,
+                "text_fits": bool(text_measurement["fits"]),
                 "text_required_width": text_measurement["required_width"],
                 "text_available_width": text_measurement["available_width"],
             }
@@ -923,27 +865,22 @@ def _button_evidence(panel: ChatPanel) -> tuple[list[dict[str, Any]], list[str]]
     return records, outside
 
 
-def _widget_panel_geometry(
-    panel: ChatPanel,
-    widget: QWidget | None,
-) -> dict[str, Any] | None:
-    """Record all four widget edges in ChatPanel-relative coordinates."""
-    if widget is None:
-        return None
-    origin = widget.mapTo(panel, QPoint(0, 0))
-    return widget_geometry(
-        [origin.x(), origin.y(), widget.width(), widget.height()],
-        [panel.width(), panel.height()],
-        visible=widget.isVisibleTo(panel),
-    )
-
-
 def _panel_relative_geometry(panel: ChatPanel) -> dict[str, Any]:
-    """Collect the hard geometry gate for persistent assistant controls."""
+    """Observe all four edges of the persistent assistant controls."""
+    controls = {
+        "runtime_surface": panel.runtime_state_widget,
+        "composer": panel.input_field,
+        "send": panel.send_btn,
+    }
     return {
-        "runtime_surface": _widget_panel_geometry(panel, panel.runtime_state_widget),
-        "composer": _widget_panel_geometry(panel, panel.input_field),
-        "send": _widget_panel_geometry(panel, panel.send_btn),
+        name: widget_geometry(
+            list(QRect(widget.mapTo(panel, QPoint()), widget.size()).getRect()),
+            [panel.width(), panel.height()],
+            visible=widget.isVisibleTo(panel),
+        )
+        if widget is not None
+        else None
+        for name, widget in controls.items()
     }
 
 
@@ -1004,9 +941,6 @@ def _screen_evidence(
         for button in (panel.retry_runtime_btn, panel.setup_btn)
         if button.isVisibleTo(panel.runtime_state_widget)
     ]
-    panel_geometry = _panel_relative_geometry(panel)
-    placeholder = human_evidence.assistant_composer_placeholder_evidence(panel)
-    text_overflow = human_evidence._assistant_text_overflow(panel)
     activity = {
         "visible": panel.turn_activity_widget.isVisibleTo(panel),
         "primary_status": panel.turn_activity_title.text(),
@@ -1051,7 +985,39 @@ def _screen_evidence(
         for code_block in bubble.code_blocks
         if (scrollbar := code_block.horizontalScrollBar()) is not None
     ]
-    checks = {
+    evidence: dict[str, Any] = {
+        "name": spec.name,
+        "file": spec.filename,
+        "logical_size": [panel.width(), panel.height()],
+        "native_display_scaling_observed": False,
+        "viewport_width": viewport.width(),
+        "horizontal_scroll_max": horizontal.maximum(),
+        "vertical_scroll_max": vertical.maximum(),
+        "message_kinds": message_kinds,
+        "state_labels": state_labels,
+        "visible_messages": [
+            {"sender": message.sender, "text": message.text}
+            for message in human_evidence.collect_visible_messages(panel)
+        ],
+        "bubble_bounds": bubble_bounds,
+        "message_horizontal_scroll_maxima": code_scroll_maxima,
+        "visible_buttons": buttons,
+        "visible_actions": visible_actions,
+        "send_text": panel.send_btn.text(),
+        "send_enabled": panel.send_btn.isEnabled(),
+        "input_enabled": panel.input_field.isEnabled(),
+        "composer_text": panel.input_field.toPlainText(),
+        "composer_height": panel.input_field.height(),
+        "activity": activity,
+        "confirmation": confirmation,
+        "composer_placeholder": human_evidence.assistant_composer_placeholder_evidence(
+            panel
+        ),
+        "text_overflow": human_evidence._assistant_text_overflow(panel),
+        "outside_buttons": outside_buttons,
+        "panel_relative_geometry": _panel_relative_geometry(panel),
+    }
+    evidence["checks"] = {
         "prose_has_no_horizontal_scroll": not any(prose_scroll_maxima),
         "code_block_scrolls_inside_message": (
             spec.review_state != "message_content_boundaries"
@@ -1060,7 +1026,7 @@ def _screen_evidence(
         "expected_message_kinds_present": message_kinds == list(spec.required_kinds),
         "expected_actions_present": visible_actions
         == list(spec.expected_action_labels),
-        "expected_send_state_present": panel.send_btn.text() == spec.expected_send_text,
+        "expected_send_state_present": evidence["send_text"] == spec.expected_send_text,
         "send_accessible_name_present": panel.send_btn.accessibleName()
         in {
             "Send request",
@@ -1075,18 +1041,18 @@ def _screen_evidence(
             or not panel.send_btn.icon().isNull()
         ),
         "expected_send_enabled_present": (
-            panel.send_btn.isEnabled() is spec.expected_send_enabled
+            evidence["send_enabled"] is spec.expected_send_enabled
         ),
         "expected_input_state_present": (
-            panel.input_field.isEnabled() is spec.expected_input_enabled
+            evidence["input_enabled"] is spec.expected_input_enabled
         ),
         "expected_composer_text_present": (
             not spec.expected_composer_text
-            or panel.input_field.toPlainText() == spec.expected_composer_text
+            or evidence["composer_text"] == spec.expected_composer_text
         ),
         "expected_composer_height_present": (
             not spec.minimum_composer_height
-            or panel.input_field.height() >= spec.minimum_composer_height
+            or evidence["composer_height"] >= spec.minimum_composer_height
         ),
         "expected_runtime_visibility_present": (
             panel.runtime_state_widget.isVisibleTo(panel) is spec.runtime_state_visible
@@ -1122,37 +1088,6 @@ def _screen_evidence(
         ),
         "legacy_muted_status_hidden": panel.workflow_run_status_label.isHidden(),
     }
-    evidence = {
-        "name": spec.name,
-        "file": spec.filename,
-        "logical_size": [panel.width(), panel.height()],
-        "native_display_scaling_observed": False,
-        "viewport_width": viewport.width(),
-        "horizontal_scroll_max": horizontal.maximum(),
-        "vertical_scroll_max": vertical.maximum(),
-        "message_kinds": message_kinds,
-        "state_labels": state_labels,
-        "visible_messages": [
-            {"sender": message.sender, "text": message.text}
-            for message in human_evidence.collect_visible_messages(panel)
-        ],
-        "bubble_bounds": bubble_bounds,
-        "message_horizontal_scroll_maxima": code_scroll_maxima,
-        "visible_buttons": buttons,
-        "visible_actions": visible_actions,
-        "send_text": panel.send_btn.text(),
-        "send_enabled": panel.send_btn.isEnabled(),
-        "input_enabled": panel.input_field.isEnabled(),
-        "composer_text": panel.input_field.toPlainText(),
-        "composer_height": panel.input_field.height(),
-        "activity": activity,
-        "confirmation": confirmation,
-        "composer_placeholder": placeholder,
-        "text_overflow": text_overflow,
-        "outside_buttons": outside_buttons,
-        "panel_relative_geometry": panel_geometry,
-        "checks": checks,
-    }
     return evidence
 
 
@@ -1174,32 +1109,60 @@ def _capture_widget(
     *,
     required_content_widgets: Mapping[str, QWidget] | None = None,
     text_content_regions: Collection[str] = (),
+    first_paint: bool = False,
 ) -> dict[str, Any]:
-    """Capture two content-ready frames while preserving Qt's observed DPR."""
+    """Grab immediately after first paint, otherwise require two ready frames."""
     app = QApplication.instance()
-    consecutive_ready = 0
-    content: dict[str, Any] = {}
+    previous_ready = False
     for attempt in range(1, 11):
-        widget.ensurePolished()
-        layout = widget.layout()
-        if layout is not None:
-            layout.activate()
-        widget.updateGeometry()
-        widget.repaint()
-        if isinstance(app, QApplication):
-            app.processEvents()
+        if not first_paint:
+            widget.ensurePolished()
+            if (layout := widget.layout()) is not None:
+                layout.activate()
+            widget.updateGeometry()
+            widget.repaint()
+            if isinstance(app, QApplication):
+                app.processEvents()
 
-        frame = _capture_immediate_widget_frame(
-            widget,
-            output_path,
-            required_content_widgets=required_content_widgets or {},
-            text_content_regions=text_content_regions,
-        )
-        content = frame["render_content"]
-        consecutive_ready = consecutive_ready + 1 if content["passed"] else 0
-        if consecutive_ready == 2:
-            frame["render_attempts"] = attempt
-            return frame
+        pixmap = widget.grab()
+        with qt_reference_image(pixmap) as image:
+            regions = _scaled_child_regions(
+                widget,
+                required_content_widgets or {},
+                pixel_width=image.width,
+                pixel_height=image.height,
+            )
+            # A provisional frame only establishes readiness. Keep the last
+            # attempt on failure so that the diagnostic still has an image.
+            if not (first_paint or previous_ready or attempt == 10):
+                previous_ready = image_content_evidence(
+                    image,
+                    required_regions=regions,
+                    text_region_names=text_content_regions,
+                )["passed"]
+                continue
+            image.save(output_path, format="PNG")
+            pixel_size = list(image.size)
+        png = output_path.read_bytes()
+        with Image.open(BytesIO(png)) as saved:
+            content = image_content_evidence(
+                saved, required_regions=regions, text_region_names=text_content_regions
+            )
+        if first_paint or (previous_ready and content["passed"]):
+            dpr = float(pixmap.devicePixelRatio())
+            return {
+                "pixel_size": pixel_size,
+                "image_sha256": hashlib.sha256(png).hexdigest(),
+                "capture_method": "widget_grab",
+                "widget_device_pixel_ratio": float(widget.devicePixelRatioF()),
+                "capture_device_pixel_ratio": dpr,
+                "render_pixel_ratio": dpr,
+                "render_scale_evidence": "observed_widget_device_pixel_ratio",
+                "png_color_mode": "RGB",
+                "render_attempts": attempt,
+                "render_content": content,
+            }
+        previous_ready = content["passed"]
 
     failed_regions = [
         name for name, region in content["regions"].items() if not region["passed"]
@@ -1250,14 +1213,12 @@ def _region_content_evidence(
 
 
 def image_content_evidence(
-    path: Path | BytesIO,
+    image: Image.Image,
     *,
     required_regions: Mapping[str, tuple[int, int, int, int]] | None = None,
     text_region_names: Collection[str] = (),
 ) -> dict[str, Any]:
     """Reject blank frames and blank required shell/transcript/action regions."""
-    with Image.open(path) as source:
-        image = source.convert("RGB")
     full_frame = _region_content_evidence(
         image,
         (0, 0, image.width, image.height),
@@ -1278,43 +1239,6 @@ def image_content_evidence(
         ),
         "full_frame": full_frame,
         "regions": regions,
-    }
-
-
-def _capture_immediate_widget_frame(
-    widget: QWidget,
-    output_path: Path,
-    *,
-    required_content_widgets: Mapping[str, QWidget],
-    text_content_regions: Collection[str] = (),
-) -> dict[str, Any]:
-    """Save a widget-grab frame without a settle/retry loop."""
-    pixmap = widget.grab()
-    with qt_reference_image(pixmap) as normalized:
-        normalized.save(output_path, format="PNG")
-        pixel_size = list(normalized.size)
-    required_regions = _scaled_child_regions(
-        widget,
-        required_content_widgets,
-        pixel_width=pixel_size[0],
-        pixel_height=pixel_size[1],
-    )
-    png = output_path.read_bytes()
-    return {
-        "pixel_size": pixel_size,
-        "image_sha256": hashlib.sha256(png).hexdigest(),
-        "capture_method": "widget_grab",
-        "widget_device_pixel_ratio": float(widget.devicePixelRatioF()),
-        "capture_device_pixel_ratio": float(pixmap.devicePixelRatio()),
-        "render_pixel_ratio": float(pixmap.devicePixelRatio()),
-        "render_scale_evidence": "observed_widget_device_pixel_ratio",
-        "png_color_mode": "RGB",
-        "render_attempts": 1,
-        "render_content": image_content_evidence(
-            BytesIO(png),
-            required_regions=required_regions,
-            text_region_names=text_content_regions,
-        ),
     }
 
 
@@ -1394,9 +1318,10 @@ def _observe_first_paint(
     evidence = dict(probe.evidence)
     evidence["process_event_turns_before_observation"] = process_event_turns
     evidence["paint_events_observed_before_capture"] = probe.paint_event_count
-    capture = _capture_immediate_widget_frame(
+    capture = _capture_widget(
         capture_widget,
         output_path,
+        first_paint=True,
         required_content_widgets=required_content_widgets,
     )
     captured_frame_geometry = _panel_relative_geometry(panel)
@@ -1548,16 +1473,13 @@ def _main_window_screen_record(
     dock: QDockWidget,
     panel: ChatPanel,
     *,
-    name: str,
-    filename: str,
+    state: str,
 ) -> dict[str, Any]:
+    name = f"main_window_dock_420_{state}"
+    filename = name.replace("_", "-") + ".png"
     _settle_layout(app, window)
     bubbles = _layout_bubbles(panel)
-    dock_evidence = human_evidence.assistant_dock_evidence(dock, panel)
-    placeholder = human_evidence.assistant_composer_placeholder_evidence(panel)
-    panel_geometry = _panel_relative_geometry(panel)
     summary_label = window.findChild(QLabel, "DataSummaryEmpty")
-    summary_text_fit = _wrapped_label_text_fit(summary_label)
     checks = {
         "real_main_window_visible": window.isVisible(),
         "real_qdockwidget_visible": dock.isVisible(),
@@ -1574,12 +1496,18 @@ def _main_window_screen_record(
         "message_kinds": [bubble.presentation_kind.value for bubble in bubbles],
         "state_labels": {},
         "checks": checks,
-        "dock": dock_evidence,
-        "composer_placeholder": placeholder,
-        "panel_relative_geometry": panel_geometry,
-        "data_summary_empty_copy": summary_text_fit,
+        "dock": human_evidence.assistant_dock_evidence(dock, panel),
+        "composer_placeholder": human_evidence.assistant_composer_placeholder_evidence(
+            panel
+        ),
+        "panel_relative_geometry": _panel_relative_geometry(panel),
+        "data_summary_empty_copy": _wrapped_label_text_fit(summary_label),
     }
     if not bubbles:
+        if filename == RESPONSE_SCREEN:
+            raise RuntimeError(
+                "Plain assistant response did not render in the real dock."
+            )
         raise RuntimeError(f"{name}: assistant transcript has no rendered message.")
     required_content_widgets: dict[str, QWidget] = {
         # The stacked page may intentionally be a quiet loading/placeholder surface.
@@ -1641,20 +1569,15 @@ def _capture_manager_teardown(manager: Any) -> dict[str, Any]:
     if not isinstance(command_thread, QThread):
         raise RuntimeError("Assistant teardown probe did not create a QThread.")
 
-    runtime_results: list[dict[str, Any]] = []
-    dispatcher_results: list[dict[str, Any]] = []
-    thread_finished_events: list[bool] = []
-    runtime.cleanup_finished.connect(
-        lambda ok, message: runtime_results.append(
-            {"ok": bool(ok), "message": str(message or "")}
-        )
-    )
-    dispatcher.cleanup_finished.connect(
-        lambda ok, message: dispatcher_results.append(
-            {"ok": bool(ok), "message": str(message or "")}
-        )
-    )
-    command_thread.finished.connect(lambda: thread_finished_events.append(True))
+    runtime_results = QSignalSpy(runtime.cleanup_finished)
+    dispatcher_results = QSignalSpy(dispatcher.cleanup_finished)
+    thread_finished = QSignalSpy(command_thread.finished)
+
+    def cleanup_result(events: QSignalSpy) -> dict[str, Any]:
+        if not events:
+            return {"observed": False}
+        ok, message = events[-1]
+        return {"observed": True, "ok": bool(ok), "message": str(message or "")}
 
     running_before_close = command_thread.isRunning()
     heartbeat_times: list[float] = []
@@ -1670,15 +1593,13 @@ def _capture_manager_teardown(manager: Any) -> dict[str, Any]:
         return bool(
             runtime_results
             and dispatcher_results
-            and thread_finished_events
+            and thread_finished
             and not command_thread.isRunning()
         )
 
     timed_out = False
     if not terminal_observed():
         loop = QEventLoop()
-        poll = QTimer()
-        poll.setInterval(5)
         timeout = QTimer()
         timeout.setSingleShot(True)
 
@@ -1686,13 +1607,11 @@ def _capture_manager_teardown(manager: Any) -> dict[str, Any]:
             if terminal_observed():
                 loop.quit()
 
-        poll.timeout.connect(poll_terminal)
+        heartbeat.timeout.connect(poll_terminal)
         timeout.timeout.connect(loop.quit)
-        poll.start()
         timeout.start(5000)
         loop.exec()
         timed_out = not terminal_observed()
-        poll.stop()
         timeout.stop()
 
     heartbeat.stop()
@@ -1706,8 +1625,6 @@ def _capture_manager_teardown(manager: Any) -> dict[str, Any]:
         and len(heartbeat_times) >= 2
         and max_heartbeat_gap_ms < 100.0
     )
-    runtime_result = runtime_results[-1] if runtime_results else {}
-    dispatcher_result = dispatcher_results[-1] if dispatcher_results else {}
     runtime_state = str(getattr(runtime.state, "value", runtime.state))
     dispatcher_state = str(getattr(dispatcher.state, "value", dispatcher.state))
     observation: dict[str, Any] = {
@@ -1715,19 +1632,13 @@ def _capture_manager_teardown(manager: Any) -> dict[str, Any]:
         "manager_close_initial_result": initial_close_result,
         "manager_close_final_result": final_close_result,
         "manager_close_finished": final_close_result,
-        "runtime_cleanup_finished": {
-            "observed": bool(runtime_results),
-            **runtime_result,
-        },
-        "dispatcher_cleanup_finished": {
-            "observed": bool(dispatcher_results),
-            **dispatcher_result,
-        },
+        "runtime_cleanup_finished": cleanup_result(runtime_results),
+        "dispatcher_cleanup_finished": cleanup_result(dispatcher_results),
         "dedicated_qthread": {
             "created": command_thread.objectName() == "AssistantCommandThread",
             "object_name": command_thread.objectName(),
             "running_before_close": running_before_close,
-            "finished_signal_observed": bool(thread_finished_events),
+            "finished_signal_observed": bool(thread_finished),
             "running_after_cleanup": command_thread.isRunning(),
         },
         "runtime_state_after_cleanup": runtime_state,
@@ -1934,15 +1845,8 @@ def _capture_main_window_dock_walkthrough(
     )
 
     def record(state: str) -> dict[str, Any]:
-        name = f"main_window_dock_420_{state}"
         return _main_window_screen_record(
-            app,
-            output_dir,
-            window,
-            dock,
-            panel,
-            name=name,
-            filename=name.replace("_", "-") + ".png",
+            app, output_dir, window, dock, panel, state=state
         )
 
     def button_state() -> dict[str, Any]:
@@ -1963,23 +1867,23 @@ def _capture_main_window_dock_walkthrough(
             kind=AssistantResponseKind.CLARIFICATION,
         )
     )
-    _settle_layout(app, window)
-    bubbles = _layout_bubbles(panel)
-    if not bubbles:
-        raise RuntimeError("Plain assistant response did not render in the real dock.")
     response_screen = record("response_visible")
-    before_index = window.stack.currentIndex()
-    before_widget = window.stack.currentWidget()
-    before_widget_type = (
-        type(before_widget).__name__ if before_widget is not None else ""
-    )
+
+    def panel_state() -> tuple[int, str, bool]:
+        widget = window.stack.currentWidget()
+        name = type(widget).__name__ if widget is not None else ""
+        return (
+            window.stack.currentIndex(),
+            name,
+            bool(name and name != "_LazyPanelPlaceholder"),
+        )
+
+    before_index, before_widget_type, before_loaded = panel_state()
     manager.handle_panel_navigation(
         AssistantPanelNavigationRequest(target=AssistantPanelTarget.DATASET)
     )
     _settle_layout(app, window)
-    after_index = window.stack.currentIndex()
-    after_widget = window.stack.currentWidget()
-    after_widget_type = type(after_widget).__name__ if after_widget is not None else ""
+    after_index, after_widget_type, after_loaded = panel_state()
     navigation_opened = before_index != after_index and after_index == 0
     manager._on_assistant_turn_finished(
         AssistantTurnTerminal(correlation=live_correlation, outcome="completed")
@@ -1988,24 +1892,22 @@ def _capture_main_window_dock_walkthrough(
     stopping = _admit_turn(manager, 701, "stopping")
     _publish_activity(manager, stopping, AssistantTurnActivityPhase.THINKING)
     cancellable_state = button_state()
-    stop_clicks: list[bool] = []
-    panel.stop_generation.connect(lambda: stop_clicks.append(True))
+    stop_clicks = QSignalSpy(panel.stop_generation)
     cast(Any, QTest.mouseClick)(panel.send_btn, Qt.MouseButton.LeftButton)
     _publish_activity(manager, stopping, AssistantTurnActivityPhase.STOPPING)
     stopping_state = button_state()
-    stopping_state["real_stop_click_emitted"] = stop_clicks == [True]
+    stopping_state["real_stop_click_emitted"] = len(stop_clicks) == 1
     screens.append(record("stopping"))
 
-    late_event_states: list[tuple[str, bool]] = []
+    late_activity_latched = True
     for phase in (
         AssistantTurnActivityPhase.THINKING,
         AssistantTurnActivityPhase.RUNNING_COMMAND,
     ):
         _publish_activity(manager, stopping, phase)
-        late_event_states.append((panel.send_btn.text(), panel.send_btn.isEnabled()))
-    stopping_state["late_activity_latched"] = all(
-        text == "Stopping" and not enabled for text, enabled in late_event_states
-    )
+        if panel.send_btn.text() != "Stopping" or panel.send_btn.isEnabled():
+            late_activity_latched = False
+    stopping_state["late_activity_latched"] = late_activity_latched
     manager._on_assistant_turn_finished(
         AssistantTurnTerminal(
             correlation=stopping,
@@ -2045,14 +1947,8 @@ def _capture_main_window_dock_walkthrough(
             "after_panel_index": after_index,
             "before_panel_widget_type": before_widget_type,
             "after_panel_widget_type": after_widget_type,
-            "before_panel_materialized": bool(
-                before_widget is not None
-                and before_widget_type != "_LazyPanelPlaceholder"
-            ),
-            "after_panel_materialized": bool(
-                after_widget is not None
-                and after_widget_type != "_LazyPanelPlaceholder"
-            ),
+            "before_panel_materialized": before_loaded,
+            "after_panel_materialized": after_loaded,
         },
         "states": {
             "cancellable": cancellable_state,
@@ -2102,10 +1998,9 @@ def _capture_assistant_settings(
     config.local_model_enabled = True
     lifecycle = _AssistantSettingsCaptureLifecycle()
     runtime = _AssistantSettingsCaptureRuntime()
-    agent_manager = _AssistantSettingsCaptureAgentManager(runtime)
     dialog = ModelSettingsDialog(
         config=config,
-        agent_manager=agent_manager,
+        agent_manager=SimpleNamespace(assistant_runtime=runtime),
         download_lifecycle=lifecycle,
     )
     dialog.show()
@@ -2118,7 +2013,7 @@ def _capture_assistant_settings(
     )
     dialog.resize(expected_width, dialog.height())
     _settle_layout(app, dialog)
-    if not lifecycle.inspection_requests:
+    if lifecycle.inspection is None:
         dialog.check_local_model_status()
         _settle_layout(app, dialog)
     lifecycle.publish_inspection(installed=False)
@@ -2320,10 +2215,7 @@ def _capture_assistant_settings(
     )
     result = {
         "screens": screens,
-        "passed": all(
-            all(record["checks"].values()) and not record["failures"]
-            for record in screens
-        ),
+        "passed": all(not screen["failures"] for screen in screens),
     }
     dialog.close()
     dialog.deleteLater()
@@ -2416,6 +2308,33 @@ def _display_scale_failures(
     return failures
 
 
+def _dock_button_failures(states: Any) -> list[str]:
+    failures: list[str] = []
+    if not isinstance(states, dict):
+        states = {}
+    expected_buttons = {
+        "cancellable": ("Stop", True),
+        "stopping": ("Stopping", False),
+        "application_command": ("Working", False),
+    }
+    for state_name, (text, enabled) in expected_buttons.items():
+        state = states.get(state_name)
+        if (
+            not isinstance(state, dict)
+            or state.get("button_text") != text
+            or state.get("button_enabled") is not enabled
+        ):
+            failures.append(f"real dock {state_name} button state is incorrect")
+    stopping = states.get("stopping")
+    if not isinstance(stopping, dict):
+        stopping = {}
+    if not stopping.get("real_stop_click_emitted"):
+        failures.append("real Stop click did not emit the cancellation request")
+    if not stopping.get("late_activity_latched"):
+        failures.append("late stopped-turn activity escaped the Stopping latch")
+    return failures
+
+
 def _dock_failures(payload: dict[str, Any], screens: list[dict[str, Any]]) -> list[str]:
     failures: list[str] = []
     dock = payload.get("main_window_dock_walkthrough")
@@ -2424,60 +2343,41 @@ def _dock_failures(payload: dict[str, Any], screens: list[dict[str, Any]]) -> li
         or dock.get("real_main_window") is not True
         or dock.get("real_qdockwidget") is not True
     ):
-        failures.append("real MainWindow/QDockWidget walkthrough is missing")
-    else:
-        if dock.get("assistant_usable_width") != (
-            MainWindow.ASSISTANT_DOCK_STANDARD_WIDTH
-        ):
-            failures.append("real assistant dock does not use the standard width")
-        response_navigation = dock.get("response_and_navigation")
-        if not isinstance(response_navigation, dict):
-            response_navigation = {}
-        if (
-            response_navigation.get("navigation_opened") is not True
-            or response_navigation.get("before_panel_materialized") is not True
-            or response_navigation.get("after_panel_materialized") is not True
-        ):
-            failures.append("real panel navigation was not observed")
-        states = dock.get("states", {})
-        expected_buttons = {
-            "cancellable": ("Stop", True),
-            "stopping": ("Stopping", False),
-            "application_command": ("Working", False),
-        }
-        for state_name, (text, enabled) in expected_buttons.items():
-            state = states.get(state_name, {})
-            if (
-                state.get("button_text") != text
-                or state.get("button_enabled") is not enabled
-            ):
-                failures.append(f"real dock {state_name} button state is incorrect")
-        if not states.get("stopping", {}).get("real_stop_click_emitted"):
-            failures.append("real Stop click did not emit the cancellation request")
-        if not states.get("stopping", {}).get("late_activity_latched"):
-            failures.append("late stopped-turn activity escaped the Stopping latch")
-        if response_navigation.get("history_source") != "live_correlated_response":
-            failures.append("real response did not originate from a live turn")
-        if response_navigation.get("restored_copy_only") is not True:
-            failures.append("restored transcript retained response-action payload")
-        response = next(
-            (
-                screen.get("render_content")
-                for screen in screens
-                if screen.get("file") == RESPONSE_SCREEN
-            ),
-            None,
-        )
-        if (
-            not isinstance(response, dict)
-            or response.get("passed") is not True
-            or response_navigation.get("response_render_content") != response
-        ):
-            failures.append("live response was not visibly painted")
-        if response_navigation.get("before_panel_index") != 1:
-            failures.append("navigation did not start from Preprocess")
-        if response_navigation.get("after_panel_index") != 0:
-            failures.append("navigation did not finish on Dataset")
+        return ["real MainWindow/QDockWidget walkthrough is missing"]
+    if dock.get("assistant_usable_width") != (MainWindow.ASSISTANT_DOCK_STANDARD_WIDTH):
+        failures.append("real assistant dock does not use the standard width")
+    response_navigation = dock.get("response_and_navigation")
+    if not isinstance(response_navigation, dict):
+        response_navigation = {}
+    if (
+        response_navigation.get("navigation_opened") is not True
+        or response_navigation.get("before_panel_materialized") is not True
+        or response_navigation.get("after_panel_materialized") is not True
+    ):
+        failures.append("real panel navigation was not observed")
+    failures.extend(_dock_button_failures(dock.get("states")))
+    if response_navigation.get("history_source") != "live_correlated_response":
+        failures.append("real response did not originate from a live turn")
+    if response_navigation.get("restored_copy_only") is not True:
+        failures.append("restored transcript retained response-action payload")
+    response = next(
+        (
+            screen.get("render_content")
+            for screen in screens
+            if screen.get("file") == RESPONSE_SCREEN
+        ),
+        None,
+    )
+    if (
+        not isinstance(response, dict)
+        or response.get("passed") is not True
+        or response_navigation.get("response_render_content") != response
+    ):
+        failures.append("live response was not visibly painted")
+    if response_navigation.get("before_panel_index") != 1:
+        failures.append("navigation did not start from Preprocess")
+    if response_navigation.get("after_panel_index") != 0:
+        failures.append("navigation did not finish on Dataset")
     return failures
 
 
@@ -2603,8 +2503,6 @@ def _validate_observations(
 def capture_walkthrough(
     app: QApplication,
     output_dir: Path,
-    *,
-    scenarios: Iterable[ScenarioSpec] = SCENARIOS,
 ) -> dict[str, Any]:
     """Capture all focused and composed scenarios, then write validated evidence."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -2614,7 +2512,7 @@ def capture_walkthrough(
     standalone_first_paint = _capture_standalone_first_paint(app, output_dir)
     metric_tab_transition = _capture_metric_tab_transition(app, output_dir)
     screens: list[dict[str, Any]] = []
-    for spec in scenarios:
+    for spec in SCENARIOS:
         panel = ChatPanel()
         panel.resize(spec.logical_width, spec.logical_height)
         spec.prepare(panel)

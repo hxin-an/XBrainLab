@@ -11,6 +11,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QLabel, QPushButton, QToolButton
 
 from scripts.validation import capture_chatpanel_ui_ux_walkthrough as walkthrough_module
+from scripts.validation import run_chatpanel_ui_dpi_gate as dpi_gate
 from scripts.validation.capture_chatpanel_ui_ux_walkthrough import (
     ASSISTANT_SETTINGS_SCREEN_FILES,
     DEFAULT_OUTPUT_DIR,
@@ -193,13 +194,14 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
             assert screen["confirmation"]["visible"] is True
             assert screen["confirmation"]["title"] == title
             assert screen["confirmation"]["actions"] == ("Cancel", primary)
-    for screen in payload["screens"]:
+    for screen in [*payload["screens"], *payload["assistant_settings"]["screens"]]:
         assert all(screen["checks"].values()), screen
         path = tmp_path / screen["file"]
         assert path.is_file()
         with Image.open(path) as captured:
             assert list(captured.size) == screen["pixel_size"]
             assert captured.mode == screen["png_color_mode"] == "RGB"
+    for screen in payload["screens"]:
         geometry = screen["panel_relative_geometry"]
         for required_control in ("composer", "send"):
             assert geometry[required_control]["inside_panel_on_all_sides"] is True
@@ -213,15 +215,6 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
     response_navigation = dock["response_and_navigation"]
     assert response_navigation["before_panel_materialized"] is True
     assert response_navigation["after_panel_materialized"] is True
-
-    assistant_settings = payload["assistant_settings"]
-    for screen in assistant_settings["screens"]:
-        assert all(screen["checks"].values()), screen
-        settings_path = tmp_path / screen["file"]
-        assert settings_path.is_file()
-        with Image.open(settings_path) as captured:
-            assert list(captured.size) == screen["pixel_size"]
-            assert captured.mode == screen["png_color_mode"] == "RGB"
 
     first_paint = payload["first_paint_320_contract"]
     for surface in ("standalone", "real_dock"):
@@ -239,6 +232,13 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
         == []
     )
     assert capture_passed(stored)
+    scale = float(stored["observed_screen_device_pixel_ratio"])
+    record = dpi_gate._scale_record(stored, scale, 0)
+    assert not record["failures"]
+    for content in record["dpi_content"]:
+        assert (
+            content["image_sha256"] == screens[content["source_file"]]["image_sha256"]
+        )
     for key, value in (
         ("status", "failed"),
         ("status", "pending"),
@@ -445,24 +445,20 @@ def _assert_mutations_fail(report, tmp_path, source_identity):
     rejected("screenshot hash does not match")
 
 
-def test_painted_content_survives_replay_just_below_dominant_color_limit(tmp_path):
+def test_painted_content_survives_replay_just_below_dominant_color_limit():
     image = Image.new("RGB", (321, 547), "white")
     for i in range(878):
         image.putpixel((i % image.width, i // image.width), (i % 128, 0, 0))
-    image.save(tmp_path / "boundary.png")
-    content = image_content_evidence(tmp_path / "boundary.png")
+    content = image_content_evidence(image)
     assert content["passed"] is True
     assert render_content_passed(
         {"file": "desktop-conversation-states.png", "render_content": content}
     )
 
 
-def test_image_content_gate_rejects_blank_canvas_and_required_regions(tmp_path) -> None:
-    path = tmp_path / "blank-shell.png"
-    Image.new("RGB", (240, 180), "#202020").save(path)
-
+def test_image_content_gate_rejects_blank_canvas_and_required_regions() -> None:
     evidence = image_content_evidence(
-        path,
+        Image.new("RGB", (240, 180), "#202020"),
         required_regions={
             "shell": (0, 0, 240, 180),
             "transcript": (120, 0, 120, 130),
@@ -475,10 +471,7 @@ def test_image_content_gate_rejects_blank_canvas_and_required_regions(tmp_path) 
     assert all(region["passed"] is False for region in evidence["regions"].values())
 
 
-def test_image_content_gate_uses_font_tolerant_profile_only_for_text_regions(
-    tmp_path,
-) -> None:
-    path = tmp_path / "painted-text-region.png"
+def test_image_content_gate_uses_font_tolerant_profile_only_for_text_regions() -> None:
     image = Image.new("RGB", (240, 180), "#202020")
     draw = ImageDraw.Draw(image)
     for index, color in enumerate(
@@ -489,14 +482,13 @@ def test_image_content_gate_uses_font_tolerant_profile_only_for_text_regions(
     draw.rectangle((20, 20, 199, 59), fill="#202020")
     for left in range(28, 192, 24):
         draw.rectangle((left, 30, left + 11, 45), fill="#eeeeee")
-    image.save(path)
 
     generic = image_content_evidence(
-        path,
+        image,
         required_regions={"empty_state": text_bounds},
     )
     text_profile = image_content_evidence(
-        path,
+        image,
         required_regions={"empty_state": text_bounds},
         text_region_names=("empty_state",),
     )
@@ -510,14 +502,12 @@ def test_image_content_gate_uses_font_tolerant_profile_only_for_text_regions(
     }
 
 
-def test_image_content_gate_accepts_semantic_text_only_empty_state(tmp_path) -> None:
-    path = tmp_path / "text-only-empty-state.png"
+def test_image_content_gate_accepts_semantic_text_only_empty_state() -> None:
     image = Image.new("RGB", (240, 180), "#202020")
     ImageDraw.Draw(image).rectangle((40, 82, 199, 97), fill="#eeeeee")
-    image.save(path)
 
     evidence = image_content_evidence(
-        path,
+        image,
         required_regions={"empty_state": (0, 0, 240, 180)},
         text_region_names=("empty_state",),
     )
@@ -631,17 +621,13 @@ def test_first_paint_contract_requires_runtime_surface_containment(qapp, panel) 
 def test_first_paint_capture_records_its_own_geometry_boundary(
     qapp, panel, tmp_path, monkeypatch
 ) -> None:
-    capture_frame = walkthrough_module._capture_immediate_widget_frame
+    grab = panel.grab
 
-    def capture_after_geometry_change(*args, **kwargs):
+    def capture_after_geometry_change():
         panel.runtime_state_widget.move(panel.width() + 1, 12)
-        return capture_frame(*args, **kwargs)
+        return grab()
 
-    monkeypatch.setattr(
-        walkthrough_module,
-        "_capture_immediate_widget_frame",
-        capture_after_geometry_change,
-    )
+    monkeypatch.setattr(panel, "grab", capture_after_geometry_change)
 
     evidence = walkthrough_module._observe_first_paint(
         qapp,
