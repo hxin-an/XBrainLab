@@ -3,47 +3,23 @@
 from PyQt6.QtWidgets import QComboBox, QFrame, QLabel
 
 from .controls import (
-    _gdf_scan,
+    _external_labels_dialog,
     _make_dialog,
+    _mat_trials,
     _show_step,
+    _source_scan,
+    _three_selected_recordings,
     _visible_step_text,
     _widget_left,
 )
 
 
 def test_match_labels_uses_selected_scope_not_scanned_folder(qtbot):
-    scanned_files = [f"/tmp/source/A{index:02d}T.gdf" for index in range(1, 17)]
-    selected_files = scanned_files[:3]
     labels = [f"/tmp/source/labels/A{index:02d}T.mat" for index in range(1, 4)]
-    dialog = _make_dialog(
+    dialog = _three_selected_recordings(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "source_kind": "folder",
-            "eeg_files": scanned_files,
-            "label_carriers": labels,
-        },
-        preview={
-            "summary": "Found 3 EEG file(s) and 3 label/event carrier(s).",
-            "source_selection": "3 selected file(s)",
-            "selected_eeg_files": selected_files,
-            "file_count": 3,
-            "label_carrier_count": 3,
-            "label_carrier_preview": [
-                {
-                    "path": labels[index],
-                    "name": f"A{index + 1:02d}T.mat",
-                    "format": "MAT",
-                    "selected_label_field": "classlabel",
-                    "selected_anchor": "trial order",
-                    "time_model": "trial_order",
-                    "granularity": "trial",
-                    "role": "class cue labels",
-                }
-                for index in range(3)
-            ],
-        },
-        validation_decision={"decision": "needs_confirmation"},
+        labels,
+        carriers=[_mat_trials(path, role="class cue labels") for path in labels],
     )
     _show_step(dialog, "Match Labels")
 
@@ -133,30 +109,24 @@ def test_match_labels_pairing_board_applies_dataset_level_choices(qtbot):
     labels = ["/tmp/source/A01T.mat", "/tmp/source/A02T.mat"]
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf"],
-            "label_carriers": labels,
-        },
+        scan_result=_source_scan(
+            ["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf"], labels
+        ),
         preview={
             "summary": "Found 2 EEG file(s) and 2 label/event carrier(s).",
             "label_carrier_preview": [
-                {
-                    "path": labels[index],
-                    "name": f"A0{index + 1}T.mat",
-                    "format": "MAT",
-                    "label_candidates": ["classlabel", "target"],
-                    "anchor_candidates": ["trial order", "cue_onset"],
-                    "selected_label_field": "",
-                    "selected_anchor": "cue_onset",
-                    "time_model": "trial_order",
-                    "granularity": "trial",
-                    "role": "external labels",
-                }
-                for index in range(2)
+                _mat_trials(
+                    path,
+                    label_candidates=["classlabel", "target"],
+                    anchor_candidates=["trial order", "cue_onset"],
+                    selected_label_field="",
+                    selected_anchor="cue_onset",
+                    role="external labels",
+                )
+                for path in labels
             ],
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     dialog.show()
     _show_step(dialog, "Match Labels")
@@ -216,27 +186,10 @@ def test_match_labels_pairing_board_applies_dataset_level_choices(qtbot):
 
 
 def test_match_labels_pairing_header_has_vertical_text_breathing_room(qtbot):
-    label_path = "/tmp/source/A01T.mat"
-    dialog = _make_dialog(
+    dialog = _external_labels_dialog(
         qtbot,
-        scan_result=_gdf_scan(label_path),
-        preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
-            "selected_eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carrier_preview": [
-                {
-                    "path": label_path,
-                    "name": "A01T.mat",
-                    "format": "MAT",
-                    "selected_label_field": "classlabel",
-                    "selected_anchor": "trial order",
-                    "time_model": "trial_order",
-                    "granularity": "trial",
-                    "role": "external labels",
-                }
-            ],
-        },
-        validation_decision={"decision": "needs_confirmation"},
+        _mat_trials("/tmp/source/A01T.mat", role="external labels"),
+        selected_eeg_files=["/tmp/source/A01T.gdf"],
     )
     dialog.resize(1040, 860)
     dialog.show()

@@ -15,12 +15,15 @@ from PyQt6.QtWidgets import (
 )
 
 from .controls import (
+    _bids_scan,
     _click_button,
     _event,
     _gdf_scan,
+    _label_text,
     _make_dialog,
     _mat_trials,
     _metadata,
+    _mi_metadata,
     _review_action,
     _show_step,
     _show_wizard,
@@ -277,21 +280,28 @@ def test_review_and_import_describes_a_load_only_recipe(qtbot):
     assert "Epoch setup will use" not in review_text
 
 
+def _pending_subject_and_session():
+    pending = ("", "needs_confirmation")
+    return _metadata("A01T.gdf", subject=pending, session=pending, task="mi", run="01")
+
+
+def _left_hand_preview(*, subject="A01", **details):
+    return {
+        "summary": "Found 1 EEG file(s).",
+        "metadata_preview": [_unconfirmed_metadata("A01T.gdf", subject=subject)],
+        "class_map": {"769": "left hand"},
+        "event_roles": {"internal_events": "event role candidates"},
+        **details,
+    }
+
+
 def test_review_and_import_metadata_summary_uses_manual_edits(qtbot):
     dialog = _make_dialog(
         qtbot,
         scan_result=_gdf_scan(),
         preview={
             "summary": "Found 1 EEG file(s).",
-            "metadata_preview": [
-                _metadata(
-                    "A01T.gdf",
-                    subject=("", "needs_confirmation"),
-                    session=("", "needs_confirmation"),
-                    task="mi",
-                    run="01",
-                ),
-            ],
+            "metadata_preview": [_pending_subject_and_session()],
         },
         validation_decision=_validation_decision("safe"),
     )
@@ -317,19 +327,14 @@ def test_save_recipe_and_import_do_not_require_optional_task_or_epoch_setup(qtbo
     dialog = _make_dialog(
         qtbot,
         scan_result=_gdf_scan(),
-        preview={
-            "summary": "Found 1 EEG file(s).",
-            "metadata_preview": [
-                _unconfirmed_metadata("A01T.gdf", subject=("", "needs_confirmation")),
-            ],
-            "class_map": {"769": "left hand"},
-            "event_roles": {"internal_events": "event role candidates"},
-            "epoch_handoff": {
+        preview=_left_hand_preview(
+            subject=("", "needs_confirmation"),
+            epoch_handoff={
                 "ready": False,
                 "supervised_ready": False,
                 "supervised_blockers": ["Epoch setup is incomplete."],
             },
-        },
+        ),
         validation_decision=_validation_decision("safe"),
     )
 
@@ -396,6 +401,17 @@ def test_bids_optional_task_and_run_do_not_block_import_or_recipe(qtbot):
     assert "Epoch" not in rows["Recipe"]["summary"]
 
 
+def _remap_options(saved, candidates):
+    return [
+        {
+            "saved": path,
+            "saved_name": Path(path).name,
+            "candidates": [{"path": new, "name": Path(new).name} for new in candidates],
+        }
+        for path in saved
+    ]
+
+
 @pytest.mark.parametrize("width", [752, 1040])
 def test_review_recipe_action_is_optional_and_reports_pending_selection(
     qtbot, monkeypatch, width
@@ -407,13 +423,7 @@ def test_review_recipe_action_is_optional_and_reports_pending_selection(
     dialog = _make_dialog(
         qtbot,
         scan_result=_gdf_scan(),
-        preview={
-            "summary": "Found 1 EEG file(s).",
-            "selected_eeg_files": ["/tmp/source/A01T.gdf"],
-            "metadata_preview": [_unconfirmed_metadata("A01T.gdf", subject="A01")],
-            "class_map": {"769": "left hand"},
-            "event_roles": {"internal_events": "event role candidates"},
-        },
+        preview=_left_hand_preview(selected_eeg_files=["/tmp/source/A01T.gdf"]),
         validation_decision=_single_issue(
             "safe",
             "Review Metadata",
@@ -469,13 +479,7 @@ def test_skipped_labels_review_keeps_metadata_notes_and_resource_estimate(qtbot)
     events = "/tmp/source/A01T_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "source_kind": "bids",
-            "bids": {"is_bids": True, "events_files": [events]},
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [events],
-        },
+        scan_result=_bids_scan(["/tmp/source/A01T.gdf"], [events]),
         preview={
             "selected_eeg_files": ["/tmp/source/A01T.gdf"],
             "label_carrier_preview": [
@@ -552,11 +556,7 @@ def test_review_and_import_optional_task_uses_compact_note_row(qtbot):
     _show_step(dialog, "Review and Import", qtbot)
 
     review_text = _visible_step_text(dialog, "Review and Import")
-    action_text = "\n".join(
-        label.text()
-        for label in dialog.review_actions_panel.findChildren(QLabel)
-        if label.text().strip()
-    )
+    action_text = _label_text(dialog.review_actions_panel)
 
     assert "Import review" in review_text
     assert "Metadata" in review_text
@@ -584,12 +584,7 @@ def test_review_and_import_status_badges_share_geometry(qtbot):
     dialog = _make_dialog(
         qtbot,
         scan_result=_gdf_scan(),
-        preview={
-            "summary": "Found 1 EEG file(s).",
-            "metadata_preview": [_unconfirmed_metadata("A01T.gdf", subject="A01")],
-            "class_map": {"769": "left hand"},
-            "event_roles": {"internal_events": "event role candidates"},
-        },
+        preview=_left_hand_preview(),
         decision="needs_confirmation",
     )
     dialog.resize(1040, 760)
@@ -620,15 +615,7 @@ def test_review_and_import_drops_stale_metadata_action_after_manual_edits(qtbot)
         scan_result=_gdf_scan(),
         preview={
             "summary": "Found 1 EEG file(s).",
-            "metadata_preview": [
-                _metadata(
-                    "A01T.gdf",
-                    subject=("", "needs_confirmation"),
-                    session=("", "needs_confirmation"),
-                    task="mi",
-                    run="01",
-                ),
-            ],
+            "metadata_preview": [_pending_subject_and_session()],
             "action_items": [
                 {
                     "target_step": "Review Metadata",
@@ -775,21 +762,24 @@ def test_source_and_metadata_fit_content_and_keep_footer_reachable(qtbot, count)
     assert dialog.height() == working_height
 
 
-def test_review_step_compacts_and_restores_the_wizard_height(qtbot):
-    dialog = _make_dialog(
+def _single_gdf_review(qtbot, *, task):
+    path = "/tmp/source/A01T.gdf"
+    return _make_dialog(
         qtbot,
-        scan_result=_source_scan(
-            ["/tmp/source/A01T.gdf"], source="/tmp/source/A01T.gdf"
-        ),
+        scan_result=_source_scan([path], source=path),
         preview={
             "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
-                _metadata("A01T.gdf", subject="A01", session=None, task=None, run=None),
+                _metadata("A01T.gdf", subject="A01", session=None, task=task, run=None)
             ],
             "class_map": {"769": "left", "770": "right"},
         },
         decision="safe",
     )
+
+
+def test_review_step_compacts_and_restores_the_wizard_height(qtbot):
+    dialog = _single_gdf_review(qtbot, task=None)
     dialog.resize(700, max(900, dialog.minimumSizeHint().height() + 160))
     dialog.show()
     qtbot.wait(0)
@@ -847,20 +837,7 @@ def test_review_geometry_is_stable_when_reopened(qtbot):
 
 
 def test_review_opened_before_show_fits_card_and_footer(qtbot):
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_source_scan(
-            ["/tmp/source/A01T.gdf"], source="/tmp/source/A01T.gdf"
-        ),
-        preview={
-            "summary": "Found 1 EEG file(s).",
-            "metadata_preview": [
-                _metadata("A01T.gdf", subject="A01", session=None, task="mi", run=None),
-            ],
-            "class_map": {"769": "left", "770": "right"},
-        },
-        decision="safe",
-    )
+    dialog = _single_gdf_review(qtbot, task="mi")
     dialog.resize(1100, 800)
     _show_step(dialog, "Review and Import")
     dialog.save_recipe_check.setChecked(True)
@@ -899,61 +876,34 @@ def test_review_opened_before_show_fits_card_and_footer(qtbot):
 
 
 def test_review_and_import_primary_actions_exclude_informational_notes(qtbot):
+    actions = [
+        _review_action(
+            target_step="Load Labels",
+            issue="Label file is missing.",
+            impact="Label source selection needs confirmation.",
+            next_action="Load the missing label file.",
+            severity="needs_confirmation",
+        ),
+        _review_action(
+            target_step="Match Labels",
+            issue="Confirm label placement.",
+            impact="This choice affects training readiness.",
+            next_action="Review Match Labels.",
+            severity="needs_confirmation",
+        ),
+        _review_action(
+            target_step="Review and Import",
+            issue="Saved recipe choices were reapplied.",
+            impact="No action needed.",
+            next_action="No action needed.",
+            severity="warning",
+        ),
+    ]
     dialog = _make_dialog(
         qtbot,
         scan_result={"source_path": "/tmp/source"},
-        preview={
-            "summary": "Found 1 EEG file(s).",
-            "action_items": [
-                {
-                    "target_step": "Load Labels",
-                    "issue": "Label file is missing.",
-                    "impact": "Label source selection needs confirmation.",
-                    "next_action": "Load the missing label file.",
-                    "severity": "needs_confirmation",
-                },
-                {
-                    "target_step": "Match Labels",
-                    "issue": "Confirm label placement.",
-                    "impact": "This choice affects training readiness.",
-                    "next_action": "Review Match Labels.",
-                    "severity": "needs_confirmation",
-                },
-                {
-                    "target_step": "Review and Import",
-                    "issue": "Saved recipe choices were reapplied.",
-                    "impact": "No action needed.",
-                    "next_action": "No action needed.",
-                    "severity": "warning",
-                },
-            ],
-        },
-        validation_decision=_validation_decision(
-            "needs_confirmation",
-            [
-                _review_action(
-                    target_step="Load Labels",
-                    issue="Label file is missing.",
-                    impact="Label source selection needs confirmation.",
-                    next_action="Load the missing label file.",
-                    severity="needs_confirmation",
-                ),
-                _review_action(
-                    target_step="Match Labels",
-                    issue="Confirm label placement.",
-                    impact="This choice affects training readiness.",
-                    next_action="Review Match Labels.",
-                    severity="needs_confirmation",
-                ),
-                _review_action(
-                    target_step="Review and Import",
-                    issue="Saved recipe choices were reapplied.",
-                    impact="No action needed.",
-                    next_action="No action needed.",
-                    severity="warning",
-                ),
-            ],
-        ),
+        preview={"summary": "Found 1 EEG file(s).", "action_items": actions},
+        validation_decision=_validation_decision("needs_confirmation", actions),
     )
     _show_wizard(qtbot, dialog)
     _show_step(dialog, "Review and Import", qtbot)
@@ -962,11 +912,7 @@ def test_review_and_import_primary_actions_exclude_informational_notes(qtbot):
         QFrame,
         "DataImportActionCard",
     )
-    action_text = "\n".join(
-        label.text()
-        for label in dialog.review_actions_panel.findChildren(QLabel)
-        if label.text().strip()
-    )
+    action_text = _label_text(dialog.review_actions_panel)
 
     assert len(action_cards) == 2
     assert "Cannot import yet" not in action_text
@@ -1046,46 +992,27 @@ def test_review_preserves_actionable_event_or_label_issue(
 
 
 def test_blocked_import_only_promotes_true_blockers_to_first_layer(qtbot):
+    actions = [
+        _review_action(
+            target_step="Load Labels",
+            issue="Label source is missing.",
+            impact="Labels are required before import.",
+            next_action="Load labels.",
+            severity="blocked",
+        ),
+        _review_action(
+            target_step="Match Labels",
+            issue="Confirm label placement.",
+            impact="Review the suggested placement.",
+            next_action="Review Match Labels.",
+            severity="needs_confirmation",
+        ),
+    ]
     dialog = _make_dialog(
         qtbot,
         scan_result={"source_path": "/tmp/source"},
-        preview={
-            "action_items": [
-                {
-                    "target_step": "Load Labels",
-                    "issue": "Label source is missing.",
-                    "impact": "Labels are required before import.",
-                    "next_action": "Load labels.",
-                    "severity": "blocked",
-                },
-                {
-                    "target_step": "Match Labels",
-                    "issue": "Confirm label placement.",
-                    "impact": "Review the suggested placement.",
-                    "next_action": "Review Match Labels.",
-                    "severity": "needs_confirmation",
-                },
-            ]
-        },
-        validation_decision=_validation_decision(
-            "blocked",
-            [
-                _review_action(
-                    target_step="Load Labels",
-                    issue="Label source is missing.",
-                    impact="Labels are required before import.",
-                    next_action="Load labels.",
-                    severity="blocked",
-                ),
-                _review_action(
-                    target_step="Match Labels",
-                    issue="Confirm label placement.",
-                    impact="Review the suggested placement.",
-                    next_action="Review Match Labels.",
-                    severity="needs_confirmation",
-                ),
-            ],
-        ),
+        preview={"action_items": actions},
+        validation_decision=_validation_decision("blocked", actions),
     )
     dialog.resize(1040, 760)
     dialog.show()
@@ -1096,11 +1023,7 @@ def test_blocked_import_only_promotes_true_blockers_to_first_layer(qtbot):
         QFrame,
         "DataImportActionCard",
     )
-    action_text = "\n".join(
-        label.text()
-        for label in dialog.review_actions_panel.findChildren(QLabel)
-        if label.isVisibleTo(dialog) and label.text().strip()
-    )
+    action_text = _label_text(dialog.review_actions_panel, visible_to=dialog)
 
     assert len([card for card in action_cards if card.isVisibleTo(dialog)]) == 1
     assert "Label source is incomplete" in action_text
@@ -1112,15 +1035,7 @@ def test_data_interpretation_preview_dialog_returns_review_edits(qtbot):
         qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={
-            "metadata_preview": [
-                _metadata(
-                    "sub-01_task-mi.fif",
-                    subject="01",
-                    session=(None, "needs_confirmation"),
-                    task="mi",
-                    run=(None, "needs_confirmation"),
-                ),
-            ],
+            "metadata_preview": [_mi_metadata()],
             "class_map": {"1": "left", "2": "right"},
         },
         decision="needs_confirmation",
@@ -1186,17 +1101,15 @@ def test_review_hides_format_warnings_for_inactive_sources(qtbot):
     assert "MAT labels" not in source_text
 
 
+_REAPPLIED_RECIPE = "Saved recipe choices were reapplied before validation: metadata overrides, event roles."
+
+
 def test_data_interpretation_preview_dialog_shows_recipe_reload_summary(qtbot):
     dialog = _make_dialog(
         qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={
-            "recipe_reload_summary": {
-                "message": (
-                    "Saved recipe choices were reapplied before validation: "
-                    "metadata overrides, event roles."
-                ),
-            },
+            "recipe_reload_summary": {"message": _REAPPLIED_RECIPE},
         },
         decision="needs_confirmation",
     )
@@ -1217,12 +1130,7 @@ def test_review_keeps_wrapped_recipe_summary_fully_visible(qtbot):
         scan_result=_gdf_scan(),
         preview={
             "selected_eeg_files": ["/tmp/source/A01T.gdf"],
-            "recipe_reload_summary": {
-                "message": (
-                    "Saved recipe choices were reapplied before validation: "
-                    "metadata overrides, event roles."
-                ),
-            },
+            "recipe_reload_summary": {"message": _REAPPLIED_RECIPE},
         },
         decision="safe",
     )
@@ -1337,13 +1245,7 @@ def test_single_recipe_replacement_can_be_applied(
         },
         preview={
             "recipe_reload_summary": {
-                f"{kind}_remap_options": [
-                    {
-                        "saved": saved,
-                        "saved_name": Path(saved).name,
-                        "candidates": [{"path": current, "name": Path(current).name}],
-                    }
-                ]
+                f"{kind}_remap_options": _remap_options([saved], [current])
             }
         },
         validation_decision=_single_issue("blocked", target, f"Missing {description}."),
@@ -1378,14 +1280,7 @@ def test_single_recipe_replacement_can_be_applied(
 def test_recipe_replacements_disambiguate_same_named_files(qtbot, kind, name, target):
     saved = [f"/old/{subject}/{name}" for subject in ("sub-01", "sub-02")]
     current = [f"/new/{subject}/{name}" for subject in ("sub-01", "sub-02")]
-    options = [
-        {
-            "saved": old,
-            "saved_name": name,
-            "candidates": [{"path": path, "name": name} for path in current],
-        }
-        for old in saved
-    ]
+    options = _remap_options(saved, current)
     dialog = _make_dialog(
         qtbot,
         scan_result={
@@ -1434,25 +1329,12 @@ def test_recipe_remap_selection_refreshes_every_visible_review_state(qtbot):
         preview={
             "recipe_reload_summary": {
                 "message": "Saved recipe choices require replacement files.",
-                "eeg_file_remap_options": [
-                    {
-                        "saved": old_eeg,
-                        "saved_name": "old_raw.fif",
-                        "candidates": [
-                            {"path": first_eeg, "name": "sub-01_raw.fif"},
-                            {"path": second_eeg, "name": "sub-02_raw.fif"},
-                        ],
-                    }
-                ],
-                "label_carrier_remap_options": [
-                    {
-                        "saved": old_events,
-                        "saved_name": "old_events.tsv",
-                        "candidates": [
-                            {"path": new_events, "name": "sub-01_events.tsv"}
-                        ],
-                    }
-                ],
+                "eeg_file_remap_options": _remap_options(
+                    [old_eeg], [first_eeg, second_eeg]
+                ),
+                "label_carrier_remap_options": _remap_options(
+                    [old_events], [new_events]
+                ),
             },
         },
         validation_decision={
@@ -1515,11 +1397,7 @@ def test_recipe_remap_selection_refreshes_every_visible_review_state(qtbot):
     qtbot.wait(20)
 
     review_rows = {row["item"]: row for row in dialog._review_import_status_rows()}
-    action_text = "\n".join(
-        label.text()
-        for label in dialog.review_actions_panel.findChildren(QLabel)
-        if label.text().strip()
-    )
+    action_text = _label_text(dialog.review_actions_panel)
 
     assert dialog.apply_button.isEnabled()
     assert dialog.confirmation_label.isVisibleTo(dialog)

@@ -16,18 +16,33 @@ from PyQt6.QtWidgets import (
 )
 
 from .controls import (
+    _bids_events,
     _gdf_scan,
     _group_text,
+    _label_text,
     _make_dialog,
     _metadata,
+    _mi_metadata,
+    _onset_table,
     _review_action,
     _show_step,
     _show_wizard,
+    _single_issue,
+    _source_scan,
+    _three_selected_recordings,
     _validation_decision,
     _visible_class_editors,
     _visible_group_titles,
     _visible_step_text,
     _widget_left,
+)
+
+_STEPS = (
+    "Choose EEG Data",
+    "Load Labels",
+    "Review Metadata",
+    "Match Labels",
+    "Review and Import",
 )
 
 
@@ -94,22 +109,11 @@ def test_wizard_controls_never_show_as_independent_windows(
 def test_data_interpretation_preview_dialog_renders_payload(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/sub-01_task-mi.fif"],
-        },
+        scan_result=_source_scan(["/tmp/source/sub-01_task-mi.fif"]),
         preview={
             "summary": "Found 1 EEG file(s).",
             "source_selection": "Single file",
-            "metadata_preview": [
-                _metadata(
-                    "sub-01_task-mi.fif",
-                    subject="01",
-                    session=(None, "needs_confirmation"),
-                    task="mi",
-                    run=(None, "needs_confirmation"),
-                ),
-            ],
+            "metadata_preview": [_mi_metadata()],
             "warnings": ["Review metadata."],
             "confirmation_items": ["Confirm session metadata."],
             "event_roles": {
@@ -119,15 +123,8 @@ def test_data_interpretation_preview_dialog_renders_payload(qtbot):
             "class_map": {"1": "left", "2": "right"},
             "downstream_impacts": ["Training uses this recipe trace."],
         },
-        validation_decision=_validation_decision(
-            "needs_confirmation",
-            [
-                _review_action(
-                    target_step="Match Labels",
-                    issue="Confirm event role mapping.",
-                    severity="needs_confirmation",
-                )
-            ],
+        validation_decision=_single_issue(
+            "needs_confirmation", "Match Labels", "Confirm event role mapping."
         ),
     )
 
@@ -145,11 +142,7 @@ def test_data_interpretation_preview_dialog_renders_payload(qtbot):
     assert advanced_header is not None
     assert advanced_header.objectName() == "DataImportPanelHeader"
     assert dialog.event_group.title() == ""
-    event_group_text = "\n".join(
-        label.text()
-        for label in dialog.event_group.findChildren(QLabel)
-        if label.text().strip()
-    )
+    event_group_text = _label_text(dialog.event_group)
     assert "Labels inside EEG files" in event_group_text
     assert dialog.findChild(QLabel, "InterpretationSummary") is None
     scope_text = _group_text(dialog, "Choose EEG Data")
@@ -198,11 +191,9 @@ def test_data_interpretation_preview_dialog_renders_payload(qtbot):
 def test_data_interpretation_preview_dialog_uses_one_panel_per_step(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
-            "label_carriers": ["/tmp/source/events.tsv"],
-        },
+        scan_result=_source_scan(
+            ["/tmp/source/sub-01_task-mi_raw.fif"], ["/tmp/source/events.tsv"]
+        ),
         preview={
             "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
@@ -215,62 +206,36 @@ def test_data_interpretation_preview_dialog_uses_one_panel_per_step(qtbot):
                 ),
             ],
             "label_carrier_preview": [
-                {
-                    "path": "/tmp/source/events.tsv",
-                    "name": "events.tsv",
-                    "format": "TSV",
-                    "target_file": "sub-01_task-mi_raw.fif",
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "time_model": "seconds",
-                    "granularity": "trial",
-                    "role": "class cue labels",
-                },
+                _onset_table(
+                    "/tmp/source/events.tsv",
+                    "TSV",
+                    target_file="sub-01_task-mi_raw.fif",
+                    role="class cue labels",
+                ),
             ],
             "event_roles": {"trial_type": "class cue"},
         },
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
     _show_wizard(qtbot, dialog, 960, 640)
 
     ok_button = dialog.apply_button
     cancel_button = dialog.cancel_button
 
-    assert dialog.step_stack.currentIndex() == 0
-    assert _visible_group_titles(dialog) == ["Choose EEG Data"]
-    assert not dialog.back_button.isEnabled()
-    assert dialog.next_button.isVisible()
     assert _widget_left(cancel_button, dialog) < _widget_left(
-        dialog.back_button,
-        dialog,
+        dialog.back_button, dialog
     )
-    assert dialog.next_button.text() == "Next: Load Labels"
-    assert not ok_button.isVisible()
+    for index, title in enumerate(_STEPS):
+        assert dialog.step_stack.currentIndex() == index
+        assert _visible_group_titles(dialog) == [title]
+        assert dialog.back_button.isEnabled() == (index > 0)
+        if index + 1 < len(_STEPS):
+            assert dialog.next_button.isVisible()
+            assert dialog.next_button.text() == f"Next: {_STEPS[index + 1]}"
+            assert not ok_button.isVisible()
+            dialog.next_button.click()
+            qtbot.wait(0)
 
-    dialog.next_button.click()
-    qtbot.wait(0)
-    assert dialog.step_stack.currentIndex() == 1
-    assert _visible_group_titles(dialog) == ["Load Labels"]
-    assert dialog.back_button.isEnabled()
-    assert dialog.next_button.text() == "Next: Review Metadata"
-    assert not ok_button.isVisible()
-
-    dialog.next_button.click()
-    qtbot.wait(0)
-    assert dialog.step_stack.currentIndex() == 2
-    assert _visible_group_titles(dialog) == ["Review Metadata"]
-    assert dialog.next_button.text() == "Next: Match Labels"
-
-    dialog.next_button.click()
-    qtbot.wait(0)
-    assert dialog.step_stack.currentIndex() == 3
-    assert _visible_group_titles(dialog) == ["Match Labels"]
-    assert dialog.next_button.text() == "Next: Review and Import"
-
-    dialog.next_button.click()
-    qtbot.wait(0)
-    assert dialog.step_stack.currentIndex() == 4
-    assert _visible_group_titles(dialog) == ["Review and Import"]
     assert not dialog.next_button.isVisible()
     assert ok_button.isVisible()
     assert ok_button.text() == "Confirm and Import"
@@ -279,23 +244,7 @@ def test_data_interpretation_preview_dialog_uses_one_panel_per_step(qtbot):
 
 
 def test_data_interpretation_preview_dialog_shows_selected_files_not_scan_type(qtbot):
-    scanned_files = [f"/tmp/source/A{index:02d}T.gdf" for index in range(1, 17)]
-    selected_files = scanned_files[:3]
-    dialog = _make_dialog(
-        qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "source_kind": "folder",
-            "eeg_files": scanned_files,
-        },
-        preview={
-            "summary": "Found 3 EEG file(s).",
-            "source_selection": "3 selected file(s)",
-            "selected_eeg_files": selected_files,
-            "file_count": 3,
-        },
-        validation_decision=_validation_decision("safe"),
-    )
+    dialog = _three_selected_recordings(qtbot)
 
     scope_text = _group_text(dialog, "Choose EEG Data")
 
@@ -307,30 +256,13 @@ def test_data_interpretation_preview_dialog_shows_selected_files_not_scan_type(q
 
 
 def test_choose_eeg_data_cards_stay_compact_for_small_selection(qtbot):
-    dialog = _make_dialog(
+    dialog = _three_selected_recordings(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "source_kind": "folder",
-            "eeg_files": [f"/tmp/source/A{index:02d}T.gdf" for index in range(1, 17)],
-            "label_carriers": [
-                "/tmp/source/events.tsv",
-                "/tmp/source/events.json",
-                "/tmp/source/markers.csv",
-            ],
-        },
-        preview={
-            "summary": "Found 3 EEG file(s) and 3 label/event carrier(s).",
-            "source_selection": "3 selected file(s)",
-            "selected_eeg_files": [
-                "/tmp/source/A01T.gdf",
-                "/tmp/source/A02T.gdf",
-                "/tmp/source/A03T.gdf",
-            ],
-            "file_count": 3,
-            "label_carrier_count": 3,
-        },
-        validation_decision=_validation_decision("safe"),
+        [
+            "/tmp/source/events.tsv",
+            "/tmp/source/events.json",
+            "/tmp/source/markers.csv",
+        ],
     )
     dialog.resize(1040, 760)
     dialog.show()
@@ -365,7 +297,7 @@ def test_cancelled_revalidation_restores_staged_metadata_draft(qtbot):
     }
     dialog = _make_dialog(
         qtbot,
-        scan_result={"source_path": source, "eeg_files": [source]},
+        scan_result=_source_scan([source], source=source),
         preview={
             "metadata_preview": [
                 _metadata(
@@ -414,7 +346,7 @@ def test_data_interpretation_preview_dialog_can_open_at_resume_step(qtbot):
         qtbot,
         scan_result=_gdf_scan(),
         preview={"summary": "Found 1 EEG file(s)."},
-        validation_decision={"decision": "safe"},
+        decision="safe",
         initial_step="Review Metadata",
     )
     dialog.show()
@@ -428,37 +360,26 @@ def test_data_interpretation_preview_dialog_can_open_at_resume_step(qtbot):
 def test_data_interpretation_preview_dialog_prefers_preview_counts(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": [
-                "/tmp/source/sub-01.fif",
-                "/tmp/source/sub-02.fif",
-                "/tmp/source/sub-03.fif",
-            ],
-            "label_carriers": ["/tmp/source/events.tsv"],
-        },
+        scan_result=_source_scan(
+            [f"/tmp/source/sub-{subject}.fif" for subject in ("01", "02", "03")],
+            ["/tmp/source/events.tsv"],
+        ),
         preview={
             "summary": "Found 2 EEG file(s).",
             "file_count": 2,
             "label_carrier_count": 0,
             "metadata_preview": [
                 _metadata(
-                    "sub-01.fif",
-                    subject="01",
+                    f"sub-{subject}.fif",
+                    subject=subject,
                     session=None,
                     task=None,
                     run=None,
-                ),
-                _metadata(
-                    "sub-03.fif",
-                    subject="03",
-                    session=None,
-                    task=None,
-                    run=None,
-                ),
+                )
+                for subject in ("01", "03")
             ],
         },
-        validation_decision={"decision": "safe"},
+        decision="safe",
     )
 
     assert dialog._file_count() == 2
@@ -479,12 +400,9 @@ def test_data_interpretation_preview_dialog_keeps_apply_actions_visible(qtbot):
     ]
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": [
-                f"/tmp/source/sub-{index:02d}_task-mi_raw.fif" for index in range(1, 18)
-            ],
-        },
+        scan_result=_source_scan(
+            [f"/tmp/source/sub-{index:02d}_task-mi_raw.fif" for index in range(1, 18)]
+        ),
         preview={
             "summary": "Found 17 EEG file(s).",
             "file_count": 17,
@@ -518,33 +436,26 @@ def test_data_interpretation_preview_dialog_keeps_apply_actions_visible(qtbot):
 
 
 def test_data_interpretation_preview_dialog_tables_fit_product_layout(qtbot):
+    events = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_run-01.fif"],
-            "label_carriers": ["/tmp/source/sub-01_task-mi_run-01_events.tsv"],
-        },
+        scan_result=_source_scan(["/tmp/source/sub-01_task-mi_run-01.fif"], [events]),
         preview={
             "class_map": {"left": "Left hand", "right": "Right hand"},
             "class_map_source": "label_carriers",
             "label_carrier_preview": [
-                {
-                    "path": "/tmp/source/sub-01_task-mi_run-01_events.tsv",
-                    "name": "sub-01_task-mi_run-01_events.tsv",
-                    "format": "TSV",
-                    "label_candidates": ["trial_type", "value"],
-                    "anchor_candidates": ["onset", "sample"],
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "time_model": "seconds",
-                    "granularity": "event",
-                    "role": "class cue labels",
-                },
+                _onset_table(
+                    events,
+                    "TSV",
+                    label_candidates=["trial_type", "value"],
+                    anchor_candidates=["onset", "sample"],
+                    granularity="event",
+                    role="class cue labels",
+                ),
             ],
             "warnings": ["Review label-event mapping before applying."],
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
     _show_wizard(qtbot, dialog)
     dialog._fit_all_tree_columns_to_viewport()
@@ -574,13 +485,10 @@ def test_data_interpretation_preview_dialog_tables_fit_product_layout(qtbot):
 
 
 def test_data_interpretation_preview_dialog_tables_shrink_without_overflow(qtbot):
+    events = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_run-01.fif"],
-            "label_carriers": ["/tmp/source/sub-01_task-mi_run-01_events.tsv"],
-        },
+        scan_result=_source_scan(["/tmp/source/sub-01_task-mi_run-01.fif"], [events]),
         preview={
             "metadata_preview": [
                 _metadata(
@@ -592,18 +500,12 @@ def test_data_interpretation_preview_dialog_tables_shrink_without_overflow(qtbot
                 ),
             ],
             "label_carrier_preview": [
-                {
-                    "path": "/tmp/source/sub-01_task-mi_run-01_events.tsv",
-                    "name": "sub-01_task-mi_run-01_events.tsv",
-                    "format": "BIDS events",
-                    "label_candidates": ["trial_type"],
-                    "anchor_candidates": ["onset"],
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "time_model": "seconds",
-                    "granularity": "trial",
-                    "role": "class cue labels",
-                },
+                _bids_events(
+                    events,
+                    label_candidates=["trial_type"],
+                    anchor_candidates=["onset"],
+                    role="class cue labels",
+                ),
             ],
             "event_roles": {"trial_type": "class cue"},
             "recipe_trace": ["scan:scan-1", "candidate:candidate-1"],
@@ -612,14 +514,15 @@ def test_data_interpretation_preview_dialog_tables_shrink_without_overflow(qtbot
     )
     _show_wizard(qtbot, dialog, 760, 720)
 
+    def assert_labels_fit():
+        for label in dialog.step_labels:
+            assert (
+                label.fontMetrics().horizontalAdvance(label.text())
+                <= label.contentsRect().width() + 1
+            ), label.text()
+
     rendered_step_labels = [label.text() for label in dialog.step_labels]
-    full_step_labels = [
-        "1. Choose EEG Data",
-        "2. Load Labels",
-        "3. Review Metadata",
-        "4. Match Labels",
-        "5. Review and Import",
-    ]
+    full_step_labels = [f"{i}. {title}" for i, title in enumerate(_STEPS, 1)]
     compact_step_labels = [
         "1. EEG",
         "2. Labels",
@@ -629,18 +532,8 @@ def test_data_interpretation_preview_dialog_tables_shrink_without_overflow(qtbot
     ]
     assert rendered_step_labels in (full_step_labels, compact_step_labels)
     if rendered_step_labels == compact_step_labels:
-        assert [label.toolTip() for label in dialog.step_labels] == [
-            "Choose EEG Data",
-            "Load Labels",
-            "Review Metadata",
-            "Match Labels",
-            "Review and Import",
-        ]
-    assert all(
-        label.fontMetrics().horizontalAdvance(label.text())
-        <= label.contentsRect().width() + 1
-        for label in dialog.step_labels
-    )
+        assert [label.toolTip() for label in dialog.step_labels] == list(_STEPS)
+    assert_labels_fit()
 
     for step_title, tree in (
         ("Review Metadata", dialog.file_tree),
@@ -671,11 +564,7 @@ def test_data_interpretation_preview_dialog_tables_shrink_without_overflow(qtbot
     dialog._compact_clipped_step_labels()
 
     assert [label.toolTip() for label in dialog.step_labels] == dialog._step_titles
-    assert all(
-        label.fontMetrics().horizontalAdvance(label.text())
-        <= label.contentsRect().width() + 1
-        for label in dialog.step_labels
-    )
+    assert_labels_fit()
 
     for label, full_text, compact_text in zip(
         dialog.step_labels,
@@ -706,32 +595,20 @@ def test_data_interpretation_preview_dialog_tables_shrink_without_overflow(qtbot
         )
     )
     assert [label.toolTip() for label in dialog.step_labels] == dialog._step_titles
-    assert all(
-        label.fontMetrics().horizontalAdvance(label.text())
-        <= label.contentsRect().width() + 1
-        for label in dialog.step_labels
-    )
+    assert_labels_fit()
 
 
 def test_data_interpretation_preview_dialog_skip_labels_keeps_metadata_edits(qtbot):
     recording = "/tmp/source/sub-01_task-mi.fif"
     dialog = _make_dialog(
         qtbot,
-        scan_result={"source_path": "/tmp/source", "eeg_files": [recording]},
+        scan_result=_source_scan([recording]),
         choices={"metadata_overrides": {recording: {"subject": "01"}}},
         preview={
-            "metadata_preview": [
-                _metadata(
-                    "sub-01_task-mi.fif",
-                    subject="01",
-                    session=(None, "needs_confirmation"),
-                    task="mi",
-                    run=(None, "needs_confirmation"),
-                ),
-            ],
+            "metadata_preview": [_mi_metadata()],
             "class_map": {"1": "left", "2": "right"},
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
 
     metadata_item = dialog.file_tree.topLevelItem(0)
@@ -766,7 +643,7 @@ def test_data_interpretation_preview_dialog_applies_smart_parse_task_and_run(qtb
                 ),
             ],
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
 
     dialog.file_tree.apply_parsed_values(
@@ -814,7 +691,7 @@ def test_data_interpretation_preview_dialog_shows_format_boundaries(qtbot):
                 },
             ],
         },
-        validation_decision={"decision": "needs_confirmation"},
+        decision="needs_confirmation",
     )
 
     _show_step(dialog, "Review and Import")

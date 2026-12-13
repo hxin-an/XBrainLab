@@ -69,8 +69,10 @@ def _make_dialog(qtbot, *, decision=None, **options):
     return dialog
 
 
-def _source_scan(eeg_files, labels=None, *, source="/tmp/source"):
+def _source_scan(eeg_files, labels=None, *, source="/tmp/source", source_kind=None):
     scan = {"source_path": source, "eeg_files": eeg_files}
+    if source_kind is not None:
+        scan["source_kind"] = source_kind
     if labels is not None:
         scan["label_carriers"] = labels
     return scan
@@ -87,11 +89,15 @@ def _bids_scan(eeg_files, events, **metadata):
 
 
 def _bids_events(path, **fields):
-    """A trial table with onset times. Interval and role choices are explicit."""
+    """A BIDS trial table with onset times."""
+    return _onset_table(path, "BIDS events", **fields)
+
+
+def _onset_table(path, table_format, **fields):
     return {
         "path": path,
         "name": Path(path).name,
-        "format": "BIDS events",
+        "format": table_format,
         "selected_label_field": "trial_type",
         "selected_anchor": "onset",
         "time_model": "seconds",
@@ -117,9 +123,59 @@ def _event(event_code, count, **fields):
     return {"event_code": event_code, "event_count": count, **fields}
 
 
+def _three_selected_recordings(qtbot, labels=None, *, carriers=None):
+    """Three of sixteen recordings selected, with optional label files to match."""
+    scanned = [f"/tmp/source/A{index:02d}T.gdf" for index in range(1, 17)]
+    preview = {
+        "summary": "Found 3 EEG file(s).",
+        "source_selection": "3 selected file(s)",
+        "selected_eeg_files": scanned[:3],
+        "file_count": 3,
+    }
+    if labels:
+        preview.update(
+            summary=f"Found 3 EEG file(s) and {len(labels)} label/event carrier(s).",
+            label_carrier_count=len(labels),
+        )
+    if carriers:
+        preview["label_carrier_preview"] = carriers
+    return _make_dialog(
+        qtbot,
+        scan_result=_source_scan(scanned, labels, source_kind="folder"),
+        preview=preview,
+        validation_decision={"decision": "needs_confirmation"}
+        if carriers
+        else _validation_decision("safe"),
+    )
+
+
 def _gdf_scan(label_path=None):
     return _source_scan(
         ["/tmp/source/A01T.gdf"], [label_path] if label_path is not None else None
+    )
+
+
+def _external_labels_dialog(
+    qtbot, carrier, *, recording="/tmp/source/A01T.gdf", **preview
+):
+    """One EEG recording and a single external label file awaiting confirmation."""
+    return _make_dialog(
+        qtbot,
+        scan_result=_source_scan([recording], [carrier["path"]]),
+        preview={
+            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
+            "label_carrier_preview": [carrier],
+            **preview,
+        },
+        decision="needs_confirmation",
+    )
+
+
+def _mi_metadata():
+    """Task and subject parsed from the filename, session and run still pending."""
+    pending = (None, "needs_confirmation")
+    return _metadata(
+        "sub-01_task-mi.fif", subject="01", session=pending, task="mi", run=pending
     )
 
 
@@ -158,31 +214,22 @@ def _single_issue(decision, step, issue, *, severity=None, **details):
     return _validation_decision(decision, [action])
 
 
+def _label_text(widget, *, visible_to=None):
+    return "\n".join(
+        label.text()
+        for label in widget.findChildren(QLabel)
+        if label.text().strip()
+        and (visible_to is None or label.isVisibleTo(visible_to))
+    )
+
+
 def _group_text(dialog, title: str) -> str:
-    if title in getattr(dialog, "_step_titles", []):
-        panel = dialog.step_stack.widget(dialog._step_titles.index(title))
-        if panel is not None:
-            return "\n".join(
-                label.text()
-                for label in panel.findChildren(QLabel)
-                if label.text().strip()
-            )
-    for group in dialog.findChildren(QGroupBox):
-        if group.title() != title:
-            continue
-        return "\n".join(
-            label.text() for label in group.findChildren(QLabel) if label.text().strip()
-        )
-    return ""
+    return _label_text(dialog.step_stack.widget(dialog._step_titles.index(title)))
 
 
 def _visible_step_text(dialog, title: str) -> str:
     panel = dialog.step_stack.widget(dialog._step_titles.index(title))
-    return "\n".join(
-        label.text()
-        for label in panel.findChildren(QLabel)
-        if label.text().strip() and label.isVisibleTo(panel)
-    )
+    return _label_text(panel, visible_to=panel)
 
 
 def _click_button(dialog, text: str, *, event_code: str | None = None) -> None:

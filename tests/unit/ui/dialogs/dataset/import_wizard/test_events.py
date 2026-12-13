@@ -21,7 +21,9 @@ from .controls import (
     _bids_scan,
     _click_button,
     _event,
+    _external_labels_dialog,
     _gdf_scan,
+    _label_text,
     _make_dialog,
     _mat_trials,
     _metadata,
@@ -99,20 +101,14 @@ def test_match_labels_internal_source_hides_loaded_label_setup(qtbot):
     assert dialog.label_source_mode_combo.currentData() == "internal_events"
     assert dialog.label_source_mode_combo.width() == 225
     assert dialog.label_source_mode_combo.maximumWidth() == 225
-    assert "Use labels from" not in _visible_step_text(dialog, "Match Labels")
-    assert "Source" in _visible_step_text(dialog, "Match Labels")
-    assert "Use events inside the EEG files" not in _visible_step_text(
-        dialog,
-        "Match Labels",
-    )
+    text = _visible_step_text(dialog, "Match Labels")
+    assert "Use labels from" not in text
+    assert "Source" in text
+    assert "Use events inside the EEG files" not in text
     assert not dialog.internal_event_card.isVisible()
     assert dialog.event_group.isVisible()
     assert dialog.event_group.title() == ""
-    event_group_text = "\n".join(
-        label.text()
-        for label in dialog.event_group.findChildren(QLabel)
-        if label.text().strip()
-    )
+    event_group_text = _label_text(dialog.event_group)
     assert "Labels inside EEG files" in event_group_text
     assert not dialog.pairing_card.isVisible()
     assert not dialog.label_values_card.isVisible()
@@ -121,24 +117,16 @@ def test_match_labels_internal_source_hides_loaded_label_setup(qtbot):
 
 
 def test_match_labels_internal_source_does_not_return_label_file_choices(qtbot):
-    label_path = "/tmp/labels/A01T.mat"
-    dialog = _make_dialog(
+    dialog = _external_labels_dialog(
         qtbot,
-        scan_result=_gdf_scan(label_path),
-        preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
-            "label_carrier_preview": [
-                _mat_trials(
-                    label_path,
-                    label_candidates=["classlabel"],
-                    anchor_candidates=["trial order"],
-                    placement_method="eeg_event",
-                    role="class cue labels",
-                ),
-            ],
-            "event_roles": {"internal_events": "event role candidates"},
-        },
-        decision="needs_confirmation",
+        _mat_trials(
+            "/tmp/labels/A01T.mat",
+            label_candidates=["classlabel"],
+            anchor_candidates=["trial order"],
+            placement_method="eeg_event",
+            role="class cue labels",
+        ),
+        event_roles={"internal_events": "event role candidates"},
     )
     _show_step(dialog, "Match Labels")
 
@@ -210,28 +198,24 @@ def test_internal_source_refresh_distinguishes_unread_from_empty_events(
         assert "internal_event_selection" not in dialog.get_result()["choices"]
 
 
-def test_match_labels_internal_source_hides_label_file_class_map(qtbot):
-    label_path = "/tmp/labels/A01T.mat"
-    dialog = _make_dialog(
+def _external_class_map(qtbot, codes):
+    return _external_labels_dialog(
         qtbot,
-        scan_result=_gdf_scan(label_path),
-        preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
-            "label_carrier_preview": [
-                {
-                    "path": label_path,
-                    "name": "A01T.mat",
-                    "format": "MAT",
-                    "selected_label_field": "classlabel",
-                    "selected_anchor": "trial order",
-                },
-            ],
-            "class_map": {"1": "1", "2": "2", "3": "3", "4": "4"},
-            "class_map_source": "label_carriers",
-            "event_roles": {"internal_events": "event role candidates"},
+        {
+            "path": "/tmp/labels/A01T.mat",
+            "name": "A01T.mat",
+            "format": "MAT",
+            "selected_label_field": "classlabel",
+            "selected_anchor": "trial order",
         },
-        decision="needs_confirmation",
+        class_map={code: code for code in codes},
+        class_map_source="label_carriers",
+        event_roles={"internal_events": "event role candidates"},
     )
+
+
+def test_match_labels_internal_source_hides_label_file_class_map(qtbot):
+    dialog = _external_class_map(qtbot, ["1", "2", "3", "4"])
     _show_step(dialog, "Match Labels")
 
     assert list(_visible_class_editors(dialog)) == ["1", "2", "3", "4"]
@@ -248,42 +232,14 @@ def test_match_labels_internal_source_hides_label_file_class_map(qtbot):
 
 
 def test_match_labels_can_toggle_source_after_class_map_widget_rebuild(qtbot):
-    label_path = "/tmp/labels/A01T.mat"
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_gdf_scan(label_path),
-        preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
-            "label_carrier_preview": [
-                {
-                    "path": label_path,
-                    "name": "A01T.mat",
-                    "format": "MAT",
-                    "selected_label_field": "classlabel",
-                    "selected_anchor": "trial order",
-                },
-            ],
-            "class_map": {"1": "1", "2": "2"},
-            "class_map_source": "label_carriers",
-            "event_roles": {"internal_events": "event role candidates"},
-        },
-        decision="needs_confirmation",
-    )
+    dialog = _external_class_map(qtbot, ["1", "2"])
     dialog.show()
     _show_step(dialog, "Match Labels", qtbot)
 
-    dialog.label_source_mode_combo.setCurrentIndex(
-        dialog.label_source_mode_combo.findData("internal_events")
-    )
-    qtbot.wait(0)
-    dialog.label_source_mode_combo.setCurrentIndex(
-        dialog.label_source_mode_combo.findData("loaded_label_files")
-    )
-    qtbot.wait(0)
-    dialog.label_source_mode_combo.setCurrentIndex(
-        dialog.label_source_mode_combo.findData("internal_events")
-    )
-    qtbot.wait(0)
+    selector = dialog.label_source_mode_combo
+    for mode in ("internal_events", "loaded_label_files", "internal_events"):
+        selector.setCurrentIndex(selector.findData(mode))
+        qtbot.wait(0)
 
     assert not _visible_class_editors(dialog)
     assert "class_map" not in dialog.get_result()["choices"]
@@ -384,6 +340,13 @@ def test_match_labels_internal_source_uses_task_panel_for_suggested_events(qtbot
     }
 
 
+def _left_right_events():
+    return {
+        "candidate_label_events": [_event("769", 72), _event("770", 72)],
+        "not_used_events": [_event("768", 72)],
+    }
+
+
 def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
     """An embedded-event draft cannot bypass review on a partial local choice."""
     dialog = _make_dialog(
@@ -393,13 +356,7 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
             "metadata_preview": [
                 _metadata("A01T.gdf", subject=("", "needs_confirmation"))
             ],
-            "internal_event_preview": {
-                "candidate_label_events": [
-                    _event("769", 72),
-                    _event("770", 72),
-                ],
-                "not_used_events": [_event("768", 72)],
-            },
+            "internal_event_preview": _left_right_events(),
         },
         validation_decision=_validation_decision(
             "needs_confirmation",
@@ -451,13 +408,7 @@ def _embedded_event_dialog(qtbot, *, mapped=True):
             "class_map": {"769": "left", "770": "right"} if mapped else {},
             "class_map_source": "internal_events",
             "metadata_preview": [_metadata("A01T.gdf", subject="01")],
-            "internal_event_preview": {
-                "candidate_label_events": [
-                    _event("769", 72),
-                    _event("770", 72),
-                ],
-                "not_used_events": [_event("768", 72)],
-            },
+            "internal_event_preview": _left_right_events(),
         },
         validation_decision=_single_issue(
             "needs_confirmation",
@@ -652,11 +603,7 @@ def test_cancelled_physionet_revalidation_restores_staged_event_draft(qtbot):
     assert dialog.step_stack.currentIndex() == dialog._step_titles.index(
         "Review and Import"
     )
-    action_text = "\n".join(
-        label.text()
-        for label in dialog.review_actions_panel.findChildren(QLabel)
-        if label.text().strip()
-    )
+    action_text = _label_text(dialog.review_actions_panel)
     assert "Cannot import yet" not in action_text
     assert not dialog.review_actions_panel.isVisibleTo(dialog)
     assert dialog.apply_button.isEnabled()
@@ -1289,11 +1236,7 @@ def test_bids_preset_uses_compact_actionable_first_layer(qtbot):
     placement = dialog._review_summary_value_labels["Label placement"].text()
     assert placement.count("events.json sidecar is missing.") == 1
     assert "Recipe" in review_text
-    action_text = "\n".join(
-        label.text()
-        for label in dialog.review_actions_panel.findChildren(QLabel)
-        if label.text().strip()
-    )
+    action_text = _label_text(dialog.review_actions_panel)
     assert "Import review" in review_text
     assert "Review before import" not in review_text
     assert "Needs your decision" not in action_text
@@ -1408,15 +1351,19 @@ def test_bids_review_blocks_when_one_selected_run_has_no_events_tsv(qtbot):
     assert not dialog.apply_button.isEnabled()
 
 
+def _event_review(qtbot, **preview):
+    return _make_dialog(
+        qtbot,
+        scan_result={"source_path": "/tmp/source"},
+        preview=preview,
+        decision="needs_confirmation",
+    )
+
+
 def test_data_interpretation_preview_dialog_class_map_editor_has_bci_suggestions(
     qtbot,
 ):
-    dialog = _make_dialog(
-        qtbot,
-        scan_result={"source_path": "/tmp/source"},
-        preview={"class_map": {"769": "left", "770": "right"}},
-        decision="needs_confirmation",
-    )
+    dialog = _event_review(qtbot, class_map={"769": "left", "770": "right"})
 
     selector = _visible_class_editors(dialog)["769"]
     assert selector.isEditable()
@@ -1440,12 +1387,7 @@ def test_data_interpretation_preview_dialog_class_map_editor_has_bci_suggestions
 def test_data_interpretation_preview_dialog_class_map_preserves_custom_label(
     qtbot,
 ):
-    dialog = _make_dialog(
-        qtbot,
-        scan_result={"source_path": "/tmp/source"},
-        preview={"class_map": {"custom": "custom"}},
-        decision="needs_confirmation",
-    )
+    dialog = _event_review(qtbot, class_map={"custom": "custom"})
 
     selector = _visible_class_editors(dialog)["custom"]
 
@@ -1459,11 +1401,8 @@ def test_data_interpretation_preview_dialog_class_map_preserves_custom_label(
 def test_data_interpretation_preview_dialog_keeps_unchanged_sidecar_class_label(
     qtbot,
 ):
-    dialog = _make_dialog(
-        qtbot,
-        scan_result={"source_path": "/tmp/source"},
-        preview={"class_map": {"left": "Left hand", "right": "Right hand"}},
-        decision="needs_confirmation",
+    dialog = _event_review(
+        qtbot, class_map={"left": "Left hand", "right": "Right hand"}
     )
 
     assert dialog.get_result()["choices"] == {}
@@ -1489,16 +1428,12 @@ def test_data_interpretation_preview_dialog_event_rows_fit_after_class_map_previ
 
 
 def test_data_interpretation_preview_dialog_returns_event_role_review(qtbot):
-    dialog = _make_dialog(
+    dialog = _event_review(
         qtbot,
-        scan_result={"source_path": "/tmp/source"},
-        preview={
-            "event_roles": {
-                "cue": "class label candidate",
-                "onset": "time anchor",
-            },
+        event_roles={
+            "cue": "class label candidate",
+            "onset": "time anchor",
         },
-        decision="needs_confirmation",
     )
 
     for index in range(dialog.event_tree.topLevelItemCount()):
@@ -1519,16 +1454,12 @@ def test_data_interpretation_preview_dialog_returns_event_role_review(qtbot):
 
 
 def test_data_interpretation_preview_dialog_humanizes_event_role_names(qtbot):
-    dialog = _make_dialog(
+    dialog = _event_review(
         qtbot,
-        scan_result={"source_path": "/tmp/source"},
-        preview={
-            "event_roles": {
-                "label_carrier": "external label or event source",
-                "trial_type": "class cue",
-            },
+        event_roles={
+            "label_carrier": "external label or event source",
+            "trial_type": "class cue",
         },
-        decision="needs_confirmation",
     )
 
     visible_names = []
