@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import os
+import runpy
+import sys
 import tempfile
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -1304,23 +1308,27 @@ def test_walkthrough_confirms_destructive_reset_and_publishes_one_terminal_resul
     _admit_walkthrough_turn(controller, ASSISTANT_CONFIRM_CONFIRMATION_REQUEST)
     (request,) = requests
     assert isinstance(request, AgentConfirmationRequest)
-    assert request == controller.last_confirmation_request
+    assert request == controller.pending_confirmation
     assert request.command_name == "reset_preprocessing"
     assert request.parameter_rows == ()
     assert request.description == "Reset preprocessing to the loaded raw data."
     assert request.destructive is True
-    controller.on_user_confirmation_resolved(
-        AgentConfirmationResolution.for_request(
-            request,
-            status=AgentConfirmationResolutionStatus.APPROVED,
-        )
+    approved = AgentConfirmationResolution.for_request(
+        request, status=AgentConfirmationResolutionStatus.APPROVED
     )
+    controller.on_user_confirmation_resolved(replace(approved, request_id="stale"))
+    assert controller.pending_confirmation == request
+    assert controller.confirmed_execution_count == 0
+    assert not presentations
+    controller.on_user_confirmation_resolved(approved)
+    controller.on_user_confirmation_resolved(approved)
+    assert controller.pending_confirmation is None
 
     assert len(presentations) == 1
     presentation = presentations[0]
     assert isinstance(presentation, AssistantResponsePresentation)
     assert presentation.text == ASSISTANT_CONFIRMED_TERMINAL_MESSAGE
-    assert controller.preprocessing_reset_count == 1
+    assert controller.confirmed_execution_count == 1
 
 
 def test_walkthrough_stop_publishes_a_terminal_cancellation() -> None:
@@ -1510,7 +1518,7 @@ def test_import_review_primary_must_match_active_step(import_wizard, qapp, tmp_p
     with pytest.raises(RuntimeError, match="stale primary action"):
         check()
 
-    walkthrough_module.show_dialog_step(wizard, "Review and Import", qapp)
+    walkthrough_module.show_dialog_step(wizard, "Review and Import")
     for action in ("Import EEG Data", "Confirm and Import", "Apply Remap"):
         wizard.apply_button.setText(action)
         check()
@@ -2380,9 +2388,31 @@ def test_workflow_contract_requires_observed_training_completion() -> None:
     assert "training_readiness did not observe training completion" in failures
 
 
+def test_cpu_isolation_applies_only_to_the_walkthrough_command(monkeypatch):
+    script = walkthrough_module.__file__
+    inherited = {
+        "CUDA_VISIBLE_DEVICES": "0",
+        "OMP_NUM_THREADS": "4",
+        "MKL_NUM_THREADS": "3",
+    }
+    for key, value in inherited.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    runpy.run_path(script)
+    assert {key: os.environ[key] for key in inherited} == inherited
+
+    monkeypatch.setattr(sys, "argv", [script, "--help"])
+    with pytest.raises(SystemExit) as cli:
+        runpy.run_path(script, run_name="__main__")
+    assert cli.value.code == 0
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "-1"
+    assert os.environ["OMP_NUM_THREADS"] == os.environ["MKL_NUM_THREADS"] == "1"
+
+
 def test_walkthrough_claim_marks_deterministic_manager_signal_boundary() -> None:
     boundary = claim_boundary()
 
+    assert "CPU-only" in boundary
     assert "AgentManager and Qt signals" in boundary
     assert "not direct ChatController injection" in boundary
     assert "not local-model or tool-call correctness evidence" in boundary

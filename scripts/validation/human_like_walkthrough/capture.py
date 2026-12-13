@@ -8,7 +8,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
@@ -338,7 +338,7 @@ def _capture_runtime_states(
         capture_phase,
         capture_screenshot,
     )
-    controller.complete_model_switch()
+    controller.publish_runtime("ready")
     app.processEvents()
     if manager.assistant_runtime.current.phase.value != "ready":
         raise RuntimeError(
@@ -398,11 +398,15 @@ def _drive_settings_recovery(
         dialog = dialogs[0]
         evidence["dialog_opened"] = True
         evidence["dialog_title"] = dialog.windowTitle()
-        initial_deadline = time.monotonic() + 20.0
-        while dialog._persisted_config_pending and time.monotonic() < initial_deadline:
-            app.processEvents()
-            time.sleep(0.005)
-        if dialog._persisted_config_pending:
+
+        def check_finished(pending: Callable[[], bool]) -> bool:
+            deadline = time.monotonic() + 20.0
+            while pending() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.005)
+            return not pending()
+
+        if not check_finished(lambda: dialog._persisted_config_pending):
             callback_error.append(
                 "Assistant Settings initial model check did not finish."
             )
@@ -421,14 +425,9 @@ def _drive_settings_recovery(
         dialog.config.cache_dir = str(isolation.cache_root)
         dialog.local_model_combo.setCurrentIndex(selected_index)
         dialog.check_local_model_status()
-        deadline = time.monotonic() + 20.0
-        while (
-            dialog._pending_inspection_request_id is not None
-            and time.monotonic() < deadline
+        if not check_finished(
+            lambda: dialog._pending_inspection_request_id is not None
         ):
-            app.processEvents()
-            time.sleep(0.005)
-        if dialog._pending_inspection_request_id is not None:
             callback_error.append("Assistant Settings model check did not finish.")
             dialog.reject()
             return
@@ -483,6 +482,14 @@ def _drive_settings_recovery(
     )
 
 
+def _assistant_replies(messages: list[dict[str, Any]], start: int) -> list[str]:
+    return [
+        str(message.get("content") or "")
+        for message in messages[start:]
+        if message.get("role") == "assistant"
+    ]
+
+
 def _capture_request_states(
     app: QApplication,
     manager: Any,
@@ -527,11 +534,9 @@ def _capture_request_states(
     )
     with observe_assistant_turn_completion(manager):
         controller.complete_stop()
-    stop_terminal_messages = [
-        str(message.get("content") or "")
-        for message in manager.chat_controller.messages[stop_message_start:]
-        if message.get("role") == "assistant"
-    ]
+    stop_terminal_messages = _assistant_replies(
+        manager.chat_controller.messages, stop_message_start
+    )
     restored = assistant_restored_state(
         panel,
         controller_processing=manager.chat_controller.is_processing,
@@ -554,20 +559,21 @@ def _capture_request_states(
         {"clarification": "ambiguous workflow request"},
     )
 
-    blocked_result = service.execute(NewSessionCommand())
-    tool_transcript.append(command_summary(blocked_result))
+    blocked_summary = command_summary(service.execute(NewSessionCommand()))
+    tool_transcript.append(blocked_summary)
     drive_assistant_request(manager, ASSISTANT_BLOCKED_REQUEST)
     app.processEvents()
     capture_phase(
         "assistant_blocked_command",
         {
             "blocked_reason": "active workflow replacement boundary",
-            "blocked_command": command_summary(blocked_result),
+            "blocked_command": blocked_summary,
         },
     )
 
     query_state = service.execute(QueryStateCommand())
-    tool_transcript.append(command_summary(query_state))
+    state_summary = command_summary(query_state)
+    tool_transcript.append(state_summary)
     state_response = controller.configure_state_response(
         query_state,
         current_state(),
@@ -577,9 +583,9 @@ def _capture_request_states(
     capture_phase(
         "assistant_successful_tool_result",
         {
-            "query_state": command_summary(query_state),
+            "query_state": state_summary,
             "assistant_claims": {
-                "command_result": command_summary(query_state),
+                "command_result": state_summary,
                 "claims": list(state_response.claims),
                 "response_text": state_response.text,
             },
@@ -644,11 +650,7 @@ def _capture_confirmation_interactions(
 
     def terminal_evidence(start: int, executions: int) -> dict[str, Any]:
         messages = manager.chat_controller.messages
-        terminal = [
-            str(message.get("content") or "")
-            for message in messages[start:]
-            if message.get("role") == "assistant"
-        ]
+        terminal = _assistant_replies(messages, start)
         normalized = [" ".join(item.split()).lower() for item in terminal]
         return {
             "terminal_messages": terminal,
@@ -683,7 +685,7 @@ def _capture_confirmation_interactions(
         if not card.isVisibleTo(dock) or not card.request_id:
             raise RuntimeError("Expected one inline confirmation card.")
 
-        controller_request = controller.last_confirmation_request
+        controller_request = controller.pending_confirmation
         request_correlated = bool(
             controller_request and controller_request.request_id == card.request_id
         )
@@ -718,10 +720,7 @@ def _capture_confirmation_interactions(
             else "",
             "execution_evidence": "scripted_presentation_only",
             "decision": decision,
-            "destructive": bool(
-                controller.last_confirmation_request
-                and controller.last_confirmation_request.destructive
-            ),
+            "destructive": bool(controller_request and controller_request.destructive),
         }
         capture_phase(
             f"assistant_confirmation_{decision}", {"assistant_interaction": interaction}
@@ -772,22 +771,13 @@ def _navigation_evidence(
         "request_kind": "correlated_panel_navigation",
         "decision": "ready_in_main_window",
         "target": request.target.value if request is not None else "",
-        "correlation": (
-            {"generation": correlation.generation, "turn_id": correlation.turn_id}
-            if correlation is not None
-            else {}
-        ),
+        "correlation": asdict(correlation) if correlation is not None else {},
         "resolution_target": (
             resolved_request.target.value if resolved_request is not None else ""
         ),
-        "resolution_correlation": (
-            {
-                "generation": resolved_correlation.generation,
-                "turn_id": resolved_correlation.turn_id,
-            }
-            if resolved_correlation is not None
-            else {}
-        ),
+        "resolution_correlation": asdict(resolved_correlation)
+        if resolved_correlation is not None
+        else {},
         "navigation_success": resolution[1] if resolution is not None else False,
         "request_resolution_correlated": bool(
             request is not None

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Capture an automated human-like product walkthrough artifact.
 
+The standalone command runs the synthetic training and Assistant probes on CPU.
 This replay uses the real Qt MainWindow, Data Interpretation dialog, ChatPanel,
 and ApplicationService command spine. It is UI-observable automation evidence,
 not human Windows desktop acceptance.
@@ -24,6 +25,13 @@ from datetime import UTC, datetime
 from math import ceil
 from pathlib import Path
 from typing import Any, TypeGuard, TypeVar, cast
+
+# Set process-local limits before importing NumPy, PyTorch or the product.
+# The CI evidence reader imports this module and must keep its own environment.
+if __name__ == "__main__":
+    os.environ.update(
+        CUDA_VISIBLE_DEVICES="-1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1"
+    )
 
 ROOT = Path(__file__).resolve().parents[2]
 while str(ROOT) in sys.path:
@@ -298,7 +306,7 @@ WALKTHROUGH_EVENT_ROWS = tuple(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--output-dir",
         default=str(DEFAULT_OUTPUT_DIR),
@@ -746,7 +754,7 @@ def _review_import_choices(
             notes=lambda: {
                 "active_step": active_dialog_step(dialog),
                 **details(),
-                "ui_geometry": sanitize(wizard_tables(dialog, app)),
+                "ui_geometry": sanitize(wizard_tables(dialog)),
             },
         )
 
@@ -759,7 +767,7 @@ def _review_import_choices(
             **counts,
         },
     )
-    show_dialog_step(dialog, "Load Labels", app)
+    show_dialog_step(dialog, "Load Labels")
     capture_wizard(
         "data_interpretation_scan_result",
         lambda: {
@@ -771,7 +779,7 @@ def _review_import_choices(
     apply_review_choices(dialog)
     app.processEvents()
     review_choices = dialog.get_result().get("choices", {})
-    show_dialog_step(dialog, "Review Metadata", app)
+    show_dialog_step(dialog, "Review Metadata")
     capture_wizard(
         "data_interpretation_preview",
         lambda: {
@@ -779,12 +787,12 @@ def _review_import_choices(
             "metadata_rows": tree_rows(dialog.file_tree),
         },
     )
-    show_dialog_step(dialog, "Match Labels", app)
+    show_dialog_step(dialog, "Match Labels")
     capture_wizard(
         "data_interpretation_confirm_metadata_labels",
         lambda: {"file_pairing_rows": pairing_rows(dialog)},
     )
-    show_dialog_step(dialog, "Review and Import", app)
+    show_dialog_step(dialog, "Review and Import")
     capture_wizard(
         "data_interpretation_review_and_import",
         lambda: {
@@ -978,7 +986,7 @@ def _run_walkthrough_steps(
             "reload": reload_note,
             **replay_notes,
             "review_summary_rows": review_summary_rows(reload_dialog),
-            "ui_geometry": sanitize(wizard_tables(reload_dialog, app)),
+            "ui_geometry": sanitize(wizard_tables(reload_dialog)),
         },
     )
     reload_dialog.close()
@@ -3174,7 +3182,8 @@ def claim_boundary() -> str:
     """Return the validation claim boundary."""
     return (
         "Automated UI-observable PyQt replay; not human Windows desktop "
-        "acceptance. Assistant states use AgentManager and Qt signals with a "
+        "acceptance. The standalone replay is CPU-only and does not verify GPU execution. "
+        "Assistant states use AgentManager and Qt signals with a "
         "deterministic controller, not direct ChatController injection. This is "
         "product-surface evidence, not local-model or tool-call correctness evidence. Windows "
         "launcher click-through, dual-monitor/DPI behavior, and long real local-model "

@@ -139,9 +139,13 @@ def test_apply_review_choices_only_changes_visible_matching_controls(
     else:
         assert Path(label_choice["target_file"]).name == "sub-01_task-mi_run-2_raw.fif"
     assert dialog.get_result()["choices"].get("selected_eeg_files") is None
-    replay_choices = apply_review_choices(dialog)
+    # Reapplying the fixture preserves the actual selection and submitted choices.
+    choices = dialog.get_result()["choices"]
+    apply_review_choices(dialog)
+    assert dialog.get_result()["choices"] == choices
+    assert pairing_rows(dialog) == expected_rows
     if only_second_selected:
-        assert replay_choices["selected_eeg_files"] == [
+        assert dialog.preview["selected_eeg_files"] == [
             "/tmp/source/sub-01_task-mi_run-2_raw.fif"
         ]
     assert role_selector.currentData() == "class label candidate"
@@ -192,7 +196,7 @@ def _event_review(qtbot, suggestions, *, count, run, carrier, selected=False):
     return dialog
 
 
-def _assert_resolved_classes(choices, *, check_provenance=False):
+def _assert_resolved_classes(choices):
     resolved = choices["label_carrier_choices"][_LABEL_PATH]["value_decisions"]
     assert set(resolved) == set(_CLASS_NAMES)
     for raw_value, class_name in _CLASS_NAMES.items():
@@ -201,8 +205,15 @@ def _assert_resolved_classes(choices, *, check_provenance=False):
         assert decision["keep_event"] is True
         assert decision["use_as_class"] is True
         assert decision["class_name"] == class_name
-        if check_provenance:
-            assert decision["provenance"] == "ui_event_value_editor"
+        assert decision["provenance"] == "ui_event_value_editor"
+
+
+def test_walkthrough_does_not_substitute_an_unrelated_label_file(qtbot):
+    dialog = _event_review(qtbot, _CLASS_NAMES, count=3, run=2, carrier={})
+    selector = dialog._eeg_label_widgets["sub-01_task-mi_run-2_raw.fif"]
+    selector.setItemData(selector.findData(_LABEL_PATH), "/tmp/source/other.tsv")
+    with pytest.raises(RuntimeError, match=r"events\.tsv"):
+        apply_review_choices(dialog)
 
 
 def test_apply_review_choices_completes_observed_label_values(qtbot):
@@ -218,7 +229,8 @@ def test_apply_review_choices_completes_observed_label_values(qtbot):
             "unresolved_values": ["left", "right"],
         },
     )
-    _assert_resolved_classes(apply_review_choices(dialog))
+    apply_review_choices(dialog)
+    _assert_resolved_classes(dialog.get_result()["choices"])
 
 
 @pytest.mark.parametrize("other_value", ["right", "movement-artifact"])
@@ -251,7 +263,7 @@ def test_apply_review_choices_checks_walkthrough_event_values(qtbot, other_value
 
     apply_review_choices(dialog)
     assert editor.unresolved_values() == []
-    _assert_resolved_classes(dialog.get_result()["choices"], check_provenance=True)
+    _assert_resolved_classes(dialog.get_result()["choices"])
 
 
 def test_table_state_records_rows_and_resize_modes(qtbot) -> None:
