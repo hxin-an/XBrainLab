@@ -68,7 +68,7 @@ def test_runtime_coordinator_preserves_explicit_execution_device() -> None:
         device_fallback_reason="CUDA is not available",
     )
 
-    coordinator.begin_loading(spec, activation_id=17)
+    coordinator.begin_loading(replace(spec, activation_id=17))
     coordinator.accept_worker_snapshot(
         AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.READY,
@@ -185,8 +185,8 @@ def test_runtime_coordinator_rejects_stale_same_model_activation_outcome() -> No
     coordinator = AssistantRuntimeCoordinator(published.append)
     spec = _launch_spec(TEST_ACTIVE_MODEL_ID)
 
-    coordinator.begin_loading(spec, activation_id=41)
-    coordinator.begin_loading(spec, activation_id=42)
+    coordinator.begin_loading(replace(spec, activation_id=41))
+    coordinator.begin_loading(replace(spec, activation_id=42))
     coordinator.accept_worker_snapshot(
         AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.READY,
@@ -230,7 +230,7 @@ def test_failed_switch_retires_runtime_when_worker_reports_it_unloaded() -> None
         )
     )
 
-    coordinator.begin_loading(target, activation_id=73)
+    coordinator.begin_loading(replace(target, activation_id=73))
     accepted = coordinator.accept_worker_snapshot(
         AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.FAILED,
@@ -264,7 +264,7 @@ def test_runtime_coordinator_rejects_untagged_terminal_during_tagged_activation(
     coordinator = AssistantRuntimeCoordinator(published.append)
     spec = _launch_spec(TEST_ACTIVE_MODEL_ID)
 
-    coordinator.begin_loading(spec, activation_id=42)
+    coordinator.begin_loading(replace(spec, activation_id=42))
     accepted = coordinator.accept_worker_snapshot(
         AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.READY,
@@ -285,8 +285,8 @@ def test_runtime_coordinator_timeout_cannot_fail_a_newer_activation() -> None:
     first = _launch_spec(TEST_ACTIVE_MODEL_ID)
     second = _launch_spec(TEST_TARGET_MODEL_ID)
 
-    coordinator.begin_loading(first, activation_id=7)
-    coordinator.begin_loading(second, activation_id=8)
+    coordinator.begin_loading(replace(first, activation_id=7))
+    coordinator.begin_loading(replace(second, activation_id=8))
 
     assert coordinator.fail_activation(7, "activation timed out") is False
     assert coordinator.current.phase is AssistantRuntimePhase.LOADING

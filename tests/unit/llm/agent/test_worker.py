@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -91,11 +91,6 @@ class _OwnedProcessEngine:
         return True
 
 
-@dataclass(frozen=True)
-class _ActivationRequest(AssistantRuntimeLaunchSpec):
-    activation_id: int = 0
-
-
 def _request(
     text: str = "hi",
     *,
@@ -132,24 +127,6 @@ def _launch_spec(
     resolution = AssistantRuntimeLaunchResolver().resolve(config)
     assert resolution.launch_spec is not None
     return resolution.launch_spec
-
-
-def _activation_request(
-    model_id: str | None = None,
-    *,
-    activation_id: int,
-) -> _ActivationRequest:
-    spec = _launch_spec(model_id)
-    return _ActivationRequest(
-        backend=spec.backend,
-        requested_backend_id=spec.requested_backend_id,
-        requested_model_id=spec.requested_model_id,
-        model_id=spec.model_id,
-        outcome=spec.outcome,
-        selection_detail=spec.selection_detail,
-        settings=spec.settings,
-        activation_id=activation_id,
-    )
 
 
 class TestGenerationThread:
@@ -794,8 +771,8 @@ class TestReinitializeAgent:
         running_thread.isRunning.return_value = True
         worker.generation_thread = running_thread
 
-        request = _activation_request(
-            LLMConfig.default_local_model_id(),
+        request = replace(
+            _launch_spec(),
             activation_id=31,
         )
         worker.reinitialize_agent(request)
@@ -814,12 +791,8 @@ class TestReinitializeAgent:
         self, owned_worker, qtbot, activation_id
     ):
         initial_spec = _launch_spec()
-        request = (
-            _launch_spec(LOWER_MEMORY_LOCAL_MODEL_ID)
-            if activation_id == 0
-            else _activation_request(
-                LOWER_MEMORY_LOCAL_MODEL_ID, activation_id=activation_id
-            )
+        request = replace(
+            _launch_spec(LOWER_MEMORY_LOCAL_MODEL_ID), activation_id=activation_id
         )
         engine = _OwnedProcessEngine(initial_spec.build_config())
         replacement = _OwnedProcessEngine(request.build_config())
@@ -853,8 +826,8 @@ class TestReinitializeAgent:
 
     def test_failed_switch_publishes_terminal_for_same_activation(self, worker):
         initial_spec = _launch_spec(LLMConfig.default_local_model_id())
-        request = _activation_request(
-            LLMConfig.default_local_model_id(),
+        request = replace(
+            _launch_spec(),
             activation_id=33,
         )
         engine = MagicMock()

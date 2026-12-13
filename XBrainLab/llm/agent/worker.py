@@ -251,7 +251,7 @@ class AgentWorker(QObject):
             self.error.emit(f"Model Load Error: {message}")
             return
 
-        activation_id = self._activation_id(launch_spec)
+        activation_id = launch_spec.activation_id
         if self.runtime_load_thread is not None:
             return
         if self.engine is not None and self.engine.active_backend is None:
@@ -880,7 +880,7 @@ class AgentWorker(QObject):
             logger.warning("Rejected untyped assistant model switch")
             self.error.emit(f"Switch Failed: {message}")
             return
-        activation_id = self._activation_id(launch_spec)
+        activation_id = launch_spec.activation_id
         if self._generation_is_active() or self.runtime_load_thread is not None:
             message = "Wait for the active generation to finish or stop it."
             self._publish_runtime(
@@ -1002,11 +1002,3 @@ class AgentWorker(QObject):
             launch_spec=launch_spec,
             activation_id=activation_id,
         )
-
-    @staticmethod
-    def _activation_id(launch_spec: AssistantRuntimeLaunchSpec) -> int:
-        try:
-            activation_id = int(getattr(launch_spec, "activation_id", 0))
-        except (TypeError, ValueError):
-            return 0
-        return max(0, activation_id)

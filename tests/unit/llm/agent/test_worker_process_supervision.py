@@ -33,7 +33,6 @@ from XBrainLab.ui.components.assistant_runtime_coordinator import (
     AssistantRuntimeCoordinator,
 )
 from XBrainLab.ui.components.assistant_runtime_lifecycle import (
-    AssistantRuntimeActivationRequest,
     AssistantRuntimeLifecycle,
 )
 
@@ -149,12 +148,10 @@ def test_failed_replacement_reports_unloaded_to_runtime_coordinator(qtbot, monke
             model_id=initial_spec.model_id,
         )
     )
-    target = AssistantRuntimeActivationRequest.from_launch_spec(
-        replace(
-            initial_spec,
-            model_id="ibm-granite/granite-3.3-2b-instruct",
-            requested_model_id="ibm-granite/granite-3.3-2b-instruct",
-        ),
+    target = replace(
+        initial_spec,
+        model_id="ibm-granite/granite-3.3-2b-instruct",
+        requested_model_id="ibm-granite/granite-3.3-2b-instruct",
         activation_id=2,
     )
     failed = _FailedOwner(target.build_config())
@@ -164,7 +161,7 @@ def test_failed_replacement_reports_unloaded_to_runtime_coordinator(qtbot, monke
         worker_module, "LocalRuntimeProcessOwner", lambda _config: failed
     )
     monkeypatch.setattr(LLMConfig, "save_to_file", lambda _self: True)
-    coordinator.begin_loading(target, activation_id=2)
+    coordinator.begin_loading(target)
 
     worker.reinitialize_agent(target)
     qtbot.waitUntil(lambda: worker.runtime_load_thread is None, timeout=1_000)
@@ -213,9 +210,7 @@ def test_repeated_initialization_does_not_announce_allocated_owner_as_ready(
     qtbot, monkeypatch
 ):
     worker = AgentWorker()
-    spec = AssistantRuntimeActivationRequest.from_launch_spec(
-        _launch_spec(), activation_id=1
-    )
+    spec = replace(_launch_spec(), activation_id=1)
     owner = _BlockingLoadOwner(spec.build_config())
     monkeypatch.setattr(
         worker_module, "LocalRuntimeProcessOwner", lambda _config: owner
@@ -258,9 +253,7 @@ def test_load_terminal_retains_owner_until_failed_close_can_be_retried(
             return self.allow_close
 
     worker = AgentWorker()
-    spec = AssistantRuntimeActivationRequest.from_launch_spec(
-        _launch_spec(), activation_id=1
-    )
+    spec = replace(_launch_spec(), activation_id=1)
     owner = _UnstoppedOwner(spec.build_config())
     worker.engine = cast(Any, owner)
     worker._runtime_launch_spec = spec

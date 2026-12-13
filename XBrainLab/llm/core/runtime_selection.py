@@ -99,6 +99,12 @@ class AssistantRuntimeLaunchSpec:
     selection_detail: str
     settings: AssistantRuntimeSettingsSnapshot
     device_fallback_reason: str = field(default="", kw_only=True)
+    # Zero means untagged. The lifecycle tags the copy it dispatches.
+    activation_id: int = field(default=0, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if type(self.activation_id) is not int or self.activation_id < 0:
+            raise ValueError("activation id must be a non-negative integer")
 
     @property
     def backend_mode(self) -> str:

@@ -104,7 +104,7 @@ class _ImportEegToolWorker(AgentWorker):
                 initialized=True,
                 backend_mode=launch_spec.backend_mode,
                 model_id=launch_spec.model_id,
-                activation_id=self._activation_id(launch_spec),
+                activation_id=launch_spec.activation_id,
             )
         )
 

@@ -68,9 +68,6 @@ from XBrainLab.llm.core.runtime_selection import (
     AssistantRuntimeSelectionOutcome,
     AssistantRuntimeSettingsSnapshot,
 )
-from XBrainLab.ui.components.assistant_runtime_lifecycle import (
-    AssistantRuntimeActivationRequest,
-)
 
 
 @dataclass(frozen=True)
@@ -154,7 +151,7 @@ class WalkthroughAssistantController(QObject):
         self._pending: (
             AgentConfirmationRequest | AssistantPanelNavigationRequest | None
         ) = None
-        self._active_launch_spec: AssistantRuntimeActivationRequest | None = None
+        self._active_launch_spec: AssistantRuntimeLaunchSpec | None = None
         self._state_response = build_state_backed_assistant_response(None, {})
         self._responses: dict[str, tuple[str, str]] = {
             ASSISTANT_NORMAL_REQUEST: (
@@ -210,7 +207,7 @@ class WalkthroughAssistantController(QObject):
             AssistantResponsePresentation(text=text, correlation=correlation, kind=kind)
         )
 
-    def initialize(self, spec: AssistantRuntimeActivationRequest) -> None:
+    def initialize(self, spec: AssistantRuntimeLaunchSpec) -> None:
         self._active_launch_spec = spec
         self.events.append("initialize")
         self.publish_runtime("loading")
@@ -379,7 +376,7 @@ class WalkthroughAssistantController(QObject):
                 AssistantTurnTerminal(correlation=correlation, outcome=outcome)
             )
 
-    def set_model(self, spec: AssistantRuntimeActivationRequest) -> None:
+    def set_model(self, spec: AssistantRuntimeLaunchSpec) -> None:
         self._active_launch_spec = spec
         self.events.append(f"settings:model_selected:{spec.model_id}")
         self.publish_runtime("loading")

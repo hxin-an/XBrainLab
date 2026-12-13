@@ -169,32 +169,6 @@ def _rejected(command: str, message: str) -> RuntimeCommandAdmissionResult:
 
 
 @dataclass(frozen=True)
-class AssistantRuntimeActivationRequest(AssistantRuntimeLaunchSpec):
-    """Launch spec tagged with the lifecycle request allowed to finish it."""
-
-    activation_id: int
-
-    @classmethod
-    def from_launch_spec(
-        cls,
-        launch_spec: AssistantRuntimeLaunchSpec,
-        *,
-        activation_id: int,
-    ) -> AssistantRuntimeActivationRequest:
-        return cls(
-            backend=launch_spec.backend,
-            requested_backend_id=launch_spec.requested_backend_id,
-            requested_model_id=launch_spec.requested_model_id,
-            model_id=launch_spec.model_id,
-            outcome=launch_spec.outcome,
-            selection_detail=launch_spec.selection_detail,
-            settings=launch_spec.settings,
-            device_fallback_reason=launch_spec.device_fallback_reason,
-            activation_id=activation_id,
-        )
-
-
-@dataclass(frozen=True)
 class RuntimeActivationResult:
     """Observable activation result for the UI adapter."""
 
@@ -203,7 +177,6 @@ class RuntimeActivationResult:
     model_id: str = ""
     launch_spec: AssistantRuntimeLaunchSpec | None = None
     failure: AssistantRuntimeSelectionFailure | None = None
-    activation_id: int | None = None
 
     def __post_init__(self) -> None:
         if self.launch_spec is None:
@@ -211,9 +184,10 @@ class RuntimeActivationResult:
         if self.model_id and self.model_id != self.launch_spec.model_id:
             raise ValueError("Activation model must match its immutable launch spec.")
         object.__setattr__(self, "model_id", self.launch_spec.model_id)
-        request_id = getattr(self.launch_spec, "activation_id", None)
-        if request_id is not None:
-            object.__setattr__(self, "activation_id", int(request_id))
+
+    @property
+    def activation_id(self) -> int | None:
+        return (self.launch_spec.activation_id or None) if self.launch_spec else None
 
     @property
     def available(self) -> bool:
@@ -322,7 +296,6 @@ class AssistantRuntimeLifecycle(QObject):
         self._turn_delivery_timeout_ms = max(1, int(turn_delivery_timeout_ms))
         self._turn_delivery_watchdog: QTimer | None = None
         self._delivery_watchdog_correlation: AssistantTurnCorrelation | None = None
-        self._last_activation_request: AssistantRuntimeActivationRequest | None = None
         self._active_turn: AssistantTurnCorrelation | None = None
         self._last_released_turn: AssistantTurnCorrelation | None = None
         self._stop_requested_for: AssistantTurnCorrelation | None = None
@@ -535,21 +508,7 @@ class AssistantRuntimeLifecycle(QObject):
             raise RuntimeError("Assistant runtime resolution returned no outcome.")
 
         if not self._initialized or self._controller is None:
-            if not self.start(launch_spec=launch_spec):
-                message = self.current.error or self._START_FAILURE_MESSAGE
-                return RuntimeActivationResult(
-                    RuntimeActivationStatus.UNAVAILABLE,
-                    message=message,
-                    launch_spec=self._last_activation_request,
-                )
-            activation_request = self._last_activation_request
-            if activation_request is None:  # pragma: no cover - start invariant
-                raise RuntimeError("Assistant startup did not register activation.")
-            return RuntimeActivationResult(
-                RuntimeActivationStatus.STARTED,
-                message=activation_request.selection_detail,
-                launch_spec=activation_request,
-            )
+            return self._start_model(launch_spec)
 
         if (
             self.current.initialized
@@ -563,8 +522,6 @@ class AssistantRuntimeLifecycle(QObject):
                 launch_spec=launch_spec,
             )
 
-        if self.turn_in_flight:
-            return self._busy_activation_result()
         return self._queue_model_switch(launch_spec)
 
     def activate_persisted(self) -> RuntimeActivationResult:
@@ -584,44 +541,55 @@ class AssistantRuntimeLifecycle(QObject):
         launch_spec: AssistantRuntimeLaunchSpec | None = None,
     ) -> bool:
         """Create, publish, bind, and initialize the controller exactly once."""
-        if self._initialized:
-            return True
+        return self._initialized or self._start_model(launch_spec).available
+
+    def _can_start(self, action: str) -> bool:
         if not self._lifecycle_is_open:
             self.mark_unavailable(self._admission_failure_message())
             return False
         if self._startup_cleanup_via_dispatcher is not None:
             self.mark_unavailable(
                 "The previous assistant startup did not finish shutting down. "
-                "Restart XBrainLab before trying to start the assistant again."
+                f"Restart XBrainLab before {action}."
             )
             return False
+        return True
 
+    def _start_model(
+        self, launch_spec: AssistantRuntimeLaunchSpec | None
+    ) -> RuntimeActivationResult:
+        if not self._can_start("trying to start the assistant again"):
+            return RuntimeActivationResult(
+                RuntimeActivationStatus.UNAVAILABLE, self.current.error
+            )
         if launch_spec is None:
             resolution = self.preview_launch(self.load_config())
             if resolution.failure is not None:
                 self.mark_unavailable(resolution.failure.message)
-                return False
+                return self._unavailable_result(resolution.failure)
             launch_spec = resolution.launch_spec
         if launch_spec is None:  # pragma: no cover - resolution invariant
             raise RuntimeError("Assistant runtime resolution returned no launch spec.")
 
-        activation_request = self._begin_activation(launch_spec)
-        return self._start_bound_controller(activation_request)
+        request = self._begin_activation(launch_spec)
+        if not self._start_bound_controller(request):
+            return RuntimeActivationResult(
+                RuntimeActivationStatus.UNAVAILABLE,
+                self.current.error or self._START_FAILURE_MESSAGE,
+                launch_spec=request,
+            )
+        return RuntimeActivationResult(
+            RuntimeActivationStatus.STARTED,
+            request.selection_detail,
+            launch_spec=request,
+        )
 
     def start_diagnostics(self) -> bool:
         """Start the existing command transport without a generation engine."""
         if self._initialized:
             return self._diagnostic_only
-        if not self._lifecycle_is_open:
-            self.mark_unavailable(self._admission_failure_message())
+        if not self._can_start("running diagnostics again"):
             return False
-        if self._startup_cleanup_via_dispatcher is not None:
-            self.mark_unavailable(
-                "The previous assistant startup did not finish shutting down. "
-                "Restart XBrainLab before running diagnostics again."
-            )
-            return False
-
         if not self._start_bound_controller(None):
             return False
         self._coordinator.accept_worker_snapshot(
@@ -636,7 +604,7 @@ class AssistantRuntimeLifecycle(QObject):
 
     def _start_bound_controller(
         self,
-        activation_request: AssistantRuntimeActivationRequest | None,
+        activation_request: AssistantRuntimeLaunchSpec | None,
     ) -> bool:
         """Create and bind the one controller used by normal and debug startup."""
         controller: object | None = None
@@ -860,16 +828,9 @@ class AssistantRuntimeLifecycle(QObject):
     def _begin_activation(
         self,
         launch_spec: AssistantRuntimeLaunchSpec,
-    ) -> AssistantRuntimeActivationRequest:
-        request = AssistantRuntimeActivationRequest.from_launch_spec(
-            launch_spec,
-            activation_id=next(self._activation_ids),
-        )
-        self._last_activation_request = request
-        self._coordinator.begin_loading(
-            request,
-            activation_id=request.activation_id,
-        )
+    ) -> AssistantRuntimeLaunchSpec:
+        request = replace(launch_spec, activation_id=next(self._activation_ids))
+        self._coordinator.begin_loading(request)
         self._arm_activation_watchdog(request.activation_id)
         return request
 

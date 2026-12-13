@@ -31,7 +31,6 @@ from XBrainLab.llm.core.runtime_selection import (
     AssistantRuntimeSelectionFailureCode,
 )
 from XBrainLab.ui.components.assistant_runtime_lifecycle import (
-    AssistantRuntimeActivationRequest,
     AssistantRuntimeLifecycle,
     AssistantRuntimeLifecycleState,
     RuntimeActivationStatus,
@@ -1326,7 +1325,7 @@ def test_model_switch_registers_expected_activation_before_dispatch(
         def set_model(self, launch_spec: AssistantRuntimeLaunchSpec) -> bool:
             assert lifecycle.current.phase is AssistantRuntimePhase.LOADING
             assert lifecycle.current.model_id == launch_spec.model_id
-            assert isinstance(launch_spec, AssistantRuntimeActivationRequest)
+            assert launch_spec.activation_id > 0
             assert lifecycle.expected_activation_id == launch_spec.activation_id
             return super().set_model(launch_spec)
 

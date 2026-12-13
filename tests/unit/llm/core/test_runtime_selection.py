@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
@@ -52,6 +52,10 @@ def test_resolver_freezes_the_exact_launch_selection_and_settings(
     assert spec.requested_model_id == primary
     assert spec.model_id == primary
     assert spec.outcome is AssistantRuntimeSelectionOutcome.EXACT
+    assert spec.activation_id == 0
+    for invalid in (True, -1, "1"):
+        with pytest.raises(ValueError, match="activation id"):
+            replace(spec, activation_id=invalid)
 
     config.model_name = "microsoft/Phi-4-mini-instruct"
     config.temperature = 1.75
