@@ -425,10 +425,7 @@ def _prepare_capture_step(window, step_target) -> None:
             return
         if manager.chat_dock is not None:
             manager.chat_dock.show()
-        if hasattr(manager, "update_ai_btn_state"):
-            manager.update_ai_btn_state(True)
-        elif hasattr(window, "ai_btn"):
-            window.ai_btn.setChecked(True)
+        manager.update_ai_btn_state(True)
         return
 
     open_workflow_panel(window, step_target)

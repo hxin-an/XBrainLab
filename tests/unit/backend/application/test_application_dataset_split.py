@@ -109,7 +109,7 @@ def test_deferred_dataset_replacement_failure_restores_previous_training_state(
     )
     monkeypatch.setattr(manager, "set_datasets", fail_after_partial_publication)
 
-    assert service.execute(SaveDatasetSplitCommand()).ok
+    assert service.execute(SaveDatasetSplitCommand()).ok is True
     assert manager.datasets == [old_dataset]
     assert manager.dataset_generator is old_generator
     assert service.study.training_manager.trainer is old_trainer

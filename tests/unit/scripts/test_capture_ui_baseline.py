@@ -252,6 +252,7 @@ def test_prepare_capture_step_opens_ai_dock_on_dataset_page(qapp):
     window = SimpleNamespace(
         switch_page=switch_page,
         agent_manager=agent_manager,
+        ai_btn=object(),  # Only the manager may update this button.
     )
 
     _prepare_capture_step(window, AI_DOCK_STEP)
