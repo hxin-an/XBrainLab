@@ -4,7 +4,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, QThread
 from PyQt6.QtWidgets import (
@@ -116,9 +116,6 @@ from .saliency_views.map_view import SaliencyMapWidget
 from .saliency_views.plot_3d_view import Saliency3DPlotWidget
 from .saliency_views.spectrogram_view import SaliencySpectrogramWidget
 from .saliency_views.topomap_view import SaliencyTopographicMapWidget
-
-if TYPE_CHECKING:
-    from XBrainLab.ui.application_capabilities import ApplicationUiRuntime
 
 _SaliencyView = BaseSaliencyView | Saliency3DPlotWidget
 
@@ -597,7 +594,7 @@ class VisualizationPanel(BasePanel):
             snapshot_getter=lambda operation_id: get_application_operation(
                 self,
                 operation_id,
-                runtime=cast("ApplicationUiRuntime", self._action_port),
+                runtime=self._action_port,
             ),
             canceller=self._cancel_owned_saliency_operation,
         )
@@ -902,7 +899,7 @@ class VisualizationPanel(BasePanel):
             cancel_application_operation(
                 self,
                 operation_id,
-                runtime=cast("ApplicationUiRuntime", self._action_port),
+                runtime=self._action_port,
             )
         job = self._saliency_render_job
         if job is not None:
@@ -910,7 +907,7 @@ class VisualizationPanel(BasePanel):
             cancel_application_operation(
                 self,
                 job.operation_id,
-                runtime=cast("ApplicationUiRuntime", self._query_port),
+                runtime=self._query_port,
             )
         for widget in tuple(self._native_render_bindings):
             self._cancel_native_render_binding(widget)
@@ -1299,7 +1296,7 @@ class VisualizationPanel(BasePanel):
         operation = begin_saliency_render_operation(
             self,
             replace(request, normalize=False),
-            runtime=cast("ApplicationUiRuntime", runtime),
+            runtime=runtime,
         )
         if operation is None:
             self._set_saliency_render_status(self._current_saliency_view(), "failed")
@@ -1354,7 +1351,7 @@ class VisualizationPanel(BasePanel):
                     self,
                     operation.operation_id,
                     message=failure_message,
-                    runtime=cast("ApplicationUiRuntime", runtime),
+                    runtime=runtime,
                 )
             self._saliency_render_job = None
             self._saliency_operation_presenter.refresh()
@@ -1765,7 +1762,7 @@ class VisualizationPanel(BasePanel):
                     expected_publication_generation=(
                         publication.generation if publication is not None else None
                     ),
-                    runtime=cast("ApplicationUiRuntime", action_port),
+                    runtime=action_port,
                 )
                 if action_port is not None and publication is not None
                 else None
@@ -1944,7 +1941,7 @@ class VisualizationPanel(BasePanel):
                 on_result=handle_result,
                 on_error=handle_error,
                 busy_target=self,
-                runtime=cast("ApplicationUiRuntime", self._action_port),
+                runtime=self._action_port,
                 expected_publication_generation=expected_publication_generation,
                 on_operation_started=bind_operation,
             )
@@ -2088,7 +2085,7 @@ class VisualizationPanel(BasePanel):
         return enter_saliency_render_commit_operation(
             self,
             binding.operation_id,
-            runtime=cast("ApplicationUiRuntime", self._query_port),
+            runtime=self._query_port,
         )
 
     def _on_native_render_terminal(
@@ -2138,7 +2135,7 @@ class VisualizationPanel(BasePanel):
         accepted = cancel_application_operation(
             self,
             operation_id,
-            runtime=cast("ApplicationUiRuntime", self._action_port),
+            runtime=self._action_port,
         )
         if not accepted:
             return False
@@ -2170,7 +2167,7 @@ class VisualizationPanel(BasePanel):
             normalized_operation_id,
             phase,
             message=message,
-            runtime=cast("ApplicationUiRuntime", self._query_port),
+            runtime=self._query_port,
         )
 
     def _on_lazy_saliency_configured(
@@ -2970,7 +2967,7 @@ class VisualizationPanel(BasePanel):
             on_error=accept_error,
             busy_target=self.tabs,
             expected_publication_generation=publication.generation,
-            runtime=cast("ApplicationUiRuntime", action_port),
+            runtime=action_port,
         )
         if not started and self._active_application_summary_request is request:
             self._active_application_summary_request = None

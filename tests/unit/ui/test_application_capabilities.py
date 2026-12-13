@@ -155,11 +155,6 @@ class _ApplicationRuntimeFake:
             else None
         )
 
-    def get_saliency_render(self, request: Any) -> Any:
-        raise AssertionError(
-            f"saliency render was not configured for this fake: {request!r}",
-        )
-
     def request_shutdown_fence(self) -> None:
         self.shutdown_requests += 1
 
@@ -220,7 +215,7 @@ def test_saved_preview_callback_resolves_current_desktop_service():
             return renderer
 
     host = Host()
-    runtime = application_capabilities._StudyApplicationUiRuntime(Study(), ref(host))
+    runtime = application_capabilities.ApplicationUiRuntime(Study(), ref(host))
     cancel = runtime.cancel_dataset_split_preview
     calls = []
     for name in ("first", "replacement"):
@@ -274,7 +269,7 @@ def test_unsubscribe_after_desktop_destruction_leaves_service_closed(
     study = Study()
     host = QWidget()
     host_ref = ref(host)
-    runtime = application_capabilities._StudyApplicationUiRuntime(study, host_ref)
+    runtime = application_capabilities.ApplicationUiRuntime(study, host_ref)
     if previously_open:
         get_application_service(study).close()
     del host
@@ -290,7 +285,7 @@ def test_unsubscribe_removes_callback_from_live_service_after_desktop_destructio
 ) -> None:
     study = Study()
     host = QWidget()
-    runtime = application_capabilities._StudyApplicationUiRuntime(study, ref(host))
+    runtime = application_capabilities.ApplicationUiRuntime(study, ref(host))
     service = get_application_service(study)
     received: list[str] = []
     callback = received.append
@@ -311,7 +306,7 @@ def test_unsubscribe_removes_callback_from_live_service_after_desktop_destructio
 def test_study_runtime_accepts_prospective_training_device(device: str) -> None:
     study = Study()
     service = get_application_service(study)
-    runtime = application_capabilities._StudyApplicationUiRuntime(study)
+    runtime = application_capabilities.ApplicationUiRuntime(study)
     try:
         if device.strip():
             recommendation = runtime.get_training_recommendation(

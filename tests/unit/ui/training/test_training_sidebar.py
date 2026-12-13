@@ -14,7 +14,10 @@ from XBrainLab.backend.application import (
     ConfigureTrainingCommand,
     ErrorType,
 )
-from XBrainLab.backend.application.capabilities import CommandCapability
+from XBrainLab.backend.application.capabilities import (
+    CapabilityPolicy,
+    CommandCapability,
+)
 from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitContext,
     DatasetSplitContextPublication,
@@ -37,6 +40,7 @@ from XBrainLab.backend.application.resource_guard import (
     TrainingResourcePreviewResult,
 )
 from XBrainLab.backend.application.resource_preflight import ResourcePreflightView
+from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.application.training_recommendation import (
     TrainingRecommendation,
     TrainingRecommendationField,
@@ -63,51 +67,28 @@ from XBrainLab.backend.training.option import (
 from XBrainLab.ui.application_capabilities import (
     CommandReviewContext,
     DatasetSplitDialogBinding,
-    application_ui_runtime,
     get_dataset_split_dialog_binding,
 )
 from XBrainLab.ui.interaction_outcome import InteractionStatus
+from XBrainLab.ui.panels.training.panel import TrainingPanel
 from XBrainLab.ui.panels.training.sidebar import TrainingSidebar
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 
 
 @pytest.fixture
 def sidebar(qtbot):
-    panel_mock = MagicMock()
-    # Mock main_window on panel for AggregateInfoPanel access
-    main_window = QMainWindow()
+    window = QMainWindow()
+    qtbot.addWidget(window)
     study = Study()
-    cast(Any, main_window).study = study
-    panel_mock.main_window = main_window
-    runtime = application_ui_runtime(main_window)
-    assert runtime is not None
-    panel_mock._publication_port = runtime
-    panel_mock._action_port = runtime
-    panel_mock._query_port = runtime
-
-    widget = TrainingSidebar(panel_mock, parent=None)
-    qtbot.addWidget(widget)
-    return widget
-
-
-@pytest.fixture
-def real_study_sidebar(qtbot):
-    study = Study()
-
-    main_window = QMainWindow()
-    cast(Any, main_window).study = study
-    qtbot.addWidget(main_window)
-
-    panel = MagicMock()
-    panel.main_window = main_window
-    runtime = application_ui_runtime(main_window)
-    assert runtime is not None
-    panel._publication_port = runtime
-    panel._action_port = runtime
-    panel._query_port = runtime
-    widget = TrainingSidebar(panel, parent=None)
-    qtbot.addWidget(widget)
-    return widget, study
+    cast(Any, window).study = study
+    service = get_application_service(study)
+    panel = TrainingPanel(window)
+    window.setCentralWidget(panel)
+    try:
+        yield panel.sidebar
+    finally:
+        panel.close()
+        service.close()
 
 
 def _training_preflight(
@@ -524,8 +505,7 @@ def test_init_ui(sidebar):
 
 def test_model_selection_receives_typed_training_query_port(sidebar):
     query_port = MagicMock()
-    sidebar.panel.__dict__["_query_port"] = query_port
-    sidebar.panel._typed_port_mode = True
+    sidebar.panel._query_port = query_port
 
     with patch(
         "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog",
@@ -566,7 +546,7 @@ def test_resource_confirmation_message_preserves_risk_labels(sidebar, risk, labe
 
 
 def test_execution_section_does_not_show_persistent_resource_status(sidebar, qtbot):
-    sidebar.show()
+    sidebar.window().show()
     qtbot.waitUntil(sidebar.isVisible)
     visible_text = " ".join(
         label.text() for label in sidebar.findChildren(QLabel) if label.isVisible()
@@ -830,10 +810,6 @@ def test_start_training_confirmation_keeps_the_reviewed_publication_generation(
                 publication_generation=61,
             ),
         ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-            return_value=capability,
-        ),
         patch.object(sidebar, "_training_option_snapshot", return_value={}),
         patch(
             "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
@@ -875,10 +851,6 @@ def test_training_settings_bind_snapshot_and_apply_to_one_reviewed_generation(
                 capability=capability,
                 publication_generation=71,
             ),
-        ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-            return_value=capability,
         ),
         patch.object(sidebar, "_training_option_snapshot", return_value={}),
         patch("XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog") as dialog,
@@ -940,9 +912,7 @@ def test_training_setting_prefills_backend_recommendation_then_explicit_proposal
         },
     )
     query_port.get_training_recommendation.return_value = recommendation
-    sidebar.panel._typed_port_mode = True
     sidebar.panel._query_port = query_port
-    sidebar.panel._publication_port = MagicMock()
     captured: dict[str, Any] = {}
     completed = SimpleNamespace(status="completed")
 
@@ -1021,9 +991,7 @@ def test_training_setting_recommendation_unavailable_still_opens_dialog(sidebar)
     query_port.get_training_recommendation.side_effect = PreconditionError(
         "Recommendation context is changing."
     )
-    sidebar.panel._typed_port_mode = True
     sidebar.panel._query_port = query_port
-    sidebar.panel._publication_port = MagicMock()
 
     with (
         patch(
@@ -1070,7 +1038,6 @@ def test_device_recommendation_uses_same_detached_publication_context(sidebar):
     )
     query_port = MagicMock()
     query_port.get_training_recommendation.side_effect = [cpu, gpu]
-    sidebar.panel._typed_port_mode = True
     sidebar.panel._query_port = query_port
 
     cpu_result = sidebar._training_setting_recommendation(
@@ -1123,9 +1090,7 @@ def test_configure_training_previews_selected_model_recommendation_before_commit
         warnings=(),
     )
     query_port.get_training_recommendation.return_value = attention_recommendation
-    sidebar.panel._typed_port_mode = True
     sidebar.panel._query_port = query_port
-    sidebar.panel._publication_port = MagicMock()
     model_holder = MagicMock()
     model_holder.model_id = "braindecode.eegconformer"
     model_holder.model_params_map = {"n_filters_time": 40}
@@ -1206,7 +1171,6 @@ def test_training_dialog_queries_keep_one_model_and_publication_draft(
         diagnostics={"state": {"training": {"training_option": {"batch_size": 8}}}},
     )
     query_port.get_training_recommendation.return_value = None
-    sidebar.panel._typed_port_mode = True
     sidebar.panel._query_port = query_port
     model_holder = MagicMock()
     model_holder.model_id = "braindecode.eegconformer"
@@ -1416,375 +1380,98 @@ def test_stop_result_waits_for_stopped_publication_to_disable_control(sidebar):
     assert sidebar.btn_stop.isEnabled() is False
 
 
-def test_training_capability_blocks_start_without_rendering_readiness(sidebar, qtbot):
-    capability = CommandCapability(
-        command_name="train",
-        enabled=False,
-        reasons=[
-            "Generate datasets before training.",
-            "Select a model before training.",
-        ],
-    )
-    publication = SimpleNamespace(
-        usable=True,
-        state=SimpleNamespace(
-            active_dataset=SimpleNamespace(
-                has_raw_data=True,
-                has_preprocessed_data=True,
-                has_epoch_data=True,
-                has_datasets=False,
-            ),
-            active_training=SimpleNamespace(
-                has_model=False,
-                has_training_option=False,
-            ),
-        ),
-        effective_capabilities={CommandName.TRAIN: capability},
-    )
-
-    with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-            return_value=publication,
-        ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-            side_effect=AssertionError(
-                "readiness must use the capability from the same publication",
-            ),
-        ),
-    ):
-        sidebar.check_ready_to_train()
-        qtbot.wait(0)
-        assert not sidebar.btn_start.isEnabled()
-        assert "Generate datasets before training." in sidebar.btn_start.toolTip()
-        assert sidebar.findChild(QGroupBox, "TrainingReadiness") is None
+def _availability(sidebar, *capabilities):
+    publication = sidebar.panel._publication_port.get_view_publication()
+    policy = CapabilityPolicy({item.command_name: item for item in capabilities})
+    return replace(publication, capabilities=policy)
 
 
 @pytest.mark.parametrize(
-    (
-        "raw",
-        "preprocessed",
-        "epochs",
-        "split",
-        "model",
-        "settings",
-        "capability_enabled",
-        "capability_reason",
-    ),
+    "reason",
     [
-        pytest.param(
-            False,
-            False,
-            False,
-            False,
-            False,
-            False,
-            False,
-            "Import EEG data before training.",
-            id="import",
-        ),
-        pytest.param(
-            True,
-            False,
-            False,
-            False,
-            False,
-            False,
-            False,
-            "Preprocess the imported EEG data before training.",
-            id="preprocess",
-        ),
-        pytest.param(
-            True,
-            True,
-            False,
-            False,
-            False,
-            False,
-            False,
-            "Create EEG epochs before configuring training datasets.",
-            id="epochs-before-split",
-        ),
-        pytest.param(
-            True,
-            True,
-            True,
-            False,
-            False,
-            False,
-            False,
-            "Generate datasets before training.",
-            id="split",
-        ),
-        pytest.param(
-            True,
-            True,
-            True,
-            True,
-            False,
-            False,
-            False,
-            "Select a model before training.",
-            id="model",
-        ),
-        pytest.param(
-            True,
-            True,
-            True,
-            True,
-            True,
-            False,
-            False,
-            "Set training options before training.",
-            id="settings",
-        ),
-        pytest.param(
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            "",
-            id="ready",
-        ),
+        "Import EEG data before training.",
+        "Preprocess the imported EEG data before training.",
+        "Create EEG epochs before configuring training datasets.",
+        "Generate datasets before training.",
+        "Select a model before training.",
+        "Set training options before training.",
+        "",
     ],
 )
-def test_training_start_availability_uses_one_application_publication(
-    sidebar,
-    raw,
-    preprocessed,
-    epochs,
-    split,
-    model,
-    settings,
-    capability_enabled,
-    capability_reason,
-):
-    capability = CommandCapability(
-        command_name="train",
-        enabled=capability_enabled,
-        reasons=[capability_reason] if capability_reason else [],
+def test_training_start_uses_all_blockers_from_one_publication(sidebar, reason):
+    reasons = [reason, "Unrelated later blocker"] if reason else []
+    publication = _availability(
+        sidebar, CommandCapability("train", not reason, reasons)
     )
-    publication = SimpleNamespace(
-        usable=True,
-        state=SimpleNamespace(
-            active_dataset=SimpleNamespace(
-                has_raw_data=raw,
-                has_preprocessed_data=preprocessed,
-                has_epoch_data=epochs,
-                has_datasets=split,
-            ),
-            active_training=SimpleNamespace(
-                has_model=model,
-                has_training_option=settings,
-            ),
-        ),
-        effective_capabilities={CommandName.TRAIN: capability},
-    )
-    with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-            return_value=publication,
-        ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-            side_effect=AssertionError(
-                "readiness must use the capability from the same publication",
-            ),
-        ),
-    ):
-        sidebar.check_ready_to_train()
+    reads = []
 
-    assert sidebar.btn_start.isEnabled() is capability_enabled
-    expected_tooltip = "Start Training" if capability_enabled else capability_reason
-    assert expected_tooltip in sidebar.btn_start.toolTip()
+    def read():
+        reads.append(publication)
+        return publication
+
+    sidebar.panel._publication_port = SimpleNamespace(get_view_publication=read)
+    sidebar.check_ready_to_train()
+
+    assert len(reads) == 1
+    assert sidebar.btn_start.isEnabled() is (not reason)
+    assert sidebar.btn_start.toolTip() == ("\n".join(reasons) or "Start Training")
     assert sidebar.findChild(QGroupBox, "TrainingReadiness") is None
 
 
-def test_training_start_fails_closed_when_product_publication_is_unavailable(
-    sidebar,
-):
-    publication = SimpleNamespace(usable=False, state=None)
-    with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-            return_value=publication,
-        ),
-    ):
-        sidebar.check_ready_to_train()
-
-    assert not sidebar.btn_start.isEnabled()
-    assert sidebar.btn_start.toolTip() == "Training state is unavailable right now."
-    assert sidebar.findChild(QGroupBox, "TrainingReadiness") is None
-
-
-def test_clear_history_button_uses_same_publication_capability(sidebar):
-    train_capability = CommandCapability(
-        command_name=CommandName.TRAIN.value,
-        enabled=False,
-        reasons=["Training is running."],
+def test_start_and_clear_follow_committed_policy_even_after_ack(sidebar):
+    clear = CommandCapability(
+        CommandName.CLEAR_TRAINING_HISTORY.value,
+        False,
+        ["Stop training before clearing history."],
     )
-    clear_capability = CommandCapability(
-        command_name=CommandName.CLEAR_TRAINING_HISTORY.value,
-        enabled=False,
-        reasons=["Stop training before clearing history."],
-    )
-    capabilities = {
-        CommandName.TRAIN: train_capability,
-        CommandName.CLEAR_TRAINING_HISTORY: clear_capability,
-    }
-    publication = SimpleNamespace(
-        usable=True,
-        state=SimpleNamespace(
-            active_dataset=SimpleNamespace(
-                has_raw_data=True,
-                has_preprocessed_data=True,
-                has_epoch_data=True,
-                has_datasets=True,
-            ),
-            active_training=SimpleNamespace(
-                has_model=True,
-                has_training_option=True,
-            ),
-        ),
-        effective_capabilities=capabilities,
-    )
-
-    sidebar.check_ready_to_train(publication=publication)
-
-    assert sidebar.btn_clear.isEnabled() is False
+    train = CommandCapability("train", False, ["Select a model before training."])
+    blocked = _availability(sidebar, train, clear)
+    sidebar.check_ready_to_train(publication=blocked)
+    assert not sidebar.btn_clear.isEnabled()
     assert sidebar.btn_clear.toolTip() == "Stop training before clearing history."
+    assert not sidebar.btn_start.isEnabled()
+    _deliver_start_ack(sidebar)
+    assert not sidebar.btn_start.isEnabled()
+    assert not sidebar.btn_clear.isEnabled()
 
-    capabilities[CommandName.CLEAR_TRAINING_HISTORY] = CommandCapability(
-        command_name=CommandName.CLEAR_TRAINING_HISTORY.value,
-        enabled=True,
-    )
-    sidebar.check_ready_to_train(publication=publication)
+    can_clear = replace(clear, enabled=True, reasons=[])
+    sidebar.check_ready_to_train(publication=_availability(sidebar, train, can_clear))
+    assert not sidebar.btn_start.isEnabled()
+    assert sidebar.btn_clear.isEnabled()
+    assert sidebar.btn_clear.toolTip() == "Clear training history"
 
-    assert sidebar.btn_clear.isEnabled() is True
+    ready = _availability(sidebar, replace(train, enabled=True, reasons=[]), can_clear)
+    sidebar.check_ready_to_train(publication=ready)
+    assert sidebar.btn_start.isEnabled()
+    assert sidebar.btn_start.toolTip() == "Start Training"
+    assert sidebar.btn_clear.isEnabled()
     assert sidebar.btn_clear.toolTip() == "Clear training history"
 
 
-def test_product_action_result_waits_for_the_next_publication(
-    real_study_sidebar,
-):
-    sidebar, *_ = real_study_sidebar
-    blocked_capability = CommandCapability(
-        command_name="train",
-        enabled=False,
-        reasons=["Select a model before training."],
-    )
-    ready_capability = CommandCapability(command_name="train", enabled=True)
-    dataset_state = SimpleNamespace(
-        has_raw_data=True,
-        has_preprocessed_data=True,
-        has_epoch_data=True,
-        has_datasets=True,
-    )
-    publications = (
-        SimpleNamespace(
-            usable=True,
-            state=SimpleNamespace(
-                active_dataset=dataset_state,
-                active_training=SimpleNamespace(
-                    has_model=False,
-                    has_training_option=True,
-                ),
-            ),
-            effective_capabilities={CommandName.TRAIN: blocked_capability},
-        ),
-        SimpleNamespace(
-            usable=True,
-            state=SimpleNamespace(
-                active_dataset=dataset_state,
-                active_training=SimpleNamespace(
-                    has_model=True,
-                    has_training_option=True,
-                ),
-            ),
-            effective_capabilities={CommandName.TRAIN: ready_capability},
-        ),
-    )
-    panel = sidebar.panel
-    main_window = sidebar.main_window
-    cast(Any, main_window).training_panel = panel
-    with patch(
-        "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-        side_effect=publications,
-    ):
-        sidebar.check_ready_to_train()
-        assert not sidebar.btn_start.isEnabled()
-
-        # Command acknowledgement does not refresh controls; only the next
-        # committed publication may change this presentation.
-        panel.update_panel.assert_not_called()
-        assert not sidebar.btn_start.isEnabled()
-
-        sidebar.check_ready_to_train()
-
-    assert sidebar.btn_start.isEnabled()
-    assert sidebar.btn_start.toolTip() == "Start Training"
-
-
-def test_check_ready_to_train_rejects_enabled_capability_from_unusable_publication(
+def test_unavailable_or_malformed_publication_disables_previously_enabled_buttons(
     sidebar,
 ):
-    publication = SimpleNamespace(
-        usable=False,
-        state=None,
-        effective_capabilities={
-            CommandName.TRAIN: CommandCapability(
-                command_name="train",
-                enabled=True,
-            )
-        },
+    ready = _availability(
+        sidebar,
+        CommandCapability("train", True),
+        CommandCapability(CommandName.CLEAR_TRAINING_HISTORY.value, True),
     )
-
-    with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-            return_value=publication,
+    for unavailable in (
+        None,
+        replace(ready, stale=True),
+        replace(ready, verified=False),
+        SimpleNamespace(usable=False, effective_capabilities=ready.capabilities),
+        SimpleNamespace(
+            usable=True, effective_capabilities={CommandName.TRAIN: object()}
         ),
     ):
-        sidebar.check_ready_to_train()
-
-    assert not sidebar.btn_start.isEnabled()
-    assert sidebar.btn_start.toolTip() == "Training state is unavailable right now."
-    assert sidebar.findChild(QGroupBox, "TrainingReadiness") is None
-
-
-def test_check_ready_to_train_rejects_malformed_product_capability(sidebar):
-    publication = SimpleNamespace(
-        usable=True,
-        state=SimpleNamespace(
-            active_dataset=SimpleNamespace(
-                has_raw_data=True,
-                has_preprocessed_data=True,
-                has_epoch_data=True,
-                has_datasets=True,
-            ),
-            active_training=SimpleNamespace(
-                has_model=True,
-                has_training_option=True,
-            ),
-        ),
-        effective_capabilities={CommandName.TRAIN: object()},
-    )
-
-    with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-            return_value=publication,
-        ),
-    ):
-        sidebar.check_ready_to_train()
-
-    assert not sidebar.btn_start.isEnabled()
-    assert sidebar.btn_start.toolTip() == "Training state is unavailable right now."
-    assert sidebar.findChild(QGroupBox, "TrainingReadiness") is None
+        sidebar.check_ready_to_train(publication=ready)
+        assert sidebar.btn_start.isEnabled() and sidebar.btn_clear.isEnabled()
+        sidebar.check_ready_to_train(publication=unavailable)
+        assert not sidebar.btn_start.isEnabled()
+        assert not sidebar.btn_clear.isEnabled()
+        assert sidebar.btn_start.toolTip() == "Training state is unavailable right now."
+        assert sidebar.findChild(QGroupBox, "TrainingReadiness") is None
 
 
 @pytest.mark.parametrize(
@@ -1802,12 +1489,10 @@ def test_check_ready_to_train_rejects_malformed_product_capability(sidebar):
     ],
 )
 def test_training_configuration_fails_before_dialog_without_product_review(
-    real_study_sidebar,
+    sidebar,
     action_name,
     review_context,
 ):
-    sidebar, _study = real_study_sidebar
-
     with (
         patch(
             "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
@@ -1834,9 +1519,8 @@ def test_training_configuration_fails_before_dialog_without_product_review(
 
 
 def test_start_training_fails_before_dispatch_when_product_review_disappears(
-    real_study_sidebar,
+    sidebar,
 ):
-    sidebar, _study = real_study_sidebar
     enabled = CommandCapability(command_name="train", enabled=True)
 
     with (
@@ -1858,9 +1542,8 @@ def test_start_training_fails_before_dispatch_when_product_review_disappears(
 
 
 def test_clear_history_fails_before_confirmation_when_publication_disappears(
-    real_study_sidebar,
+    sidebar,
 ):
-    sidebar, _study = real_study_sidebar
     enabled = CommandCapability(
         command_name=CommandName.CLEAR_TRAINING_HISTORY.value,
         enabled=True,
@@ -2235,10 +1918,8 @@ def test_split_confirmation_keeps_model_and_training_settings_responsive(sidebar
 
 
 def test_data_splitting_context_fails_closed_when_product_binding_disappears(
-    real_study_sidebar,
+    sidebar,
 ):
-    sidebar, _study = real_study_sidebar
-
     with (
         patch(
             "XBrainLab.ui.panels.training.sidebar.get_dataset_split_dialog_binding",

@@ -17,7 +17,6 @@ from XBrainLab.backend.application.commands import (
     QueryStateCommand,
 )
 from XBrainLab.backend.application.errors import PreconditionError
-from XBrainLab.backend.application.owned_work import OwnedWorkKind
 from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.study import Study
@@ -33,8 +32,6 @@ from XBrainLab.ui.interaction_outcome import (
 if TYPE_CHECKING:
     from XBrainLab.backend.application.dataset_split_preview import (
         DatasetSplitContext,
-        DatasetSplitContextPublication,
-        DatasetSplitContextRequest,
         DatasetSplitPreviewPublication,
         DatasetSplitPreviewRequest,
     )
@@ -83,28 +80,6 @@ class ControllerCompatibilityUnavailableError(RuntimeError):
     """Raised when an application review context cannot be resolved safely."""
 
 
-class DatasetSplitQueryPort(Protocol):
-    """Narrow detached read/cancellation port used by dataset splitting."""
-
-    def get_dataset_split_context(
-        self,
-        request: DatasetSplitContextRequest,
-    ) -> DatasetSplitContextPublication:
-        """Return detached split choices for one application generation."""
-        ...
-
-    def get_dataset_split_preview(
-        self,
-        request: DatasetSplitPreviewRequest,
-    ) -> DatasetSplitPreviewPublication:
-        """Return detached speculative split rows."""
-        ...
-
-    def cancel_dataset_split_preview(self, request_id: str) -> bool:
-        """Cancel one application-owned speculative preview."""
-        ...
-
-
 class _PublicationReader(Protocol):
     def get_view_publication(self) -> ApplicationViewPublication:
         """Return one committed state/capability publication."""
@@ -138,19 +113,10 @@ class ApplicationCommandPort(Protocol):
         command: Command,
         *,
         expected_publication_generation: int | None = None,
+        reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
+        operation_id: str | None = None,
     ) -> CommandResult:
         """Execute one generation-bound command through ApplicationService."""
-        ...
-
-
-class PreprocessQueryPort(_PublicationReader, Protocol):
-    """Narrow detached read port used by the Preprocess panel."""
-
-    def get_preprocess_render(
-        self,
-        request: PreprocessRenderRequest,
-    ) -> PreprocessRenderPublication:
-        """Return one bounded detached signal publication."""
         ...
 
 
@@ -245,13 +211,6 @@ class TrainingTransientProgressPort(Protocol):
 class VisualizationQueryPort(_PublicationReader, Protocol):
     """Narrow read port used by the Visualization panel."""
 
-    def get_saliency_render(
-        self,
-        request: SaliencyRenderRequest,
-    ) -> SaliencyRenderPublication:
-        """Return one detached saliency render publication."""
-        ...
-
     def begin_saliency_render(
         self,
         request: SaliencyRenderRequest,
@@ -306,96 +265,18 @@ class DatasetSplitDialogBinding:
     initial_specification: DatasetSplitSpecification | None = None
 
 
-class ApplicationUiRuntime(
-    DatasetSplitQueryPort,
-    EvaluationQueryPort,
-    PreprocessQueryPort,
-    TrainingQueryPort,
-    ApplicationViewPublicationPort,
-    VisualizationQueryPort,
-    Protocol,
-):
-    """Application command boundary used by UI capability helpers."""
-
-    def execute(
-        self,
-        command: Command,
-        *,
-        expected_publication_generation: int | None = None,
-        reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
-        operation_id: str | None = None,
-    ) -> CommandResult:
-        """Execute a command, optionally bound to scheduled operation identity."""
-        ...
-
-    def begin_owned_operation(self, command: Command) -> OwnedOperationSnapshot:
-        """Allocate identity before asynchronous product work is scheduled."""
-        ...
-
-    def cancel_owned_operation(self, operation_id: str) -> bool:
-        """Request cooperative cancellation without waiting for command admission."""
-        ...
-
-    def get_owned_operation(self, operation_id: str) -> OwnedOperationSnapshot:
-        """Return immutable progress for one scheduled operation."""
-        ...
-
-    def get_active_owned_operation(
-        self,
-        kind: OwnedWorkKind,
-    ) -> OwnedOperationSnapshot | None:
-        """Return the oldest active operation of one product work kind."""
-        ...
-
-    def fail_owned_operation(
-        self,
-        operation_id: str,
-        *,
-        message: str,
-    ) -> OwnedOperationSnapshot:
-        """Terminate identity when its UI worker could not be scheduled."""
-        ...
-
-    def get_interpretation_review(
-        self,
-        *,
-        expected_identity: InterpretationReviewIdentity | None = None,
-    ) -> dict[str, Any]:
-        """Return the exact pending Data Import review payload."""
-        ...
-
-    def get_epoch_dialog_context(self) -> EpochDialogContext:
-        """Return one detached epoch setup bound to application truth."""
-        ...
-
-    def request_shutdown_fence(self) -> None:
-        """Close command admission before application shutdown."""
-        ...
-
-    def release_shutdown_fence(self) -> bool:
-        """Reopen command admission after a cancelled shutdown."""
-        ...
-
-    def wait_for_background_tasks(self, timeout: float | None = None) -> bool:
-        """Wait for application-owned background work at lifecycle boundaries."""
-        ...
-
-    def close(self) -> bool:
-        """Release the initialized application runtime after workers are idle."""
-        ...
-
-
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
+_Port = TypeVar("_Port")
 
 
 def _service_call(
     select: Callable[[ApplicationService], Callable[_P, _R]],
-) -> Callable[Concatenate[_StudyApplicationUiRuntime, _P], _R]:
+) -> Callable[Concatenate[ApplicationUiRuntime, _P], _R]:
     """Resolve the current service at invocation, even for saved preview callbacks."""
 
     def invoke(
-        runtime: _StudyApplicationUiRuntime, /, *args: _P.args, **kwargs: _P.kwargs
+        runtime: ApplicationUiRuntime, /, *args: _P.args, **kwargs: _P.kwargs
     ) -> _R:
         return select(runtime._service())(*args, **kwargs)
 
@@ -403,7 +284,7 @@ def _service_call(
 
 
 @dataclass(frozen=True)
-class _StudyApplicationUiRuntime:
+class ApplicationUiRuntime:
     """Production adapter from a genuine Study to ApplicationService."""
 
     study: Study
@@ -467,7 +348,6 @@ class _StudyApplicationUiRuntime:
     cancel_dataset_split_preview = _service_call(
         lambda service: service.cancel_dataset_split_preview
     )
-    get_saliency_render = _service_call(lambda service: service.get_saliency_render)
     begin_saliency_render = _service_call(lambda service: service.begin_saliency_render)
     prepare_saliency_render_variants = _service_call(
         lambda service: service.prepare_saliency_render_variants
@@ -662,7 +542,7 @@ def application_ui_runtime(context: Any) -> ApplicationUiRuntime | None:
     if not issubclass(type(study), Study):
         return None
     desktop_host = _find_desktop_runtime_host(context)
-    return _StudyApplicationUiRuntime(
+    return ApplicationUiRuntime(
         cast(Study, study),
         ref(desktop_host) if desktop_host is not None else None,
     )
@@ -689,9 +569,8 @@ def training_transient_ui_port(
 
 
 def _resolve_application_ui_runtime(
-    context: Any,
-    runtime: ApplicationUiRuntime | None,
-) -> ApplicationUiRuntime | None:
+    context: Any, runtime: _Port | None
+) -> _Port | ApplicationUiRuntime | None:
     return runtime if runtime is not None else application_ui_runtime(context)
 
 
@@ -732,7 +611,7 @@ def application_runtime_initialized(context: Any) -> bool:
 def get_application_view_publication(
     context: Any,
     *,
-    runtime: ApplicationUiRuntime | None = None,
+    runtime: _PublicationReader | None = None,
 ) -> ApplicationViewPublication | None:
     """Read one full state/capability publication for an atomic UI render."""
     application_runtime = _resolve_application_ui_runtime(context, runtime)
@@ -777,7 +656,7 @@ def get_command_capability(
     context: Any,
     command_name: CommandName | str,
     *,
-    runtime: ApplicationUiRuntime | None = None,
+    runtime: _PublicationReader | None = None,
 ) -> CommandCapability | None:
     """Read one command capability from the shared ApplicationService policy."""
     publication = get_application_view_publication(context, runtime=runtime)
@@ -788,7 +667,7 @@ def get_command_review_context(
     context: Any,
     command_name: CommandName | str,
     *,
-    runtime: ApplicationUiRuntime | None = None,
+    runtime: _PublicationReader | None = None,
 ) -> CommandReviewContext | None:
     """Bind a reviewed command capability to one immutable publication."""
     publication = get_application_view_publication(context, runtime=runtime)
@@ -863,7 +742,7 @@ def begin_saliency_render_operation(
     context: Any,
     request: SaliencyRenderRequest,
     *,
-    runtime: ApplicationUiRuntime | None = None,
+    runtime: VisualizationQueryPort | None = None,
 ) -> OwnedOperationSnapshot | None:
     """Allocate a backend RENDER operation before scheduling publication work."""
     application_runtime = _resolve_application_ui_runtime(context, runtime)
@@ -885,7 +764,7 @@ def prepare_saliency_render_variants_operation(
     request: SaliencyRenderRequest,
     *,
     include_normalized: bool,
-    runtime: ApplicationUiRuntime | None = None,
+    runtime: VisualizationQueryPort | None = None,
 ) -> tuple[SaliencyRenderPublication, SaliencyRenderPublication | None] | None:
     """Prepare raw/normalized saliency DTOs inside one owned lifecycle."""
     application_runtime = _resolve_application_ui_runtime(context, runtime)
@@ -904,7 +783,7 @@ def finish_saliency_render_operation(
     phase: str,
     *,
     message: str = "",
-    runtime: ApplicationUiRuntime | None = None,
+    runtime: VisualizationQueryPort | None = None,
 ) -> bool:
     """Commit the native renderer's exact terminal outcome."""
     application_runtime = _resolve_application_ui_runtime(context, runtime)
@@ -922,7 +801,7 @@ def enter_saliency_render_commit_operation(
     context: Any,
     operation_id: str,
     *,
-    runtime: ApplicationUiRuntime | None = None,
+    runtime: VisualizationQueryPort | None = None,
 ) -> bool:
     """Atomically admit one native canvas replacement."""
     application_runtime = _resolve_application_ui_runtime(context, runtime)
@@ -935,7 +814,7 @@ def begin_evaluation_render_operation(
     context: Any,
     request: EvaluationRenderRequest,
     *,
-    runtime: ApplicationUiRuntime | None = None,
+    runtime: EvaluationQueryPort | None = None,
 ) -> OwnedOperationSnapshot | None:
     """Allocate unified backend ownership before scheduling Evaluation work."""
     from XBrainLab.backend.application.evaluation_render import (  # noqa: PLC0415
@@ -963,7 +842,7 @@ def run_evaluation_render_operation(
     operation_id: str,
     request: EvaluationRenderRequest,
     *,
-    runtime: ApplicationUiRuntime | None = None,
+    runtime: EvaluationQueryPort | None = None,
 ) -> EvaluationRenderPublication | None:
     """Execute one Evaluation request inside its backend-owned lifecycle."""
     from XBrainLab.backend.application.evaluation_render import (  # noqa: PLC0415
@@ -1065,7 +944,7 @@ def is_stale_publication_result(result: Any) -> bool:
 
 
 def _execute_runtime_command(
-    runtime: ApplicationUiRuntime,
+    runtime: ApplicationCommandPort,
     command: Command,
     *,
     expected_publication_generation: int | None,
@@ -1103,7 +982,10 @@ def cancel_application_operation(
     context: Any,
     operation_id: str,
     *,
-    runtime: ApplicationUiRuntime | None = None,
+    runtime: ApplicationCommandPort
+    | EvaluationQueryPort
+    | VisualizationQueryPort
+    | None = None,
 ) -> bool:
     """Cancel one backend-owned operation without entering the command lock."""
     application_runtime = _resolve_application_ui_runtime(context, runtime)
@@ -1122,7 +1004,10 @@ def fail_application_operation(
     operation_id: str,
     *,
     message: str,
-    runtime: ApplicationUiRuntime | None = None,
+    runtime: ApplicationCommandPort
+    | EvaluationQueryPort
+    | VisualizationQueryPort
+    | None = None,
 ) -> bool:
     """Terminate ownership when a UI worker could not be scheduled."""
     application_runtime = _resolve_application_ui_runtime(context, runtime)
@@ -1141,7 +1026,7 @@ def get_application_operation(
     context: Any,
     operation_id: str,
     *,
-    runtime: ApplicationUiRuntime | None = None,
+    runtime: ApplicationCommandPort | None = None,
 ) -> OwnedOperationSnapshot | None:
     """Read lock-independent application progress for visible status surfaces."""
     application_runtime = _resolve_application_ui_runtime(context, runtime)
@@ -1156,7 +1041,7 @@ def get_application_operation(
 
 
 def _begin_runtime_operation(
-    runtime: ApplicationUiRuntime,
+    runtime: ApplicationCommandPort,
     command: Command,
 ) -> str | None:
     """Allocate product ownership when the supplied runtime supports it."""
@@ -1176,7 +1061,7 @@ def execute_application_command(
     *,
     expected_publication_generation: int | None = None,
     reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
-    runtime: ApplicationUiRuntime | None = None,
+    runtime: ApplicationCommandPort | None = None,
 ) -> CommandResult | None:
     """Execute an ApplicationService command for real Study-backed UI paths.
 
@@ -1265,7 +1150,7 @@ def execute_application_command_async(
     busy_target: Any | None = None,
     allow_during_shutdown: bool = False,
     expected_publication_generation: int | None = None,
-    runtime: ApplicationUiRuntime | None = None,
+    runtime: ApplicationCommandPort | None = None,
     on_operation_started: Callable[[str], None] | None = None,
 ) -> bool:
     """Execute an ApplicationService command outside the GUI thread.

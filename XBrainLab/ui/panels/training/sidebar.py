@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, cast
+from typing import Any
 
 from PyQt6.QtCore import QEvent, Qt, QTimer
 from PyQt6.QtWidgets import (
@@ -53,7 +53,6 @@ from XBrainLab.backend.training.option import class_map_fingerprint
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-    ApplicationUiRuntime,
     DatasetSplitDialogBinding,
     blocked_reason,
     cancel_application_operation,
@@ -195,7 +194,7 @@ class TrainingSidebar(QWidget):
             return None
         return get_application_view_publication(
             self,
-            runtime=cast(ApplicationUiRuntime, publication_port),
+            runtime=publication_port,
         )
 
     def _command_capability(self, command_name: CommandName | str):
@@ -205,7 +204,7 @@ class TrainingSidebar(QWidget):
         return get_command_capability(
             self,
             command_name,
-            runtime=cast(ApplicationUiRuntime, publication_port),
+            runtime=publication_port,
         )
 
     def _command_review_context(self, command_name: CommandName | str):
@@ -215,7 +214,7 @@ class TrainingSidebar(QWidget):
         return get_command_review_context(
             self,
             command_name,
-            runtime=cast(ApplicationUiRuntime, publication_port),
+            runtime=publication_port,
         )
 
     def _execute_action(self, command, **kwargs):
@@ -225,7 +224,7 @@ class TrainingSidebar(QWidget):
         return execute_application_command(
             self,
             command,
-            runtime=cast(ApplicationUiRuntime, action_port),
+            runtime=action_port,
             **kwargs,
         )
 
@@ -236,7 +235,7 @@ class TrainingSidebar(QWidget):
         return execute_application_command_async(
             self,
             command,
-            runtime=cast(ApplicationUiRuntime, action_port),
+            runtime=action_port,
             **kwargs,
         )
 
@@ -344,53 +343,36 @@ class TrainingSidebar(QWidget):
         """Check if all configurations are set and enable/disable start button."""
         if publication is _PUBLICATION_UNSET:
             publication = self._application_publication()
-        self._sync_clear_history_presentation(publication)
-        train_capability: CommandCapability | None = None
-        if publication is not None and bool(getattr(publication, "usable", False)):
-            train_capability = published_capability(
-                publication,
-                CommandName.TRAIN,
-            )
-        if train_capability is None:
-            self.btn_start.setEnabled(False)
-            self.btn_start.setToolTip("Training state is unavailable right now.")
+        unavailable = "Training state is unavailable right now."
+        if not getattr(publication, "usable", False):
+            for button in (self.btn_clear, self.btn_start):
+                button.setEnabled(False)
+                button.setToolTip(unavailable)
             return
-        ready = train_capability.enabled
-        self.btn_start.setEnabled(ready)
 
-        if not ready:
+        clear = published_capability(publication, CommandName.CLEAR_TRAINING_HISTORY)
+        self.btn_clear.setEnabled(clear is not None and clear.enabled)
+        if clear is None:
+            self.btn_clear.setToolTip("Training history state is unavailable.")
+        elif clear.enabled:
+            self.btn_clear.setToolTip("Clear training history")
+        else:
+            self.btn_clear.setToolTip(
+                blocked_reason(clear, "Training history cannot be cleared right now.")
+            )
+
+        train = published_capability(publication, CommandName.TRAIN)
+        self.btn_start.setEnabled(train is not None and train.enabled)
+        if train is None:
+            self.btn_start.setToolTip(unavailable)
+        elif train.enabled:
+            self.btn_start.setToolTip("Start Training")
+        else:
             self.btn_start.setToolTip(
                 blocked_reason(
-                    train_capability,
-                    "Training is not ready. Check dataset, model, and settings.",
+                    train, "Training is not ready. Check dataset, model, and settings."
                 )
             )
-        else:
-            self.btn_start.setToolTip("Start Training")
-
-    def _sync_clear_history_presentation(self, publication: Any) -> None:
-        """Project the published clear-history capability onto its button."""
-        if not bool(getattr(publication, "usable", False)):
-            self.btn_clear.setEnabled(False)
-            self.btn_clear.setToolTip("Training state is unavailable right now.")
-            return
-        clear_capability = published_capability(
-            publication,
-            CommandName.CLEAR_TRAINING_HISTORY,
-        )
-        if clear_capability is None:
-            self.btn_clear.setEnabled(False)
-            self.btn_clear.setToolTip("Training history state is unavailable.")
-            return
-        self.btn_clear.setEnabled(clear_capability.enabled)
-        self.btn_clear.setToolTip(
-            "Clear training history"
-            if clear_capability.enabled
-            else blocked_reason(
-                clear_capability,
-                "Training history cannot be cleared right now.",
-            )
-        )
 
     @staticmethod
     def _resource_preflight_from_command_result(
@@ -702,7 +684,7 @@ class TrainingSidebar(QWidget):
                 binding_kwargs["initial_specification"] = initial_specification
             binding = get_dataset_split_dialog_binding(
                 self,
-                runtime=cast(ApplicationUiRuntime, query_port),
+                runtime=query_port,
                 **binding_kwargs,
             )
         except ApplicationError as exc:

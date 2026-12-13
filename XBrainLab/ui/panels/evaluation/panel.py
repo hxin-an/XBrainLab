@@ -49,7 +49,6 @@ from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.application_capabilities import (
     ApplicationCommandPort,
     ApplicationPublicationSubscriptionPort,
-    ApplicationUiRuntime,
     EvaluationQueryPort,
     application_ui_runtime,
     begin_evaluation_render_operation,
@@ -348,7 +347,7 @@ class EvaluationPanel(BasePanel):
             self,
             EvaluateCommand(),
             expected_publication_generation=before_publication.generation,
-            runtime=cast(ApplicationUiRuntime, self._action_port),
+            runtime=self._action_port,
         )
         if not isinstance(result, CommandResult):
             self._evaluation_summary = None
@@ -386,7 +385,7 @@ class EvaluationPanel(BasePanel):
         try:
             publication = get_application_view_publication(
                 self,
-                runtime=cast(ApplicationUiRuntime, query_port),
+                runtime=query_port,
             )
         except Exception:
             logger.error(
@@ -515,7 +514,7 @@ class EvaluationPanel(BasePanel):
             on_error=_handle_error,
             busy_target=self,
             expected_publication_generation=self._application_generation,
-            runtime=cast(ApplicationUiRuntime, self._action_port),
+            runtime=self._action_port,
         )
         if not started and self._active_model_summary_request is request:
             self._active_model_summary_request = None
@@ -753,7 +752,7 @@ class EvaluationPanel(BasePanel):
         operation = begin_evaluation_render_operation(
             self,
             request,
-            runtime=cast(ApplicationUiRuntime, runtime),
+            runtime=runtime,
         )
         if operation is None:
             return False
@@ -792,7 +791,7 @@ class EvaluationPanel(BasePanel):
                 self,
                 operation_id,
                 message="The Evaluation worker could not be scheduled.",
-                runtime=cast(ApplicationUiRuntime, runtime),
+                runtime=runtime,
             )
             self._evaluation_render_worker = None
             self._evaluation_render_active_request = None
@@ -1031,7 +1030,7 @@ class EvaluationPanel(BasePanel):
         return cancel_application_operation(
             self,
             operation_id,
-            runtime=cast(ApplicationUiRuntime, self._query_port),
+            runtime=self._query_port,
         )
 
     def evaluation_background_work_snapshot(self) -> dict[str, int | bool | str]:
