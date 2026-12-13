@@ -11,12 +11,10 @@ from typing import Any
 from scripts.validation.app_polish_capture_contract import (
     SCHEMA_VERSION,
     build_source_bound_capture_session,
+    capture_inventory,
     selected_capture_surfaces,
     validate_capture_provenance,
     validate_source_bound_screenshot,
-)
-from scripts.validation.capture_artifacts import (
-    inspect_screenshot_artifact,
 )
 
 ARTIFACT_TYPE = "xbrainlab.data_import_wizard_steps"
@@ -68,9 +66,9 @@ def build_data_import_capture_manifest(
     session_id: str,
 ) -> dict[str, Any]:
     """Build one complete-or-explicitly-partial Data Import capture manifest."""
-    root = output_dir.expanduser().resolve()
-    expected = list(dict.fromkeys(map(str, expected_surfaces)))
-    selected = list(dict.fromkeys(map(str, selected_surfaces)))
+    scope, screenshots = capture_inventory(
+        output_dir, expected_surfaces, selected_surfaces
+    )
     completed_at = generated_at.astimezone(UTC)
     return {
         "schema_version": SCHEMA_VERSION,
@@ -82,11 +80,7 @@ def build_data_import_capture_manifest(
             "capture_kind": "xcb_native_window",
             "qt_style": "Fusion",
         },
-        "capture_scope": {
-            "expected_surfaces": expected,
-            "selected_surfaces": selected,
-            "complete": selected == expected,
-        },
+        "capture_scope": scope,
         "capture_session": build_source_bound_capture_session(
             source_identity=source_identity,
             source_identity_at_start=source_identity_at_start,
@@ -95,9 +89,7 @@ def build_data_import_capture_manifest(
             session_id=session_id,
         ),
         "source_identity": dict(source_identity),
-        "screenshots": {
-            filename: _screenshot_metadata(root, filename) for filename in selected
-        },
+        "screenshots": screenshots,
         "claim_boundary": (
             "Automated xcb Data Import capture evidence; not human Windows desktop "
             "acceptance."
@@ -184,12 +176,6 @@ def validate_data_import_capture_manifest(
             "Data Import capture claim boundary does not exclude human acceptance.",
         )
     return True, ""
-
-
-def _screenshot_metadata(root: Path, filename: str) -> dict[str, Any]:
-    metadata = inspect_screenshot_artifact(root / filename)
-    metadata["path"] = filename
-    return metadata
 
 
 def _mapping(value: object) -> Mapping[str, Any]:

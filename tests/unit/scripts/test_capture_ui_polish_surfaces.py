@@ -27,7 +27,6 @@ from scripts.validation.capture_ui_polish_surfaces import (
     _apply_capture_application_theme,
     _assert_capture_geometry,
     _assert_surface_pixels,
-    _assert_training_history_reference_pixels,
     _assistant_active_turn_narrow,
     _assistant_failed_standard,
     _assistant_loading_standard,
@@ -36,17 +35,18 @@ from scripts.validation.capture_ui_polish_surfaces import (
     _capture,
     _capture_factories,
     _control_is_fully_visible_in_capture,
-    _crop_logical_reference,
     _data_splitting_dialog,
     _data_splitting_preview_semantics,
     _epoching_bids_interval_duration_dialog,
     _epoching_internal_events_dialog,
     _evaluation_controls_panel,
     _model_selection_dialog,
+    _pixel_bounds,
     _settle_capture_widget,
     _surface_contract,
     _training_history_few_rows,
     _training_history_many_rows,
+    _training_history_matches,
     _training_history_semantics,
 )
 from scripts.validation.human_like_walkthrough.evidence import (
@@ -661,7 +661,9 @@ def test_reference_crop_scales_logical_widget_bounds_to_capture_pixels(qtbot) ->
     owner.resize(100, 50)
     rendered = Image.new("RGB", (200, 100), "#202020")
 
-    cropped = _crop_logical_reference(rendered, owner, (10, 5, 30, 15))
+    from PyQt6.QtCore import QRect
+
+    cropped = rendered.crop(_pixel_bounds(rendered, owner, QRect(10, 5, 20, 10)))
 
     assert cropped.size == (40, 20)
 
@@ -677,8 +679,8 @@ def test_training_history_pixel_gate_rejects_each_erased_surface(
     qtbot.wait(20)
     screenshot = tmp_path / "training-history-many-rows-erased.png"
     assert panel.grab().save(str(screenshot))
-    _assert_training_history_reference_pixels(panel, screenshot)
     with Image.open(screenshot) as captured:
+        assert list(_training_history_matches(panel, captured))
         damaged = captured.convert("RGB")
 
     if surface == "cell":
@@ -711,8 +713,11 @@ def test_training_history_pixel_gate_rejects_each_erased_surface(
     damaged.save(second_screenshot)
 
     assert assert_consecutive_complete_frames(screenshot, second_screenshot) == 0.0
-    with pytest.raises(RuntimeError, match=f"Training History {expected}"):
-        _assert_training_history_reference_pixels(panel, screenshot)
+    with (
+        Image.open(screenshot) as captured,
+        pytest.raises(RuntimeError, match=f"Training History {expected}"),
+    ):
+        list(_training_history_matches(panel, captured))
 
 
 def _history_evidence(qtbot, tmp_path, panel, filename):
@@ -1021,6 +1026,14 @@ def _single_surface_payload(
         qt_platform="offscreen",
     )
     return payload, identity
+
+
+def test_extreme_pixel_counts_reject_evidence_without_aborting(polish_evidence):
+    payload, _, validate = polish_evidence
+    frame = payload["surface_contracts"]["surface-a.png"]["frame_readiness"]
+    frame["reference_regions"][0]["edge_recall"] = 10**400
+    ok, reason = validate()
+    assert not ok and "region metrics" in reason
 
 
 def test_app_polish_validator_rejects_machine_pass_without_stable_frames(

@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from scripts.validation.capture_artifacts import (
     ROOT,
@@ -106,6 +106,25 @@ TRAINING_HISTORY_SCENARIOS = {
 }
 
 
+def capture_inventory(
+    output_dir: Path, expected_surfaces: Sequence[str], selected_surfaces: Sequence[str]
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Bind scope and screenshot metadata to the same ordered paths."""
+    root = output_dir.expanduser().resolve()
+    expected = list(dict.fromkeys(map(str, expected_surfaces)))
+    selected = list(dict.fromkeys(map(str, selected_surfaces)))
+    screenshots: dict[str, dict[str, Any]] = {}
+    for filename in selected:
+        metadata = inspect_screenshot_artifact(root / filename)
+        metadata["path"] = filename
+        screenshots[filename] = metadata
+    return {
+        "expected_surfaces": expected,
+        "selected_surfaces": selected,
+        "complete": selected == expected,
+    }, screenshots
+
+
 def build_app_polish_evidence(
     output_dir: Path,
     *,
@@ -122,14 +141,9 @@ def build_app_polish_evidence(
     observed_device_pixel_ratio: float = 1.0,
 ) -> dict[str, Any]:
     """Build a content-addressed manifest after every capture has settled."""
-    root = output_dir.expanduser().resolve()
-    expected = list(dict.fromkeys(map(str, expected_surfaces)))
-    selected = list(dict.fromkeys(map(str, selected_surfaces)))
-    screenshots: dict[str, dict[str, Any]] = {}
-    for filename in selected:
-        metadata = inspect_screenshot_artifact(root / filename)
-        metadata["path"] = filename
-        screenshots[filename] = metadata
+    scope, screenshots = capture_inventory(
+        output_dir, expected_surfaces, selected_surfaces
+    )
 
     captured_at = (generated_at or datetime.now(UTC)).astimezone(UTC)
     identity = dict(
@@ -158,17 +172,13 @@ def build_app_polish_evidence(
             capture_started_at=started_at,
             completed_at=captured_at,
         ),
-        "capture_scope": {
-            "expected_surfaces": expected,
-            "selected_surfaces": selected,
-            "complete": selected == expected,
-        },
+        "capture_scope": scope,
         "source_identity": identity,
         "screenshots": screenshots,
         "surface_contracts": {
             str(name): dict(contract)
             for name, contract in surface_contracts.items()
-            if str(name) in selected
+            if str(name) in screenshots
         },
         "claim_boundary": (
             "Automated Qt capture evidence; not human Windows desktop acceptance."
@@ -480,6 +490,61 @@ def validate_source_bound_screenshot(
     return True, ""
 
 
+def _validated_frame_regions(
+    filename: str, frame: Mapping[str, Any]
+) -> tuple[set[str], str]:
+    required = _string_list(frame.get("required_regions"))
+    if (
+        _positive_int(frame.get("consecutive_complete_frames")) != 2
+        or frame.get("stable") is not True
+        or not required
+        or frame.get("reference_validated") is not True
+        or frame.get("capture_method") != "QWidget.grab"
+    ):
+        return set(), f"App-polish frame readiness contract is incomplete: {filename}."
+    try:
+        changed = float(frame["max_changed_pixel_ratio"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return set(), f"App-polish frame readiness ratio is invalid: {filename}."
+    if not 0.0 <= changed <= 0.12:
+        return set(), f"App-polish frame readiness did not settle: {filename}."
+
+    count = _positive_int(frame.get("reference_comparison_count"))
+    try:
+        expected_minimum = float(frame["minimum_reference_edge_recall"])
+        expected_maximum = float(frame["maximum_reference_changed_pixel_ratio"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return set(), f"App-polish reference render metrics are invalid: {filename}."
+    if (
+        count < len(required)
+        or not 0.42 <= expected_minimum <= 1.0
+        or not 0.0 <= expected_maximum <= 1.0
+    ):
+        return set(), f"App-polish reference render contract failed: {filename}."
+    regions = _mapping_list(frame.get("reference_regions"))
+    if len(regions) != count:
+        return set(), f"App-polish reference region evidence is incomplete: {filename}."
+    names = {str(region.get("surface_name") or "") for region in regions}
+    if len(names) != count or not set(required) <= names:
+        return set(), f"App-polish reference region names are inconsistent: {filename}."
+
+    minimum, maximum = 1.0, 0.0
+    for region in regions:
+        ok, reason = _validate_reference_region(filename, region)
+        if not ok:
+            return set(), reason
+        minimum = min(minimum, float(region["edge_recall"]))
+        maximum = max(maximum, float(region["changed_pixel_ratio"]))
+    if round(minimum, 6) != round(expected_minimum, 6) or round(maximum, 6) != round(
+        expected_maximum, 6
+    ):
+        return (
+            set(),
+            f"App-polish reference region summary is inconsistent: {filename}.",
+        )
+    return names, ""
+
+
 def _validate_surface_contract(filename: str, value: object) -> tuple[bool, str]:
     contract = _mapping(value)
     if contract.get("contract_version") != 1 or contract.get("passed") is not True:
@@ -487,152 +552,112 @@ def _validate_surface_contract(filename: str, value: object) -> tuple[bool, str]
     verified_controls = _string_list(contract.get("verified_controls"))
     if not verified_controls:
         return False, f"App-polish visible-control contract is missing: {filename}."
-    frame_readiness = _mapping(contract.get("frame_readiness"))
-    required_regions = _string_list(frame_readiness.get("required_regions"))
-    if (
-        _positive_int(frame_readiness.get("consecutive_complete_frames")) != 2
-        or frame_readiness.get("stable") is not True
-        or not required_regions
-        or frame_readiness.get("reference_validated") is not True
-        or frame_readiness.get("capture_method") != "QWidget.grab"
-    ):
-        return False, f"App-polish frame readiness contract is incomplete: {filename}."
-    try:
-        changed_ratio = float(cast(Any, frame_readiness.get("max_changed_pixel_ratio")))
-    except (TypeError, ValueError):
-        return False, f"App-polish frame readiness ratio is invalid: {filename}."
-    if not 0.0 <= changed_ratio <= 0.12:
-        return False, f"App-polish frame readiness did not settle: {filename}."
-    comparison_count = _positive_int(frame_readiness.get("reference_comparison_count"))
-    try:
-        minimum_edge_recall = float(
-            cast(Any, frame_readiness.get("minimum_reference_edge_recall"))
-        )
-        maximum_reference_change = float(
-            cast(Any, frame_readiness.get("maximum_reference_changed_pixel_ratio"))
-        )
-    except (TypeError, ValueError):
-        return False, f"App-polish reference render metrics are invalid: {filename}."
-    if (
-        comparison_count < len(required_regions)
-        or not 0.42 <= minimum_edge_recall <= 1.0
-        or not 0.0 <= maximum_reference_change <= 1.0
-    ):
-        return False, f"App-polish reference render contract failed: {filename}."
-    reference_regions = _mapping_list(frame_readiness.get("reference_regions"))
-    if len(reference_regions) != comparison_count:
-        return False, f"App-polish reference region evidence is incomplete: {filename}."
-    region_names = [
-        str(region.get("surface_name") or "") for region in reference_regions
-    ]
-    if len(region_names) != len(set(region_names)) or not set(required_regions) <= set(
-        region_names
-    ):
-        return False, f"App-polish reference region names are inconsistent: {filename}."
-    observed_edge_recalls: list[float] = []
-    observed_changed_ratios: list[float] = []
-    for region in reference_regions:
-        ok, reason = _validate_reference_region(filename, region)
-        if not ok:
-            return ok, reason
-        observed_edge_recalls.append(float(region["edge_recall"]))
-        observed_changed_ratios.append(float(region["changed_pixel_ratio"]))
-    if round(min(observed_edge_recalls), 6) != round(minimum_edge_recall, 6) or round(
-        max(observed_changed_ratios), 6
-    ) != round(maximum_reference_change, 6):
-        return (
-            False,
-            f"App-polish reference region summary is inconsistent: {filename}.",
-        )
+    region_names, reason = _validated_frame_regions(
+        filename, _mapping(contract.get("frame_readiness"))
+    )
+    if reason:
+        return False, reason
 
     if filename == "data-splitting-preview-dialog.png":
         if contract.get("kind") != "data_splitting_preview":
             return False, "Data splitting semantic contract kind is invalid."
         reason = data_split_state_error(contract)
-        if reason:
-            return False, reason
+        return not reason, reason
 
     if filename in EPOCH_SCENARIOS:
-        if contract.get("kind") != "epoching_dialog":
-            return False, f"Epoch surface contract kind is invalid: {filename}."
-        if contract.get("scenario") != EPOCH_SCENARIOS[filename]:
-            return False, f"Epoch scenario identity is invalid: {filename}."
-        if contract.get("primary_action") != "Confirm":
-            return False, f"Epoch primary action is missing: {filename}."
-        if contract.get("cancel_action") != "Cancel":
-            return False, f"Epoch cancel action is missing: {filename}."
-        if _positive_int(contract.get("selected_event_count")) <= 0:
-            return False, f"Epoch event selection is empty: {filename}."
-        if contract.get("window_mode_valid") is not True:
-            return False, f"Epoch window mode is invalid: {filename}."
-        if contract.get("primary_action_enabled") is not True:
-            return False, f"Epoch primary action is disabled: {filename}."
-        missing_controls = [
-            item
-            for item in EPOCH_REQUIRED_CONTROLS[filename]
-            if not any(item in observed for observed in verified_controls)
-        ]
-        if missing_controls:
-            return False, f"Epoch visible-control contract is incomplete: {filename}."
-        if contract.get("baseline_toggle_state") != EPOCH_BASELINE_STATE[filename]:
-            return False, f"Epoch baseline toggle state is invalid: {filename}."
-        if filename == INTERNAL_EPOCH_SCREENSHOT and (
-            contract.get("source") != "labels inside EEG files"
-            or contract.get("placement_method") != "internal_events"
-            or contract.get("placement_label") != "Events inside EEG files"
-            or contract.get("window_mode") != "event_locked"
-        ):
-            return False, "Internal-event Epoch contract is inconsistent."
-        if filename == BIDS_EPOCH_SCREENSHOT and (
-            contract.get("source") != "BIDS events"
-            or contract.get("placement_method") != "interval"
-            or contract.get("placement_label") != "Label interval"
-            or contract.get("label_field") != "trial_type"
-            or contract.get("window_mode") != "duration"
-            or contract.get("time_field") != "onset"
-            or contract.get("duration_field") != "duration"
-        ):
-            return False, "BIDS interval/duration Epoch contract is inconsistent."
-
+        return _validate_epoch_surface(filename, contract, verified_controls)
     if filename in TRAINING_HISTORY_SCENARIOS:
-        if contract.get("kind") != "training_history":
-            return False, f"Training History contract kind is invalid: {filename}."
-        reason = training_history_state_error(filename, contract)
-        if reason:
-            return False, reason
-        _, expected_running = TRAINING_HISTORY_SCENARIOS[filename]
-        horizontal_scroll = contract.get("horizontal_scroll_maximum")
-        if (
-            _button_visual_signature(contract.get("start_visual")) is None
-            or _button_visual_signature(contract.get("stop_visual")) is None
-        ):
-            return False, f"Training History button evidence is incomplete: {filename}."
-        required_chrome = {
-            "Training History chrome title: TRAINING PLOTS",
-            "Training History chrome title: TRAINING HISTORY",
-            "Training History chrome tab: Accuracy",
-            "Training History chrome tab: Loss",
-            "Training History chrome tab: Log",
-        }
-        if not required_chrome <= set(region_names):
-            return False, f"Training History chrome evidence is incomplete: {filename}."
-        rows = (1, 2, 3) if expected_running else (1, 2)
-        columns = ["Group", "Run", "Model", "Status"]
-        if horizontal_scroll == 0:
-            columns.append("Test Acc")
-        required_cell_names = {
+        return _validate_history_surface(filename, contract, region_names)
+    return True, ""
+
+
+def _validate_epoch_surface(
+    filename: str, contract: Mapping[str, Any], verified_controls: list[str]
+) -> tuple[bool, str]:
+    if contract.get("kind") != "epoching_dialog":
+        return False, f"Epoch surface contract kind is invalid: {filename}."
+    if contract.get("scenario") != EPOCH_SCENARIOS[filename]:
+        return False, f"Epoch scenario identity is invalid: {filename}."
+    if contract.get("primary_action") != "Confirm":
+        return False, f"Epoch primary action is missing: {filename}."
+    if contract.get("cancel_action") != "Cancel":
+        return False, f"Epoch cancel action is missing: {filename}."
+    if _positive_int(contract.get("selected_event_count")) <= 0:
+        return False, f"Epoch event selection is empty: {filename}."
+    if contract.get("window_mode_valid") is not True:
+        return False, f"Epoch window mode is invalid: {filename}."
+    if contract.get("primary_action_enabled") is not True:
+        return False, f"Epoch primary action is disabled: {filename}."
+    missing_controls = [
+        item
+        for item in EPOCH_REQUIRED_CONTROLS[filename]
+        if not any(item in observed for observed in verified_controls)
+    ]
+    if missing_controls:
+        return False, f"Epoch visible-control contract is incomplete: {filename}."
+    if contract.get("baseline_toggle_state") != EPOCH_BASELINE_STATE[filename]:
+        return False, f"Epoch baseline toggle state is invalid: {filename}."
+    if filename == INTERNAL_EPOCH_SCREENSHOT and (
+        contract.get("source") != "labels inside EEG files"
+        or contract.get("placement_method") != "internal_events"
+        or contract.get("placement_label") != "Events inside EEG files"
+        or contract.get("window_mode") != "event_locked"
+    ):
+        return False, "Internal-event Epoch contract is inconsistent."
+    if filename == BIDS_EPOCH_SCREENSHOT and (
+        contract.get("source") != "BIDS events"
+        or contract.get("placement_method") != "interval"
+        or contract.get("placement_label") != "Label interval"
+        or contract.get("label_field") != "trial_type"
+        or contract.get("window_mode") != "duration"
+        or contract.get("time_field") != "onset"
+        or contract.get("duration_field") != "duration"
+    ):
+        return False, "BIDS interval/duration Epoch contract is inconsistent."
+    return True, ""
+
+
+def _validate_history_surface(
+    filename: str, contract: Mapping[str, Any], region_names: set[str]
+) -> tuple[bool, str]:
+    if contract.get("kind") != "training_history":
+        return False, f"Training History contract kind is invalid: {filename}."
+    reason = training_history_state_error(filename, contract)
+    if reason:
+        return False, reason
+    _, expected_running = TRAINING_HISTORY_SCENARIOS[filename]
+    horizontal_scroll = contract.get("horizontal_scroll_maximum")
+    if (
+        _button_visual_signature(contract.get("start_visual")) is None
+        or _button_visual_signature(contract.get("stop_visual")) is None
+    ):
+        return False, f"Training History button evidence is incomplete: {filename}."
+    required_chrome = {
+        "Training History chrome title: TRAINING PLOTS",
+        "Training History chrome title: TRAINING HISTORY",
+        "Training History chrome tab: Accuracy",
+        "Training History chrome tab: Loss",
+        "Training History chrome tab: Log",
+    }
+    if not required_chrome <= region_names:
+        return False, f"Training History chrome evidence is incomplete: {filename}."
+    rows = (1, 2, 3) if expected_running else (1, 2)
+    columns = ["Group", "Run", "Model", "Status"]
+    if horizontal_scroll == 0:
+        columns.append("Test Acc")
+    required_cell_names = {
+        f"Training History cell row {row}: {column}"
+        for row in rows
+        for column in columns
+    }
+    if expected_running and horizontal_scroll == 0:
+        required_cell_names.update(
             f"Training History cell row {row}: {column}"
-            for row in rows
-            for column in columns
-        }
-        if expected_running and horizontal_scroll == 0:
-            required_cell_names.update(
-                f"Training History cell row {row}: {column}"
-                for row in (1, 2)
-                for column in ("Training epochs", "Train Loss", "Train Acc", "Val Loss")
-            )
-        if not required_cell_names <= set(region_names):
-            return False, f"Training History cell evidence is incomplete: {filename}."
+            for row in (1, 2)
+            for column in ("Training epochs", "Train Loss", "Train Acc", "Val Loss")
+        )
+    if not required_cell_names <= region_names:
+        return False, f"Training History cell evidence is incomplete: {filename}."
     return True, ""
 
 
@@ -764,19 +789,12 @@ def _button_visual_signature(value: object) -> dict[str, float] | None:
             "red": float(rgb[0]),
             "green": float(rgb[1]),
             "blue": float(rgb[2]),
-            "luminance": float(cast(Any, signature.get("luminance"))),
-            "color_span": float(cast(Any, signature.get("color_span"))),
+            "luminance": float(signature["luminance"]),
+            "color_span": float(signature["color_span"]),
         }
-    except (TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
-    if not all(0.0 <= parsed[channel] <= 255.0 for channel in ("red", "green", "blue")):
-        return None
-    if (
-        not 0.0 <= parsed["luminance"] <= 255.0
-        or not 0.0 <= parsed["color_span"] <= 255.0
-    ):
-        return None
-    return parsed
+    return parsed if all(0.0 <= value <= 255.0 for value in parsed.values()) else None
 
 
 def _rgb_distance(
@@ -808,34 +826,24 @@ def _validate_reference_region(
     ):
         return False, f"App-polish reference region geometry is invalid: {filename}."
     try:
-        edge_recall = float(cast(Any, region.get("edge_recall")))
-        changed_ratio = float(cast(Any, region.get("changed_pixel_ratio")))
-        missing_tile_ratio = float(cast(Any, region.get("missing_detail_tile_ratio")))
-        minimum_edge_recall = float(
-            cast(Any, region.get("minimum_required_edge_recall"))
-        )
-        maximum_changed_ratio = float(
-            cast(Any, region.get("maximum_allowed_changed_pixel_ratio"))
-        )
+        edge_recall = float(region["edge_recall"])
+        changed_ratio = float(region["changed_pixel_ratio"])
+        missing_tile_ratio = float(region["missing_detail_tile_ratio"])
+        minimum_edge_recall = float(region["minimum_required_edge_recall"])
+        maximum_changed_ratio = float(region["maximum_allowed_changed_pixel_ratio"])
         maximum_missing_tile_ratio = float(
-            cast(Any, region.get("maximum_allowed_missing_detail_tile_ratio"))
+            region["maximum_allowed_missing_detail_tile_ratio"]
         )
-    except (TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return False, f"App-polish reference region metrics are invalid: {filename}."
     minimum_edge_pixels = _positive_int(region.get("minimum_reference_edge_pixels"))
     if (
         minimum_edge_pixels < 4
         or _positive_int(region.get("reference_edge_pixels")) < minimum_edge_pixels
         or _positive_int(region.get("detail_tile_count")) < 1
-        or not 0.0 <= edge_recall <= 1.0
-        or not 0.0 <= changed_ratio <= 1.0
-        or not 0.0 <= missing_tile_ratio <= 1.0
-        or not 0.0 <= minimum_edge_recall <= 1.0
-        or not 0.0 <= maximum_changed_ratio <= 1.0
-        or not 0.0 <= maximum_missing_tile_ratio <= 1.0
-        or edge_recall < minimum_edge_recall
-        or changed_ratio > maximum_changed_ratio
-        or missing_tile_ratio > maximum_missing_tile_ratio
+        or not 0.0 <= minimum_edge_recall <= edge_recall <= 1.0
+        or not 0.0 <= changed_ratio <= maximum_changed_ratio <= 1.0
+        or not 0.0 <= missing_tile_ratio <= maximum_missing_tile_ratio <= 1.0
     ):
         return False, f"App-polish reference region failed: {filename} ({name})."
     return True, ""

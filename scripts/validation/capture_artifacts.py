@@ -20,7 +20,7 @@ from PIL import Image
 from XBrainLab.backend.utils.filesystem_identity import _windows_extended_path
 
 if TYPE_CHECKING:
-    from PyQt6.QtCore import QPoint
+    from PyQt6.QtCore import QPoint, QRect
     from PyQt6.QtGui import QImage, QPixmap
     from PyQt6.QtWidgets import QWidget
 
@@ -87,7 +87,7 @@ def qt_control_text(control: QWidget) -> str:
 
 
 def qt_control_bounds(
-    top_left: QPoint, control: QWidget, scale_x: float, scale_y: float
+    top_left: QPoint, control: QWidget | QRect, scale_x: float, scale_y: float
 ) -> tuple[int, int, int, int]:
     """Round both edges in screenshot space to preserve fractional DPI placement."""
     return (

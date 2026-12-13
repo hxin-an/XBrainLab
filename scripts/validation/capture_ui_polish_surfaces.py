@@ -8,7 +8,7 @@ import os
 import platform
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -22,6 +22,7 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(ROOT))
 
 from PIL import Image, ImageStat
+from PIL.ImageFile import ImageFile
 from PyQt6.QtCore import (
     QCoreApplication,
     QEvent,
@@ -870,15 +871,11 @@ def _assert_surface_pixels(
                     content_inset=inset,
                 )
             )
-    if isinstance(widget, TrainingPanel):
-        training_matches = _assert_training_history_reference_pixels(
-            widget,
-            screenshot,
-        )
-        matches.extend(training_matches)
-        required.update(
-            {str(match["surface_name"]): widget for match in training_matches}
-        )
+        if isinstance(widget, TrainingPanel):
+            # Compare all regions against the same decoded frame.
+            for match in _training_history_matches(widget, captured):
+                matches.append(match)
+                required[str(match["surface_name"])] = widget
     return list(required), matches
 
 
@@ -906,36 +903,7 @@ def _required_reference_controls(widget: QWidget) -> dict[str, QWidget]:
             required[f"Filter action {button.text()}"] = button
         return required
     if isinstance(widget, ChatPanel):
-        required.update(
-            {
-                "Assistant composer": widget.control_panel,
-                "Assistant input": widget.input_field,
-                "Assistant Send/Stop action": widget.send_btn,
-            }
-        )
-        phase = widget._runtime_phase.value
-        if phase in {"idle", "loading", "failed"}:
-            # The runtime surface is intentionally transparent and inherits its
-            # fill from the chat viewport.  Grabbing that container in isolation
-            # therefore produces a different background from the composited
-            # panel.  Validate its visible semantic children instead; the full
-            # ChatPanel reference above still guards the complete surface.
-            required["Assistant runtime title"] = widget.runtime_state_title
-            required["Assistant runtime detail"] = widget.runtime_state_detail
-            if widget.runtime_progress.isVisibleTo(widget):
-                required["Assistant runtime progress"] = widget.runtime_progress
-            for index, action in enumerate(
-                widget.runtime_actions.findChildren(QAbstractButton)
-            ):
-                if not action.isVisibleTo(widget):
-                    continue
-                label = _semantic_control_text(action) or type(action).__name__
-                required[f"Assistant runtime action {index}: {label}"] = action
-        if widget.is_processing:
-            required["Assistant activity feedback"] = widget.turn_activity_widget
-        if phase == "failed":
-            required["Assistant error feedback"] = widget.runtime_state_detail
-        return required
+        return {**required, **_assistant_reference_controls(widget)}
 
     if isinstance(widget, TrainingPanel):
         required.update(
@@ -946,33 +914,48 @@ def _required_reference_controls(widget: QWidget) -> dict[str, QWidget]:
             }
         )
 
-    for index, view in enumerate(widget.findChildren(QAbstractItemView)):
-        if not view.isVisibleTo(widget):
-            continue
-        if not _control_is_fully_visible_in_capture(widget, view):
-            # Scroll-area children can be intentionally clipped by their viewport;
-            # comparing a full child grab with only its visible slice is invalid.
-            continue
-        name = view.objectName() or type(view).__name__
-        required.setdefault(f"{name} content {index}", view)
+    # An isolated child grab cannot be compared with its visible slice below
+    # a scroll fold. The complete surface above still covers its viewport.
+    def visible(controls: list[QWidget]):
+        for index, control in enumerate(controls):
+            if control.isVisibleTo(widget) and _control_is_fully_visible_in_capture(
+                widget, control
+            ):
+                yield index, control.objectName() or type(control).__name__, control
 
-    text_controls: list[QWidget] = [
-        *widget.findChildren(QLabel),
-        *widget.findChildren(QAbstractButton),
-        *widget.findChildren(QComboBox),
-    ]
-    for index, control in enumerate(text_controls):
-        text = qt_control_text(control)
-        if not text or not control.isVisibleTo(widget):
-            continue
-        if not _control_is_fully_visible_in_capture(widget, control):
-            # The complete-surface reference above covers the viewport.  A
-            # child below an owned scroll-area fold cannot be compared with a
-            # full isolated child grab until it is actually scrolled onscreen.
-            continue
-        name = control.objectName() or type(control).__name__
-        required.setdefault(f"{name} text {index}: {text[:48]}", control)
+    for index, name, view in visible(list(widget.findChildren(QAbstractItemView))):
+        required.setdefault(f"{name} content {index}", view)
+    for index, name, control in visible(_text_controls(widget)):
+        if text := qt_control_text(control):
+            required.setdefault(f"{name} text {index}: {text[:48]}", control)
     return required
+
+
+def _assistant_reference_controls(widget: ChatPanel) -> dict[str, QWidget]:
+    controls: dict[str, QWidget] = {
+        "Assistant composer": widget.control_panel,
+        "Assistant input": widget.input_field,
+        "Assistant Send/Stop action": widget.send_btn,
+    }
+    phase = widget._runtime_phase.value
+    if phase in {"idle", "loading", "failed"}:
+        # The transparent runtime container inherits its fill. Check its
+        # children separately and its background in the full panel.
+        controls["Assistant runtime title"] = widget.runtime_state_title
+        controls["Assistant runtime detail"] = widget.runtime_state_detail
+        if widget.runtime_progress.isVisibleTo(widget):
+            controls["Assistant runtime progress"] = widget.runtime_progress
+        for index, action in enumerate(
+            widget.runtime_actions.findChildren(QAbstractButton)
+        ):
+            if action.isVisibleTo(widget):
+                label = _semantic_control_text(action) or type(action).__name__
+                controls[f"Assistant runtime action {index}: {label}"] = action
+    if widget.is_processing:
+        controls["Assistant activity feedback"] = widget.turn_activity_widget
+    if phase == "failed":
+        controls["Assistant error feedback"] = widget.runtime_state_detail
+    return controls
 
 
 def _control_is_fully_visible_in_capture(widget: QWidget, control: QWidget) -> bool:
@@ -981,16 +964,21 @@ def _control_is_fully_visible_in_capture(widget: QWidget, control: QWidget) -> b
         return False
     if not control.visibleRegion().contains(control.rect()):
         return False
-    for scroll in widget.findChildren(QScrollArea):
-        content = scroll.widget()
-        if content is None or not (control is content or content.isAncestorOf(control)):
-            continue
-        viewport = scroll.viewport()
-        if viewport is None:
-            return False
-        viewport_top_left = control.mapTo(viewport, QPoint(0, 0))
-        if not viewport.rect().contains(QRect(viewport_top_left, control.size())):
-            return False
+    # Only ancestor scroll areas can clip this control. Sibling viewports
+    # must not affect visibility or require a scan of the whole dialog.
+    parent = control.parentWidget()
+    while parent is not None and parent is not widget:
+        if isinstance(parent, QScrollArea):
+            content = parent.widget()
+            if content is not None and (
+                control is content or content.isAncestorOf(control)
+            ):
+                viewport = parent.viewport()
+                if viewport is None or not viewport.rect().contains(
+                    QRect(control.mapTo(viewport, QPoint()), control.size())
+                ):
+                    return False
+        parent = parent.parentWidget()
     return True
 
 
@@ -1005,99 +993,52 @@ def _semantic_control_text(control: QWidget) -> str:
     return qt_control_text(control)
 
 
-def _crop_logical_reference(
-    rendered: Image.Image,
-    owner: QWidget,
-    logical_bounds: tuple[int, int, int, int],
-) -> Image.Image:
-    """Crop a DPR-aware widget grab using the owner's logical coordinates."""
-    scale_x = rendered.width / max(owner.width(), 1)
-    scale_y = rendered.height / max(owner.height(), 1)
-    left, top, right, bottom = logical_bounds
-    return rendered.crop(
-        (
-            round(left * scale_x),
-            round(top * scale_y),
-            round(right * scale_x),
-            round(bottom * scale_y),
-        )
+def _pixel_bounds(
+    image: Image.Image, owner: QWidget, rect: QRect
+) -> tuple[int, int, int, int]:
+    return qt_control_bounds(
+        rect.topLeft(),
+        rect,
+        image.width / max(owner.width(), 1),
+        image.height / max(owner.height(), 1),
     )
 
 
-def _assert_training_history_reference_pixels(
+def _training_history_matches(
     panel: TrainingPanel,
-    screenshot: Path,
-) -> list[dict[str, object]]:
-    """Validate title, tabs, and each fully visible non-empty history cell."""
-    with Image.open(screenshot) as captured:
-        scale_x = captured.width / max(panel.width(), 1)
-        scale_y = captured.height / max(panel.height(), 1)
-        fractional_scale = any(
-            abs(scale - round(scale)) > 0.01 for scale in (scale_x, scale_y)
-        )
-        minimum_edge_recall = 0.50 if fractional_scale else 0.55
-        matches: list[dict[str, object]] = []
-        for (
-            surface_name,
-            logical_bounds,
-            reference,
-        ) in _training_history_reference_regions(panel):
-            left, top, right, bottom = logical_bounds
-            bounds = (
-                round(left * scale_x),
-                round(top * scale_y),
-                round(right * scale_x),
-                round(bottom * scale_y),
-            )
-            assert_region_has_no_unpainted_block(
-                captured,
-                bounds,
-                surface_name=surface_name,
-            )
-            matches.append(
-                assert_region_matches_reference(
-                    captured,
-                    bounds,
-                    reference,
-                    surface_name=surface_name,
-                    minimum_edge_recall=minimum_edge_recall,
-                    maximum_changed_pixel_ratio=0.70,
-                    content_inset=1,
-                )
-            )
-    return matches
+    captured: ImageFile,
+) -> Iterator[dict[str, object]]:
+    """Compare chrome and visible cells against independent Qt renders."""
+    scales = (
+        captured.width / max(panel.width(), 1),
+        captured.height / max(panel.height(), 1),
+    )
+    fractional_scale = any(abs(scale - round(scale)) > 0.01 for scale in scales)
 
-
-def _training_history_reference_regions(
-    panel: TrainingPanel,
-) -> list[tuple[str, tuple[int, int, int, int], Image.Image]]:
-    references: list[tuple[str, tuple[int, int, int, int], Image.Image]] = []
-
-    def chrome(name: str, owner: QWidget, rendered: Image.Image, rect: QRect) -> None:
+    def check(name: str, owner: QWidget, rect: QRect, reference: Image.Image):
         origin = owner.mapTo(panel, rect.topLeft())
-        references.append(
-            (
-                f"Training History chrome {name}",
-                (
-                    origin.x(),
-                    origin.y(),
-                    origin.x() + rect.width(),
-                    origin.y() + rect.height(),
-                ),
-                _crop_logical_reference(
-                    rendered,
-                    owner,
-                    (rect.x(), rect.y(), rect.right() + 1, rect.bottom() + 1),
-                ),
-            )
+        bounds = qt_control_bounds(origin, rect, *scales)
+        assert_region_has_no_unpainted_block(captured, bounds, surface_name=name)
+        return assert_region_matches_reference(
+            captured,
+            bounds,
+            reference,
+            surface_name=name,
+            minimum_edge_recall=0.50 if fractional_scale else 0.55,
+            maximum_changed_pixel_ratio=0.70,
+            content_inset=1,
         )
+
+    def chrome(name: str, owner: QWidget, rendered: Image.Image, rect: QRect):
+        reference = rendered.crop(_pixel_bounds(rendered, owner, rect))
+        return check(f"Training History chrome {name}", owner, rect, reference)
 
     plots = panel.plots_group
     plots_size = QSize(
         min(plots.width(), plots.fontMetrics().horizontalAdvance(plots.title()) + 24),
         min(plots.height(), plots.fontMetrics().height() + 8),
     )
-    chrome(
+    yield chrome(
         f"title: {plots.title()}",
         plots,
         qt_reference_image(plots.grab()),
@@ -1110,7 +1051,7 @@ def _training_history_reference_regions(
         min(title.width(), title.fontMetrics().horizontalAdvance(title.text()) + 8),
         title.height(),
     )
-    chrome(
+    yield chrome(
         f"title: {title.text()}",
         section,
         qt_reference_image(section.grab()),
@@ -1120,7 +1061,7 @@ def _training_history_reference_regions(
     tab_bar = _require_qt_value(panel.tabs.tabBar(), "Training History tab bar")
     rendered_tabs = qt_reference_image(tab_bar.grab())
     for index in range(tab_bar.count()):
-        chrome(
+        yield chrome(
             f"tab: {tab_bar.tabText(index)}",
             tab_bar,
             rendered_tabs,
@@ -1140,22 +1081,14 @@ def _training_history_reference_regions(
             rect = table.visualRect(cell_index)
             if rect.isEmpty() or not viewport_rect.contains(rect):
                 continue
-            top_left = viewport.mapTo(panel, rect.topLeft())
             header = table.horizontalHeaderItem(column)
             column_name = header.text() if header is not None else str(column + 1)
-            references.append(
-                (
-                    f"Training History cell row {row + 1}: {column_name}",
-                    (
-                        top_left.x(),
-                        top_left.y(),
-                        top_left.x() + rect.width(),
-                        top_left.y() + rect.height(),
-                    ),
-                    _render_item_reference(table, cell_index, rect),
-                )
+            yield check(
+                f"Training History cell row {row + 1}: {column_name}",
+                viewport,
+                rect,
+                _render_item_reference(table, cell_index, rect),
             )
-    return references
 
 
 def _render_item_reference(
@@ -1191,49 +1124,9 @@ def _extends_past_bottom_right(child: QWidget, parent: QWidget) -> bool:
 
 def _assert_capture_geometry(filename: str, widget: QWidget) -> None:
     if isinstance(widget, FilteringDialog):
-        notch_only = filename == FILTERING_SURFACES[1]
-        for toggle, title, content, card, enabled in (
-            (
-                widget.bandpass_check,
-                widget.bandpass_title,
-                widget.bandpass_content,
-                widget.bandpass_section,
-                not notch_only,
-            ),
-            (
-                widget.notch_check,
-                widget.notch_title,
-                widget.notch_content,
-                widget.notch_section,
-                notch_only,
-            ),
-        ):
-            if (
-                not toggle.isVisible()
-                or not toggle.isEnabled()
-                or toggle.isChecked() is not enabled
-                or content.isEnabled() is not enabled
-                or not title.isEnabled()
-                or not card.rect().contains(toggle.mapTo(card, toggle.rect().topLeft()))
-                or not card.rect().contains(
-                    toggle.mapTo(card, toggle.rect().bottomRight())
-                )
-            ):
-                raise RuntimeError(f"{filename} has inconsistent Filter card state.")
-        controls = [
-            widget.l_freq_spin,
-            widget.h_freq_spin,
-            widget.notch_mode_combo,
-            *widget.findChildren(QAbstractButton),
-        ]
-        if notch_only:
-            controls.append(widget.notch_spin)
-        for control in controls:
-            if not control.isVisible() or not _control_is_fully_visible_in_capture(
-                widget, control
-            ):
-                raise RuntimeError(f"{filename} clips or hides a Filter input.")
-
+        _assert_filter_geometry(filename, widget)
+    if isinstance(widget, DataSplittingDialog):
+        _assert_split_settings_geometry(filename, widget)
     if isinstance(widget, EpochingDialog):
         _assert_epoching_dialog_contract(filename, widget)
 
@@ -1242,33 +1135,6 @@ def _assert_capture_geometry(filename: str, widget: QWidget) -> None:
         reason = training_history_state_error(filename, semantics)
         if reason:
             raise RuntimeError(reason)
-
-    if isinstance(widget, DataSplittingDialog):
-        if widget.minimumSizeHint().width() > widget.width():
-            raise RuntimeError(f"{filename} minimum width exceeds its captured width.")
-        content_scroll = widget.content_scroll
-        viewport = content_scroll.viewport() if content_scroll is not None else None
-        if viewport is None:
-            raise RuntimeError(f"{filename} has no split-settings viewport.")
-        button = widget.btn_confirm
-        if button is None or not button.isVisible():
-            raise RuntimeError(f"{filename} does not show its Confirm button.")
-        if _extends_past_bottom_right(button, widget):
-            raise RuntimeError(f"{filename} clips its Confirm button.")
-        for setting in (
-            widget.options_group,
-            widget.train_type_combo,
-            widget.test_combo,
-            widget.val_combo,
-            widget.cv_check,
-        ):
-            if setting is None or not setting.isVisibleTo(widget):
-                raise RuntimeError(f"{filename} hides a core split setting.")
-            control_left = setting.mapTo(viewport, QPoint(0, 0)).x()
-            if control_left < 0 or control_left + setting.width() > viewport.width():
-                raise RuntimeError(
-                    f"{filename} cannot reach a core split setting horizontally."
-                )
 
     if isinstance(widget, DataSplittingPreviewDialog) and widget.tree is not None:
         _data_splitting_preview_semantics(widget)
@@ -1284,24 +1150,98 @@ def _assert_capture_geometry(filename: str, widget: QWidget) -> None:
             if unused_height > 12:
                 raise RuntimeError(f"{filename} leaves an empty results viewport.")
 
-    if isinstance(widget, MetricsTableWidget) and widget.rowCount():
-        last_item = widget.item(widget.rowCount() - 1, 0)
-        table_viewport = widget.viewport()
-        scroll_bar = widget.verticalScrollBar()
-        if last_item is None or table_viewport is None or scroll_bar is None:
-            raise RuntimeError(f"{filename} has incomplete metrics geometry.")
-        last_rect = widget.visualItemRect(last_item)
-        if not last_rect.isValid() or not table_viewport.rect().contains(last_rect):
-            raise RuntimeError(f"{filename} clips its final metrics row.")
-        if widget.rowCount() <= widget.MAX_VISIBLE_ROWS and scroll_bar.isVisible():
-            raise RuntimeError(f"{filename} scrolls a small metrics result.")
-        unused_height = table_viewport.height() - last_rect.bottom()
-        if unused_height > 4:
-            raise RuntimeError(f"{filename} leaves an empty metrics viewport.")
-
     if isinstance(widget, ChatPanel):
         _assert_assistant_runtime_state(filename, widget)
         _assert_assistant_layout(filename, widget)
+    if isinstance(widget, MetricsTableWidget) and widget.rowCount():
+        _assert_metrics_geometry(filename, widget)
+
+
+def _assert_metrics_geometry(filename: str, widget: MetricsTableWidget) -> None:
+    last_item = widget.item(widget.rowCount() - 1, 0)
+    table_viewport = widget.viewport()
+    scroll_bar = widget.verticalScrollBar()
+    if last_item is None or table_viewport is None or scroll_bar is None:
+        raise RuntimeError(f"{filename} has incomplete metrics geometry.")
+    last_rect = widget.visualItemRect(last_item)
+    if not last_rect.isValid() or not table_viewport.rect().contains(last_rect):
+        raise RuntimeError(f"{filename} clips its final metrics row.")
+    if widget.rowCount() <= widget.MAX_VISIBLE_ROWS and scroll_bar.isVisible():
+        raise RuntimeError(f"{filename} scrolls a small metrics result.")
+    unused_height = table_viewport.height() - last_rect.bottom()
+    if unused_height > 4:
+        raise RuntimeError(f"{filename} leaves an empty metrics viewport.")
+
+
+def _assert_filter_geometry(filename: str, widget: FilteringDialog) -> None:
+    notch_only = filename == FILTERING_SURFACES[1]
+    for toggle, title, content, card, enabled in (
+        (
+            widget.bandpass_check,
+            widget.bandpass_title,
+            widget.bandpass_content,
+            widget.bandpass_section,
+            not notch_only,
+        ),
+        (
+            widget.notch_check,
+            widget.notch_title,
+            widget.notch_content,
+            widget.notch_section,
+            notch_only,
+        ),
+    ):
+        if (
+            not toggle.isVisible()
+            or not toggle.isEnabled()
+            or toggle.isChecked() is not enabled
+            or content.isEnabled() is not enabled
+            or not title.isEnabled()
+            or not card.rect().contains(toggle.mapTo(card, toggle.rect().topLeft()))
+            or not card.rect().contains(toggle.mapTo(card, toggle.rect().bottomRight()))
+        ):
+            raise RuntimeError(f"{filename} has inconsistent Filter card state.")
+    controls = [
+        widget.l_freq_spin,
+        widget.h_freq_spin,
+        widget.notch_mode_combo,
+        *widget.findChildren(QAbstractButton),
+    ]
+    if notch_only:
+        controls.append(widget.notch_spin)
+    for control in controls:
+        if not control.isVisible() or not _control_is_fully_visible_in_capture(
+            widget, control
+        ):
+            raise RuntimeError(f"{filename} clips or hides a Filter input.")
+
+
+def _assert_split_settings_geometry(filename: str, widget: DataSplittingDialog) -> None:
+    if widget.minimumSizeHint().width() > widget.width():
+        raise RuntimeError(f"{filename} minimum width exceeds its captured width.")
+    content_scroll = widget.content_scroll
+    viewport = content_scroll.viewport() if content_scroll is not None else None
+    if viewport is None:
+        raise RuntimeError(f"{filename} has no split-settings viewport.")
+    button = widget.btn_confirm
+    if button is None or not button.isVisible():
+        raise RuntimeError(f"{filename} does not show its Confirm button.")
+    if _extends_past_bottom_right(button, widget):
+        raise RuntimeError(f"{filename} clips its Confirm button.")
+    for setting in (
+        widget.options_group,
+        widget.train_type_combo,
+        widget.test_combo,
+        widget.val_combo,
+        widget.cv_check,
+    ):
+        if setting is None or not setting.isVisibleTo(widget):
+            raise RuntimeError(f"{filename} hides a core split setting.")
+        control_left = setting.mapTo(viewport, QPoint(0, 0)).x()
+        if control_left < 0 or control_left + setting.width() > viewport.width():
+            raise RuntimeError(
+                f"{filename} cannot reach a core split setting horizontally."
+            )
 
 
 def _assert_assistant_runtime_state(filename: str, widget: ChatPanel) -> None:
@@ -1676,73 +1616,60 @@ def _surface_contract(
         "contract_version": 1,
         "kind": type(widget).__name__,
         "passed": frame_readiness is not None,
-        "verified_controls": [text for text in _visible_control_text(widget) if text][
-            :80
-        ],
+        "verified_controls": _visible_control_text(widget)[:80],
         "frame_readiness": dict(frame_readiness or {}),
     }
     if isinstance(widget, DataSplittingPreviewDialog):
         contract.update(
-            {
-                "kind": "data_splitting_preview",
-                **_data_splitting_preview_semantics(widget),
-            }
+            kind="data_splitting_preview", **_data_splitting_preview_semantics(widget)
         )
     elif isinstance(widget, EpochingDialog):
-        event_list = widget.event_list
-        selected_event_count = _selected_epoch_event_count(event_list)
         context = widget.epoch_context
+        baseline = widget.baseline_check
         contract.update(
-            {
-                "kind": "epoching_dialog",
-                "scenario": EPOCH_SCENARIOS.get(filename, "internal_events"),
-                "source": context.get("source"),
-                "placement_method": context.get("placement_method"),
-                "placement_label": context.get("placement_label"),
-                "label_field": context.get("label_field"),
-                "window_mode": context.get("window_mode"),
-                "window_mode_valid": widget.window_mode is not None,
-                "time_field": context.get("time_field"),
-                "duration_field": context.get("duration_field"),
-                "window_evidence": context.get("window_evidence"),
-                "selected_event_count": selected_event_count,
-                "primary_action": "Confirm",
-                "primary_action_enabled": bool(
-                    widget.create_button is not None
-                    and widget.create_button.isEnabled()
-                ),
-                "baseline_toggle_state": (
-                    ("On" if widget.baseline_check.isChecked() else "Off")
-                    if widget.baseline_check is not None
-                    else None
-                ),
-                "cancel_action": "Cancel",
-            }
+            kind="epoching_dialog",
+            scenario=EPOCH_SCENARIOS.get(filename, "internal_events"),
+            source=context.get("source"),
+            placement_method=context.get("placement_method"),
+            placement_label=context.get("placement_label"),
+            label_field=context.get("label_field"),
+            window_mode=context.get("window_mode"),
+            window_mode_valid=widget.window_mode is not None,
+            time_field=context.get("time_field"),
+            duration_field=context.get("duration_field"),
+            window_evidence=context.get("window_evidence"),
+            selected_event_count=_selected_epoch_event_count(widget.event_list),
+            primary_action="Confirm",
+            primary_action_enabled=widget.create_button is not None
+            and widget.create_button.isEnabled(),
+            baseline_toggle_state=None
+            if baseline is None
+            else ("On" if baseline.isChecked() else "Off"),
+            cancel_action="Cancel",
         )
     elif isinstance(widget, TrainingPanel):
         contract.update(
-            {
-                "kind": "training_history",
-                "scenario": (
-                    "many_rows_running"
-                    if filename == "training-history-many-rows.png"
-                    else "few_rows_completed"
-                ),
-                **_training_history_semantics(widget),
-            }
+            kind="training_history",
+            scenario="many_rows_running"
+            if filename == "training-history-many-rows.png"
+            else "few_rows_completed",
+            **_training_history_semantics(widget),
         )
     return contract
 
 
-def _visible_control_text(widget: QWidget) -> list[str]:
-    controls = [
+def _text_controls(widget: QWidget) -> list[QWidget]:
+    return [
         *widget.findChildren(QLabel),
         *widget.findChildren(QAbstractButton),
         *widget.findChildren(QComboBox),
     ]
+
+
+def _visible_control_text(widget: QWidget) -> list[str]:
     texts = [
         text
-        for control in controls
+        for control in _text_controls(widget)
         if control.isVisibleTo(widget) and (text := qt_control_text(control))
     ]
     texts.extend(
