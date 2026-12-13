@@ -119,13 +119,12 @@ def _write_complete_hf_cache(
     cache_dir: Path,
     repo_id: str,
     *,
-    revision: str = PRIMARY_MODEL_REVISION,
     create_blobs: bool = False,
     create_main_ref: bool = False,
     weight_bytes: int = VALID_TEST_WEIGHT_BYTES,
 ) -> Path:
     model_root = cache_dir / f"models--{repo_id.replace('/', '--')}"
-    snapshot = model_root / "snapshots" / revision
+    snapshot = model_root / "snapshots" / PRIMARY_MODEL_REVISION
     snapshot.mkdir(parents=True)
     if create_blobs:
         blobs = model_root / "blobs"
@@ -134,7 +133,7 @@ def _write_complete_hf_cache(
     if create_main_ref:
         refs = model_root / "refs"
         refs.mkdir()
-        (refs / "main").write_text(revision, encoding="utf-8")
+        (refs / "main").write_text(PRIMARY_MODEL_REVISION, encoding="utf-8")
     (snapshot / "config.json").write_text("{}", encoding="utf-8")
     (snapshot / "tokenizer_config.json").write_text("{}", encoding="utf-8")
     (snapshot / "model.safetensors").write_bytes(b"x" * weight_bytes)

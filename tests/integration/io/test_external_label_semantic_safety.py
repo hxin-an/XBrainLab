@@ -111,16 +111,13 @@ def _decision(
 
 
 def _write_raw(
-    path: Path,
-    *,
-    first_samp: int = 0,
-    duration_seconds: int = 5,
+    path: Path, *, first_samp: int = 0
 ) -> tuple[object, list[tuple[float, float, str, tuple[str, ...]]]]:
     path.parent.mkdir(parents=True, exist_ok=True)
     info = mne.create_info(["Cz", "Pz"], sfreq=100.0, ch_types="eeg")
     info.set_meas_date(datetime(2024, 1, 2, tzinfo=UTC))
     raw = mne.io.RawArray(
-        np.zeros((2, duration_seconds * 100)),
+        np.zeros((2, 5 * 100)),
         info,
         first_samp=first_samp,
         verbose=False,

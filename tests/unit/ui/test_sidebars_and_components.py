@@ -74,12 +74,10 @@ def _stale_publication_result(command: CommandName, *, state=None):
     )
 
 
-def _usable_epoch_dialog_context(
-    epoch_handoff: dict[str, Any] | None = None,
-):
+def _usable_epoch_dialog_context():
     return EpochDialogContext(
         capability=CommandCapability(command_name="create_epoch", enabled=True),
-        epoch_handoff=dict(epoch_handoff or {}),
+        epoch_handoff={},
         epoch_setup={
             "available_events": [{"name": "left", "count": 2}],
             "recommended_events": ["left"],

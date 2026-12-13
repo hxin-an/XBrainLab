@@ -32,11 +32,11 @@ def _preflight(paths: list[str], monkeypatch: pytest.MonkeyPatch):
     return check_import_resource_preflight(paths)
 
 
-def _identity_stat(*, ctime_ns: int, inode: int = 101) -> SimpleNamespace:
+def _identity_stat(*, ctime_ns: int) -> SimpleNamespace:
     return SimpleNamespace(
         st_mode=0o100644,
         st_dev=11,
-        st_ino=inode,
+        st_ino=101,
         st_size=32,
         st_mtime_ns=1_700_000_000_000_000_000,
         st_ctime_ns=ctime_ns,

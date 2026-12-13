@@ -316,17 +316,7 @@ def test_apply_montage_accepts_complete_topographic_current_channel_mapping() ->
     assert effective.channel_names == ("C3", "Cz", "C4")
 
 
-def test_restore_bids_rejects_partial_retained_geometry_atomically() -> None:
-    study = Study()
-    raw = _raw_mock()
-    raw.get_mne.return_value.ch_names = ["C3", "Cz", "C4"]
-    study.data_manager.loaded_data_list = [raw]
-    service = ApplicationService(study)
-    request = BidsMontageRecordingRequest(
-        recording_path="/tmp/sub-01_task-rest_eeg.fif",
-        channel_names=("C3", "Cz"),
-        channel_types=("eeg", "eeg"),
-    )
+def _publish_retained_geometry(service, request, positions):
     work = service.bids_montage_preparation._lifecycle.begin((request,))
     admitted_request = work.recordings[0]
     retained = MontagePreparationSnapshot(
@@ -339,7 +329,7 @@ def test_restore_bids_rejects_partial_retained_geometry_atomically() -> None:
                 state="ready",
                 recording_channel_names=request.channel_names,
                 channel_names=request.channel_names,
-                positions_m=((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+                positions_m=positions,
                 coordinate_system="CapTrak",
                 coordinate_frame="head",
                 coordinate_units="m",
@@ -349,12 +339,26 @@ def test_restore_bids_rejects_partial_retained_geometry_atomically() -> None:
         aggregate=AggregateMontageCompatibility(
             compatible=True,
             channel_names=request.channel_names,
-            positions_m=((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+            positions_m=positions,
             coordinate_frame="head",
             coordinate_units="m",
         ),
     )
     assert service.bids_montage_preparation._lifecycle.publish(work, retained).accepted
+
+
+def test_restore_bids_rejects_partial_retained_geometry_atomically() -> None:
+    study = Study()
+    raw = _raw_mock()
+    raw.get_mne.return_value.ch_names = ["C3", "Cz", "C4"]
+    study.data_manager.loaded_data_list = [raw]
+    service = ApplicationService(study)
+    request = BidsMontageRecordingRequest(
+        recording_path="/tmp/sub-01_task-rest_eeg.fif",
+        channel_names=("C3", "Cz"),
+        channel_types=("eeg", "eeg"),
+    )
+    _publish_retained_geometry(service, request, ((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0)))
     assert service.execute(
         ApplyMontageCommand(
             channels=["C3", "Cz", "C4"],
@@ -388,34 +392,7 @@ def test_restore_bids_accepts_complete_retained_topographic_geometry() -> None:
         channel_types=("eeg", "eeg", "eeg"),
     )
     positions = ((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0))
-    work = service.bids_montage_preparation._lifecycle.begin((request,))
-    admitted_request = work.recordings[0]
-    retained = MontagePreparationSnapshot(
-        state="ready",
-        generation=work.generation,
-        requested_recording_paths=(admitted_request.recording_path,),
-        recordings=(
-            RecordingMontagePreparation(
-                recording_path=admitted_request.recording_path,
-                state="ready",
-                recording_channel_names=request.channel_names,
-                channel_names=request.channel_names,
-                positions_m=positions,
-                coordinate_system="CapTrak",
-                coordinate_frame="head",
-                coordinate_units="m",
-                source_coordinate_units="m",
-            ),
-        ),
-        aggregate=AggregateMontageCompatibility(
-            compatible=True,
-            channel_names=request.channel_names,
-            positions_m=positions,
-            coordinate_frame="head",
-            coordinate_units="m",
-        ),
-    )
-    assert service.bids_montage_preparation._lifecycle.publish(work, retained).accepted
+    _publish_retained_geometry(service, request, positions)
     assert service.execute(
         ApplyMontageCommand(
             channels=list(request.channel_names),
@@ -551,34 +528,9 @@ def _service_with_retained_bids_layout() -> ApplicationService:
         channel_names=("C3", "Cz", "C4"),
         channel_types=("eeg", "eeg", "eeg"),
     )
-    work = service.bids_montage_preparation._lifecycle.begin((request,))
-    admitted_request = work.recordings[0]
-    snapshot = MontagePreparationSnapshot(
-        state="ready",
-        generation=work.generation,
-        requested_recording_paths=(admitted_request.recording_path,),
-        recordings=(
-            RecordingMontagePreparation(
-                recording_path=admitted_request.recording_path,
-                state="ready",
-                recording_channel_names=request.channel_names,
-                channel_names=request.channel_names,
-                positions_m=((-0.1, 0.0, 0.0), (0.0, 0.1, 0.0), (0.1, 0.0, 0.0)),
-                coordinate_system="CapTrak",
-                coordinate_frame="head",
-                coordinate_units="m",
-                source_coordinate_units="m",
-            ),
-        ),
-        aggregate=AggregateMontageCompatibility(
-            compatible=True,
-            channel_names=request.channel_names,
-            positions_m=((-0.1, 0.0, 0.0), (0.0, 0.1, 0.0), (0.1, 0.0, 0.0)),
-            coordinate_frame="head",
-            coordinate_units="m",
-        ),
+    _publish_retained_geometry(
+        service, request, ((-0.1, 0.0, 0.0), (0.0, 0.1, 0.0), (0.1, 0.0, 0.0))
     )
-    assert service.bids_montage_preparation._lifecycle.publish(work, snapshot).accepted
     manual = service.execute(
         ApplyMontageCommand(
             channels=["C3", "Cz", "C4"],

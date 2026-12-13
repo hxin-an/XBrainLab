@@ -373,8 +373,8 @@ def _configure_and_train(service: ApplicationService, output_dir: Path):
     return history.diagnostics["rows"][0]
 
 
-def _wait_for_training_stop(service: ApplicationService, timeout: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout
+def _wait_for_training_stop(service: ApplicationService) -> None:
+    deadline = time.monotonic() + 5.0
     while service.get_state().active_training.is_running:
         if time.monotonic() >= deadline:
             raise AssertionError("Training job did not stop within the test timeout")

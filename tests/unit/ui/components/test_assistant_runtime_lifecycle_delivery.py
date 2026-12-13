@@ -7,7 +7,7 @@ from typing import Any, cast
 import pytest
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from tests.assistant_runtime import ready_local_runtime
+from tests.assistant_runtime import local_launch_spec, ready_local_runtime
 from tests.unit.ui.components.assistant_resolutions import (
     cancelled_confirmation,
     cancelled_handoff,
@@ -36,11 +36,8 @@ from XBrainLab.llm.agent.ui_handoff import (
 )
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
-    AssistantRuntimeBackend,
     AssistantRuntimeLaunchResolution,
     AssistantRuntimeLaunchSpec,
-    AssistantRuntimeSelectionOutcome,
-    AssistantRuntimeSettingsSnapshot,
 )
 from XBrainLab.ui.components.assistant_runtime_lifecycle import (
     AssistantRuntimeLifecycle,
@@ -51,15 +48,7 @@ from XBrainLab.ui.components.assistant_runtime_lifecycle import (
 
 def _launch_spec(model_id: str) -> AssistantRuntimeLaunchSpec:
     config = LLMConfig(model_name=model_id)
-    return AssistantRuntimeLaunchSpec(
-        backend=AssistantRuntimeBackend.LOCAL,
-        requested_backend_id="local",
-        requested_model_id=model_id,
-        model_id=model_id,
-        outcome=AssistantRuntimeSelectionOutcome.EXACT,
-        selection_detail=f"Selected {model_id}.",
-        settings=AssistantRuntimeSettingsSnapshot.from_config(config),
-    )
+    return local_launch_spec(config, f"Selected {model_id}.")
 
 
 class _LifecycleController(QObject):
@@ -178,12 +167,9 @@ class _LaunchResolver:
 
 
 def _ready_lifecycle(
-    dispatcher: _DeliveryDispatcher,
-    *,
-    model_id: str = "test/local-primary",
-    controller=None,
-    resolver: object | None = None,
+    dispatcher: _DeliveryDispatcher, *, controller=None, resolver: object | None = None
 ) -> tuple[AssistantRuntimeLifecycle, _LifecycleController]:
+    model_id = "test/local-primary"
     if controller is None:
         controller = _LifecycleController()
     lifecycle = AssistantRuntimeLifecycle(

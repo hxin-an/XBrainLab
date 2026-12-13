@@ -345,8 +345,9 @@ def test_generator_split_masks_and_materialization_digest_are_deterministic():
         assert np.array_equal(left.test_mask, right.test_mask)
 
 
-def _many_balanced_atomic_trial_epochs(group_count: int = 1719) -> Epochs:
+def _many_balanced_atomic_trial_epochs() -> Epochs:
     """Build the Zhou2020-scale trial scope without loading EEG payloads."""
+    group_count = 1719
     epoch_data = Epochs([])
     epoch_data.data = np.zeros((group_count, 1, 8), dtype=np.float32)
     epoch_data.subject = np.zeros(group_count, dtype=int)

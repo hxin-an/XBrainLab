@@ -3,6 +3,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from tests.integration.data_interpretation_support import save_trial_split
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -14,7 +15,6 @@ from XBrainLab.backend.application import (
     PreprocessOperation,
     PreviewInterpretationCommand,
     QueryStateCommand,
-    SaveDatasetSplitCommand,
     ScanSourceCommand,
     TrainCommand,
     ValidateInterpretationCommand,
@@ -138,15 +138,7 @@ def test_real_data_command_spine(tmp_path, request: pytest.FixtureRequest):
     assert epoch_result.state.epoch.event_names == EXPECTED_A01T_CLASS_EVENT_NAMES
     assert epoch_result.state.epoch.event_ids == EXPECTED_A01T_CLASS_EVENT_IDS
 
-    dataset_result = service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.2,
-            val_ratio=0.2,
-            split_strategy="trial",
-            training_mode="individual",
-        ),
-    )
-    assert dataset_result.ok is True
+    dataset_result = save_trial_split(service)
     assert dataset_result.diagnostics["materialized"] is False
     assert dataset_result.state.dataset.available is False
     assert dataset_result.state.dataset.count == 0

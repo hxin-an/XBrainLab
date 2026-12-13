@@ -47,12 +47,14 @@ def _spawn_wait_for_parent_cleanup(started) -> None:
 def _write_hf_snapshot(
     cache_dir: Path,
     *,
-    repo_id: str = PRIMARY_MODEL_ID,
     revision: str = PRIMARY_MODEL_REVISION,
     weight_bytes: int = VALID_TEST_WEIGHT_BYTES,
 ) -> Path:
     snapshot = (
-        cache_dir / f"models--{repo_id.replace('/', '--')}" / "snapshots" / revision
+        cache_dir
+        / f"models--{PRIMARY_MODEL_ID.replace('/', '--')}"
+        / "snapshots"
+        / revision
     )
     snapshot.mkdir(parents=True, exist_ok=True)
     (snapshot / "config.json").write_text("{}", encoding="utf-8")

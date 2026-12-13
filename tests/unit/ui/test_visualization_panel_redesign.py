@@ -378,13 +378,7 @@ def test_saliency_render_worker_start_failure_terminalizes_and_allows_retry(
     monkeypatch,
 ) -> None:
     panel = _make_panel(qtbot)
-    publish_panel_state(
-        panel,
-        _application_query_with_saliency_state(
-            PostTrainingSaliencyStatus.idle(),
-            method_coverage(),
-        ),
-    )
+    _publish_idle_saliency(panel)
     task = panel._current_saliency_request()
     assert task is not None
     runtime = cast(Any, panel._query_port)
@@ -490,6 +484,15 @@ def _motor_imagery_run() -> SaliencyRunCoverageSnapshot:
         model_name="EEGNet",
         run_name="Run 1",
         methods=[method_coverage()],
+    )
+
+
+def _publish_idle_saliency(panel):
+    publish_panel_state(
+        panel,
+        _application_query_with_saliency_state(
+            PostTrainingSaliencyStatus.idle(), method_coverage()
+        ),
     )
 
 
@@ -826,13 +829,7 @@ def test_visualization_panel_keeps_nonnegative_method_absolute_visible_but_disab
 
 def test_spectrogram_normalize_uses_raw_publication_and_display_transform(qtbot):
     panel = _make_panel(qtbot)
-    publish_panel_state(
-        panel,
-        _application_query_with_saliency_state(
-            PostTrainingSaliencyStatus.idle(),
-            method_coverage(),
-        ),
-    )
+    _publish_idle_saliency(panel)
     publish = panel._query_port.get_saliency_render
     panel.abs_check.setChecked(True)
     panel.tabs.setCurrentIndex(1)
@@ -1239,12 +1236,7 @@ def test_visualization_panel_unavailable_status_survives_late_3d_probe(
     view = panel.tab_3d
     with QSignalBlocker(panel.tabs):
         panel.tabs.setCurrentWidget(view)
-    publish_panel_state(
-        panel,
-        _application_query_with_saliency_state(
-            PostTrainingSaliencyStatus.idle(), method_coverage()
-        ),
-    )
+    _publish_idle_saliency(panel)
     entered = Event()
     release = Event()
 

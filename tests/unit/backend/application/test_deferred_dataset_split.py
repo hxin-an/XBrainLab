@@ -544,22 +544,22 @@ def test_real_cross_split_preview_save_and_preparation_preserve_reviewed_members
         )
         for dataset in candidate.datasets
     }
+
+    def group_values(epoch_data, mask):
+        values = getattr(epoch_data, protected_values)[mask]
+        if protected_values == "session":
+            return set(zip(epoch_data.subject[mask], values, strict=True))
+        return set(values.tolist())
+
     for dataset in candidate.datasets:
         epoch_data = dataset.get_epoch_data()
         assert not np.any(dataset.train_mask & dataset.val_mask)
         assert not np.any(dataset.train_mask & dataset.test_mask)
         assert not np.any(dataset.val_mask & dataset.test_mask)
         assert set(epoch_data.label[dataset.train_mask].tolist()) == {0, 1}
-        values = getattr(epoch_data, protected_values)
-
-        def group_values(mask, values=values, epoch_data=epoch_data):
-            if protected_values == "session":
-                return set(zip(epoch_data.subject[mask], values[mask], strict=True))
-            return set(values[mask].tolist())
-
-        test_values = group_values(dataset.test_mask)
-        assert not test_values & group_values(dataset.train_mask)
-        assert not test_values & group_values(dataset.val_mask)
+        test_values = group_values(epoch_data, dataset.test_mask)
+        assert not test_values & group_values(epoch_data, dataset.train_mask)
+        assert not test_values & group_values(epoch_data, dataset.val_mask)
 
 
 def test_individual_subject_split_is_rejected_by_preview_without_publication(

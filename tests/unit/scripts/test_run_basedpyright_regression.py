@@ -27,11 +27,11 @@ from scripts.dev.run_basedpyright_regression import (
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def _diagnostic(*, line: int = 4, rule: str = "reportArgumentType") -> dict:
+def _diagnostic(*, line: int = 4) -> dict:
     return {
         "file": str(ROOT / "XBrainLab" / "example.py"),
         "severity": "error",
-        "rule": rule,
+        "rule": "reportArgumentType",
         "range": {
             "start": {"line": line, "character": 2},
             "end": {"line": line, "character": 8},

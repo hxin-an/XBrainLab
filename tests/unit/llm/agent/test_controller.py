@@ -139,17 +139,13 @@ def _compose_tool_executor(ctrl: Any) -> None:
 
 
 def _tool_outcome(
-    message: str,
-    *,
-    ok: bool = True,
-    tool_name: str = "cmd",
-    error_type: str | None = None,
+    message: str, *, ok: bool = True, tool_name: str = "cmd"
 ) -> ToolExecutionOutcome:
     result = ToolCommandResult(
         ok=ok,
         tool_name=tool_name,
         message=message,
-        error_type=error_type or ("none" if ok else "runtime"),
+        error_type="none" if ok else "runtime",
     )
     return ToolExecutionOutcome(ok, result)
 
@@ -281,23 +277,14 @@ def _set_context_reader(
     return source.get_context
 
 
-def _evaluate_policy(
-    ctrl: Any,
-    tool_name: str,
-    context: Any,
-    *,
-    params: dict[str, Any] | None = None,
-    text: str | None = None,
-) -> ToolAttemptDecision:
+def _evaluate_policy(ctrl: Any, tool_name: str, context: Any) -> ToolAttemptDecision:
     _set_context_reader(ctrl, return_value=context)
     return ctrl._tool_attempt_coordinator.evaluate(
         ToolAttemptRequest(
             command_name=tool_name,
-            params=params or {},
+            params={},
             publication=ctrl._turn_orchestrator.active_publication,
-            latest_user_text=(
-                ctrl._conversation.latest_user_request_text() if text is None else text
-            ),
+            latest_user_text=ctrl._conversation.latest_user_request_text(),
         )
     )
 
@@ -311,17 +298,13 @@ def _tool_context(availability: Any):
 
 
 def _enabled_tool_context(
-    tool_name: str,
-    *,
-    generation: int = 1,
-    destructive: bool = False,
-    confirmation: bool = False,
+    tool_name: str, *, generation: int = 1, confirmation: bool = False
 ):
     return ToolAvailabilityContext(
         availability=ToolAvailability(
             tool_name=tool_name,
             enabled=True,
-            destructive=destructive,
+            destructive=False,
             confirmation_required=confirmation,
             requires_confirmation=confirmation,
             can_auto_execute=not confirmation,
@@ -332,13 +315,7 @@ def _enabled_tool_context(
 
 
 def _pending_decision(
-    tool_name: str,
-    params: dict[str, Any],
-    *,
-    context: Any | None = None,
-    command_confirmation: bool = True,
-    confirmation_kind: str | None = None,
-    resource_preflight_receipt: ResourceConfirmationChallenge | None = None,
+    tool_name: str, params: dict[str, Any], *, context: Any | None = None
 ) -> ToolAttemptDecision:
     return ToolAttemptDecision(
         action=ToolAttemptAction.CONFIRMATION_REQUIRED,
@@ -347,10 +324,8 @@ def _pending_decision(
         context=context or _enabled_tool_context(tool_name),
         tool=MagicMock(
             description=tool_name,
-            requires_confirmation=command_confirmation,
+            requires_confirmation=True,
         ),
-        confirmation_kind=confirmation_kind,
-        resource_preflight_receipt=resource_preflight_receipt,
     )
 
 
@@ -378,10 +353,7 @@ def _training_resource_preflight(
 
 
 def _pending_training_resource_confirmation(
-    ctrl: Any,
-    *,
-    params: dict[str, Any] | None = None,
-    preflight: dict[str, Any] | None = None,
+    ctrl: Any, *, params: dict[str, Any] | None = None
 ) -> ToolAttemptDecision:
     context = _enabled_tool_context(
         "start_training",
@@ -394,7 +366,7 @@ def _pending_training_resource_confirmation(
         params=dict(params or {}),
         context=context,
     )
-    resource_preflight = preflight or _training_resource_preflight()
+    resource_preflight = _training_resource_preflight()
     warning = ToolCommandResult.failure(
         "start_training",
         str(resource_preflight["message"]),

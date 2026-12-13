@@ -64,12 +64,7 @@ def latest_visible_bubble(view: ChatTranscriptView) -> MessageBubble | None:
     return next((b for b in reversed(view.message_bubbles()) if b.isVisible()), None)
 
 
-def close_controller_and_wait(
-    controller: Any,
-    qtbot: Any,
-    *,
-    timeout_ms: int = 2_000,
-) -> None:
+def close_controller_and_wait(controller: Any, qtbot: Any) -> None:
     """Await one typed terminal when controller shutdown is asynchronous."""
     terminals: list[tuple[bool, str]] = []
     controller.shutdown_finished.connect(
@@ -77,7 +72,7 @@ def close_controller_and_wait(
     )
     closed = bool(controller.close())
     if not closed:
-        qtbot.waitUntil(lambda: bool(terminals), timeout=timeout_ms)
+        qtbot.waitUntil(lambda: bool(terminals), timeout=2_000)
     assert controller.close() is True
     assert not terminals or terminals == [(True, "")]
 

@@ -306,18 +306,18 @@ def _ready_manager_runtime(qtbot, controller: QObject) -> Iterator[Any]:
             _finish_manager_close(qtbot, manager)
 
 
-def _finish_dispatcher_close(qtbot, dispatcher, *, timeout: int = 5_000) -> None:
+def _finish_dispatcher_close(qtbot, dispatcher) -> None:
     """Drive one asynchronous dispatcher cleanup to its terminal contract."""
 
     dispatcher.close()
     qtbot.waitUntil(
         lambda: dispatcher.state is AssistantCommandDispatcherState.CLOSED,
-        timeout=timeout,
+        timeout=5_000,
     )
     assert dispatcher.close() is True
 
 
-def _finish_manager_close(qtbot, manager, *, timeout: int = 5_000) -> None:
+def _finish_manager_close(qtbot, manager) -> None:
     """Finish lifecycle cleanup after its dispatcher reaches terminal state."""
     from XBrainLab.ui.components.assistant_runtime_lifecycle import (
         AssistantRuntimeLifecycleState,
@@ -326,7 +326,7 @@ def _finish_manager_close(qtbot, manager, *, timeout: int = 5_000) -> None:
     manager.close()
     qtbot.waitUntil(
         lambda: manager.assistant_runtime.dispatcher.state.value == "closed",
-        timeout=timeout,
+        timeout=5_000,
     )
     assert manager.close() is True
     assert manager.assistant_runtime.state is AssistantRuntimeLifecycleState.CLOSED

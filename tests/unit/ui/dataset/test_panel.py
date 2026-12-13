@@ -52,7 +52,7 @@ def mock_main_window(qtbot):
     window.close()
 
 
-def loaded_data_stub(filename: str, *, labels_imported: bool = False) -> MagicMock:
+def loaded_data_stub(filename: str) -> MagicMock:
     data = MagicMock()
     data.configure_mock(
         **{
@@ -65,7 +65,7 @@ def loaded_data_stub(filename: str, *, labels_imported: bool = False) -> MagicMo
             "get_epochs_length.return_value": 1,
             "has_event.return_value": True,
             "is_raw.return_value": True,
-            "is_labels_imported.return_value": labels_imported,
+            "is_labels_imported.return_value": False,
             "get_event_list.return_value": ([1, 2, 3, 4], {"left": 1}),
             "get_filter_range.return_value": (0.0, 64.0),
             "get_tmin.return_value": 0.0,

@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
-from tests.assistant_runtime import ready_local_runtime
+from tests.assistant_runtime import local_launch_spec, ready_local_runtime
 from XBrainLab.llm.agent import worker as worker_module
 from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
@@ -24,10 +24,7 @@ from XBrainLab.llm.agent.turn import (
 from XBrainLab.llm.agent.worker import AgentWorker
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
-    AssistantRuntimeBackend,
     AssistantRuntimeLaunchSpec,
-    AssistantRuntimeSelectionOutcome,
-    AssistantRuntimeSettingsSnapshot,
 )
 from XBrainLab.ui.components.assistant_runtime_coordinator import (
     AssistantRuntimeCoordinator,
@@ -315,15 +312,7 @@ def test_unready_retained_owner_blocks_model_deletion_until_cleanup_succeeds():
 
 def _launch_spec() -> AssistantRuntimeLaunchSpec:
     config = LLMConfig()
-    return AssistantRuntimeLaunchSpec(
-        backend=AssistantRuntimeBackend.LOCAL,
-        requested_backend_id="local",
-        requested_model_id=config.model_name,
-        model_id=config.model_name,
-        outcome=AssistantRuntimeSelectionOutcome.EXACT,
-        selection_detail="Local runtime ready.",
-        settings=AssistantRuntimeSettingsSnapshot.from_config(config),
-    )
+    return local_launch_spec(config, "Local runtime ready.")
 
 
 def test_generation_is_not_started_before_owned_runtime_is_ready() -> None:

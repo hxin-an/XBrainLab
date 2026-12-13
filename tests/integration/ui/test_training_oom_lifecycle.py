@@ -9,6 +9,7 @@ import numpy as np
 import torch
 from PyQt6.QtCore import Qt
 
+from tests.integration.data_interpretation_support import save_trial_split
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -17,7 +18,6 @@ from XBrainLab.backend.application import (
     PreprocessCommand,
     PreprocessOperation,
     PreviewInterpretationCommand,
-    SaveDatasetSplitCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
@@ -94,14 +94,7 @@ def _prepare_real_training_service(tmp_path: Path) -> ApplicationService:
     assert service.execute(
         CreateEpochCommand(0, 4, event_ids=list(class_names.values()))
     ).ok
-    assert service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.2,
-            val_ratio=0.2,
-            split_strategy="trial",
-            training_mode="individual",
-        )
-    ).ok
+    save_trial_split(service)
     assert service.execute(ConfigureTrainingCommand(model_name="EEGNet")).ok
     assert service.execute(
         ConfigureTrainingCommand(

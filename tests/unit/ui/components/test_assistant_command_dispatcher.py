@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
 
+from tests.assistant_runtime import local_launch_spec
 from tests.unit.ui.components.assistant_resolutions import (
     cancelled_confirmation,
     cancelled_handoff,
@@ -30,10 +31,7 @@ from XBrainLab.llm.agent.ui_handoff import (
 )
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
-    AssistantRuntimeBackend,
     AssistantRuntimeLaunchSpec,
-    AssistantRuntimeSelectionOutcome,
-    AssistantRuntimeSettingsSnapshot,
 )
 from XBrainLab.ui.components.assistant_command_dispatcher import (
     AssistantCommandDispatcher,
@@ -44,15 +42,7 @@ from XBrainLab.ui.components.assistant_command_dispatcher import (
 def _launch_spec() -> AssistantRuntimeLaunchSpec:
     model_id = LLMConfig.default_local_model_id()
     config = LLMConfig(model_name=model_id)
-    return AssistantRuntimeLaunchSpec(
-        backend=AssistantRuntimeBackend.LOCAL,
-        requested_backend_id="local",
-        requested_model_id=model_id,
-        model_id=model_id,
-        outcome=AssistantRuntimeSelectionOutcome.EXACT,
-        selection_detail="Exact local runtime selected.",
-        settings=AssistantRuntimeSettingsSnapshot.from_config(config),
-    )
+    return local_launch_spec(config, "Exact local runtime selected.")
 
 
 def _debug_request() -> AssistantDebugToolRequest:

@@ -1341,13 +1341,11 @@ def test_saliency_update_binds_epoch_identity_before_publication(base_holder):
     assert prepared.saliency_context.epoch_sample_count == CLASS_NUM
 
 
-def _completed_saliency_run(
-    run_id: int = 1,
-) -> tuple[
+def _completed_saliency_run() -> tuple[
     TrainingRunIdentity,
     TrainingTerminalOutcome,
 ]:
-    run = TrainingRunIdentity(trainer_id="trainer-under-test", run_id=run_id)
+    run = TrainingRunIdentity(trainer_id="trainer-under-test", run_id=1)
     return run, TrainingTerminalOutcome(
         state=TrainingOutcomeState.COMPLETED,
         run=run,

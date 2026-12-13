@@ -19,7 +19,6 @@ from XBrainLab.ui.dialogs.dataset.review_presenter import (
 def _submission_facts(
     *,
     decision: str = "safe",
-    action_items: list[dict[str, str]] | None = None,
     include_action_items: bool = True,
     resource_blocked: bool = False,
     has_unresolved_required_decisions: bool = False,
@@ -27,8 +26,9 @@ def _submission_facts(
     event_values_ready_for_recheck: bool = False,
     interpretation_choices_ready_for_recheck: bool = False,
 ) -> SubmissionFacts:
-    if action_items is None:
-        action_items = {
+    payload: dict[str, object] = {"decision": decision}
+    if include_action_items:
+        payload["action_items"] = {
             "safe": [],
             "needs_confirmation": [
                 {
@@ -49,9 +49,6 @@ def _submission_facts(
                 }
             ],
         }.get(decision, [])
-    payload: dict[str, object] = {"decision": decision}
-    if include_action_items:
-        payload["action_items"] = action_items
     return SubmissionFacts(
         validation=adapt_serialized_validation_decision(payload),
         resource_blocked=resource_blocked,

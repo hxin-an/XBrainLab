@@ -4,17 +4,14 @@ from dataclasses import replace
 
 import pytest
 
-from tests.assistant_runtime import ready_local_runtime
+from tests.assistant_runtime import local_launch_spec, ready_local_runtime
 from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
     AssistantRuntimeSnapshot,
 )
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
-    AssistantRuntimeBackend,
     AssistantRuntimeLaunchSpec,
-    AssistantRuntimeSelectionOutcome,
-    AssistantRuntimeSettingsSnapshot,
 )
 from XBrainLab.ui.components.assistant_runtime_coordinator import (
     AssistantRuntimeCoordinator,
@@ -26,15 +23,7 @@ TEST_TARGET_MODEL_ID = "test/runtime-target"
 
 def _launch_spec(model_id: str) -> AssistantRuntimeLaunchSpec:
     config = LLMConfig(model_name=model_id)
-    return AssistantRuntimeLaunchSpec(
-        backend=AssistantRuntimeBackend.LOCAL,
-        requested_backend_id=AssistantRuntimeBackend.LOCAL.value,
-        requested_model_id=model_id,
-        model_id=model_id,
-        outcome=AssistantRuntimeSelectionOutcome.EXACT,
-        selection_detail="Test runtime ready.",
-        settings=AssistantRuntimeSettingsSnapshot.from_config(config),
-    )
+    return local_launch_spec(config, "Test runtime ready.")
 
 
 def test_runtime_coordinator_serializes_preflight_and_worker_transitions():

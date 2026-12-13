@@ -22,17 +22,12 @@ def _model(**_):
     return torch.nn.Linear(10, 100, bias=False)
 
 
-def _option(
-    *,
-    batch_size: int = 4,
-    repeat_count: int = 1,
-    use_cpu: bool = True,
-) -> SimpleNamespace:
+def _option(*, batch_size: int = 4, repeat_count: int = 1) -> SimpleNamespace:
     return SimpleNamespace(
         bs=batch_size,
         repeat_num=repeat_count,
-        use_cpu=use_cpu,
-        gpu_idx=None if use_cpu else 0,
+        use_cpu=True,
+        gpu_idx=None,
     )
 
 

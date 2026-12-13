@@ -49,6 +49,21 @@ class _Data:
         return self._sfreq
 
 
+def _single_interval(source, duration_stats, *, sfreq, **evidence):
+    return _Data(
+        np.array([[0, 0, 1]], dtype=np.int32),
+        {"left": 1},
+        {
+            "source": source,
+            "placement_method": "interval",
+            "duration_field": "duration",
+            "duration_stats": duration_stats,
+            **evidence,
+        },
+        sfreq=sfreq,
+    )
+
+
 def _ready_handoff(
     *,
     label_source: str,
@@ -378,18 +393,12 @@ def test_bids_interval_window_ends_at_last_sample_inside_half_open_duration(
     duration,
     expected_tmax,
 ):
-    data = _Data(
-        np.array([[0, 0, 1]], dtype=np.int32),
-        {"left": 1},
+    data = _single_interval(
+        "BIDS events.tsv",
         {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "duration_field": "duration",
-            "duration_stats": {
-                "numeric_count": 1,
-                "min": duration,
-                "max": duration,
-            },
+            "numeric_count": 1,
+            "min": duration,
+            "max": duration,
         },
         sfreq=sfreq,
     )
@@ -401,17 +410,7 @@ def test_bids_interval_window_ends_at_last_sample_inside_half_open_duration(
 
 def test_bids_explicit_zero_duration_keeps_event_locked_default():
     duration_stats = {"numeric_count": 1, "min": 0.0, "max": 0.0}
-    data = _Data(
-        np.array([[0, 0, 1]], dtype=np.int32),
-        {"left": 1},
-        {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "duration_field": "duration",
-            "duration_stats": duration_stats,
-        },
-        sfreq=250.0,
-    )
+    data = _single_interval("BIDS events.tsv", duration_stats, sfreq=250.0)
 
     context = _build_ready_context([data])
 
@@ -421,19 +420,13 @@ def test_bids_explicit_zero_duration_keeps_event_locked_default():
 
 
 def test_bids_reviewed_unknown_duration_uses_event_locked_policy():
-    data = _Data(
-        np.array([[0, 0, 1]], dtype=np.int32),
-        {"left": 1},
-        {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "time_field": "onset",
-            "duration_field": "duration",
-            "duration_stats": {},
-            "placement_event_count": 1,
-            "unknown_duration_count": 1,
-        },
+    data = _single_interval(
+        "BIDS events.tsv",
+        {},
         sfreq=250.0,
+        time_field="onset",
+        placement_event_count=1,
+        unknown_duration_count=1,
     )
 
     context = _build_ready_context([data])
@@ -443,18 +436,7 @@ def test_bids_reviewed_unknown_duration_uses_event_locked_policy():
 
 
 def test_bids_missing_duration_evidence_is_unavailable():
-    data = _Data(
-        np.array([[0, 0, 1]], dtype=np.int32),
-        {"left": 1},
-        {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "time_field": "onset",
-            "duration_field": "duration",
-            "duration_stats": {},
-        },
-        sfreq=250.0,
-    )
+    data = _single_interval("BIDS events.tsv", {}, sfreq=250.0, time_field="onset")
 
     availability = validated_epoch_context_availability(_build_ready_context([data]))
 
@@ -463,16 +445,8 @@ def test_bids_missing_duration_evidence_is_unavailable():
 
 
 def test_non_bids_interval_keeps_existing_duration_window_semantics():
-    data = _Data(
-        np.array([[0, 0, 1]], dtype=np.int32),
-        {"left": 1},
-        {
-            "source": "Loaded label file",
-            "placement_method": "interval",
-            "duration_field": "duration",
-            "duration_stats": {"numeric_count": 1, "min": 0.5, "max": 0.5},
-        },
-        sfreq=250.0,
+    data = _single_interval(
+        "Loaded label file", {"numeric_count": 1, "min": 0.5, "max": 0.5}, sfreq=250.0
     )
 
     context = _build_ready_context([data])
@@ -594,16 +568,8 @@ def test_bids_long_and_uneven_duration_policies_each_require_confirmation(
 
 
 def test_ordinary_epoch_context_does_not_issue_confirmation_requirement():
-    data = _Data(
-        np.array([[0, 0, 1]], dtype=np.int32),
-        {"left": 1},
-        {
-            "source": "Loaded label file",
-            "placement_method": "interval",
-            "duration_field": "duration",
-            "duration_stats": {"numeric_count": 1, "min": 12.0, "max": 12.0},
-        },
-        sfreq=100.0,
+    data = _single_interval(
+        "Loaded label file", {"numeric_count": 1, "min": 12.0, "max": 12.0}, sfreq=100.0
     )
 
     context = _build_ready_context([data])

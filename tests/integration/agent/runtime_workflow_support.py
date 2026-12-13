@@ -4,6 +4,7 @@ from scripts.validation.training_evidence_fixture import (
     prepare_training_dataset_ready_state,
     write_training_ready_raw_fif,
 )
+from tests.assistant_runtime import local_launch_spec
 from XBrainLab.backend.application import (
     ApplyMontageCommand,
     ConfigureTrainingCommand,
@@ -12,25 +13,14 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
-    AssistantRuntimeBackend,
     AssistantRuntimeLaunchSpec,
-    AssistantRuntimeSelectionOutcome,
-    AssistantRuntimeSettingsSnapshot,
 )
 
 
 def local_test_launch_spec() -> AssistantRuntimeLaunchSpec:
     model_id = LLMConfig.default_local_model_id()
     config = LLMConfig(model_name=model_id)
-    return AssistantRuntimeLaunchSpec(
-        backend=AssistantRuntimeBackend.LOCAL,
-        requested_backend_id="local",
-        requested_model_id=model_id,
-        model_id=model_id,
-        outcome=AssistantRuntimeSelectionOutcome.EXACT,
-        selection_detail="Local runtime ready.",
-        settings=AssistantRuntimeSettingsSnapshot.from_config(config),
-    )
+    return local_launch_spec(config, "Local runtime ready.")
 
 
 def start_cpu_training(study, tmp_path, *, epochs=1):

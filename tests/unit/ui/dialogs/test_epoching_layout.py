@@ -32,10 +32,7 @@ class _ScreenBoundEpochingDialog(EpochingDialog):
 
 
 def _epoch_context(
-    event_count: int,
-    *,
-    confirmation_required: bool = False,
-    window_warning: str = "",
+    event_count: int, *, confirmation_required: bool = False
 ) -> dict[str, object]:
     context: dict[str, object] = {
         "available_events": [
@@ -51,7 +48,7 @@ def _epoch_context(
         "placement_label": "Events inside EEG files",
         "window_mode": "event_locked",
         "window_evidence": "Suggested from the import label matching step.",
-        "window_warning": window_warning,
+        "window_warning": "",
         "context_availability": EpochContextAvailability.ready(
             window_mode=EpochWindowMode.EVENT_LOCKED,
             window_explanation="Use one fixed event-locked window.",

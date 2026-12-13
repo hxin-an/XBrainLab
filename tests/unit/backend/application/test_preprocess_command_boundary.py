@@ -50,11 +50,9 @@ from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.trainer import Trainer
 
 
-def _loaded_study(filename="recording.fif", *, sfreq=100.0):
+def _loaded_study():
     study = Study()
-    study.set_loaded_data_list(
-        [_minimal_raw(Path(filename), sfreq=sfreq)], force_update=True
-    )
+    study.set_loaded_data_list([_minimal_raw(Path("recording.fif"))], force_update=True)
     return study
 
 

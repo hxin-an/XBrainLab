@@ -30,10 +30,10 @@ def _write_bids_dataset(root: Path) -> None:
     )
 
 
-def _write_recording(root: Path, subject: str, *, run: int = 1) -> Path:
+def _write_recording(root: Path, subject: str) -> Path:
     eeg_dir = root / f"sub-{subject}" / "eeg"
     eeg_dir.mkdir(parents=True, exist_ok=True)
-    recording = eeg_dir / f"sub-{subject}_task-rest_run-{run}_eeg.fif"
+    recording = eeg_dir / f"sub-{subject}_task-rest_run-1_eeg.fif"
     recording.write_bytes(b"recording identity only")
     return recording
 

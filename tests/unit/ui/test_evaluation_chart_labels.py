@@ -22,6 +22,29 @@ def chart(request, qtbot):
     return widget
 
 
+def _plot_classes(
+    chart: ConfusionMatrixWidget | MetricsBarChartWidget, names: dict[int, str]
+) -> None:
+    if isinstance(chart, ConfusionMatrixWidget):
+        chart.update_plot(
+            EvaluationRenderData(
+                labels=np.arange(len(names)),
+                outputs=np.eye(len(names)),
+                metrics={},
+                class_labels=names,
+                summary_identity=None,
+                evaluation_split="test",
+            )
+            if names
+            else None
+        )
+    else:
+        chart.update_plot(
+            {i: {"precision": 0.8, "recall": 0.7, "f1-score": 0.75} for i in names},
+            class_names=names,
+        )
+
+
 def test_clearing_matrix_releases_the_placeholder_figure(qtbot):
     chart = ConfusionMatrixWidget()
     qtbot.addWidget(chart)
@@ -38,33 +61,25 @@ def test_clearing_matrix_releases_the_placeholder_figure(qtbot):
 @pytest.mark.parametrize("input_kind", ["wheel", "pixel", "pixel_and_angle"])
 @pytest.mark.parametrize("inverted", [False, True])
 def test_wheel_over_chart_scrolls_both_directions(
-    qtbot, chart, horizontal, input_kind, inverted
+    qtbot,
+    chart: ConfusionMatrixWidget | MetricsBarChartWidget,
+    horizontal,
+    input_kind,
+    inverted,
 ):
     chart.resize(360, 240)
     chart.show()
     names = {i: f"Imagined left hand movement condition {i}" for i in range(20)}
-    if isinstance(chart, ConfusionMatrixWidget):
-        chart.update_plot(
-            EvaluationRenderData(
-                labels=np.arange(20),
-                outputs=np.eye(20),
-                metrics={},
-                class_labels=names,
-                summary_identity=None,
-                evaluation_split="test",
-            )
-        )
-    else:
-        chart.update_plot(
-            {i: {"precision": 0.8, "recall": 0.7, "f1-score": 0.75} for i in names},
-            class_names=names,
-        )
+    _plot_classes(chart, names)
     QApplication.processEvents()
     scroll = chart.findChild(QScrollArea)
+    assert scroll is not None
     bar = scroll.horizontalScrollBar() if horizontal else scroll.verticalScrollBar()
+    assert bar is not None
     qtbot.waitUntil(lambda: bar.maximum() > 0, timeout=1000)
 
     def wheel(delta):
+        assert chart.canvas is not None
         position = QPoint(50, 50)
         vector = QPoint(delta, 0) if horizontal else QPoint(0, delta)
         event = QWheelEvent(
@@ -106,17 +121,8 @@ def test_wheel_over_chart_scrolls_both_directions(
 def test_confusion_matrix_is_square_large_and_horizontally_centered(qtbot, chart):
     chart.resize(850, 520)
     chart.show()
-    chart.update_plot(
-        EvaluationRenderData(
-            labels=np.arange(4),
-            outputs=np.eye(4),
-            metrics={},
-            class_labels={
-                i: f"Left hand motor imagery condition {i}" for i in range(4)
-            },
-            summary_identity=None,
-            evaluation_split="test",
-        )
+    _plot_classes(
+        chart, {i: f"Left hand motor imagery condition {i}" for i in range(4)}
     )
     QApplication.processEvents()
     chart.canvas.draw()
@@ -143,22 +149,7 @@ def test_four_ordinary_eeg_names_fit_the_actual_panel_viewport(qtbot, chart):
     else:
         chart.resize(460, 350)
     chart.show()
-    if isinstance(chart, ConfusionMatrixWidget):
-        chart.update_plot(
-            EvaluationRenderData(
-                labels=np.arange(4),
-                outputs=np.eye(4),
-                metrics={},
-                class_labels=names,
-                summary_identity=None,
-                evaluation_split="test",
-            )
-        )
-    else:
-        chart.update_plot(
-            {i: {"precision": 0.8, "recall": 0.7, "f1-score": 0.75} for i in names},
-            class_names=names,
-        )
+    _plot_classes(chart, names)
     qtbot.wait(50)
     scroll = chart.findChild(QScrollArea)
     assert scroll is not None
@@ -184,25 +175,7 @@ def test_chart_long_labels_remain_complete_separate_and_scrollable(
     }
     chart.resize(480, 420)
     chart.show()
-    if isinstance(chart, ConfusionMatrixWidget):
-        chart.update_plot(
-            EvaluationRenderData(
-                labels=np.arange(class_count),
-                outputs=np.eye(class_count),
-                metrics={},
-                class_labels=names,
-                summary_identity=None,
-                evaluation_split="test",
-            )
-        )
-    else:
-        chart.update_plot(
-            {
-                index: {"precision": 0.8, "recall": 0.7, "f1-score": 0.75}
-                for index in names
-            },
-            class_names=names,
-        )
+    _plot_classes(chart, names)
 
     for width in (480, 320, 900, 480):
         chart.resize(width, 420)
@@ -245,27 +218,7 @@ def test_chart_short_or_empty_results_release_previous_scroll_extent(qtbot, char
     chart.show()
 
     def update(names):
-        if isinstance(chart, ConfusionMatrixWidget):
-            chart.update_plot(
-                EvaluationRenderData(
-                    labels=np.arange(len(names)),
-                    outputs=np.eye(len(names)),
-                    metrics={},
-                    class_labels=names,
-                    summary_identity=None,
-                    evaluation_split="test",
-                )
-                if names
-                else None
-            )
-        else:
-            chart.update_plot(
-                {
-                    index: {"precision": 0.8, "recall": 0.7, "f1-score": 0.75}
-                    for index in names
-                },
-                class_names=names,
-            )
+        _plot_classes(chart, names)
         qtbot.wait(30)
 
     scroll = chart.findChild(QScrollArea)

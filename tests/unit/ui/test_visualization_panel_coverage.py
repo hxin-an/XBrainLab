@@ -53,9 +53,9 @@ from XBrainLab.ui.panels.visualization.saliency_views import plot_3d_view
 from XBrainLab.ui.panels.visualization.saliency_views.map_view import SaliencyMapWidget
 
 
-def _complete_coverage(method: str = "Gradient") -> SaliencyMethodCoverageSnapshot:
+def _complete_coverage() -> SaliencyMethodCoverageSnapshot:
     return SaliencyMethodCoverageSnapshot(
-        method=method,
+        method="Gradient",
         available=True,
         complete=True,
         classes=[

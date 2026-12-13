@@ -15,12 +15,7 @@ from XBrainLab.llm.tools.application_surface import (
 from XBrainLab.llm.tools.base import BaseTool
 
 
-def _request_for(
-    tool_name: str,
-    availability: ToolAvailability,
-    *,
-    confirmation_kind: str | None = None,
-):
+def _request_for(tool_name: str, availability: ToolAvailability):
     context = ToolAvailabilityContext(
         availability=availability,
         state={"state_reliable": True},
@@ -32,7 +27,6 @@ def _request_for(
         params={},
         context=context,
         tool=BaseTool("confirmation_probe", "Run the requested action."),
-        confirmation_kind=confirmation_kind,
     )
     return ToolAttemptCoordinator.build_confirmation_request(decision)
 

@@ -44,20 +44,15 @@ from XBrainLab.backend.load_data.scan import scan_source_path
 
 
 def _candidate_for_bids(
-    root: Path,
-    *,
-    selected_eeg_files: list[Path] | None = None,
-    carrier_targets: dict[Path, Path] | None = None,
-    run_event_mappings: dict[str, dict[str, str]] | None = None,
+    root: Path, *, carrier_targets: dict[Path, Path] | None = None
 ) -> InterpretationCandidate:
     scan = scan_source_path(
         scan_id="scan-1",
         source_path=str(root),
         source_hint="bids",
     )
-    selected = selected_eeg_files or [Path(path) for path in scan.eeg_files]
     choices: dict[str, object] = {
-        "selected_eeg_files": [str(path) for path in selected],
+        "selected_eeg_files": [str(Path(path)) for path in scan.eeg_files],
         "label_carrier_choices": {
             carrier: {
                 **_interval_choices(Path(carrier)),
@@ -70,8 +65,6 @@ def _candidate_for_bids(
             for carrier in scan.label_carriers
         },
     }
-    if run_event_mappings is not None:
-        choices["run_event_mappings"] = run_event_mappings
     return build_interpretation_candidate(
         candidate_id="candidate-1",
         scan=scan,

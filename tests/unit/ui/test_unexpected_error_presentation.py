@@ -119,7 +119,7 @@ def _product_preprocess_widget(qtbot) -> tuple[PreprocessSidebar, Study]:
     return widget, study
 
 
-def _assert_logged_exception(caplog, *, sentinel: str = _SENTINEL) -> None:
+def _assert_logged_exception(caplog) -> None:
     records = [
         record
         for record in caplog.records
@@ -127,7 +127,7 @@ def _assert_logged_exception(caplog, *, sentinel: str = _SENTINEL) -> None:
     ]
     assert records
     serialized = "\n".join(record.getMessage() for record in records)
-    assert sentinel not in serialized
+    assert _SENTINEL not in serialized
     assert _SENTINEL_TOKEN not in serialized
     assert _PRIVATE_SENTINEL_PATH not in serialized
     assert "subject-01" not in serialized

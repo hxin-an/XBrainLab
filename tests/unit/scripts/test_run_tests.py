@@ -914,18 +914,14 @@ def test_linux_ci_wall_clock_group_disables_coverage_instrumentation(
 
 
 def _coverage_summary(
-    *,
-    statements: int = 100,
-    covered_lines: int = 85,
-    branches: int = 100,
-    covered_branches: int = 0,
+    *, statements: int = 100, covered_lines: int = 85, covered_branches: int = 0
 ) -> dict[str, object]:
     return {
         "meta": {"branch_coverage": True},
         "totals": {
             "num_statements": statements,
             "covered_lines": covered_lines,
-            "num_branches": branches,
+            "num_branches": 100,
             "covered_branches": covered_branches,
         },
     }

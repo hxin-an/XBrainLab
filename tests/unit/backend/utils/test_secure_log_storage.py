@@ -1,10 +1,28 @@
 import ast
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from XBrainLab.backend.utils import secure_log_storage, windows_private_acl
+
+_USER_SID = b"current-user-sid"
+_USER_ACCESS = windows_private_acl.AceSnapshot(
+    ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
+    flags=0,
+    mask=windows_private_acl.FILE_ALL_ACCESS,
+    sid=_USER_SID,
+)
+_PRIVATE_ACL = windows_private_acl.AclSnapshot(
+    owner_sid=_USER_SID, dacl_protected=True, aces=(_USER_ACCESS,)
+)
+
+
+def _single_entry_acl(
+    entry: windows_private_acl.AceSnapshot,
+) -> windows_private_acl.AclSnapshot:
+    return replace(_PRIVATE_ACL, aces=(entry,))
 
 
 class _FakeWindowsAclApi:
@@ -14,20 +32,8 @@ class _FakeWindowsAclApi:
         snapshot: windows_private_acl.AclSnapshot | None = None,
         reparse_point: bool = False,
     ) -> None:
-        current_sid = b"current-user-sid"
-        self.current_sid = current_sid
-        self.snapshot = snapshot or windows_private_acl.AclSnapshot(
-            owner_sid=current_sid,
-            dacl_protected=True,
-            aces=(
-                windows_private_acl.AceSnapshot(
-                    ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                    flags=0,
-                    mask=windows_private_acl.FILE_ALL_ACCESS,
-                    sid=current_sid,
-                ),
-            ),
-        )
+        self.current_sid = _USER_SID
+        self.snapshot = snapshot or _PRIVATE_ACL
         self.reparse_point = reparse_point
         self.calls: list[tuple[object, ...]] = []
 
@@ -96,18 +102,7 @@ def test_windows_directory_acl_is_private_protected_and_inheritable() -> None:
         | windows_private_acl.CONTAINER_INHERIT_ACE
     )
     api = _FakeWindowsAclApi(
-        snapshot=windows_private_acl.AclSnapshot(
-            owner_sid=b"current-user-sid",
-            dacl_protected=True,
-            aces=(
-                windows_private_acl.AceSnapshot(
-                    ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                    flags=directory_flags,
-                    mask=windows_private_acl.FILE_ALL_ACCESS,
-                    sid=b"current-user-sid",
-                ),
-            ),
-        )
+        snapshot=_single_entry_acl(replace(_USER_ACCESS, flags=directory_flags))
     )
 
     windows_private_acl._secure_directory_with_api(r"C:\Users\me\logs", api=api)
@@ -146,115 +141,25 @@ def test_windows_directory_reparse_point_fails_before_acl_mutation() -> None:
 @pytest.mark.parametrize(
     ("snapshot", "message"),
     [
+        (replace(_PRIVATE_ACL, owner_sid=b"another-user"), "owner"),
+        (replace(_PRIVATE_ACL, dacl_protected=False), "protected"),
         (
-            windows_private_acl.AclSnapshot(
-                owner_sid=b"another-user",
-                dacl_protected=True,
-                aces=(
-                    windows_private_acl.AceSnapshot(
-                        ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                        flags=0,
-                        mask=windows_private_acl.FILE_ALL_ACCESS,
-                        sid=b"current-user-sid",
-                    ),
-                ),
-            ),
-            "owner",
-        ),
-        (
-            windows_private_acl.AclSnapshot(
-                owner_sid=b"current-user-sid",
-                dacl_protected=False,
-                aces=(
-                    windows_private_acl.AceSnapshot(
-                        ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                        flags=0,
-                        mask=windows_private_acl.FILE_ALL_ACCESS,
-                        sid=b"current-user-sid",
-                    ),
-                ),
-            ),
-            "protected",
-        ),
-        (
-            windows_private_acl.AclSnapshot(
-                owner_sid=b"current-user-sid",
-                dacl_protected=True,
-                aces=(
-                    windows_private_acl.AceSnapshot(
-                        ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                        flags=0,
-                        mask=windows_private_acl.FILE_ALL_ACCESS,
-                        sid=b"current-user-sid",
-                    ),
-                    windows_private_acl.AceSnapshot(
-                        ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                        flags=0,
-                        mask=windows_private_acl.FILE_ALL_ACCESS,
-                        sid=b"another-principal",
-                    ),
-                ),
+            replace(
+                _PRIVATE_ACL,
+                aces=(_USER_ACCESS, replace(_USER_ACCESS, sid=b"another-principal")),
             ),
             "exactly one",
         ),
+        (_single_entry_acl(replace(_USER_ACCESS, ace_type=1)), "allow entry"),
         (
-            windows_private_acl.AclSnapshot(
-                owner_sid=b"current-user-sid",
-                dacl_protected=True,
-                aces=(
-                    windows_private_acl.AceSnapshot(
-                        ace_type=1,
-                        flags=0,
-                        mask=windows_private_acl.FILE_ALL_ACCESS,
-                        sid=b"current-user-sid",
-                    ),
-                ),
-            ),
-            "allow entry",
-        ),
-        (
-            windows_private_acl.AclSnapshot(
-                owner_sid=b"current-user-sid",
-                dacl_protected=True,
-                aces=(
-                    windows_private_acl.AceSnapshot(
-                        ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                        flags=windows_private_acl.OBJECT_INHERIT_ACE,
-                        mask=windows_private_acl.FILE_ALL_ACCESS,
-                        sid=b"current-user-sid",
-                    ),
-                ),
+            _single_entry_acl(
+                replace(_USER_ACCESS, flags=windows_private_acl.OBJECT_INHERIT_ACE)
             ),
             "inheritance",
         ),
+        (_single_entry_acl(replace(_USER_ACCESS, mask=0x1)), "full file access"),
         (
-            windows_private_acl.AclSnapshot(
-                owner_sid=b"current-user-sid",
-                dacl_protected=True,
-                aces=(
-                    windows_private_acl.AceSnapshot(
-                        ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                        flags=0,
-                        mask=0x1,
-                        sid=b"current-user-sid",
-                    ),
-                ),
-            ),
-            "full file access",
-        ),
-        (
-            windows_private_acl.AclSnapshot(
-                owner_sid=b"current-user-sid",
-                dacl_protected=True,
-                aces=(
-                    windows_private_acl.AceSnapshot(
-                        ace_type=windows_private_acl.ACCESS_ALLOWED_ACE_TYPE,
-                        flags=0,
-                        mask=windows_private_acl.FILE_ALL_ACCESS,
-                        sid=b"another-principal",
-                    ),
-                ),
-            ),
+            _single_entry_acl(replace(_USER_ACCESS, sid=b"another-principal")),
             "current user",
         ),
     ],

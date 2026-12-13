@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+from tests.integration.data_interpretation_support import save_trial_split
 from tests.split_data import materialized_dataset, split_epochs
 from XBrainLab.backend.application import (
     ApplicationService,
-    SaveDatasetSplitCommand,
     get_application_service,
 )
 from XBrainLab.backend.dataset.epochs import Epochs
@@ -31,16 +31,7 @@ def build_saved_split_runtime(
     study.data_manager.preprocessed_data_list = [raw]
     study.data_manager.epoch_data = epoch
 
-    saved = service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.2,
-            val_ratio=0.2,
-            split_strategy="trial",
-            training_mode="individual",
-        )
-    )
-
-    assert saved.ok is True
+    saved = save_trial_split(service)
     assert saved.state.dataset.split_spec_saved is True
     assert saved.state.active_dataset.has_saved_split is True
     assert saved.state.dataset.available is False

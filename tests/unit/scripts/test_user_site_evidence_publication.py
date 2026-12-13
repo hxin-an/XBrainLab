@@ -362,10 +362,10 @@ def publication_fixture(tmp_path: Path) -> Iterator[dict[str, Any]]:
         shutil.rmtree(docs_root)
 
 
-def _rewrite_capture(fixture: dict[str, Any], dataset_index: int = 0) -> None:
+def _rewrite_capture(fixture: dict[str, Any]) -> None:
     capture = fixture["capture"]
     capture_root = fixture["manifest_path"].parent
-    execution = capture["datasets"][dataset_index]["execution"]
+    execution = capture["datasets"][0]["execution"]
     evidence_path = capture_root / execution["evidence_path"]
     execution["evidence_sha256"] = _sha256(evidence_path)
     fixture["manifest_path"].write_text(json.dumps(capture), encoding="utf-8")

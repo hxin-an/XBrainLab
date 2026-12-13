@@ -31,11 +31,7 @@ from XBrainLab.backend.application.results import ErrorType
 
 
 def _write_exact_end_bids_run(
-    root: Path,
-    *,
-    sfreq: float = 100.0,
-    recording_duration_seconds: float = 10.0,
-    run_id: str = "01",
+    root: Path, *, sfreq: float = 100.0, run_id: str = "01"
 ) -> tuple[Path, Path]:
     root.mkdir(parents=True, exist_ok=True)
     (root / "dataset_description.json").write_text(
@@ -49,7 +45,7 @@ def _write_exact_end_bids_run(
     events_path = eeg_dir / f"{stem}_events.tsv"
 
     info = mne.create_info(["Cz"], sfreq=sfreq, ch_types="eeg")
-    n_times = round(sfreq * recording_duration_seconds)
+    n_times = round(sfreq * 10.0)
     raw = mne.io.RawArray(np.zeros((1, n_times)), info, verbose="ERROR")
     raw.save(eeg_path, overwrite=True, verbose="ERROR")
     events_path.write_text(

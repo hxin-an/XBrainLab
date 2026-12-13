@@ -134,10 +134,7 @@ def _handoff_resolution(
 
 
 def _publish_waiting_handoff_activity(
-    agent_mgr: Any,
-    request: WorkflowUiHandoffRequest,
-    *,
-    owner: AssistantDecisionOwner = AssistantDecisionOwner.GUI_DIALOG,
+    agent_mgr: Any, request: WorkflowUiHandoffRequest
 ) -> AssistantTurnCorrelation:
     correlation = agent_mgr._assistant_turn_state.lease or admit_turn(
         agent_mgr._assistant_turn_state
@@ -149,7 +146,7 @@ def _publish_waiting_handoff_activity(
             request_id=request.request_id,
             turn_id=correlation.turn_id,
             generation=correlation.generation,
-            decision_owner=owner,
+            decision_owner=AssistantDecisionOwner.GUI_DIALOG,
         )
     )
     if agent_mgr.chat_panel is not None:
