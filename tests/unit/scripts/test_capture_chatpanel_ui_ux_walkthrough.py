@@ -19,9 +19,11 @@ from scripts.validation.capture_chatpanel_ui_ux_walkthrough import (
     SCENARIOS,
     capture_walkthrough,
     image_content_evidence,
-    validate_payload,
 )
-from scripts.validation.chatpanel_capture_contract import render_content_passed
+from scripts.validation.chatpanel_capture_contract import (
+    capture_passed,
+    render_content_passed,
+)
 from scripts.validation.human_like_walkthrough import evidence as human_evidence
 from XBrainLab.ui.chat.panel import ChatPanel
 
@@ -231,9 +233,18 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
     assert stored["source_fingerprint"] == payload["source_fingerprint"]
     assert stored["capture_source"] == payload["capture_source"]
     assert (
-        validate_payload(stored, current_source_identity=payload["source_identity"])
+        walkthrough_module._validate_observations(
+            stored, current_source_identity=payload["source_identity"]
+        )
         == []
     )
+    assert capture_passed(stored)
+    for key, value in (
+        ("status", "failed"),
+        ("status", "pending"),
+        ("failures", ["damaged"]),
+    ):
+        assert not capture_passed({**stored, key: value})
     _assert_mutations_fail(stored, tmp_path, payload["source_identity"])
     readme = (tmp_path / README_ARTIFACT).read_text(encoding="utf-8")
     assert "[walkthrough.json](walkthrough.json)" in readme
@@ -243,6 +254,15 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
 
 
 def _assert_mutations_fail(report, tmp_path, source_identity):
+    def rejected(expected, *context):
+        failures = walkthrough_module._validate_observations(
+            report, current_source_identity=source_identity
+        )
+        assert any(expected.lower() in reason.lower() for reason in failures), (
+            *context,
+            failures,
+        )
+
     screen = report["screens"][0]
     dock = report["screens"][-1]
     first_paint = report["first_paint_320_contract"]["standalone"]
@@ -257,8 +277,7 @@ def _assert_mutations_fail(report, tmp_path, source_identity):
 
     with pytest.MonkeyPatch.context() as patch:
         patch.delitem(dock_paint, "assistant_entry")
-        failures = validate_payload(report, current_source_identity=source_identity)
-        assert any("real dock first-paint" in reason for reason in failures)
+        rejected("real dock first-paint")
 
     # Forge self-consistent edges while preserving the recorded pass flags.
     for stage, width in (
@@ -270,10 +289,16 @@ def _assert_mutations_fail(report, tmp_path, source_identity):
         with pytest.MonkeyPatch.context() as patch:
             patch.setitem(send, "bounds", [left, top, width, height])
             patch.setitem(send["edges"], "right", left + width)
-            failures = validate_payload(report, current_source_identity=source_identity)
-            assert any("real dock first-paint" in reason for reason in failures)
+            rejected("real dock first-paint")
 
     # Change one observation at a time while leaving the saved pass flags intact.
+    dock_failure = "real dock first-paint"
+    first_failure = "standalone first-paint"
+    desktop = "desktop_conversation_states"
+    prefs = "Assistant Settings"
+    before_geometry = first_paint["panel_relative_geometry"]
+    after_geometry = first_paint["captured_frame_geometry"]
+    full_frame = screen["render_content"]["full_frame"]
     for owner, key, bad_value, expected in (
         (entry, "right", 100000, "assistant_entry_inside_visible_central_area"),
         (entry, "width", 0, "assistant_entry_text_fits"),
@@ -287,21 +312,16 @@ def _assert_mutations_fail(report, tmp_path, source_identity):
             entry["right"] - 1,
             "assistant_entry_inside_visible_central_area",
         ),
-        (dock_paint, "assistant_usable_width", 1234, "real dock first-paint"),
-        (dock_paint, "assistant_height", -1, "real dock first-paint"),
-        (dock_paint, "paint_event_index", True, "real dock first-paint"),
-        (dock_paint, "surface", "standalone", "real dock first-paint"),
-        (
-            dock_paint,
-            "paint_events_observed_before_capture",
-            0,
-            "real dock first-paint",
-        ),
+        (dock_paint, "assistant_usable_width", 1234, dock_failure),
+        (dock_paint, "assistant_height", -1, dock_failure),
+        (dock_paint, "paint_event_index", True, dock_failure),
+        (dock_paint, "surface", "standalone", dock_failure),
+        (dock_paint, "paint_events_observed_before_capture", 0, dock_failure),
         (
             dock_paint,
             "captured_frame_geometry_observation",
             "before_widget_grab",
-            "real dock first-paint",
+            dock_failure,
         ),
         (
             report["runtime_import_provenance"]["modules"][0],
@@ -309,23 +329,15 @@ def _assert_mutations_fail(report, tmp_path, source_identity):
             False,
             "different source root",
         ),
-        (first_paint, "text_overflow", ["lost line"], "standalone first-paint"),
+        (first_paint, "text_overflow", ["lost line"], first_failure),
         (screen, "text_overflow", ["lost line"], "visible_text_fits"),
         (screen, "outside_buttons", ["Stop"], "visible_buttons_inside_panel"),
         (screen["composer_placeholder"], "fits", False, "composer_placeholder_fits"),
         (navigation, "before_panel_materialized", False, "navigation was not observed"),
-        (report, "status", "failed", "focused ChatPanel capture failed"),
-        (report, "status", "pending", "focused ChatPanel capture failed"),
-        (report, "failures", ["damaged"], "focused ChatPanel capture failed"),
         (response["regions"]["assistant_transcript"], "passed", False, "live response"),
         (screen, "horizontal_scroll_max", 32, "no_horizontal_scroll"),
         (dock["dock"], "horizontal_scrollbar_max", 32, "no_horizontal_scroll"),
-        (
-            screen["render_content"]["full_frame"],
-            "pixel_count",
-            0,
-            "rendered UI content",
-        ),
+        (full_frame, "pixel_count", 0, "rendered UI content"),
         (response["full_frame"], "color_count", 8, "live response"),
         (
             screen["checks"],
@@ -352,36 +364,16 @@ def _assert_mutations_fail(report, tmp_path, source_identity):
             "0" * 64,
             "source identity",
         ),
+        (first_paint["checks"], "manual_mode_selector_absent", False, first_failure),
         (
-            first_paint["checks"],
-            "manual_mode_selector_absent",
-            False,
-            "standalone first-paint",
-        ),
-        (
-            first_paint["panel_relative_geometry"]["composer"],
+            before_geometry["composer"],
             "inside_panel_on_all_sides",
             False,
-            "standalone first-paint",
+            first_failure,
         ),
-        (
-            first_paint["captured_frame_geometry"]["composer"],
-            "inside_panel_on_all_sides",
-            False,
-            "standalone first-paint",
-        ),
-        (
-            first_paint["captured_frame_geometry"]["send"]["sides"],
-            "left",
-            False,
-            "standalone first-paint",
-        ),
-        (
-            first_paint["panel_relative_geometry"]["composer"],
-            "visible",
-            False,
-            "standalone first-paint",
-        ),
+        (after_geometry["composer"], "inside_panel_on_all_sides", False, first_failure),
+        (after_geometry["send"]["sides"], "left", False, first_failure),
+        (before_geometry["composer"], "visible", False, first_failure),
         (
             screen["panel_relative_geometry"]["send"],
             "visible",
@@ -399,39 +391,24 @@ def _assert_mutations_fail(report, tmp_path, source_identity):
         (metric["pre_first_epoch"], "empty_state_text", "", "MetricTab"),
         (metric["first_data"], "empty_state_visible", True, "MetricTab"),
         (metric["first_data"], "epochs", [True], "MetricTab"),
-        (settings, "checks", {}, "Assistant Settings"),
-        (settings, "checks", {"render_content_ready": True}, "Assistant Settings"),
-        (settings, "failures", ["buttons_text_only"], "Assistant Settings"),
-        (settings["render_content"], "passed", False, "Assistant Settings"),
-        (
-            settings["render_content"]["regions"]["footer"],
-            "passed",
-            False,
-            "Assistant Settings",
-        ),
-        (screen, "checks", {}, "desktop_conversation_states"),
-        (
-            screen,
-            "checks",
-            {"render_content_ready": True},
-            "desktop_conversation_states",
-        ),
-        (screen, "failures", ["no_horizontal_scroll"], "desktop_conversation_states"),
-        (
-            screen["render_content"]["full_frame"],
-            "passed",
-            False,
-            "desktop_conversation_states",
-        ),
-        (screen["send_icon_contrast"], "passed", False, "desktop_conversation_states"),
+        (settings, "checks", {}, prefs),
+        (settings, "checks", {"render_content_ready": True}, prefs),
+        (settings, "failures", ["buttons_text_only"], prefs),
+        (settings["render_content"], "passed", False, prefs),
+        (settings["render_content"]["regions"]["footer"], "passed", False, prefs),
+        (screen, "checks", {}, desktop),
+        (screen, "checks", {"render_content_ready": True}, desktop),
+        (screen, "failures", ["no_horizontal_scroll"], desktop),
+        (full_frame, "passed", False, desktop),
+        (screen["send_icon_contrast"], "passed", False, desktop),
         (dock, "checks", {"real_main_window_visible": True}, dock["name"]),
         (dock["render_content"], "regions", {}, dock["name"]),
-        (first_paint, "checks", {"composer_disabled": True}, "standalone first-paint"),
+        (first_paint, "checks", {"composer_disabled": True}, first_failure),
         (
             first_paint["captured_frame_checks"],
             "send_inside_panel",
             False,
-            "standalone first-paint",
+            first_failure,
         ),
         (
             metric["first_data"]["render_content"]["regions"]["metric_canvas"],
@@ -439,7 +416,7 @@ def _assert_mutations_fail(report, tmp_path, source_identity):
             False,
             "MetricTab",
         ),
-        (settings["checks"], "buttons_text_only", False, "Assistant Settings"),
+        (settings["checks"], "buttons_text_only", False, prefs),
         (settings, "image_sha256", "0" * 64, "screenshot hash is stale"),
         (
             first_paint,
@@ -456,24 +433,16 @@ def _assert_mutations_fail(report, tmp_path, source_identity):
     ):
         with pytest.MonkeyPatch.context() as patch:
             patch.setitem(owner, key, bad_value)
-            failures = validate_payload(report, current_source_identity=source_identity)
-            assert any(expected.lower() in reason.lower() for reason in failures), (
-                key,
-                bad_value,
-                failures,
-            )
+            rejected(expected, key, bad_value)
 
     # A matching digest alone cannot establish the PNG dimensions or encoding.
     screenshot = tmp_path / screen["file"]
     for image_format, size in (("PNG", (1, 2)), ("BMP", tuple(screen["pixel_size"]))):
         Image.new("RGB", size).save(screenshot, format=image_format)
         screen["image_sha256"] = hashlib.sha256(screenshot.read_bytes()).hexdigest()
-        failures = validate_payload(report, current_source_identity=source_identity)
-        assert any("PNG" in reason for reason in failures), (image_format, failures)
-
-    (tmp_path / screen["file"]).write_bytes(b"tampered screenshot")
-    failures = validate_payload(report, current_source_identity=source_identity)
-    assert any("screenshot hash does not match" in reason for reason in failures)
+        rejected("PNG", image_format)
+    screenshot.write_bytes(b"tampered screenshot")
+    rejected("screenshot hash does not match")
 
 
 def test_painted_content_survives_replay_just_below_dominant_color_limit(tmp_path):
@@ -558,18 +527,27 @@ def test_image_content_gate_accepts_semantic_text_only_empty_state(tmp_path) -> 
     assert evidence["regions"]["empty_state"]["passed"] is True
 
 
-def test_scaled_child_regions_maps_logical_geometry_to_physical_pixels(
-    qapp,
-) -> None:
-    root = ChatPanel()
-    root.resize(320, 520)
-    root.show()
+@pytest.fixture
+def panel(qapp):
+    widget = ChatPanel()
+    widget.resize(320, 520)
+    yield widget
+    widget.close()
+    widget.deleteLater()
     qapp.processEvents()
 
-    child = root.input_field
-    origin = child.mapTo(root, child.rect().topLeft())
+
+def test_scaled_child_regions_maps_logical_geometry_to_physical_pixels(
+    qapp,
+    panel,
+) -> None:
+    panel.show()
+    qapp.processEvents()
+
+    child = panel.input_field
+    origin = child.mapTo(panel, child.rect().topLeft())
     regions = walkthrough_module._scaled_child_regions(
-        root,
+        panel,
         {"composer": child},
         pixel_width=400,
         pixel_height=650,
@@ -581,16 +559,11 @@ def test_scaled_child_regions_maps_logical_geometry_to_physical_pixels(
         round(child.width() * 1.25),
         round(child.height() * 1.25),
     )
-    root.close()
-    root.deleteLater()
-    qapp.processEvents()
 
 
 def test_real_widget_capture_requires_consecutive_painted_frames_at_observed_dpr(
-    qapp, tmp_path, monkeypatch
+    qapp, panel, tmp_path, monkeypatch
 ) -> None:
-    panel = ChatPanel()
-    panel.resize(320, 520)
     panel.set_runtime_state("ready")
     panel.show()
     qapp.processEvents()
@@ -621,55 +594,43 @@ def test_real_widget_capture_requires_consecutive_painted_frames_at_observed_dpr
         int(panel.width() * observed_dpr + 0.5),
         int(panel.height() * observed_dpr + 0.5),
     ]
-    panel.close()
-    panel.deleteLater()
-    qapp.processEvents()
 
 
-def test_first_paint_contract_requires_runtime_surface_containment(qapp) -> None:
-    panel = ChatPanel()
-    panel.resize(320, 520)
+def test_first_paint_contract_requires_runtime_surface_containment(qapp, panel) -> None:
     panel.show()
     qapp.processEvents()
 
-    try:
-        evidence = walkthrough_module._first_paint_panel_state(
-            panel,
-            surface="standalone",
-        )
+    evidence = walkthrough_module._first_paint_panel_state(
+        panel,
+        surface="standalone",
+    )
 
-        runtime_geometry = evidence["panel_relative_geometry"]["runtime_surface"]
-        assert evidence["checks"]["runtime_surface_inside_panel"] is True
-        assert runtime_geometry["inside_panel_on_all_sides"] is True
+    runtime_geometry = evidence["panel_relative_geometry"]["runtime_surface"]
+    assert evidence["checks"]["runtime_surface_inside_panel"] is True
+    assert runtime_geometry["inside_panel_on_all_sides"] is True
 
-        horizontal = panel.transcript_view.horizontalScrollBar()
-        assert horizontal.maximum() == 0
-        panel.runtime_state_widget.move(panel.width() + 1, 12)
+    horizontal = panel.transcript_view.horizontalScrollBar()
+    assert horizontal.maximum() == 0
+    panel.runtime_state_widget.move(panel.width() + 1, 12)
 
-        overflow = walkthrough_module._first_paint_panel_state(
-            panel,
-            surface="standalone",
-        )
+    overflow = walkthrough_module._first_paint_panel_state(
+        panel,
+        surface="standalone",
+    )
 
-        assert horizontal.maximum() == 0
-        assert overflow["checks"]["runtime_surface_inside_panel"] is False
-        assert (
-            overflow["panel_relative_geometry"]["runtime_surface"][
-                "inside_panel_on_all_sides"
-            ]
-            is False
-        )
-    finally:
-        panel.close()
-        panel.deleteLater()
-        qapp.processEvents()
+    assert horizontal.maximum() == 0
+    assert overflow["checks"]["runtime_surface_inside_panel"] is False
+    assert (
+        overflow["panel_relative_geometry"]["runtime_surface"][
+            "inside_panel_on_all_sides"
+        ]
+        is False
+    )
 
 
 def test_first_paint_capture_records_its_own_geometry_boundary(
-    qapp, tmp_path, monkeypatch
+    qapp, panel, tmp_path, monkeypatch
 ) -> None:
-    panel = ChatPanel()
-    panel.resize(320, 520)
     capture_frame = walkthrough_module._capture_immediate_widget_frame
 
     def capture_after_geometry_change(*args, **kwargs):
@@ -682,34 +643,25 @@ def test_first_paint_capture_records_its_own_geometry_boundary(
         capture_after_geometry_change,
     )
 
-    try:
-        evidence = walkthrough_module._observe_first_paint(
-            qapp,
-            panel,
-            panel,
-            tmp_path / "first-paint-boundary.png",
-            surface="standalone",
-            show=panel.show,
-            required_content_widgets={"composer": panel.input_widget},
-        )
+    evidence = walkthrough_module._observe_first_paint(
+        qapp,
+        panel,
+        panel,
+        tmp_path / "first-paint-boundary.png",
+        surface="standalone",
+        show=panel.show,
+        required_content_widgets={"composer": panel.input_widget},
+    )
 
-        assert evidence["captured_frame_geometry_observation"] == "after_widget_grab"
-        assert evidence["checks"]["runtime_surface_inside_panel"] is True
-        assert evidence["captured_frame_checks"]["no_horizontal_scroll"] is True
-        assert (
-            evidence["captured_frame_checks"]["runtime_surface_inside_panel"] is False
-        )
-        assert evidence["checks"]["captured_frame_geometry_ready"] is False
-        assert evidence["passed"] is False
-    finally:
-        panel.close()
-        panel.deleteLater()
-        qapp.processEvents()
+    assert evidence["captured_frame_geometry_observation"] == "after_widget_grab"
+    assert evidence["checks"]["runtime_surface_inside_panel"] is True
+    assert evidence["captured_frame_checks"]["no_horizontal_scroll"] is True
+    assert evidence["captured_frame_checks"]["runtime_surface_inside_panel"] is False
+    assert evidence["checks"]["captured_frame_geometry_ready"] is False
+    assert evidence["passed"] is False
 
 
-def test_send_button_renders_its_visible_command_text(qapp) -> None:
-    panel = ChatPanel()
-    panel.resize(320, 520)
+def test_send_button_renders_its_visible_command_text(qapp, panel) -> None:
     panel.set_runtime_state("ready")
     panel.show()
     qapp.processEvents()
@@ -727,13 +679,10 @@ def test_send_button_renders_its_visible_command_text(qapp) -> None:
     assert send_record["text_rendered"] is True
     assert send_record["text_fits"] is True
 
-    panel.close()
-    panel.deleteLater()
-    qapp.processEvents()
 
-
-def test_custom_suggestion_card_is_measured_through_its_child_labels(qapp) -> None:
-    panel = ChatPanel()
+def test_custom_suggestion_card_is_measured_through_its_child_labels(
+    qapp, panel
+) -> None:
     panel.resize(320, 650)
     panel.set_runtime_state("ready")
     panel.show()
@@ -746,33 +695,15 @@ def test_custom_suggestion_card_is_measured_through_its_child_labels(qapp) -> No
     assert human_evidence._label_text_exceeds_bounds(card.title_label) is False
     assert human_evidence._label_text_exceeds_bounds(card.subtitle_label) is False
 
-    panel.close()
-    panel.deleteLater()
-    qapp.processEvents()
 
-
-def test_visible_button_fit_uses_live_content_rect(qapp) -> None:
-    button = QPushButton("Working")
-    button.show()
-    qapp.processEvents()
-
-    button.setFixedWidth(
-        max(button.fontMetrics().tightBoundingRect(button.text()).width() - 4, 1)
-    )
-    assert human_evidence.button_visible_text_fits(button) is False
-
-    button.setFixedWidth(button.sizeHint().width())
-    assert human_evidence.button_visible_text_fits(button) is True
-
-    button.close()
-    button.deleteLater()
-    qapp.processEvents()
-
-
-def test_visible_tool_button_fit_uses_live_content_rect(qapp) -> None:
-    button = QToolButton()
-    button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-    button.setText("Review before continuing")
+@pytest.mark.parametrize("button_type", (QPushButton, QToolButton))
+def test_visible_button_fit_uses_live_content_rect(qapp, button_type) -> None:
+    button = button_type()
+    if isinstance(button, QToolButton):
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        button.setText("Review before continuing")
+    else:
+        button.setText("Working")
     button.show()
     qapp.processEvents()
 
@@ -790,9 +721,7 @@ def test_visible_tool_button_fit_uses_live_content_rect(qapp) -> None:
 
 
 @pytest.mark.parametrize("label", ["Send", "Waiting", "Stopping", "Working"])
-def test_composer_action_reserves_current_state_label(qapp, label: str) -> None:
-    panel = ChatPanel()
-    panel.resize(320, 520)
+def test_composer_action_reserves_current_state_label(qapp, panel, label: str) -> None:
     panel.send_btn.setText(label)
     panel._fit_composer_action_width()
 
@@ -800,15 +729,10 @@ def test_composer_action_reserves_current_state_label(qapp, label: str) -> None:
     assert panel.send_btn.width() >= required
     assert panel.composer_actions.width() == panel.send_btn.width()
 
-    panel.close()
-    panel.deleteLater()
-    qapp.processEvents()
 
-
-def test_confirmation_card_labels_participate_in_overflow_evidence(qapp) -> None:
+def test_confirmation_card_labels_participate_in_overflow_evidence(qapp, panel) -> None:
     from XBrainLab.llm.agent.confirmation import AgentConfirmationRequest
 
-    panel = ChatPanel()
     panel.resize(320, 680)
     panel.set_runtime_state("ready")
     panel.show_confirmation_request(
@@ -829,9 +753,6 @@ def test_confirmation_card_labels_participate_in_overflow_evidence(qapp) -> None
     overflow = human_evidence._assistant_text_overflow(panel)
 
     assert "confirmation_card/reason_label" in overflow
-    panel.close()
-    panel.deleteLater()
-    qapp.processEvents()
 
 
 def test_wordwrapped_label_reports_unbreakable_token_overflow(qapp) -> None:

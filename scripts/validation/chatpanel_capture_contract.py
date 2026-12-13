@@ -164,24 +164,27 @@ _PANEL_CHECKS = {
     "send_visual_present",
 }
 _FRAME_WIDGETS = ("runtime_surface", "composer", "send")
-_FRAME_GEOMETRY_CHECKS = {"no_horizontal_scroll"} | {
-    f"{name}_inside_panel" for name in _FRAME_WIDGETS
+_DOCK_REGIONS = frozenset(
+    {"main_shell", "assistant_transcript", "assistant_primary_action"}
+)
+_REQUIRED_REGIONS: dict[str, frozenset[str] | set[str]] = {
+    FIRST_PAINT_SCREEN_FILES[0]: {"runtime_state", "composer"},
+    FIRST_PAINT_SCREEN_FILES[1]: {"assistant_runtime_state", "assistant_composer"},
+    METRIC_TAB_SCREEN_FILES[0]: {"empty_state"},
+    METRIC_TAB_SCREEN_FILES[1]: {"metric_canvas"},
+    **dict.fromkeys(DPI_CONTENT_SCREENSHOTS, DPI_CONTENT_REGIONS),
+    **dict.fromkeys(_DOCK_SCREEN_FILES, _DOCK_REGIONS),
+    **dict.fromkeys(
+        ASSISTANT_SETTINGS_SCREEN_FILES,
+        frozenset({"footer", "heading", "model", "response_style"}),
+    ),
 }
-_FIRST_PAINT_CHECKS = {
-    *_FRAME_GEOMETRY_CHECKS,
-    "assistant_usable_width_at_least_320",
-    "captured_frame_geometry_ready",
-    "composer_disabled",
-    "composer_visible",
-    "first_paint_event_is_first",
-    "manual_mode_selector_absent",
-    "observation_captured_first_paint",
-    "post_grab_render_content_ready",
-    "runtime_not_ready",
-    "send_disabled",
-    "send_visible",
-    "visible_text_fits",
-}
+_REQUIRED_REGIONS["assistant-settings-advanced.png"] = {"footer", "advanced_fields"}
+for _name in (
+    "main-window-dock-420-stopping.png",
+    "main-window-dock-420-command-running.png",
+):
+    _REQUIRED_REGIONS[_name] = _DOCK_REGIONS | {"assistant_activity"}
 
 
 def render_content_passed(record: dict[str, Any]) -> bool:
@@ -199,32 +202,7 @@ def render_content_passed(record: dict[str, Any]) -> bool:
     filename = record.get("file")
     if not isinstance(filename, str):
         return False
-    if filename in ASSISTANT_SETTINGS_SCREEN_FILES:
-        required = (
-            {"footer", "advanced_fields"}
-            if filename == "assistant-settings-advanced.png"
-            else {"footer", "heading", "model", "response_style"}
-        )
-    elif filename in _DOCK_SCREEN_FILES:
-        required = {"main_shell", "assistant_transcript", "assistant_primary_action"}
-        if filename in {
-            "main-window-dock-420-stopping.png",
-            "main-window-dock-420-command-running.png",
-        }:
-            required.add("assistant_activity")
-    elif filename in DPI_CONTENT_SCREENSHOTS:
-        required = DPI_CONTENT_REGIONS
-    else:
-        required = {
-            FIRST_PAINT_SCREEN_FILES[0]: {"runtime_state", "composer"},
-            FIRST_PAINT_SCREEN_FILES[1]: {
-                "assistant_runtime_state",
-                "assistant_composer",
-            },
-            METRIC_TAB_SCREEN_FILES[0]: {"empty_state"},
-            METRIC_TAB_SCREEN_FILES[1]: {"metric_canvas"},
-        }.get(filename, set())
-    return required <= regions.keys()
+    return _REQUIRED_REGIONS.get(filename, set()) <= regions.keys()
 
 
 def machine_checks_passed(value: object, required: Collection[str] = ()) -> bool:
@@ -266,14 +244,38 @@ def first_paint_dock_checks(evidence: dict[str, Any]) -> dict[str, bool]:
     }
 
 
+def first_paint_panel_checks(evidence: dict[str, Any]) -> dict[str, bool]:
+    """Recompute pre-handler observations independently of the later grab."""
+    width = evidence.get("assistant_usable_width")
+    geometry = evidence.get("panel_relative_geometry")
+    return {
+        "assistant_usable_width_at_least_320": type(width) is int and width >= 320,
+        "runtime_not_ready": evidence.get("runtime_phase") == "idle",
+        "manual_mode_selector_absent": evidence.get("manual_mode_selector_present")
+        is False,
+        "composer_visible": _visible(geometry, "composer"),
+        "composer_disabled": evidence.get("composer_enabled") is False,
+        "send_visible": _visible(geometry, "send"),
+        "send_disabled": evidence.get("send_enabled") is False,
+        "visible_text_fits": evidence.get("text_overflow") == [],
+        **frame_geometry_checks(geometry),
+    }
+
+
+def _visible(geometry: object, name: str) -> bool:
+    return (
+        isinstance(geometry, dict)
+        and isinstance(geometry.get(name), dict)
+        and geometry[name].get("visible") is True
+    )
+
+
 def _first_paint_size_matches(evidence: dict[str, Any]) -> bool:
-    # The grab may have relaid out the dock. Only compare pre-handler sizes here.
+    # Only compare pre-handler sizes after validating the recorded geometry.
     width = evidence.get("assistant_usable_width")
     height = evidence.get("assistant_height")
     return (
-        type(width) is int
-        and width >= 320
-        and type(height) is int
+        type(height) is int
         and height > 0
         and all(
             evidence["panel_relative_geometry"][name]["panel_size"] == [width, height]
@@ -302,6 +304,8 @@ def first_paint_contract_failures(payload: dict[str, Any]) -> list[str]:
         dock_checks = (
             first_paint_dock_checks(evidence) if surface == "real_dock" else {}
         )
+        initial = first_paint_panel_checks(evidence)
+        captured = frame_geometry_checks(evidence.get("captured_frame_geometry"))
         paint_count = evidence.get("paint_events_observed_before_capture")
         required = bool(
             evidence.get("file") == expected_file
@@ -314,31 +318,27 @@ def first_paint_contract_failures(payload: dict[str, Any]) -> list[str]:
             and type(evidence.get("paint_event_index")) is int
             and evidence.get("paint_event_index") == 1
             and evidence.get("settle_layout_called_before_observation") is False
-            and evidence.get("runtime_phase") == "idle"
-            and evidence.get("text_overflow") == []
-            and evidence.get("manual_mode_selector_present") is False
-            and evidence.get("composer_enabled") is False
-            and evidence.get("send_enabled") is False
             and evidence.get("passed") is True
             and machine_checks_passed(
                 evidence.get("checks"),
-                _FIRST_PAINT_CHECKS.union(dock_checks),
+                {
+                    *initial,
+                    *dock_checks,
+                    "first_paint_event_is_first",
+                    "no_horizontal_scroll",
+                    "observation_captured_first_paint",
+                    "post_grab_render_content_ready",
+                    "captured_frame_geometry_ready",
+                },
             )
             and all(dock_checks.values())
-            and machine_checks_passed(
-                evidence.get("captured_frame_checks"), _FRAME_GEOMETRY_CHECKS
-            )
-            and all(
-                frame_geometry_checks(evidence.get("panel_relative_geometry")).values()
-            )
+            and all(initial.values())
             and _first_paint_size_matches(evidence)
-            and all(
-                evidence["panel_relative_geometry"][name]["visible"] is True
-                for name in ("composer", "send")
+            and machine_checks_passed(
+                evidence.get("captured_frame_checks"),
+                {*captured, "no_horizontal_scroll"},
             )
-            and all(
-                frame_geometry_checks(evidence.get("captured_frame_geometry")).values()
-            )
+            and all(captured.values())
             and render_content_passed(evidence)
         )
         if not required:
