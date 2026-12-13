@@ -9,6 +9,8 @@ import os
 import shutil
 import sys
 import tempfile
+from collections import Counter
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -159,7 +161,7 @@ def _require_supervised_epoch_block(result, expected_reason: str) -> None:
 def _apply_reviewed_internal_event_import(
     service: Any,
     filepath: Path,
-    fixture: dict[str, object],
+    fixture: Mapping[str, object],
 ) -> None:
     """Apply one explicit internal-event interpretation through product commands."""
     source_path = str(filepath.resolve())
@@ -241,6 +243,49 @@ def _apply_reviewed_internal_event_import(
         raise RuntimeError("reviewed import omitted the internal-event epoch handoff")
 
 
+def _preprocess_commands() -> tuple[PreprocessCommand, PreprocessCommand]:
+    return (
+        PreprocessCommand(
+            operation=PreprocessOperation.BANDPASS, low_freq=4, high_freq=38
+        ),
+        PreprocessCommand(operation=PreprocessOperation.NORMALIZE, method="z score"),
+    )
+
+
+def _epoch_command(fixture: Mapping[str, object]) -> CreateEpochCommand:
+    return CreateEpochCommand(
+        t_min=float(cast(float | int | str, fixture["tmin"])),
+        t_max=float(cast(float | int | str, fixture["tmax"])),
+        event_ids=[
+            str(item) for item in cast(list[object], fixture["epoch_event_ids"])
+        ],
+    )
+
+
+def _training_commands(
+    split_ratio: float, output_root: Path
+) -> tuple[SaveDatasetSplitCommand, ConfigureTrainingCommand, ConfigureTrainingCommand]:
+    """Build the shared CPU protocol. Callers independently verify each result."""
+    return (
+        SaveDatasetSplitCommand(
+            test_ratio=split_ratio,
+            val_ratio=split_ratio,
+            split_strategy="trial",
+            training_mode="individual",
+        ),
+        ConfigureTrainingCommand(model_name="EEGNet"),
+        ConfigureTrainingCommand(
+            output_dir=str(output_root),
+            device="cpu",
+            epoch=1,
+            batch_size=8,
+            learning_rate=0.001,
+            save_checkpoints_every=1,
+            evaluation_option="val_acc",
+        ),
+    )
+
+
 def run_fixture_smoke(fixture: dict[str, object]) -> SmokeResult:
     """Execute one public-fixture training smoke and return structured status."""
     return _run_fixture_case(fixture, training=True)
@@ -277,28 +322,9 @@ def _run_fixture_case(fixture: dict[str, object], *, training: bool) -> SmokeRes
             output_root = Path(
                 tempfile.mkdtemp(prefix=f"{fixture['name']}-", dir=validation_root)
             )
-        for command in (
-            PreprocessCommand(
-                operation=PreprocessOperation.BANDPASS,
-                low_freq=4,
-                high_freq=38,
-            ),
-            PreprocessCommand(
-                operation=PreprocessOperation.NORMALIZE,
-                method="z score",
-            ),
-        ):
+        for command in _preprocess_commands():
             _raise_if_failed(service.execute(command))
-        event_ids = [
-            str(item) for item in cast(list[object], fixture["epoch_event_ids"])
-        ]
-        epoch_result = service.execute(
-            CreateEpochCommand(
-                t_min=float(cast(float | int | str, fixture["tmin"])),
-                t_max=float(cast(float | int | str, fixture["tmax"])),
-                event_ids=event_ids,
-            ),
-        )
+        epoch_result = service.execute(_epoch_command(fixture))
         if output_root is not None:
             _raise_if_failed(epoch_result)
             _complete_fixture_training(service, fixture, output_root, result)
@@ -347,30 +373,13 @@ def _complete_fixture_training(
     result: SmokeResult,
 ) -> None:
     split_ratio = float(cast(float | int | str, fixture.get("split_ratio", 0.2)))
-    dataset_result = service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=split_ratio,
-            val_ratio=split_ratio,
-            split_strategy="trial",
-            training_mode="individual",
-        ),
-    )
+    split, model, options = _training_commands(split_ratio, output_root)
+    dataset_result = service.execute(split)
     _raise_if_failed(dataset_result)
     if not dataset_result.state.dataset.split_spec_saved:
         raise RuntimeError("data splitting specification was not saved")
-    for command in (
-        ConfigureTrainingCommand(model_name="EEGNet"),
-        ConfigureTrainingCommand(
-            output_dir=str(output_root),
-            device="cpu",
-            epoch=1,
-            batch_size=8,
-            learning_rate=0.001,
-            save_checkpoints_every=1,
-            evaluation_option="val_acc",
-        ),
-    ):
-        _raise_if_failed(service.execute(command))
+    _raise_if_failed(service.execute(model))
+    _raise_if_failed(service.execute(options))
     train_result = service.execute(TrainCommand(confirmed=True, interactive=False))
     _raise_if_failed(train_result)
     result.dataset_count = int(train_result.state.dataset.count or 0)
@@ -439,104 +448,68 @@ def summarize_public_smoke_results(
         raise ValueError("public smoke result rows are malformed")
     results = cast(list[dict[str, Any]], results)
     configured_case_ids = cast(list[str], configured_case_ids)
-    passed = sum(1 for result in results if result["status"] == "passed")
-    missing = sum(1 for result in results if result["status"] == "missing")
-    failed = sum(1 for result in results if result["status"] == "failed")
-    result_case_ids = [str(result["name"]) for result in results]
-    duplicate_configured_case_ids = sorted(
-        case_id
-        for case_id in set(configured_case_ids)
-        if configured_case_ids.count(case_id) > 1
-    )
-    duplicate_result_case_ids = sorted(
-        case_id
-        for case_id in set(result_case_ids)
-        if result_case_ids.count(case_id) > 1
-    )
+    configured_counts = Counter(configured_case_ids)
+    result_case_ids = [row["name"] for row in results]
+    result_counts = Counter(result_case_ids)
+    statuses: Counter[str] = Counter()
     expected_sources = {
         fixture["name"]: (fixture["filename"], fixture["source_family"])
         for fixture in (*PUBLIC_TRAINING_FIXTURES, *PUBLIC_EPOCH_ONLY_FIXTURES)
     }
-    results_by_id: dict[str, list[dict[str, Any]]] = {}
-    for result in results:
-        results_by_id.setdefault(result["name"], []).append(result)
-    missing_required_case_ids = sorted(
-        REQUIRED_PUBLIC_SMOKE_CASE_IDS - results_by_id.keys()
-    )
-    wrong_protocol_case_ids = sorted(
-        case_id
-        for case_id, required_protocol in REQUIRED_PUBLIC_SMOKE_PROTOCOLS.items()
-        if case_id in results_by_id
-        and any(
-            result["protocol"] != required_protocol for result in results_by_id[case_id]
-        )
-    )
-    failed_required_case_ids = sorted(
-        case_id
-        for case_id in REQUIRED_PUBLIC_SMOKE_CASE_IDS
-        if case_id in results_by_id
-        and any(result["status"] == "failed" for result in results_by_id[case_id])
-    )
-    missing_fixture_case_ids = sorted(
-        case_id
-        for case_id in REQUIRED_PUBLIC_SMOKE_CASE_IDS
-        if case_id in results_by_id
-        and any(result["status"] == "missing" for result in results_by_id[case_id])
-    )
-    missing_artifact_reload_case_ids = sorted(
-        case_id
-        for case_id, required_protocol in REQUIRED_PUBLIC_SMOKE_PROTOCOLS.items()
-        if required_protocol == "training"
-        and case_id in results_by_id
-        and any(
-            result["status"] == "passed" and not result.get("artifacts_reloaded", False)
-            for result in results_by_id[case_id]
-        )
-    )
-    passed_required_case_ids: list[str] = []
-    for case_id, protocol in sorted(REQUIRED_PUBLIC_SMOKE_PROTOCOLS.items()):
-        rows = results_by_id.get(case_id, [])
-        if len(rows) != 1:
+    wrong_protocol: set[str] = set()
+    failed: set[str] = set()
+    missing: set[str] = set()
+    missing_reload: set[str] = set()
+    passed: set[str] = set()
+    for row in results:
+        case_id, status = row["name"], row["status"]
+        statuses[status] += 1
+        protocol = REQUIRED_PUBLIC_SMOKE_PROTOCOLS.get(case_id)
+        if protocol is None:
             continue
-        row = rows[0]
-        source = (row.get("filename"), row.get("source_family"))
-        if (
-            row["status"] == "passed"
+        # Duplicates cannot pass, but each row still contributes to diagnostics.
+        if row["protocol"] != protocol:
+            wrong_protocol.add(case_id)
+        if status == "missing":
+            missing.add(case_id)
+        elif status == "failed":
+            failed.add(case_id)
+        elif protocol == "training" and not row["artifacts_reloaded"]:
+            missing_reload.add(case_id)
+        elif (
+            result_counts[case_id] == 1
             and row["protocol"] == protocol
-            and source == expected_sources.get(case_id)
-            and (protocol != "training" or row["artifacts_reloaded"])
+            and (row.get("filename"), row.get("source_family"))
+            == expected_sources.get(case_id)
         ):
-            passed_required_case_ids.append(case_id)
-    all_required_passed = (
-        len(passed_required_case_ids) == len(REQUIRED_PUBLIC_SMOKE_CASE_IDS)
-        and set(configured_case_ids) == REQUIRED_PUBLIC_SMOKE_CASE_IDS
-        and set(result_case_ids) == REQUIRED_PUBLIC_SMOKE_CASE_IDS
-        and not missing_required_case_ids
-        and not wrong_protocol_case_ids
-        and not failed_required_case_ids
-        and not missing_fixture_case_ids
-        and not missing_artifact_reload_case_ids
-        and not duplicate_configured_case_ids
-        and not duplicate_result_case_ids
-    )
+            passed.add(case_id)
+
+    required_counts = Counter(REQUIRED_PUBLIC_SMOKE_CASE_IDS)
     return {
-        "passed": passed,
-        "missing": missing,
-        "failed": failed,
+        "passed": statuses["passed"],
+        "missing": statuses["missing"],
+        "failed": statuses["failed"],
         "required_case_count": len(REQUIRED_PUBLIC_SMOKE_CASE_IDS),
         "required_case_ids": sorted(REQUIRED_PUBLIC_SMOKE_CASE_IDS),
         "configured_case_ids": configured_case_ids,
         "result_case_ids": result_case_ids,
-        "duplicate_configured_case_ids": duplicate_configured_case_ids,
-        "duplicate_result_case_ids": duplicate_result_case_ids,
-        "passed_required_case_count": len(passed_required_case_ids),
-        "passed_required_case_ids": passed_required_case_ids,
-        "missing_required_case_ids": missing_required_case_ids,
-        "missing_fixture_case_ids": missing_fixture_case_ids,
-        "missing_artifact_reload_case_ids": missing_artifact_reload_case_ids,
-        "failed_required_case_ids": failed_required_case_ids,
-        "wrong_protocol_case_ids": wrong_protocol_case_ids,
-        "all_required_passed": all_required_passed,
+        "duplicate_configured_case_ids": sorted(
+            k for k, n in configured_counts.items() if n > 1
+        ),
+        "duplicate_result_case_ids": sorted(
+            k for k, n in result_counts.items() if n > 1
+        ),
+        "passed_required_case_count": len(passed),
+        "passed_required_case_ids": sorted(passed),
+        "missing_required_case_ids": sorted(
+            REQUIRED_PUBLIC_SMOKE_CASE_IDS - result_counts.keys()
+        ),
+        "missing_fixture_case_ids": sorted(missing),
+        "missing_artifact_reload_case_ids": sorted(missing_reload),
+        "failed_required_case_ids": sorted(failed),
+        "wrong_protocol_case_ids": sorted(wrong_protocol),
+        "all_required_passed": configured_counts == required_counts == result_counts
+        and passed == REQUIRED_PUBLIC_SMOKE_CASE_IDS,
         "message": (
             "PhysioNet EDF and BBCI GDF provide class-grounded training smoke. "
             "SCCN EEGLAB and MNE CNT provide import/preprocess evidence and prove "
