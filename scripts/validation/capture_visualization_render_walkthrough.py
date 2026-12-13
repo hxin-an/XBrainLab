@@ -523,23 +523,13 @@ def _capture_render_tab(
         }
 
     widget = panel.tabs.widget(tab_index)
-    previous_generation = int(getattr(widget, "_plot_generation", 0) or 0)
     with QSignalBlocker(panel.tabs):
         panel.tabs.setCurrentIndex(tab_index)
     with QSignalBlocker(panel.method_combo):
         panel.method_combo.setCurrentText("Gradient")
-    _process_events(app, 50)
-    panel.on_tab_changed(tab_index)
-    render_settled = _wait_for_saliency_render(
-        app,
-        widget,
-        minimum_generation=previous_generation + 1,
-        require_visible_result=True,
-    )
-    canvas = getattr(widget, "canvas", None)
-    draw = getattr(canvas, "draw", None)
-    if callable(draw):
-        draw()
+    render_settled = _wait_for_saliency_render(app, panel, tab_index)
+    if widget.canvas is not None:
+        widget.canvas.draw()
         _process_events(app, 100)
     # Processing the draw can deliver a newer queued render publication. Use
     # the canvas that is currently owned by the view, not a deleted predecessor.
@@ -598,40 +588,36 @@ def _provenance_context_matches(context: str, expected_aggregation: str) -> bool
 
 def _wait_for_saliency_render(
     app: QApplication,
-    widget: Any,
+    panel: Any,
+    tab_index: int,
     *,
     timeout_ms: int = SALIENCY_RENDER_TIMEOUT_MS,
-    minimum_generation: int | None = None,
-    require_visible_result: bool = False,
 ) -> bool:
-    """Wait for the observable render job instead of assuming a fixed delay."""
-    deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
-    while time.monotonic() <= deadline:
+    """Request and observe a fresh plot within one deadline."""
+    widget = panel.tabs.widget(tab_index)
+    deadline = time.monotonic() + timeout_ms / 1000
+    # A duplicate request is coalesced until the previous terminal callback.
+    # An idle worker alone does not imply that Qt delivered that callback.
+    previous = None
+    while time.monotonic() < deadline:
+        if previous is None and widget not in panel._native_render_bindings:
+            previous = widget.active_render_generation
+            panel.on_tab_changed(tab_index)
         app.processEvents()
-        label = getattr(widget, "error_label", None)
-        loading_message_visible = terminal_message_visible = False
-        if label is not None and isinstance(label, QLabel):
-            label_text = label.text()
-            loading_message_visible = (
-                not label.isHidden() and label_text in _SALIENCY_LOADING_MESSAGES
-            )
-            terminal_message_visible = bool(
-                label.isVisible() and label_text and not loading_message_visible
-            )
-        generation_ready = (
-            minimum_generation is None
-            or int(getattr(widget, "_plot_generation", 0) or 0) >= minimum_generation
-        )
-        canvas = getattr(widget, "canvas", None)
-        canvas_visible = bool(canvas is not None and canvas.isVisible())
-        result_visible = (
-            not require_visible_result or canvas_visible or terminal_message_visible
-        )
+        if time.monotonic() >= deadline:
+            return False
+        label = widget.error_label
+        loading = not label.isHidden() and label.text() in _SALIENCY_LOADING_MESSAGES
         if (
-            generation_ready
+            previous is not None
+            and widget.active_render_generation > previous
+            and widget not in panel._native_render_bindings
             and widget.native_render_work_idle()
-            and not loading_message_visible
-            and result_visible
+            and not loading
+            and (
+                (widget.canvas is not None and widget.canvas.isVisible())
+                or (label.isVisible() and label.text())
+            )
         ):
             return True
         time.sleep(0.01)

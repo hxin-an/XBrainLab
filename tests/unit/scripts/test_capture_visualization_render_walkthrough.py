@@ -284,109 +284,103 @@ def test_visualization_provenance_contract_requires_result_identity() -> None:
     )
 
 
-def test_wait_for_saliency_render_observes_worker_completion(qapp) -> None:
-    widget = SimpleNamespace(
-        native_render_work_idle=lambda: False,
-        error_label=QLabel("Rendering saliency..."),
-    )
+@pytest.fixture
+def render_panel(qapp):
+    view = cast(Any, QWidget())
+    view.active_render_generation = 2
+    view.canvas = QLabel(view)
+    view.canvas.show()
+    view.error_label = QLabel("Rendering saliency...", view)
+    view.error_label.hide()
+    view.native_render_work_idle = lambda: True
 
-    def finish() -> None:
-        widget.native_render_work_idle = lambda: True
-        widget.error_label.setText("")
+    tabs = QTabWidget()
+    tabs.addTab(view, "Saliency Map")
+    tabs.show()
+
+    def refresh(index):
+        # The panel coalesces duplicate requests until the terminal callback.
+        if tabs.widget(index) not in panel._native_render_bindings:
+            view.active_render_generation += 1
+
+    panel = SimpleNamespace(
+        tabs=tabs,
+        _native_render_bindings={},
+        on_tab_changed=refresh,
+    )
+    yield panel, view
+    tabs.close()
+
+
+def test_capture_refreshes_only_after_existing_render_finishes(qapp, render_panel):
+    panel, view = render_panel
+    panel._native_render_bindings[view] = object()
+    QTimer.singleShot(10, panel._native_render_bindings.clear)
+
+    assert _wait_for_saliency_render(qapp, panel, 0, timeout_ms=1000)
+    assert view.active_render_generation == 3
+
+
+@pytest.mark.parametrize("pending", ["previous", "worker", "stale", "hidden"])
+def test_capture_rejects_unfinished_or_stale_render(qapp, render_panel, pending):
+    panel, view = render_panel
+    if pending == "previous":
+        panel._native_render_bindings[view] = object()
+    elif pending == "worker":
+        view.native_render_work_idle = lambda: False
+    elif pending == "stale":
+        panel.on_tab_changed = lambda index: None
+    else:
+        panel.tabs.setCurrentIndex(panel.tabs.addTab(QWidget(), "Other"))
+    assert not _wait_for_saliency_render(qapp, panel, 0, timeout_ms=20)
+
+
+@pytest.mark.parametrize("busy", [True, False])
+def test_capture_deadline_includes_event_delivery(render_panel, monkeypatch, busy):
+    panel, view = render_panel
+    if busy:
+        panel._native_render_bindings[view] = object()
+
+    def finish():
+        panel._native_render_bindings.clear()
+        clock.monotonic = lambda: 2.0
+
+    clock = SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _: None)
+    monkeypatch.setattr(capture_script, "time", clock)
+    app = cast(Any, SimpleNamespace(processEvents=finish))
+    assert not _wait_for_saliency_render(app, panel, 0, timeout_ms=1000)
+    assert view.active_render_generation == (2 if busy else 3)
+
+
+def test_capture_waits_for_worker_despite_visible_canvas(qapp, render_panel):
+    panel, view = render_panel
+    view.native_render_work_idle = lambda: False
+
+    def finish():
+        view.native_render_work_idle = lambda: True
 
     QTimer.singleShot(10, finish)
-
-    assert _wait_for_saliency_render(qapp, widget, timeout_ms=1000)
-
-
-def test_wait_for_saliency_render_times_out_while_worker_is_pending(qapp) -> None:
-    widget = SimpleNamespace(
-        native_render_work_idle=lambda: False,
-        error_label=QLabel("Rendering saliency..."),
-    )
-
-    assert not _wait_for_saliency_render(qapp, widget, timeout_ms=1)
-
-
-def test_wait_for_saliency_render_ignores_hidden_stale_loading_text(qapp) -> None:
-    label = QLabel("Rendering saliency...")
-    label.hide()
-    widget = SimpleNamespace(
-        native_render_work_idle=lambda: True,
-        error_label=label,
-    )
-
-    started_at = time.monotonic()
-
-    assert _wait_for_saliency_render(qapp, widget, timeout_ms=1000)
-    assert time.monotonic() - started_at < 0.1
-
-
-def test_wait_for_saliency_render_requires_target_generation_and_visible_canvas(
-    qapp,
-) -> None:
-    canvas = QLabel()
-    canvas.hide()
-    error_label = QLabel()
-    error_label.hide()
-    widget = SimpleNamespace(
-        _plot_generation=2,
-        native_render_work_idle=lambda: True,
-        error_label=error_label,
-        canvas=canvas,
-    )
-
-    def publish_target_render() -> None:
-        widget._plot_generation = 3
-        canvas.show()
-
-    QTimer.singleShot(10, publish_target_render)
-
-    assert _wait_for_saliency_render(
-        qapp,
-        widget,
-        timeout_ms=1000,
-        minimum_generation=3,
-        require_visible_result=True,
-    )
+    assert _wait_for_saliency_render(qapp, panel, 0, timeout_ms=1000)
+    assert view.native_render_work_idle()
 
 
 @pytest.mark.parametrize(
     "loading_message",
     [
+        "Rendering saliency...",
         "Loading saliency visualization...",
         "Preparing the All Folds saliency summary...",
     ],
 )
-def test_wait_for_saliency_render_waits_through_backend_loading_label(
-    qapp,
-    loading_message: str,
-) -> None:
-    canvas = QLabel()
-    canvas.hide()
-    error_label = QLabel(loading_message)
-    error_label.show()
-    widget = SimpleNamespace(
-        _plot_generation=3,
-        native_render_work_idle=lambda: True,
-        error_label=error_label,
-        canvas=canvas,
-    )
-
-    def publish_visible_canvas() -> None:
-        error_label.hide()
-        canvas.show()
-
-    QTimer.singleShot(10, publish_visible_canvas)
-
-    assert _wait_for_saliency_render(
-        qapp,
-        widget,
-        timeout_ms=1000,
-        minimum_generation=3,
-        require_visible_result=True,
-    )
-    assert canvas.isVisible()
+def test_capture_waits_for_loading_text_to_be_hidden(
+    qapp, render_panel, loading_message
+):
+    panel, view = render_panel
+    view.error_label.setText(loading_message)
+    view.error_label.show()
+    QTimer.singleShot(10, view.error_label.hide)
+    assert _wait_for_saliency_render(qapp, panel, 0, timeout_ms=1000)
+    assert view.error_label.isHidden()
 
 
 def test_wait_for_3d_capture_observes_runtime_probe_terminal_state(qapp) -> None:
