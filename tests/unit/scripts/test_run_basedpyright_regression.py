@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -11,7 +12,6 @@ import pytest
 from scripts.dev.handoff_gate_spec import HANDOFF_GATE_SPECS
 from scripts.dev.run_basedpyright_regression import (
     BASELINE_PATH,
-    BasedpyrightBaseline,
     BasedpyrightRegressionError,
     DiagnosticKey,
     _evaluate,
@@ -19,7 +19,6 @@ from scripts.dev.run_basedpyright_regression import (
     _run_command,
     _run_dependency_probe,
     _write_ephemeral_analyzer_config,
-    compare_diagnostics,
     load_baseline,
     normalize_diagnostics,
     validate_dependency_probe,
@@ -56,37 +55,31 @@ def test_normalize_diagnostics_uses_repo_relative_stable_identity() -> None:
     )
 
 
-def test_regression_comparison_allows_resolved_debt_but_rejects_new_error() -> None:
-    original = DiagnosticKey(
-        path="XBrainLab/example.py",
-        rule="reportArgumentType",
-        start_line=4,
-        start_character=2,
-        end_line=4,
-        end_character=8,
-    )
-    added = DiagnosticKey(
-        path="XBrainLab/new.py",
-        rule="reportCallIssue",
-        start_line=9,
-        start_character=1,
-        end_line=9,
-        end_character=5,
-    )
-
-    assert compare_diagnostics((), (original,)) == ()
-    assert compare_diagnostics((original,), (original,)) == ()
-    assert compare_diagnostics((original, added), (original,)) == (added,)
+def test_zero_baseline_rejects_previous_diagnostic_exemptions(tmp_path):
+    raw = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
+    raw["diagnostics"] = [
+        {
+            "path": "XBrainLab/example.py",
+            "rule": "reportArgumentType",
+            "start_line": 4,
+            "start_character": 2,
+            "end_line": 4,
+            "end_character": 8,
+        }
+    ]
+    path = tmp_path / "baseline.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(BasedpyrightRegressionError, match="empty"):
+        load_baseline(path)
 
 
 def test_checked_in_baseline_and_all_handoff_consumers_are_read_only() -> None:
-    baseline = load_baseline(BASELINE_PATH)
+    source_sha, version = load_baseline(BASELINE_PATH)
 
-    assert baseline.source_sha == (
+    assert source_sha == (
         "dace4e7324eea80d296ebcabd67b8d6fb8c40935"  # pragma: allowlist secret
     )
-    assert baseline.basedpyright_version == "1.39.2"
-    assert baseline.diagnostics == ()
+    assert version == "1.39.2"
     assert HANDOFF_GATE_SPECS["basedpyright"].argv == (
         "poetry",
         "run",
@@ -158,14 +151,6 @@ def test_dependency_probe_resolves_pinned_pyqt6_types_in_the_invoking_poetry_env
 
 
 def test_gate_runs_sentinel_before_accepting_a_project_result(monkeypatch) -> None:
-    baseline = BasedpyrightBaseline(
-        source_sha="dace4e7324eea80d296ebcabd67b8d6fb8c40935",  # pragma: allowlist secret
-        basedpyright_version="1.39.2",
-        diagnostics=(),
-    )
-    monkeypatch.setattr(
-        "scripts.dev.run_basedpyright_regression.load_baseline", lambda: baseline
-    )
     monkeypatch.setattr(
         "scripts.dev.run_basedpyright_regression.shutil.which", lambda _: "basedpyright"
     )
@@ -192,33 +177,85 @@ def test_gate_runs_sentinel_before_accepting_a_project_result(monkeypatch) -> No
         _evaluate()
 
 
+_CLEAN_SUMMARY = {
+    "filesAnalyzed": 1,
+    "errorCount": 0,
+    "warningCount": 0,
+    "informationCount": 0,
+}
+
+
+@pytest.mark.parametrize(
+    ("code", "summary"),
+    [
+        (1, {"filesAnalyzed": 0, "errorCount": 1}),
+        (1, _CLEAN_SUMMARY),
+        (0, None),
+        (0, {}),
+        (0, {"filesAnalyzed": 1}),
+        *((0, {**_CLEAN_SUMMARY, "filesAnalyzed": n}) for n in (0, -1, True, 1.0, "1")),
+        *(
+            (0, {**_CLEAN_SUMMARY, key: 1})
+            for key in ("errorCount", "warningCount", "informationCount")
+        ),
+        (0, {**_CLEAN_SUMMARY, "errorCount": False}),
+    ],
+)
+def test_empty_diagnostics_cannot_hide_a_failed_or_incomplete_analysis(
+    monkeypatch, tmp_path, code, summary
+):
+    payload = {"generalDiagnostics": []}
+    if summary is not None:
+        payload["summary"] = summary
+    monkeypatch.setattr(
+        "scripts.dev.run_basedpyright_regression._run_command",
+        lambda argv: subprocess.CompletedProcess(argv, code, json.dumps(payload), ""),
+    )
+    with pytest.raises(BasedpyrightRegressionError):
+        _run_analyzer("basedpyright", config_path=tmp_path / "pyrightconfig.json")
+
+
+def test_gate_reports_all_diagnostics_including_duplicates(monkeypatch):
+    warning = {**_diagnostic(line=7), "severity": "warning"}
+    payload = {
+        "generalDiagnostics": [warning, _diagnostic(), _diagnostic()],
+        "summary": {**_CLEAN_SUMMARY, "warningCount": 1, "errorCount": 2},
+    }
+
+    def run(argv):
+        if argv[-1] == "--outputjson":
+            return subprocess.CompletedProcess(argv, 1, json.dumps(payload), "")
+        return _run_command(argv)
+
+    monkeypatch.setattr("scripts.dev.run_basedpyright_regression._run_command", run)
+    report, exit_code = _evaluate()
+    assert exit_code == 1 and report["passed"] is False
+    assert (
+        report["baseline_diagnostic_count"] == report["resolved_diagnostic_count"] == 0
+    )
+    assert report["observed_diagnostic_count"] == 3
+    assert [item["start_line"] for item in report["new_diagnostics"]] == [4, 4, 7]
+
+
 def test_analyzer_is_bound_to_the_gate_python_interpreter(
     monkeypatch, tmp_path: Path
 ) -> None:
-    recorded_argv: list[str] = []
-
-    class Completed:
-        returncode = 0
-        stdout = '{"generalDiagnostics": [], "summary": {"filesAnalyzed": 1}}'
-        stderr = ""
-
-    def capture(argv: list[str]) -> Completed:
-        recorded_argv.extend(argv)
-        return Completed()
-
-    monkeypatch.setattr("scripts.dev.run_basedpyright_regression._run_command", capture)
-
     config_path = _write_ephemeral_analyzer_config(tmp_path)
-    _run_analyzer("basedpyright", config_path=config_path)
 
-    assert recorded_argv == [
-        "basedpyright",
-        "--project",
-        str(config_path),
-        "--pythonpath",
-        sys.executable,
-        "--outputjson",
-    ]
+    def run(argv):
+        assert argv == [
+            "basedpyright",
+            "--project",
+            str(config_path),
+            "--pythonpath",
+            sys.executable,
+            "--outputjson",
+        ]
+        payload = {"generalDiagnostics": [], "summary": _CLEAN_SUMMARY}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr("scripts.dev.run_basedpyright_regression._run_command", run)
+    _run_analyzer("basedpyright", config_path=config_path)
 
 
 def test_analyzer_output_is_decoded_as_utf8_on_windows_locales(monkeypatch) -> None:
