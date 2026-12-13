@@ -799,6 +799,13 @@ def test_public_diagnostic_redacts_extended_text_identity_without_losing_action(
     assert expected_suffix in redacted
 
 
+def _assert_identity_redacted(message: str, identity: str, preserved: str) -> None:
+    redacted = public_diagnostic_text(message)
+    assert identity not in redacted
+    assert "[SUBJECT_REF:" in redacted
+    assert preserved in redacted
+
+
 @pytest.mark.parametrize(
     "message, identity, preserved",
     [
@@ -844,11 +851,7 @@ def test_public_diagnostic_redacts_identities_in_status_sentences(
     identity: str,
     preserved: str,
 ) -> None:
-    redacted = public_diagnostic_text(message)
-
-    assert identity not in redacted
-    assert "[SUBJECT_REF:" in redacted
-    assert preserved in redacted
+    _assert_identity_redacted(message, identity, preserved)
 
 
 def test_public_diagnostic_preserves_non_identity_sub_prefix_terms() -> None:
@@ -1299,11 +1302,7 @@ def test_public_diagnostic_preserves_cjk_and_status_actions(
     private_value: str,
     preserved: str,
 ) -> None:
-    redacted = public_diagnostic_text(message)
-
-    assert private_value not in redacted
-    assert "[SUBJECT_REF:" in redacted
-    assert preserved in redacted
+    _assert_identity_redacted(message, private_value, preserved)
 
 
 def test_public_diagnostic_preserves_lines_but_removes_other_controls() -> None:
@@ -1497,11 +1496,7 @@ def test_public_diagnostic_redacts_labeled_identities_in_context(
     private_identity: str,
     preserved: str,
 ) -> None:
-    rendered = public_diagnostic_text(message)
-
-    assert private_identity not in rendered
-    assert "[SUBJECT_REF:" in rendered
-    assert preserved in rendered
+    _assert_identity_redacted(message, private_identity, preserved)
 
 
 def test_public_diagnostic_redacts_delimited_labeled_identities() -> None:
@@ -1704,11 +1699,7 @@ def test_public_diagnostic_redacts_natural_identities_and_preserves_actions(
     private_identity: str,
     preserved_action: str,
 ) -> None:
-    rendered = public_diagnostic_text(message)
-
-    assert private_identity not in rendered
-    assert "[SUBJECT_REF:" in rendered
-    assert preserved_action in rendered
+    _assert_identity_redacted(message, private_identity, preserved_action)
 
 
 @pytest.mark.parametrize(

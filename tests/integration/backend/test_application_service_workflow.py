@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from threading import Event, Thread
 from typing import Any
+from unittest.mock import Mock
 
 import mne
 import numpy as np
@@ -349,6 +350,12 @@ def _write_resource_preflight_bids_fixture(tmp_path):
     return bids_root, eeg_path, events_path, participants, channels
 
 
+def _observe_reader(monkeypatch, module, name):
+    reader = Mock(wraps=getattr(module, name))
+    monkeypatch.setattr(module, name, reader)
+    return reader
+
+
 def test_public_scan_is_shallow_at_one_byte_and_preview_materializes_after_admission(
     tmp_path,
     monkeypatch,
@@ -361,34 +368,14 @@ def test_public_scan_is_shallow_at_one_byte_and_preview_materializes_after_admis
     savemat(external_mat, {"classlabel": np.array([1, 2])})
     service = service_factory()
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 1)
-    tsv_reads = []
-    event_reads = []
-    loadmat_calls = 0
-    real_read_tsv = data_interpretation_metadata._read_tsv_rows
-    real_read_events = data_interpretation_bids._read_events_rows
-    real_loadmat = data_interpretation_label_carriers.loadmat
-
-    def _observed_read_tsv(path):
-        tsv_reads.append(path)
-        return real_read_tsv(path)
-
-    def _observed_read_events(path):
-        event_reads.append(path)
-        return real_read_events(path)
-
-    def _observed_loadmat(*args, **kwargs):
-        nonlocal loadmat_calls
-        loadmat_calls += 1
-        return real_loadmat(*args, **kwargs)
-
-    monkeypatch.setattr(
-        data_interpretation_metadata, "_read_tsv_rows", _observed_read_tsv
+    read_tsv = _observe_reader(
+        monkeypatch, data_interpretation_metadata, "_read_tsv_rows"
     )
-    monkeypatch.setattr(
-        data_interpretation_bids, "_read_events_rows", _observed_read_events
+    read_events = _observe_reader(
+        monkeypatch, data_interpretation_bids, "_read_events_rows"
     )
-    monkeypatch.setattr(
-        data_interpretation_label_carriers, "loadmat", _observed_loadmat
+    loadmat = _observe_reader(
+        monkeypatch, data_interpretation_label_carriers, "loadmat"
     )
 
     scan_result = service.execute(
@@ -407,9 +394,9 @@ def test_public_scan_is_shallow_at_one_byte_and_preview_materializes_after_admis
     assert str(external_mat.resolve()) in shallow["label_carriers"]
     assert scan_result.state.interpretation.has_scan_result is True
     assert scan_result.state.interpretation.has_preview is False
-    assert tsv_reads == []
-    assert event_reads == []
-    assert loadmat_calls == 0
+    read_tsv.assert_not_called()
+    read_events.assert_not_called()
+    loadmat.assert_not_called()
 
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 1_000_000_000)
     preview_result = service.execute(
@@ -423,9 +410,9 @@ def test_public_scan_is_shallow_at_one_byte_and_preview_materializes_after_admis
         preview_result.diagnostics["preview"]["bids"]["metadata_materialized"] is True
     )
     assert preview_result.diagnostics["preview"]["bids"]["participant_count"] == 1
-    assert tsv_reads
-    assert event_reads
-    assert loadmat_calls == 0
+    read_tsv.assert_called()
+    read_events.assert_called()
+    loadmat.assert_not_called()
 
 
 @pytest.mark.parametrize("workflow", ["preview", "review"])
@@ -556,32 +543,17 @@ def test_application_service_resource_block_precedes_real_label_loader_and_mutat
     assert review.state.dataset == dataset_before
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 1_000_000)
     monkeypatch.setattr(service_module, "available_ram_bytes", lambda: None)
-    loadmat_calls = 0
-    read_csv_calls = 0
-    real_loadmat = data_interpretation_label_carriers.loadmat
-    real_read_csv = label_loader.pd.read_csv
-
-    def _observed_loadmat(*args, **kwargs):
-        nonlocal loadmat_calls
-        loadmat_calls += 1
-        return real_loadmat(*args, **kwargs)
-
-    def _observed_read_csv(*args, **kwargs):
-        nonlocal read_csv_calls
-        read_csv_calls += 1
-        return real_read_csv(*args, **kwargs)
-
-    monkeypatch.setattr(
-        data_interpretation_label_carriers, "loadmat", _observed_loadmat
+    loadmat = _observe_reader(
+        monkeypatch, data_interpretation_label_carriers, "loadmat"
     )
-    monkeypatch.setattr(label_loader.pd, "read_csv", _observed_read_csv)
+    read_csv = _observe_reader(monkeypatch, label_loader.pd, "read_csv")
 
     result = service.execute(ApplyInterpretationCommand(confirmed=True))
 
     assert result.failed is True
     assert result.diagnostics["resource_preflight"]["risk_level"] == "blocking"
-    assert loadmat_calls == 0
-    assert read_csv_calls == 0
+    loadmat.assert_not_called()
+    read_csv.assert_not_called()
     assert result.state.raw == raw_before
     assert result.state.dataset == dataset_before
     assert result.state.interpretation.has_scan_result is True
