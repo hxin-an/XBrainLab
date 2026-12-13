@@ -54,43 +54,24 @@ UI_VISUAL_EXACT_PATHS = frozenset(
 )
 
 
-def _has_prefix(path: str, prefixes: tuple[str, ...]) -> bool:
-    return path.startswith(prefixes)
-
-
-def _is_guidance_core_path(path: str) -> bool:
-    return path in GUIDANCE_EXACT_PATHS or path.startswith(".agents/")
-
-
-def _is_documentation_path(path: str) -> bool:
-    return path in DOCUMENTATION_EXACT_PATHS or _has_prefix(
-        path, DOCUMENTATION_PREFIXES
-    )
-
-
-def _is_ui_visual_path(path: str) -> bool:
-    return path in UI_VISUAL_EXACT_PATHS or _has_prefix(path, UI_VISUAL_PREFIXES)
-
-
 def classify_changed_paths(paths: Iterable[str]) -> ChangeScope:
-    """Return the fail-closed CI scope for changed repository-relative paths."""
-    changed_paths = tuple(paths)
-    if not changed_paths:
+    """Unknown paths require product CI. An empty diff also runs visual CI."""
+    product = guidance = visual = False
+    seen = False
+    for path in paths:
+        seen = True
+        if path in GUIDANCE_EXACT_PATHS or path.startswith(".agents/"):
+            guidance = True
+        elif path not in DOCUMENTATION_EXACT_PATHS and not path.startswith(
+            DOCUMENTATION_PREFIXES
+        ):
+            product = True
+        if path in UI_VISUAL_EXACT_PATHS or path.startswith(UI_VISUAL_PREFIXES):
+            visual = True
+    if not seen:
         return ChangeScope(product=True, ui_visual=True, agent_guidance=False)
-
-    if all(
-        _is_guidance_core_path(path) or _is_documentation_path(path)
-        for path in changed_paths
-    ) and any(_is_guidance_core_path(path) for path in changed_paths):
-        return ChangeScope(product=False, ui_visual=False, agent_guidance=True)
-
-    if all(_is_documentation_path(path) for path in changed_paths):
-        return ChangeScope(product=False, ui_visual=False, agent_guidance=False)
-
     return ChangeScope(
-        product=True,
-        ui_visual=any(_is_ui_visual_path(path) for path in changed_paths),
-        agent_guidance=False,
+        product=product, ui_visual=visual, agent_guidance=guidance and not product
     )
 
 

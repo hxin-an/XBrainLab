@@ -31,6 +31,14 @@ def _steps(workflow: dict) -> list[dict]:
     return [step for job in workflow["jobs"].values() for step in job.get("steps", ())]
 
 
+def test_change_scope_keeps_deleted_source_when_a_file_moves_to_docs():
+    # Git otherwise emits only the destination of a rename under --name-only.
+    steps = _workflow(CI_WORKFLOW)["jobs"]["changes"]["steps"]
+    shell = next(step["run"] for step in steps if step.get("id") == "scope")
+    diffs = [line for line in shell.splitlines() if "git diff " in line]
+    assert diffs and all("--no-renames" in line for line in diffs)
+
+
 def test_poe_python_file_tasks_reference_existing_entrypoints() -> None:
     """Advertised direct Python tasks must not point to retired scripts."""
     config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))

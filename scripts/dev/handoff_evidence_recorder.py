@@ -288,7 +288,7 @@ def record_handoff_command(
                 root=output_root,
             )
         if not defer_dossier_update:
-            _append_dossier_record(output_root, dossier, record)
+            _append_dossier_records(output_root, dossier, [record])
         recorded_pass = not defer_dossier_update and record["passed"]
         return record
     finally:
@@ -369,16 +369,17 @@ def persist_handoff_records(
         if not ok:
             raise HandoffEvidenceError(f"Deferred handoff record is invalid: {reason}")
         normalized_records.append(record)
-    for record in normalized_records:
-        dossier = _dossier_before_gate(
-            output_root,
-            checkout=checkout,
-            evidence_root_policy=evidence_root_policy,
-            source_identity=source_identity,
-            check_id=record["check_id"],
-            release_profile=profile,
-        )
-        _append_dossier_record(output_root, dossier, record)
+    # The batch is unique, validated and in registry order. Reopen the dossier
+    # once at the first superseded gate and publish the whole batch atomically.
+    dossier = _dossier_before_gate(
+        output_root,
+        checkout=checkout,
+        evidence_root_policy=evidence_root_policy,
+        source_identity=source_identity,
+        check_id=check_ids[0],
+        release_profile=profile,
+    )
+    _append_dossier_records(output_root, dossier, normalized_records)
 
 
 def validate_handoff_dossier(
@@ -416,7 +417,7 @@ def validate_handoff_dossier(
     except (HandoffEvidenceError, OSError, ValueError, json.JSONDecodeError) as error:
         return False, str(error)
 
-    if payload.get("schema_version") != SCHEMA_VERSION:
+    if not isinstance(payload, dict) or payload.get("schema_version") != SCHEMA_VERSION:
         return False, "Handoff dossier schema is unsupported."
     if payload.get("profile") != profile:
         return False, "Handoff dossier profile is invalid."
@@ -1338,12 +1339,13 @@ def _dossier_before_gate(
     return payload
 
 
-def _append_dossier_record(
-    root: Path, payload: dict[str, Any], record: dict[str, Any]
+def _append_dossier_records(
+    root: Path, payload: dict[str, Any], records: Sequence[dict[str, Any]]
 ) -> None:
-    check_id = record["check_id"]
-    payload["checks"][check_id] = record
-    payload["execution_order"].append(check_id)
+    for record in records:
+        check_id = record["check_id"]
+        payload["checks"][check_id] = record
+        payload["execution_order"].append(check_id)
     payload["generated_at"] = datetime.now(UTC).isoformat()
     _atomic_write_json(root / DOSSIER_NAME, payload)
 
@@ -1409,43 +1411,27 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="action", required=True)
     run = subparsers.add_parser("run", help="Run and record one gate command.")
-    run.add_argument("--repo-root", type=Path, default=ROOT)
-    run.add_argument("--evidence-root", type=Path, required=True)
+    verify = subparsers.add_parser("verify", help="Verify a recorded dossier.")
+    for action in (run, verify):
+        action.add_argument("--repo-root", type=Path, default=ROOT)
+        action.add_argument("--evidence-root", type=Path, required=True)
+        action.add_argument("--expected-branch", default=DEFAULT_BRANCH)
+        action.add_argument("--no-upstream-check", action="store_true")
+        action.add_argument("--model-cache-dir", type=Path)
+        action.add_argument("--rag-cache-dir", type=Path)
+        action.add_argument("--allow-external-evidence-root", action="store_true")
+        action.add_argument(
+            "--release-profile",
+            choices=tuple(HANDOFF_RELEASE_PROFILES),
+            default="handoff",
+        )
+    verify.add_argument("--required-check", action="append", default=[])
     run.add_argument("--section", required=True)
     run.add_argument("--check-id", required=True)
     run.add_argument("--timeout-seconds", type=float, required=True)
-    run.add_argument("--expected-branch", default=DEFAULT_BRANCH)
-    run.add_argument("--no-upstream-check", action="store_true")
-    run.add_argument("--model-cache-dir", type=Path)
-    run.add_argument("--rag-cache-dir", type=Path)
-    run.add_argument("--allow-external-evidence-root", action="store_true")
-    run.add_argument(
-        "--release-profile",
-        choices=tuple(HANDOFF_RELEASE_PROFILES),
-        default="handoff",
-    )
-    run.add_argument(
-        "--enforce-pytest-outcomes",
-        action="store_true",
-        default=None,
-    )
+    run.add_argument("--enforce-pytest-outcomes", action="store_true", default=None)
     run.add_argument("--stdout-artifact")
     run.add_argument("command", nargs=argparse.REMAINDER)
-
-    verify = subparsers.add_parser("verify", help="Verify a recorded dossier.")
-    verify.add_argument("--repo-root", type=Path, default=ROOT)
-    verify.add_argument("--evidence-root", type=Path, required=True)
-    verify.add_argument("--required-check", action="append", default=[])
-    verify.add_argument("--expected-branch", default=DEFAULT_BRANCH)
-    verify.add_argument("--no-upstream-check", action="store_true")
-    verify.add_argument("--model-cache-dir", type=Path)
-    verify.add_argument("--rag-cache-dir", type=Path)
-    verify.add_argument("--allow-external-evidence-root", action="store_true")
-    verify.add_argument(
-        "--release-profile",
-        choices=tuple(HANDOFF_RELEASE_PROFILES),
-        default="handoff",
-    )
     return parser
 
 

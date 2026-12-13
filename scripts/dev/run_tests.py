@@ -19,7 +19,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+
 from scripts.dev.ci_source_provenance import verify_linux_source_provenance
+from scripts.dev.handoff_gate_spec import COMPLETE_REGRESSION_OUTCOME
 from scripts.dev.owned_process_group import spawn_owned_process, terminate_and_collect
 from scripts.dev.pytest_completion_attestation import (
     REQUIRED_PYTEST_RUNNER_ID,
@@ -27,6 +32,7 @@ from scripts.dev.pytest_completion_attestation import (
     aggregate_counts,
     aggregate_outcomes,
     build_attestation,
+    required_outcome_failure,
     validate_attestation,
     write_attestation,
 )
@@ -43,6 +49,8 @@ LLM_UNIT_ROOT_TESTS = tuple(
     path.as_posix() for path in sorted(Path("tests/unit/llm").glob("test_*.py"))
 )
 LINE_COVERAGE_FLOOR = 85.0
+# tests/conftest.py excludes the native CMD launcher from non-Windows collection.
+WINDOWS_ONLY_TEST = "tests/unit/scripts/test_windows_daily_launcher.py"
 UNIT_ROOT_TESTS = tuple(
     path.as_posix() for path in sorted(Path("tests/unit").glob("test_*.py"))
 )
@@ -209,7 +217,7 @@ def platform_ci_groups(
 ) -> dict[str, tuple[tuple[str, tuple[str, ...]], ...]]:
     """Return the producer's declared shard selector sets for the target runner."""
     shards = tuple(
-        (name, (*paths, "tests/unit/scripts/test_windows_daily_launcher.py"))
+        (name, (*paths, WINDOWS_ONLY_TEST))
         if windows and name == "process-and-launcher-contracts"
         else (name, paths)
         for name, paths in _PLATFORM_COMMON_SHARDS
@@ -265,7 +273,6 @@ LINUX_CI_COMMANDS = tuple(command for command, _shards in LINUX_CI_GROUPS)
 LINUX_CI_UNCOVERED_COMMANDS = frozenset({"linux-integration-agent-timing"})
 DEFAULT_SHARD_TIMEOUT_SECONDS = 1200
 PRE_TIMEOUT_STACK_RESERVE_SECONDS = 30.0
-ROOT = Path(__file__).resolve().parents[2]
 LOCAL_COVERAGE_SUMMARY_PATH = (
     ROOT / "build" / "dev-artifacts" / "coverage" / "coverage.json"
 )
@@ -282,8 +289,7 @@ class AttestedPytestRun:
 
 def configure_headless_ui_env() -> None:
     """Set deterministic env vars for unattended/headless Qt test runs."""
-    repo_root = Path(__file__).resolve().parents[2]
-    test_temp_root = configure_test_temp_root(repo_root)
+    test_temp_root = configure_test_temp_root(ROOT)
     matplotlib_cache_dir = matplotlib_cache_root(test_temp_root)
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("MPLBACKEND", "Agg")
@@ -291,9 +297,11 @@ def configure_headless_ui_env() -> None:
     matplotlib_cache_dir.mkdir(parents=True, exist_ok=True)
 
 
-def run_pytest(args: Sequence[str]) -> int:
-    """Run pytest through the source-controlled attesting wrapper."""
-    return run_pytest_attested(args).return_code
+def _run_pytest(args: Sequence[str], sink: list[dict[str, Any]] | None) -> int:
+    execution = run_pytest_attested(args)
+    if sink is not None and execution.attestation is not None:
+        sink.append(execution.attestation)
+    return execution.return_code
 
 
 def _required_pytest_command(
@@ -380,6 +388,7 @@ def run_pytest_attested(args: Sequence[str]) -> AttestedPytestRun:
         environment["MPLCONFIGDIR"] = str(matplotlib_cache_root(owned_temp_root))
     process, owner = spawn_owned_process(
         cmd,
+        nested=True,
         cwd=ROOT,
         env=environment,
     )
@@ -417,156 +426,59 @@ def run_pytest_attested(args: Sequence[str]) -> AttestedPytestRun:
     return execution
 
 
-def _run_one_or_exit(
-    args: Sequence[str],
+# Local suites declare their process boundaries and, where applicable, the
+# directories that must be fully covered. CI groups reuse the same executor.
+_SUITES = {
+    "ui": ("UI unit", UI_UNIT_SHARDS),
+    "llm": ("LLM unit", LLM_UNIT_SHARDS),
+    "unit": ("Unit", (*UNIT_SHARDS, ("root-contracts", UNIT_ROOT_TESTS))),
+    "integration": (
+        "Integration",
+        (*INTEGRATION_SHARDS, ("root-contracts", INTEGRATION_ROOT_TESTS)),
+    ),
+    "regression": ("Regression", REGRESSION_SHARDS),
+    "platform": ("Platform", PLATFORM_SHARDS),
+    **{name: (f"Linux CI {name}", shards) for name, shards in LINUX_CI_GROUPS},
+    **{name: (f"Platform CI {name}", shards) for name, shards in PLATFORM_CI_GROUPS},
+}
+_DOMAIN_CHECKS = {
+    "ui": (Path("tests/unit/ui"), UI_UNIT_SHARDS[1:]),
+    "llm": (Path("tests/unit/llm"), LLM_UNIT_SHARDS[1:]),
+    "unit": (Path("tests/unit"), UNIT_DOMAIN_SHARDS),
+    "integration": (Path("tests/integration"), INTEGRATION_SHARDS),
+}
+_SINGLE_PROCESS = {
+    "backend": ("Running Backend Tests...", ("tests/unit/backend",)),
+    "remote": (
+        "Running Remote/Headless Tests (Backend + LLM)...",
+        ("tests/unit/backend", "tests/unit/llm"),
+    ),
+}
+
+
+def _group_outcome_failure(
+    attestation: dict[str, Any],
+    shards: Sequence[tuple[str, tuple[str, ...]]],
     *,
-    attestation_sink: list[dict[str, Any]] | None = None,
-) -> None:
-    if attestation_sink is None:
-        raise SystemExit(run_pytest(args))
-    execution = run_pytest_attested(args)
-    if execution.attestation is not None:
-        attestation_sink.append(execution.attestation)
-    raise SystemExit(execution.return_code)
-
-
-def backend(attestation_sink: list[dict[str, Any]] | None = None) -> None:
-    """Run backend unit tests."""
-    print("Running Backend Tests...")
-    # Using Agg backend to prevent UI issues if code accidentally imports
-    # matplotlib.pyplot
-    os.environ["MPLBACKEND"] = "Agg"
-    _run_one_or_exit(["tests/unit/backend"], attestation_sink=attestation_sink)
-
-
-def ui(attestation_sink: list[dict[str, Any]] | None = None) -> None:
-    """Run UI unit domains without sharing Qt or native-library state."""
-    print("Running UI Tests...")
-    configure_headless_ui_env()
-    _assert_all_test_domains_declared(
-        root=Path("tests/unit/ui"),
-        shards=UI_UNIT_SHARDS[1:],
-    )
-    _run_shards(
-        gate_name="UI unit",
-        shards=UI_UNIT_SHARDS,
-        attestation_sink=attestation_sink,
-    )
-
-
-def run_llm_tests(attestation_sink: list[dict[str, Any]] | None = None) -> None:
-    """Run LLM native-lifecycle domains in isolated processes."""
-    print("Running LLM Tests...")
-    configure_headless_ui_env()
-    _assert_all_test_domains_declared(
-        root=Path("tests/unit/llm"),
-        shards=LLM_UNIT_SHARDS[1:],
-    )
-    _run_shards(
-        gate_name="LLM unit",
-        shards=LLM_UNIT_SHARDS,
-        attestation_sink=attestation_sink,
-    )
-
-
-def run_remote_tests(attestation_sink: list[dict[str, Any]] | None = None) -> None:
-    """
-    Run tests suitable for remote/headless environment (skips UI that requires
-    display).
-    """
-    print("Running Remote/Headless Tests (Backend + LLM)...")
-    os.environ["MPLBACKEND"] = "Agg"
-    # Run everything except the 'ui' directory or specific known failing files
-    # For now, we explicitly run backend and llm.
-    # If there are integration tests that are safe, those should be added too.
-    _run_one_or_exit(
-        ["tests/unit/backend", "tests/unit/llm"],
-        attestation_sink=attestation_sink,
-    )
-
-
-def unit(attestation_sink: list[dict[str, Any]] | None = None) -> None:
-    """Run every unit-test domain in a fresh native-library process."""
-    configure_headless_ui_env()
-    _assert_all_test_domains_declared(
-        root=Path("tests/unit"),
-        shards=UNIT_DOMAIN_SHARDS,
-    )
-    _run_shards(
-        gate_name="Unit",
-        shards=(*UNIT_SHARDS, ("root-contracts", UNIT_ROOT_TESTS)),
-        attestation_sink=attestation_sink,
-    )
-
-
-def integration(attestation_sink: list[dict[str, Any]] | None = None) -> None:
-    """Run every integration-test domain in a fresh native-library process."""
-    configure_headless_ui_env()
-    _assert_all_test_domains_declared(
-        root=Path("tests/integration"),
-        shards=INTEGRATION_SHARDS,
-    )
-    _run_shards(
-        gate_name="Integration",
-        shards=(*INTEGRATION_SHARDS, ("root-contracts", INTEGRATION_ROOT_TESTS)),
-        attestation_sink=attestation_sink,
-    )
-
-
-def regression(attestation_sink: list[dict[str, Any]] | None = None) -> None:
-    """Run regression tests in their own process."""
-    configure_headless_ui_env()
-    _run_shards(
-        gate_name="Regression",
-        shards=REGRESSION_SHARDS,
-        attestation_sink=attestation_sink,
-    )
-
-
-def platform(attestation_sink: list[dict[str, Any]] | None = None) -> None:
-    """Run OS-sensitive contracts without duplicating the authoritative suite."""
-    print("Running Focused Cross-Platform Tests...")
-    configure_headless_ui_env()
-    _run_shards(
-        gate_name="Platform",
-        shards=PLATFORM_SHARDS,
-        attestation_sink=attestation_sink,
-    )
-
-
-def run_linux_ci_group(
-    command: str,
-    attestation_sink: list[dict[str, Any]] | None = None,
-) -> None:
-    """Run one bounded authoritative Linux group using native-safe shards."""
-    groups = dict(LINUX_CI_GROUPS)
-    try:
-        shards = groups[command]
-    except KeyError as error:
-        raise ValueError(f"Unknown Linux CI command: {command}") from error
-    configure_headless_ui_env()
-    _run_shards(
-        gate_name=f"Linux CI {command}",
-        shards=shards,
-        attestation_sink=attestation_sink,
-    )
-
-
-def run_platform_ci_group(
-    command: str,
-    attestation_sink: list[dict[str, Any]] | None = None,
-) -> None:
-    """Run one required platform group without weakening process isolation."""
-    groups = dict(PLATFORM_CI_GROUPS)
-    try:
-        shards = groups[command]
-    except KeyError as error:
-        raise ValueError(f"Unknown platform CI command: {command}") from error
-    configure_headless_ui_env()
-    _run_shards(
-        gate_name=f"Platform CI {command}",
-        shards=shards,
-        attestation_sink=attestation_sink,
+    windows: bool,
+) -> str | None:
+    failures = COMPLETE_REGRESSION_OUTCOME.pytest_failures(attestation["counts"])
+    if failures:
+        return " ".join(failures)
+    selectors: list[str] = []
+    for _, paths in shards:
+        for path in paths:
+            target = Path(path)
+            files = sorted(target.rglob("test_*.py")) if target.is_dir() else [target]
+            if not files:
+                return f"Declared test directory contains no test files: {path}"
+            selectors.extend(
+                file.as_posix()
+                for file in files
+                if windows or file.as_posix() != WINDOWS_ONLY_TEST
+            )
+    return required_outcome_failure(
+        attestation, selectors, allow_skipped=True, require_exact_scope=True
     )
 
 
@@ -623,13 +535,18 @@ def verify_linux_ci_evidence(
             f"unknown {sorted(unknown_coverage)})."
         )
 
-    for command in LINUX_CI_COMMANDS:
+    # The same partition runs locally. Only a local Windows run collects the
+    # native CMD test. Downloaded Linux artifacts always use Linux selectors.
+    windows = sys.platform == "win32" and provenance_dir is None
+    for command, shards in LINUX_CI_GROUPS:
         attestation, failure = validate_attestation(
             evidence_root / f"{command}.json",
             expected_runner=SHARDED_PYTEST_RUNNER_ID,
             expected_args=(command,),
             expected_exit_code=0,
         )
+        if failure is None and attestation is not None:
+            failure = _group_outcome_failure(attestation, shards, windows=windows)
         if failure is not None:
             failures.append(f"{command}: {failure}")
         elif attestation is not None:
@@ -824,13 +741,7 @@ def _run_shards(
             *inner_plugin_args,
             *_shard_runtime_args(gate_name=gate_name, label=label),
         )
-        if attestation_sink is None:
-            return_code = run_pytest(args)
-        else:
-            execution = run_pytest_attested(args)
-            return_code = execution.return_code
-            if execution.attestation is not None:
-                attestation_sink.append(execution.attestation)
+        return_code = _run_pytest(args, attestation_sink)
         if return_code:
             failures.append((label, return_code))
 
@@ -842,27 +753,6 @@ def _run_shards(
         raise SystemExit(1)
 
     print(f"\n{gate_name} gate passed in isolated domain processes.")
-
-
-def all_tests(attestation_sink: list[dict[str, Any]] | None = None) -> None:
-    """Run every test family in isolated processes."""
-    print("Running All Tests...")
-    if os.environ.get("XBL_TEST_COVERAGE") == "1":
-        try:
-            for command in LINUX_CI_COMMANDS:
-                _configure_linux_ci_coverage(command)
-                run_linux_ci_group(command, attestation_sink)
-        finally:
-            os.environ["XBL_TEST_COVERAGE"] = "1"
-        return
-    if attestation_sink is None:
-        unit()
-        integration()
-        regression()
-        return
-    unit(attestation_sink)
-    integration(attestation_sink)
-    regression(attestation_sink)
 
 
 def _configure_linux_ci_coverage(command: str) -> bool:
@@ -881,17 +771,9 @@ def _parse_cli(argv: Sequence[str]) -> argparse.Namespace:
         nargs="?",
         default="all",
         choices=(
-            "backend",
-            "ui",
-            "llm",
-            "remote",
-            "unit",
-            "integration",
-            "regression",
-            "platform",
+            *_SINGLE_PROCESS,
+            *_SUITES,
             "all",
-            *LINUX_CI_COMMANDS,
-            *PLATFORM_CI_COMMANDS,
             "verify-linux-ci",
             "verify-coverage",
         ),
@@ -912,24 +794,38 @@ def _dispatch(
     command: str,
     attestation_sink: list[dict[str, Any]] | None,
 ) -> None:
-    if command in LINUX_CI_COMMANDS:
-        run_linux_ci_group(command, attestation_sink)
+    if command == "all":
+        print("Running All Tests...")
+        covered = os.environ.get("XBL_TEST_COVERAGE") == "1"
+        commands = (
+            LINUX_CI_COMMANDS if covered else ("unit", "integration", "regression")
+        )
+        try:
+            for group in commands:
+                if covered:
+                    _configure_linux_ci_coverage(group)
+                _dispatch(group, attestation_sink)
+        finally:
+            if covered:
+                os.environ["XBL_TEST_COVERAGE"] = "1"
         return
-    if command in PLATFORM_CI_COMMANDS:
-        run_platform_ci_group(command, attestation_sink)
-        return
-    commands = {
-        "backend": backend,
-        "ui": ui,
-        "llm": run_llm_tests,
-        "remote": run_remote_tests,
-        "unit": unit,
-        "integration": integration,
-        "regression": regression,
-        "platform": platform,
-        "all": all_tests,
-    }
-    commands[command](attestation_sink)
+
+    if command in _SINGLE_PROCESS:
+        message, paths = _SINGLE_PROCESS[command]
+        print(message)
+        os.environ["MPLBACKEND"] = "Agg"
+        raise SystemExit(_run_pytest(paths, attestation_sink))
+
+    if command in {"ui", "llm"}:
+        print(f"Running {command.upper()} Tests...")
+    elif command == "platform":
+        print("Running Focused Cross-Platform Tests...")
+    configure_headless_ui_env()
+    if command in _DOMAIN_CHECKS:
+        root, domains = _DOMAIN_CHECKS[command]
+        _assert_all_test_domains_declared(root=root, shards=domains)
+    gate_name, shards = _SUITES[command]
+    _run_shards(gate_name=gate_name, shards=shards, attestation_sink=attestation_sink)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

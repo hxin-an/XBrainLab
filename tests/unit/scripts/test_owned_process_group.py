@@ -441,3 +441,93 @@ def test_native_windows_owner_reaps_descendant_after_parent_lifecycle(
     finally:
         owner.close()
         process.wait(timeout=5)
+
+
+@pytest.mark.platform_contract
+@POSIX_ONLY
+def test_nested_shard_cannot_outlive_terminated_runner(tmp_path):
+    """Terminate only the test-owned outer session. The stand-in shard self-expires."""
+    import fcntl
+
+    ready = tmp_path / "ready"
+    leaf = """
+import fcntl, os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(sys.argv[1], "w") as ready:
+    fcntl.flock(ready, fcntl.LOCK_EX)
+    print(os.getpid(), file=ready, flush=True)
+    time.sleep(8)
+"""
+    runner = """
+import sys
+from pathlib import Path
+from scripts.dev import run_tests
+run_tests.ROOT = Path(sys.argv[2]).parent
+run_tests._required_pytest_command = lambda *args, **kwargs: [sys.executable, "-c", *sys.argv[1:]]
+run_tests.run_pytest_attested(["--basetemp=unused"])
+"""
+    local = """
+import sys
+from pathlib import Path
+from scripts.dev import owned_process_group, run_local_handoff_regression as regression
+regression.GROUP_TIMEOUT_SECONDS = 10
+regression.spawn_owned_process = lambda argv, **kw: owned_process_group.spawn_owned_process(
+    [sys.executable, "-c", *sys.argv[1:]], **kw
+)
+regression._execute_group("fixture", evidence_dir=Path(sys.argv[-1]).parent)
+"""
+    command = [sys.executable, "-c", local, runner, leaf, str(ready)]
+    outer, owner = owned_process_group.spawn_owned_process(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env={
+            **os.environ,
+            "XBRAINLAB_TEST_TMPDIR": str(tmp_path),
+            "XBL_TEST_SHARD_TIMEOUT_SECONDS": "10",
+        },
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and outer.poll() is None:
+            if ready.exists() and ready.stat().st_size:
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("stand-in shard failed to start")
+        with ready.open() as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            owned_process_group.terminate_and_collect(outer, owner, grace_seconds=0.25)
+            deadline = time.monotonic() + 2
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    assert time.monotonic() < deadline, f"shard {lock.read()} survived"
+                    time.sleep(0.01)
+    finally:
+        owner.close(grace_seconds=0.25)
+        outer.wait(timeout=2)
+
+
+@pytest.mark.platform_contract
+@POSIX_ONLY
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("raise SystemExit(0)", 0),
+        ("raise SystemExit(37)", 37),
+        ("import signal; signal.raise_signal(signal.SIGTERM)", -signal.SIGTERM),
+    ],
+)
+def test_nested_exit_status(command, expected):
+    process, owner = owned_process_group.spawn_owned_process(
+        [sys.executable, "-c", command], nested=True
+    )
+    try:
+        assert process.wait(timeout=5) == expected
+    finally:
+        owner.close(grace_seconds=0.25)
+        process.wait(timeout=2)

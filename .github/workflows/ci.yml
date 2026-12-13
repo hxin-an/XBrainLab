@@ -49,18 +49,13 @@ jobs:
         id: scope
         shell: bash
         run: |
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            base_sha="${{ github.event.pull_request.base.sha }}"
-            git fetch --no-tags origin "$base_sha" --depth=1
-            changed_files="$(git diff --name-only "$base_sha" HEAD)"
+          base_sha="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [[ "$base_sha" == "0000000000000000000000000000000000000000" ]]; then
+            changed_files=""
           else
-            base_sha="${{ github.event.before }}"
-            if [[ "$base_sha" == "0000000000000000000000000000000000000000" ]]; then
-              changed_files=""
-            else
-              git fetch --no-tags origin "$base_sha" --depth=1
-              changed_files="$(git diff --name-only "$base_sha" "${{ github.sha }}")"
-            fi
+            git fetch --no-tags origin "$base_sha" --depth=1
+            # Include both sides of a move, even if the destination is docs-only.
+            changed_files="$(git diff --name-only --no-renames "$base_sha" HEAD)"
           fi
 
           echo "Changed files:"

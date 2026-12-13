@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import json
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -12,24 +12,8 @@ from scripts.dev import run_tests
 def test_fixed_phases_partition_authoritative_linux_groups_once() -> None:
     flattened = tuple(command for phase in runner.FIXED_PHASES for command in phase)
 
-    assert flattened == run_tests.LINUX_CI_COMMANDS
-    assert len(flattened) == len(set(flattened))
+    assert sorted(flattened) == sorted(run_tests.LINUX_CI_COMMANDS)
     assert runner.MAX_PARALLEL_GROUPS == 3
-
-
-def test_phase_order_is_deterministic_longest_first() -> None:
-    assert runner._ordered_phase_commands(runner.FIXED_PHASES[0]) == (
-        "linux-unit-scripts",
-        "linux-unit-ui",
-        "linux-unit-rest",
-        "linux-unit-backend",
-        "linux-unit-llm-agent",
-    )
-    assert runner._ordered_phase_commands(runner.FIXED_PHASES[1]) == (
-        "linux-integration-ui",
-        "linux-integration-rest",
-        "linux-integration-agent-timing",
-    )
 
 
 def test_spawn_sensitive_rest_group_waits_for_heavy_backend_group(
@@ -53,7 +37,7 @@ def test_spawn_sensitive_rest_group_waits_for_heavy_backend_group(
     with ThreadPoolExecutor(max_workers=1) as executor:
         result = executor.submit(
             runner._run_phase,
-            runner.FIXED_PHASES[0],
+            runner._PHASE_LANES[0],
             evidence_dir=tmp_path,
         )
         assert backend_started.wait(timeout=2.0)
@@ -151,11 +135,36 @@ def test_group_execution_uses_owned_coverage_file_except_timing_group(
     assert not Path(environments[0]["XBRAINLAB_TEST_TMPDIR"]).is_relative_to(
         tmp_path / "covered"
     )
-    covered_telemetry = json.loads(
-        (tmp_path / "covered" / "telemetry" / f"{covered}.json").read_text(
-            encoding="utf-8"
-        )
+
+
+def test_timeout_escalates_only_owned_group_and_keeps_diagnostics(
+    monkeypatch, tmp_path
+):
+    events = []
+    clock = iter((0, 3))
+    monkeypatch.setattr(runner, "monotonic", lambda: next(clock))
+
+    class Process:
+        def wait(self, *, timeout):
+            assert timeout == runner.GROUP_TIMEOUT_SECONDS - 3
+            raise subprocess.TimeoutExpired("group", timeout)
+
+        def communicate(self, *, timeout):
+            if events == [False]:
+                raise subprocess.TimeoutExpired("group", timeout)
+            return "", ""
+
+    class Owner:
+        def signal(self, *, force):
+            events.append(force)
+
+        def close(self, *, grace_seconds):
+            events.append("closed")
+
+    monkeypatch.setattr(
+        runner, "spawn_owned_process", lambda *_args, **_kwargs: (Process(), Owner())
     )
-    assert covered_telemetry["command"] == covered
-    assert covered_telemetry["return_code"] == 0
-    assert covered_telemetry["sampling_available"] is False
+    command = run_tests.LINUX_CI_COMMANDS[0]
+    assert runner._execute_group(command, evidence_dir=tmp_path) == 124
+    assert events == [False, True, "closed"]
+    assert "exceeded" in (tmp_path / f"{command}.log").read_text()

@@ -162,8 +162,11 @@ class _WindowsJobHandle:
 class OwnedProcessGroup:
     """Lifetime owner for the exact process tree started by one validation gate."""
 
-    def __init__(self, process: OwnedProcess) -> None:
+    def __init__(
+        self, process: OwnedProcess, *, parent_pipe: int | None = None
+    ) -> None:
         self.process = process
+        self._parent_pipe = parent_pipe
         self._windows_job = (
             _WindowsJobHandle(process) if _platform_name() == "nt" else None
         )
@@ -203,11 +206,14 @@ class OwnedProcessGroup:
             self._windows_job.close()
             return
         if _platform_name() == "posix":
-            signal_owned_group(self.process, force=False)
-            if _wait_for_posix_group_exit(self.process.pid, grace_seconds):
-                return
-            signal_owned_group(self.process, force=True)
-            _wait_for_posix_group_exit(self.process.pid, grace_seconds)
+            try:
+                signal_owned_group(self.process, force=False)
+                if not _wait_for_posix_group_exit(self.process.pid, grace_seconds):
+                    signal_owned_group(self.process, force=True)
+                    _wait_for_posix_group_exit(self.process.pid, grace_seconds)
+            finally:
+                if self._parent_pipe is not None:
+                    os.close(self._parent_pipe)
             return
         if self.process.poll() is None:
             self.process.terminate()
@@ -220,9 +226,11 @@ def own_process_group(process: OwnedProcess) -> OwnedProcessGroup:
 
 def spawn_owned_process(
     argv: Sequence[str],
+    *,
+    nested: bool = False,
     **popen_kwargs: Any,
 ) -> tuple[subprocess.Popen[Any], OwnedProcessGroup]:
-    """Spawn one command without allowing a Windows child before containment."""
+    """Contain one command. Nested POSIX gates also track abrupt parent death."""
     command = [str(part) for part in argv]
     if not command:
         raise ValueError("An owned process command cannot be empty.")
@@ -233,10 +241,10 @@ def spawn_owned_process(
             f"Owned process creation options are managed internally: {names}."
         )
 
+    bootstrap = Path(__file__).with_name("owned_process_bootstrap.py")
     if _platform_name() == "nt":
         if "stdin" in popen_kwargs:
             raise ValueError("Windows owned-process bootstrap reserves stdin.")
-        bootstrap = Path(__file__).with_name("owned_process_bootstrap.py")
         process = subprocess.Popen(  # noqa: S603 - exact source-controlled bootstrap.
             [sys.executable, str(bootstrap), "--", *command],
             stdin=subprocess.PIPE,
@@ -261,14 +269,37 @@ def spawn_owned_process(
             raise
         return process, owner
 
-    process = subprocess.Popen(  # noqa: S603 - caller supplies an exact argv sequence.
-        command,
-        **popen_kwargs,
-        **creation_kwargs(),
-    )
+    # A nested POSIX runner can lose its parent to an outer timeout, even
+    # SIGKILL. The writer stays here. Only the new session gets the reader.
+    reader = writer = None
+    if nested and _platform_name() == "posix":
+        reader, writer = os.pipe()
+        command = [
+            sys.executable,
+            "-I",
+            "-S",
+            str(bootstrap),
+            "--parent-pipe",
+            str(reader),
+            *command,
+        ]
+        popen_kwargs["pass_fds"] = (*popen_kwargs.get("pass_fds", ()), reader)
     try:
-        return process, own_process_group(process)
+        process = subprocess.Popen(  # noqa: S603 - exact caller argv, no shell.
+            command, **popen_kwargs, **creation_kwargs()
+        )
     except BaseException:
+        if writer is not None:
+            os.close(writer)
+        raise
+    finally:
+        if reader is not None:
+            os.close(reader)
+    try:
+        return process, OwnedProcessGroup(process, parent_pipe=writer)
+    except BaseException:
+        if writer is not None:
+            os.close(writer)
         signal_owned_group(process, force=True)
         _wait_for_exact_process(process)
         raise

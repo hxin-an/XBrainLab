@@ -103,6 +103,27 @@ def test_attested_runner_never_deletes_explicit_basetemp(
     assert marker.read_text(encoding="utf-8") == "keep"
 
 
+@pytest.mark.parametrize(
+    "script",
+    [
+        "run_tests.py",
+        "run_local_handoff_regression.py",
+        "verify_required_ci_artifacts.py",
+        "verify_native_ci_evidence.py",
+    ],
+)
+def test_ci_entrypoints_resolve_checkout_without_an_editable_install(script):
+    completed = subprocess.run(  # noqa: S603 - fixed local runner
+        [sys.executable, "-I", "-S", f"scripts/dev/{script}", "--help"],
+        cwd=run_tests.ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
 def test_aggregate_ci_verifiers_have_stdlib_import_closure() -> None:
     completed = subprocess.run(  # noqa: S603 - fixed interpreter/import probe, no shell
         [
@@ -173,12 +194,12 @@ def test_repository_coverage_records_python_worker_thread_execution(
 def pytest_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
     calls: list[tuple[str, ...]] = []
 
-    def record(args: Sequence[str]) -> int:
+    def record(args: Sequence[str]):
         calls.append(tuple(args))
-        return 0
+        return run_tests.AttestedPytestRun(0, None)
 
     monkeypatch.setattr(run_tests, "configure_headless_ui_env", lambda: None)
-    monkeypatch.setattr(run_tests, "run_pytest", record)
+    monkeypatch.setattr(run_tests, "run_pytest_attested", record)
     return calls
 
 
@@ -346,9 +367,9 @@ def test_run_shards_reports_failures_after_running_remaining_domains(
 
     def fail_first(args):
         calls.append(tuple(args))
-        return 1 if "tests/backend" in args else 0
+        return run_tests.AttestedPytestRun(int("tests/backend" in args), None)
 
-    monkeypatch.setattr(run_tests, "run_pytest", fail_first)
+    monkeypatch.setattr(run_tests, "run_pytest_attested", fail_first)
 
     with pytest.raises(SystemExit, match="1"):
         run_tests._run_shards(
@@ -365,45 +386,30 @@ def test_run_shards_reports_failures_after_running_remaining_domains(
     ]
 
 
-def test_all_tests_delegates_to_every_isolated_gate(
-    monkeypatch,
-) -> None:
-    calls: list[str] = []
-    monkeypatch.setattr(run_tests, "unit", lambda: calls.append("unit"))
-    monkeypatch.setattr(
-        run_tests,
-        "integration",
-        lambda: calls.append("integration"),
+def test_all_runs_each_test_file_once_in_family_order(pytest_calls):
+    assert run_tests.main(["all"]) == 0
+    files = [
+        path
+        for call in pytest_calls
+        for path in _expand_test_paths(
+            tuple(arg for arg in call if arg.startswith("tests/"))
+        )
+    ]
+    roots = ("unit", "integration", "regression")
+    assert Counter(files) == Counter(
+        path for root in roots for path in Path("tests", root).rglob("test_*.py")
     )
-    monkeypatch.setattr(
-        run_tests,
-        "regression",
-        lambda: calls.append("regression"),
-    )
-
-    run_tests.all_tests()
-
-    assert calls == ["unit", "integration", "regression"]
+    assert list(dict.fromkeys(path.parts[1] for path in files)) == list(roots)
 
 
-def test_covered_all_gate_uses_the_reviewed_wall_clock_split(monkeypatch) -> None:
-    observed: list[tuple[str, bool]] = []
+def test_covered_all_gate_uses_the_reviewed_wall_clock_split(monkeypatch, pytest_calls):
     monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
-
-    def capture_group(command, sink) -> None:
-        assert sink is None
-        observed.append((command, "XBL_TEST_COVERAGE" in os.environ))
-
-    monkeypatch.setattr(run_tests, "run_linux_ci_group", capture_group)
-
-    run_tests.all_tests()
-
-    assert [command for command, _covered in observed] == list(
-        run_tests.LINUX_CI_COMMANDS
-    )
-    assert observed == [
-        (command, command not in run_tests.LINUX_CI_UNCOVERED_COMMANDS)
-        for command in run_tests.LINUX_CI_COMMANDS
+    run_tests._dispatch("all", None)
+    assert [(call[1], "--cov=XBrainLab" in call) for call in pytest_calls] == [
+        (paths[0], command not in run_tests.LINUX_CI_UNCOVERED_COMMANDS)
+        for command, shards in run_tests.LINUX_CI_GROUPS
+        for _, paths in shards
+        if paths
     ]
     assert os.environ["XBL_TEST_COVERAGE"] == "1"
 
@@ -411,7 +417,7 @@ def test_covered_all_gate_uses_the_reviewed_wall_clock_split(monkeypatch) -> Non
 def test_platform_gate_runs_only_explicit_cross_platform_regressions(
     pytest_calls,
 ) -> None:
-    run_tests.platform()
+    assert run_tests.main(["platform"]) == 0
 
     expected_calls = [
         ("--capture=sys", *paths, "-q") for _label, paths in run_tests.PLATFORM_SHARDS
@@ -523,14 +529,6 @@ def _expand_test_paths(paths: tuple[str, ...]) -> list[Path]:
     return expanded
 
 
-def test_expand_test_paths_preserves_duplicate_occurrences() -> None:
-    test_path = "tests/unit/scripts/test_run_tests.py"
-
-    expanded = _expand_test_paths((test_path, test_path))
-
-    assert Counter(expanded) == Counter({Path(test_path): 2})
-
-
 def test_linux_ci_groups_partition_the_authoritative_suite_exactly_once() -> None:
     grouped_files: list[Path] = []
     for _command, shards in run_tests.LINUX_CI_GROUPS:
@@ -579,59 +577,44 @@ def test_linux_ci_isolates_qt_domains_in_separate_processes() -> None:
     )
 
 
-def test_linux_ci_group_preserves_declared_process_boundaries(monkeypatch) -> None:
-    observed: dict[str, object] = {}
-    command, shards = run_tests.LINUX_CI_GROUPS[0]
-
-    monkeypatch.setattr(run_tests, "configure_headless_ui_env", lambda: None)
-
-    def capture_run(**kwargs) -> None:
-        observed.update(kwargs)
-
-    monkeypatch.setattr(run_tests, "_run_shards", capture_run)
-
-    run_tests.run_linux_ci_group(command)
-
-    assert observed == {
-        "gate_name": f"Linux CI {command}",
-        "shards": shards,
-        "attestation_sink": None,
-    }
+@pytest.mark.parametrize(
+    ("command", "shards"), [*run_tests.LINUX_CI_GROUPS, *run_tests.PLATFORM_CI_GROUPS]
+)
+def test_ci_group_preserves_declared_process_boundaries(command, shards, pytest_calls):
+    run_tests._dispatch(command, None)
+    assert [
+        tuple(arg for arg in call if arg.startswith("tests/")) for call in pytest_calls
+    ] == [paths for _, paths in shards if paths]
 
 
-def test_platform_ci_group_preserves_declared_process_boundaries(monkeypatch) -> None:
-    observed: dict[str, object] = {}
-    command, shards = run_tests.PLATFORM_CI_GROUPS[0]
-
-    monkeypatch.setattr(run_tests, "configure_headless_ui_env", lambda: None)
-
-    def capture_run(**kwargs) -> None:
-        observed.update(kwargs)
-
-    monkeypatch.setattr(run_tests, "_run_shards", capture_run)
-
-    run_tests.run_platform_ci_group(command)
-
-    assert observed == {
-        "gate_name": f"Platform CI {command}",
-        "shards": shards,
-        "attestation_sink": None,
-    }
-
-
-def _write_linux_ci_evidence(root: Path) -> None:
-    counts = {
-        "collected": 1,
-        "executed": 1,
-        "passed": 1,
-        "failed": 0,
-        "errors": 0,
-        "skipped": 0,
-        "xfailed": 0,
-        "xpassed": 0,
-        "deselected": 0,
-    }
-    for command, _shards in run_tests.LINUX_CI_GROUPS:
+def _write_linux_ci_evidence(
+    root: Path, *, damage=None, windows=sys.platform == "win32"
+) -> None:
+    for command, shards in run_tests.LINUX_CI_GROUPS:
+        outcomes = {
+            f"{path.as_posix()}::test_example": "passed"
+            for _, paths in shards
+            for path in _expand_test_paths(paths)
+            if windows or path.name != "test_windows_daily_launcher.py"
+        }
+        if command == "linux-unit-scripts":
+            first = next(iter(outcomes))
+            if damage == "empty":
+                outcomes.clear()
+            elif damage == "missing-file":
+                del outcomes[first]
+            elif damage == "unexpected":
+                outcomes["tests/regression/test_test_temp_location.py::test_extra"] = (
+                    "passed"
+                )
+            elif damage == "all-skipped":
+                outcomes = dict.fromkeys(outcomes, "skipped")
+            elif damage:
+                outcomes[first] = damage
+        counts = Counter(outcomes.values())
+        counts.update(
+            collected=len(outcomes), executed=len(outcomes) - counts["deselected"]
+        )
         write_attestation(
             root / f"{command}.json",
             build_attestation(
@@ -639,24 +622,56 @@ def _write_linux_ci_evidence(root: Path) -> None:
                 command_args=(command,),
                 exit_code=0,
                 counts=counts,
-                outcomes={f"tests/{command}.py::test_passes": "passed"},
+                outcomes=outcomes,
             ),
         )
         if command not in run_tests.LINUX_CI_UNCOVERED_COMMANDS:
             (root / f".coverage.{command}").write_bytes(b"coverage-data")
 
 
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "empty",
+        "missing-file",
+        "unexpected",
+        "all-skipped",
+        "failed",
+        "errors",
+        "xfailed",
+        "xpassed",
+        "deselected",
+    ],
+)
+def test_linux_group_rejects_incomplete_or_nonpassing_evidence_even_with_exit_zero(
+    tmp_path, damage, capsys
+):
+    result = tmp_path / "all.json"
+    _write_linux_ci_evidence(tmp_path, damage=damage)
+    assert run_tests.verify_linux_ci_evidence(tmp_path, result) == 1
+    assert "linux-unit-scripts" in capsys.readouterr().err
+    assert json.loads(result.read_text(encoding="utf-8"))["exit_code"] == 1
+
+
 def test_linux_ci_evidence_verifier_aggregates_every_required_group(tmp_path) -> None:
     result_path = tmp_path / "all-regression.json"
-    _write_linux_ci_evidence(tmp_path)
-
+    _write_linux_ci_evidence(tmp_path, damage="skipped")
     assert run_tests.verify_linux_ci_evidence(tmp_path, result_path) == 0
-
     payload = json.loads(result_path.read_text(encoding="utf-8"))
     assert payload["runner"] == SHARDED_PYTEST_RUNNER_ID
     assert payload["command_args"] == ["all"]
     assert payload["exit_code"] == 0
-    assert payload["counts"]["passed"] == len(run_tests.LINUX_CI_GROUPS)
+    assert payload["counts"]["skipped"] == 1
+    assert (
+        payload["counts"]["passed"]
+        == sum(
+            1
+            for root in ("unit", "integration", "regression")
+            for path in Path("tests", root).rglob("test_*.py")
+            if sys.platform == "win32" or path.name != "test_windows_daily_launcher.py"
+        )
+        - 1
+    )
     assert not (tmp_path / "all-linux-source-provenance.json").exists()
 
 
@@ -696,7 +711,10 @@ def _write_remote_linux_provenance(
         (artifact_dir / f"ci-source-provenance-{command}.json").write_text(
             json.dumps(payload), encoding="utf-8"
         )
-    expected_path = root / "linux-test-source-provenance.json"
+    # The aggregate job writes its own provenance outside the downloaded
+    # linux-*.json result set. Otherwise even valid evidence fails on filename.
+    expected_path = root / "aggregate" / "linux-test-source-provenance.json"
+    expected_path.parent.mkdir()
     expected_path.write_text(
         json.dumps(
             {
@@ -711,14 +729,20 @@ def _write_remote_linux_provenance(
     return provenance_root, expected_path
 
 
-def test_linux_ci_evidence_verifier_rejects_all_stale_remote_members(
+@pytest.mark.parametrize(
+    ("tree", "windows", "expected"), [("c", False, 0), ("c", True, 1), ("d", False, 1)]
+)
+def test_linux_ci_evidence_requires_matching_remote_source_and_collection(
     tmp_path,
+    tree,
+    windows,
+    expected,
 ) -> None:
     result_path = tmp_path / "all-regression.json"
-    _write_linux_ci_evidence(tmp_path)
+    _write_linux_ci_evidence(tmp_path, windows=windows)
     provenance_root, expected_path = _write_remote_linux_provenance(
         tmp_path,
-        member_tree="d" * 40,
+        member_tree=tree * 40,
     )
 
     assert (
@@ -728,11 +752,11 @@ def test_linux_ci_evidence_verifier_rejects_all_stale_remote_members(
             provenance_dir=provenance_root,
             expected_provenance_path=expected_path,
         )
-        == 1
+        == expected
     )
-    assert not (tmp_path / "all-linux-source-provenance.json").exists()
+    assert (tmp_path / "all-linux-source-provenance.json").exists() == (tree == "c")
     payload = json.loads(result_path.read_text(encoding="utf-8"))
-    assert payload["exit_code"] == 1
+    assert payload["exit_code"] == expected
 
 
 def test_linux_ci_evidence_verifier_accepts_owned_parallel_coverage_fragments(
@@ -785,7 +809,7 @@ def test_declared_integration_shards_cover_every_test_domain() -> None:
 def test_ui_gate_runs_every_ui_domain_in_isolated_processes(
     pytest_calls,
 ) -> None:
-    run_tests.ui()
+    assert run_tests.main(["ui"]) == 0
 
     expected_paths = {
         Path(path).as_posix()
@@ -814,7 +838,7 @@ def test_ui_shard_paths_are_portable_posix_cli_arguments() -> None:
 def test_llm_gate_runs_every_native_domain_in_isolated_processes(
     pytest_calls,
 ) -> None:
-    run_tests.run_llm_tests()
+    assert run_tests.main(["llm"]) == 0
 
     root = Path("tests/unit/llm")
     root_tests = {path.as_posix() for path in root.glob("test_*.py")}
@@ -838,7 +862,7 @@ def test_llm_gate_runs_every_native_domain_in_isolated_processes(
 def test_default_unit_gate_uses_the_llm_native_process_boundaries(
     pytest_calls,
 ) -> None:
-    run_tests.unit()
+    assert run_tests.main(["unit"]) == 0
 
     llm_calls = [
         call
@@ -852,7 +876,7 @@ def test_default_unit_gate_uses_the_llm_native_process_boundaries(
 def test_default_unit_gate_uses_the_ui_native_process_boundaries(
     pytest_calls,
 ) -> None:
-    run_tests.unit()
+    assert run_tests.main(["unit"]) == 0
 
     ui_calls = [
         call

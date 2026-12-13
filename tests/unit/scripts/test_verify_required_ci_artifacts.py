@@ -9,12 +9,14 @@ import yaml
 from PIL import Image
 
 from scripts.dev import verify_required_ci_artifacts as verifier
+from scripts.validation import app_polish_capture_contract
 from scripts.validation import run_app_polish_ui_dpi_gate as dpi
 from scripts.validation.app_polish_capture_contract import (
     APP_POLISH_SURFACES,
     build_app_polish_evidence,
 )
 from tests.unit.scripts.app_polish_evidence import stable_frame_readiness
+from tests.unit.scripts.handoff_checkout import make_handoff_checkout
 
 
 @pytest.fixture
@@ -177,21 +179,40 @@ def _dpi_payload(identity):
     )
 
 
-@pytest.mark.parametrize("damage", ["nonfinite", "missing-scale", "offscreen"])
-def test_ci_dpi_consumer_rejects_invalid_matrix_file(verify, tmp_path, damage):
-    payload = _dpi_payload(dpi.collect_source_identity())
+@pytest.fixture
+def dpi_checkout(tmp_path, monkeypatch, isolated_handoff_git_environment):
+    repo, _, _ = make_handoff_checkout(tmp_path)
+    monkeypatch.setattr(dpi, "ROOT", repo)
+    monkeypatch.setattr(app_polish_capture_contract, "ROOT", repo)
+    return repo
+
+
+@pytest.mark.parametrize(
+    ("damage", "reason"),
+    [
+        ("nonfinite", "must be finite"),
+        ("missing-scale", "exactly 1.0"),
+        ("offscreen", "native Qt platform"),
+    ],
+)
+def test_ci_dpi_consumer_rejects_invalid_matrix_file(
+    verify, tmp_path, dpi_checkout, damage, reason
+):
+    payload = _dpi_payload(dpi.collect_source_identity(dpi_checkout))
+    captures = payload["captures"]
+    assert isinstance(captures, list)
     if damage == "nonfinite":
-        payload["captures"][0]["observed_device_pixel_ratio"] = "NaN"
+        captures[0]["observed_device_pixel_ratio"] = "NaN"
     elif damage == "missing-scale":
-        payload["captures"].pop()
+        captures.pop()
     else:
-        payload["captures"][0]["qt_platform"] = "offscreen"
+        captures[0]["qt_platform"] = "offscreen"
     result = tmp_path / "dpi-gate.json"
     result.write_text(json.dumps(payload), encoding="utf-8")
     failures = verify([("windows-dpi", result)])
 
     assert len(failures) == 1
-    assert "failed 'windows-dpi'" in failures[0]
+    assert reason in failures[0]
 
 
 @pytest.mark.parametrize(
@@ -363,13 +384,15 @@ def test_visual_artifacts_cannot_pass_with_only_success_flags(
 
 
 @pytest.fixture
-def dpi_artifacts(tmp_path, monkeypatch):
+def dpi_artifacts(tmp_path, monkeypatch, dpi_checkout):
     # Keep real PNG and app-polish validation with two generic surfaces per scale.
     surfaces = dpi.DPI_APP_POLISH_SURFACES[:2]
     monkeypatch.setattr(dpi, "DPI_APP_POLISH_SURFACES", surfaces)
-    identity = dpi.collect_source_identity()
+    identity = dpi.collect_source_identity(dpi_checkout)
     payload = _dpi_payload(identity)
-    for capture in payload["captures"]:
+    captures = payload["captures"]
+    assert isinstance(captures, list)
+    for capture in captures:
         path = tmp_path / capture["evidence_path"]
         path.parent.mkdir()
         scale = capture["requested_scale_factor"]
@@ -399,12 +422,11 @@ def dpi_artifacts(tmp_path, monkeypatch):
     return result
 
 
-def test_windows_dpi_artifact_requires_current_source(verify, dpi_artifacts):
+def test_windows_dpi_artifact_requires_current_source(
+    verify, dpi_artifacts, dpi_checkout
+):
     assert verify([("windows-dpi", dpi_artifacts)]) == ()
-    payload = json.loads(dpi_artifacts.read_text(encoding="utf-8"))
-    payload["source_identity"]["source_digest"] = "0" * 64
-    dpi_artifacts.write_text(json.dumps(payload), encoding="utf-8")
-
+    (dpi_checkout / "module.py").write_text("VALUE = 2\n", encoding="utf-8")
     failures = verify([("windows-dpi", dpi_artifacts)])
     assert len(failures) == 1 and "stale" in failures[0]
 
@@ -426,7 +448,7 @@ def test_windows_dpi_requires_matching_scale_files(
         manifest.write_text(json.dumps(evidence), encoding="utf-8")
 
     failures = verify([("windows-dpi", dpi_artifacts)])
-    assert len(failures) == 1 and "failed 'windows-dpi'" in failures[0]
+    assert len(failures) == 1 and f"at {int(scale) / 100:g}x" in failures[0]
 
 
 @pytest.mark.parametrize(

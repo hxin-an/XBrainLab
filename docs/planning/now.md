@@ -31,7 +31,7 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 | --- | --- | ---: | --- | --- | --- | --- |
 | 0 | 整理 Harness、Skills、Workflow，消除造成保守施工的規則衝突 | 0 | scripts/dev/audit_agent_guidance.py:312 以單一順序表取代七包整體勾選，允許整段替換，分別檢查實作與測試引用 | tests/unit/scripts/test_audit_agent_guidance.py:86 重現自審截字、自引及空行誤判，修正後含 CI 選路 53 項通過。證據語意由人員覆核 | root | 通過 phase0_counterreview |
 | 1 | 重新核對我們討論過的目標架構、資料所有權與模組介面 | 0 | docs/architecture/README.md:20 區分共用提交、版本發布與進度通知，保留領域純函式，列出逆向依賴及關閉耦合 | tests/unit/test_architecture_compliance.py:102 Session、動態讀寫三例先失敗，修正後連同現有產品掃描 31 項通過 | root | 通過 phase1_boundaries |
-| 2 | 開發腳本、CI、安裝、工具鏈重構 | ? | 重查 Windows 腳本基線 45 個環境錯誤與 2 個失敗，核對桌面走讀與依賴 | | | |
+| 2 | 開發腳本、CI、安裝、工具鏈重構 | 0 | scripts/dev/run_tests.py:459 統一分組指令並拒絕假綠，修復改名漏跑、逾時殘留、錯開工作樹，精簡擷取、來源報表與評測 | tests/unit/scripts/test_run_tests.py:646 核對八組實際分檔及九種錯誤。Windows 擷取 431 項、啟動 45 項通過，432 組新舊評測相同。實測 POSIX 巢狀回收 | root | 通過 phase2_challenge |
 | 3 | Study、ApplicationService、Command、Query、狀態發布重構 | ? | 補驗前端直接調用 Study 寫入方法，查快取鎖、同步訓練、異動後 BIDS 投影與發布一致性 | | | |
 | 4 | Import、BIDS、Metadata、Labels、Recipe 重構 | ? | 查 recipe 略過標籤分支及精靈草稿轉換 | | | |
 | 5 | Preprocess、Epoch、Dataset、Data Split 重構 | ? | 核對取消進入工作執行緒與 epoch 資源阻擋 | | | |

@@ -310,6 +310,7 @@ def ordered_gates(monkeypatch: pytest.MonkeyPatch) -> tuple[GateSpec, GateSpec]:
 def test_deferred_records_are_persisted_once_in_registry_order(
     tmp_path: Path,
     ordered_gates: tuple[GateSpec, GateSpec],
+    monkeypatch,
     reverse: bool,
 ) -> None:
     repo, sha, branch = make_handoff_checkout(tmp_path)
@@ -345,6 +346,14 @@ def test_deferred_records_are_persisted_once_in_registry_order(
         assert not (evidence_root / "handoff-evidence.json").exists()
         return
 
+    publications = []
+    publish = recorder_module._atomic_write_json
+
+    def observe_publication(path, payload):
+        publications.append(tuple(payload["execution_order"]))
+        publish(path, payload)
+
+    monkeypatch.setattr(recorder_module, "_atomic_write_json", observe_publication)
     persist_handoff_records(
         repo_root=repo,
         evidence_root=evidence_root,
@@ -357,6 +366,7 @@ def test_deferred_records_are_persisted_once_in_registry_order(
     dossier = json.loads(
         (evidence_root / "handoff-evidence.json").read_text(encoding="utf-8")
     )
+    assert publications == [("first-gate", "second-gate")]
     assert dossier["execution_order"] == ["first-gate", "second-gate"]
     assert validate_handoff_dossier(
         repo_root=repo,
@@ -1230,6 +1240,21 @@ def test_early_pytest_exit_with_fake_summary_cannot_be_recorded_as_pass(
     assert record["passed"] is False
     assert record["pytest_outcomes"]["passed"] == 0
     assert "attestation was not produced" in record["failure_reason"].lower()
+
+
+def test_verifier_fails_closed_on_non_object_dossier(tmp_path):
+    repo, sha, branch = make_handoff_checkout(tmp_path)
+    evidence_root = repo / "build" / "handoff-evidence" / sha
+    evidence_root.mkdir(parents=True)
+    (evidence_root / recorder_module.DOSSIER_NAME).write_text("[]", encoding="utf-8")
+    ok, reason = validate_handoff_dossier(
+        repo_root=repo,
+        evidence_root=evidence_root,
+        required_check_ids=("git-diff-check",),
+        expected_branch=branch,
+        require_upstream=False,
+    )
+    assert not ok and "schema" in reason
 
 
 def test_verifier_rejects_empty_required_check_set(tmp_path) -> None:
