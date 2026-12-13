@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from PyQt6.QtCore import QSignalBlocker, QTimer
+from PyQt6.QtCore import QPersistentModelIndex, QSignalBlocker, QTimer
 from PyQt6.QtWidgets import (
     QGroupBox,
     QLabel,
@@ -406,9 +406,7 @@ def test_saliency_render_worker_start_failure_terminalizes_and_allows_retry(
     first_worker, retry_worker = MagicMock(), MagicMock()
     first_worker.start.side_effect = RuntimeError("thread start failed")
     workers = MagicMock(side_effect=(first_worker, retry_worker))
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.PythonThreadWorker", workers
-    )
+    monkeypatch.setattr(panel_module, "PythonThreadWorker", workers)
     current_widget = _current_mock_widget(panel)
     current_widget.show_error.reset_mock()
 
@@ -631,7 +629,8 @@ def _install_panel_publication_runtime(monkeypatch, result: CommandResult) -> No
     runtime = MagicMock()
     runtime.get_view_publication.return_value = publication
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.application_ui_runtime",
+        panel_module,
+        "application_ui_runtime",
         lambda _context: runtime,
     )
 
@@ -1705,11 +1704,13 @@ def test_visualization_panel_configured_saliency_requires_explicit_action(
         return True
 
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command",
+        panel_module,
+        "execute_application_command",
         fake_execute,
     )
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command_async",
+        panel_module,
+        "execute_application_command_async",
         fake_execute_async,
     )
     _install_panel_publication_runtime(
@@ -1788,7 +1789,8 @@ def test_explicit_saliency_busy_state_keeps_visible_cancel_operable(
         return True
 
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command_async",
+        panel_module,
+        "execute_application_command_async",
         fake_execute_async,
     )
     panel.compute_saliency_btn.click()
@@ -1865,7 +1867,8 @@ def test_unowned_saliency_render_terminalization_is_a_noop(
     panel = _make_panel(qtbot)
     finish = MagicMock(return_value=True)
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.finish_saliency_render_operation",
+        panel_module,
+        "finish_saliency_render_operation",
         finish,
     )
 
@@ -2542,7 +2545,8 @@ def test_visualization_panel_unconfigured_saliency_requires_explicit_action(
         raise AssertionError(f"unexpected command: {command!r}")
 
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command",
+        panel_module,
+        "execute_application_command",
         fake_execute,
     )
     async_commands = []
@@ -2563,7 +2567,8 @@ def test_visualization_panel_unconfigured_saliency_requires_explicit_action(
         return True
 
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command_async",
+        panel_module,
+        "execute_application_command_async",
         fake_execute_async,
     )
     _install_panel_publication_runtime(
@@ -2632,9 +2637,7 @@ def test_saliency_resource_preflight_safe_dispatches_once_without_confirmation(
         qtbot, monkeypatch
     )
     question = MagicMock(side_effect=AssertionError("safe preflight must not prompt"))
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.ask_confirmation", question
-    )
+    monkeypatch.setattr(panel_module, "ask_confirmation", question)
     params = {"profile": "recommended", "methods": ["Gradient"]}
 
     assert panel._start_saliency_compute(
@@ -2679,9 +2682,7 @@ def test_saliency_resource_preflight_approval_uses_host_receipt_not_param_token(
         qtbot, monkeypatch
     )
     question = MagicMock(return_value=True)
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.ask_confirmation", question
-    )
+    monkeypatch.setattr(panel_module, "ask_confirmation", question)
     params = {
         "profile": "recommended",
         "methods": ["Gradient"],
@@ -2749,11 +2750,13 @@ def test_saliency_resource_preflight_cancel_does_not_mutate_evaluator(
         return True
 
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command_async",
+        panel_module,
+        "execute_application_command_async",
         fake_execute_async,
     )
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.ask_confirmation",
+        panel_module,
+        "ask_confirmation",
         MagicMock(return_value=False),
     )
 
@@ -2786,7 +2789,8 @@ def _capture_saliency_commands(qtbot, monkeypatch):
         return True
 
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command_async",
+        panel_module,
+        "execute_application_command_async",
         fake_execute_async,
     )
     return panel, current_widget, commands, callbacks
@@ -2801,10 +2805,8 @@ def test_saliency_resource_preflight_blocking_does_not_dispatch_confirmation(
     )
     question = MagicMock(side_effect=AssertionError("blocking must not prompt"))
     critical = MagicMock()
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.ask_confirmation", question
-    )
-    monkeypatch.setattr("XBrainLab.ui.panels.visualization.panel.show_alert", critical)
+    monkeypatch.setattr(panel_module, "ask_confirmation", question)
+    monkeypatch.setattr(panel_module, "show_alert", critical)
     resource_message = "Saliency exceeds the available memory limit."
 
     assert panel._start_saliency_compute(
@@ -2836,9 +2838,7 @@ def test_saliency_resource_preflight_rejects_mismatched_host_challenge(
         qtbot, monkeypatch
     )
     question = MagicMock(side_effect=AssertionError("mismatched receipt must fail"))
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.ask_confirmation", question
-    )
+    monkeypatch.setattr(panel_module, "ask_confirmation", question)
 
     assert panel._start_saliency_compute(
         params={"profile": "recommended", "methods": ["Gradient"]},
@@ -2868,9 +2868,7 @@ def test_saliency_resource_preflight_rejected_receipt_never_retries_twice(
         qtbot, monkeypatch
     )
     question = MagicMock(return_value=True)
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.ask_confirmation", question
-    )
+    monkeypatch.setattr(panel_module, "ask_confirmation", question)
 
     assert panel._start_saliency_compute(
         params={"profile": "recommended", "methods": ["Gradient"]},
@@ -2895,131 +2893,63 @@ def test_saliency_resource_preflight_rejected_receipt_never_retries_twice(
     assert panel._saliency_compute_in_progress is False
 
 
-@pytest.mark.parametrize("startup_failure", ["returned_false", "raised"])
-def test_visualization_panel_saliency_startup_failure_restores_retryable_action(
-    qtbot,
-    monkeypatch,
-    startup_failure,
+@pytest.mark.parametrize("failure", ["returned_false", "raised", "malformed_terminal"])
+def test_visualization_panel_saliency_failure_restores_retryable_action(
+    qtbot, monkeypatch, failure
 ):
     class RealMainWindow(QMainWindow):
         def __init__(self):
             super().__init__()
             self.study = Study()
 
-    dispatch_count = 0
+    callbacks = []
 
-    def fake_execute_async(*_args, **_kwargs):
-        nonlocal dispatch_count
-        dispatch_count += 1
-        if dispatch_count > 1:
+    def fake_execute_async(_panel, _command, *, on_result, **_kwargs):
+        callbacks.append(on_result)
+        if len(callbacks) > 1 or failure == "malformed_terminal":
             return True
-        if startup_failure == "raised":
+        if failure == "raised":
             raise RuntimeError("worker setup failed")
         return False
 
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command_async",
-        fake_execute_async,
+        panel_module, "execute_application_command_async", fake_execute_async
     )
     main_window = RealMainWindow()
     panel = _make_panel(qtbot, parent=main_window)
     current_widget = _current_mock_widget(panel)
     attempt_key = ("manual", "Fold 1", "Run 1", "Gradient", ())
 
-    started = panel._start_saliency_compute(
-        params={"methods": ["Gradient"]},
-        method_name="Gradient",
-        current_widget=current_widget,
-        attempt_key=attempt_key,
-    )
+    def start():
+        return panel._start_saliency_compute(
+            params={"methods": ["Gradient"]},
+            method_name="Gradient",
+            current_widget=current_widget,
+            attempt_key=attempt_key,
+        )
 
-    assert started is False
+    if failure == "malformed_terminal":
+        assert start() is True
+        assert callbacks[0](object()).status is InteractionStatus.FAILED
+        message = "Saliency compute returned an invalid result. Try again."
+    else:
+        assert start() is False
+        message = "Saliency compute could not start. Try again."
     assert attempt_key not in panel._saliency_compute_attempted
     assert panel._saliency_compute_in_progress is False
-    current_widget.show_error.assert_called_once_with(
-        "Saliency compute could not start. Try again."
-    )
+    current_widget.show_error.assert_called_once_with(message)
     assert panel.saliency_action_title.text() == "Saliency compute failed"
-    assert panel.saliency_action_detail.text() == (
-        "Saliency compute could not start. Try again."
-    )
+    assert panel.saliency_action_detail.text() == message
     assert panel.compute_saliency_btn.isEnabled() is True
     assert panel.compute_saliency_btn.text() == "Compute Saliency"
     status_bar = main_window.statusBar()
     assert status_bar is not None
-    assert status_bar.currentMessage() == (
-        "Saliency compute could not start. Try again."
-    )
-
-    retried = panel._start_saliency_compute(
-        params={"methods": ["Gradient"]},
-        method_name="Gradient",
-        current_widget=current_widget,
-        attempt_key=attempt_key,
-    )
-
-    assert retried is True
-    assert dispatch_count == 2
+    assert status_bar.currentMessage() == message
+    assert start() is True
+    assert len(callbacks) == 2
     assert attempt_key in panel._saliency_compute_attempted
     assert panel._saliency_compute_in_progress is True
     assert panel.compute_saliency_btn.text() == "Computing..."
-
-
-def test_visualization_panel_malformed_saliency_terminal_restores_retryable_action(
-    qtbot,
-    monkeypatch,
-):
-    class RealMainWindow(QMainWindow):
-        def __init__(self):
-            super().__init__()
-            self.study = Study()
-
-    result_callbacks = []
-
-    def fake_execute_async(_panel, _command, *, on_result, **_kwargs):
-        result_callbacks.append(on_result)
-        return True
-
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command_async",
-        fake_execute_async,
-    )
-    main_window = RealMainWindow()
-    panel = _make_panel(qtbot, parent=main_window)
-    current_widget = _current_mock_widget(panel)
-    attempt_key = ("manual", "Fold 1", "Run 1", "Gradient", ())
-
-    assert panel._start_saliency_compute(
-        params={"methods": ["Gradient"]},
-        method_name="Gradient",
-        current_widget=current_widget,
-        attempt_key=attempt_key,
-    )
-
-    outcome = result_callbacks[0](object())
-
-    assert outcome.status is InteractionStatus.FAILED
-    assert attempt_key not in panel._saliency_compute_attempted
-    assert panel._saliency_compute_in_progress is False
-    current_widget.show_error.assert_called_once_with(
-        "Saliency compute returned an invalid result. Try again."
-    )
-    assert panel.saliency_action_title.text() == "Saliency compute failed"
-    assert panel.compute_saliency_btn.isEnabled() is True
-    assert panel.compute_saliency_btn.text() == "Compute Saliency"
-    status_bar = main_window.statusBar()
-    assert status_bar is not None
-    assert status_bar.currentMessage() == (
-        "Saliency compute returned an invalid result. Try again."
-    )
-
-    assert panel._start_saliency_compute(
-        params={"methods": ["Gradient"]},
-        method_name="Gradient",
-        current_widget=current_widget,
-        attempt_key=attempt_key,
-    )
-    assert len(result_callbacks) == 2
 
 
 def test_visualization_panel_missing_saliency_worker_shows_actionable_message(
@@ -3050,7 +2980,8 @@ def test_visualization_panel_missing_saliency_worker_shows_actionable_message(
         raise AssertionError(f"unexpected command: {command!r}")
 
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command",
+        panel_module,
+        "execute_application_command",
         fake_execute,
     )
 
@@ -3065,7 +2996,8 @@ def test_visualization_panel_missing_saliency_worker_shows_actionable_message(
         return False
 
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command_async",
+        panel_module,
+        "execute_application_command_async",
         fake_execute_async,
     )
     _install_panel_publication_runtime(
@@ -3186,7 +3118,8 @@ def test_visualization_panel_normalizes_3d_blocked_key_without_duplicate_status(
     current_widget.show_message.reset_mock()
     statuses: list[str] = []
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.show_status_message",
+        panel_module,
+        "show_status_message",
         lambda _context, message: statuses.append(message),
     )
 
@@ -3326,7 +3259,8 @@ def test_visualization_panel_unavailable_query_keeps_placeholder(
     monkeypatch,
 ):
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command",
+        panel_module,
+        "execute_application_command",
         lambda *_args, **_kwargs: None,
     )
     panel = _make_panel(qtbot, parent=StudyHost())
@@ -3371,7 +3305,8 @@ def test_visualization_panel_uses_typed_render_boundary(
 
 def _install_scheduled_query(monkeypatch, fake_execute):
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command",
+        panel_module,
+        "execute_application_command",
         fake_execute,
     )
 
@@ -3384,7 +3319,8 @@ def _install_scheduled_query(monkeypatch, fake_execute):
         )
 
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command_async",
+        panel_module,
+        "execute_application_command_async",
         fake_execute_async,
     )
 
@@ -3431,11 +3367,13 @@ def test_visualization_panel_refuses_real_study_query_none_domain_fallback(
     monkeypatch,
 ):
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command",
+        panel_module,
+        "execute_application_command",
         lambda *_args, **_kwargs: None,
     )
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command_async",
+        panel_module,
+        "execute_application_command_async",
         lambda *_args, **_kwargs: False,
     )
     panel = _make_panel(qtbot, parent=StudyHost())
@@ -3483,7 +3421,8 @@ def test_saliency_render_loader_only_returns_expected_stale_errors(
         raise error
 
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.prepare_saliency_render_variants_operation",
+        panel_module,
+        "prepare_saliency_render_variants_operation",
         prepare,
     )
     if expected_stale:
@@ -3689,14 +3628,40 @@ def test_subject_resets_for_changed_run_but_survives_catalog_refresh(
     panel, _requests = subject_panel
     panel.subject_combo.setCurrentIndex(1)
     qtbot.waitUntil(lambda: panel.native_render_work_idle())
+    selectors = (
+        panel.plan_combo,
+        panel.run_combo,
+        panel.subject_combo,
+        panel.method_combo,
+        panel.saliency_combo,
+    )
+    indexes = [
+        QPersistentModelIndex(combo.model().index(combo.currentIndex(), 0))
+        for combo in selectors
+    ]
     panel.refresh_combos()
     qtbot.waitUntil(lambda: panel.native_render_work_idle())
+    assert all(index.isValid() for index in indexes)
     assert panel.subject_combo.currentData() == 4
     new_run = SaliencyRunIdentity(SaliencyPlanIdentity(0), 1)
     panel.run_combo.addItem("Run 2", new_run)
     panel.run_combo.setCurrentIndex(panel.run_combo.findData(new_run))
     assert panel.subject_combo.currentData() is None
     assert panel.subject_combo.count() == 1
+
+
+def test_same_class_caption_cannot_retain_a_retired_store_key(subject_panel):
+    panel, _ = subject_panel
+    with QSignalBlocker(panel.saliency_combo):
+        panel.saliency_combo.setCurrentIndex(1)
+    previous = panel.saliency_combo.currentText()
+    method = panel.method_combo.currentText()
+    coverage = panel._current_saliency_coverage[method]
+    updated = replace(coverage.classes[0], store_key=99)
+    panel._sync_saliency_class_controls(replace(coverage, classes=[updated]))
+    assert panel.saliency_combo.itemText(1) == previous
+    assert panel.saliency_combo.itemData(1) == 99
+    assert panel.saliency_combo.currentData() is None
 
 
 def test_subject_stale_result_cannot_replace_new_selection(subject_panel):
@@ -3717,7 +3682,7 @@ def test_subject_stale_result_cannot_replace_new_selection(subject_panel):
     )
     panel.tab_map.update_plot.assert_not_called()
     assert panel.subject_combo.currentData() == 9
-    assert panel._saliency_render_publication(old_task.request) is None
+    assert panel._saliency_render_cache.get(old_task.request) is None
     panel._saliency_render_worker = None
     panel._saliency_render_active_task = None
 

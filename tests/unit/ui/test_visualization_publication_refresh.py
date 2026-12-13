@@ -198,7 +198,8 @@ def test_visualization_redelivery_during_summary_render_settles_once(qtbot) -> N
     with patch.object(panel, "update_info", redeliver_during_refresh):
         port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
         qtbot.waitUntil(
-            lambda: panel._last_application_revision == port.publication.revision
+            lambda: panel._application_render_ledger.last_rendered_revision
+            == port.publication.revision
             and application_command_registry().active_count(panel) == 0,
         )
 
@@ -234,7 +235,7 @@ def test_visualization_renders_once_for_one_new_application_revision(
     panel = _panel(qtbot, port)
     _prime_panel(panel, qtbot)
     qtbot.waitUntil(
-        lambda: panel._last_application_revision == 4
+        lambda: panel._application_render_ledger.last_rendered_revision == 4
         and application_command_registry().active_count(panel) == 0
     )
     port.commands.clear()
@@ -250,13 +251,13 @@ def test_visualization_renders_once_for_one_new_application_revision(
 
     # A mocked update_panel never acknowledges the revision, so it measures
     # timer retries instead of the one completed render.
-    assert panel._last_application_revision == 4
+    assert panel._application_render_ledger.last_rendered_revision == 4
     qtbot.waitUntil(
-        lambda: panel._last_application_revision == 5
+        lambda: panel._application_render_ledger.last_rendered_revision == 5
         and application_command_registry().active_count(panel) == 0
     )
     assert panel._application_render_ledger.pending_publication is None
-    assert not panel._application_refresh_timer.isActive()
+    assert not panel._application_render_ledger.timer.isActive()
     assert (
         panel.last_application_query.diagnostics["visualization_publication_generation"]
         == 5
@@ -598,7 +599,7 @@ def test_visualization_ignores_irrelevant_application_revision(qtbot) -> None:
     qtbot.wait(25)
 
     panel.update_panel.assert_not_called()
-    assert panel._last_application_revision == 5
+    assert panel._application_render_ledger.last_rendered_revision == 5
 
 
 def test_visualization_ignores_progress_only_application_revision(qtbot) -> None:
@@ -617,7 +618,7 @@ def test_visualization_ignores_progress_only_application_revision(qtbot) -> None
     qtbot.wait(25)
 
     panel.update_panel.assert_not_called()
-    assert panel._last_application_revision == 5
+    assert panel._application_render_ledger.last_rendered_revision == 5
 
 
 def test_visualization_cleanup_cancels_queued_publication_refresh(qtbot) -> None:
@@ -628,12 +629,12 @@ def test_visualization_cleanup_cancels_queued_publication_refresh(qtbot) -> None
     port.publication = _publication(generation=5, revision=5)
 
     port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    assert panel._application_refresh_timer.isActive()
+    assert panel._application_render_ledger.timer.isActive()
     panel.cleanup()
     panel.cleanup()
     qtbot.wait(25)
 
-    assert not panel._application_refresh_timer.isActive()
+    assert not panel._application_render_ledger.timer.isActive()
     assert port.unsubscribe_calls == 1
     panel.update_panel.assert_not_called()
 
@@ -657,10 +658,12 @@ def test_visualization_render_exception_retries_internally_and_commits_on_succes
     panel.update_panel = render
 
     port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    qtbot.waitUntil(lambda: panel._last_application_revision == 5)
+    qtbot.waitUntil(
+        lambda: panel._application_render_ledger.last_rendered_revision == 5
+    )
 
     assert attempts[:2] == [5, 5]
-    assert panel._last_application_revision == 5
+    assert panel._application_render_ledger.last_rendered_revision == 5
     assert panel._application_render_ledger.pending_publication is None
     assert panel.last_application_query is not None
     assert (
@@ -691,17 +694,19 @@ def test_visualization_exhausted_revision_recovers_from_newer_publication(
     qtbot.wait(100)
 
     assert attempts == [5, 5, 5]
-    assert panel._last_application_revision == 4
+    assert panel._application_render_ledger.last_rendered_revision == 4
     pending = panel._application_render_ledger.pending_publication
     assert pending is not None
     assert pending.revision == 5
 
     port.publication = _publication(generation=6, revision=6)
     port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    qtbot.waitUntil(lambda: panel._last_application_revision == 6)
+    qtbot.waitUntil(
+        lambda: panel._application_render_ledger.last_rendered_revision == 6
+    )
 
     assert attempts[-1] == 6
-    assert panel._last_application_revision == 6
+    assert panel._application_render_ledger.last_rendered_revision == 6
     assert panel.last_application_query is not None
     assert (
         panel.last_application_query.diagnostics["visualization_publication_generation"]
@@ -723,7 +728,7 @@ def test_visualization_cleanup_cancels_scheduled_render_retry(qtbot) -> None:
     port.publication = _publication(generation=5, revision=5)
     port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
     qtbot.waitUntil(lambda: attempts == [5])
-    assert panel._application_refresh_timer.isActive()
+    assert panel._application_render_ledger.timer.isActive()
 
     panel.cleanup()
     qtbot.wait(100)

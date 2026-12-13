@@ -841,7 +841,7 @@ def test_saliency_worker_terminal_for_current_result_avoids_duplicate_render(
     ):
         panel._on_saliency_render_ready(worker, (active, publication, None))
 
-    assert panel._saliency_render_publication(active.request) is publication
+    assert panel._saliency_render_cache.get(active.request) is publication
     assert panel._saliency_render_result_seen is False
 
     panel._request_saliency_render(active)
@@ -865,7 +865,7 @@ def test_saliency_cache_miss_never_queries_backend_on_gui_thread(
     publish = panel._query_port.get_saliency_render
     publish.reset_mock()
 
-    publication = panel._saliency_render_publication(request)
+    publication = panel._saliency_render_cache.get(request)
 
     assert publication is None
     publish.assert_not_called()
