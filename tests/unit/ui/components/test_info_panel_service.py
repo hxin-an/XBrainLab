@@ -2,14 +2,13 @@ import ast
 import weakref
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 from PyQt6 import sip
-from PyQt6.QtCore import QObject
 
 from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.study import Study
+from XBrainLab.ui.components.info_panel import AggregateInfoPanel
 from XBrainLab.ui.components.info_panel_service import InfoPanelService
 
 
@@ -18,104 +17,64 @@ def service():
     return InfoPanelService()
 
 
-def test_service_initialization(service):
-    assert service._latest_publication is None
-    assert not hasattr(service, "dataset_bridge")
-    assert not hasattr(service, "preprocess_bridge")
-
-
-def test_register_and_notify_fail_closed_before_first_publication(service):
-    panel_mock = MagicMock()
-
-    service.register(panel_mock)
-    assert panel_mock in service._listeners
-    service.notify_all()
-
-    assert panel_mock.update_info.call_count == 2
-    panel_mock.update_info.assert_called_with(
-        loaded_data_list=[], preprocessed_data_list=[]
-    )
-
-
-def test_notify_all_replays_latest_publication_without_second_state_query():
-    study = Study()
-    application_service = ApplicationService(study)
-    publication = replace(
-        application_service.get_view_publication(),
-        data_summary_rows=({"filename": "publication.edf"},),
-    )
-    service = InfoPanelService()
-    panel = MagicMock()
-    service._listeners.add(panel)
-
+@pytest.mark.parametrize(
+    "empty,accepted",
+    [
+        ({"stale": True}, True),
+        ({"data_summary_rows": None}, True),
+        ({"data_summary_rows": ()}, True),
+        ({"data_summary_rows": ({"sampling_frequency": 10**500},)}, False),
+    ],
+)
+def test_publication_updates_all_panels_and_replays_only_the_summary(
+    service, qtbot, empty, accepted
+):
+    app = ApplicationService(Study())
     try:
-        assert service.render_publication(publication) is True
-        panel.update_info.reset_mock()
-
-        service.notify_all()
-
-        panel.update_info.assert_called_once_with(
-            loaded_data_list=[{"filename": "publication.edf"}],
-            preprocessed_data_list=[],
+        publication = replace(
+            app.get_view_publication(),
+            data_summary_rows=({"is_raw": True, "n_channels": 22},),
         )
     finally:
-        application_service.close()
+        app.close()
+
+    def register():
+        panel = AggregateInfoPanel()
+        qtbot.addWidget(panel)
+        service.register(panel)
+        return panel
+
+    early = register()
+    assert not early.has_data
+    assert service.render_publication(publication)
+    late = register()
+    for panel in (early, late):
+        assert panel.has_data
+        assert panel.table.item(panel.row_map["Channels"], 1).text() == "22"
+    assert service.render_publication(replace(publication, **empty)) is accepted
+    panels = early, late, register()
+    for panel in panels:
+        assert not panel.has_data
+        assert panel.table.item(panel.row_map["EEG files"], 1).text() == "-"
+    assert service.render_publication(publication)
+    assert all(panel.has_data for panel in panels)
 
 
-def test_missing_publication_rows_fail_closed_without_second_state_query():
-    study = Study()
-    application_service = ApplicationService(study)
-    publication = replace(
-        application_service.get_view_publication(),
-        data_summary_rows=None,
-    )
-    service = InfoPanelService()
-    panel = MagicMock()
-    service._listeners.add(panel)
-
+def test_deleted_panel_does_not_prevent_another_from_rendering(service, qtbot):
+    removed = AggregateInfoPanel()
+    live = AggregateInfoPanel()
+    qtbot.addWidget(live)
+    service.register(removed)
+    service.register(live)
+    sip.delete(removed)
+    app = ApplicationService(Study())
     try:
-        assert service.render_publication(publication) is True
-
-        panel.update_info.assert_called_once_with(
-            loaded_data_list=[],
-            preprocessed_data_list=[],
+        assert service.render_publication(
+            replace(app.get_view_publication(), data_summary_rows=({"is_raw": True},))
         )
+        assert live.has_data and removed not in service._listeners
     finally:
-        application_service.close()
-
-
-def test_absent_publication_fails_closed_without_state_query(qtbot):
-    from XBrainLab.ui.components.info_panel import AggregateInfoPanel
-
-    service = InfoPanelService()
-    panel = AggregateInfoPanel()
-    qtbot.addWidget(panel)
-
-    service.register(panel)
-    service.notify_all()
-
-    assert not panel.has_data
-    assert panel.table.item(panel.row_map["EEG files"], 1).text() == "-"
-
-
-def test_deleted_qobject_runtime_error_is_terminal_cleanup():
-    class DeletedAggregatePanel(QObject):
-        def update_info(self, **_kwargs) -> None:
-            self.objectName()
-
-    study = Study()
-    application_service = ApplicationService(study)
-    service = InfoPanelService()
-    publication = application_service.get_view_publication()
-    panel = DeletedAggregatePanel()
-    service._listeners.add(panel)
-    sip.delete(panel)
-
-    try:
-        assert sip.isdeleted(panel) is True
-        assert service.render_publication(publication) is True
-    finally:
-        application_service.close()
+        app.close()
 
 
 def test_product_info_publication_has_one_owner_and_no_state_query_fallback():
@@ -140,7 +99,7 @@ def test_product_info_publication_has_one_owner_and_no_state_query_fallback():
         for tree in (main_tree, info_tree)
         for node in ast.walk(tree)
         if isinstance(node, ast.ClassDef)
-        and {"register", "notify_all", "render_publication"}.issubset(
+        and {"register", "render_publication"}.issubset(
             {child.name for child in node.body if isinstance(child, ast.FunctionDef)}
         )
     ]
@@ -188,7 +147,7 @@ def test_weak_ref_cleanup(service):
     """Test that service doesn't hold strong refs to panels."""
 
     class MockPanel:
-        def update_info(self, **kwargs):
+        def render_summary(self, values):
             pass
 
     panel = MockPanel()

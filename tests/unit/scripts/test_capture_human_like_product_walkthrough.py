@@ -142,6 +142,7 @@ from XBrainLab.ui.chat.presentation import (
 )
 from XBrainLab.ui.components.agent_manager import AgentManager
 from XBrainLab.ui.components.info_panel import AggregateInfoPanel
+from XBrainLab.ui.components.info_panel_service import summary_values
 from XBrainLab.ui.panels.evaluation.panel import EvaluationPanel
 
 
@@ -551,7 +552,7 @@ def test_aggregate_info_readability_gate_rejects_collapsed_key_column(qtbot) -> 
         "highpass": 0.5,
         "lowpass": 40.0,
     }
-    info_panel.update_info(preprocessed_data_list=[data])
+    info_panel.render_summary(summary_values([data]))
     evaluation_panel.resize(260, 380)
     evaluation_panel.show()
     qtbot.wait(0)

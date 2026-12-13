@@ -1639,7 +1639,7 @@ def test_close_waits_when_assistant_thread_ownership_is_not_released(main_window
     assert "Assistant is still stopping" in main_window.statusBar().currentMessage()
 
 
-def test_main_window_delegates_info_refresh_to_coordinator(mock_study, qtbot):
+def test_main_window_replays_latest_info_to_new_panels(mock_study, qtbot):
     """Product MainWindow should not double-subscribe aggregate info refresh."""
     from XBrainLab.ui.components.info_panel import AggregateInfoPanel
 
@@ -1659,10 +1659,8 @@ def test_main_window_delegates_info_refresh_to_coordinator(mock_study, qtbot):
         assert item is not None
         return item.text()
 
-    panel.update_info(loaded_data_list=[], preprocessed_data_list=[])
-    assert summary_value("Channels") != "22"
-    window.update_info_panel()
-
+    assert summary_value("Channels") == "22"
+    panel = AggregateInfoPanel(window)
     assert summary_value("EEG files") == "1"
     assert summary_value("Channels") == "22"
     mock_study.get_controller.assert_not_called()

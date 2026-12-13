@@ -307,7 +307,7 @@ class TestPreprocessSidebar:
 
     def test_open_epoching_without_command_service_fails_closed(self, sidebar):
         window = sidebar.panel.main_window
-        window.update_info_panel = MagicMock()
+        window.info_service = SimpleNamespace(render_publication=MagicMock())
         window.agent_manager = SimpleNamespace(refresh_backend_status=MagicMock())
         with (
             patch.object(preprocess, "EpochingDialog") as dialog,
@@ -321,7 +321,7 @@ class TestPreprocessSidebar:
         dialog.assert_not_called()
         warning.assert_called_once()
         assert warning.call_args.args[1] == "Create EEG Epochs Blocked"
-        window.update_info_panel.assert_not_called()
+        window.info_service.render_publication.assert_not_called()
         window.agent_manager.refresh_backend_status.assert_not_called()
 
     def test_preprocess_busy_surface_keeps_visible_cancel_enabled(self, sidebar):

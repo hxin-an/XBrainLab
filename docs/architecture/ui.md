@@ -90,8 +90,9 @@ main-nav 與 visible `RightPanel` 像素 guard 保護這個可見 regression。
 Training product progress 由 transient port、五個 product panels 的 state subscription 直接接 application publication
 port。Async command 的 `on_result` callback 只能處理 result message、
 status 或錯誤顯示；不可在 callback 裡呼叫 `update_panel()`、`update_info()`、
-`mark_refresh_dirty()` 等本地 state render refresh。`MainWindow.update_info_panel()` 現在委派到 `InfoPanelService.notify_all()`，
-它重播已發布 rows 給已註冊 sidebar aggregate panels，不另設 direct widget refresh fallback。
+`mark_refresh_dirty()` 等本地 state render refresh。每次收到已提交的 publication，`InfoPanelService` 從
+`data_summary_rows` 計算一次摘要。所有側欄與稍後註冊的面板共用相同的唯讀顯示值。
+無可靠資料時清空舊值，仍存活的面板繪製失敗時不確認這次更新。
 
 ## Controller 與 application context
 

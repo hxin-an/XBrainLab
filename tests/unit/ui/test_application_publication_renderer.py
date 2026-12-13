@@ -179,7 +179,7 @@ def test_aggregate_render_runtime_error_does_not_acknowledge_revision(
     qtbot, service, desktop
 ) -> None:
     class BrokenAggregatePanel(QObject):
-        def update_info(self, **_kwargs) -> None:
+        def render_summary(self, _summary) -> None:
             raise RuntimeError("aggregate renderer failed")
 
     info_service = InfoPanelService()

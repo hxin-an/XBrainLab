@@ -1691,8 +1691,9 @@ def _capture_main_window_dock_walkthrough(
         panel,
         MainWindow.ASSISTANT_DOCK_STANDARD_WIDTH,
     )
-    window._ensure_panel_loaded(1)
-    window._activate_page(1)
+    window._materialize_panel(1)
+    if not window.switch_page(1):
+        raise RuntimeError("Could not activate the prepared preprocessing panel.")
     _settle_layout(app, window)
 
     source_history = ChatController()
@@ -2230,6 +2231,28 @@ def _source_failures(
     return failures
 
 
+def _settings_failures(settings: object, artifact_directory: Path) -> list[str]:
+    if not isinstance(settings, dict):
+        return ["Assistant Settings presentation evidence is missing"]
+    preferences = _screens(settings)
+    if (
+        not preferences
+        or tuple(item.get("file") for item in preferences)
+        != ASSISTANT_SETTINGS_SCREEN_FILES
+    ):
+        return ["Assistant Settings screenshot set is incomplete or out of order"]
+    failures = []
+    for item in preferences:
+        label = f"Assistant Settings {item.get('state') or item['file']}"
+        failures.extend(screen_observation_failures(item, label, settings=True))
+        failures.extend(
+            _screenshot_failures(artifact_directory, item, label, settings=True)
+        )
+    if settings.get("passed") is not True:
+        failures.append("Assistant Settings presentation contract failed")
+    return failures
+
+
 def _validate_observations(
     payload: dict[str, Any], *, current_source_identity: Mapping[str, Any] | None
 ) -> list[str]:
@@ -2254,27 +2277,9 @@ def _validate_observations(
     ):
         failures.append("MetricTab empty-state to first-data contract failed")
     artifact_directory = Path(str(payload.get("artifact_directory") or ""))
-    settings = payload.get("assistant_settings")
-    preferences = _screens(settings)
-    if not isinstance(settings, dict):
-        failures.append("Assistant Settings presentation evidence is missing")
-    elif (
-        not preferences
-        or tuple(item.get("file") for item in preferences)
-        != ASSISTANT_SETTINGS_SCREEN_FILES
-    ):
-        failures.append(
-            "Assistant Settings screenshot set is incomplete or out of order"
-        )
-    else:
-        for item in preferences:
-            label = f"Assistant Settings {item.get('state') or item['file']}"
-            failures.extend(screen_observation_failures(item, label, settings=True))
-            failures.extend(
-                _screenshot_failures(artifact_directory, item, label, settings=True)
-            )
-        if settings.get("passed") is not True:
-            failures.append("Assistant Settings presentation contract failed")
+    failures.extend(
+        _settings_failures(payload.get("assistant_settings"), artifact_directory)
+    )
     screens = _screens(payload)
     if screens is None:
         return [*failures, "screens payload is missing"]

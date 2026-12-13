@@ -21,7 +21,7 @@ from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.application_capabilities import application_ui_runtime
 from XBrainLab.ui.chat.panel import ChatPanel
-from XBrainLab.ui.components.info_panel_service import InfoPanelService
+from XBrainLab.ui.components.info_panel_service import InfoPanelService, summary_values
 from XBrainLab.ui.panels.dataset.actions import (
     DatasetActionHandler,
 )
@@ -706,15 +706,17 @@ def test_dataset_panel_keeps_data_summary_at_sidebar_top_across_widths(
     mock_main_window.show()
     qtbot.wait(10)
 
-    panel.sidebar.info_panel.update_info(
-        loaded_data_list=[
-            detached_summary_row(
-                epochs_length=0,
-                is_raw=True,
-                epoch_duration_samples=None,
-                tmin=None,
-            )
-        ]
+    panel.sidebar.info_panel.render_summary(
+        summary_values(
+            [
+                detached_summary_row(
+                    epochs_length=0,
+                    is_raw=True,
+                    epoch_duration_samples=None,
+                    tmin=None,
+                )
+            ]
+        )
     )
     qtbot.wait(10)
 
@@ -750,8 +752,8 @@ def test_dataset_summary_uses_one_vertical_scroll_owner_at_short_high_dpi_shell(
             shell_width=NARROW_FIXED_SIDEBAR_SHELL_WIDTH,
             shell_height=520,
         )
-        panel.sidebar.info_panel.update_info(
-            preprocessed_data_list=[detached_summary_row()]
+        panel.sidebar.info_panel.render_summary(
+            summary_values([detached_summary_row()])
         )
         qtbot.wait(10)
 

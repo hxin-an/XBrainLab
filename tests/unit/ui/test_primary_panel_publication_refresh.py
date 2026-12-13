@@ -375,7 +375,9 @@ def test_sync_product_command_result_does_not_refresh_workflow_panels(qtbot) -> 
         training_panel=_Panel("training"),
         evaluation_panel=None,
         visualization_panel=None,
-        update_info_panel=lambda: setattr(updates, "info", updates.info + 1),
+        info_service=SimpleNamespace(
+            render_publication=lambda _: setattr(updates, "info", updates.info + 1)
+        ),
     )
     cast(Any, context).main_window = main_window
     result = CommandResult.success_result(

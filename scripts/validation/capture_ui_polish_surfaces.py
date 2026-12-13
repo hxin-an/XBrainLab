@@ -110,6 +110,7 @@ from XBrainLab.ui.application_capabilities import (
 from XBrainLab.ui.chat.message_bubble import MessageBubble
 from XBrainLab.ui.chat.panel import ChatPanel
 from XBrainLab.ui.chat.presentation import present_assistant_activity
+from XBrainLab.ui.components.info_panel_service import summary_values
 from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import DataSplittingDialog
 from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
     DataSplittingPreviewDialog,
@@ -603,10 +604,7 @@ def _training_history_panel(count: int, *, running: bool) -> TrainingPanel:
             "labels": ["left", "right", "feet", "tongue"],
         },
     }
-    panel.sidebar.info_panel.update_info(
-        loaded_data_list=[dataset_row],
-        preprocessed_data_list=[dataset_row],
-    )
+    panel.sidebar.info_panel.render_summary(summary_values([dataset_row]))
     panel.resize(QSize(1280, 760))
     panel.history_table.update_history(_training_history_rows(count, running=running))
     panel.sidebar.btn_start.setEnabled(not running)

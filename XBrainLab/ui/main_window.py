@@ -64,6 +64,7 @@ from XBrainLab.ui.application_publication_renderer import (
     DesktopApplicationPublicationRenderer,
 )
 from XBrainLab.ui.async_command_runner import application_command_registry
+from XBrainLab.ui.components.info_panel_service import InfoPanelService
 from XBrainLab.ui.components.modal_presentation import AlertSeverity, ask_confirmation
 from XBrainLab.ui.components.user_error_presentation import (
     UnexpectedErrorContext,
@@ -175,12 +176,6 @@ def _load_agent_manager_class():
     """Load the AI assistant stack only when the user opens it."""
     module = import_module("XBrainLab.ui.components.agent_manager")
     return module.AgentManager
-
-
-def _load_info_panel_service_class() -> Callable[..., Any]:
-    """Load the aggregate publication service during desktop composition."""
-    module = import_module("XBrainLab.ui.components.info_panel_service")
-    return module.InfoPanelService
 
 
 def _prewarm_startup_modules(
@@ -484,8 +479,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self._update_navigation_layout)
 
         # 2. Services (Must be before panels to allow registration)
-        info_service_class = _load_info_panel_service_class()
-        self.info_service = info_service_class()
+        self.info_service = InfoPanelService()
 
         # 3. Stacked Widget (Content Area)
         self.stack = QStackedWidget()
@@ -697,11 +691,6 @@ class MainWindow(QMainWindow):
         )
         if self.ai_btn.minimumWidth() != required_width:
             self.ai_btn.setMinimumWidth(required_width)
-
-    def _activate_page(self, index: int) -> None:
-        """Activate an already materialized page through the synchronous API."""
-        self._show_page(index)
-        self._finish_page_activation(index)
 
     def _finish_page_activation(self, index: int) -> None:
         """Refresh and repaint one materialized page after navigation."""
@@ -1014,12 +1003,8 @@ class MainWindow(QMainWindow):
         if sip.isdeleted(self):
             return
         if self.stack.currentIndex() == 0 and 0 not in self._loaded_panel_indices:
-            self._ensure_panel_loaded(0)
+            self._materialize_panel(0)
             refresh_after_navigation(self, 0)
-
-    def _ensure_panel_loaded(self, index: int) -> QWidget | None:
-        """Instantiate a workflow panel on first navigation to that panel."""
-        return self._materialize_panel(index)
 
     def _create_panel_widget(
         self, spec: _PanelSpec, panel_class: Any | None
@@ -1517,10 +1502,6 @@ class MainWindow(QMainWindow):
         """Release the worker reference after the background task completes."""
         self._startup_prewarm_worker = None
         QTimer.singleShot(0, self._start_next_panel_prepare)
-
-    def update_info_panel(self):
-        """Refresh registered aggregate info panels."""
-        self.info_service.notify_all()
 
     def showEvent(self, event):  # noqa: N802
         """Clamp restored geometry once the window has a native frame."""

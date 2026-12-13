@@ -277,16 +277,6 @@ def screenshot_manifest(
     }
 
 
-def collect_screenshot_artifacts(
-    screenshots: Mapping[str, object],
-) -> dict[str, dict[str, Any]]:
-    """Record path, content hash, and decoded dimensions for every screenshot."""
-    return {
-        str(name): inspect_screenshot_artifact(value)
-        for name, value in screenshots.items()
-    }
-
-
 def is_nearly_black(path: Path) -> bool:
     """Check for visible RGB channel values in captured screenshots."""
     with Image.open(path) as image:
