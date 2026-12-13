@@ -13,7 +13,6 @@ from scripts.validation.active_checkout import assert_active_checkout_import
 REQUIRED_CHECKOUT_GUARDED_SCRIPTS = (
     "capture_chatpanel_ui_ux_walkthrough.py",
     "capture_human_like_product_walkthrough.py",
-    "export_assistant_prompt.py",
     "inspect_local_assistant_runtime.py",
     "report_data_interpretation_format_matrix.py",
     "run_public_cross_source_training_smoke.py",

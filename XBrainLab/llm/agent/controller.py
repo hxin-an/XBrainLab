@@ -397,14 +397,15 @@ class LLMController(QObject):
         decision_owner: AssistantDecisionOwner | None = None,
     ) -> None:
         """Publish transient assistant activity without duplicating workflow truth."""
+        correlation = self._turn_orchestrator.correlation
         self.activity_changed.emit(
             AssistantTurnActivity(
                 phase=phase,
                 command_name=command_name,
                 request_id=request_id,
                 message=message,
-                turn_id=self._turn_orchestrator.host_turn_id,
-                generation=self._turn_orchestrator.host_turn_generation,
+                turn_id=correlation.turn_id if correlation else None,
+                generation=correlation.generation if correlation else None,
                 attention_kind=attention_kind,
                 decision_owner=decision_owner,
             )
@@ -430,7 +431,7 @@ class LLMController(QObject):
         )
         self.response_presentation_ready.emit(presentation)
         if marks_current_turn:
-            self._tool_attempt_session.mark_response_visible()
+            self._tool_attempt_session.visible_response_sent = True
 
     @staticmethod
     def _workflow_handoff_decision_owner(
@@ -533,7 +534,7 @@ class LLMController(QObject):
         if not self.accepts_commands:
             reason = "closing"
         elif (
-            self._turn_orchestrator.has_active_host_turn
+            self._turn_orchestrator.correlation is not None
             or self.is_processing
             or self.pending_interactions.has_pending
         ):
@@ -1288,16 +1289,16 @@ class LLMController(QObject):
             logger.error("Refused to finalize while a workflow UI handoff is pending")
             self.status_update.emit("Waiting for XBrainLab settings to finish.")
             return
-        terminal = self._tool_attempt_session.arbitrate_terminal_response(
-            "Tool execution finished, but no assistant message was produced."
-        )
-        if terminal.text is not None:
+        session = self._tool_attempt_session
+        if not session.visible_response_sent:
             self._publish_response(
-                terminal.text,
-                kind=terminal.kind,
-                marks_current_turn=False,
+                session.last_tool_summary
+                or "Tool execution finished, but no assistant message was produced.",
+                kind=session.last_tool_summary_kind,
             )
-        self._tool_attempt_session.commit_terminal_response(terminal)
+        self._finish_ready_turn(outcome)
+
+    def _finish_ready_turn(self, outcome: str = "completed") -> None:
         self.metrics.finish_turn()
         self.status_update.emit("Ready")
         self._publish_activity(AssistantTurnActivityPhase.IDLE)
@@ -1322,16 +1323,13 @@ class LLMController(QObject):
         if resolution.decision is PendingConfirmationDecision.NO_PENDING:
             logger.warning("Ignored confirmation resolution with no pending action")
             return
-        if resolution.decision is PendingConfirmationDecision.DUPLICATE:
+        if resolution.decision in {
+            PendingConfirmationDecision.DUPLICATE,
+            PendingConfirmationDecision.STALE,
+        }:
             logger.warning(
-                "Ignored duplicate assistant confirmation for %s (%s)",
-                typed_payload.command_name,
-                typed_payload.request_id,
-            )
-            return
-        if resolution.decision is PendingConfirmationDecision.STALE:
-            logger.warning(
-                "Ignored stale assistant confirmation for %s (%s)",
+                "Ignored %s assistant confirmation for %s (%s)",
+                resolution.decision.value,
                 typed_payload.command_name,
                 typed_payload.request_id,
             )
@@ -1439,16 +1437,13 @@ class LLMController(QObject):
         if typed_payload is None:
             logger.error("Workflow handoff coordinator returned no typed resolution")
             return
-        if resolution.decision is PendingWorkflowHandoffDecision.DUPLICATE:
+        if resolution.decision in {
+            PendingWorkflowHandoffDecision.DUPLICATE,
+            PendingWorkflowHandoffDecision.STALE,
+        }:
             logger.warning(
-                "Ignored duplicate workflow UI resolution for %s (%s)",
-                typed_payload.command_name,
-                typed_payload.request_id,
-            )
-            return
-        if resolution.decision is PendingWorkflowHandoffDecision.STALE:
-            logger.warning(
-                "Ignored stale workflow UI resolution for %s (%s)",
+                "Ignored %s workflow UI resolution for %s (%s)",
+                resolution.decision.value,
                 typed_payload.command_name,
                 typed_payload.request_id,
             )
@@ -1458,9 +1453,10 @@ class LLMController(QObject):
         if request is None or outcome is None:
             logger.error("Workflow handoff resolution retained no interaction value")
             return
-        if resolution.decision is PendingWorkflowHandoffDecision.PROGRESS:
-            self._record_ui_handoff_outcome(outcome, progress=True)
-            self.interaction_resolved.emit(outcome)
+        progress = resolution.decision is PendingWorkflowHandoffDecision.PROGRESS
+        self._record_ui_handoff_outcome(outcome, progress=progress)
+        self.interaction_resolved.emit(outcome)
+        if progress:
             self._publish_activity(
                 AssistantTurnActivityPhase.RUNNING_COMMAND,
                 command_name=request.tool_name,
@@ -1468,8 +1464,6 @@ class LLMController(QObject):
                 message=typed_payload.message,
             )
             return
-        self._record_ui_handoff_outcome(outcome, progress=False)
-        self.interaction_resolved.emit(outcome)
         self._publish_response(
             interaction_outcome_message(outcome),
             kind=interaction_outcome_kind(outcome),
@@ -1548,22 +1542,9 @@ class LLMController(QObject):
         )
 
     def _finalize_turn(self, response_text: str):
-        """Finalizes the turn when no tool commands are present.
-
-        Appends the assistant response to history and emits the
-        ``processing_finished`` signal.
-
-        Args:
-            response_text: The assistant's final response text.
-
-        """
         self._append_history("assistant", response_text)
         self._publish_response(response_text)
-        self.metrics.finish_turn()
-        self.status_update.emit("Ready")
-        self._publish_activity(AssistantTurnActivityPhase.IDLE)
-        self.is_processing = False
-        self._emit_processing_finished()
+        self._finish_ready_turn()
 
     def _handle_tool_result_logic(
         self,
@@ -2063,7 +2044,7 @@ class LLMController(QObject):
         if self._reject_command_while_closing("reset conversation"):
             return
         if (
-            self._turn_orchestrator.has_active_host_turn
+            self._turn_orchestrator.correlation is not None
             or self.is_processing
             or self.pending_interactions.workflow_handoff is not None
         ):

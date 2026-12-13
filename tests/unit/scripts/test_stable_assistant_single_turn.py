@@ -1,7 +1,6 @@
 """The approved fixed 20 remain single-turn model evidence, not Host rescue."""
 
 import json
-from dataclasses import asdict
 
 import pytest
 
@@ -118,131 +117,134 @@ def test_run_report_does_not_promote_any_reply_to_semantic_pass(monkeypatch):
     json.dumps(report)
 
 
+@pytest.fixture(scope="module")
+def scored_report(tmp_path_factory):
+    """Run the actual scorer and capture writer with only local inference replaced."""
+    from XBrainLab.llm.core.backends.local import LocalBackend
+
+    cases = runner.load_single_turn_cases()
+
+    def responses():
+        for case in cases:
+            if case is cases[-1]:
+                yield "not json"
+            if isinstance(case, runner.TargetEvalCase):
+                tool, params = case.expected_tool, case.expected_parameters
+            else:
+                tool = "respond_to_user"
+                params = {
+                    "message": "Please specify the bandpass low and high, notch frequency Hz, "
+                    "resample rate, reference method, or normalize method z-score."
+                }
+            yield json.dumps({"tool_name": tool, "parameters": params})
+
+    replies = responses()
+
+    def generate(self, messages, *, options):
+        raw = next(replies)
+        artifact = self._start_prompt_capture(
+            json.dumps(messages),
+            options,
+            runner.BOUNDED_BASELINE_MODEL_ID,
+            runner.BOUNDED_BASELINE_MODEL_REVISION,
+        )
+        assert artifact is not None
+        self._finish_prompt_capture(artifact, raw, "completed")
+        yield raw
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(
+            "XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR",
+            str(tmp_path_factory.mktemp("trace")),
+        )
+        patch.setattr(LocalBackend, "load", lambda self: None)
+        patch.setattr(LocalBackend, "generate_stream", generate)
+        report = runner.run_eval(LLMConfig(device="cpu"), cases, rag_mode="off")
+    assert report["automated_model_checks_passed"]
+    assert report["generation_trace"][-1]["turn_purpose"] == "format_retry"
+    return json.dumps(report)
+
+
 @pytest.mark.parametrize(
-    "defect",
+    ("path", "bad_value"),
     [
-        None,
-        "missing_case",
-        "wrong_model_choice",
-        "capture",
-        "cleanup",
-        "rag_degraded",
-        "excess_retry",
-        "model",
-        "capture_integrity",
-        "generation_policy",
-        "rag_protocol",
-        "candidate_gate",
-        "bad_retry",
-        "null_attempts",
-        "null_score",
-        "null_trajectory",
-        "format_retry",
-        "multiple_object_retry",
-        "valid_retry",
-        "reply_retry",
-        "unknown_retry",
-        "missing_retry_status",
+        ("generation_trace.0.global_call_index", True),
+        ("generation_trace.0.turn_purpose", "format_retry"),
+        ("generation_trace.0.raw_output_bytes", -1),
+        ("generation_trace.0.raw_output_sha256", "bad"),
+        ("capture_integrity.artifact_count", 21.0),
+        ("capture_integrity.status", "not_requested"),
+        ("capture_integrity.checks.trace_raw_identity", False),
+        ("capture_integrity.failure_codes", ["capture_trace_raw_mismatch"]),
+        ("generation_policy.max_format_recovery_attempts", True),
+        ("results.0.first_generation_score.passed", False),
+        ("results.0.post_recovery_score.passed", False),
+        ("results.0.post_recovery_score", None),
+        ("results.0.trajectory", None),
+        ("results.0.trajectory.format_recovery_attempts", 2),
+        ("results.0.trajectory.format_recovery_attempts", "bad"),
+        ("results.0.trajectory.policy_attempts", None),
+        ("results.0.trajectory.policy_attempts.0.recovery_action", "retry_format"),
+        ("results.-1.trajectory.policy_attempts.0.recovery_action", "choose_one"),
+        ("results.-1.trajectory.policy_attempts.1.envelope_status", "format_error"),
+        ("engine_closed", False),
+        *(
+            (field, None)
+            for field in (
+                "model",
+                "capture_integrity",
+                "generation_policy",
+                "rag_protocol",
+            )
+        ),
+        *(
+            ("results.-1.trajectory.policy_attempts.0.envelope_status", status)
+            for status in ("multiple_objects", "valid", "no_tool", "unknown", None)
+        ),
     ],
 )
-def test_automatic_gate_is_independent_of_semantic_review_and_fails_closed(defect):
-    cases = runner.load_single_turn_cases()
-    rows = [
-        {
-            "case": asdict(case),
-            "first_generation_score": {"passed": True},
-            "post_recovery_score": {"passed": True},
-            "trajectory": {
-                "format_recovery_attempts": 0,
-                "actual_generation_call_indices": [index],
-                "policy_attempts": [{"envelope_status": "valid"}],
-            },
-            "rag_context": {"status": "retrieved"},
-        }
-        for index, case in enumerate(cases, 1)
-    ]
-    report = {
-        "schema_version": runner.REPORT_SCHEMA,
-        "manifest_sha256": runner.SINGLE_TURN_CASES_SHA256,
-        "model": {
-            "id": runner.BOUNDED_BASELINE_MODEL_ID,
-            "revision": runner.BOUNDED_BASELINE_MODEL_REVISION,
-        },
-        "results": rows,
-        "engine_closed": True,
-        "generation_trace": [
-            {"global_call_index": index, "case_id": case.case_id}
-            for index, case in enumerate(cases, 1)
-        ],
-        "capture_integrity": {
-            "requested": True,
-            "status": "verified",
-            "artifact_count": 20,
-        },
-        "generation_policy": {"max_format_recovery_attempts": 1},
-        "rag_protocol": {"name": "product_process_rag.v1"},
-        "candidate_gate": {"passed": False, "semantic_review": {"status": "required"}},
-    }
-    if defect == "missing_case":
-        rows.pop()
-    elif defect == "wrong_model_choice":
-        rows[0]["post_recovery_score"]["passed"] = False
-    elif defect == "capture":
-        report["capture_integrity"]["status"] = "not_requested"
-    elif defect == "cleanup":
-        report["engine_closed"] = False
-    elif defect == "rag_degraded":
-        rows[0]["rag_context"]["status"] = "error"
-    elif defect == "excess_retry":
-        rows[0]["trajectory"]["format_recovery_attempts"] = 2
-    elif defect in {
-        "model",
-        "capture_integrity",
-        "generation_policy",
-        "rag_protocol",
-        "candidate_gate",
-    }:
-        report[defect] = None
-    elif defect == "bad_retry":
-        rows[0]["trajectory"]["format_recovery_attempts"] = "bad"
-    elif defect == "null_attempts":
-        rows[0]["trajectory"]["policy_attempts"] = None
-    elif defect == "null_score":
-        rows[0]["post_recovery_score"] = None
-    elif defect == "null_trajectory":
-        rows[0]["trajectory"] = None
-    elif defect in {
-        "format_retry",
-        "multiple_object_retry",
-        "valid_retry",
-        "reply_retry",
-        "unknown_retry",
-        "missing_retry_status",
-    }:
-        first_status = {
-            "format_retry": "format_error",
-            "multiple_object_retry": "multiple_objects",
-            "valid_retry": "valid",
-            "reply_retry": "no_tool",
-            "unknown_retry": "unknown",
-            "missing_retry_status": None,
-        }[defect]
-        rows[-1]["first_generation_score"]["passed"] = False
-        rows[-1]["trajectory"] = {
-            "format_recovery_attempts": 1,
-            "actual_generation_call_indices": [20, 21],
-            "policy_attempts": [
-                {"envelope_status": first_status},
-                {"envelope_status": "valid"},
-            ],
-        }
-        report["generation_trace"].append(
-            {"global_call_index": 21, "case_id": cases[-1].case_id}
-        )
-        report["capture_integrity"]["artifact_count"] = 21
-    assert runner.report_automated_model_checks_passed(report) is (
-        defect in {None, "candidate_gate", "format_retry"}
-    )
+def test_rejects_contradictory_evidence(scored_report, path, bad_value):
+    report = json.loads(scored_report)
+    target = report
+    *parts, field = path.split(".")
+    for part in parts:
+        target = target[int(part)] if isinstance(target, list) else target[part]
+    assert field in target
+    target[field] = bad_value
+    assert not runner.report_automated_model_checks_passed(report)
+
+
+def test_scoring_requires_all_calls_in_order_but_no_manual_verdict(scored_report):
+    report = json.loads(scored_report)
+    report["candidate_gate"] = None
+    assert runner.report_automated_model_checks_passed(report)
+    rows = report["results"]
+    last = rows.pop()
+    assert not runner.report_automated_model_checks_passed(report)
+    rows.append(last)
+    trace = report["generation_trace"]
+    trace.append(dict(trace[-1], case_id="unassigned", global_call_index=22))
+    report["capture_integrity"]["artifact_count"] = 22
+    assert not runner.report_automated_model_checks_passed(report)
+    report = json.loads(scored_report)
+    for index in (0, 1):
+        report["generation_trace"][index]["case_id"] = rows[1 - index]["case"][
+            "case_id"
+        ]
+        report["results"][index]["trajectory"]["actual_generation_call_indices"] = [
+            2 - index
+        ]
+    assert not runner.report_automated_model_checks_passed(report)
+
+
+def test_retrieval_error_rejects_verified_capture(scored_report):
+    report = json.loads(scored_report)
+    report["rag_protocol"]["name"] = "product_process_rag.v1"
+    for row in report["results"]:
+        row["rag_context"]["status"] = "retrieved"
+    assert runner.report_automated_model_checks_passed(report)
+    report["results"][0]["rag_context"]["status"] = "error"
+    assert not runner.report_automated_model_checks_passed(report)
 
 
 def test_candidate_reader_rejects_true_flags_with_no_evidence_and_failed_cleanup():

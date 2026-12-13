@@ -630,8 +630,7 @@ def _install_host_turn_lease(harness: _RuntimeHarness) -> AssistantTurnCorrelati
         is True
     )
     harness.runtime._active_turn = correlation
-    harness.controller._turn_orchestrator.host_turn_generation = correlation.generation
-    harness.controller._turn_orchestrator.host_turn_id = correlation.turn_id
+    harness.controller._turn_orchestrator.correlation = correlation
     return correlation
 
 

@@ -1337,17 +1337,22 @@ class TestHandleToolResultLogic:
     def test_finalize_after_tool_retries_when_terminal_publication_fails(self, ctrl):
         ctrl._tool_attempt_session.visible_response_sent = False
         ctrl._tool_attempt_session.last_tool_summary = "Dataset summary is ready."
-        ctrl._publish_response = MagicMock(side_effect=RuntimeError("emit failed"))
+        publish = ctrl.response_presentation_ready.emit
+        publish.side_effect = [RuntimeError("emit failed"), None]
 
         with pytest.raises(RuntimeError, match="emit failed"):
             ctrl._finalize_turn_after_tool()
 
         assert ctrl._tool_attempt_session.visible_response_sent is False
-        ctrl._publish_response = MagicMock()
+        ctrl.processing_finished.emit.assert_not_called()
         ctrl._finalize_turn_after_tool()
 
-        ctrl._publish_response.assert_called_once()
+        assert publish.call_count == 2
+        first, retry = publish.call_args_list
+        assert first == retry
+        assert retry.args[0].text == "Dataset summary is ready."
         assert ctrl._tool_attempt_session.visible_response_sent is True
+        ctrl.processing_finished.emit.assert_called_once()
 
 
 # --- _process_tool_call ---
@@ -1635,8 +1640,7 @@ class TestResetConversation:
     def test_clears_state(self, ctrl):
         ctrl.history = [{"role": "user", "content": "hi"}]
         ctrl._tool_attempt_session.retry_count = 5
-        ctrl._turn_orchestrator.host_turn_generation = None
-        ctrl._turn_orchestrator.host_turn_id = None
+        ctrl._turn_orchestrator.correlation = None
         ctrl._turn_orchestrator.set_active_publication(
             PromptToolPublication(
                 tool_names=frozenset({"import_eeg_data"}), backend_generation=7
@@ -1965,8 +1969,7 @@ class TestExecuteDebugTool:
         )
 
         for index, (tool_name, params) in enumerate(calls, start=1):
-            ctrl._turn_orchestrator.host_turn_generation = None
-            ctrl._turn_orchestrator.host_turn_id = None
+            ctrl._turn_orchestrator.correlation = None
             acknowledgement = ctrl.execute_debug_tool(
                 AssistantDebugToolRequest.from_params(
                     correlation=AssistantTurnCorrelation(
@@ -2026,8 +2029,7 @@ class TestExecuteDebugTool:
         )
 
     def test_rejects_stale_debug_request_without_executing_it(self, ctrl):
-        ctrl._turn_orchestrator.host_turn_generation = 11
-        ctrl._turn_orchestrator.host_turn_id = 12
+        ctrl._turn_orchestrator.correlation = AssistantTurnCorrelation(11, 12)
         request = AssistantDebugToolRequest.from_params(
             correlation=AssistantTurnCorrelation(generation=13, turn_id=14),
             tool_name="test",
@@ -2972,8 +2974,7 @@ class TestOnUserConfirmed:
         pending = _pending_decision("reset_preprocess", {})
         request = _reset_request(1)
         _begin_confirmation(ctrl, pending, request)
-        ctrl._turn_orchestrator.host_turn_generation = None
-        ctrl._turn_orchestrator.host_turn_id = None
+        ctrl._turn_orchestrator.correlation = None
         ctrl.reset_conversation()
         assert ctrl.pending_interactions.confirmation is None
 

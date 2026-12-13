@@ -87,6 +87,62 @@ def test_recovery_cases_publish_expected_action_without_oracle_in_request():
         assert runner.score_model_response(case, response, registry).passed
 
 
+@pytest.mark.parametrize("bad_args", [["--strict"], ["--case-id", "clarify_notch_en"]])
+def test_preview_rejects_scoring_or_unknown_case(bad_args):
+    with pytest.raises(SystemExit) as failure:
+        runner.main(["--preview-inputs", *bad_args])
+    assert failure.value.code == 2
+
+
+def test_preview_uses_the_selected_real_case_without_loading_model(
+    tmp_path, monkeypatch
+):
+    from transformers import AutoTokenizer
+
+    class Tokenizer:
+        def encode(self, text, *, add_special_tokens):
+            assert not add_special_tokens
+            return text.split()
+
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+            assert add_generation_prompt
+            text = json.dumps(messages)
+            return text.split() if tokenize else text
+
+    def tokenizer(model, **kwargs):
+        assert model == runner.BOUNDED_BASELINE_MODEL_ID
+        assert kwargs["revision"] == runner.BOUNDED_BASELINE_MODEL_REVISION
+        assert kwargs["local_files_only"] and not kwargs["trust_remote_code"]
+        return Tokenizer()
+
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", tokenizer)
+    monkeypatch.setattr(
+        runner.LLMEngine, "load_model", lambda *_: pytest.fail("loaded")
+    )
+    output = tmp_path / "prompt.json"
+    args = [
+        "--preview-inputs",
+        "--rag-mode",
+        "off",
+        "--case-id",
+        "missing_bandpass_en",
+        "--json-out",
+        str(output),
+    ]
+    assert runner.main(args) == 0
+    report = json.loads(output.read_text(encoding="utf-8"))
+    (row,) = report["inputs"]
+    assert row["case_id"] == "missing_bandpass_en"
+    assert row["max_input_tokens"] == 7680
+    assert row["prefit_token_count"] == row["token_count"] > 0
+    assert row["optional_context_dropped"] is False
+    assert row["processed_messages"] == json.loads(row["final_prompt"])
+    assert row["raw_messages"][-1] == row["processed_messages"][-1]
+    assert report["experiment_identity"]["source_sha"]
+    assert report["invocation"]["argv"] == args
+    assert not runner.report_automated_model_checks_passed(report)
+
+
 def test_cli_profiles_and_breadth_are_mutually_exclusive():
     with pytest.raises(SystemExit) as failure:
         runner.main(["--profile", "english", "--breadth"])

@@ -137,42 +137,6 @@ def test_generation_reset_preserves_format_retry_and_execution_admission() -> No
     assert session.execution_count == 1
 
 
-def test_tool_attempt_session_arbitrates_visible_terminal_response() -> None:
-    session = AssistantToolAttemptSession()
-    session.record_summary(
-        "The dataset is ready.",
-        AssistantResponseKind.TOOL_RESULT,
-    )
-
-    decision = session.arbitrate_terminal_response(
-        "Tool execution finished, but no assistant message was produced."
-    )
-
-    assert decision.text == "The dataset is ready."
-    assert decision.kind is AssistantResponseKind.TOOL_RESULT
-    assert session.visible_response_sent is False
-    assert session.commit_terminal_response(decision) is True
-    assert session.visible_response_sent is True
-    assert session.arbitrate_terminal_response("fallback").text is None
-
-
-def test_tool_attempt_session_does_not_commit_failed_terminal_publication() -> None:
-    session = AssistantToolAttemptSession()
-    session.record_summary(
-        "The dataset is ready.",
-        AssistantResponseKind.TOOL_RESULT,
-    )
-
-    first = session.arbitrate_terminal_response("fallback")
-
-    assert first.text == "The dataset is ready."
-    assert session.visible_response_sent is False
-    retry = session.arbitrate_terminal_response("fallback")
-    assert retry == first
-    assert session.commit_terminal_response(retry) is True
-    assert session.arbitrate_terminal_response("fallback").text is None
-
-
 def test_turn_orchestrator_arbitrates_cancelled_terminal_once() -> None:
     lifecycle = AssistantTurnOrchestrator()
     lifecycle.bind_correlation(AssistantTurnCorrelation(generation=3, turn_id=9))

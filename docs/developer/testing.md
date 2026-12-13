@@ -177,17 +177,17 @@ timeout 30m prlimit --core=0 -- \
 
 這個評分會真的讓 Granite 回答固定 prompt，但不會執行模型選出的工具。
 
-在載入模型前，可先輸出一個只使用checked-in synthetic case與pinned tokenizer的Markdown dossier。它會完整
-保留`ContextAssembler` raw messages、`LocalBackend` processed messages，以及runtime context-fit後真正會送進
-`generate_stream`的prompt；不載入model weights：
+先用同一個評測入口和已安裝的離線 tokenizer 預覽輸入。預覽不載入語言模型權重、不產生分數，
+不能與 `--strict` 合用。省略 `--case-id` 可看整組，舊單輪題目用 `--breadth` 選取。
 
 ```bash
-poetry run python scripts/validation/export_assistant_prompt.py \
-  --case-id missing_bandpass_en \
-  --out build/dev-artifacts/assistant-prompt-review/missing_bandpass_en.md
+poetry run python scripts/validation/run_stable_assistant_model_eval.py \
+  --preview-inputs --profile core --case-id missing_bandpass_en \
+  --json-out build/dev-artifacts/assistant-prompt-review/missing_bandpass_en.json
 ```
 
-每份dossier都標記HEAD SHA與clean/dirty source state；dirty prompt不可以被誤稱為該HEAD的exact artifact。
+逐題核對原始訊息、模板處理前的角色、最終提示、token 預算、選填內容是否縮減、SHA-256 與 RAG 紀錄。
+輸出保留執行參數、HEAD 與本機修改。有未提交修改時，不能把預覽視為該 HEAD 的精確證據。
 
 ### Opt-in runtime prompt capture
 

@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -122,6 +123,16 @@ BOUNDED_BASELINE_MODEL_REVISION = (  # pragma: allowlist secret - public model r
 )
 RAW_OUTPUT_PREVIEW_CHAR_LIMIT = 1_000
 _PROMPT_CAPTURE_DIRECTORY_ENV = "XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR"
+_CAPTURE_CHECKS: tuple[str, ...] = (
+    "single_new_session",
+    "artifact_directories",
+    "contiguous_sequences",
+    "completed_metadata",
+    "regular_files",
+    "metadata_matches_runtime",
+    "utf8_byte_hashes",
+    "trace_raw_identity",
+)
 _CAPTURE_FILE_NAMES = ("prompt.txt", "raw-output.txt", "metadata.json")
 MISSING_PARAMETER_HOST_TOOLS = {
     "missing_bandpass_bounds_01": "apply_bandpass_filter",
@@ -742,6 +753,9 @@ class _EvaluatorControllerHarness:
         """
         return MethodType(policy, self)(*args, **kwargs)
 
+    def _finish_ready_turn(self) -> None:
+        self._replay(LLMController._finish_ready_turn)
+
     def _finalize_turn(self, response_text: str) -> None:
         self._replay(LLMController._finalize_turn, response_text)
         self._record_terminal("respond")
@@ -848,13 +862,9 @@ class _EvaluatorControllerHarness:
         command: tuple[str, dict[str, Any]],
         response_text: str,
     ) -> ToolAttemptDecision:
-        decision = self._replay(
-            LLMController._evaluate_tool_proposal,
-            command,
-            response_text,
+        return self._replay(
+            LLMController._evaluate_tool_proposal, command, response_text
         )
-        self._observed_decision = decision
-        return decision
 
     def _handle_tool_attempt_blocked(self, *_args: Any, **_kwargs: Any) -> None:
         self._record_terminal("blocked")
@@ -1215,16 +1225,6 @@ def build_case_messages(
 ) -> list[dict[str, str]]:
     """Assemble a first turn or a format retry without retrieval."""
     return _case_projection(case, registry, format_recovery=format_recovery)[0]
-
-
-def build_product_rag_case_messages(
-    case: _EvalCase,
-    *,
-    lifecycle: ProcessRAGRetrieverLifecycle,
-) -> tuple[list[dict[str, str]], ProductRAGContextEvidence]:
-    """Assemble a checked-in first-turn case through the product retriever."""
-    builder = _ProductRAGCaseMessages(tool_catalog(), lifecycle)
-    return builder.projection(case)[0], builder.evidence_for(case)
 
 
 def score_model_response(
@@ -1700,16 +1700,7 @@ def _capture_integrity_report(
             "checks": {},
             "failure_codes": [],
         }
-    checks = {
-        "single_new_session": False,
-        "artifact_directories": False,
-        "contiguous_sequences": False,
-        "completed_metadata": False,
-        "regular_files": False,
-        "metadata_matches_runtime": False,
-        "utf8_byte_hashes": False,
-        "trace_raw_identity": False,
-    }
+    checks = dict.fromkeys(_CAPTURE_CHECKS, False)
     report: dict[str, Any] = {
         "requested": True,
         "status": "failed",
@@ -2087,85 +2078,187 @@ def _build_report(
     }
 
 
+def _valid_attempts(trajectory: object, first_index: int) -> int:
+    """Return the number of consecutive calls consumed, or zero on a mismatch."""
+    if not isinstance(trajectory, dict):
+        return 0
+    attempts = trajectory.get("policy_attempts")
+    indices = trajectory.get("actual_generation_call_indices")
+    retries = trajectory.get("format_recovery_attempts")
+    if (
+        not isinstance(attempts, list)
+        or len(attempts) not in (1, 2)
+        or not all(isinstance(attempt, dict) for attempt in attempts)
+        or type(retries) is not int
+        or retries != len(attempts) - 1
+        or (
+            retries
+            and (attempts[0].get("envelope_status"), attempts[0].get("recovery_action"))
+            != ("format_error", "retry_format")
+        )
+        or (attempts[-1].get("envelope_status"), attempts[-1].get("recovery_action"))
+        not in (("valid", "accept_tool"), ("no_tool", "accept_no_tool"))
+        or trajectory.get("policy_terminal_action") != attempts[-1]["recovery_action"]
+        or not isinstance(indices, list)
+        or indices != list(range(first_index, first_index + len(attempts)))
+        or any(type(index) is not int for index in indices)
+    ):
+        return 0
+    return len(attempts)
+
+
+def _valid_raw_identity(entry: dict[str, Any]) -> bool:
+    """Check complete previews exactly. Longer outputs need the runtime file audit."""
+    size = entry.get("raw_output_bytes")
+    digest = entry.get("raw_output_sha256")
+    preview = entry.get("raw_output_preview")
+    if (
+        type(size) is not int
+        or size <= 0
+        or not isinstance(preview, str)
+        or not isinstance(digest, str)
+        or not re.fullmatch("[0-9a-f]{64}", digest)
+        or len(preview) > RAW_OUTPUT_PREVIEW_CHAR_LIMIT
+    ):
+        return False
+    try:
+        raw = preview.encode()
+    except UnicodeError:
+        return False
+    if len(raw) == size:
+        return hashlib.sha256(raw).hexdigest() == digest
+    return len(preview) == RAW_OUTPUT_PREVIEW_CHAR_LIMIT and len(raw) < size
+
+
 def report_automated_model_checks_passed(report: object) -> bool:
-    """Mechanical gate only: success is not independent semantic acceptance."""
+    """Require one ordered trace spanning every call in the fixed case set."""
     if not isinstance(report, dict) or report.get("schema_version") != REPORT_SCHEMA:
         return False
-    rows = report.get("results", [])
-    expected = [asdict(case) for case in load_single_turn_cases()]
-    model = report.get("model", {})
+    rows, trace = report.get("results"), report.get("generation_trace")
+    model, capture = report.get("model"), report.get("capture_integrity")
+    policy, rag = report.get("generation_policy"), report.get("rag_protocol")
+    if not isinstance(model, dict) or not isinstance(capture, dict):
+        return False
+    if not isinstance(policy, dict) or not isinstance(rag, dict):
+        return False
+    expected = load_single_turn_cases()
     if (
-        not isinstance(model, dict)
-        or not isinstance(rows, list)
-        or any(not isinstance(row, dict) for row in rows)
-        or any(
-            not isinstance(row.get(key), dict)
-            for row in rows
-            for key in ("first_generation_score", "post_recovery_score", "trajectory")
-        )
-        or [row.get("case") for row in rows] != expected
+        not isinstance(rows, list)
+        or len(rows) != len(expected)
+        or not isinstance(trace, list)
         or model.get("id") != BOUNDED_BASELINE_MODEL_ID
         or model.get("revision") != BOUNDED_BASELINE_MODEL_REVISION
         or report.get("manifest_sha256") != SINGLE_TURN_CASES_SHA256
         or report.get("engine_closed") is not True
-        or not all(
-            row.get("post_recovery_score", {}).get("passed") is True for row in rows
-        )
-        or not all(
-            type(row.get("first_generation_score", {}).get("passed")) is bool
-            for row in rows
-        )
-    ):
-        return False
-    trace = report.get("generation_trace", [])
-    capture = report.get("capture_integrity", {})
-    generation_policy = report.get("generation_policy")
-    rag_protocol = report.get("rag_protocol")
-    if (
-        not isinstance(capture, dict)
-        or not isinstance(generation_policy, dict)
-        or not isinstance(rag_protocol, dict)
-        or not isinstance(trace, list)
-        or not 20 <= len(trace) <= 40
-        or any(not isinstance(entry, dict) for entry in trace)
-        or [entry.get("global_call_index") for entry in trace]
-        != list(range(1, len(trace) + 1))
         or capture.get("requested") is not True
         or capture.get("status") != "verified"
-        or capture.get("artifact_count") != len(trace)
-        or generation_policy.get("max_format_recovery_attempts") != 1
+        or capture.get("failure_codes") != []
+        or not isinstance(capture.get("checks"), dict)
+        or any(capture["checks"].get(key) is not True for key in _CAPTURE_CHECKS)
+        or type(capture.get("artifact_count")) is not int
+        or capture["artifact_count"] != len(trace)
+        or type(policy.get("max_format_recovery_attempts")) is not int
+        or policy["max_format_recovery_attempts"] != 1
+        or rag.get("name") not in ("product_process_rag.v1", "product_rag_disabled.v1")
     ):
         return False
-    for row in rows:
-        trajectory = row.get("trajectory", {})
-        entries = [
-            entry["global_call_index"]
-            for entry in trace
-            if entry.get("case_id") == row["case"]["case_id"]
-        ]
-        attempts = trajectory.get("policy_attempts", [])
+
+    cursor = 0
+    for case, row in zip(expected, rows, strict=True):
+        if not isinstance(row, dict) or row.get("case") != asdict(case):
+            return False
+        first, post = row.get("first_generation_score"), row.get("post_recovery_score")
         if (
-            not isinstance(attempts, list)
-            or any(not isinstance(attempt, dict) for attempt in attempts)
-            or type(trajectory.get("format_recovery_attempts")) is not int
-            or not 1 <= len(entries) <= 2
-            or trajectory.get("actual_generation_call_indices") != entries
-            or len(attempts) != len(entries)
-            or (
-                len(entries) == 2
-                and attempts[0].get("envelope_status") != "format_error"
-            )
-            or trajectory.get("format_recovery_attempts") != len(entries) - 1
+            not isinstance(first, dict)
+            or type(first.get("passed")) is not bool
+            or not isinstance(post, dict)
+            or post.get("passed") is not True
         ):
             return False
-    rag = rag_protocol.get("name")
-    if rag == "product_process_rag.v1":
-        return all(
-            isinstance(row.get("rag_context"), dict)
-            and row["rag_context"].get("status") in ("retrieved", "empty")
-            for row in rows
-        )
-    return rag == "product_rag_disabled.v1"
+        if rag["name"] == "product_process_rag.v1":
+            context = row.get("rag_context")
+            if not isinstance(context, dict) or context.get("status") not in (
+                "retrieved",
+                "empty",
+            ):
+                return False
+        count = _valid_attempts(row.get("trajectory"), cursor + 1)
+        if not count or cursor + count > len(trace) or first["passed"] != (count == 1):
+            return False
+        for offset in range(count):
+            entry = trace[cursor]
+            cursor += 1
+            if (
+                not isinstance(entry, dict)
+                or not _valid_raw_identity(entry)
+                or type(entry.get("global_call_index")) is not int
+                or entry["global_call_index"] != cursor
+                or entry.get("case_id") != case.case_id
+                or entry.get("turn_purpose")
+                != ("format_retry" if offset else "first_turn")
+            ):
+                return False
+    return cursor == len(trace)
+
+
+def _preview_inputs(
+    config: LLMConfig, cases: tuple[_EvalCase, ...], rag_mode: str
+) -> dict[str, Any]:
+    """Inspect the same frozen requests offline, without generation or scoring."""
+    from XBrainLab.llm.core.backends.local import LocalBackend
+
+    spec = local_model_spec(config.model_name)
+    if spec is None:
+        raise ValueError("Missing evaluation model specification")
+    backend = LocalBackend(config)
+    tokenizer = backend._load_tokenizer(spec.revision)
+    budget = (
+        spec.runtime_context_tokens
+        - _evaluation_generation_policy(config)["max_new_tokens"]
+    )
+    registry = tool_catalog()
+    inputs = []
+    lifecycle = None
+    try:
+        rag = None
+        if rag_mode != "off":
+            lifecycle = ProcessRAGRetrieverLifecycle(dense_only=rag_mode == "dense")
+            rag = _ProductRAGCaseMessages(registry, lifecycle)
+        for case in cases:
+            messages = (
+                rag.projection(case)[0] if rag else build_case_messages(case, registry)
+            )
+            processed = backend._process_messages_for_template(messages)
+            original, count = backend._render_chat_template_with_token_count(
+                tokenizer, processed
+            )
+            prompt = (
+                original
+                if count <= budget
+                else backend._fit_prompt_to_runtime_context(
+                    tokenizer, messages, max_input_tokens=budget
+                )
+            )
+            inputs.append(
+                {
+                    "case_id": case.case_id,
+                    "raw_messages": messages,
+                    "processed_messages": processed,
+                    "prefit_token_count": count,
+                    "token_count": len(
+                        tokenizer.encode(prompt, add_special_tokens=False)
+                    ),
+                    "optional_context_dropped": prompt != original,
+                    "sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+                    "max_input_tokens": budget,
+                    "final_prompt": prompt,
+                    "rag_context": asdict(rag.evidence_for(case)) if rag else None,
+                }
+            )
+    finally:
+        if lifecycle is not None:
+            lifecycle.close()
+    return {"inputs": inputs, "model": {"id": spec.repo_id, "revision": spec.revision}}
 
 
 def run_eval(
@@ -2318,7 +2411,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Report unchanged 74 historical single-turn questions separately, excluding seven retired continuations.",
     )
-    parser.add_argument("--strict", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--strict", action="store_true")
+    mode.add_argument(
+        "--preview-inputs", action="store_true", help="Review inputs without inference"
+    )
     args = parser.parse_args(effective_argv)
     cases: tuple[_EvalCase, ...] = (
         (*load_target_cases(), *load_challenge_cases(), *load_precision_cases())
@@ -2332,9 +2429,12 @@ def main(argv: list[str] | None = None) -> int:
         cases = tuple(case for case in cases if case.case_id in args.case_id)
     config = _stable_eval_config(LLMConfig.load_from_file(), device=args.device)
     try:
-        report = run_eval(
-            config, cases, checkpoint_path=args.json_out, rag_mode=args.rag_mode
-        )
+        if args.preview_inputs:
+            report = _preview_inputs(config, cases, args.rag_mode)
+        else:
+            report = run_eval(
+                config, cases, checkpoint_path=args.json_out, rag_mode=args.rag_mode
+            )
     except Exception as exc:
         report = {
             "schema_version": REPORT_SCHEMA,
@@ -2370,6 +2470,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.json_out is not None:
         _write_report(args.json_out, report)
     print(json.dumps(report, indent=2))
+    if args.preview_inputs:
+        return int("failure" in report)
     return int(
         not (
             report_automated_model_checks_passed(report)

@@ -39,8 +39,8 @@ class _EmptyStreamer:
     def __iter__(self) -> Iterator[str]:
         return iter(())
 
-    def end(self) -> None:
-        return None
+    def on_finalized_text(self, text: str, *, stream_end: bool) -> None:
+        assert stream_end and not text
 
 
 @contextmanager
@@ -378,66 +378,79 @@ class TestProcessMessages:
         ]
         assert messages == original
 
-    def _get_backend(self):
+    @pytest.mark.parametrize(
+        "roles",
+        [
+            (),
+            ("user",),
+            ("system",),
+            ("system", "user"),
+            ("user", "assistant"),
+            ("user", "assistant", "user"),
+        ],
+    )
+    def test_distinct_roles_and_text_pass_through(self, roles):
         from XBrainLab.llm.core.backends.local import LocalBackend
 
-        return LocalBackend(_make_config())
-
-    def test_empty_messages(self):
-        backend = self._get_backend()
-        assert backend._process_messages_for_template([]) == []
-
-    def test_no_system_message(self):
-        backend = self._get_backend()
-        msgs = [{"role": "user", "content": "hello"}]
-        result = backend._process_messages_for_template(msgs)
-        assert len(result) == 1
-        assert result[0]["role"] == "user"
-
-    def test_granite_preserves_native_system_role(self):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
-        backend = LocalBackend(_make_config(model_name=GRANITE_MODEL_ID))
-        messages = [
-            {"role": "system", "content": "Use the strict action envelope."},
-            {"role": "user", "content": "Continue until a decision is needed."},
-        ]
-
-        result = backend._process_messages_for_template(messages)
-
-        assert result == messages
-
-    def test_granite_preserves_system_only_message(self):
-        backend = self._get_backend()
-        msgs = [{"role": "system", "content": "instructions"}]
-        result = backend._process_messages_for_template(msgs)
-        assert result == msgs
+        messages = [{"role": role, "content": str(i)} for i, role in enumerate(roles)]
+        original = deepcopy(messages)
+        backend = LocalBackend(_make_config())
+        assert backend._process_messages_for_template(messages) == original
+        assert messages == original
 
     def test_consecutive_same_role_merged(self):
-        backend = self._get_backend()
-        msgs = [
+        from XBrainLab.llm.core.backends.local import LocalBackend
+
+        messages = [
             {"role": "user", "content": "a"},
             {"role": "user", "content": "b"},
             {"role": "assistant", "content": "c"},
         ]
-        result = backend._process_messages_for_template(msgs)
-        assert len(result) == 2
-        assert "a" in result[0]["content"]
-        assert "b" in result[0]["content"]
-
-    def test_alternating_roles_not_merged(self):
-        backend = self._get_backend()
-        msgs = [
-            {"role": "user", "content": "q1"},
-            {"role": "assistant", "content": "a1"},
-            {"role": "user", "content": "q2"},
+        assert LocalBackend(_make_config())._process_messages_for_template(
+            messages
+        ) == [
+            {"role": "user", "content": "a\n\nb"},
+            {"role": "assistant", "content": "c"},
         ]
-        result = backend._process_messages_for_template(msgs)
-        assert len(result) == 3
 
 
 class TestGenerateStream:
-    def test_real_stopping_criteria_cancels_thread_and_allows_next_generation(self):
+    def test_cancel_during_thread_start_cannot_claim_completion(self, monkeypatch):
+        from XBrainLab.llm.core.backends import local
+
+        backend = local.LocalBackend(_make_config())
+        backend.tokenizer = MagicMock()
+        backend.tokenizer.apply_chat_template.return_value = "input"
+        backend.tokenizer.return_value.to.return_value = {}
+        backend.model = MagicMock(device="cpu")
+        backend.is_loaded = True
+        observed = []
+
+        class CancelOnStart(Thread):
+            def start(self):
+                observed.append(backend.cancel_generation())
+                super().start()
+
+        monkeypatch.setattr(local, "Thread", CancelOnStart)
+        monkeypatch.setattr(
+            "transformers.TextIteratorStreamer",
+            partial(TextIteratorStreamer, timeout=2),
+        )
+        monkeypatch.setattr(
+            TextIteratorStreamer, "end", MagicMock(side_effect=ValueError("end failed"))
+        )
+        stream = backend.generate_stream(
+            [{"role": "user", "content": "first"}], options=CONFIGURED_TEST_OPTIONS
+        )
+        assert list(stream) == []
+        assert observed == [False]
+        backend.model.generate.assert_not_called()
+        assert backend.cancel_generation()
+
+    @pytest.mark.parametrize("consumer_close", [True, False])
+    def test_real_stopping_criteria_cancels_thread_and_allows_next_generation(
+        self, consumer_close
+    ):
         import torch
 
         from XBrainLab.llm.core.backends.local import LocalBackend
@@ -449,6 +462,7 @@ class TestGenerateStream:
         tokenizer.return_value.to.return_value = {}
         started = Event()
         cancelled = Event()
+        send_chunk = Event()
         emergency_release = Event()
         calls = []
         model = MagicMock(device="cpu")
@@ -461,6 +475,9 @@ class TestGenerateStream:
             calls.append(stopping_criteria)
             if len(calls) == 1:
                 started.set()
+                if consumer_close:
+                    assert send_chunk.wait(2)
+                    streamer.on_finalized_text("partial")
                 deadline = monotonic() + 3
                 while not emergency_release.wait(0.001):
                     if stopping_criteria(token_ids, scores).item():
@@ -486,12 +503,15 @@ class TestGenerateStream:
 
         def consume():
             try:
-                first_output.extend(
-                    engine.generate_stream(
-                        [{"role": "user", "content": "first"}],
-                        profile=GenerationProfile.STRUCTURED_DECISION,
-                    )
+                stream = engine.generate_stream(
+                    [{"role": "user", "content": "first"}],
+                    profile=GenerationProfile.STRUCTURED_DECISION,
                 )
+                if consumer_close:
+                    assert next(stream) == "partial"
+                    stream.close()
+                else:
+                    first_output.extend(stream)
             except BaseException as error:
                 errors.append(error)
 
@@ -502,7 +522,10 @@ class TestGenerateStream:
             lease = backend._active_generation
             assert lease is not None and lease.thread is not None
             generation_thread = lease.thread
-            assert engine.cancel_generation(wait_timeout=1) is True
+            if consumer_close:
+                send_chunk.set()
+            else:
+                assert engine.cancel_generation(wait_timeout=1) is True
             consumer.join(timeout=1)
             assert cancelled.is_set()
             assert not generation_thread.is_alive()
@@ -575,6 +598,8 @@ class TestGenerateStream:
         def generate(*, streamer, **_kwargs):
             threads.append(current_thread())
             if fail_first and len(threads) == 1:
+                streamer.token_cache.append(1)
+                tokenizer.decode.side_effect = ValueError("incomplete tokens")
                 raise RuntimeError("boom")
             streamer.on_finalized_text("Hello")
             streamer.on_finalized_text(" world", stream_end=True)

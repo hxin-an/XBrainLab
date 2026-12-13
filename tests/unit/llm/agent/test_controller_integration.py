@@ -347,8 +347,7 @@ def test_format_retry_dispatch_uses_system_policy_and_resets_for_next_turn(
     from XBrainLab.llm.agent.prompt_policy import STRICT_TOOL_RESPONSE_PROMPT_POLICY
 
     controller._sig_dispatch_generation.disconnect()
-    controller._turn_orchestrator.host_turn_generation = 1
-    controller._turn_orchestrator.host_turn_id = 1
+    controller._turn_orchestrator.correlation = AssistantTurnCorrelation(1, 1)
     controller.is_processing = True
     controller.metrics.start_turn()
     controller._append_history("user", "Describe the current workflow.")
@@ -395,8 +394,7 @@ def test_generation_diagnostic_observer_cannot_reenter_dispatch(
 ) -> None:
     """A diagnostic callback cannot create a second generation for one turn."""
     controller._sig_dispatch_generation.disconnect()
-    controller._turn_orchestrator.host_turn_generation = 1
-    controller._turn_orchestrator.host_turn_id = 1
+    controller._turn_orchestrator.correlation = AssistantTurnCorrelation(1, 1)
     controller.is_processing = True
     controller.metrics.start_turn()
     dispatched = []
@@ -472,8 +470,7 @@ def test_delivery_setup_fault_unwinds_all_controller_turn_state(
     )
     assert controller._turn_orchestrator.active_generation_id is None
     assert controller._turn_orchestrator.dispatch_phase is None
-    assert controller._turn_orchestrator.host_turn_id is None
-    assert controller._turn_orchestrator.host_turn_generation is None
+    assert controller._turn_orchestrator.correlation is None
     assert controller.is_processing is False
 
     second = controller.handle_user_turn(
@@ -485,8 +482,7 @@ def test_delivery_setup_fault_unwinds_all_controller_turn_state(
 
     assert second.phase is AssistantTurnDeliveryPhase.ACCEPTED
     assert attempts == 2
-    assert controller._turn_orchestrator.host_turn_id is None
-    assert controller._turn_orchestrator.host_turn_generation is None
+    assert controller._turn_orchestrator.correlation is None
 
 
 def test_internal_setup_fault_unwinds_pending_metrics_and_rag_context(
@@ -521,8 +517,7 @@ def test_internal_setup_fault_unwinds_pending_metrics_and_rag_context(
     assert controller.pending_interactions.has_pending is False
     assert controller._turn_orchestrator.active_rag_turn_id is None
     assert controller.assembler.context_notes == []
-    assert controller._turn_orchestrator.host_turn_id is None
-    assert controller._turn_orchestrator.host_turn_generation is None
+    assert controller._turn_orchestrator.correlation is None
     assert controller.is_processing is False
 
 
@@ -530,8 +525,7 @@ def test_controller_verification_flow_rejection(controller: LLMController) -> No
     """Test that if Verifier rejects, the tool is not executed and error is logged."""
     status_mock = MagicMock()
     controller.status_update.connect(status_mock)
-    controller._turn_orchestrator.host_turn_generation = 1
-    controller._turn_orchestrator.host_turn_id = 1
+    controller._turn_orchestrator.correlation = AssistantTurnCorrelation(1, 1)
 
     mock_result = MagicMock()
     mock_result.is_valid = False
@@ -634,7 +628,9 @@ def test_late_generation_events_cannot_mutate_the_next_host_turn(
         assert controller._tool_attempt_session.execution_count == before_tool_count
         assert controller.pending_interactions.has_pending is False
         assert controller.is_processing is True
-        assert controller._turn_orchestrator.host_turn_id == 2
+        assert controller._turn_orchestrator.correlation == AssistantTurnCorrelation(
+            2, 2
+        )
         assert controller._turn_orchestrator.active_generation_id == generation_b
         assert [(item.turn_id, item.outcome) for item in terminals] == [
             (1, "cancelled")
@@ -707,7 +703,9 @@ def test_delayed_duplicate_stop_ack_for_a_cannot_affect_active_or_stopping_b(
         qtbot.wait(25)
 
         assert controller.is_processing is True
-        assert controller._turn_orchestrator.host_turn_id == 2
+        assert controller._turn_orchestrator.correlation == AssistantTurnCorrelation(
+            2, 2
+        )
         assert controller._turn_orchestrator.active_generation_id == generation_b
         assert len(terminals) == 1
 
@@ -740,7 +738,9 @@ def test_delayed_duplicate_stop_ack_for_a_cannot_affect_active_or_stopping_b(
         qtbot.wait(25)
 
         assert controller.is_processing is True
-        assert controller._turn_orchestrator.host_turn_id == 2
+        assert controller._turn_orchestrator.correlation == AssistantTurnCorrelation(
+            2, 2
+        )
         assert controller._turn_orchestrator.active_generation_id == generation_b
         assert [(item.turn_id, item.outcome) for item in terminals] == [
             (1, "cancelled")

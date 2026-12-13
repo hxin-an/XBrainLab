@@ -3145,8 +3145,7 @@ class TestAgentManagerMethods:
                     )
                     is True
                 )
-                manager.agent_controller._turn_orchestrator.host_turn_generation = None
-                manager.agent_controller._turn_orchestrator.host_turn_id = None
+                manager.agent_controller._turn_orchestrator.correlation = None
                 manager.agent_controller.execute_debug_tool(
                     AssistantDebugToolRequest.from_params(
                         correlation=correlation,

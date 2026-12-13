@@ -91,8 +91,7 @@ def _assert_controller_idle(controller):
     assert turn.active_rag_turn_id is None
     assert turn.stopping_generation_id is None
     assert turn.active_generation_id is None
-    assert turn.host_turn_id is None
-    assert turn.host_turn_generation is None
+    assert turn.correlation is None
 
 
 @contextmanager
@@ -400,8 +399,7 @@ def test_manager_queued_controller_slot_exception_releases_and_next_turn_succeed
     assert delivery_threads == [command_thread]
     assert uncaught == []
     _assert_released(manager, lifecycle)
-    assert controller._turn_orchestrator.host_turn_id is None
-    assert controller._turn_orchestrator.host_turn_generation is None
+    assert controller._turn_orchestrator.correlation is None
     assert controller._turn_orchestrator.active_generation_id is None
     assert len(visible_errors) == 1
     assert "could not receive this request" in visible_errors[0].lower()
@@ -632,8 +630,7 @@ def test_manager_controller_turn_setup_exception_releases_and_retries(
     assert runtime_terminals[0].outcome == "delivery_error"
     _assert_released(manager, lifecycle)
     assert controller.is_processing is False
-    assert controller._turn_orchestrator.host_turn_id is None
-    assert controller._turn_orchestrator.host_turn_generation is None
+    assert controller._turn_orchestrator.correlation is None
     assert controller._turn_orchestrator.active_generation_id is None
 
     manager.handle_user_input("Explain event-related potentials in one sentence.")

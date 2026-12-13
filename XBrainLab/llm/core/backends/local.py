@@ -136,12 +136,10 @@ class LocalBackend:
 
     def _finish_prompt_capture(
         self,
-        capture: dict[str, Any] | None,
+        capture: dict[str, Any],
         raw_output: str,
         status: str,
     ) -> None:
-        if capture is None:
-            return
         try:
             metadata = dict(capture["metadata"])
             raw_bytes = raw_output.encode("utf-8")
@@ -195,6 +193,17 @@ class LocalBackend:
             },
         )
 
+    def _load_tokenizer(self, revision: str) -> Any:
+        from transformers import AutoTokenizer
+
+        return AutoTokenizer.from_pretrained(
+            self.config.model_name,
+            cache_dir=self.config.cache_dir,
+            revision=revision,
+            trust_remote_code=False,
+            local_files_only=True,
+        )
+
     def load(self):
         """Loads the configured local model and tokenizer.
 
@@ -221,7 +230,6 @@ class LocalBackend:
         import torch
         from transformers import (
             AutoModelForCausalLM,
-            AutoTokenizer,
             BitsAndBytesConfig,
         )
 
@@ -241,13 +249,7 @@ class LocalBackend:
         )
         enforce_model_load_resource_preflight(resource_preflight)
         try:
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                self.config.model_name,
-                cache_dir=self.config.cache_dir,
-                revision=spec.revision,
-                trust_remote_code=False,
-                local_files_only=True,
-            )
+            self.tokenizer = self._load_tokenizer(spec.revision)
 
             # Load model with optional quantization
             model_kwargs = {
@@ -340,76 +342,57 @@ class LocalBackend:
                 self._unloading = False
 
     def _process_messages_for_template(self, messages: list) -> list:
-        """Preserve native policy/context boundaries and merge ordinary repeats.
-
-        All supported templates accept system messages. Keep untrusted context
-        separate where the pinned template accepts consecutive user roles.
-        """
-        if not messages:
-            return messages
-
+        """Merge adjacent roles while preserving the context/request boundary."""
         spec = local_model_spec(self.config.model_name)
-        filtered = [dict(message) for message in messages]
-        result = [filtered[0]]
-        for msg in filtered[1:]:
-            if msg.get("role") == result[-1].get("role"):
-                if (
-                    spec is not None
-                    and spec.supports_consecutive_user_roles
-                    and msg.get("role") == "user"
-                    and self._is_untrusted_context_message(result[-1])
-                ):
-                    # Do not fabricate an assistant response between context
-                    # and request for templates that accept this boundary.
-                    result.append(msg)
-                    continue
-                # Same role - merge content
-                result[-1] = {
-                    "role": msg.get("role"),
-                    "content": (
-                        f"{result[-1].get('content', '')}\n\n{msg.get('content', '')}"
-                    ),
-                }
+        separate_context = spec is not None and spec.supports_consecutive_user_roles
+        result: list[dict[str, Any]] = []
+        for message in messages:
+            role = message.get("role")
+            if (
+                not result
+                or role != result[-1].get("role")
+                or (
+                    separate_context
+                    and role == "user"
+                    and self._context_payload(result[-1])
+                )
+            ):
+                result.append(dict(message))
             else:
-                result.append(msg)
-
+                previous = result[-1].get("content", "")
+                result[-1] = {
+                    "role": role,
+                    "content": f"{previous}\n\n{message.get('content', '')}",
+                }
         return result
 
     @staticmethod
-    def _is_untrusted_context_message(message: dict[str, Any]) -> bool:
+    def _context_payload(message: dict[str, Any]) -> dict[str, Any] | None:
         content = message.get("content")
         if type(content) is not str or len(content.encode("utf-8")) > 8_192:
-            return False
+            return None
         try:
             payload = json.loads(content)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return False
-        return bool(
+        except ValueError:
+            return None
+        if (
             type(payload) is dict
             and payload.get("schema") == "xbrainlab.untrusted_context.v1"
             and payload.get("trust") == "untrusted"
             and type(payload.get("items")) is list
-        )
+        ):
+            return payload
+        return None
 
     @staticmethod
-    def _required_policy_and_request_messages(
-        messages: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """Keep only host policy and the exact latest user request."""
-        required_messages = [
-            dict(message) for message in messages if message.get("role") == "system"
-        ]
-        latest_user_message = next(
-            (
-                dict(message)
-                for message in reversed(messages)
-                if message.get("role") == "user"
-            ),
-            None,
+    def _is_ranked_example(item: Any) -> bool:
+        return (
+            type(item) is dict
+            and item.get("type") == "rag_example"
+            and type(item.get("source")) is dict
+            and type(item["source"].get("kind")) is str
+            and "data" in item
         )
-        if latest_user_message is not None:
-            required_messages.append(latest_user_message)
-        return required_messages
 
     def _render_chat_template_with_token_count(
         self,
@@ -440,76 +423,50 @@ class LocalBackend:
         max_input_tokens: int,
     ) -> str:
         """Pack whole ranked examples after required context, without truncation."""
-        processed_messages = self._process_messages_for_template(messages)
-        prompt, token_count = self._render_chat_template_with_token_count(
-            tokenizer,
-            processed_messages,
-        )
-        if token_count <= max_input_tokens:
-            return prompt
 
-        required_messages = self._required_policy_and_request_messages(messages)
-        processed_required_messages = self._process_messages_for_template(
-            required_messages
-        )
-        required_prompt, required_token_count = (
-            self._render_chat_template_with_token_count(
-                tokenizer,
-                processed_required_messages,
+        def render(candidate: list[dict[str, Any]]) -> str | None:
+            prompt, count = self._render_chat_template_with_token_count(
+                tokenizer, self._process_messages_for_template(candidate)
             )
-        )
-        if required_token_count > max_input_tokens:
+            return prompt if count <= max_input_tokens else None
+
+        full = render(messages)
+        if full is not None:
+            return full
+
+        # Always reserve host policy and the exact last request before any examples.
+        packed = [m for m in messages if m.get("role") == "system"]
+        for message in reversed(messages):
+            if message.get("role") == "user":
+                packed.append(message)
+                break
+        prompt = render(packed)
+        if prompt is None:
             raise PreconditionError(LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE)
 
-        # Optional runtime notes yield first. RAG items arrive in
-        # relevance order; retain each complete item only when its exact template
-        # fits. Never re-project or clip fields inside an admitted example.
-        packed_messages = list(required_messages)
-        packed_prompt = required_prompt
+        # Pack each block of examples into at most one message.
         for message in messages[:-1]:
-            if message.get("role") != "user" or not self._is_untrusted_context_message(
-                message
-            ):
+            if message.get("role") != "user":
                 continue
-            payload = json.loads(message["content"])
-            selected: list[dict[str, object]] = []
-            packed_index = len(packed_messages) - 1
-            for item in payload["items"]:
-                if (
-                    type(item) is not dict
-                    or item.get("type") != "rag_example"
-                    or type(item.get("source")) is not dict
-                    or type(item["source"].get("kind")) is not str
-                    or "data" not in item
-                ):
-                    continue
-                candidate_context = {
-                    **payload,
-                    "items": [*selected, item],
-                    "truncated": True,
-                }
-                candidate_message = {
+            payload = self._context_payload(message)
+            if payload is None:
+                continue
+            selected = []
+            prefix = packed[:-1]
+            for item in filter(self._is_ranked_example, payload["items"]):
+                candidate = {**payload, "items": [*selected, item], "truncated": True}
+                context = {
                     "role": "user",
                     "content": json.dumps(
-                        candidate_context, ensure_ascii=False, separators=(",", ":")
+                        candidate, ensure_ascii=False, separators=(",", ":")
                     ),
                 }
-                candidate_messages = list(packed_messages)
-                if selected:
-                    candidate_messages[packed_index] = candidate_message
-                else:
-                    candidate_messages.insert(packed_index, candidate_message)
-                candidate_prompt, candidate_count = (
-                    self._render_chat_template_with_token_count(
-                        tokenizer,
-                        self._process_messages_for_template(candidate_messages),
-                    )
-                )
-                if candidate_count <= max_input_tokens:
+                trial = [*prefix, context, packed[-1]]
+                fitted = render(trial)
+                if fitted is not None:
                     selected.append(item)
-                    packed_messages = candidate_messages
-                    packed_prompt = candidate_prompt
-        return packed_prompt
+                    prompt, packed = fitted, trial
+        return prompt
 
     def _acquire_generation_lease(self) -> _GenerationLease:
         """Reserve the loaded model for exactly one generation."""
@@ -534,28 +491,36 @@ class LocalBackend:
             if self._active_generation is lease:
                 self._active_generation = None
 
-    def generate_stream(
-        self,
-        messages: list,
-        *,
-        options: ResolvedGenerationOptions,
-    ):
-        """Streams generated text from the local model.
+    @staticmethod
+    def _generation_inputs(
+        lease: _GenerationLease, prompt: str, options: ResolvedGenerationOptions
+    ) -> dict[str, Any]:
+        import transformers
 
-        Applies the tokenizer's chat template, spawns a generation
-        thread, and yields text chunks via ``TextIteratorStreamer``.
+        cancel_event = lease.cancel_event
 
-        Args:
-            messages: List of message dicts with ``role`` and ``content``.
-            options: Fully resolved decoding options from ``LLMEngine``.
+        class CancelOnRequest(transformers.StoppingCriteria):
+            def __call__(self, input_ids, scores, **kwargs):
+                return cancel_event.is_set()
 
-        Yields:
-            Text chunks produced by the model.
+        tensors = lease.tokenizer(
+            prompt, return_tensors="pt", add_special_tokens=False
+        ).to(lease.model.device)
+        inputs = dict(
+            tensors,
+            streamer=transformers.TextIteratorStreamer(
+                lease.tokenizer, skip_prompt=True, skip_special_tokens=True
+            ),
+            max_new_tokens=options.max_new_tokens,
+            do_sample=options.do_sample,
+            stopping_criteria=transformers.StoppingCriteriaList([CancelOnRequest()]),
+        )
+        if options.do_sample:
+            inputs.update(temperature=options.temperature, top_p=options.top_p)
+        return inputs
 
-        Raises:
-            RuntimeError: If the model or tokenizer is not loaded.
-
-        """
+    def generate_stream(self, messages: list, *, options: ResolvedGenerationOptions):
+        """Stream one request. Closing the consumer also stops the model thread."""
         if type(options) is not ResolvedGenerationOptions:
             raise TypeError("options must be ResolvedGenerationOptions")
         ResolvedGenerationOptions.validate(options)
@@ -567,10 +532,6 @@ class LocalBackend:
         raw_chunks: list[str] = []
         terminal_status = "failed"
         try:
-            import transformers
-
-            text_iterator_streamer_cls = transformers.TextIteratorStreamer
-
             spec = local_model_spec(self.config.model_name)
             if spec is None:
                 raise RuntimeError(
@@ -591,46 +552,23 @@ class LocalBackend:
             capture = self._start_prompt_capture(
                 prompt, options, spec.repo_id, spec.revision
             )
-            inputs = lease.tokenizer(
-                prompt,
-                return_tensors="pt",
-                add_special_tokens=False,
-            ).to(lease.model.device)
-
-            streamer = text_iterator_streamer_cls(
-                lease.tokenizer,
-                skip_prompt=True,
-                skip_special_tokens=True,
-            )
-            with self._generation_lock:
-                if self._active_generation is not lease:
-                    raise RuntimeError("Local generation lease was lost.")
-                lease.streamer = streamer
-
-            generation_kwargs = dict(
-                inputs,
-                streamer=streamer,
-                max_new_tokens=options.max_new_tokens,
-                do_sample=options.do_sample,
-            )
-            if options.do_sample:
-                generation_kwargs["temperature"] = options.temperature
-                generation_kwargs["top_p"] = options.top_p
-            generation_kwargs["stopping_criteria"] = self._build_stopping_criteria(
-                transformers,
-                lease.cancel_event,
-            )
+            generation_kwargs = self._generation_inputs(lease, prompt, options)
+            streamer = generation_kwargs["streamer"]
 
             errors: list[BaseException] = []
 
             def _generate() -> None:
                 try:
-                    lease.model.generate(**generation_kwargs)
+                    if not lease.cancel_event.is_set():
+                        lease.model.generate(**generation_kwargs)
                 except BaseException as exc:  # pragma: no cover - runtime path
                     logger.error("Local generation failed: %s", exc, exc_info=True)
                     errors.append(exc)
-                    if hasattr(streamer, "end"):
+                    try:
                         streamer.end()
+                    except Exception:
+                        # Incomplete tokens can also fail decoding during end().
+                        streamer.on_finalized_text("", stream_end=True)
                 finally:
                     self._release_generation_lease(lease)
 
@@ -641,57 +579,37 @@ class LocalBackend:
                 if lease.cancel_event.is_set():
                     terminal_status = "cancelled"
                     return
+                lease.streamer = streamer
                 lease.thread = thread
             thread.start()
             thread_started = True
-            terminal_status = "completed"
             try:
-                try:
-                    for chunk in streamer:
-                        if lease.cancel_event.is_set():
-                            terminal_status = "cancelled"
-                            break
-                        text_chunk = str(chunk)
-                        raw_chunks.append(text_chunk)
-                        yield text_chunk
-                finally:
-                    thread.join()
-                if lease.cancel_event.is_set():
-                    terminal_status = "cancelled"
-                if errors and not lease.cancel_event.is_set():
-                    terminal_status = "failed"
-                    error_message = f"Local generation failed: {errors[0]}"
-                    raise RuntimeError(error_message)  # noqa: TRY301
+                for chunk in streamer:
+                    if lease.cancel_event.is_set():
+                        break
+                    text = str(chunk)
+                    if capture is not None:
+                        raw_chunks.append(text)
+                    yield text
             except GeneratorExit:
+                lease.cancel_event.set()
                 terminal_status = "cancelled"
                 raise
-            except BaseException:
-                terminal_status = "failed"
-                raise
+            finally:
+                thread.join()
+            if lease.cancel_event.is_set():
+                terminal_status = "cancelled"
+            elif errors:
+                raise RuntimeError(f"Local generation failed: {errors[0]}")
+            else:
+                terminal_status = "completed"
         finally:
-            self._finish_prompt_capture(capture, "".join(raw_chunks), terminal_status)
+            if capture is not None:
+                self._finish_prompt_capture(
+                    capture, "".join(raw_chunks), terminal_status
+                )
             if not thread_started:
                 self._release_generation_lease(lease)
-
-    def _build_stopping_criteria(
-        self,
-        transformers_module: Any,
-        cancel_event: Event,
-    ) -> Any:
-        """Return a HuggingFace stopping criterion tied to backend cancellation."""
-        stopping_base = transformers_module.StoppingCriteria
-        stopping_list = transformers_module.StoppingCriteriaList
-
-        def _cancel_requested(_self, input_ids, scores, **kwargs):
-            _ = input_ids, scores, kwargs
-            return cancel_event.is_set()
-
-        cancel_stopping_criteria = type(
-            "_CancelStoppingCriteria",
-            (stopping_base,),
-            {"__call__": _cancel_requested},
-        )
-        return stopping_list([cancel_stopping_criteria()])
 
     def cancel_generation(self, wait_timeout: float = 0.25) -> bool:
         """Request cancellation without releasing a live generation lease."""
@@ -703,14 +621,17 @@ class LocalBackend:
             streamer = lease.streamer
             thread = lease.thread
 
-        if hasattr(streamer, "end"):
-            try:
-                streamer.end()
-            except Exception:
-                logger.debug("Failed to end local generation streamer", exc_info=True)
+        if streamer is not None:
+            # Wake the consumer without decoding the producer's partial token buffer.
+            streamer.on_finalized_text("", stream_end=True)
 
         if thread is None:
             return False
-        if thread is not None and thread.is_alive():
+        if thread.is_alive():
             thread.join(timeout=max(0.0, float(wait_timeout)))
+        # A published thread may not have started yet. Only its owner can
+        # release this lease, including when start() itself fails.
+        with self._generation_lock:
+            if self._active_generation is lease:
+                return False
         return not thread.is_alive()
