@@ -33,10 +33,10 @@ from scripts.dev.handoff_gate_spec import (
 from scripts.dev.owned_process_group import spawn_owned_process, terminate_and_collect
 from scripts.dev.pytest_completion_attestation import (
     COUNT_NAMES,
+    OUTCOME_NAMES,
     required_outcome_failure,
     validate_attestation,
 )
-from scripts.dev.pytest_terminal_summary import parse_terminal_outcomes
 from scripts.dev.sensitive_path_redaction import (
     contains_sensitive_path as _contains_sensitive_path,
 )
@@ -235,11 +235,7 @@ def record_handoff_command(
             "stdout_tail": stdout[-_LOG_TAIL_LENGTH:],
             "stderr_tail": stderr[-_LOG_TAIL_LENGTH:],
         }
-        record.update(
-            _gate_outcome(
-                output_root, spec, record, (stdout, stderr), artifact_failures
-            )
-        )
+        record.update(_gate_outcome(output_root, spec, record, artifact_failures))
         if spec.stdout_artifact_path:
             record["stdout_artifact"] = _file_record(
                 _contained_output_path(output_root, spec.stdout_artifact_path),
@@ -447,8 +443,8 @@ def _validate_check_record(
         )
         redactions = _check_policy(spec, raw_record, required)
         _check_source(spec, raw_record, checkout, current_source)
-        logs = _checked_logs(output_root, spec, raw_record, redactions)
-        outcome = _gate_outcome(output_root, spec, raw_record, logs)
+        _check_logs(output_root, spec, raw_record, redactions)
+        outcome = _gate_outcome(output_root, spec, raw_record)
         for field, label in (
             ("pytest_completion_attestation", "pytest attestation"),
             ("pytest_outcomes", "pytest summary"),
@@ -531,9 +527,9 @@ def _check_source(
         raise _invalid_check(check_id, "source is stale")
 
 
-def _checked_logs(
+def _check_logs(
     root: Path, spec: GateSpec, record: dict[str, Any], redactions: dict[str, str]
-) -> tuple[str, str]:
+) -> None:
     check_id = spec.check_id
     logs = {
         stream: _checked_text(
@@ -551,7 +547,6 @@ def _checked_logs(
     for stream, log in logs.items():
         if record.get(f"{stream}_tail") != log[-_LOG_TAIL_LENGTH:]:
             raise _invalid_check(check_id, f"{stream} tail was edited")
-    return logs["stdout"], logs["stderr"]
 
 
 def _check_artifacts(
@@ -995,10 +990,9 @@ def _gate_outcome(
     root: Path,
     spec: GateSpec,
     record: dict[str, Any],
-    logs: tuple[str, str],
     artifact_failures: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Compute the same verdict from the command and its verified logs on write and read."""
+    """Derive the verdict from command status, verified artifacts and attestation."""
     check_id = spec.check_id
     timed_out, code = record.get("timed_out"), record.get("return_code")
     if not isinstance(timed_out, bool):
@@ -1016,7 +1010,8 @@ def _gate_outcome(
     elif spec.outcome.require_pytest_attestation:
         counts = dict.fromkeys(COUNT_NAMES, 0)
     else:
-        counts = parse_terminal_outcomes("\n".join(logs))
+        # Non-test gates produce no pytest outcomes, regardless of log text.
+        counts = dict.fromkeys(OUTCOME_NAMES, 0)
     reasons: list[str] = []
     if timed_out:
         reasons.append("Command timed out.")

@@ -67,6 +67,9 @@ class OutcomePolicy:
         ):
             raise ValueError("Gate return-code policy must be non-empty and unique.")
 
+        if self.forbidden_pytest_outcomes and not self.require_pytest_attestation:
+            raise ValueError("Pytest outcome restrictions require attestation.")
+
     def pytest_failures(self, counts: Mapping[str, int]) -> list[str]:
         failures = []
         if self.require_pytest_attestation and counts.get("passed", 0) <= 0:

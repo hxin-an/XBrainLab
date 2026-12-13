@@ -976,6 +976,28 @@ def _record_pytest_case(tmp_path, monkeypatch, check_id, source, **options):
     )
 
 
+def test_non_test_gate_output_cannot_supply_pytest_counts(tmp_path, monkeypatch):
+    repo, sha, branch = make_handoff_checkout(tmp_path)
+    evidence = repo / "build" / "handoff-evidence" / sha
+    spec = GateSpec(
+        check_id="report",
+        section="1",
+        argv=(sys.executable, "-c", "print('12 passed in 0.01s')"),
+        timeout_seconds=30,
+    )
+    _install_test_gates(monkeypatch, spec)
+    record = _record_command(repo, evidence, spec, branch)
+    assert record["passed"] and "12 passed" in record["stdout_tail"]
+    assert record["pytest_completion_attestation"] is None
+    assert record["pytest_outcomes"]["passed"] == 0
+    assert _verify(repo, evidence, branch, ("report",)) == (True, "")
+
+
+def test_pytest_outcome_policy_requires_attestation():
+    with pytest.raises(ValueError, match="attestation"):
+        OutcomePolicy(forbidden_pytest_outcomes=("skipped",))
+
+
 def test_pytest_skip_summary_cannot_be_recorded_as_pass(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
