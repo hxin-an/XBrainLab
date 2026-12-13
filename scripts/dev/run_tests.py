@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,12 +77,6 @@ INTEGRATION_AGENT_COVERED_TESTS = tuple(
 
 _BACKEND = ("backend", ("tests/unit/backend",))
 _SCRIPTS = ("developer-scripts", ("tests/unit/scripts",))
-UNIT_DOMAIN_SHARDS = (
-    _BACKEND,
-    ("llm", ("tests/unit/llm",)),
-    _SCRIPTS,
-    ("ui", ("tests/unit/ui",)),
-)
 LLM_UNIT_SHARDS = (
     ("root-contracts", _test_files("tests/unit/llm")),
     *_domains("tests/unit/llm", "agent", "core", "rag", "tools"),
@@ -290,13 +285,6 @@ def configure_headless_ui_env() -> None:
     matplotlib_cache_dir.mkdir(parents=True, exist_ok=True)
 
 
-def _run_pytest(args: Sequence[str], sink: list[dict[str, Any]] | None) -> int:
-    execution = run_pytest_attested(args)
-    if sink is not None and execution.attestation is not None:
-        sink.append(execution.attestation)
-    return execution.return_code
-
-
 def _required_pytest_command(
     result_path: Path,
     args: Sequence[str],
@@ -422,6 +410,7 @@ def run_pytest_attested(args: Sequence[str]) -> AttestedPytestRun:
 # Local suites declare their process boundaries and, where applicable, the
 # directories that must be fully covered. CI groups reuse the same executor.
 _SUITES = {
+    "backend": ("Backend", (_BACKEND,)),
     "ui": ("UI unit", UI_UNIT_SHARDS),
     "llm": ("LLM unit", LLM_UNIT_SHARDS),
     "unit": ("Unit", (*UNIT_SHARDS, _UNIT_ROOT)),
@@ -434,19 +423,29 @@ _SUITES = {
     **{name: (f"Linux CI {name}", shards) for name, shards in LINUX_CI_GROUPS},
     **{name: (f"Platform CI {name}", shards) for name, shards in PLATFORM_CI_GROUPS},
 }
-_DOMAIN_CHECKS = {
-    "ui": (Path("tests/unit/ui"), UI_UNIT_SHARDS[1:]),
-    "llm": (Path("tests/unit/llm"), LLM_UNIT_SHARDS[1:]),
-    "unit": (Path("tests/unit"), UNIT_DOMAIN_SHARDS),
-    "integration": (Path("tests/integration"), INTEGRATION_SHARDS),
+_SUITE_ROOTS = {
+    "unit": "tests/unit",
+    "ui": "tests/unit/ui",
+    "llm": "tests/unit/llm",
+    "integration": "tests/integration",
 }
-_SINGLE_PROCESS = {
-    "backend": ("Running Backend Tests...", ("tests/unit/backend",)),
-    "remote": (
-        "Running Remote/Headless Tests (Backend + LLM)...",
-        ("tests/unit/backend", "tests/unit/llm"),
-    ),
-}
+
+
+def _suite_files(shards: Sequence[_Shard]) -> list[str]:
+    """Expand declared selectors against this checkout without importing tests."""
+    selected = []
+    for _, paths in shards:
+        for path in paths:
+            if (ROOT / path).is_dir():
+                files = _test_files(path, "**/test_*.py")
+                if not files:
+                    raise ValueError(
+                        f"Declared test directory contains no test files: {path}"
+                    )
+                selected.extend(files)
+            else:
+                selected.append(path)
+    return selected
 
 
 def _group_outcome_failure(
@@ -458,17 +457,12 @@ def _group_outcome_failure(
     failures = COMPLETE_REGRESSION_OUTCOME.pytest_failures(attestation["counts"])
     if failures:
         return " ".join(failures)
-    selectors: list[str] = []
-    for _, paths in shards:
-        for path in paths:
-            files = (
-                _test_files(path, "**/test_*.py") if (ROOT / path).is_dir() else (path,)
-            )
-            if not files:
-                return f"Declared test directory contains no test files: {path}"
-            selectors.extend(
-                file for file in files if windows or file != WINDOWS_ONLY_TEST
-            )
+    try:
+        selectors = _suite_files(shards)
+    except ValueError as error:
+        return str(error)
+    if not windows:
+        selectors = [path for path in selectors if path != WINDOWS_ONLY_TEST]
     return required_outcome_failure(
         attestation, selectors, allow_skipped=True, require_exact_scope=True
     )
@@ -629,34 +623,15 @@ def verify_coverage_summary(coverage_json: Path) -> int:
     return 0
 
 
-def _assert_all_test_domains_declared(
-    *,
-    root: Path,
-    shards: Sequence[_Shard],
-) -> None:
-    """Fail closed when a test-domain directory is missing from the runner."""
-    declared = {
-        Path(path)
-        for _label, paths in shards
-        for path in paths
-        if Path(path).parent == root
-    }
-    discovered = {
-        path.relative_to(ROOT)
-        for path in (ROOT / root).iterdir()
-        if path.is_dir() and any(path.rglob("test_*.py"))
-    }
-    if declared == discovered:
-        return
-
-    missing = sorted(str(path) for path in discovered - declared)
-    stale = sorted(str(path) for path in declared - discovered)
-    details = []
-    if missing:
-        details.append(f"missing domains: {', '.join(missing)}")
-    if stale:
-        details.append(f"stale domains: {', '.join(stale)}")
-    raise RuntimeError(f"{root} shard declaration mismatch ({'; '.join(details)})")
+def _check_partition(root: str, shards: Sequence[_Shard]) -> None:
+    """Reject stale, missed or repeated test files, including nested Qt domains."""
+    expected = Counter(_test_files(root, "**/test_*.py"))
+    selected = Counter(_suite_files(shards))
+    if expected != selected:
+        raise RuntimeError(
+            f"{root} shard mismatch: missing {sorted(expected - selected)}, "
+            f"stale or repeated {sorted(selected - expected)}"
+        )
 
 
 def _shard_runtime_args(*, gate_name: str, label: str) -> tuple[str, ...]:
@@ -733,16 +708,19 @@ def _run_shards(
             *inner_plugin_args,
             *_shard_runtime_args(gate_name=gate_name, label=label),
         )
-        return_code = _run_pytest(args, attestation_sink)
-        if return_code:
-            failures.append((label, return_code))
+        execution = run_pytest_attested(args)
+        if attestation_sink is not None and execution.attestation is not None:
+            attestation_sink.append(execution.attestation)
+        if execution.return_code:
+            failures.append((label, execution.return_code))
 
     if failures:
         formatted = ", ".join(
             f"{label} (exit {return_code})" for label, return_code in failures
         )
         print(f"\n{gate_name} gate failed: {formatted}", file=sys.stderr)
-        raise SystemExit(1)
+        # The standalone backend command exposes pytest's status to its caller.
+        raise SystemExit(failures[0][1] if gate_name == _SUITES["backend"][0] else 1)
 
     print(f"\n{gate_name} gate passed in isolated domain processes.")
 
@@ -763,7 +741,6 @@ def _parse_cli(argv: Sequence[str]) -> argparse.Namespace:
         nargs="?",
         default="all",
         choices=(
-            *_SINGLE_PROCESS,
             *_SUITES,
             "all",
             "verify-linux-ci",
@@ -802,21 +779,10 @@ def _dispatch(
                 os.environ["XBL_TEST_COVERAGE"] = "1"
         return
 
-    if command in _SINGLE_PROCESS:
-        message, paths = _SINGLE_PROCESS[command]
-        print(message)
-        os.environ["MPLBACKEND"] = "Agg"
-        raise SystemExit(_run_pytest(paths, attestation_sink))
-
-    if command in {"ui", "llm"}:
-        print(f"Running {command.upper()} Tests...")
-    elif command == "platform":
-        print("Running Focused Cross-Platform Tests...")
     configure_headless_ui_env()
-    if command in _DOMAIN_CHECKS:
-        root, domains = _DOMAIN_CHECKS[command]
-        _assert_all_test_domains_declared(root=root, shards=domains)
     gate_name, shards = _SUITES[command]
+    if command in _SUITE_ROOTS:
+        _check_partition(_SUITE_ROOTS[command], shards)
     _run_shards(gate_name=gate_name, shards=shards, attestation_sink=attestation_sink)
 
 

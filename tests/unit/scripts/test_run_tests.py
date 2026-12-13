@@ -692,7 +692,9 @@ def _write_remote_linux_provenance(
     *,
     member_tree: str = "c" * 40,
 ) -> tuple[Path, Path]:
-    provenance_root = root / "source-provenance"
+    provenance_root = (
+        root / "p"
+    )  # Keep both real artifact names below Windows MAX_PATH.
     common = {
         "schema": ci_source_provenance.CI_SOURCE_PROVENANCE_SCHEMA,
         "event_name": "pull_request",
@@ -803,6 +805,39 @@ def test_linux_ci_evidence_verifier_fails_closed_for_missing_coverage(
 
     payload = json.loads(result_path.read_text(encoding="utf-8"))
     assert payload["exit_code"] == 1
+
+
+def test_unit_checks_nested_domains_before_starting_any_shard(
+    tmp_path, monkeypatch, pytest_calls
+):
+    monkeypatch.setattr(run_tests, "ROOT", tmp_path)
+    for name in ("backend", "scripts", "llm", "ui", "ui/unregistered"):
+        path = tmp_path / "tests/unit" / name / "test_extra.py"
+        path.parent.mkdir(parents=True)
+        path.touch()
+    with pytest.raises(RuntimeError, match="ui/unregistered"):
+        run_tests.main(["unit"])
+    assert not pytest_calls
+
+
+def test_backend_reports_pytest_timeout(monkeypatch):
+    monkeypatch.delenv("XBL_TEST_COVERAGE", raising=False)
+    monkeypatch.setattr(
+        run_tests,
+        "run_pytest_attested",
+        lambda args: run_tests.AttestedPytestRun(124, None),
+    )
+    assert run_tests.main(["backend"]) == 124
+
+
+def test_backend_uses_the_isolated_runner_and_requests_coverage(
+    monkeypatch, pytest_calls
+):
+    monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
+    run_tests._dispatch("backend", None)
+    [args] = pytest_calls
+    assert "tests/unit/backend" in args
+    assert "--cov=XBrainLab" in args
 
 
 def test_declared_integration_shards_cover_every_test_domain() -> None:
