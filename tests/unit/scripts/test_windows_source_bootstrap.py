@@ -270,55 +270,18 @@ def test_model_adapter_ctrl_c_requests_owned_cancellation() -> None:
 def test_declining_plan_does_not_start_mutating_setup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    environment = EnvironmentState(tmp_path / ".venv", "missing", "create")
-    plan = {
-        "source_checkout": str(tmp_path),
-        "python": "python.exe",
-        "compute": {"extra": "cpu", "reason": "test"},
-        "poetry": {"action": "install", "version": POETRY_VERSION},
-        "environment": {"path": str(environment.path), "action": "create"},
-        "model": {
-            "id": PRIMARY_LOCAL_MODEL_ID,
-            "revision": "revision",
-            "provider": "IBM",
-            "license": "Apache-2.0",
-            "estimated_download_gb": 6.82,
-            "download_required": True,
-            "cache": str(tmp_path / "models"),
-        },
-        "rag": {
-            "id": "sentence-transformers/all-MiniLM-L6-v2",
-            "revision": "pinned",
-            "source": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2",
-            "license": "Apache-2.0",
-            "estimated_download_gb": 0.10,
-            "download_required": True,
-            "cache": str(tmp_path / "rag" / "models"),
-        },
-    }
+    for name in ("pyproject.toml", "poetry.lock", "run.py"):
+        (tmp_path / name).touch()
+    for kind in ("DATA", "CACHE", "CONFIG", "LOG", "MODEL_CACHE", "RAG_CACHE"):
+        monkeypatch.setenv(f"XBRAINLAB_{kind}_DIR", str(tmp_path / kind))
+    monkeypatch.setattr(windows_setup, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(windows_setup, "_validate_bootstrap_python", lambda: None)
-    monkeypatch.setattr(windows_setup, "_validate_checkout", lambda _root: None)
     monkeypatch.setattr(windows_setup, "_nvidia_smi_output", lambda _root: "")
-    monkeypatch.setattr(
-        windows_setup,
-        "_inspect_environment",
-        lambda _path: environment,
-    )
-    monkeypatch.setattr(windows_setup, "user_data_dir", lambda: tmp_path / "data")
-    monkeypatch.setattr(windows_setup, "user_cache_dir", lambda: tmp_path / "cache")
-    monkeypatch.setattr(
-        windows_setup,
-        "user_model_cache_dir",
-        lambda: tmp_path / "models",
-    )
-    monkeypatch.setattr(
-        windows_setup,
-        "user_settings_path",
-        lambda: tmp_path / "settings.json",
-    )
     monkeypatch.setattr(windows_setup, "_resolve_poetry", lambda *_args: None)
-    monkeypatch.setattr(windows_setup, "_build_plan", lambda **_kwargs: plan)
+    usage = windows_setup.shutil.disk_usage(tmp_path)._replace(free=32 * 1024**3)
+    monkeypatch.setattr(windows_setup.shutil, "disk_usage", lambda _path: usage)
     monkeypatch.setattr("builtins.input", lambda _prompt: "no")
     monkeypatch.setattr(
         windows_setup,
@@ -331,9 +294,12 @@ def test_declining_plan_does_not_start_mutating_setup(
         lambda **_kwargs: pytest.fail("decline must not start setup"),
     )
 
+    before = set(tmp_path.iterdir())
     assert windows_setup.main([]) == 10
-    assert not environment.path.exists()
-    assert not (tmp_path / "models").exists()
+    output = capsys.readouterr().out
+    assert PRIMARY_LOCAL_MODEL_ID in output
+    assert windows_setup.RAG_EMBEDDING_SPEC.repo_id in output
+    assert set(tmp_path.iterdir()) == before
 
 
 def test_invalid_environment_is_preserved_by_rename(tmp_path: Path) -> None:
