@@ -521,37 +521,31 @@ class InternalEventStepMixin(WizardStepHost):
             return f"{total} events" if total >= 0 else ""
         return ""
 
-    def _target_eeg_event_choices(self) -> list[tuple[str, str]]:
-        rows = self._target_eeg_event_rows()
-        choices: list[tuple[str, str]] = []
-        for row in sorted(rows, key=self._target_event_sort_key):
-            code = internal_event_code_from_row(row)
-            if not code:
-                continue
-            count = self._event_count_text(row)
-            use_as = str(row.get("use_as") or row.get("reason") or "").strip()
-            detail = " · ".join(part for part in [use_as, count] if part)
-            display = f"{code} · {detail}" if detail else code
-            choices.append((display, code))
-        return choices
-
-    def _target_eeg_event_rows(self) -> list[dict[str, Any]]:
+    def _index_target_events(self) -> None:
+        """Index the fixed EEG evidence once, independently of editable roles."""
         payload = self._internal_event_preview_payload()
-        rows: list[dict[str, Any]] = []
+        self._target_rows: list[dict[str, Any]] = []
+        self._target_rows_by_code: dict[str, dict[str, Any]] = {}
         for key in ("not_used_events", "candidate_label_events", "candidate_events"):
-            value = payload.get(key)
-            if isinstance(value, list):
-                rows.extend(item for item in value if isinstance(item, dict))
-        return rows
+            rows = payload.get(key)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if isinstance(row, dict):
+                    self._target_rows.append(row)
+                    # The first evidence for a code wins, before display sorting.
+                    if code := internal_event_code_from_row(row):
+                        self._target_rows_by_code.setdefault(code, row)
 
-    def _target_event_row(self, code: str) -> dict[str, Any]:
-        target = str(code or "").strip()
-        if not target:
-            return {}
-        for row in self._target_eeg_event_rows():
-            if internal_event_code_from_row(row) == target:
-                return row
-        return {}
+        self._target_choices: list[tuple[str, str]] = []
+        for row in sorted(self._target_rows, key=self._target_event_sort_key):
+            code = internal_event_code_from_row(row)
+            if code:
+                use_as = str(row.get("use_as") or row.get("reason") or "").strip()
+                display = " · ".join(
+                    filter(None, (code, use_as, self._event_count_text(row)))
+                )
+                self._target_choices.append((display, code))
 
     def _target_event_sort_key(self, row: dict[str, Any]) -> tuple[int, str]:
         use_as = str(row.get("use_as") or row.get("reason") or "").lower()

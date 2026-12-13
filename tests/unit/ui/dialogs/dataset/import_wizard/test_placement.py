@@ -867,3 +867,76 @@ def test_eeg_event_targets_remain_per_recording_until_checkbox_edit(qtbot, saved
         for path in paths.values():
             assert choices[path]["target_event_codes"] == targets
             assert choices[path]["anchor"] == targets[0]
+
+
+def test_repeated_event_code_keeps_first_evidence_before_display_sort(qtbot):
+    path = "/tmp/source/A01T.mat"
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(path),
+        preview={
+            "label_carrier_preview": [
+                {
+                    "path": path,
+                    "selected_label_field": "classlabel",
+                    "selected_anchor": "769",
+                    "placement_method": "eeg_event",
+                    "label_row_count": 3,
+                }
+            ],
+            "internal_event_preview": {
+                "not_used_events": [{"code": "769", "event_count": 3}],
+                "candidate_label_events": [
+                    {"event_code": "769", "use_as": "Class label", "event_count": 55},
+                    {"event_code": "770", "use_as": "Class label"},
+                ],
+            },
+        },
+    )
+    _show_step(dialog, "Match Labels")
+    assert "3 selected EEG events" in dialog.placement_status_label.text()
+    dialog.target_event_buttons["770"].click()
+    assert "unknown count" in dialog.target_event_status_label.text()
+    assert "selected EEG events" not in dialog.placement_status_label.text()
+    assert dialog.get_result()["choices"]["label_carrier_choices"][path][
+        "target_event_codes"
+    ] == ["769", "770"]
+
+
+def test_removing_carrier_updates_inferred_targets_and_label_row_count(qtbot):
+    paths = ["/tmp/source/A01T.mat", "/tmp/source/A02T.mat"]
+    dialog = _make_dialog(
+        qtbot,
+        scan_result={
+            "source_path": "/tmp/source",
+            "label_carriers": paths,
+            "eeg_files": [path.replace(".mat", ".gdf") for path in paths],
+        },
+        preview={
+            "label_carrier_preview": [
+                {
+                    "path": path,
+                    "selected_label_field": "classlabel",
+                    "selected_anchor": "trial order",
+                    "label_row_count": "2",
+                    "placement_method": "eeg_event",
+                }
+                for path in paths
+            ],
+            "internal_event_preview": {
+                "candidate_label_events": [
+                    {"code": code, "event_count": 2, "use_as": "Class label"}
+                    for code in ("769", "770")
+                ]
+            },
+        },
+    )
+    _show_step(dialog, "Load Labels")
+    assert "4 label rows" in dialog.placement_status_label.text()
+    assert all(button.isChecked() for button in dialog.target_event_buttons.values())
+    _click_button(dialog, "Remove file")
+    _show_step(dialog, "Match Labels")
+    assert "2 label rows" in dialog.placement_status_label.text()
+    assert dialog.target_event_buttons["769"].isChecked()
+    assert not dialog.target_event_buttons["770"].isChecked()
+    assert len(dialog.get_result()["choices"]["excluded_label_carriers"]) == 1

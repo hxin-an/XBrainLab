@@ -152,14 +152,11 @@ class DataInterpretationPreviewDialog(
         self.time_field_check_label: QLabel
         self.time_field_preview_empty_label: QLabel
         self.time_field_preview_caption_label: QLabel
-        self.time_field_preview_row_widgets: list[QFrame]
         self.time_field_preview_row_labels: list[tuple[QLabel, QLabel]]
         self.placement_status_label: QLabel
         self.placement_detail_stack: QStackedWidget
         self.placement_method_buttons: dict[str, QRadioButton]
-        self.placement_method_option_frames: dict[str, QFrame]
         self.target_event_buttons: dict[str, QCheckBox]
-        self.target_event_option_frames: dict[str, QFrame]
         self.event_value_editor: EventValueDecisionEditor | None = None
         self.save_recipe_check: QPushButton
         self.file_tree: RecordingMetadataTable
@@ -205,9 +202,6 @@ class DataInterpretationPreviewDialog(
         self._target_event_code_selection: list[str] | None = None
         self._time_model_rule_touched = False
         self._event_detail_widgets: list[QWidget] = []
-        self._match_advanced_visible = False
-        self._match_advanced_widgets: list[QWidget] = []
-        self._tree_column_specs: dict[int, tuple[int, ...]] = {}
         self._label_rule_controls_changed = False
         self._save_recipe_preference: bool | None = None
         self._label_sources = LabelSourceState.from_review(
@@ -400,10 +394,7 @@ class DataInterpretationPreviewDialog(
             or [],
             self._initial_choices.get("metadata_overrides"),
         )
-        self._fit_tree_columns(
-            self.file_tree,
-            (260, 110, 120, 150, 70),
-        )
+        self._configure_tree(self.file_tree)
         self._fit_compact_tree_height(self.file_tree, min_height=86)
         metadata_table_card = QFrame()
         metadata_table_card.setObjectName("DataImportCard")
@@ -460,6 +451,7 @@ class DataInterpretationPreviewDialog(
                 action=self.match_advanced_toggle,
             )
         )
+        self._index_target_events()
         self._load_carrier_plans()
 
         label_source_card, label_source_layout = self._card("Label source")
@@ -514,9 +506,6 @@ class DataInterpretationPreviewDialog(
         )
         self.event_layout.addWidget(self.event_tree)
         label_panel_layout.addWidget(self.event_group)
-        self._refresh_event_detail_view()
-        if hasattr(self, "internal_event_status_label"):
-            self.internal_event_status_label.setText(self._internal_event_status_text())
         self._refresh_label_source_mode()
         self._set_match_advanced_visible(False)
         label_panel_layout.addStretch()
@@ -619,21 +608,18 @@ class DataInterpretationPreviewDialog(
         self._fit_all_tree_columns_to_viewport()
 
     def _register_match_advanced_widget(self, widget: QWidget) -> None:
-        self._match_advanced_widgets.append(widget)
-        widget.setVisible(self._match_advanced_visible)
+        widget.setProperty("advancedEvidence", True)
+        widget.setVisible(self.match_advanced_toggle.isChecked())
 
     def _set_match_advanced_visible(self, visible: bool) -> None:
-        self._match_advanced_visible = bool(visible)
-        live_widgets: list[QWidget] = []
-        for widget in self._match_advanced_widgets:
-            try:
-                widget.setVisible(self._match_advanced_visible)
-            except RuntimeError:
-                continue
-            live_widgets.append(widget)
-        self._match_advanced_widgets = live_widgets
+        # Detached event tables are deleted on the next Qt turn. Only update
+        # descendants of the current tables, without keeping old wrappers.
+        for panel in (self.placement_detail_stack, self.event_group):
+            for label in panel.findChildren(QLabel):
+                if label.property("advancedEvidence"):
+                    label.setVisible(visible)
         if self.event_value_editor is not None:
-            self.event_value_editor.set_advanced_visible(self._match_advanced_visible)
+            self.event_value_editor.set_advanced_visible(visible)
         self._sync_scroll_policy()
 
     def _apply_initial_step(self) -> None:
@@ -776,57 +762,35 @@ class DataInterpretationPreviewDialog(
         return frame
 
     def _refresh_label_source_mode(self) -> None:
-        if not hasattr(self, "label_source_mode_combo"):
-            return
         self._refresh_event_detail_view()
-        mode = self._label_source_mode()
-        use_loaded = mode == "loaded_label_files"
-        has_event_details = bool(
-            self._event_role_items
-            or self._original_class_names
-            or self._event_detail_widgets
-        )
-        has_class_map = bool(self._original_class_names)
-
-        if hasattr(self, "pairing_status_label"):
-            self.pairing_status_label.setText(self._pairing_summary_text())
-        is_bids_source = self._is_bids_source()
-        fallback_visible = use_loaded and self._should_show_label_table_fallback()
-        if hasattr(self, "pairing_card"):
-            self.pairing_card.setVisible(use_loaded and not is_bids_source)
-        if hasattr(self, "label_values_card"):
-            self.label_values_card.setVisible(use_loaded and not fallback_visible)
+        external = self._label_source_mode() == "loaded_label_files"
+        bids = self._is_bids_source()
+        reason = self._label_table_fallback_reason()
+        fallback = external and bool(reason)
+        show_values = external and not fallback
+        self.pairing_status_label.setText(self._pairing_summary_text(reason))
+        self.pairing_card.setVisible(external and not bids)
+        self.label_values_card.setVisible(show_values)
         if self.event_value_editor is not None:
             self.event_value_editor.setVisible(
-                use_loaded
-                and not fallback_visible
-                and self.event_value_editor.has_rows()
+                show_values and self.event_value_editor.has_rows()
             )
-        if hasattr(self, "placement_card"):
-            self.placement_card.setVisible(
-                use_loaded and not fallback_visible and not is_bids_source
+        self.placement_card.setVisible(show_values and not bids)
+        if self.label_values_card_title is not None:
+            self.label_values_card_title.setText(
+                "BIDS label values" if bids else "Label values and placement"
             )
-        label_values_card_title = getattr(self, "label_values_card_title", None)
-        if label_values_card_title is not None:
-            label_values_card_title.setText(
-                "BIDS label values" if is_bids_source else "Label values and placement"
-            )
-        self._refresh_label_table_fallback()
-        if hasattr(self, "internal_event_card"):
-            internal_details_available = bool(
-                any(self._internal_event_rows())
-                or self._event_role_items
-                or self._original_class_names
-            )
-            self.internal_event_card.setVisible(
-                (not use_loaded) and not internal_details_available
-            )
-        if hasattr(self, "event_group"):
-            self.event_group.setVisible(
-                has_event_details
-                and (not fallback_visible)
-                and (not use_loaded or has_class_map)
-            )
+        self._refresh_label_table_fallback(reason)
+
+        details = self._event_role_items or self._original_class_names
+        self.internal_event_card.setVisible(
+            not external and not details and not any(self._internal_event_rows())
+        )
+        self.event_group.setVisible(
+            bool(details or self._event_detail_widgets)
+            and not fallback
+            and (not external or bool(self._original_class_names))
+        )
         self._sync_scroll_policy()
 
     def _handle_label_source_mode_changed(self, *_args: Any) -> None:
@@ -861,7 +825,7 @@ class DataInterpretationPreviewDialog(
         )
         if not uses_external_value_editor and not unread_bids_events:
             self._populate_event_tree()
-        self._fit_tree_columns(self.event_tree, (220, 150, 420))
+        self._configure_tree(self.event_tree)
         self._fit_event_tree_height()
         if self._label_source_mode() == "internal_events" and not unread_bids_events:
             self._build_internal_event_rules_view()
@@ -906,7 +870,7 @@ class DataInterpretationPreviewDialog(
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(10)
-        self.pairing_status_label = QLabel(self._pairing_summary_text())
+        self.pairing_status_label = QLabel()
         self.pairing_status_label.setObjectName("DataImportPairingSummary")
         self.pairing_status_label.setWordWrap(True)
         header.addWidget(self.pairing_status_label, stretch=1)
@@ -1026,10 +990,8 @@ class DataInterpretationPreviewDialog(
         )
         layout.addWidget(selector, stretch=3)
 
-        badge_text, badge_state = self._pairing_badge_text(selector)
-        badge = QLabel(badge_text)
+        badge = QLabel()
         badge.setObjectName("DataImportPairingBadge")
-        badge.setProperty("pairingState", badge_state)
         badge.setFixedWidth(92)
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._eeg_label_status_widgets[eeg_file] = badge
@@ -1064,36 +1026,27 @@ class DataInterpretationPreviewDialog(
             if selector.currentIndex() != index:
                 with QSignalBlocker(selector):
                     selector.setCurrentIndex(index)
-        if hasattr(self, "pairing_status_label"):
-            self.pairing_status_label.setText(self._pairing_summary_text())
-        self._refresh_label_rule_status()
+        reason = self._label_table_fallback_reason()
+        self.pairing_status_label.setText(self._pairing_summary_text(reason))
+        self._refresh_label_rule_status(reason)
 
-    def _refresh_pairing_badges(self) -> None:
+    def _refresh_pairing_badges(self, fallback: str) -> None:
+        paired = ("Needs setup", "review") if fallback else ("Paired", "matched")
         for eeg_file, selector in self._eeg_label_widgets.items():
-            badge = self._eeg_label_status_widgets.get(eeg_file)
-            if badge is None:
-                continue
-            badge_text, badge_state = self._pairing_badge_text(selector)
-            badge.setText(badge_text)
-            badge.setProperty("pairingState", badge_state)
-            style = badge.style()
-            if style is not None:
-                style.unpolish(badge)
-                style.polish(badge)
+            badge = self._eeg_label_status_widgets[eeg_file]
+            text, state = (
+                paired if selector.currentData() else ("Needs label", "review")
+            )
+            if badge.text() != text:
+                badge.setText(text)
+            if badge.property("pairingState") != state:
+                badge.setProperty("pairingState", state)
+                style = badge.style()
+                if style is not None:
+                    style.unpolish(badge)
+                    style.polish(badge)
 
-    def _pairing_badge_text(self, selector: QComboBox) -> tuple[str, str]:
-        if not bool(selector.currentData()):
-            return "Needs label", "review"
-        fallback_reason = (
-            self._label_table_fallback_reason()
-            if hasattr(self, "rule_label_field_combo")
-            else ""
-        )
-        if fallback_reason:
-            return "Needs setup", "review"
-        return "Paired", "matched"
-
-    def _pairing_summary_text(self) -> str:
+    def _pairing_summary_text(self, fallback_reason: str) -> str:
         if not self._carrier_plans:
             return "No label files loaded."
         total = len(self._recording_keys)
@@ -1105,11 +1058,6 @@ class DataInterpretationPreviewDialog(
             parts.append(f"{needs_review} need label")
         if unassigned:
             parts.append(f"{unassigned} unused label file(s)")
-        fallback_reason = (
-            self._label_table_fallback_reason()
-            if hasattr(self, "rule_label_field_combo")
-            else ""
-        )
         if fallback_reason:
             parts.append("label format needs conversion")
         elif len(parts) == 1:
@@ -1635,17 +1583,12 @@ class DataInterpretationPreviewDialog(
             return
         self.file_tree.apply_parsed_values(results)
 
-    def _fit_tree_columns(
-        self,
-        tree: QTreeWidget,
-        widths: tuple[int, ...],
-    ) -> None:
+    def _configure_tree(self, tree: QTreeWidget) -> None:
         tree.setTextElideMode(Qt.TextElideMode.ElideRight)
         tree.setWordWrap(False)
         tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         tree.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._apply_tree_palette(tree)
-        self._tree_column_specs[id(tree)] = widths
         header = tree.header()
         if header is None:
             return
@@ -1654,23 +1597,17 @@ class DataInterpretationPreviewDialog(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
         header.setStretchLastSection(False)
-        for column in range(len(widths)):
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self._fit_tree_columns_to_viewport(tree)
 
     def _fit_all_tree_columns_to_viewport(self) -> None:
-        for tree_name in (
-            "file_tree",
-            "event_tree",
-        ):
-            tree = getattr(self, tree_name, None)
-            if isinstance(tree, QTreeWidget):
+        for name in ("file_tree", "event_tree"):
+            if isinstance(tree := getattr(self, name, None), QTreeWidget):
                 self._fit_tree_columns_to_viewport(tree)
 
     def _fit_tree_columns_to_viewport(self, tree: QTreeWidget) -> None:
-        widths = self._tree_column_specs.get(id(tree))
-        if not widths:
-            return
+        metadata = tree is self.file_tree
+        widths = (260, 110, 120, 150, 70) if metadata else (220, 150, 420)
         viewport = tree.viewport()
         if viewport is None:
             return
@@ -1681,66 +1618,25 @@ class DataInterpretationPreviewDialog(
             viewport.width(),
             min_width=min_width,
         )
-        self._apply_widget_column_minimums(tree, scaled, min_width, viewport.width())
+        if not metadata and self._event_role_items:
+            # Only the final event column contains embedded selectors. Reserve
+            # their current captions, borrowing from the widest column first.
+            needed = max(
+                widget.fontMetrics().horizontalAdvance(widget.currentText()) + 42
+                for widget, _, _ in self._event_role_items
+            )
+            if scaled[2] < needed <= viewport.width() - 2 * min_width:
+                deficit = needed - scaled[2]
+                for index in sorted((0, 1), key=scaled.__getitem__, reverse=True):
+                    shrink = min(scaled[index] - min_width, deficit)
+                    scaled[index] -= shrink
+                    deficit -= shrink
+                scaled[2] = needed
         for column, width in enumerate(scaled):
             tree.setColumnWidth(column, width)
         scrollbar = tree.horizontalScrollBar()
         if scrollbar is not None:
             scrollbar.setRange(0, 0)
-
-    @staticmethod
-    def _apply_widget_column_minimums(
-        tree: QTreeWidget,
-        widths: list[int],
-        min_width: int,
-        available_width: int,
-    ) -> None:
-        required = [min_width for _ in widths]
-        header_item = tree.headerItem()
-        for column in range(min(tree.columnCount(), len(widths))):
-            if header_item is not None and header_item.text(column) == "Label file":
-                required[column] = max(required[column], 96)
-        for row in range(tree.topLevelItemCount()):
-            item = tree.topLevelItem(row)
-            if item is None:
-                continue
-            for column in range(min(tree.columnCount(), len(widths))):
-                widget = tree.itemWidget(item, column)
-                if not isinstance(widget, QComboBox):
-                    continue
-                text_width = widget.fontMetrics().horizontalAdvance(
-                    widget.currentText()
-                )
-                required[column] = max(required[column], text_width + 42)
-
-        if sum(required) > available_width:
-            return
-
-        deficits = [
-            max(required_width - widths[index], 0)
-            for index, required_width in enumerate(required)
-        ]
-        deficit = sum(deficits)
-        if deficit <= 0:
-            return
-        for index, required_width in enumerate(required):
-            widths[index] = max(widths[index], required_width)
-
-        shrink_order = sorted(
-            range(len(widths)),
-            key=lambda index: widths[index] - required[index],
-            reverse=True,
-        )
-        remaining = deficit
-        for index in shrink_order:
-            capacity = max(widths[index] - required[index], 0)
-            if capacity <= 0:
-                continue
-            shrink = min(capacity, remaining)
-            widths[index] -= shrink
-            remaining -= shrink
-            if remaining <= 0:
-                break
 
     def _fit_metadata_tree_height(self) -> None:
         if not hasattr(self, "file_tree"):
@@ -1775,20 +1671,13 @@ class DataInterpretationPreviewDialog(
     ) -> None:
         tree.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         row_count = max(1, tree.topLevelItemCount())
-        row_heights = [tree.sizeHintForRow(index) for index in range(row_count)]
-        positive_row_heights = [height for height in row_heights if height > 0]
-        row_height = (
-            max(positive_row_heights) + row_height_extra
-            if positive_row_heights
-            else 23 + row_height_extra
-        )
+        heights = (tree.sizeHintForRow(i) for i in range(row_count))
+        row_height = max((h for h in heights if h > 0), default=23) + row_height_extra
         header = tree.header()
         header_height = header.height() if header is not None else 28
         frame_padding = tree.frameWidth() * 2
         target_height = header_height + (row_count * row_height) + frame_padding + 4
-        bounded_height = max(target_height, min_height)
-        tree.setMinimumHeight(bounded_height)
-        tree.setMaximumHeight(bounded_height)
+        tree.setFixedHeight(max(target_height, min_height))
 
     @staticmethod
     def _apply_tree_palette(tree: QTreeWidget) -> None:
@@ -2058,6 +1947,8 @@ class DataInterpretationPreviewDialog(
                     self._recording_keys,
                 )
             self._carrier_plans[key] = draft
+        self._carrier_label_rows = self._active_label_row_count()
+        self._carrier_target_codes = self._default_event_order_target_codes()
 
     def _edited_choices(self) -> dict[str, Any]:
         choices: dict[str, Any] = {}
@@ -2163,15 +2054,10 @@ class DataInterpretationPreviewDialog(
         selector.setEditable(True)
         selector.setPlaceholderText("Optional class name")
         selector.setToolTip("Edit the class label used for training and recipe replay.")
-        seen_values: set[str] = set()
         if not current_value:
             selector.addItem("", "")
-            seen_values.add("")
         for display, value in self._class_label_choices(current_value):
-            if value in seen_values:
-                continue
             selector.addItem(display, value)
-            seen_values.add(value)
         current_index = selector.findData(current_value)
         if current_index >= 0:
             selector.setCurrentIndex(current_index)
@@ -2268,19 +2154,32 @@ class DataInterpretationPreviewDialog(
             global_rules["anchor"] = self._placement_alignment()
         defaults = (
             self._event_order_target_codes()
-            if placement == "eeg_event" and self._target_eeg_event_choices()
+            if placement == "eeg_event" and self._target_choices
             else []
         )
+        rule = global_rules if self._label_rule_controls_changed else {}
+        explicit_time = (
+            self._combo_current_data(self.rule_time_model_combo)
+            if placement == "time_field"
+            else ""
+        )
         for key, draft in self._carrier_plans.items():
-            rule = global_rules if self._label_rule_controls_changed else {}
             codes: list[str] = []
             if placement == "eeg_event":
                 codes = draft.event_targets(self._target_event_code_selection, defaults)
+            fallback = (
+                str(draft.original.get("time_model") or "").strip() or "trial_order"
+            )
+            time_model = explicit_time or fallback
+            if placement != "eeg_event" and not explicit_time:
+                time_model = CarrierPlacementDraft.anchor_time_model(
+                    global_rules["anchor"], draft.original, fallback=fallback
+                )
             changes = draft.edited_choices(
                 rule,
                 placement=placement,
                 duration_field=duration_field,
-                time_model=self._time_model_for_current_label_choice(draft.original),
+                time_model=time_model,
                 target_codes=codes,
                 decisions=value_decisions.get(key),
             )
@@ -2292,23 +2191,6 @@ class DataInterpretationPreviewDialog(
     def _combo_current_data(selector: QComboBox) -> str:
         value = selector.currentData()
         return str(value).strip() if value is not None else ""
-
-    def _time_model_for_current_label_choice(self, original: dict[str, Any]) -> str:
-        original_time_model = str(original.get("time_model") or "").strip()
-        placement_method = self._placement_method
-        if placement_method == "time_field" and hasattr(
-            self,
-            "rule_time_model_combo",
-        ):
-            explicit = self._combo_current_data(self.rule_time_model_combo)
-            if explicit:
-                return explicit
-        fallback = original_time_model or "trial_order"
-        if placement_method == "eeg_event":
-            return fallback
-        return CarrierPlacementDraft.anchor_time_model(
-            self._placement_alignment(), original, fallback=fallback
-        )
 
     @staticmethod
     def _remap_choices(selectors: dict[str, QComboBox]) -> dict[str, str]:
@@ -2380,9 +2262,8 @@ class DataInterpretationPreviewDialog(
             self.save_recipe_check.setEnabled(can_submit)
             preferred = self._save_recipe_preference
             checked = can_submit and (preferred if preferred is not None else False)
-            was_blocked = self.save_recipe_check.blockSignals(True)
-            self.save_recipe_check.setChecked(checked)
-            self.save_recipe_check.blockSignals(was_blocked)
+            with QSignalBlocker(self.save_recipe_check):
+                self.save_recipe_check.setChecked(checked)
             self.save_recipe_check.setText(self._pending_recipe_action_text(checked))
 
     def _sync_next_button_state(self) -> None:

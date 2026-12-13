@@ -36,7 +36,6 @@ from XBrainLab.ui.components.presentation import ElidingLabel
 from XBrainLab.ui.dialogs.dataset.review_import_presenter import (
     SubmissionFacts,
     SubmissionProjection,
-    ValidationActionItem,
     eeg_data_summary,
     internal_label_placement_summary,
     label_source_summary,
@@ -264,7 +263,7 @@ class ReviewImportStepMixin(WizardStepHost):
         if (
             not self._label_sources.skip_labels
             and self._label_source_mode() == "loaded_label_files"
-            and self._active_label_carrier_count() <= 0
+            and not self._carrier_plans
         ):
             label_source_status = "Missing"
         label_placement_status = (
@@ -552,7 +551,7 @@ class ReviewImportStepMixin(WizardStepHost):
             )
         if mode == "loaded_label_files":
             if (
-                self._active_label_carrier_count() <= 0
+                not self._carrier_plans
                 or self._should_show_label_table_fallback()
                 or self._incomplete_label_pairing() is not None
             ):
@@ -563,8 +562,6 @@ class ReviewImportStepMixin(WizardStepHost):
                     return True
                 if self._is_bids_source():
                     return False
-        if not hasattr(self, "_placement_method"):
-            return False
         label_field = self._combo_current_data(self.rule_label_field_combo)
         use_as = self._combo_current_data(self.rule_use_as_combo)
         granularity = self._label_granularity
@@ -618,15 +615,13 @@ class ReviewImportStepMixin(WizardStepHost):
 
     def _edited_choices_can_resolve_blocker(self) -> bool:
         """Only recheck edits that target at least one current blocker."""
-        edited_targets = self._edited_action_targets()
-        if not edited_targets:
-            return False
-
         review = self._validation_review
-        if not review.is_valid:
-            return False
         blocking_targets = review.blocking_action_targets
-        return bool(blocking_targets) and blocking_targets.issubset(edited_targets)
+        return (
+            review.is_valid
+            and bool(blocking_targets)
+            and blocking_targets.issubset(self._edited_action_targets())
+        )
 
     def _edited_action_targets(self) -> set[str]:
         choices = self._edited_choices()
@@ -675,24 +670,6 @@ class ReviewImportStepMixin(WizardStepHost):
             self._render_review_import_rows()
             self._settle_review_step_layout()
 
-    def _default_review_action_row(self) -> tuple[str, str, str, str]:
-        review = self._validation_review
-        if (not review.is_valid or review.decision == "blocked") and not (
-            self._review_ready_for_recheck()
-        ):
-            return (
-                "Review and Import",
-                "Import requirements are incomplete",
-                "Blocking items must be resolved before the data can be imported.",
-                "Resolve the action items below, then import.",
-            )
-        return (
-            "Review and Import",
-            "Ready to import",
-            "No blocking review items.",
-            "Confirm and apply when the summary matches your data.",
-        )
-
     def _review_eeg_data_text(self) -> str:
         names = list(self._recording_keys.values())
         return eeg_data_summary(
@@ -708,7 +685,7 @@ class ReviewImportStepMixin(WizardStepHost):
             source_mode=self._label_source_mode(),
             internal_candidate_count=len(self._original_class_names)
             or len(self._event_role_items),
-            active_carrier_count=self._active_label_carrier_count(),
+            active_carrier_count=len(self._carrier_plans),
             has_bids_events=self._has_bids_events(),
             has_extra_sources=bool(self._label_sources.extra_sources),
         )
@@ -724,7 +701,7 @@ class ReviewImportStepMixin(WizardStepHost):
                 selected_class_count=len(self._original_class_names),
                 event_role_count=len(self._event_role_items),
             )
-        if self._active_label_carrier_count() <= 0:
+        if not self._carrier_plans:
             return "No external labels selected"
         if self._should_show_label_table_fallback():
             return "Label format needs conversion before matching labels to EEG"
@@ -742,9 +719,6 @@ class ReviewImportStepMixin(WizardStepHost):
             if unresolved:
                 return f"{len(unresolved)} event values need review"
             return f"{field} · {method} · {editor.row_count()} event values reviewed"
-        if not hasattr(self, "_placement_method"):
-            return self._label_rule_status_text()
-
         field = self.rule_label_field_combo.currentText().strip() or "Label field"
         method = self._placement_method
         method_text = self._placement_method_text().strip()
@@ -764,7 +738,21 @@ class ReviewImportStepMixin(WizardStepHost):
         if method == "event_code":
             code_field = self._placement_alignment_text().strip()
             return f"{field} · {method_text} · event code field {code_field}"
-        return self._label_rule_status_text()
+        # An unrecognized saved method still needs its original review wording.
+        total = len(self._recording_keys)
+        matched = self._matched_eeg_pair_count()
+        missing = max(total - matched, 0)
+        suffix = f"{missing} need review" if missing else "all covered"
+        return " · ".join(
+            (
+                f"{matched}/{total} paired",
+                self.rule_label_field_combo.currentText(),
+                f"{self._placement_method_text()} · time field "
+                f"{self._placement_alignment_text()}",
+                self.rule_use_as_combo.currentText(),
+                suffix,
+            )
+        )
 
     def _resource_check_status_row(self) -> dict[str, str]:
         preflight = self._current_resource_preflight()
@@ -837,78 +825,46 @@ class ReviewImportStepMixin(WizardStepHost):
             return f"{int(number)} {unit}"
         return f"{number:.1f} {unit}"
 
-    def _active_label_carrier_count(self) -> int:
-        return len(self._carrier_plans)
-
     def _populate_review_action_cards(self) -> None:
-        rows = merge_review_rows(self._primary_review_rows())
-        if not rows:
-            if self.decision == "blocked" and not self._review_ready_for_recheck():
-                rows = [self._default_review_action_row()]
-            else:
-                self.review_actions_panel.setVisible(False)
-                return
-        self.review_actions_panel.setVisible(True)
-        grouped: dict[str, list[tuple[str, str, str, str]]] = {}
-        for target_step, issue, impact, next_action in rows:
-            group_title = self._review_action_group_title(
-                target_step,
-                issue,
-                impact,
-                next_action,
-            )
-            if not group_title:
-                continue
-            grouped.setdefault(group_title, []).append(
-                (target_step, issue, impact, next_action)
-            )
-        if not grouped:
-            self.review_actions_panel.setVisible(False)
+        """The validated decision determines one heading for all primary actions."""
+        review = self._validation_review
+        blocked = not review.is_valid or review.decision == "blocked"
+        if (
+            not blocked and review.decision != "needs_confirmation"
+        ) or self._review_ready_for_recheck():
+            self.review_actions_panel.hide()
             return
-        for group_title in (
-            "Cannot import yet",
-            "Needs your decision",
-        ):
-            items = grouped.get(group_title)
-            if not items:
-                continue
-            group_card, group_layout = self._card(group_title)
-            for target_step, issue, impact, next_action in items:
-                group_layout.addWidget(
-                    self._action_item_card(target_step, issue, impact, next_action)
+        rows: list[ReviewRow] = []
+        if review.is_valid:
+            severity = "blocked" if blocked else "needs_confirmation"
+            actions = [
+                item.to_review_row() for item in review.items_with_severity(severity)
+            ]
+            rows = merge_review_rows(
+                self._unresolved_review_rows(
+                    compact_review_rows(actions), recheck=False
                 )
-            self.review_actions_layout.addWidget(group_card)
+            )
+        if not rows and (not review.is_valid or self.decision == "blocked"):
+            rows = [
+                (
+                    "Review and Import",
+                    "Import requirements are incomplete",
+                    "Blocking items must be resolved before the data can be imported.",
+                    "Resolve the action items below, then import.",
+                )
+            ]
+        self.review_actions_panel.setVisible(bool(rows))
+        if rows:
+            title = "Cannot import yet" if blocked else "Needs your decision"
+            card, layout = self._card(title)
+            for row in rows:
+                layout.addWidget(self._action_item_card(*row))
+            self.review_actions_layout.addWidget(card)
 
     def _refresh_review_action_cards(self) -> None:
-        """Rebuild first-layer actions from the current visible wizard choices."""
-        while self.review_actions_layout.count():
-            item = self.review_actions_layout.takeAt(0)
-            if item is None:
-                continue
-            widget = item.widget()
-            if widget is None:
-                continue
-            widget.hide()
-            widget.setParent(None)
-            widget.deleteLater()
+        self._clear_layout(self.review_actions_layout)
         self._populate_review_action_cards()
-
-    def _review_action_group_title(
-        self,
-        _target_step: str,
-        _issue: str,
-        _impact: str,
-        _next_action: str,
-    ) -> str:
-        submission = self._submission_projection()
-        if submission.recheck_kind is not None:
-            return ""
-        review = self._validation_review
-        if not review.is_valid or review.decision == "blocked":
-            return "Cannot import yet"
-        if review.decision == "needs_confirmation":
-            return "Needs your decision"
-        return ""
 
     def _action_item_card(
         self,
@@ -1167,26 +1123,6 @@ class ReviewImportStepMixin(WizardStepHost):
                 final_step and bool(self.confirmation_label.text())
             )
 
-    def _primary_review_rows(self) -> list[ReviewRow]:
-        review = self._validation_review
-        if not review.is_valid:
-            rows = [self._default_review_action_row()]
-        elif review.decision == "blocked":
-            rows = self._action_item_review_rows(review.items_with_severity("blocked"))
-        elif review.decision == "needs_confirmation":
-            rows = self._action_item_review_rows(
-                review.items_with_severity("needs_confirmation")
-            )
-        else:
-            rows = []
-        return self._unresolved_review_rows(compact_review_rows(rows))
-
-    @staticmethod
-    def _action_item_review_rows(
-        action_items: tuple[ValidationActionItem, ...],
-    ) -> list[ReviewRow]:
-        return [item.to_review_row() for item in action_items]
-
     def _current_review_row(self, row: ReviewRow) -> ReviewRow:
         """Replace stale backend pairing counts with the user's current mapping."""
         target_step, issue, impact, next_action = row
@@ -1204,11 +1140,15 @@ class ReviewImportStepMixin(WizardStepHost):
             impact = current_reason
         return target_step, issue, impact, next_action
 
-    def _unresolved_review_rows(self, rows: list[ReviewRow]) -> list[ReviewRow]:
+    def _unresolved_review_rows(
+        self, rows: list[ReviewRow], *, recheck: bool = True
+    ) -> list[ReviewRow]:
         if not rows:
             return []
         resolved = (
-            self._edited_action_targets() if self._review_ready_for_recheck() else set()
+            self._edited_action_targets()
+            if recheck and self._review_ready_for_recheck()
+            else set()
         )
         eeg_options = self._recipe_remap_options("eeg_file")
         label_options = self._recipe_remap_options("label_carrier")
