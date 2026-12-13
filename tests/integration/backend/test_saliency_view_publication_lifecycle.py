@@ -928,12 +928,12 @@ def test_terminal_refresh_failure_retries_delivery_from_public_state_reads(
         manager = service.study.training_manager
         original_build = service.state_snapshot.build
 
-        def fail_first_terminal_refresh(*, last_error=None):
+        def fail_first_terminal_refresh(**kwargs):
             status = manager.get_post_training_saliency_status()
             if status.phase.terminal and not terminal_refresh_failed.is_set():
                 terminal_refresh_failed.set()
                 raise RuntimeError("transient terminal snapshot failure")
-            return original_build(last_error=last_error)
+            return original_build(**kwargs)
 
         monkeypatch.setattr(
             service.state_snapshot, "build", fail_first_terminal_refresh
@@ -1031,12 +1031,12 @@ def test_terminal_queue_handoff_failure_retries_once_after_shutdown_fence(
     manager = service.study.training_manager
     original_build = service.state_snapshot.build
 
-    def fail_first_terminal_refresh(*, last_error=None):
+    def fail_first_terminal_refresh(**kwargs):
         status = manager.get_post_training_saliency_status()
         if status.phase.terminal and not terminal_refresh_failed.is_set():
             terminal_refresh_failed.set()
             raise RuntimeError("transient terminal snapshot failure")
-        return original_build(last_error=last_error)
+        return original_build(**kwargs)
 
     monkeypatch.setattr(service.state_snapshot, "build", fail_first_terminal_refresh)
     application_events: list[TrainingLifecycleEvent] = []
@@ -1523,12 +1523,12 @@ def test_shutdown_release_stays_fenced_when_refresh_fails_before_pending_exists(
     original_build = service.state_snapshot.build
     refresh_attempts = 0
 
-    def fail_first_refresh(*, last_error=None):
+    def fail_first_refresh(**kwargs):
         nonlocal refresh_attempts
         refresh_attempts += 1
         if refresh_attempts == 1:
             raise RuntimeError("terminal refresh failed before pending handoff")
-        return original_build(last_error=last_error)
+        return original_build(**kwargs)
 
     monkeypatch.setattr(service.state_snapshot, "build", fail_first_refresh)
     service.request_shutdown_fence()

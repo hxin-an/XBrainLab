@@ -66,8 +66,6 @@ from .training_snapshot import (
     training_option_snapshot,
 )
 
-_BACKGROUND_SNAPSHOT_ATTEMPTS = 3
-
 
 class StateSnapshotService:
     """Build serializable backend state snapshots from the active study."""
@@ -101,36 +99,6 @@ class StateSnapshotService:
         self.effective_montage_provider = effective_montage_provider
         self.bids_restore_available_provider = bids_restore_available_provider
 
-    def build(
-        self,
-        *,
-        last_error: ErrorSnapshot | None = None,
-    ) -> ApplicationStateSnapshot:
-        """Return a snapshot that did not straddle a training transition."""
-        latest: ApplicationStateSnapshot | None = None
-        for _attempt in range(_BACKGROUND_SNAPSHOT_ATTEMPTS):
-            before = self.capture_training_read_boundary()
-            latest = self._build_once(
-                last_error=last_error,
-                training_read_generation=before.token.generation,
-            )
-            after = self.capture_training_read_boundary()
-            if before == after and after.token.stable:
-                identity_error = self._training_identity_error(latest, after)
-                if identity_error is not None:
-                    return self._fail_closed_training_snapshot(
-                        latest,
-                        identity_error,
-                    )
-                return latest
-
-        if latest is None:
-            raise RuntimeError("Application state snapshot was not attempted")
-        return self._fail_closed_training_snapshot(
-            latest,
-            "training state changed during snapshot",
-        )
-
     @staticmethod
     def _training_identity_error(
         snapshot: ApplicationStateSnapshot,
@@ -149,29 +117,13 @@ class StateSnapshotService:
             return "training terminal outcome identity does not match the read boundary"
         return None
 
-    @staticmethod
-    def _fail_closed_training_snapshot(
-        snapshot: ApplicationStateSnapshot,
-        error: str,
-    ) -> ApplicationStateSnapshot:
-        """Make an inconsistent training read unusable for command admission."""
-        return replace(
-            snapshot,
-            pipeline_stage="unavailable",
-            training=replace(snapshot.training, is_running=True),
-            active_training=replace(snapshot.active_training, is_running=True),
-            state_reliable=False,
-            training_liveness_reliable=False,
-            read_errors=[*snapshot.read_errors, error],
-        )
-
-    def _build_once(
+    def build(
         self,
+        boundary: TrainingReadBoundary,
         *,
         last_error: ErrorSnapshot | None = None,
-        training_read_generation: int = 0,
     ) -> ApplicationStateSnapshot:
-        """Return a fresh serializable snapshot of backend state."""
+        """Project one read. The view coordinator verifies the full interval."""
         read_errors: list[str] = []
         raw_data = list(getattr(self.study, "loaded_data_list", []) or [])
         preprocessed = list(getattr(self.study, "preprocessed_data_list", []) or [])
@@ -326,7 +278,7 @@ class StateSnapshotService:
             plan_count=evaluation.total_plans,
             run_count=evaluation.total_runs,
             finished_run_count=evaluation.finished_runs,
-            read_generation=training_read_generation,
+            read_generation=boundary.token.generation,
             progress_message=self._read_optional_string(
                 getattr(self.training_state, "get_progress_text", None),
                 label="training.progress",
@@ -368,7 +320,7 @@ class StateSnapshotService:
             active_dataset,
             active_training,
         ).value
-        return ApplicationStateSnapshot(
+        snapshot = ApplicationStateSnapshot(
             pipeline_stage=pipeline_stage,
             raw=raw,
             preprocessed=preprocessed_state,
@@ -386,6 +338,11 @@ class StateSnapshotService:
             training_liveness_reliable=training_liveness_reliable,
             read_errors=sorted(read_errors),
         )
+
+        identity_error = self._training_identity_error(snapshot, boundary)
+        if identity_error is not None:
+            return snapshot.with_unreliable_training(identity_error)
+        return snapshot
 
     def _visualization_snapshot(
         self,

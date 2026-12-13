@@ -282,7 +282,9 @@ class ApplicationService(Observable):
             ),
         )
         self._view_coordinator = ApplicationViewCoordinator(
-            build_state=lambda: self.state_snapshot.build(last_error=self._last_error),
+            build_state=lambda boundary: self.state_snapshot.build(
+                boundary=boundary, last_error=self._last_error
+            ),
             build_training_history=self.state_snapshot.training_history,
             build_data_summary_rows=self.dataset.get_active_data_rows,
             capture_training_boundary=self.state_snapshot.capture_training_read_boundary,

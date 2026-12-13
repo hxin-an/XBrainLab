@@ -44,7 +44,7 @@ from XBrainLab.backend.application.training_recommendation import (
     TrainingSettingProvenance,
 )
 from XBrainLab.backend.application.training_runtime import (
-    TrainingConfigurationSnapshot,
+    StudyTrainingRuntime,
 )
 from XBrainLab.backend.application.training_submission import (
     attach_training_submission_provenance,
@@ -139,12 +139,9 @@ class _Study:
         self.preprocessed_data_list = [raw]
         self.epoch_data = _Epoch()
         self.datasets: list[Any] = [type("Dataset", (), {"name": "D1"})()]
-        self.trainer = None
-        self.model_holder = None
-        self.training_option = None
+        self.training_manager = TrainingManager()
+        self.training_manager.saliency_params = {"Gradient": {}}
         self.dataset_generator = object()
-        self.saliency_params = object()
-        self.pipeline_stage = "loaded"
 
     def is_locked(self) -> bool:
         return True
@@ -243,12 +240,6 @@ class _TrainingController:
     def get_progress_text(self) -> str:
         return "Epoch 2/10"
 
-    def get_terminal_outcome(self) -> TrainingTerminalOutcome:
-        return TrainingTerminalOutcome(
-            state=TrainingOutcomeState.COMPLETED,
-            run=TrainingRunIdentity(trainer_id="trainer-state-test", run_id=4),
-        )
-
     def get_missing_requirements(self) -> list[str]:
         return ["model"]
 
@@ -275,91 +266,28 @@ class _TrainingController:
         ]
 
 
-class _TrainingRuntime:
-    def __init__(
-        self,
-        study: _Study,
-        training: _TrainingController,
-        *,
-        saliency_status: PostTrainingSaliencyStatus | None = None,
-    ) -> None:
-        self.study = study
-        self.training = training
-        self.manager = TrainingManager()
-        self.plans: list[Any] = []
-        self._saliency_status = saliency_status or PostTrainingSaliencyStatus.idle()
-        self._configuration = TrainingConfigurationSnapshot(
-            model_holder=study.model_holder,
-            training_option=study.training_option,
-            saliency_params={"Gradient": {}},
-        )
-
-    def training_plan_holders(self) -> tuple[Any, ...]:
-        return tuple(self.plans)
-
-    def configuration_snapshot(self) -> TrainingConfigurationSnapshot:
-        return self._configuration
-
-    def set_saliency_params(self, params: dict[str, Any] | None) -> None:
-        self._configuration = replace(
-            self._configuration,
-            saliency_params=params,
-        )
-
-    def terminal_outcome(self) -> TrainingTerminalOutcome:
-        trainer = self.study.trainer
-        if trainer is None:
-            return TrainingTerminalOutcome(
-                state=TrainingOutcomeState.UNKNOWN,
-                detail="No trainer is available.",
-            )
-        getter = getattr(trainer, "get_terminal_outcome", None)
-        if callable(getter):
-            return getter()
-        return self.training.get_terminal_outcome()
-
-    def has_trainer(self) -> bool:
-        return self.study.trainer is not None
-
-    def capture_read_boundary(self) -> TrainingReadBoundary:
-        self.manager.trainer = self.study.trainer
-        return self.manager.capture_training_read_boundary()
-
-    def saliency_status(self) -> PostTrainingSaliencyStatus:
-        return self._saliency_status
-
-    def set_saliency_status(self, status: PostTrainingSaliencyStatus) -> None:
-        self._saliency_status = status
-
-
 class _BrokenTrainingProgressController(_TrainingController):
     def get_progress_text(self) -> str:
         raise RuntimeError("training progress unavailable")
 
 
-class _RunningTrainingController(_TrainingController):
+class _StableTrainer(_TrainingController):
+    def __init__(self, outcome: TrainingOutcomeState = TrainingOutcomeState.COMPLETED):
+        self.outcome = outcome
+        self.plans: list[Any] = []
+
+    def get_training_plan_holders(self) -> list[Any]:
+        return self.plans
+
     def is_training(self) -> bool:
-        return True
+        return self.outcome is TrainingOutcomeState.RUNNING
 
     def get_terminal_outcome(self) -> TrainingTerminalOutcome:
         return TrainingTerminalOutcome(
-            state=TrainingOutcomeState.RUNNING,
-            run=TrainingRunIdentity(trainer_id="trainer-state-test", run_id=5),
+            state=self.outcome,
+            run=TrainingRunIdentity(trainer_id="trainer-state-test", run_id=4),
         )
 
-
-class _TerminalTrainingController(_TrainingController):
-    def __init__(self, outcome: TrainingOutcomeState) -> None:
-        self._outcome = outcome
-
-    def get_terminal_outcome(self) -> TrainingTerminalOutcome:
-        return TrainingTerminalOutcome(
-            state=self._outcome,
-            run=TrainingRunIdentity(trainer_id="trainer-state-test", run_id=6),
-        )
-
-
-class _StableTrainer:
     def get_state_snapshot_identity(self) -> str:
         return "trainer-state-test"
 
@@ -436,16 +364,15 @@ def _snapshot_service(
     bids_restore_available_provider: Any | None = None,
 ) -> StateSnapshotService:
     study = _Study()
-    study.trainer = _StableTrainer()
+    study.training_manager.trainer = _StableTrainer()
     dataset = _DatasetController(study)
-    training = _TrainingController()
-    training_runtime = _TrainingRuntime(study, training)
+    training_runtime = StudyTrainingRuntime(cast(Any, study))
     return StateSnapshotService(
         study=study,
         dataset=dataset,
         preprocess=_PreprocessController(),
-        training=training,
-        training_runtime=cast(Any, training_runtime),
+        training=study.training_manager.trainer,
+        training_runtime=training_runtime,
         dataset_split_state=DatasetGenerationCommandService(
             study=study,
             training=object(),
@@ -460,6 +387,17 @@ def _snapshot_service(
         montage_snapshot_provider=montage_snapshot_provider,
         effective_montage_provider=effective_montage_provider,
         bids_restore_available_provider=bids_restore_available_provider,
+    )
+
+
+def _project(service: StateSnapshotService) -> ApplicationStateSnapshot:
+    return service.build(service.capture_training_read_boundary())
+
+
+def _views(service: StateSnapshotService) -> ApplicationViewCoordinator:
+    return ApplicationViewCoordinator(
+        build_state=service.build,
+        capture_training_boundary=service.capture_training_read_boundary,
     )
 
 
@@ -492,7 +430,7 @@ def test_readiness_keeps_stim_labels_without_building_epoch_dialog(rate):
     service.study.epoch_data = None
     first = recording(128)
     service.study.preprocessed_data_list = [first, recording(rate)]
-    state = service.build()
+    state = _project(service)
     availability = state.preprocessed.diagnostics.get("context_availability")
     if rate == 128:
         assert availability is None
@@ -516,12 +454,12 @@ def test_epoch_shape_is_read_once_for_the_published_dimensions():
 
     service = _snapshot_service()
     service.study.epoch_data = Epoch()
-    epoch = service.build().epoch
+    epoch = _project(service).epoch
     assert (epoch.epoch_count, epoch.n_channels, epoch.n_times) == (1, 2, 3)
 
 
 def test_state_snapshot_service_builds_workflow_snapshot() -> None:
-    state = _snapshot_service().build()
+    state = _project(_snapshot_service())
 
     assert state.pipeline_stage == "epoch_ready"
     assert state.raw.loaded is True
@@ -558,15 +496,14 @@ def test_state_snapshot_preserves_model_identity_and_detaches_configuration(
     display_name: str | None,
 ) -> None:
     service = _snapshot_service()
-    runtime = cast(_TrainingRuntime, service.training_runtime)
     holder = SimpleNamespace(
         target_model=type("LegacyModel", (), {}),
         display_name=display_name,
         model_params_map={"dropout": 0.25},
     )
-    runtime._configuration = replace(runtime._configuration, model_holder=holder)
+    service.study.training_manager._model_holder = holder
 
-    snapshot = service.build()
+    snapshot = _project(service)
 
     assert snapshot.state_reliable
     assert snapshot.training.model_name == (display_name or "LegacyModel")
@@ -575,7 +512,7 @@ def test_state_snapshot_preserves_model_identity_and_detaches_configuration(
     assert snapshot.training.model_params == {"dropout": 0.25}
     snapshot.training.model_params["dropout"] = 0.75
     assert holder.model_params_map == {"dropout": 0.5}
-    assert service.build().training.model_params == {"dropout": 0.5}
+    assert _project(service).training.model_params == {"dropout": 0.5}
 
 
 def test_partial_bids_geometry_and_layout_use_the_same_read() -> None:
@@ -590,7 +527,7 @@ def test_partial_bids_geometry_and_layout_use_the_same_read() -> None:
         effective_montage_provider=lambda: next(layouts),
     )
 
-    state = service.build()
+    state = _project(service)
 
     assert state.epoch.channel_names == ["C3", "C4"]
     assert state.electrode_layout.source == "bids"
@@ -630,7 +567,7 @@ def test_epoch_geometry_preserves_source_and_bids_restrictions(
         )
     )
     service.study.epoch_data = epoch
-    view = service.build().visualization
+    view = _project(service).visualization
     assert view.montage_source == expected
     assert view.channel_positions_available is spatial
     assert view.montage_positions == [list(row) for row in positions]
@@ -656,7 +593,7 @@ def test_layout_preserves_optional_name_and_restore_capability(
         bids_restore_available_provider=(lambda: True) if can_restore else None,
     )
 
-    layout = service.build().electrode_layout
+    layout = _project(service).electrode_layout
     assert layout.name == name
     assert layout.source == source
     assert layout.bids_restore_available is can_restore
@@ -681,7 +618,7 @@ def test_partial_four_channel_layout_is_limited_and_not_spatially_ready() -> Non
     )
     service.study.epoch_data.channel_position = [None, None, None, None]
 
-    state = service.build()
+    state = _project(service)
 
     assert state.electrode_layout.status == "limited"
     assert state.electrode_layout.positioned_channel_count == 3
@@ -734,7 +671,7 @@ def test_state_snapshot_applies_manual_geometry_capability_policy(
     service = _snapshot_service()
     service.study.epoch_data = _EpochWithManualGeometry(positions)
 
-    state = service.build()
+    state = _project(service)
 
     assert state.visualization.montage_source == "manual"
     assert state.visualization.channel_positions_available is supports_topographic
@@ -774,8 +711,8 @@ def test_state_and_explicit_recommendation_do_not_read_dataset_payload() -> None
         "_build_recommendation",
         wraps=recommendation_service._build_recommendation,
     ) as build_recommendation:
-        first = state_builder.build()
-        second = state_builder.build()
+        first = _project(state_builder)
+        second = _project(state_builder)
 
         assert first.training.recommendation == second.training.recommendation
         assert second.training.recommendation is None
@@ -784,8 +721,8 @@ def test_state_and_explicit_recommendation_do_not_read_dataset_payload() -> None
         explicit = state_builder.refresh_training_recommendation(second)
         assert explicit.is_starting_point
         build_recommendation.assert_called_once()
-        third = state_builder.build()
-        fourth = state_builder.build()
+        third = _project(state_builder)
+        fourth = _project(state_builder)
         # Advisory reads must not become a deferred mutation of published state.
         assert third == second
         assert fourth == second
@@ -813,10 +750,7 @@ def test_pending_training_submission_publishes_coherent_recommendation_once() ->
         get_optim_name=lambda: "Adam",
         get_configured_repeat_seeds=lambda: [1729],
     )
-    state_builder.training_runtime._configuration = replace(
-        state_builder.training_runtime.configuration_snapshot(),
-        training_option=saved_option,
-    )
+    state_builder.study.training_manager._training_option = saved_option
     recommendation_service.note_configuration_submitted(
         {TrainingRecommendationField.EPOCHS}
     )
@@ -826,8 +760,8 @@ def test_pending_training_submission_publishes_coherent_recommendation_once() ->
         "_build_recommendation",
         wraps=recommendation_service._build_recommendation,
     ) as build_recommendation:
-        published = state_builder.build()
-        reread = state_builder.build()
+        published = _project(state_builder)
+        reread = _project(state_builder)
 
     recommendation = published.training.recommendation
     assert recommendation is not None
@@ -948,113 +882,45 @@ def test_state_snapshot_does_not_read_study_training_aliases() -> None:
     service = _snapshot_service()
     service.study = _BlockingStudyAliases(service.study)
 
-    state = service.build()
+    state = _project(service)
 
     assert state.state_reliable is True
     assert state.visualization.saliency_configured is True
 
 
 @pytest.mark.parametrize(
-    (
-        "case_name",
-        "has_raw",
-        "has_preprocessed",
-        "has_epoch",
-        "has_dataset",
-        "has_trainer",
-        "is_training",
-        "finished_run_count",
-        "expected_stage",
-    ),
+    ("stage", "expected_stage"),
     [
-        ("empty", False, False, False, False, False, False, 0, "empty"),
-        ("raw", True, False, False, False, False, False, 0, "data_loaded"),
-        (
-            "preprocessed",
-            True,
-            True,
-            False,
-            False,
-            False,
-            False,
-            0,
-            "preprocessed",
-        ),
-        (
-            "epoch",
-            True,
-            True,
-            True,
-            False,
-            False,
-            False,
-            0,
-            "epoch_ready",
-        ),
-        (
-            "dataset",
-            True,
-            True,
-            True,
-            True,
-            False,
-            False,
-            0,
-            "epoch_ready",
-        ),
-        (
-            "training",
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            0,
-            "training",
-        ),
-        (
-            "trained",
-            True,
-            True,
-            True,
-            True,
-            True,
-            False,
-            1,
-            "trained",
-        ),
+        ("empty", "empty"),
+        ("raw", "data_loaded"),
+        ("preprocessed", "preprocessed"),
+        ("epoch", "epoch_ready"),
+        ("dataset", "epoch_ready"),
+        ("running", "training"),
+        ("finished", "trained"),
     ],
 )
-def test_state_snapshot_publishes_backend_stage_contract(
-    case_name: str,
-    has_raw: bool,
-    has_preprocessed: bool,
-    has_epoch: bool,
-    has_dataset: bool,
-    has_trainer: bool,
-    is_training: bool,
-    finished_run_count: int,
-    expected_stage: str,
-) -> None:
-    del case_name
+def test_state_snapshot_publishes_backend_stage_contract(stage, expected_stage):
     service = _snapshot_service()
-    raw = _Raw()
-    service.study.loaded_data_list = [raw] if has_raw else []
-    service.study.preprocessed_data_list = [raw] if has_preprocessed else []
-    service.study.epoch_data = _Epoch() if has_epoch else None
-    service.study.datasets = [object()] if has_dataset else []
-    service.study.trainer = _StableTrainer() if has_trainer else None
-    cast(_TrainingRuntime, service.training_runtime).plans = (
-        [_Plan([_FinishedRun(eval_record=object()) for _ in range(finished_run_count)])]
-        if finished_run_count
-        else []
-    )
-    service.training_state = (
-        _RunningTrainingController() if is_training else _TrainingController()
-    )
+    study = service.study
+    if stage == "empty":
+        study.loaded_data_list = []
+    if stage in {"empty", "raw"}:
+        study.preprocessed_data_list = []
+    if stage in {"empty", "raw", "preprocessed"}:
+        study.epoch_data = None
+    if stage not in {"dataset", "running", "finished"}:
+        study.datasets = []
+    if stage == "finished":
+        study.training_manager.trainer.plans = [_Plan([_FinishedRun(object())])]
+    elif stage == "running":
+        study.training_manager.trainer = service.training_state = _StableTrainer(
+            TrainingOutcomeState.RUNNING
+        )
+    else:
+        study.training_manager.trainer = None
 
-    assert service.build().pipeline_stage == expected_stage
+    assert _project(service).pipeline_stage == expected_stage
 
 
 def test_working_raw_copy_does_not_publish_preprocessed_stage_without_operations() -> (
@@ -1066,9 +932,9 @@ def test_working_raw_copy_does_not_publish_preprocessed_stage_without_operations
     service.study.preprocessed_data_list = [raw]
     service.study.epoch_data = None
     service.study.datasets = []
-    service.study.trainer = None
+    service.study.training_manager.trainer = None
 
-    loaded = service.build()
+    loaded = _project(service)
 
     assert loaded.preprocessed.count == 1
     assert loaded.preprocessed.operations == []
@@ -1076,13 +942,13 @@ def test_working_raw_copy_does_not_publish_preprocessed_stage_without_operations
     assert loaded.pipeline_stage == "data_loaded"
 
     service.study.preprocessed_data_list = [_Raw()]
-    processed = service.build()
+    processed = _project(service)
 
     assert processed.active_dataset.has_preprocessed_data is True
     assert processed.pipeline_stage == "preprocessed"
 
     service.study.preprocessed_data_list = [raw]
-    reset = service.build()
+    reset = _project(service)
 
     assert reset.active_dataset.has_preprocessed_data is False
     assert reset.pipeline_stage == "data_loaded"
@@ -1096,12 +962,9 @@ def test_trainer_without_finished_results_preserves_terminal_outcome_without_tra
     terminal_outcome: TrainingOutcomeState,
 ) -> None:
     service = _snapshot_service()
-    service.study.trainer = _StableTrainer()
-    controller = _TerminalTrainingController(terminal_outcome)
-    service.training_state = controller
-    cast(_TrainingRuntime, service.training_runtime).training = controller
+    service.study.training_manager.trainer.outcome = terminal_outcome
 
-    state = service.build()
+    state = _project(service)
 
     assert state.evaluation.finished_runs == 0
     assert state.pipeline_stage == "epoch_ready"
@@ -1110,15 +973,12 @@ def test_trainer_without_finished_results_preserves_terminal_outcome_without_tra
 
 def test_prior_finished_result_remains_available_after_later_training_failure() -> None:
     service = _snapshot_service()
-    service.study.trainer = _StableTrainer()
-    controller = _TerminalTrainingController(TrainingOutcomeState.FAILED)
-    service.training_state = controller
-    cast(_TrainingRuntime, service.training_runtime).training = controller
-    cast(_TrainingRuntime, service.training_runtime).plans = [
+    service.study.training_manager.trainer.outcome = TrainingOutcomeState.FAILED
+    service.study.training_manager.trainer.plans = [
         _Plan([_FinishedRun(eval_record=object())])
     ]
 
-    state = service.build()
+    state = _project(service)
 
     assert state.evaluation.finished_runs == 1
     assert state.pipeline_stage == "trained"
@@ -1133,13 +993,15 @@ def test_state_snapshot_retries_when_training_changes_during_build() -> None:
             return TrainingStateToken(next(tokens), True)
 
     service = _snapshot_service()
-    service.study.trainer = _TokenTrainer()
-    state = service.build()
+    coordinator = _views(service)
+    service.study.training_manager.trainer = _TokenTrainer()
+    state = coordinator.refresh_strict()
 
     assert state.state_reliable
     assert state.training.read_generation == 2
     assert (
-        state.training.terminal_outcome == service.training_state.get_terminal_outcome()
+        state.training.terminal_outcome
+        == service.study.training_manager.trainer.get_terminal_outcome()
     )
     assert next(tokens, None) is None
 
@@ -1153,8 +1015,9 @@ def test_state_snapshot_fails_closed_when_training_never_stabilizes() -> None:
             return TrainingStateToken(self.generation, True)
 
     service = _snapshot_service()
-    service.study.trainer = _ChangingTokenTrainer()
-    state = service.build()
+    coordinator = _views(service)
+    service.study.training_manager.trainer = _ChangingTokenTrainer()
+    state = coordinator.refresh_strict()
 
     assert state.state_reliable is False
     assert state.training_liveness_reliable is False
@@ -1168,9 +1031,9 @@ def test_state_snapshot_fails_closed_for_mismatched_terminal_run_identity() -> N
             return "different-trainer"
 
     service = _snapshot_service()
-    service.study.trainer = _DifferentTrainer()
+    service.study.training_manager.trainer = _DifferentTrainer()
 
-    state = service.build()
+    state = _project(service)
 
     assert state.state_reliable is False
     assert state.training_liveness_reliable is False
@@ -1185,9 +1048,9 @@ def test_state_snapshot_fails_closed_for_mismatched_terminal_run_identity() -> N
 
 def test_state_snapshot_without_trainer_publishes_unknown_terminal_outcome() -> None:
     service = _snapshot_service()
-    service.study.trainer = None
+    service.study.training_manager.trainer = None
 
-    state = service.build()
+    state = _project(service)
 
     assert state.state_reliable is True
     assert state.training.has_trainer is False
@@ -1207,9 +1070,10 @@ def test_state_snapshot_fails_closed_for_malformed_explicit_trainer_token(
             return malformed_token
 
     service = _snapshot_service()
-    service.study.trainer = _MalformedTokenTrainer()
+    coordinator = _views(service)
+    service.study.training_manager.trainer = _MalformedTokenTrainer()
 
-    state = service.build()
+    state = coordinator.refresh_strict()
 
     assert state.state_reliable is False
     assert state.pipeline_stage == "unavailable"
@@ -1218,9 +1082,10 @@ def test_state_snapshot_fails_closed_for_malformed_explicit_trainer_token(
 
 def test_state_snapshot_fails_closed_for_untracked_active_trainer() -> None:
     service = _snapshot_service()
-    service.study.trainer = object()
+    coordinator = _views(service)
+    service.study.training_manager.trainer = object()
 
-    state = service.build()
+    state = coordinator.refresh_strict()
 
     assert state.state_reliable is False
     assert state.pipeline_stage == "unavailable"
@@ -1251,8 +1116,8 @@ def test_state_snapshot_retries_record_transition_for_added_plan(monkeypatch) ->
     trainer = Trainer([])
     trainer.add_training_plan_holders([holder])
     service = _snapshot_service()
-    service.study.trainer = trainer
-    cast(_TrainingRuntime, service.training_runtime).plans = [holder]
+    coordinator = _views(service)
+    service.study.training_manager.trainer = trainer
 
     first_finished_read = threading.Event()
     allow_first_read_to_continue = threading.Event()
@@ -1270,7 +1135,9 @@ def test_state_snapshot_retries_record_transition_for_added_plan(monkeypatch) ->
 
     monkeypatch.setattr(record, "is_finished", pause_after_first_finished_read)
     built: list[ApplicationStateSnapshot] = []
-    build_thread = threading.Thread(target=lambda: built.append(service.build()))
+    build_thread = threading.Thread(
+        target=lambda: built.append(coordinator.refresh_strict())
+    )
     build_thread.start()
 
     assert first_finished_read.wait(timeout=2.0)
@@ -1294,7 +1161,7 @@ def test_state_snapshot_records_critical_read_failures_and_fails_closed() -> Non
         "training_plan_holders",
         side_effect=RuntimeError("evaluation state unavailable"),
     ):
-        state = state_builder.build()
+        state = _project(state_builder)
 
     assert state.training.is_running is True
     assert state.evaluation.total_plans == 0
@@ -1347,7 +1214,7 @@ def test_authoritative_controller_read_failure_fails_state_and_publication_close
 ):
     service = _snapshot_service()
     with patch.object(getattr(service, owner), method, side_effect=RuntimeError(error)):
-        state = service.build()
+        state = _project(service)
     assert has_fallback(state)
     _assert_unreliable_publication(state, field, error)
 
@@ -1366,7 +1233,7 @@ def test_training_progress_failure_is_explicitly_optional_diagnostic() -> None:
     state_builder = _snapshot_service()
     state_builder.training_state = _BrokenTrainingProgressController()
 
-    state = state_builder.build()
+    state = _project(state_builder)
 
     assert state.training.progress_message is None
     assert state.state_reliable is True
@@ -1386,7 +1253,7 @@ def test_optional_diagnostic_failures_do_not_invalidate_workflow_state() -> None
     )
     state_builder.preprocess = _BrokenOptionalPreprocessDiagnosticsController()
 
-    state = state_builder.build()
+    state = _project(state_builder)
 
     assert state.raw.diagnostics == {}
     assert state.raw.event_total == 0
@@ -1404,7 +1271,7 @@ def test_absent_preprocess_context_does_not_read_authoritative_preprocess_fields
     state_builder.study.epoch_data = None
     state_builder.preprocess = _UnexpectedPreprocessReadController()
 
-    state = state_builder.build()
+    state = _project(state_builder)
 
     assert state.preprocessed.is_epoched is False
     assert state.preprocessed.channel_names == []
@@ -1416,7 +1283,7 @@ def test_preprocess_history_failure_fails_capability_driving_state_closed() -> N
     state_builder = _snapshot_service()
     state_builder.study.preprocessed_data_list = [_BrokenPreprocessHistoryRaw()]
 
-    state = state_builder.build()
+    state = _project(state_builder)
 
     assert state.preprocessed.operations == []
     assert state.state_reliable is False
@@ -1434,7 +1301,7 @@ def test_malformed_epoch_model_inputs_fail_capability_state_closed() -> None:
     state_builder = _snapshot_service()
     state_builder.study.epoch_data = _MalformedCapabilityEpoch()
 
-    state = state_builder.build()
+    state = _project(state_builder)
 
     assert state.epoch.n_times is None
     assert state.epoch.sfreq is None
@@ -1449,10 +1316,7 @@ def test_malformed_epoch_model_inputs_fail_capability_state_closed() -> None:
 
 def test_authoritative_read_failure_marks_committed_publication_stale() -> None:
     state_builder = _snapshot_service()
-    coordinator = ApplicationViewCoordinator(
-        build_state=state_builder.build,
-        capture_training_boundary=state_builder.capture_training_read_boundary,
-    )
+    coordinator = _views(state_builder)
     initial = coordinator.committed()
     state_builder.preprocess = _BrokenPreprocessChannelController()
 
@@ -1494,8 +1358,8 @@ def test_evaluation_read_failure_preserves_known_counts_and_disables_actions(
     plan, field, error, total, finished
 ):
     service = _snapshot_service()
-    cast(_TrainingRuntime, service.training_runtime).plans = [plan]
-    state = service.build()
+    service.study.training_manager.trainer.plans = [plan]
+    state = _project(service)
     assert state.evaluation.total_plans == 1
     assert state.evaluation.total_runs == total
     assert state.evaluation.finished_runs == finished
@@ -1516,7 +1380,7 @@ def test_state_snapshot_lock_failure_blocks_raw_edits() -> None:
         RuntimeError("lock unavailable")
     )
 
-    state = state_builder.build()
+    state = _project(state_builder)
     policy = build_capability_policy(state)
 
     assert state.active_dataset.is_locked is True
@@ -1532,11 +1396,10 @@ def test_state_snapshot_lock_failure_blocks_raw_edits() -> None:
 
 def _finished_snapshot(eval_record, *, projector=None, params=None):
     service = _snapshot_service(saliency_coverage_projector=projector)
-    runtime = cast(_TrainingRuntime, service.training_runtime)
     if params is not None:
-        runtime.set_saliency_params(params)
-    runtime.plans = [_Plan([_FinishedRun(eval_record)])]
-    state = service.build()
+        service.study.training_manager.saliency_params = params
+    service.study.training_manager.trainer.plans = [_Plan([_FinishedRun(eval_record)])]
+    state = _project(service)
     assert state.evaluation.finished_runs == 1
     return state
 
@@ -1634,11 +1497,11 @@ def test_state_snapshot_consumes_injected_saliency_coverage_projector() -> None:
     projector.project_run.return_value = projected_run
     state_builder = _snapshot_service(saliency_coverage_projector=projector)
     eval_record = SimpleNamespace(gradient={0: [[1.0]]})
-    cast(_TrainingRuntime, state_builder.training_runtime).plans = [
+    state_builder.study.training_manager.trainer.plans = [
         _Plan([_FinishedRun(eval_record)])
     ]
 
-    state = state_builder.build()
+    state = _project(state_builder)
 
     projector.label_items_from_epoch.assert_called_once_with(
         state_builder.study.epoch_data,
@@ -1742,9 +1605,9 @@ def test_state_snapshot_serializes_post_training_saliency_lifecycle(
         )
     )
     state_builder = _snapshot_service()
-    cast(_TrainingRuntime, state_builder.training_runtime).set_saliency_status(status)
+    state_builder.study.training_manager._post_training_saliency_status = status
 
-    state = state_builder.build()
+    state = _project(state_builder)
 
     assert state.visualization.post_training_saliency == status
     serialized = state.to_dict()["visualization"]["post_training_saliency"]
@@ -1761,9 +1624,9 @@ def test_state_snapshot_serializes_post_training_saliency_lifecycle(
 def test_state_snapshot_preserves_retired_saliency_generation() -> None:
     status = PostTrainingSaliencyStatus.idle(generation=12)
     state_builder = _snapshot_service()
-    cast(_TrainingRuntime, state_builder.training_runtime).set_saliency_status(status)
+    state_builder.study.training_manager._post_training_saliency_status = status
 
-    state = state_builder.build()
+    state = _project(state_builder)
 
     assert state.visualization.post_training_saliency.phase is (
         PostTrainingSaliencyPhase.IDLE
@@ -1776,7 +1639,7 @@ def test_state_snapshot_preserves_retired_saliency_generation() -> None:
 
 def test_published_data_summary_preserves_recording_and_event_details() -> None:
     state_builder = _snapshot_service()
-    state = state_builder.build()
+    state = _project(state_builder)
 
     published = state_builder.data_summary_from_published_state(state)
 
@@ -1817,7 +1680,7 @@ def test_query_state_service_returns_readonly_summaries() -> None:
         state_builder=state_builder,
     )
 
-    state = state_builder.build()
+    state = _project(state_builder)
     suggestions_message, suggestions = _expect_payload(
         query.handle_query_state(
             QueryStateCommand(

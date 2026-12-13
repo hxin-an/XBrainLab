@@ -322,6 +322,18 @@ class ApplicationStateSnapshot:
             read_errors=errors,
         )
 
+    def with_unreliable_training(self, reason: str) -> ApplicationStateSnapshot:
+        """Prevent commands from acting on an inconsistent training read."""
+        return replace(
+            self,
+            pipeline_stage="unavailable",
+            training=replace(self.training, is_running=True),
+            active_training=replace(self.active_training, is_running=True),
+            state_reliable=False,
+            training_liveness_reliable=False,
+            read_errors=[*self.read_errors, reason],
+        )
+
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly dictionary."""
         return serialize_json_value(self)

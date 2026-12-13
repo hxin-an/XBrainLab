@@ -217,6 +217,28 @@ def _boundary(
     )
 
 
+@pytest.mark.parametrize("drift", [None, "generation", "trainer"])
+def test_refresh_samples_one_boundary_per_attempt(monkeypatch, drift):
+    service = ApplicationService(Study())
+    count = 0
+
+    def boundary():
+        nonlocal count
+        count += 1
+        return _boundary(
+            str(count) if drift == "trainer" else None,
+            generation=count if drift == "generation" else 0,
+        )
+
+    monkeypatch.setattr(service.training_runtime, "capture_read_boundary", boundary)
+    try:
+        state = service.get_state()
+        assert state.state_reliable is (drift is None)
+        assert count == (6 if drift else 2)
+    finally:
+        service.close()
+
+
 def test_opportunistic_failure_fails_closed_then_publishes_a_new_generation() -> None:
     initial = ApplicationStateSnapshot.empty()
     build_state = MagicMock(
@@ -425,7 +447,7 @@ def test_unreliable_recovery_snapshot_remains_fail_closed() -> None:
         read_errors=["training snapshot changed"],
     )
     coordinator = ApplicationViewCoordinator(
-        build_state=iter((initial, unreliable)).__next__,
+        build_state=MagicMock(side_effect=[initial, unreliable]),
         capture_training_boundary=lambda: _boundary(),
     )
 
@@ -478,7 +500,7 @@ def test_publication_generation_changes_when_only_training_identity_changes() ->
     second = _boundary("trainer-b", generation=2)
     boundaries = iter((first, first, second, second))
     coordinator = ApplicationViewCoordinator(
-        build_state=lambda: state,
+        build_state=lambda _: state,
         capture_training_boundary=lambda: next(boundaries),
     )
 
@@ -506,7 +528,7 @@ def test_publication_keeps_history_and_state_inside_one_boundary(refresh: bool) 
     states = iter(sequence)
     empty = ApplicationStateSnapshot.empty()
 
-    def build_state() -> ApplicationStateSnapshot:
+    def build_state(_boundary: TrainingReadBoundary) -> ApplicationStateSnapshot:
         return replace(empty, training=replace(empty.training, run_count=next(states)))
 
     coordinator = ApplicationViewCoordinator(
@@ -534,7 +556,7 @@ def test_publication_keeps_history_and_state_inside_one_boundary(refresh: bool) 
 
 def test_initial_unstable_training_does_not_read_live_history() -> None:
     coordinator = ApplicationViewCoordinator(
-        build_state=ApplicationStateSnapshot.empty,
+        build_state=lambda _: ApplicationStateSnapshot.empty(),
         build_training_history=lambda: pytest.fail("read unverified history"),
         capture_training_boundary=lambda: _boundary(stable=False),
     )

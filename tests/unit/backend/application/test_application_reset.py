@@ -254,12 +254,12 @@ def test_recovery_command_executes_real_handler_after_initial_snapshot_failure(
     real_build = service.state_snapshot.build
     calls = 0
 
-    def fail_once_then_build(*, last_error=None):
+    def fail_once_then_build(**kwargs):
         nonlocal calls
         calls += 1
         if calls == 1:
             raise RuntimeError("snapshot unavailable")
-        return real_build(last_error=last_error)
+        return real_build(**kwargs)
 
     service.state_snapshot.build = MagicMock(side_effect=fail_once_then_build)
 

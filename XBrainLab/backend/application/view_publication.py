@@ -404,7 +404,7 @@ class ApplicationViewCoordinator:
     def __init__(
         self,
         *,
-        build_state: Callable[[], ApplicationStateSnapshot],
+        build_state: Callable[[TrainingReadBoundary], ApplicationStateSnapshot],
         build_training_history: Callable[[], list[dict[str, Any]]] | None = None,
         build_data_summary_rows: Callable[[], list[dict[str, Any]]] | None = None,
         capture_training_boundary: Callable[[], TrainingReadBoundary],
@@ -486,7 +486,7 @@ class ApplicationViewCoordinator:
         """Read state and detach both sets of rows within one training boundary."""
         with self._training_snapshot_read():
             before = self._capture_training_boundary()
-            state = self._build_state()
+            state = self._build_state(before)
             history = rows = None
             if state.state_reliable and before.stable:
                 if self._build_training_history is not None:
@@ -511,7 +511,9 @@ class ApplicationViewCoordinator:
                 break
             state, boundary, history, rows, stable = self._capture()
         if not stable:
-            state = self._unstable_snapshot(state)
+            state = state.with_unreliable_training(
+                "training state changed during snapshot"
+            )
         return state, boundary, history, rows
 
     def mark_stale(self, reason: str) -> ApplicationViewPublication:
@@ -533,7 +535,9 @@ class ApplicationViewCoordinator:
             self._store.mark_stale(exc)
             raise
         if not stable:
-            state = self._unstable_snapshot(state)
+            state = state.with_unreliable_training(
+                "training state changed during snapshot"
+            )
         if not state.state_reliable:
             self._store.mark_stale(_unreliable_state_message(state))
             return deepcopy(state), False
@@ -546,13 +550,3 @@ class ApplicationViewCoordinator:
             return deepcopy(state), False
         restored = self._store.restore_verified(expected)
         return restored.state, True
-
-    @staticmethod
-    def _unstable_snapshot(state: ApplicationStateSnapshot) -> ApplicationStateSnapshot:
-        detail = "training read boundary changed while application state was captured"
-        return replace(
-            state,
-            state_reliable=False,
-            training_liveness_reliable=False,
-            read_errors=sorted({*state.read_errors, detail}),
-        )
