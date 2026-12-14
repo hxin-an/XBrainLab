@@ -1147,8 +1147,8 @@ def _redact_paths(text: str) -> str:
     text = _UNQUOTED_PRIVATE_FILE_PATH_PATTERN.sub(_replace_path_match, text)
     text = _RELATIVE_PRIVATE_FILE_PATH_PATTERN.sub(_replace_path_match, text)
     text = _RELATIVE_FILE_PATH_PATTERN.sub(_replace_path_match, text)
-    text = _redact_unquoted_relative_private_directories(text)
-    text = _redact_unquoted_absolute_paths(text)
+    text = _redact_unquoted_paths(text, relative=True)
+    text = _redact_unquoted_paths(text, relative=False)
     for pattern in (
         _ENV_PATH_PATTERN,
         _UNC_PATH_PATTERN,
@@ -1159,41 +1159,26 @@ def _redact_paths(text: str) -> str:
     return text
 
 
-def _redact_unquoted_relative_private_directories(text: str) -> str:
-    """Redact high-confidence private relative directories without an extension."""
+def _redact_unquoted_paths(text: str, *, relative: bool) -> str:
+    """Process one path class per pass, preserving following recovery prose."""
     rendered: list[str] = []
     cursor = 0
     while True:
-        match = _RELATIVE_PRIVATE_DIRECTORY_START_PATTERN.search(text, cursor)
-        if match is None:
-            rendered.append(text[cursor:])
-            return "".join(rendered)
-        start = match.start()
-        end = _unquoted_path_end(text, start)
-        path = text[start:end].rstrip(" \t")
-        if not path:
-            rendered.append(text[cursor : match.end()])
-            cursor = match.end()
-            continue
-        rendered.append(text[cursor:start])
-        rendered.append(_path_reference(path, force=True))
-        cursor = start + len(path)
-
-
-def _redact_unquoted_absolute_paths(text: str) -> str:
-    """Redact unquoted absolute paths while retaining following recovery prose."""
-    rendered: list[str] = []
-    cursor = 0
-    while True:
-        start = _next_unquoted_path_start(text, cursor)
+        match = None
+        if relative:
+            match = _RELATIVE_PRIVATE_DIRECTORY_START_PATTERN.search(text, cursor)
+            start = match.start() if match else None
+        else:
+            start = _next_unquoted_path_start(text, cursor)
         if start is None:
             rendered.append(text[cursor:])
             return "".join(rendered)
         end = _unquoted_path_end(text, start)
         path = text[start:end].rstrip(" \t")
-        if not path or _is_public_slash_command(path):
-            rendered.append(text[cursor : start + 1])
-            cursor = start + 1
+        if not path or (not relative and _is_public_slash_command(path)):
+            skip_to = match.end() if match else start + 1
+            rendered.append(text[cursor:skip_to])
+            cursor = skip_to
             continue
         rendered.append(text[cursor:start])
         rendered.append(_path_reference(path, force=True))
@@ -1209,44 +1194,22 @@ def _next_unquoted_path_start(text: str, offset: int) -> int | None:
 
 def _is_unquoted_path_start(text: str, index: int) -> bool:
     previous = text[index - 1] if index else ""
-    remaining = text[index:]
-    uri_prefix = next(
-        (
-            prefix
-            for prefix in _PRIVATE_URI_PREFIXES
-            if remaining[: len(prefix)].casefold() == prefix
-        ),
-        None,
-    )
-    if uri_prefix is not None:
-        authority_and_path = remaining[len(uri_prefix) :]
-        separator = min(
-            (
-                position
-                for position in (
-                    authority_and_path.find("/"),
-                    authority_and_path.find("\\"),
-                )
-                if position >= 0
-            ),
-            default=-1,
-        )
-        return bool(
-            separator >= 0
-            and (not previous or not (previous.isalnum() or previous == "_"))
-        )
-    if remaining.startswith(("$HOME/", "$HOME\\", "%USERPROFILE%/", "%USERPROFILE%\\")):
-        return not previous or not (previous.isalnum() or previous == "_")
-    if (
-        remaining[:1].isalpha()
-        and len(remaining) >= 3
-        and remaining[1] == ":"
-        and remaining[2] in "\\/"
+    boundary = not previous or not (previous.isalnum() or previous == "_")
+    for prefix in _PRIVATE_URI_PREFIXES:
+        offset = index + len(prefix)
+        if text[index:offset].casefold() == prefix:
+            return boundary and (
+                text.find("/", offset) >= 0 or text.find("\\", offset) >= 0
+            )
+    if text.startswith(
+        ("$HOME/", "$HOME\\", "%USERPROFILE%/", "%USERPROFILE%\\"), index
     ):
-        return not previous or not (previous.isalnum() or previous == "_")
-    if remaining.startswith(("\\\\", "//")):
-        return not previous or previous != ":"
-    if remaining.startswith("/") and not remaining.startswith("//"):
+        return boundary
+    if text[index : index + 1].isalpha() and text.startswith((":\\", ":/"), index + 1):
+        return boundary
+    if text.startswith(("\\\\", "//"), index):
+        return previous != ":"
+    if text.startswith("/", index):
         return not previous or not (previous.isalnum() or previous in ":/")
     return False
 

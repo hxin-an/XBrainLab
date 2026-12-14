@@ -757,7 +757,7 @@ def test_public_diagnostic_redacts_multiword_unquoted_identity() -> None:
 
 
 @pytest.mark.parametrize(
-    "message,private_values,expected_suffix",
+    ("message", "private_values", "preserved"),
     [
         (
             "subject_name=Mary Example failed validation. Choose another file.",
@@ -784,30 +784,55 @@ def test_public_diagnostic_redacts_multiword_unquoted_identity() -> None:
             ("sub-control",),
             "failed validation.",
         ),
+        (
+            'subject_name="Mary O\'Connor"; retry.',
+            ("Mary", "O'Connor"),
+            "; retry.",
+        ),
+        (
+            'subject_name="Mary \\"M\\" Example"; retry.',
+            ("Mary", "Example"),
+            "; retry.",
+        ),
+        (
+            "subject_name=Mary A. Smith; retry.",
+            ("Mary", "Smith"),
+            "; retry.",
+        ),
+        (
+            "participant_name=Dr. María García; choose another.",
+            ("María", "García"),
+            "; choose another.",
+        ),
+        (
+            "subjects=S01,S02; retry.",
+            ("S01", "S02"),
+            "; retry.",
+        ),
+        (
+            "participants=P001,P002; retry.",
+            ("P001", "P002"),
+            "; retry.",
+        ),
+        (
+            "subject_id=Alice. participant_id=Bob; retry.",
+            ("Alice", "Bob"),
+            "; retry.",
+        ),
     ],
 )
 def test_public_diagnostic_redacts_extended_text_identity_without_losing_action(
-    message: str,
-    private_values: tuple[str, ...],
-    expected_suffix: str,
+    message: str, private_values: tuple[str, ...], preserved: str
 ) -> None:
     redacted = public_diagnostic_text(message)
-
     for private_value in private_values:
         assert private_value not in redacted
-    assert "[SUBJECT_REF:" in redacted
-    assert expected_suffix in redacted
-
-
-def _assert_identity_redacted(message: str, identity: str, preserved: str) -> None:
-    redacted = public_diagnostic_text(message)
-    assert identity not in redacted
     assert "[SUBJECT_REF:" in redacted
     assert preserved in redacted
 
 
 @pytest.mark.parametrize(
-    "message, identity, preserved",
+    ("message", "identity", "preserved"),
     [
         (
             "Subject Jane Doe failed preprocessing. Retry after review.",
@@ -844,14 +869,155 @@ def _assert_identity_redacted(message: str, identity: str, preserved: str) -> No
             "\u9673\u5c0f\u660e",
             "\u5df2\u5b8c\u6210\u532f\u5165\u3002",
         ),
+        (
+            "subject_name=王小明\uff0c請重新選擇。",
+            "王小明",
+            "\uff0c請重新選擇。",
+        ),
+        (
+            "subject_id=Alice is invalid. Choose another file.",
+            "Alice",
+            "is invalid. Choose another file.",
+        ),
+        (
+            "participant_id=P001 is missing. Retry.",
+            "P001",
+            "is missing. Retry.",
+        ),
+        (
+            "Error for patient Mary Example at preprocessing.",
+            "Mary Example",
+            " at preprocessing.",
+        ),
+        (
+            "Import failed for subject Alice Smith because the header is invalid.",
+            "Alice Smith",
+            " because the header is invalid.",
+        ),
+        (
+            "Review participant Jane Doe in the validation report.",
+            "Jane Doe",
+            " in the validation report.",
+        ),
+        (
+            "受試者王小明在前處理時發生錯誤。",
+            "王小明",
+            "在前處理時發生錯誤。",
+        ),
+        (
+            "患者陳大文因為匯入失敗，請檢查來源。",  # noqa: RUF001
+            "陳大文",
+            "因為匯入失敗，請檢查來源。",  # noqa: RUF001
+        ),
+        (
+            "參與者林小華於驗證階段被拒絕。",
+            "林小華",
+            "於驗證階段被拒絕。",
+        ),
+        (
+            "Import failed for subject Jane Doe during validation.",
+            "Jane Doe",
+            " during validation.",
+        ),
+        (
+            "Import failed for client Mary Example during validation.",
+            "Mary Example",
+            " during validation.",
+        ),
+        (
+            "Import failed for patient Bob Jones during validation.",
+            "Bob Jones",
+            " during validation.",
+        ),
+        (
+            "Import failed for subject 王小明 during validation.",
+            "王小明",
+            " during validation.",
+        ),
+        (
+            "Client Jane Doe failed validation. Retry.",
+            "Jane Doe",
+            " failed validation. Retry.",
+        ),
+        (
+            "Clie\u200bnt Mary Example was rejected. Retry.",
+            "Mary Example",
+            " was rejected. Retry.",
+        ),
+        (
+            "client_identity=Bob Jones; retry.",
+            "Bob Jones",
+            "; retry.",
+        ),
+        (
+            "client_\u200bname=Jane Doe; retry.",
+            "Jane Doe",
+            "; retry.",
+        ),
+        (
+            "客戶王小明從匯入畫面載入成功。",
+            "王小明",
+            "從匯入畫面載入成功。",
+        ),
+        (
+            "客\u200b戶王小明從\u200b匯入畫面載入成功。",
+            "王小明",
+            "從匯入畫面載入成功。",
+        ),
+        (
+            "客户王小明从导入画面加载成功。",
+            "王小明",
+            "从导入画面加载成功。",
+        ),
+        (
+            "客\u200b户王小明从\u200b导入画面加载成功。",
+            "王小明",
+            "从导入画面加载成功。",
+        ),
+        (
+            "Patient maría garcía encountered an import error.",
+            "maría garcía",
+            "encountered an import error",
+        ),
+        (
+            "患者王小明發生匯入錯誤，請重試。",  # noqa: RUF001
+            "王小明",
+            "發生匯入錯誤，請重試",  # noqa: RUF001
+        ),
+        (
+            "Could not load subject Jane Doe",
+            "Jane Doe",
+            "Could not load subject",
+        ),
+        (
+            "Failed to import participant Mary Example",
+            "Mary Example",
+            "Failed to import participant",
+        ),
+        (
+            "Training failed for patient Bob Jones",
+            "Bob Jones",
+            "Training failed for patient",
+        ),
+        (
+            "無法匯入受試者王小明",
+            "王小明",
+            "無法匯入受試者",
+        ),
+        (
+            "受試者王小明無法完成前處理",
+            "王小明",
+            "無法完成前處理",
+        ),
     ],
 )
-def test_public_diagnostic_redacts_identities_in_status_sentences(
-    message: str,
-    identity: str,
-    preserved: str,
+def test_public_diagnostic_redacts_labeled_identities_in_context(
+    message: str, identity: str, preserved: str
 ) -> None:
-    _assert_identity_redacted(message, identity, preserved)
+    redacted = public_diagnostic_text(message)
+    assert identity not in redacted
+    assert "[SUBJECT_REF:" in redacted
+    assert preserved in redacted
 
 
 def test_public_diagnostic_preserves_non_identity_sub_prefix_terms() -> None:
@@ -1058,59 +1224,6 @@ def test_public_diagnostic_redacts_oversized_identity_values(message: str) -> No
     assert "; retry." in redacted
 
 
-@pytest.mark.parametrize(
-    ("message", "private_values", "preserved"),
-    [
-        (
-            'subject_name="Mary O\'Connor"; retry.',
-            ("Mary", "O'Connor"),
-            "; retry.",
-        ),
-        (
-            'subject_name="Mary \\"M\\" Example"; retry.',
-            ("Mary", "Example"),
-            "; retry.",
-        ),
-        (
-            "subject_name=Mary A. Smith; retry.",
-            ("Mary", "Smith"),
-            "; retry.",
-        ),
-        (
-            "participant_name=Dr. María García; choose another.",
-            ("María", "García"),
-            "; choose another.",
-        ),
-        (
-            "subjects=S01,S02; retry.",
-            ("S01", "S02"),
-            "; retry.",
-        ),
-        (
-            "participants=P001,P002; retry.",
-            ("P001", "P002"),
-            "; retry.",
-        ),
-        (
-            "subject_id=Alice. participant_id=Bob; retry.",
-            ("Alice", "Bob"),
-            "; retry.",
-        ),
-    ],
-)
-def test_public_diagnostic_redacts_quoted_initial_honorific_and_plural_identities(
-    message: str,
-    private_values: tuple[str, ...],
-    preserved: str,
-) -> None:
-    redacted = public_diagnostic_text(message)
-
-    for private_value in private_values:
-        assert private_value not in redacted
-    assert "[SUBJECT_REF:" in redacted
-    assert preserved in redacted
-
-
 def test_public_diagnostic_preserves_empty_identity_assignment_action() -> None:
     message = "subject_id=. Retry."
 
@@ -1277,34 +1390,6 @@ def test_public_diagnostic_preserves_non_sensitive_domain_text(
     assert public_diagnostic_text(message) == message
 
 
-@pytest.mark.parametrize(
-    ("message", "private_value", "preserved"),
-    [
-        (
-            "subject_name=王小明\uff0c請重新選擇。",
-            "王小明",
-            "\uff0c請重新選擇。",
-        ),
-        (
-            "subject_id=Alice is invalid. Choose another file.",
-            "Alice",
-            "is invalid. Choose another file.",
-        ),
-        (
-            "participant_id=P001 is missing. Retry.",
-            "P001",
-            "is missing. Retry.",
-        ),
-    ],
-)
-def test_public_diagnostic_preserves_cjk_and_status_actions(
-    message: str,
-    private_value: str,
-    preserved: str,
-) -> None:
-    _assert_identity_redacted(message, private_value, preserved)
-
-
 def test_public_diagnostic_preserves_lines_but_removes_other_controls() -> None:
     raw = "Import failed\r\nFORGED ERROR\t\x00subject_id=Alice\u202e.gdf"
 
@@ -1396,109 +1481,6 @@ def test_public_diagnostic_redacts_natural_subject_id_rejection() -> None:
     assert rendered.endswith(" was rejected. Retry after review.")
 
 
-@pytest.mark.parametrize(
-    ("message", "private_identity", "preserved"),
-    [
-        (
-            "Error for patient Mary Example at preprocessing.",
-            "Mary Example",
-            " at preprocessing.",
-        ),
-        (
-            "Import failed for subject Alice Smith because the header is invalid.",
-            "Alice Smith",
-            " because the header is invalid.",
-        ),
-        (
-            "Review participant Jane Doe in the validation report.",
-            "Jane Doe",
-            " in the validation report.",
-        ),
-        (
-            "受試者王小明在前處理時發生錯誤。",
-            "王小明",
-            "在前處理時發生錯誤。",
-        ),
-        (
-            "患者陳大文因為匯入失敗，請檢查來源。",  # noqa: RUF001
-            "陳大文",
-            "因為匯入失敗，請檢查來源。",  # noqa: RUF001
-        ),
-        (
-            "參與者林小華於驗證階段被拒絕。",
-            "林小華",
-            "於驗證階段被拒絕。",
-        ),
-        (
-            "Import failed for subject Jane Doe during validation.",
-            "Jane Doe",
-            " during validation.",
-        ),
-        (
-            "Import failed for client Mary Example during validation.",
-            "Mary Example",
-            " during validation.",
-        ),
-        (
-            "Import failed for patient Bob Jones during validation.",
-            "Bob Jones",
-            " during validation.",
-        ),
-        (
-            "Import failed for subject 王小明 during validation.",
-            "王小明",
-            " during validation.",
-        ),
-        (
-            "Client Jane Doe failed validation. Retry.",
-            "Jane Doe",
-            " failed validation. Retry.",
-        ),
-        (
-            "Clie\u200bnt Mary Example was rejected. Retry.",
-            "Mary Example",
-            " was rejected. Retry.",
-        ),
-        (
-            "client_identity=Bob Jones; retry.",
-            "Bob Jones",
-            "; retry.",
-        ),
-        (
-            "client_\u200bname=Jane Doe; retry.",
-            "Jane Doe",
-            "; retry.",
-        ),
-        (
-            "客戶王小明從匯入畫面載入成功。",
-            "王小明",
-            "從匯入畫面載入成功。",
-        ),
-        (
-            "客\u200b戶王小明從\u200b匯入畫面載入成功。",
-            "王小明",
-            "從匯入畫面載入成功。",
-        ),
-        (
-            "客户王小明从导入画面加载成功。",
-            "王小明",
-            "从导入画面加载成功。",
-        ),
-        (
-            "客\u200b户王小明从\u200b导入画面加载成功。",
-            "王小明",
-            "从导入画面加载成功。",
-        ),
-    ],
-)
-def test_public_diagnostic_redacts_labeled_identities_in_context(
-    message: str,
-    private_identity: str,
-    preserved: str,
-) -> None:
-    _assert_identity_redacted(message, private_identity, preserved)
-
-
 def test_public_diagnostic_redacts_delimited_labeled_identities() -> None:
     message = (
         "Import failed for subject Jane Doe; client Mary Example; "
@@ -1515,7 +1497,7 @@ def test_public_diagnostic_redacts_delimited_labeled_identities() -> None:
 
 @pytest.mark.parametrize(
     ("message", "private_identity"),
-    (
+    [
         (
             "Failed to read /home/alice/Clinical Records/Jane Doe/session 01/"
             "eeg data.edf for subject Jane Doe",
@@ -1536,14 +1518,32 @@ def test_public_diagnostic_redacts_delimited_labeled_identities() -> None:
             "events data.tsv for subject 王小明",
             "王小明",
         ),
-    ),
+        (
+            "Could not load subject Jane Doe from "
+            "/home/alice/Clinical Records/Mary Example/A01.edf",
+            "Jane Doe",
+        ),
+        (
+            "Failed to import participant Mary Example from "
+            "sftp://alice:secret@private.example/Clinical Records/"
+            "Mary Example.edf",
+            "Mary Example",
+        ),
+        (
+            "載入受試者王小明失敗：C:\\Users\\王小明\\EEG Data\\A01.gdf",  # noqa: RUF001
+            "王小明",
+        ),
+        (
+            "訓練病患王小明失敗，來源 "  # noqa: RUF001
+            "ftp://user:pass@host/private/王小明.edf",
+            "王小明",
+        ),
+    ],
 )
-def test_public_diagnostic_redacts_labeled_identity_at_end_of_text(
-    message: str,
-    private_identity: str,
+def test_public_diagnostic_redacts_labeled_identity_and_private_source(
+    message: str, private_identity: str
 ) -> None:
     rendered = public_diagnostic_text(message)
-
     assert private_identity not in rendered
     assert "[REDACTED_PATH]" in rendered
     assert "[SUBJECT_REF:" in rendered
@@ -1652,90 +1652,6 @@ def test_public_diagnostic_redacts_quoted_paths_with_embedded_quotes(
     assert "Example" not in rendered
     assert "[REDACTED_PATH]" in rendered
     assert "because retry is available" in rendered
-
-
-@pytest.mark.parametrize(
-    ("message", "private_identity", "preserved_action"),
-    [
-        (
-            "Patient maría garcía encountered an import error.",
-            "maría garcía",
-            "encountered an import error",
-        ),
-        (
-            "患者王小明發生匯入錯誤，請重試。",  # noqa: RUF001
-            "王小明",
-            "發生匯入錯誤，請重試",  # noqa: RUF001
-        ),
-        (
-            "Could not load subject Jane Doe",
-            "Jane Doe",
-            "Could not load subject",
-        ),
-        (
-            "Failed to import participant Mary Example",
-            "Mary Example",
-            "Failed to import participant",
-        ),
-        (
-            "Training failed for patient Bob Jones",
-            "Bob Jones",
-            "Training failed for patient",
-        ),
-        (
-            "無法匯入受試者王小明",
-            "王小明",
-            "無法匯入受試者",
-        ),
-        (
-            "受試者王小明無法完成前處理",
-            "王小明",
-            "無法完成前處理",
-        ),
-    ],
-)
-def test_public_diagnostic_redacts_natural_identities_and_preserves_actions(
-    message: str,
-    private_identity: str,
-    preserved_action: str,
-) -> None:
-    _assert_identity_redacted(message, private_identity, preserved_action)
-
-
-@pytest.mark.parametrize(
-    ("message", "private_identity"),
-    (
-        (
-            "Could not load subject Jane Doe from "
-            "/home/alice/Clinical Records/Mary Example/A01.edf",
-            "Jane Doe",
-        ),
-        (
-            "Failed to import participant Mary Example from "
-            "sftp://alice:secret@private.example/Clinical Records/"
-            "Mary Example.edf",
-            "Mary Example",
-        ),
-        (
-            "載入受試者王小明失敗：C:\\Users\\王小明\\EEG Data\\A01.gdf",  # noqa: RUF001
-            "王小明",
-        ),
-        (
-            "訓練病患王小明失敗，來源 "  # noqa: RUF001
-            "ftp://user:pass@host/private/王小明.edf",
-            "王小明",
-        ),
-    ),
-)
-def test_public_diagnostic_redacts_labeled_identity_before_private_source(
-    message: str,
-    private_identity: str,
-) -> None:
-    rendered = public_diagnostic_text(message)
-
-    assert private_identity not in rendered
-    assert "[SUBJECT_REF:" in rendered
-    assert "[REDACTED_PATH]" in rendered
 
 
 @pytest.mark.parametrize(
@@ -1958,13 +1874,12 @@ def test_public_diagnostic_value_enforces_global_node_and_byte_budgets() -> None
 def test_public_diagnostic_value_bounds_actual_compact_json_bytes_at_exact_cap() -> (
     None
 ):
-    empty_envelope_size = len(
-        json.dumps(
-            {"a": "", "b": ""},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    )
+    def compact_size(value: object) -> int:
+        return len(
+            json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+
+    empty_envelope_size = compact_size({"a": "", "b": ""})
     text_budget = PUBLIC_DIAGNOSTIC_MAX_OUTPUT_BYTES - empty_envelope_size
     left_size = text_budget // 2
     at_cap = {"a": "x" * left_size, "b": "x" * (text_budget - left_size)}
@@ -1972,19 +1887,9 @@ def test_public_diagnostic_value_bounds_actual_compact_json_bytes_at_exact_cap()
 
     projected_at_cap = public_diagnostic_value(at_cap)
     projected_over_cap = public_diagnostic_value(over_cap)
-    serialized_at_cap = json.dumps(
-        projected_at_cap,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    serialized_over_cap = json.dumps(
-        projected_over_cap,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
 
-    assert len(serialized_at_cap) == PUBLIC_DIAGNOSTIC_MAX_OUTPUT_BYTES
-    assert len(serialized_over_cap) <= PUBLIC_DIAGNOSTIC_MAX_OUTPUT_BYTES
+    assert compact_size(projected_at_cap) == PUBLIC_DIAGNOSTIC_MAX_OUTPUT_BYTES
+    assert compact_size(projected_over_cap) <= PUBLIC_DIAGNOSTIC_MAX_OUTPUT_BYTES
     assert "[TRUNCATED" in repr(projected_over_cap)
 
 
@@ -2048,42 +1953,20 @@ def test_product_code_cannot_install_a_log_handler_outside_central_logger() -> N
             if path == LOGGER_MODULE or path.is_relative_to(MODEL_CACHE_ROOT):
                 continue
             tree = ast.parse(path.read_text(encoding="utf-8"))
+            relative_path = path.relative_to(PROJECT_ROOT).as_posix()
             for node in ast.walk(tree):
-                if (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Attribute)
-                    and node.func.attr in LOG_HANDLER_FACTORIES
-                ):
-                    findings.append(
-                        (
-                            path.relative_to(PROJECT_ROOT).as_posix(),
-                            node.lineno,
-                            node.func.attr,
-                        )
-                    )
-                if (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Attribute)
-                    and node.func.attr in LOG_METHODS
-                    and any(keyword.arg == "extra" for keyword in node.keywords)
-                ):
-                    findings.append(
-                        (
-                            path.relative_to(PROJECT_ROOT).as_posix(),
-                            node.lineno,
-                            "logging extra",
-                        )
-                    )
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    method = node.func.attr
+                    if method in LOG_HANDLER_FACTORIES:
+                        findings.append((relative_path, node.lineno, method))
+                    if method in LOG_METHODS and any(
+                        keyword.arg == "extra" for keyword in node.keywords
+                    ):
+                        findings.append((relative_path, node.lineno, "logging extra"))
                 if isinstance(
                     node, (ast.Assign, ast.AnnAssign)
                 ) and _is_false_propagate_assignment(node):
-                    findings.append(
-                        (
-                            path.relative_to(PROJECT_ROOT).as_posix(),
-                            node.lineno,
-                            "propagate=False",
-                        )
-                    )
+                    findings.append((relative_path, node.lineno, "propagate=False"))
 
     assert findings == []
 

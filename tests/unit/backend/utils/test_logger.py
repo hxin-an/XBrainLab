@@ -829,77 +829,50 @@ def test_setup_logger_removes_uncontrolled_handler_before_private_record(
         handler.close()
 
 
-def test_rollover_failure_disables_file_logging_instead_of_growing_unbounded(
-    temp_log_dir,
-    monkeypatch,
-):
-    log_file = os.path.join(temp_log_dir, "rollover-failure.log")
+@pytest.fixture
+def small_file_logger(temp_log_dir):
+    log_file = Path(temp_log_dir) / "rollover-failure.log"
     handler = _small_log_handler(log_file)
     handler.setFormatter(logging.Formatter("%(message)s"))
     logger = logging.getLogger(f"RolloverFailureLogger_{uuid.uuid4()}")
     logger.setLevel(logging.INFO)
     logger.propagate = False
     logger.addHandler(handler)
-
-    monkeypatch.setattr(
-        handler,
-        "rotate",
-        lambda _source, _destination: (_ for _ in ()).throw(
-            PermissionError("rotation denied")
-        ),
-    )
-    logger.info("x" * 100)
-    size_after_failure = os.path.getsize(log_file)
-    logger.info("y" * 100)
-
-    assert handler.disabled_after_rollover_failure is True
-    assert os.path.getsize(log_file) == size_after_failure
-
-    handler.close()
-    logger.removeHandler(handler)
+    try:
+        yield logger, handler, log_file
+    finally:
+        handler.close()
+        logger.removeHandler(handler)
 
 
-def test_rollover_permission_hardening_failure_disables_file_logging(
-    temp_log_dir,
-    monkeypatch,
+@pytest.mark.parametrize("failure", ["rotate", "permissions"])
+def test_rollover_failure_disables_file_logging_instead_of_growing_unbounded(
+    small_file_logger, monkeypatch, failure
 ):
-    from XBrainLab.backend.utils import logger as logger_module
+    logger, handler, log_file = small_file_logger
 
-    log_file = os.path.join(temp_log_dir, "rollover-permission.log")
-    handler = _small_log_handler(log_file)
-    handler.setFormatter(logging.Formatter("%(message)s"))
-    logger = logging.getLogger(f"RolloverPermissionLogger_{uuid.uuid4()}")
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-    logger.addHandler(handler)
+    def denied(*_args):
+        raise PermissionError(
+            "rotation denied" if failure == "rotate" else "chmod denied"
+        )
 
-    monkeypatch.setattr(
-        logger_module,
-        "_secure_log_family",
-        lambda _path, _count: (_ for _ in ()).throw(PermissionError("chmod denied")),
-    )
+    if failure == "rotate":
+        monkeypatch.setattr(handler, "rotate", denied)
+    else:
+        monkeypatch.setattr(logger_module, "_secure_log_family", denied)
     logger.info("x" * 100)
     size_after_failure = os.path.getsize(log_file)
     logger.info("y" * 100)
 
     assert handler.disabled_after_rollover_failure is True
     assert os.path.getsize(log_file) == size_after_failure
-
-    handler.close()
-    logger.removeHandler(handler)
 
 
 def test_log_size_probe_failure_disables_file_logging(
-    temp_log_dir,
+    small_file_logger,
     monkeypatch,
 ) -> None:
-    log_file = os.path.join(temp_log_dir, "size-probe-failure.log")
-    handler = _small_log_handler(log_file)
-    handler.setFormatter(logging.Formatter("%(message)s"))
-    configured = logging.getLogger(f"SizeProbeFailureLogger_{uuid.uuid4()}")
-    configured.setLevel(logging.INFO)
-    configured.propagate = False
-    configured.addHandler(handler)
+    configured, handler, log_file = small_file_logger
 
     monkeypatch.setattr(
         os.path,
@@ -911,10 +884,7 @@ def test_log_size_probe_failure_disables_file_logging(
     handler.flush()
 
     assert handler.disabled_after_rollover_failure is True
-    assert Path(log_file).stat().st_size <= 80
-
-    handler.close()
-    configured.removeHandler(handler)
+    assert log_file.stat().st_size <= 80
 
 
 def test_existing_log_family_is_bounded_when_handler_opens(temp_log_dir) -> None:

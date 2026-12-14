@@ -11,14 +11,18 @@ from contextlib import suppress
 from importlib import import_module
 from io import TextIOWrapper
 from logging.handlers import RotatingFileHandler
-from pathlib import PosixPath, PurePosixPath, PureWindowsPath, WindowsPath
 from threading import RLock
 from typing import Any, cast
 
 from XBrainLab.backend.utils.public_diagnostics import (
+    _SAFE_PATH_TYPES,
+    _SAFE_PRIMITIVE_TYPES,
+    _TRUNCATED_INPUT_MARKER,
     PUBLIC_DIAGNOSTIC_UNSUPPORTED_MARKER,
     DiagnosticDisclosure,
     DiagnosticTextLayout,
+    _has_exact_type,
+    _truncate_text_to_bytes,
     estimated_int_text_bytes,
     public_diagnostic_text,
     public_diagnostic_value,
@@ -60,11 +64,9 @@ LOG_MAX_ARGUMENTS = 32
 LOG_MAX_FORMAT_CONVERSIONS = 64
 LOG_MAX_TRACEBACK_FRAMES = 32
 LOG_MAX_METADATA_BYTES = 4 * 1024
-_TRUNCATED_RECORD_MARKER = " [TRUNCATED]"
 _DIAGNOSTIC_REDACTION_FAILED = "[DIAGNOSTIC_REDACTION_FAILED]"
 _PUBLIC_DISCLOSURE_MARKER = object()
 _DETAILED_DISCLOSURE_MARKER = object()
-_SAFE_PATH_TYPES = (PosixPath, WindowsPath, PurePosixPath, PureWindowsPath)
 _FORMAT_SPEC_PATTERN = re.compile(
     r"%(?:\((?P<key>[^)]+)\))?"
     r"(?P<flags>[#0+ \-]*)"
@@ -167,14 +169,12 @@ class DiagnosticRedactionFilter(logging.Filter):
                 _truncate_text_to_bytes(
                     record.stack_info[:LOG_SANITIZER_INPUT_BYTES],
                     LOG_SANITIZER_INPUT_BYTES,
-                    encoding="utf-8",
                 )
             )
         if details:
             message = _truncate_text_to_bytes(
                 " | ".join((message, *details)),
                 LOG_SANITIZER_INPUT_BYTES,
-                encoding="utf-8",
             )
 
         record.msg = _truncate_text_to_bytes(
@@ -184,7 +184,6 @@ class DiagnosticRedactionFilter(logging.Filter):
                 layout=DiagnosticTextLayout.SINGLE_LINE,
             ),
             LOG_SANITIZER_INPUT_BYTES,
-            encoding="utf-8",
         )
         record.args = ()
         record.exc_info = None
@@ -320,7 +319,6 @@ def _sanitize_log_record_metadata(
                 layout=DiagnosticTextLayout.SINGLE_LINE,
             ),
             LOG_MAX_METADATA_BYTES,
-            encoding="utf-8",
         )
 
 
@@ -332,7 +330,6 @@ def _bounded_log_message(record: logging.LogRecord) -> str:
         return _truncate_text_to_bytes(
             template,
             LOG_SANITIZER_INPUT_BYTES,
-            encoding="utf-8",
         )
 
     safe_args = _bounded_log_arguments(record.args)
@@ -346,7 +343,6 @@ def _bounded_log_message(record: logging.LogRecord) -> str:
     return _truncate_text_to_bytes(
         formatted,
         LOG_SANITIZER_INPUT_BYTES,
-        encoding="utf-8",
     )
 
 
@@ -368,17 +364,14 @@ def _bounded_log_value(value: object) -> object:
         return _truncate_text_to_bytes(
             value[:LOG_MAX_ARGUMENT_BYTES],
             LOG_MAX_ARGUMENT_BYTES,
-            encoding="utf-8",
         )
     if type(value) is bytes:
         return value[:LOG_MAX_ARGUMENT_BYTES].decode("utf-8", errors="replace")
     if type(value) is int and estimated_int_text_bytes(value) > LOG_MAX_ARGUMENT_BYTES:
-        return _TRUNCATED_RECORD_MARKER.strip()
-    if value is None or any(
-        type(value) is primitive_type for primitive_type in (bool, int, float)
-    ):
+        return _TRUNCATED_INPUT_MARKER.strip()
+    if value is None or _has_exact_type(value, _SAFE_PRIMITIVE_TYPES):
         return value
-    if any(type(value) is path_type for path_type in _SAFE_PATH_TYPES):
+    if _has_exact_type(value, _SAFE_PATH_TYPES):
         return _bounded_log_value(
             os.fspath(cast(os.PathLike[str] | os.PathLike[bytes], value))
         )
@@ -390,10 +383,8 @@ def _bounded_log_value(value: object) -> object:
 def _bounded_log_text(value: object, budget: int) -> str:
     bounded = _bounded_log_value(value)
     if type(bounded) is str:
-        return _truncate_text_to_bytes(bounded, budget, encoding="utf-8")
-    if bounded is None or any(
-        type(bounded) is primitive_type for primitive_type in (bool, int, float)
-    ):
+        return _truncate_text_to_bytes(bounded, budget)
+    if bounded is None or _has_exact_type(bounded, _SAFE_PRIMITIVE_TYPES):
         return str(bounded)
     return PUBLIC_DIAGNOSTIC_UNSUPPORTED_MARKER
 
@@ -451,7 +442,6 @@ def _bounded_exception_summary(error: BaseException) -> str:
     return _truncate_text_to_bytes(
         summary,
         LOG_MAX_ARGUMENT_BYTES * 2,
-        encoding="utf-8",
     )
 
 
@@ -476,7 +466,6 @@ def _bounded_traceback_text(exc_info: tuple) -> str:
     return _truncate_text_to_bytes(
         " ".join(parts),
         LOG_SANITIZER_INPUT_BYTES,
-        encoding="utf-8",
     )
 
 
@@ -629,7 +618,7 @@ class SafeRotatingFileHandler(RotatingFileHandler):
         best: str | None = None
         while low <= high:
             midpoint = (low + high) // 2
-            candidate = f"{original_message[:midpoint]}{_TRUNCATED_RECORD_MARKER}"
+            candidate = f"{original_message[:midpoint]}{_TRUNCATED_INPUT_MARKER}"
             clone.msg = candidate
             if self._formatted_size(clone, encoding=encoding) <= limit:
                 best = candidate
@@ -871,20 +860,6 @@ def _handler_uses_disclosure(
         item for item in handler.filters if isinstance(item, DiagnosticRedactionFilter)
     ]
     return bool(len(filters) == 1 and filters[0].disclosure is disclosure)
-
-
-def _truncate_text_to_bytes(text: str, budget: int, *, encoding: str) -> str:
-    if budget <= 0:
-        return ""
-    candidate = text if len(text) <= budget else text[:budget]
-    encoded = candidate.encode(encoding, errors="replace")
-    if candidate is text and len(encoded) <= budget:
-        return text
-    marker = _TRUNCATED_RECORD_MARKER.encode(encoding)
-    if budget <= len(marker):
-        return marker[:budget].decode(encoding, errors="ignore")
-    prefix = encoded[: budget - len(marker)].decode(encoding, errors="ignore")
-    return f"{prefix}{_TRUNCATED_RECORD_MARKER}"
 
 
 logger = setup_logger()

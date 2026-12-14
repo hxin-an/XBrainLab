@@ -6,6 +6,20 @@ from math import isfinite
 from typing import Any
 
 
+def bounded_sample_indices(element_count: int, *, limit: int) -> tuple[int, ...]:
+    """Select evenly spaced sentinel positions without reading the full input."""
+    sample_count = min(max(int(limit), 0), element_count)
+    if sample_count <= 0:
+        return ()
+    if sample_count == 1:
+        return (0,)
+    last_index = element_count - 1
+    return tuple(
+        (sample_index * last_index) // (sample_count - 1)
+        for sample_index in range(sample_count)
+    )
+
+
 def finite_float_or_none(value: Any) -> float | None:
     """Parse numeric metadata without treating a flag as a measurement."""
     if isinstance(value, bool):
