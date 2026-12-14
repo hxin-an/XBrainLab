@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 from PyQt6.QtCore import QPoint, QRect, QSize, Qt
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import QDialogButtonBox, QLabel, QPushButton, QScrollArea
@@ -103,28 +105,57 @@ def _show_bounded(qtbot, available, count, *, confirmation_required=False):
     return dialog
 
 
-def test_epoching_primary_action_uses_short_confirm_copy_at_larger_font(qapp, qtbot):
-    original_font = QFont(qapp.font())
-    larger_font = QFont(original_font)
-    larger_font.setPointSizeF(max(original_font.pointSizeF() + 2.0, 11.0))
-    qapp.setFont(larger_font)
+@contextmanager
+def _larger_font_dialog(qapp, qtbot, available, count, *, increase):
+    original = QFont(qapp.font())
+    font = QFont(original)
+    font.setPointSizeF(max(original.pointSizeF(), 9.0) + increase)
+    qapp.setFont(font)
     dialog = None
     try:
-        dialog = _show_bounded(qtbot, QRect(0, 0, 800, 620), 7)
-
-        button = dialog.findChild(QPushButton, "EpochPrimaryButton")
-        assert button is not None
-        assert button.text() == "Confirm"
-        assert button.fontMetrics().horizontalAdvance(button.text()) <= (
-            button.contentsRect().width()
-        )
-        _assert_footer_is_fixed_and_visible(dialog)
+        dialog = _show_bounded(qtbot, available, count)
+        yield dialog
     finally:
         if dialog is not None:
             dialog.close()
             dialog.deleteLater()
             qapp.processEvents()
-        qapp.setFont(original_font)
+        qapp.setFont(original)
+
+
+def _scroll_limit(bar):
+    assert bar is not None
+    return bar.maximum()
+
+
+def _assert_feedback_resizes_once(dialog, spin, feedback, *, invalid, valid):
+    assert spin is not None and feedback is not None
+    scroll = _content_scroll(dialog)
+    before = dialog.height()
+    spin.setValue(invalid)
+    expanded = dialog.height()
+    assert feedback.isVisibleTo(dialog)
+    assert expanded >= before
+    assert _scroll_limit(scroll.verticalScrollBar()) == 0
+
+    spin.setValue(valid)
+    assert not feedback.isVisibleTo(dialog)
+    assert dialog.height() == expanded
+    assert _scroll_limit(scroll.verticalScrollBar()) == 0
+
+
+def test_epoching_primary_action_uses_short_confirm_copy_at_larger_font(qapp, qtbot):
+    with _larger_font_dialog(
+        qapp, qtbot, QRect(0, 0, 800, 620), 7, increase=2
+    ) as dialog:
+        button = dialog.findChild(QPushButton, "EpochPrimaryButton")
+        assert button is not None
+        assert button.text() == "Confirm"
+        assert (
+            button.fontMetrics().horizontalAdvance(button.text())
+            <= button.contentsRect().width()
+        )
+        _assert_footer_is_fixed_and_visible(dialog)
 
 
 def test_epoching_fits_seven_event_content_on_first_visible_frame_when_space_allows(
@@ -143,63 +174,29 @@ def test_epoching_fits_seven_event_content_on_first_visible_frame_when_space_all
     qtbot.wait(50)
 
     assert dialog.size() == first_visible_size
-    assert scroll.viewport().height() <= scroll.widget().sizeHint().height() + 12
-    assert scroll.verticalScrollBar().maximum() == 0
+    viewport, content = scroll.viewport(), scroll.widget()
+    assert viewport is not None and content is not None
+    assert viewport.height() <= content.sizeHint().height() + 12
+    assert _scroll_limit(scroll.verticalScrollBar()) == 0
     assert dialog.baseline_group is not None
     assert dialog.baseline_group.isVisibleTo(dialog)
     _assert_footer_is_fixed_and_visible(dialog)
 
 
 def test_epoching_keeps_larger_font_warning_visible_without_shrinking(qapp, qtbot):
-    original_font = QFont(qapp.font())
-    larger_font = QFont(original_font)
-    larger_font.setPointSizeF(max(original_font.pointSizeF() + 1.0, 10.0))
-    qapp.setFont(larger_font)
-    dialog = None
-    try:
-        dialog = _show_bounded(qtbot, QRect(0, 0, 1600, 1200), 4)
-        before_warning = dialog.height()
-
-        assert dialog.tmax_spin is not None
-        assert dialog.warning_label is not None
-        dialog.tmax_spin.setValue(0.5)
-        height_with_warning = dialog.height()
-
-        assert dialog.warning_label.isVisibleTo(dialog)
-        assert height_with_warning >= before_warning
-        assert _content_scroll(dialog).verticalScrollBar().maximum() == 0
-
-        dialog.tmax_spin.setValue(1.0)
-
-        assert not dialog.warning_label.isVisibleTo(dialog)
-        assert dialog.height() == height_with_warning
-        assert _content_scroll(dialog).verticalScrollBar().maximum() == 0
-    finally:
-        if dialog is not None:
-            dialog.close()
-            dialog.deleteLater()
-            qapp.processEvents()
-        qapp.setFont(original_font)
+    with _larger_font_dialog(
+        qapp, qtbot, QRect(0, 0, 1600, 1200), 4, increase=1
+    ) as dialog:
+        _assert_feedback_resizes_once(
+            dialog, dialog.tmax_spin, dialog.warning_label, invalid=0.5, valid=1.0
+        )
 
 
 def test_epoching_keeps_baseline_error_visible_without_shrinking(qtbot):
     dialog = _show_bounded(qtbot, QRect(0, 0, 1600, 1200), 6)
-    before_error = dialog.height()
-
-    assert dialog.b_min_spin is not None
-    assert dialog.baseline_error_label is not None
-    dialog.b_min_spin.setValue(0.5)
-    height_with_error = dialog.height()
-
-    assert dialog.baseline_error_label.isVisibleTo(dialog)
-    assert height_with_error >= before_error
-    assert _content_scroll(dialog).verticalScrollBar().maximum() == 0
-
-    dialog.b_min_spin.setValue(-0.2)
-
-    assert not dialog.baseline_error_label.isVisibleTo(dialog)
-    assert dialog.height() == height_with_error
-    assert _content_scroll(dialog).verticalScrollBar().maximum() == 0
+    _assert_feedback_resizes_once(
+        dialog, dialog.b_min_spin, dialog.baseline_error_label, invalid=0.5, valid=-0.2
+    )
 
 
 def test_epoching_initial_confirmation_uses_available_height(qtbot):
@@ -209,8 +206,10 @@ def test_epoching_initial_confirmation_uses_available_height(qtbot):
 
     assert dialog.confirmation_check is not None
     assert dialog.confirmation_check.isVisibleTo(dialog)
-    assert dialog.height() >= _content_scroll(dialog).widget().sizeHint().height()
-    assert _content_scroll(dialog).verticalScrollBar().maximum() == 0
+    scroll = _content_scroll(dialog)
+    content = scroll.widget()
+    assert content is not None and dialog.height() >= content.sizeHint().height()
+    assert _scroll_limit(scroll.verticalScrollBar()) == 0
     _assert_footer_is_fixed_and_visible(dialog)
 
 
@@ -247,9 +246,9 @@ def test_epoching_caps_to_short_screen_and_keeps_one_scroll_owner(qtbot):
     assert event_list is not None
 
     assert dialog.height() == available.height() - 48
-    assert scroll.verticalScrollBar().maximum() > 0
-    assert scroll.horizontalScrollBar().maximum() == 0
-    assert event_list.verticalScrollBar().maximum() == 0
+    assert _scroll_limit(scroll.verticalScrollBar()) > 0
+    assert _scroll_limit(scroll.horizontalScrollBar()) == 0
+    assert _scroll_limit(event_list.verticalScrollBar()) == 0
     _assert_footer_is_fixed_and_visible(dialog)
 
 

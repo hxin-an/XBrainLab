@@ -939,7 +939,7 @@ class LabelPlacementStepMixin(WizardStepHost):
         return [
             (
                 "Label rows",
-                self._count_or_review(label_rows),
+                self._count_pair_text(label_rows),
                 "Rows that will receive class or event labels.",
             ),
             (
@@ -973,11 +973,7 @@ class LabelPlacementStepMixin(WizardStepHost):
         code_count = self._int_value(review.get("label_code_count"))
         matched_count = self._int_value(review.get("matched_code_count"))
         missing_count = self._int_value(review.get("missing_code_count"))
-        matched_codes = [
-            str(item).strip()
-            for item in review.get("matched_codes", []) or []
-            if str(item).strip()
-        ]
+        matched_codes = review.get("matched_codes") or []
         missing_codes = [
             str(item).strip()
             for item in review.get("missing_codes", []) or []
@@ -1022,11 +1018,7 @@ class LabelPlacementStepMixin(WizardStepHost):
             code = str(row.get("event_code") or "").strip()
             if not code:
                 continue
-            labels = [
-                str(value).strip()
-                for value in row.get("label_values", []) or []
-                if str(value).strip()
-            ]
+            labels = row.get("label_values") or []
             label_text = self._event_code_list_text(labels, limit=3) or "Needs review"
             event_count = self._int_value(row.get("eeg_event_count"))
             events_text = (
@@ -1103,10 +1095,7 @@ class LabelPlacementStepMixin(WizardStepHost):
         return "Review label-file code coverage against EEG event codes."
 
     @staticmethod
-    def _count_or_review(value: int | None) -> str:
-        return f"{value} rows" if value is not None else "Needs review"
-
-    def _count_pair_text(self, value: int | None, total: int | None) -> str:
+    def _count_pair_text(value: int | None, total: int | None = None) -> str:
         if value is None:
             return "Needs review"
         if total is not None:
@@ -1631,24 +1620,6 @@ class LabelPlacementStepMixin(WizardStepHost):
             if code and self._event_count_value(row) == label_rows:
                 return [code]
         return []
-
-    @staticmethod
-    def _event_count_value(row: dict[str, Any]) -> int | None:
-        for key in ("event_count", "total_events", "count", "total_count"):
-            value = row.get(key)
-            if isinstance(value, int) and value >= 0:
-                return value
-            value_text = str(value or "").strip()
-            if value_text.isdigit():
-                return int(value_text)
-        return None
-
-    @staticmethod
-    def _event_row_is_excluded(row: dict[str, Any]) -> bool:
-        use_as = str(row.get("use_as") or row.get("reason") or "").lower()
-        return any(
-            token in use_as for token in ("artifact", "boundary", "ignore", "system")
-        )
 
     def _excluded_eeg_event_count(self) -> int:
         total = 0

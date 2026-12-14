@@ -18,11 +18,13 @@ from .controls import (
     _bids_scan,
     _click_button,
     _event,
+    _Field,
     _gdf_scan,
     _label_text,
     _make_dialog,
     _mat_trials,
     _metadata,
+    _metadata_row,
     _mi_metadata,
     _pending_preview_dialog,
     _review_action,
@@ -165,8 +167,7 @@ def test_edited_draft_cannot_recheck_legacy_blocker_without_typed_actions(qtbot)
         },
     )
 
-    metadata_item = dialog.file_tree.topLevelItem(0)
-    assert metadata_item is not None
+    metadata_item = _metadata_row(dialog)
     metadata_item.setText(1, "A01")
     dialog._sync_apply_state()
 
@@ -186,8 +187,7 @@ def test_review_refresh_replaces_stale_status_and_actions_without_duplicate_rows
         qtbot, scan_result=_gdf_scan(), validation_decision=_validation_decision("safe")
     )
     dialog.resize(1040, 760)
-    dialog.show()
-    _show_step(dialog, "Review and Import")
+    _show_step(dialog, "Review and Import", show=True)
     qtbot.wait(10)
 
     def visible_labels():
@@ -280,7 +280,7 @@ def _pending_subject_and_session():
     return _metadata("A01T.gdf", subject=pending, session=pending, task="mi", run="01")
 
 
-def _left_hand_preview(*, subject="A01", **details):
+def _left_hand_preview(*, subject: _Field = "A01", **details):
     return {
         "metadata_preview": [_unconfirmed_metadata("A01T.gdf", subject=subject)],
         "class_map": {"769": "left hand"},
@@ -312,8 +312,7 @@ def test_review_and_import_metadata_summary_uses_manual_edits(qtbot, stale_actio
     _show_wizard(qtbot, dialog)
     _show_step(dialog, "Review Metadata", qtbot)
 
-    item = dialog.file_tree.topLevelItem(0)
-    assert item is not None
+    item = _metadata_row(dialog)
     item.setText(1, "A01")
     item.setText(2, "T")
 
@@ -348,8 +347,7 @@ def test_save_recipe_and_import_do_not_require_optional_task_or_epoch_setup(qtbo
     assert not dialog.save_recipe_check.isEnabled()
     assert not dialog.save_recipe_check.isChecked()
 
-    item = dialog.file_tree.topLevelItem(0)
-    assert item is not None
+    item = _metadata_row(dialog)
     item.setText(1, "A01")
     dialog._sync_apply_state()
 
@@ -464,8 +462,7 @@ def test_review_recipe_action_is_optional_and_reports_pending_selection(
         ),
     )
     dialog.resize(width, 640)
-    dialog.show()
-    _show_step(dialog, "Review and Import")
+    _show_step(dialog, "Review and Import", show=True)
     dialog.resize(width, dialog.height())
     qtbot.wait(20)
     assert dialog.width() == width
@@ -602,7 +599,7 @@ def test_review_and_import_optional_task_uses_compact_note_row(qtbot):
     _click_button(dialog, "Edit Metadata")
 
     assert dialog._step_titles[dialog.step_stack.currentIndex()] == "Review Metadata"
-    dialog.file_tree.topLevelItem(0).setText(1, "")
+    _metadata_row(dialog).setText(1, "")
     _show_step(dialog, "Review and Import")
     assert (
         "Missing: subject · 1 file affected"
@@ -618,8 +615,7 @@ def test_review_and_import_status_badges_share_geometry(qtbot):
         decision="needs_confirmation",
     )
     dialog.resize(1040, 760)
-    dialog.show()
-    _show_step(dialog, "Review and Import", qtbot)
+    _show_step(dialog, "Review and Import", qtbot, show=True)
 
     badges = [
         label
@@ -735,6 +731,7 @@ def test_source_and_metadata_fit_content_and_keep_footer_reachable(qtbot, count)
     _show_step(dialog, "Review Metadata", qtbot)
     assert dialog.file_tree.topLevelItemCount() == count
     scroll = dialog.scroll_area.verticalScrollBar()
+    assert scroll is not None
     if count == 1:
         assert dialog.height() < working_height
         assert scroll.maximum() == 0
@@ -742,12 +739,12 @@ def test_source_and_metadata_fit_content_and_keep_footer_reachable(qtbot, count)
         assert dialog.height() <= working_height
         assert scroll.maximum() > 0
         scroll.setValue(scroll.maximum())
-        last = dialog.file_tree.topLevelItem(count - 1)
+        last = _metadata_row(dialog, count - 1)
         rect = dialog.file_tree.visualItemRect(last)
         viewport = dialog.scroll_area.viewport()
-        assert viewport.rect().contains(
-            dialog.file_tree.viewport().mapTo(viewport, rect.center())
-        )
+        tree_view = dialog.file_tree.viewport()
+        assert viewport is not None and tree_view is not None
+        assert viewport.rect().contains(tree_view.mapTo(viewport, rect.center()))
     assert dialog.rect().contains(
         dialog.next_button.mapTo(dialog, dialog.next_button.rect().center())
     )
@@ -1005,8 +1002,7 @@ def test_blocked_import_only_promotes_true_blockers_to_first_layer(qtbot):
         validation_decision=_validation_decision("blocked", actions),
     )
     dialog.resize(1040, 760)
-    dialog.show()
-    _show_step(dialog, "Review and Import")
+    _show_step(dialog, "Review and Import", show=True)
     qtbot.wait(10)
 
     action_cards = dialog.review_actions_panel.findChildren(
@@ -1027,8 +1023,7 @@ def test_data_interpretation_preview_dialog_returns_review_edits(qtbot):
         class_map={"1": "left", "2": "right"},
     )
 
-    metadata_item = dialog.file_tree.topLevelItem(0)
-    assert metadata_item is not None
+    metadata_item = _metadata_row(dialog)
     metadata_item.setText(2, "session-01")
 
     _visible_class_editors(dialog)["1"].setCurrentText("Left hand")
@@ -1117,8 +1112,7 @@ def test_review_keeps_wrapped_recipe_summary_fully_visible(qtbot):
         decision="safe",
     )
     dialog.resize(700, 700)
-    dialog.show()
-    _show_step(dialog, "Review and Import")
+    _show_step(dialog, "Review and Import", show=True)
     qtbot.wait(20)
 
     summary = dialog._review_summary_value_labels["Recipe"]
@@ -1255,7 +1249,8 @@ def test_recipe_replacements_disambiguate_same_named_files(qtbot, kind, name, ta
         initial_step="Review and Import",
     )
     _show_wizard(qtbot, dialog, 752, 700)
-    assert dialog.scroll_area.horizontalScrollBar().maximum() == 0
+    horizontal = dialog.scroll_area.horizontalScrollBar()
+    assert horizontal is not None and horizontal.maximum() == 0
     selectors = _remap_selectors(dialog)
     assert len(selectors) == 2
     for old, new in zip(saved, reversed(current), strict=True):
@@ -1316,8 +1311,7 @@ def test_recipe_remap_selection_refreshes_every_visible_review_state(qtbot):
         },
     )
     dialog.resize(1040, 820)
-    dialog.show()
-    _show_step(dialog, "Review and Import")
+    _show_step(dialog, "Review and Import", show=True)
     qtbot.wait(10)
 
     eeg_selector = dialog._eeg_file_remap_widgets[old_eeg]

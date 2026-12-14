@@ -1,13 +1,10 @@
-"""Coverage tests for SaliencySettingDialog - 90 uncovered lines."""
+"""Saliency method selection, parameter constraints and submission."""
 
 from __future__ import annotations
-
-from unittest.mock import patch
 
 import pytest
 from PyQt6.QtWidgets import (
     QCheckBox,
-    QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
     QFrame,
@@ -144,11 +141,35 @@ class TestSaliencySettingInit:
         assert "border:" not in params_panel.styleSheet()
 
     def test_creates_with_params(self, dialog_with_params):
-        assert isinstance(dialog_with_params, QDialog)
+        assert isinstance(dialog_with_params, SaliencySettingDialog)
         editors = dialog_with_params.param_editors["SmoothGrad"]
         assert editors["nt_samples"].value() == 7
         assert editors["nt_samples_batch_size"].value() == 2
         assert editors["stdevs"].value() == pytest.approx(0.3)
+
+
+def _select_methods(qtbot, dialog, *selected):
+    for method, check in dialog.method_checks.items():
+        check.setChecked(method in selected)
+    qtbot.wait(0)
+
+
+def _ok_button(dialog: SaliencySettingDialog):
+    box = dialog.findChild(QDialogButtonBox)
+    assert box is not None and box is dialog.button_box
+    ok = box.button(QDialogButtonBox.StandardButton.Ok)
+    assert ok is not None
+    return ok
+
+
+def _submit(dialog: SaliencySettingDialog):
+    ok = _ok_button(dialog)
+    assert ok.isEnabled()
+    ok.click()
+    assert dialog.result() == dialog.DialogCode.Accepted
+    result = dialog.get_result()
+    assert result is not None
+    return result
 
 
 class TestSaliencySettingMethods:
@@ -173,12 +194,8 @@ class TestSaliencySettingMethods:
         assert tabs.currentWidget() is dialog.method_param_pages["SmoothGrad"]
         assert dialog.param_editors["SmoothGrad"]["nt_samples"].value() == 5
 
-        for check in dialog.method_checks.values():
-            check.setChecked(False)
-        qtbot.wait(0)
-        buttons = dialog.findChild(QDialogButtonBox)
-        assert buttons is not None
-        assert not buttons.button(QDialogButtonBox.StandardButton.Ok).isEnabled()
+        _select_methods(qtbot, dialog)
+        assert not _ok_button(dialog).isEnabled()
         assert not dialog.empty_state_label.isHidden()
 
     def test_method_switching_keeps_dialog_center_stable(self, dialog, qtbot):
@@ -186,9 +203,7 @@ class TestSaliencySettingMethods:
         qtbot.wait(0)
         original_center = dialog.geometry().center()
 
-        for check in dialog.method_checks.values():
-            check.setChecked(False)
-        qtbot.wait(0)
+        _select_methods(qtbot, dialog)
 
         updated_center = dialog.geometry().center()
         assert abs(updated_center.x() - original_center.x()) <= 1
@@ -199,9 +214,7 @@ class TestSaliencySettingMethods:
         dialog,
         qtbot,
     ):
-        for check in dialog.method_checks.values():
-            check.setChecked(False)
-        qtbot.wait(0)
+        _select_methods(qtbot, dialog)
 
         label = dialog.findChild(QLabel, "SaliencyEmptyState")
         assert label is not None
@@ -227,9 +240,7 @@ class TestSaliencySettingMethods:
         assert cancel_button is not None and cancel_button.isEnabled()
 
     def test_single_selected_method_uses_direct_form_without_tabs(self, dialog, qtbot):
-        for method, check in dialog.method_checks.items():
-            check.setChecked(method == "SmoothGrad")
-        qtbot.wait(0)
+        _select_methods(qtbot, dialog, "SmoothGrad")
 
         tabs = dialog.findChild(QTabWidget, "SaliencyMethodTabs")
         assert tabs is not None
@@ -242,10 +253,7 @@ class TestSaliencySettingMethods:
         )
         assert not dialog.method_param_pages["SmoothGrad"].isHidden()
 
-        buttons = dialog.findChild(QDialogButtonBox)
-        assert buttons is not None
-        ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        assert ok_button is not None and ok_button.isEnabled()
+        assert _ok_button(dialog).isEnabled()
 
     def test_multiple_selected_methods_use_dynamic_tabs(self, dialog, qtbot):
         dialog.method_checks["VarGrad"].setChecked(False)
@@ -290,10 +298,7 @@ class TestSaliencySettingMethods:
         batch_size = dialog.param_editors["SmoothGrad"]["nt_samples_batch_size"]
         assert isinstance(batch_size, QSpinBox)
 
-        with patch("PyQt6.QtWidgets.QDialog.accept"):
-            dialog.accept()
-
-        result = dialog.get_result()
+        result = _submit(dialog)
         assert result["SmoothGrad"]["nt_samples"] == 7
         assert result["SmoothGrad"]["nt_samples_batch_size"] is None
         assert result["SmoothGrad"]["stdevs"] == 0.25
@@ -316,10 +321,7 @@ class TestSaliencySettingMethods:
         dialog = SaliencySettingDialog(None, configured)
         qtbot.addWidget(dialog)
 
-        with patch("PyQt6.QtWidgets.QDialog.accept"):
-            dialog.accept()
-
-        result = dialog.get_result()
+        result = _submit(dialog)
         assert result["profile"] == "advanced"
         assert result["methods"] == ["VarGrad"]
         assert result["VarGrad"] == {
@@ -333,10 +335,7 @@ class TestSaliencySettingMethods:
         assert "SmoothGrad_Squared" not in result
 
     def test_accept(self, dialog):
-        with patch("PyQt6.QtWidgets.QDialog.accept"):
-            dialog.accept()
-        result = dialog.get_result()
-        assert result is not None
+        result = _submit(dialog)
         assert result["profile"] == "advanced"
         assert set(result["methods"]) == {"SmoothGrad", "SmoothGrad_Squared", "VarGrad"}
 

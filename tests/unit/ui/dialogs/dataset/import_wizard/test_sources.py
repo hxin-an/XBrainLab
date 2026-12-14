@@ -25,6 +25,7 @@ from .controls import (
     _interval_preview,
     _make_dialog,
     _metadata,
+    _metadata_row,
     _onset_table,
     _show_step,
     _show_wizard,
@@ -45,8 +46,7 @@ def _unlabelled_recording(qtbot):
 
 
 def _open_labels(qtbot, dialog):
-    dialog.show()
-    _show_step(dialog, "Load Labels", qtbot)
+    _show_step(dialog, "Load Labels", qtbot, show=True)
 
 
 def _choose_file(monkeypatch, path):
@@ -76,7 +76,7 @@ def _pairing_label_names(dialog):
 def _nearby_labels(qtbot, count=1, *, summary=True, **fields):
     folder = "/tmp/source/labels"
     paths = [f"{folder}/A{index:02}T.mat" for index in range(1, count + 1)]
-    preview = {
+    preview: dict[str, object] = {
         "label_carrier_preview": [
             {
                 "path": path,
@@ -152,6 +152,7 @@ def test_long_bids_label_filenames_keep_remove_and_load_controls_reachable(qtbot
     dialog.resize(740, 480)
     _open_labels(qtbot, dialog)
     viewport = dialog.scroll_area.viewport()
+    assert viewport is not None
     assert viewport.rect().contains(
         dialog.skip_labels_btn.mapTo(viewport, dialog.skip_labels_btn.rect().center())
     )
@@ -539,8 +540,7 @@ def test_folder_scope_survives_rescan_and_excludes_only_its_files(
         )
 
     dialog = review([str(outside)])
-    dialog.show()
-    _show_step(dialog, "Load Labels")
+    _show_step(dialog, "Load Labels", show=True)
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_args: str(folder))
     dialog.add_label_folder_btn.click()
     qtbot.waitUntil(lambda: bool(_source_row_button_texts(dialog, scope=True)))
@@ -816,7 +816,7 @@ def test_skip_labels_only_rechecks_new_label_edits(
     assert dialog.decision == "blocked"
     assert dialog.get_result()["confirmed"] is can_recheck
     # A missing recording identity still blocks an otherwise eligible recheck.
-    dialog.file_tree.topLevelItem(0).setText(1, "")
+    _metadata_row(dialog).setText(1, "")
     assert not dialog.get_result()["confirmed"]
     if already_skipped:
         dialog.back_button.click()

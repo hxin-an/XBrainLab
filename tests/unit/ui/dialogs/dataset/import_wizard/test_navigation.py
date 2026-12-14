@@ -22,6 +22,7 @@ from .controls import (
     _label_text,
     _make_dialog,
     _metadata,
+    _metadata_row,
     _mi_metadata,
     _onset_table,
     _pending_preview_dialog,
@@ -72,7 +73,7 @@ def test_wizard_controls_never_show_as_independent_windows(
         # Initial construction and a rebuilt final review use the same renderer.
         for initial_step in ("Choose EEG Data", "Review and Import"):
             eeg_file = "/tmp/sub-01_task-mi.fif"
-            preview = {
+            preview: dict[str, object] = {
                 "event_roles": {"1": "class label candidate"},
                 "class_map": {"1": "left"},
             }
@@ -94,8 +95,7 @@ def test_wizard_controls_never_show_as_independent_windows(
                 initial_step=initial_step,
                 choices={"skip_labels": initial_step == "Review and Import"},
             )
-            dialog.show()
-            _show_step(dialog, "Review and Import")
+            _show_step(dialog, "Review and Import", show=True)
             qtbot.wait(0)
             dialog.save_recipe_check.click()
             qtbot.wait(0)
@@ -151,8 +151,7 @@ def test_data_interpretation_preview_dialog_renders_payload(qtbot):
     assert "Type" not in scope_text
     assert dialog.confirmation_label.text() == ""
     dialog.resize(1040, 760)
-    dialog.show()
-    _show_step(dialog, "Review and Import")
+    _show_step(dialog, "Review and Import", show=True)
     qtbot.wait(0)
     review_text = _visible_step_text(dialog, "Review and Import")
     assert [
@@ -263,8 +262,7 @@ def test_choose_eeg_data_cards_stay_compact_for_small_selection(qtbot):
         ],
     )
     dialog.resize(1040, 760)
-    dialog.show()
-    _show_step(dialog, "Choose EEG Data")
+    _show_step(dialog, "Choose EEG Data", show=True)
     qtbot.wait(0)
 
     metric_cards = [
@@ -327,8 +325,7 @@ def test_cancelled_revalidation_restores_staged_metadata_draft(qtbot):
     dialog.show()
     qtbot.wait(0)
 
-    item = dialog.file_tree.topLevelItem(0)
-    assert item is not None
+    item = _metadata_row(dialog)
     assert item.text(1) == "S008"
     assert item.text(3) == "motor imagery"
     assert (
@@ -606,8 +603,7 @@ def test_data_interpretation_preview_dialog_skip_labels_keeps_metadata_edits(qtb
         decision="needs_confirmation",
     )
 
-    metadata_item = dialog.file_tree.topLevelItem(0)
-    assert metadata_item is not None
+    metadata_item = _metadata_row(dialog)
     metadata_item.setText(2, "session-01")
 
     _show_step(dialog, "Load Labels")

@@ -48,10 +48,16 @@ def test_split_grid_colors(qtbot, training, test, validation, expected):
         ),
     )
     qtbot.addWidget(dialog)
-    dialog.train_type_combo.setCurrentText(training)
-    dialog.test_combo.setCurrentText(test)
-    dialog.val_combo.setCurrentText(validation)
+    for combo, choice in (
+        (dialog.train_type_combo, training),
+        (dialog.test_combo, test),
+        (dialog.val_combo, validation),
+    ):
+        assert combo is not None
+        combo.setCurrentText(choice)
+        assert combo.currentText() == choice
     canvas = dialog.canvas
+    assert canvas is not None
     canvas.resize(463, 290)
     image = canvas.grab().toImage()
     scale = image.devicePixelRatio()

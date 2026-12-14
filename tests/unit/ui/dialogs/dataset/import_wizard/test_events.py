@@ -30,6 +30,7 @@ from .controls import (
     _make_dialog,
     _mat_trials,
     _metadata,
+    _metadata_row,
     _pending_preview_dialog,
     _review_action,
     _show_step,
@@ -177,8 +178,7 @@ def test_internal_source_refresh_distinguishes_unread_from_empty_events(
         },
         decision="needs_confirmation",
     )
-    dialog.show()
-    _show_step(dialog, "Match Labels")
+    _show_step(dialog, "Match Labels", show=True)
     dialog.label_source_mode_combo.setCurrentIndex(
         dialog.label_source_mode_combo.findData("internal_events")
     )
@@ -237,8 +237,7 @@ def test_match_labels_internal_source_hides_label_file_class_map(qtbot):
 
 def test_match_labels_can_toggle_source_after_class_map_widget_rebuild(qtbot):
     dialog = _external_class_map(qtbot, ["1", "2"])
-    dialog.show()
-    _show_step(dialog, "Match Labels", qtbot)
+    _show_step(dialog, "Match Labels", qtbot, show=True)
 
     selector = dialog.label_source_mode_combo
     for mode in ("internal_events", "loaded_label_files", "internal_events"):
@@ -295,8 +294,7 @@ def test_match_labels_internal_source_uses_task_panel_for_suggested_events(qtbot
         },
         decision="needs_confirmation",
     )
-    dialog.show()
-    _show_step(dialog, "Match Labels", qtbot)
+    _show_step(dialog, "Match Labels", qtbot, show=True)
 
     visible_text = _visible_step_text(dialog, "Match Labels")
     assert "Suggested training labels" in visible_text
@@ -377,8 +375,7 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
             ],
         ),
     )
-    dialog.show()
-    _show_step(dialog, "Match Labels", qtbot)
+    _show_step(dialog, "Match Labels", qtbot, show=True)
 
     assert dialog._label_placement_needs_review() is True
     assert dialog.get_result()["confirmed"] is False
@@ -386,7 +383,7 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
 
     first_selector = _visible_class_editors(dialog)["769"]
     first_selector.setCurrentText("Left hand")
-    metadata_item = dialog.file_tree.topLevelItem(0)
+    metadata_item = _metadata_row(dialog)
     metadata_item.setText(1, "01")
     qtbot.wait(0)
 
@@ -420,8 +417,7 @@ def _embedded_event_dialog(qtbot, *, mapped=True):
         ),
         choices=_embedded_choices(),
     )
-    dialog.show()
-    _show_step(dialog, "Match Labels", qtbot)
+    _show_step(dialog, "Match Labels", qtbot, show=True)
 
     assert dialog.next_button.isEnabled()
     return dialog
@@ -478,8 +474,7 @@ def test_exclusions_from_map_only_preview_reach_review(qtbot):
         choices={"label_carrier": "embedded_events"},
         decision="needs_confirmation",
     )
-    dialog.show()
-    _show_step(dialog, "Match Labels")
+    _show_step(dialog, "Match Labels", show=True)
     _click_button(dialog, "Exclude from training", event_code="769")
     choices = dialog.get_result()["choices"]
     assert choices["class_map"] == {"770": "right"}
@@ -641,21 +636,20 @@ def test_same_named_recordings_and_labels_restore_only_their_own_edits(qtbot):
         },
         decision="safe",
     )
-    assert [dialog.file_tree.topLevelItem(i).text(0) for i in range(2)] == [
-        "test_raw.fif"
-    ] * 2
-    assert [dialog.file_tree.topLevelItem(i).text(1) for i in range(2)] == ["first", ""]
+    rows = [_metadata_row(dialog, index) for index in range(2)]
+    assert [row.text(0) for row in rows] == ["test_raw.fif"] * 2
+    assert [row.text(1) for row in rows] == ["first", ""]
     dialog.file_tree.apply_parsed_values({eeg[1]: ("second", "-", "-", "-")})
     assert dialog.get_result()["choices"]["metadata_overrides"] == {
         eeg[0]: {"subject": "first"},
         eeg[1]: {"subject": "second"},
     }
-    decisions = dialog.event_value_editor.changed_decisions_by_carrier()
+    editor = dialog.event_value_editor
+    assert editor is not None
+    decisions = editor.changed_decisions_by_carrier()
     assert set(decisions) == {labels[0]}
     assert decisions[labels[0]]["left"]["class_name"] == "reviewed"
-    counts = dialog.event_value_editor.findChildren(
-        QLabel, "DataImportValueDecisionCoverage"
-    )
+    counts = editor.findChildren(QLabel, "DataImportValueDecisionCoverage")
     assert all("2 occurrences" in label.toolTip() for label in counts)
 
 
@@ -689,8 +683,7 @@ def test_match_labels_internal_source_moves_events_between_sections(qtbot):
         },
         decision="needs_confirmation",
     )
-    dialog.show()
-    _show_step(dialog, "Match Labels", qtbot)
+    _show_step(dialog, "Match Labels", qtbot, show=True)
 
     assert list(_visible_class_editors(dialog)) == ["769", "770"]
 
@@ -1243,8 +1236,7 @@ def test_shared_bids_events_display_both_reviewed_recordings(qtbot):
         },
         validation_decision=_validation_decision("safe"),
     )
-    dialog.show()
-    _show_step(dialog, "Load Labels")
+    _show_step(dialog, "Load Labels", show=True)
     load_text = _visible_step_text(dialog, "Load Labels")
     assert "Pairing needs review" not in load_text
     for eeg in eeg_files:
@@ -1299,8 +1291,7 @@ def test_bids_review_blocks_when_one_selected_run_has_no_events_tsv(qtbot):
             "action_items": [action_item],
         },
     )
-    dialog.show()
-    _show_step(dialog, "Review and Import", qtbot)
+    _show_step(dialog, "Review and Import", qtbot, show=True)
 
     review_text = _visible_step_text(dialog, "Review and Import")
     assert "1/2 EEG files paired" in review_text
@@ -1308,7 +1299,7 @@ def test_bids_review_blocks_when_one_selected_run_has_no_events_tsv(qtbot):
     assert "Needs review" in review_text
     assert not dialog.apply_button.isEnabled()
 
-    metadata_item = dialog.file_tree.topLevelItem(0)
+    metadata_item = _metadata_row(dialog)
     metadata_item.setText(3, "updated-task")
     dialog._sync_apply_state()
 

@@ -128,28 +128,25 @@ def _make_dialog(qtbot, *, row_count: int):
     return dialog, center_before
 
 
+def _scroll_limit(bar):
+    assert bar is not None
+    return bar.maximum()
+
+
 def test_five_fold_success_refits_content_and_uses_primary_confirm(qtbot):
     dialog, center_before = _make_dialog(qtbot, row_count=5)
 
     assert dialog.tree is not None
     assert dialog.content_scroll is not None
     assert dialog.btn_confirm is not None
-    assert dialog.content_scroll.verticalScrollBar().maximum() == 0
+    assert _scroll_limit(dialog.content_scroll.verticalScrollBar()) == 0
     assert dialog.btn_confirm.objectName() == "PrimaryConfirmButton"
     assert dialog.btn_confirm.isEnabled()
     assert dialog.btn_confirm.isVisible()
-    assert dialog.tree.verticalScrollBar().maximum() == 0
-    assert dialog.screen() is not None
-    available = dialog.screen().availableGeometry().adjusted(24, 24, -24, -24)
+    assert _scroll_limit(dialog.tree.verticalScrollBar()) == 0
+    available = _assert_footer_fits_screen(dialog).adjusted(24, 24, -24, -24)
     assert (dialog.geometry().center() - available.center()).manhattanLength() <= 2
     assert (dialog.geometry().center() - center_before).manhattanLength() <= 4
-
-    confirm_bottom_right = dialog.btn_confirm.mapTo(
-        dialog,
-        dialog.btn_confirm.rect().bottomRight(),
-    )
-    assert confirm_bottom_right.x() < dialog.width()
-    assert confirm_bottom_right.y() < dialog.height()
 
 
 @pytest.mark.parametrize("width", (752, 760))
@@ -162,19 +159,18 @@ def test_summary_rows_keep_the_count_table_horizontal_at_compact_widths(qtbot, w
     assert dialog.content_layout is not None
     assert dialog.tree is not None
     assert dialog.content_layout.direction() == QBoxLayout.Direction.LeftToRight
-    assert dialog.tree.horizontalScrollBar().maximum() == 0
+    assert _scroll_limit(dialog.tree.horizontalScrollBar()) == 0
 
 
-def _assert_footer_fits_screen(dialog):
-    assert dialog.screen() is not None
-    assert dialog.height() <= dialog.screen().availableGeometry().height() - 48
-
-    confirm_bottom_right = dialog.btn_confirm.mapTo(
-        dialog,
-        dialog.btn_confirm.rect().bottomRight(),
-    )
-    assert confirm_bottom_right.x() < dialog.width()
-    assert confirm_bottom_right.y() < dialog.height()
+def _assert_footer_fits_screen(dialog: DataSplittingPreviewDialog):
+    screen = dialog.screen()
+    assert screen is not None
+    available = screen.availableGeometry()
+    assert dialog.height() <= available.height() - 48
+    button = dialog.btn_confirm
+    assert button is not None
+    assert dialog.rect().contains(button.mapTo(dialog, button.rect().bottomRight()))
+    return available
 
 
 def test_narrow_success_keeps_vertical_flow_and_footer_visible(qtbot):
@@ -194,7 +190,7 @@ def test_more_than_eight_rows_keeps_dialog_bounded_and_scrolls_tree(qtbot):
     assert dialog.tree is not None
     assert dialog.btn_confirm is not None
     assert dialog.tree.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
-    assert dialog.tree.verticalScrollBar().maximum() > 0
+    assert _scroll_limit(dialog.tree.verticalScrollBar()) > 0
     _assert_footer_fits_screen(dialog)
 
 
@@ -206,7 +202,18 @@ def test_more_than_fifty_rows_remains_complete_and_scrollable(qtbot):
     labels = [label.text() for label in dialog.findChildren(QLabel)]
     assert not any("Showing" in text for text in labels)
     assert not any(text.startswith("Train ") for text in labels)
-    assert dialog.tree.topLevelItem(50).text(0) == "Fold 51"
+    last = dialog.tree.topLevelItem(50)
+    assert last is not None and last.text(0) == "Fold 51"
+
+
+def _single_row_preview(qtbot, row):
+    dialog, release = _pending_dialog(qtbot, (row,))
+    dialog.show()
+    _complete_preview(qtbot, dialog, release)
+    assert dialog.tree is not None and dialog.tree.topLevelItemCount() == 1
+    item = dialog.tree.topLevelItem(0)
+    assert item is not None
+    return dialog, item
 
 
 def test_each_preview_row_exposes_split_evidence_without_changing_count_columns(qtbot):
@@ -227,12 +234,7 @@ def test_each_preview_row_exposes_split_evidence_without_changing_count_columns(
         validation_missing_class_names=(),
         saliency_source="validation",
     )
-    dialog, release = _pending_dialog(qtbot, (row,))
-    dialog.show()
-    _complete_preview(qtbot, dialog, release)
-
-    assert dialog.tree is not None
-    item = dialog.tree.topLevelItem(0)
+    dialog, item = _single_row_preview(qtbot, row)
     assert [item.text(column) for column in range(4)] == ["Fold 1", "80", "10", "10"]
     titles = dialog.findChildren(QLabel, "SplitPreviewSectionTitle")
     assert all("Hover a split row" not in label.text() for label in titles)
@@ -257,12 +259,8 @@ def test_disabled_validation_evidence_does_not_claim_missing_classes(qtbot):
         test_missing_class_names=(),
         saliency_source="test",
     )
-    dialog, release = _pending_dialog(qtbot, (row,))
-    dialog.show()
-    _complete_preview(qtbot, dialog, release)
-
-    assert dialog.tree is not None
-    evidence = dialog.tree.topLevelItem(0).toolTip(0)
+    _dialog, item = _single_row_preview(qtbot, row)
+    evidence = item.toolTip(0)
     assert "Validation: Disabled" in evidence
     assert "Validation: Disabled ·" not in evidence
 
@@ -338,4 +336,4 @@ def test_wide_resize_refits_all_header_sections_into_viewport(qtbot):
     assert header.length() <= viewport.width() + 2
     assert test_section_right <= viewport.width() + 2
     assert header.sectionSize(test_column) >= minimum_test_width
-    assert dialog.tree.horizontalScrollBar().maximum() == 0
+    assert _scroll_limit(dialog.tree.horizontalScrollBar()) == 0

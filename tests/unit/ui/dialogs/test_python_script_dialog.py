@@ -8,6 +8,22 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QTextCursor
 from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog, QToolButton
 
+from XBrainLab.ui.components.modal_presentation import ModalAlertDialog
+
+
+def _answer_prompts(monkeypatch, *answers):
+    remaining = list(answers)
+
+    def decide(prompt):
+        assert prompt.is_confirmation
+        button = prompt.confirm_button if remaining.pop(0) else prompt.cancel_button
+        assert button is not None and button.isEnabled()
+        button.click()
+        return prompt.result()
+
+    monkeypatch.setattr(ModalAlertDialog, "exec", decide)
+    return remaining
+
 
 def _preview(qtbot, source, blocker: str | None = ""):
     from XBrainLab.ui.dialogs.python_script_dialog import PythonScriptDialog
@@ -29,7 +45,9 @@ def test_preview_exports_exact_displayed_unicode_and_cancel_keeps_file(
     qtbot.keyClick(dialog.preview, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
     assert dialog.preview.textCursor().hasSelection()
     dialog.preview.copy()
-    assert QApplication.clipboard().text().replace("\r\n", "\n") == source
+    clipboard = QApplication.clipboard()
+    assert clipboard is not None
+    assert clipboard.text().replace("\r\n", "\n") == source
 
     target = tmp_path / "study.py"
     target.write_bytes(b"previous")
@@ -144,7 +162,8 @@ def test_open_local_source_and_switch_back_without_running_it(
         assert dialog.preview.extraSelections()
         qtbot.wait(210)
         highlight.assert_called_once_with(dialog.preview)
-    assert not dialog.preview.document().isModified()
+    document = dialog.preview.document()
+    assert document is not None and not document.isModified()
     assert "*" not in dialog.windowTitle()
     dialog.preview.insertPlainText("# next\n")
     assert "*" in dialog.windowTitle()
@@ -249,15 +268,12 @@ def test_independent_edit_buffers_save_and_emit_only_on_run(
     assert dialog.preview.textCursor().position() == cursor
     dialog.preview.undo()
     assert dialog.preview.toPlainText() == "study = 1\n"
-    choices = [False, True]
-    monkeypatch.setattr(
-        "XBrainLab.ui.dialogs.python_script_dialog.ask_confirmation",
-        lambda *args, **kwargs: choices.pop(0),
-    )
+    answers = _answer_prompts(monkeypatch, False, True)
     dialog.run_button.click()
     assert not calls
     dialog.run_button.click()
     assert calls == [("study = 1\n", "<XBrainLab script>")]
+    assert not answers
     dialog.source_tabs.setCurrentIndex(1)
     assert dialog.preview.toPlainText().endswith("n = 42")
     dialog.run_button.click()
@@ -322,11 +338,7 @@ def test_discard_request_preserves_both_drafts_when_cancelled(
     dialog.preview.moveCursor(QTextCursor.MoveOperation.End)
     qtbot.keyClicks(dialog.preview, "0")
 
-    answers = [False, False, True]
-    monkeypatch.setattr(
-        "XBrainLab.ui.dialogs.python_script_dialog.ask_confirmation",
-        lambda *args, **kwargs: answers.pop(0),
-    )
+    answers = _answer_prompts(monkeypatch, False, False, True)
     _pick_file(dialog, monkeypatch, second)
     assert dialog.source_tabs.currentIndex() == 0
     assert dialog.preview.toPlainText() == "study = 10"
@@ -356,7 +368,8 @@ def test_typing_recolors_without_moving_cursor_or_running(qtbot):
 
     qtbot.waitUntil(has_comment)
     assert dialog.preview.textCursor().position() == cursor.position()
-    assert dialog.preview.document().isUndoAvailable()
+    document = dialog.preview.document()
+    assert document is not None and document.isUndoAvailable()
     assert not calls
     dialog.preview.undo()
     assert "# changed" not in dialog.preview.toPlainText()
@@ -387,6 +400,7 @@ def test_study_file_folds_preserve_edits_execution_export_and_error_line(
     dialog = _preview(qtbot, source)
     editor = dialog.preview
     document = editor.document()
+    assert document is not None
     labels = next(
         b for b in editor.findChildren(QToolButton) if "label" in b.accessibleName()
     )
@@ -421,7 +435,7 @@ def test_study_file_folds_preserve_edits_execution_export_and_error_line(
     dialog.show_run_error("Missing label", line=5)
     assert row.isVisible() and "新.tsv" in editor.textCursor().selectedText()
     assert not document.findBlockByNumber(9).isVisible()
-    assert editor.document().isUndoAvailable()
+    assert editor.document() is document and document.isUndoAvailable()
 
 
 def test_short_file_lists_stay_visible_and_unfinished_edit_keeps_long_list_folded(
@@ -451,9 +465,11 @@ def test_short_file_lists_stay_visible_and_unfinished_edit_keeps_long_list_folde
     editor.moveCursor(QTextCursor.MoveOperation.EndOfLine)
     qtbot.keyClicks(editor, " +")
     qtbot.wait(200)
-    assert editor.document().findBlockByNumber(3).isVisible()
-    assert not editor.document().findBlockByNumber(7).isVisible()
-    cursor = QTextCursor(editor.document().findBlockByNumber(7))
+    document = editor.document()
+    assert document is not None
+    assert document.findBlockByNumber(3).isVisible()
+    assert not document.findBlockByNumber(7).isVisible()
+    cursor = QTextCursor(document.findBlockByNumber(7))
     editor.setTextCursor(cursor)
     assert button.isChecked() and cursor.block().isVisible()
 
@@ -463,11 +479,13 @@ def test_deleting_across_a_fold_first_reveals_the_files(qtbot, from_header):
     source = "session.import_data(\n    label_sources=[\n        'a',\n        'b',\n        'c',\n    ],\n)\n"
     dialog = _preview(qtbot, source)
     editor = dialog.preview
-    block = editor.document().findBlockByNumber(1 if from_header else 6)
+    document = editor.document()
+    assert document is not None
+    block = document.findBlockByNumber(1 if from_header else 6)
     cursor = QTextCursor(block)
     if from_header:
         cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
     editor.setTextCursor(cursor)
     qtbot.keyClick(editor, Qt.Key.Key_Delete if from_header else Qt.Key.Key_Backspace)
     assert editor.toPlainText() == source
-    assert editor.document().findBlockByNumber(2).isVisible()
+    assert document.findBlockByNumber(2).isVisible()

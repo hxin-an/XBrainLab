@@ -23,87 +23,89 @@ from XBrainLab.backend.event_semantics import (
 from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost
 
 
+def _event_count(row: dict[str, Any], keys: tuple[str, ...]) -> int | str | None:
+    """Keep a digit string's spelling for the preview, including leading zeroes."""
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, int) and value >= 0:
+            return value
+        text = str(value or "").strip()
+        if text.isdigit():
+            return text
+    return None
+
+
 class InternalEventStepMixin(WizardStepHost):
     """Render and model helpers for labels stored inside EEG files."""
 
     _NO_SOURCE_EVIDENCE = "No source evidence was provided by the import preview."
 
-    def _build_internal_event_rules_view(self) -> None:
+    def _build_internal_event_rules_view(
+        self, candidate_rows: list[dict[str, str]], not_used_rows: list[dict[str, str]]
+    ) -> None:
         self.event_group.setTitle("")
         group_title = QLabel("Labels inside EEG files")
         group_title.setObjectName("DataImportInternalGroupTitle")
         self.event_layout.insertWidget(0, group_title)
-        self._event_detail_widgets.append(group_title)
-
-        candidate_rows, not_used_rows = self._internal_event_rows()
-
         summary = QLabel(self._internal_event_summary_text(bool(candidate_rows)))
         summary.setObjectName("DataImportInternalSummaryLine")
         summary.setWordWrap(True)
         self.event_layout.insertWidget(1, summary)
-        self._event_detail_widgets.append(summary)
 
-        if candidate_rows or self._original_class_names:
-            self._ensure_class_name_items_from_event_rows(candidate_rows)
-        if candidate_rows:
-            self._add_event_section_spacing(7)
-            self._add_event_section_title("Suggested training labels")
-            candidate_help = self._event_section_help(
+        # The summary describes the source. Only selected rows supply class editors.
+        self._original_class_names = {
+            row["code"]: self._original_class_names.get(row["code"], row["class_name"])
+            for row in candidate_rows
+        }
+
+        for rows, training, title, detail in (
+            (
+                candidate_rows,
+                True,
+                "Suggested training labels",
                 "Confirm which EEG events become training labels.",
-            )
-            candidate_table = self._internal_event_table(candidate_rows, training=True)
-            self.event_layout.addWidget(candidate_table)
-            self._event_detail_widgets.extend([candidate_help, candidate_table])
-            self.event_tree.setVisible(False)
-        else:
-            self.event_tree.setVisible(bool(self._event_role_items))
-
-        if not_used_rows:
-            self._add_event_section_spacing(9)
-            self._add_event_section_title("Other EEG events")
-            other_help = self._event_section_help(
+            ),
+            (
+                not_used_rows,
+                False,
+                "Other EEG events",
                 "These EEG events remain available and can be added as training "
                 "labels.",
+            ),
+        ):
+            if not rows:
+                continue
+            self._add_event_section_spacing(7 if training else 9)
+            self._add_event_section_title(title)
+            help_label = QLabel(detail)
+            help_label.setObjectName("DataImportSourceDetail")
+            help_label.setWordWrap(True)
+            self.event_layout.addWidget(help_label)
+            self.event_layout.addWidget(
+                self._internal_event_table(rows, training=training)
             )
-            not_used_table = self._internal_event_table(not_used_rows, training=False)
-            self.event_layout.addWidget(not_used_table)
-            self._event_detail_widgets.extend([other_help, not_used_table])
         if candidate_rows or not_used_rows:
             self._add_event_section_spacing(7)
             selection_preview = QLabel(
                 self._internal_event_selection_preview_text(
-                    candidate_rows,
-                    not_used_rows,
+                    candidate_rows, not_used_rows
                 )
             )
             selection_preview.setObjectName("DataImportInternalCheckLine")
             selection_preview.setWordWrap(True)
             self.event_layout.addWidget(selection_preview)
-            self._event_detail_widgets.append(selection_preview)
         self.event_group.setMaximumHeight(16777215)
 
-    def _add_event_section_spacing(self, height: int) -> QWidget:
+    def _add_event_section_spacing(self, height: int) -> None:
         spacer = QWidget()
         spacer.setObjectName("DataImportEventSectionSpacer")
-        spacer.setFixedHeight(max(height, 0))
+        spacer.setFixedHeight(height)
         self.event_layout.addWidget(spacer)
-        self._event_detail_widgets.append(spacer)
-        return spacer
 
-    def _add_event_section_title(self, text: str) -> QLabel:
+    def _add_event_section_title(self, text: str) -> None:
         label = QLabel(text)
         label.setObjectName("DataImportSourceTitle")
-        label.setWordWrap(False)
         self.event_layout.addWidget(label)
-        self._event_detail_widgets.append(label)
-        return label
-
-    def _event_section_help(self, text: str) -> QLabel:
-        label = QLabel(text)
-        label.setObjectName("DataImportSourceDetail")
-        label.setWordWrap(True)
-        self.event_layout.addWidget(label)
-        return label
 
     def _internal_event_table(
         self, rows: list[dict[str, str]], *, training: bool
@@ -504,45 +506,40 @@ class InternalEventStepMixin(WizardStepHost):
 
     def _event_coverage_text(self, row: dict[str, Any]) -> str:
         coverage = str(row.get("coverage") or "").strip()
-        event_count = self._event_count_text(row)
-        if coverage and event_count:
-            return f"{event_count} · {coverage}"
-        if coverage:
-            return coverage
-        file_count = len(self._recording_keys)
-        present = row.get("present_files")
-        total = row.get("total_files")
-        if isinstance(present, int) and isinstance(total, int) and total > 0:
-            file_coverage = f"{present}/{total} files"
-            return f"{event_count} · {file_coverage}" if event_count else file_coverage
-        missing = row.get("missing_files")
-        if isinstance(missing, list) and file_count:
-            file_coverage = f"{max(file_count - len(missing), 0)}/{file_count} files"
-            return f"{event_count} · {file_coverage}" if event_count else file_coverage
-        default_coverage = self._default_event_coverage_text()
-        if event_count and default_coverage:
-            return f"{event_count} · {default_coverage}"
-        return event_count or default_coverage
+        if not coverage:
+            present = row.get("present_files")
+            total = row.get("total_files")
+            if isinstance(present, int) and isinstance(total, int) and total > 0:
+                coverage = f"{present}/{total} files"
+            elif count := len(self._recording_keys):
+                missing = row.get("missing_files")
+                seen = (
+                    max(count - len(missing), 0) if isinstance(missing, list) else count
+                )
+                coverage = f"{seen}/{count} files"
+        return " · ".join(filter(None, (self._event_count_text(row), coverage)))
 
     @staticmethod
     def _event_count_text(row: dict[str, Any]) -> str:
-        for key in EVENT_COUNT_KEYS:
-            value = row.get(key)
-            if isinstance(value, int) and value >= 0:
-                return f"{value} events"
-            value_text = str(value or "").strip()
-            if value_text.isdigit():
-                return f"{value_text} events"
+        count = _event_count(row, EVENT_COUNT_KEYS)
+        if count is not None:
+            return f"{count} events"
         file_counts = row.get("file_counts") or row.get("per_file_counts")
-        if isinstance(file_counts, dict):
-            total = sum(
-                value for value in file_counts.values() if isinstance(value, int)
+        if isinstance(file_counts, (dict, list)):
+            counts = (
+                file_counts.values() if isinstance(file_counts, dict) else file_counts
             )
-            return f"{total} events" if total >= 0 else ""
-        if isinstance(file_counts, list):
-            total = sum(value for value in file_counts if isinstance(value, int))
+            total = sum(value for value in counts if isinstance(value, int))
             return f"{total} events" if total >= 0 else ""
         return ""
+
+    @staticmethod
+    def _event_count_value(row: dict[str, Any]) -> int | None:
+        # Occurrence and per-file totals are display evidence only, not placement.
+        count = _event_count(
+            row, ("event_count", "total_events", "count", "total_count")
+        )
+        return int(count) if isinstance(count, str) else count
 
     def _index_target_events(self) -> None:
         """Index the fixed EEG evidence once, independently of editable roles."""
@@ -577,17 +574,18 @@ class InternalEventStepMixin(WizardStepHost):
             rank = 0
         elif "class label" in use_as:
             rank = 1
-        elif any(
-            token in use_as for token in ("artifact", "boundary", "ignore", "system")
-        ):
+        elif self._event_row_is_excluded(row):
             rank = 3
         else:
             rank = 2
         return (rank, internal_event_code_from_row(row).casefold())
 
-    def _default_event_coverage_text(self) -> str:
-        file_count = len(self._recording_keys)
-        return f"{file_count}/{file_count} files" if file_count else ""
+    @staticmethod
+    def _event_row_is_excluded(row: dict[str, Any]) -> bool:
+        use_as = str(row.get("use_as") or row.get("reason") or "").lower()
+        return any(
+            token in use_as for token in ("artifact", "boundary", "ignore", "system")
+        )
 
     @staticmethod
     def _internal_event_class_name(
@@ -602,17 +600,3 @@ class InternalEventStepMixin(WizardStepHost):
         return str(
             row.get("evidence") or row.get("reason") or self._NO_SOURCE_EVIDENCE
         ).strip()
-
-    def _ensure_class_name_items_from_event_rows(
-        self,
-        rows: list[dict[str, str]],
-    ) -> None:
-        # Replacing the event tree destroys its embedded role selectors. Clear
-        # the matching Python references first so later review serialization
-        # cannot retain deleted Qt wrappers.
-        self._event_role_items.clear()
-        self.event_tree.clear()
-        self._original_class_names = {
-            row["code"]: self._original_class_names.get(row["code"], row["class_name"])
-            for row in rows
-        }

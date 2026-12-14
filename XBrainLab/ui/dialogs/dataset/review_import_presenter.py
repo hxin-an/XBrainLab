@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import Literal, cast, get_args
 
 SubmissionRecheckKind = Literal["remap", "event_values", "interpretation_choices"]
 ValidationDecisionKind = Literal["safe", "needs_confirmation", "blocked"]
@@ -22,17 +22,9 @@ ValidationActionTarget = Literal[
     "Review and Import",
 ]
 
-_VALIDATION_DECISIONS = frozenset({"safe", "needs_confirmation", "blocked"})
-_ACTION_SEVERITIES = frozenset({"blocked", "needs_confirmation", "warning", "limited"})
-_ACTION_TARGETS = frozenset(
-    {
-        "Choose EEG Data",
-        "Load Labels",
-        "Review Metadata",
-        "Match Labels",
-        "Review and Import",
-    }
-)
+_VALIDATION_DECISIONS = frozenset(get_args(ValidationDecisionKind))
+_ACTION_SEVERITIES = frozenset(get_args(ValidationActionSeverity))
+_ACTION_TARGETS = frozenset(get_args(ValidationActionTarget))
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,16 +136,12 @@ def _adapt_validation_action_item(
         errors.append(f"validation action_items[{index}] must be an object")
         return None
 
+    required = ("target_step", "issue", "impact", "next_action", "severity")
     fields = {
-        field: raw.strip() if isinstance(raw, str) else ""
-        for field in ("target_step", "issue", "impact", "next_action", "severity")
-        if (raw := value.get(field)) is not None
+        field: raw.strip() if isinstance(raw := value.get(field), str) else ""
+        for field in required
     }
-    missing = [
-        field
-        for field in ("target_step", "issue", "impact", "next_action", "severity")
-        if not fields.get(field)
-    ]
+    missing = [field for field in required if not fields[field]]
     if missing:
         errors.append(
             f"validation action_items[{index}] is missing: {', '.join(missing)}"

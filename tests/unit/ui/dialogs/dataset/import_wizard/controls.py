@@ -34,7 +34,12 @@ def _visible_class_editors(dialog):
     return {}
 
 
-def _metadata(file, *, subject, session="", task="", run=""):
+_Field = str | None | tuple[str | None, str]
+
+
+def _metadata(
+    file, *, subject: _Field, session: _Field = "", task: _Field = "", run: _Field = ""
+):
     """Plain values have a safe decision. Pass a pair to model another decision."""
 
     def field(item):
@@ -285,7 +290,15 @@ def _visible_group_titles(dialog) -> list[str]:
     return [*panel_titles, *group_titles]
 
 
-def _show_step(dialog, title: str, qtbot=None) -> None:
+def _metadata_row(dialog: DataInterpretationPreviewDialog, index: int = 0):
+    item = dialog.file_tree.topLevelItem(index)
+    assert item is not None, f"Missing metadata row {index}"
+    return item
+
+
+def _show_step(dialog, title: str, qtbot=None, *, show=False) -> None:
+    if show:
+        dialog.show()
     index = dialog._step_titles.index(title)
     dialog._go_to_step(index)
     if qtbot is not None:

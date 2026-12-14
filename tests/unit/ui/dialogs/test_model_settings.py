@@ -63,6 +63,9 @@ class _FakeDownloadLifecycle(QObject):
         self.active_target = ModelDownloadTarget.create(repo_id, cache_dir)
         return True
 
+    def ensure_download(self, repo_id: str, cache_dir: str) -> bool:
+        pytest.fail("Settings must start the explicitly requested download")
+
     def request_cancel(self) -> bool:
         self.cancel_requests += 1
         return self.idle
@@ -234,8 +237,12 @@ def _manager(command, runtime=None):
 
 def _runtime_dialog(qtbot, config, snapshot: AssistantRuntimeSnapshot):
     runtime = _FakeRuntimeLifecycle(snapshot)
-    created = _settings(qtbot, config, manager=_manager("deactivate", runtime))
-    return created, created.download_lifecycle, runtime
+    lifecycle = _FakeDownloadLifecycle()
+    created = _settings(
+        qtbot, config, manager=_manager("deactivate", runtime), lifecycle=lifecycle
+    )
+    assert created.download_lifecycle is lifecycle
+    return created, lifecycle, runtime
 
 
 @pytest.fixture
@@ -1006,64 +1013,48 @@ class TestLocalModelSection:
         assert dialog.is_downloading is False
         assert not hasattr(dialog, "_cleanup_partial_files")
 
-    def test_delete_model_aborts_when_agent_manager_blocks(self, qtbot, config):
-        dialog, _, _ = _runtime_dialog(
+    def test_delete_model_aborts_when_agent_manager_blocks(
+        self, qtbot, config, modal_alerts
+    ):
+        dialog, lifecycle, _ = _runtime_dialog(
             qtbot, config, ready_local_runtime(config.model_name)
         )
         dialog.local_downloaded = True
-        with (
-            patch("XBrainLab.ui.dialogs.model_settings_dialog.show_alert") as warning,
-            patch(
-                "XBrainLab.ui.dialogs.model_settings_dialog.ask_confirmation"
-            ) as confirm,
-            patch("shutil.rmtree") as mock_rmtree,
-        ):
+        with patch("shutil.rmtree") as remove:
             dialog._delete_model()
 
-        assert warning.call_args.kwargs["title"] == "Assistant Model In Use"
-        confirm.assert_not_called()
-        mock_rmtree.assert_not_called()
-        assert dialog.download_lifecycle.removal_requests == []
+        [alert] = modal_alerts
+        assert alert[2] == "Assistant Model In Use"
+        remove.assert_not_called()
+        assert lifecycle.removal_requests == []
         assert not dialog.is_downloading
 
     def test_destructive_confirmations_use_shared_danger_and_cancel_hierarchy(
-        self,
-        qtbot,
+        self, dialog, monkeypatch
     ):
-        from XBrainLab.ui.components.modal_presentation import (
-            AlertSeverity,
-            ModalAlertDialog,
-        )
+        from XBrainLab.ui.components.modal_presentation import ModalAlertDialog
 
-        delete_box = ModalAlertDialog(
-            severity=AlertSeverity.WARNING,
-            title="Delete Model",
-            message="Delete the selected model?",
-            confirm_text="Delete Model",
-            destructive=True,
-        )
-        disable_box = ModalAlertDialog(
-            severity=AlertSeverity.WARNING,
-            title="Disable Assistant",
-            message="Disable Assistant?",
-            confirm_text="Disable Assistant",
-            destructive=True,
-        )
+        prompts = []
 
-        for box, expected_text in (
-            (delete_box, "Delete Model"),
-            (disable_box, "Disable Assistant"),
-        ):
-            qtbot.addWidget(box)
-            confirm_button = box.confirm_button
-            cancel_button = box.cancel_button
-            assert confirm_button is not None
-            assert cancel_button is not None
-            assert confirm_button.text() == expected_text
-            assert confirm_button.objectName() == "ModalDestructiveConfirmButton"
-            assert cancel_button.objectName() == "AssistantSecondaryButton"
+        def decline(box):
+            confirm, cancel = box.confirm_button, box.cancel_button
+            assert confirm is not None and cancel is not None
+            assert box.parentWidget() is dialog
             assert box.objectName() == "XBrainLabModalAlert"
-            assert cancel_button.isDefault()
+            assert confirm.objectName() == "ModalDestructiveConfirmButton"
+            assert cancel.objectName() == "AssistantSecondaryButton"
+            assert cancel.isDefault()
+            prompts.append(confirm.text())
+            cancel.click()
+            return box.result()
+
+        monkeypatch.setattr(ModalAlertDialog, "exec", decline)
+        dialog._delete_model()
+        dialog.on_disable_assistant_clicked()
+
+        assert prompts == ["Delete Model", "Disable Assistant"]
+        assert not dialog.download_lifecycle.removal_requests
+        assert not dialog.agent_manager.deactivation_configs
 
     def test_runtime_loading_disables_delete_until_loading_finishes(
         self,
@@ -1085,27 +1076,23 @@ class TestLocalModelSection:
         assert created.local_action_btn.isEnabled()
 
     def test_active_runtime_warning_is_owned_by_settings_dialog(
-        self,
-        qtbot,
-        config,
+        self, qtbot, config, modal_alerts
     ):
         created, lifecycle, _runtime = _runtime_dialog(
-            qtbot,
-            config,
-            ready_local_runtime(config.model_name),
+            qtbot, config, ready_local_runtime(config.model_name)
         )
         created.local_downloaded = True
+        created._delete_model()
 
-        with patch("XBrainLab.ui.dialogs.model_settings_dialog.show_alert") as warning:
-            created._delete_model()
-
-        warning.assert_called_once()
-        assert warning.call_args.kwargs["title"] == "Assistant Model In Use"
-        assert "using this model" in warning.call_args.kwargs["message"]
+        [(owner, _, title, message)] = modal_alerts
+        assert owner is created and title == "Assistant Model In Use"
+        assert "using this model" in message
         assert lifecycle.removal_requests == []
 
-    def test_delete_rechecks_runtime_after_user_confirmation(self, qtbot, config):
-        dialog, _, runtime = _runtime_dialog(
+    def test_delete_rechecks_runtime_after_user_confirmation(
+        self, qtbot, config, modal_alerts
+    ):
+        dialog, lifecycle, runtime = _runtime_dialog(
             qtbot,
             config,
             AssistantRuntimeSnapshot(
@@ -1119,18 +1106,17 @@ class TestLocalModelSection:
             runtime.publish(ready_local_runtime(config.model_name))
             return True
 
-        with (
-            patch(
-                "XBrainLab.ui.dialogs.model_settings_dialog.ask_confirmation",
-                side_effect=confirm_while_starting,
-            ),
-            patch("XBrainLab.ui.dialogs.model_settings_dialog.show_alert") as warning,
+        with patch(
+            "XBrainLab.ui.dialogs.model_settings_dialog.ask_confirmation",
+            side_effect=confirm_while_starting,
         ):
             dialog._delete_model()
 
-        assert dialog.agent_manager.deletion_checks == 2
-        assert warning.call_args_list[-1].args[0] is dialog
-        assert dialog.download_lifecycle.removal_requests == []
+        manager = dialog.agent_manager
+        assert isinstance(manager, _FakeAgentManager)
+        assert manager.deletion_checks == 2
+        assert modal_alerts[-1][0] is dialog
+        assert lifecycle.removal_requests == []
 
     def test_delete_model_delegates_recursive_cleanup_to_app_lifecycle(
         self,
@@ -1341,14 +1327,15 @@ class TestRejectAndClose:
         runtime = _FakeRuntimeLifecycle(ready_local_runtime(config.model_name))
         runtime.state = AssistantRuntimeLifecycleState.DEACTIVATING
         manager = _manager("deactivate", runtime)
-        created = _settings(qtbot, manager=manager)
+        lifecycle = _FakeDownloadLifecycle()
+        created = _settings(qtbot, manager=manager, lifecycle=lifecycle)
         created.check_local_model_status()
-        assert not created.download_lifecycle.inspection_requests
+        assert not lifecycle.inspection_requests
         assert not created.disable_assistant_btn.isEnabled()
         runtime.state = AssistantRuntimeLifecycleState.OPEN
         manager.assistant_deactivation_finished.emit(True, "Disabled")
         config.local_model_enabled = False
-        created.download_lifecycle.complete_inspection(resolved_config=config)
+        lifecycle.complete_inspection(resolved_config=config)
         assert created.btn_activate.text() == "Enable Assistant"
         assert not created.disable_assistant_btn.isEnabled()
 

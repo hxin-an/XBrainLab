@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
+    QWidget,
 )
 
 from XBrainLab.backend.load_data.path_identity import (
@@ -90,12 +91,16 @@ class LoadLabelsStepMixin(WizardStepHost):
         )
 
     @staticmethod
-    def _clear_layout(layout: QVBoxLayout) -> None:
-        while layout.count():
-            item = layout.takeAt(0)
-            if item is None:
+    def _clear_layout(layout: QVBoxLayout, *, keep: QWidget | None = None) -> None:
+        # The event tree stays mounted between the heading and the editable rows.
+        index = 0
+        while index < layout.count():
+            item = layout.itemAt(index)
+            widget = item.widget() if item is not None else None
+            if keep is not None and widget is keep:
+                index += 1
                 continue
-            widget = item.widget()
+            layout.takeAt(index)
             if widget is not None:
                 widget.hide()
                 widget.setParent(None)

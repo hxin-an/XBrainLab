@@ -143,7 +143,6 @@ class DataInterpretationPreviewDialog(
         # An empty selection explicitly clears all targets. None follows defaults.
         self._target_event_code_selection: list[str] | None = None
         self._time_model_rule_touched = False
-        self._event_detail_widgets: list[QWidget] = []
         self._label_rule_controls_changed = False
         self._save_recipe_preference: bool | None = None
         self._label_sources = LabelSourceState.from_review(
@@ -694,7 +693,7 @@ class DataInterpretationPreviewDialog(
             and not any(self._internal_events(self._internal_event_preview_payload()))
         )
         self.event_group.setVisible(
-            bool(details or self._event_detail_widgets)
+            (bool(details) or self.event_layout.count() > 1)
             and not fallback
             and (not external or bool(self._original_class_names))
         )
@@ -716,9 +715,7 @@ class DataInterpretationPreviewDialog(
         self._sync_apply_state()
 
     def _refresh_event_detail_view(self) -> None:
-        if not hasattr(self, "event_tree") or not hasattr(self, "event_layout"):
-            return
-        self._clear_event_detail_widgets()
+        self._clear_layout(self.event_layout, keep=self.event_tree)
         self._event_role_items.clear()
         self._original_class_names.clear()
         self._class_editors.clear()
@@ -726,22 +723,33 @@ class DataInterpretationPreviewDialog(
         # callbacks. Drop Python-side ownership first so those callbacks cannot
         # observe deleted Qt wrappers.
         self.event_tree.clear()
-        uses_external_value_editor = (
-            self._label_source_mode() == "loaded_label_files"
+        mode = self._label_source_mode()
+        internal = mode == "internal_events"
+        unread_bids = (
+            internal
+            and self._is_bids_source()
+            and not self._internal_event_preview_payload()
+        )
+        value_editor = (
+            mode == "loaded_label_files"
             and self.event_value_editor is not None
             and self.event_value_editor.has_rows()
         )
-        unread_bids_events = (
-            self._is_bids_source()
-            and self._label_source_mode() == "internal_events"
-            and not self._internal_event_preview_payload()
-        )
-        if not uses_external_value_editor and not unread_bids_events:
-            self._populate_event_tree()
+        rows = self._internal_event_rows() if internal and not unread_bids else None
+        if not value_editor and not unread_bids:
+            names = self._class_map_for_current_label_source()
+            if names:
+                self._original_class_names = dict(
+                    sorted(names.items(), key=lambda item: item[0].casefold())
+                )
+            elif rows is None or not rows[0]:
+                # The role tree is only used if there are no training rows.
+                self._populate_event_tree()
         self._configure_tree(self.event_tree)
         self._fit_event_tree_height()
-        if self._label_source_mode() == "internal_events" and not unread_bids_events:
-            self._build_internal_event_rules_view()
+        self.event_tree.setVisible(bool(self._event_role_items))
+        if rows is not None:
+            self._build_internal_event_rules_view(*rows)
             # Newly inserted rows enter the layout on the next Qt event turn.
             if self.isVisible():
                 QTimer.singleShot(0, self._sync_scroll_policy)
@@ -750,34 +758,13 @@ class DataInterpretationPreviewDialog(
             self._add_event_section_title("Class names")
             class_map_rows_widget = self._build_class_map_rows_widget()
             self.event_layout.addWidget(class_map_rows_widget)
-            self._event_detail_widgets.append(class_map_rows_widget)
             class_map_rows_widget.setVisible(True)
-            self.event_tree.setVisible(False)
             self.event_group.setMaximumHeight(
                 class_map_rows_widget.sizeHint().height() + 68,
             )
         else:
-            self.event_tree.setVisible(bool(self._event_role_items))
             self.event_group.setMaximumHeight(16777215)
-        has_event_details = bool(self._event_role_items or self._original_class_names)
-        has_event_details = has_event_details or bool(self._event_detail_widgets)
-        self.event_group.setVisible(has_event_details)
-        if hasattr(self, "internal_event_status_label"):
-            self.internal_event_status_label.setText(self._internal_event_status_text())
-
-    def _clear_event_detail_widgets(self) -> None:
-        for widget in list(self._event_detail_widgets):
-            self._delete_event_detail_widget(widget)
-        self._event_detail_widgets.clear()
-
-    def _delete_event_detail_widget(self, widget: QWidget) -> None:
-        try:
-            widget.hide()
-            self.event_layout.removeWidget(widget)
-            widget.setParent(None)
-            widget.deleteLater()
-        except RuntimeError:
-            pass
+        self.internal_event_status_label.setText(self._internal_event_status_text())
 
     def _build_pairing_card(self, layout: QVBoxLayout) -> None:
         header = QHBoxLayout()
@@ -1523,7 +1510,7 @@ class DataInterpretationPreviewDialog(
             row_height_extra=1,
         )
         if hasattr(self, "event_group"):
-            if self.event_tree.isVisible() and not self._event_detail_widgets:
+            if self.event_tree.isVisible() and self.event_layout.count() == 1:
                 self.event_group.setMaximumHeight(self.event_tree.maximumHeight() + 36)
             else:
                 self.event_group.setMaximumHeight(16777215)
@@ -1643,17 +1630,6 @@ class DataInterpretationPreviewDialog(
         return f"{self._bids_entities_summary_text()} · {self._bids_event_count_text()}"
 
     def _populate_event_tree(self) -> None:
-        class_map = self._class_map_for_current_label_source()
-        if class_map:
-            self.event_group.setTitle("")
-            self._original_class_names.update(
-                (str(code), str(label))
-                for code, label in sorted(
-                    class_map.items(), key=self._class_map_sort_key
-                )
-            )
-            return
-
         self.event_group.setTitle("Event use")
         event_roles = self.preview.get("event_roles") or {}
         if isinstance(event_roles, dict):
@@ -1765,10 +1741,6 @@ class DataInterpretationPreviewDialog(
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 6)
         return container
-
-    @staticmethod
-    def _class_map_sort_key(item: tuple[Any, Any]) -> str:
-        return str(item[0]).casefold()
 
     def _load_carrier_plans(self) -> None:
         carriers = self._label_sources.visible_carriers()
