@@ -77,25 +77,26 @@ def test_coordinator_does_not_start_idle_worker_during_construction() -> None:
         coordinator.close()
 
 
+class _UnstartedThread:
+    def start(self) -> None:
+        raise RuntimeError("fault injection: thread start failed")
+
+    @staticmethod
+    def is_alive() -> bool:
+        return False
+
+    @staticmethod
+    def join(*, timeout: float | None = None) -> None:
+        del timeout
+        pytest.fail("an unstarted montage worker must not be retained or joined")
+
+
 def test_worker_start_failure_is_terminal_and_retryable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     real_thread = Thread
     attempts = 0
     published: list[MontagePreparationSnapshot] = []
-
-    class _UnstartedThread:
-        def start(self) -> None:
-            raise RuntimeError("fault injection: thread start failed")
-
-        @staticmethod
-        def is_alive() -> bool:
-            return False
-
-        @staticmethod
-        def join(*, timeout: float | None = None) -> None:
-            del timeout
-            pytest.fail("an unstarted montage worker must not be retained or joined")
 
     def thread_factory(*args, **kwargs):
         nonlocal attempts
@@ -140,19 +141,6 @@ def test_application_service_closes_after_montage_worker_start_failure(
 ) -> None:
     from XBrainLab.backend.application.service import ApplicationService
     from XBrainLab.backend.study import Study
-
-    class _UnstartedThread:
-        def start(self) -> None:
-            raise RuntimeError("fault injection: thread start failed")
-
-        @staticmethod
-        def is_alive() -> bool:
-            return False
-
-        @staticmethod
-        def join(*, timeout: float | None = None) -> None:
-            del timeout
-            pytest.fail("application close must not join an unstarted montage worker")
 
     monkeypatch.setattr(
         bids_montage_coordinator,
@@ -200,14 +188,11 @@ def test_coordinator_publishes_latest_ready_result_without_blocking_start() -> N
         coordinator.close()
 
 
-def test_coordinator_supplies_admitted_resources_to_background_parser(
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "bids"
+def _write_montage_dataset(root: Path, name: str):
     eeg_dir = root / "sub-01" / "eeg"
     eeg_dir.mkdir(parents=True)
     (root / "dataset_description.json").write_text(
-        json.dumps({"Name": "receipt-test", "BIDSVersion": "1.11.1"}),
+        json.dumps({"Name": name, "BIDSVersion": "1.11.1"}),
         encoding="utf-8",
     )
     recording = eeg_dir / "sub-01_task-rest_eeg.fif"
@@ -224,6 +209,14 @@ def test_coordinator_supplies_admitted_resources_to_background_parser(
         ),
         encoding="utf-8",
     )
+    return recording, electrodes, coordsystem
+
+
+def test_coordinator_supplies_admitted_resources_to_background_parser(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "bids"
+    recording, electrodes, coordsystem = _write_montage_dataset(root, "receipt-test")
     admitted = []
 
     def prepare(
@@ -256,26 +249,8 @@ def test_default_coordinator_consumes_registered_index_without_tree_rewalk(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = tmp_path / "bids"
-    eeg_dir = root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True)
-    (root / "dataset_description.json").write_text(
-        json.dumps({"Name": "indexed-montage", "BIDSVersion": "1.11.1"}),
-        encoding="utf-8",
-    )
-    recording = eeg_dir / "sub-01_task-rest_eeg.fif"
-    recording.write_bytes(b"recording identity only")
-    (eeg_dir / "sub-01_task-rest_electrodes.tsv").write_text(
-        "name\tx\ty\tz\nCz\t0\t0\t1\n",
-        encoding="utf-8",
-    )
-    (eeg_dir / "sub-01_task-rest_coordsystem.json").write_text(
-        json.dumps(
-            {
-                "EEGCoordinateSystem": "CapTrak",
-                "EEGCoordinateUnits": "m",
-            }
-        ),
-        encoding="utf-8",
+    recording, _electrodes, _coordsystem = _write_montage_dataset(
+        root, "indexed-montage"
     )
     build_bids_dataset_index(root)
 

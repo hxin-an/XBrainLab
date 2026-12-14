@@ -105,36 +105,22 @@ STAGE_CASES = [
 ]
 
 
-@pytest.mark.parametrize(
-    ("_case_name", "flags", "expected", "_status_label", "_next_command"),
-    STAGE_CASES,
-)
-def test_snapshot_stage_mapper_preserves_public_stage_values(
-    _case_name: str,
-    flags: dict[str, bool],
-    expected: PipelineStage,
-    _status_label: str,
-    _next_command: str | None,
-) -> None:
-    del flags
+@pytest.fixture(params=[pytest.param(row[2], id=row[0]) for row in STAGE_CASES])
+def published_stage(request):
+    expected = request.param
     snapshot = replace(ApplicationStateSnapshot.empty(), pipeline_stage=expected.value)
+    return snapshot, expected
 
+
+def test_snapshot_stage_mapper_preserves_public_stage_values(published_stage) -> None:
+    snapshot, expected = published_stage
     assert pipeline_stage_from_snapshot(snapshot) is expected
 
 
-@pytest.mark.parametrize(
-    ("_case_name", "flags", "expected", "_status_label", "_next_command"),
-    STAGE_CASES,
-)
 def test_compute_pipeline_stage_reads_all_typed_published_stage_values(
-    _case_name: str,
-    flags: dict[str, bool],
-    expected: PipelineStage,
-    _status_label: str,
-    _next_command: str | None,
+    published_stage,
 ) -> None:
-    del flags
-    snapshot = replace(ApplicationStateSnapshot.empty(), pipeline_stage=expected.value)
+    snapshot, expected = published_stage
     publication = ApplicationViewPublication(
         generation=4,
         state=snapshot,

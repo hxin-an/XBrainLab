@@ -249,36 +249,43 @@ def _successive_publications():
     return initial, first, second
 
 
-def test_reentrant_deferred_publication_drains_in_revision_order() -> None:
-    initial, first, second = _successive_publications()
-    delivered_revisions: list[int] = []
-    nested_results: list[bool] = []
-    delivery_depth = 0
-    max_delivery_depth = 0
-    publisher: ApplicationViewEventPublisher
+def _publish_during_delivery(initial, first, second, *, owner=None):
+    delivered = []
+    acknowledged = []
+    nested_results = []
+    delivering = False
 
     def deliver(publication):
-        nonlocal delivery_depth, max_delivery_depth
-        delivery_depth += 1
-        max_delivery_depth = max(max_delivery_depth, delivery_depth)
+        nonlocal delivering
+        assert not delivering, "subscriber was recursively entered"
+        delivering = True
         try:
-            delivered_revisions.append(publication.revision)
+            delivered.append(publication.revision)
             if publication.revision == first.revision:
                 nested_results.append(publisher.publish(second))
-            return ObserverDeliveryStatus.DEFERRED
+            if owner is None:
+                return ObserverDeliveryStatus.DEFERRED
+            acknowledged.append(publication.revision)
+            assert publisher.acknowledge(publication.revision, owner=owner) is True
+            return ObserverDeliveryStatus.DELIVERED
         finally:
-            delivery_depth -= 1
+            delivering = False
 
     publisher = ApplicationViewEventPublisher(
-        initial_revision=initial.revision,
-        deliver=deliver,
+        initial_revision=initial.revision, deliver=deliver
     )
-
-    assert publisher.publish(first) is False
-
+    if owner is not None:
+        publisher.require_acknowledging_subscriber(owner)
+    assert publisher.publish(first) is (owner is not None)
     assert nested_results == [True]
-    assert delivered_revisions == [first.revision, second.revision]
-    assert max_delivery_depth == 1
+    assert delivered == [first.revision, second.revision]
+    assert acknowledged == ([] if owner is None else delivered)
+    return publisher, delivered
+
+
+def test_reentrant_deferred_publication_drains_in_revision_order() -> None:
+    initial, first, second = _successive_publications()
+    publisher, delivered_revisions = _publish_during_delivery(initial, first, second)
     assert publisher.has_delivered_revision(first.revision) is False
     assert publisher.acknowledge(first.revision) is True
     assert publisher.has_delivered_revision(first.revision) is True
@@ -290,46 +297,9 @@ def test_reentrant_deferred_publication_drains_in_revision_order() -> None:
 
 def test_owned_reentrant_publication_drains_after_synchronous_acknowledgement() -> None:
     initial, first, second = _successive_publications()
-    acknowledgement_owner = object()
-    delivered_revisions: list[int] = []
-    acknowledged_revisions: list[int] = []
-    nested_results: list[bool] = []
-    delivery_depth = 0
-    max_delivery_depth = 0
-    publisher: ApplicationViewEventPublisher
-
-    def deliver(publication):
-        nonlocal delivery_depth, max_delivery_depth
-        delivery_depth += 1
-        max_delivery_depth = max(max_delivery_depth, delivery_depth)
-        try:
-            delivered_revisions.append(publication.revision)
-            if publication.revision == first.revision:
-                nested_results.append(publisher.publish(second))
-            acknowledged_revisions.append(publication.revision)
-            assert (
-                publisher.acknowledge(
-                    publication.revision,
-                    owner=acknowledgement_owner,
-                )
-                is True
-            )
-            return ObserverDeliveryStatus.DELIVERED
-        finally:
-            delivery_depth -= 1
-
-    publisher = ApplicationViewEventPublisher(
-        initial_revision=initial.revision,
-        deliver=deliver,
+    publisher, delivered_revisions = _publish_during_delivery(
+        initial, first, second, owner=object()
     )
-    publisher.require_acknowledging_subscriber(acknowledgement_owner)
-
-    assert publisher.publish(first) is True
-
-    assert nested_results == [True]
-    assert delivered_revisions == [first.revision, second.revision]
-    assert acknowledged_revisions == [first.revision, second.revision]
-    assert max_delivery_depth == 1
     assert publisher.has_delivered_revision(second.revision) is True
     assert publisher.publish(second) is True
     assert delivered_revisions == [first.revision, second.revision]

@@ -407,6 +407,26 @@ def test_strict_bids_excludes_missing_selected_labels_without_blocking_import(
     ] == {"selected_label_missing": 1}
 
 
+def _blocked_placement_review(root, eeg_path, events_path):
+    candidate = _candidate_for_bids(root)
+    decision = validate_interpretation_candidate(candidate)
+    evidence = candidate.bids["event_validation"]
+    run = evidence["runs"][0]
+
+    assert decision.decision == "blocked"
+    assert evidence["status"] == "blocked"
+    assert evidence["file_mapping"] == {str(eeg_path): str(events_path)}
+    assert run["placement"]["status"] == "blocked"
+    assert run["placement"]["excluded_event_count"] == 0
+    assert any(
+        item["severity"] == "blocked"
+        and item["target_step"] == "Match Labels"
+        and eeg_path.name in item["issue"]
+        for item in decision.action_items
+    )
+    return candidate, decision, run
+
+
 def test_strict_bids_legal_special_values_remain_schema_evidence_but_block_apply(
     tmp_path: Path,
 ) -> None:
@@ -423,14 +443,7 @@ def test_strict_bids_legal_special_values_remain_schema_evidence_but_block_apply
         ],
     )
 
-    candidate = _candidate_for_bids(root)
-    decision = validate_interpretation_candidate(candidate)
-    evidence = candidate.bids["event_validation"]
-    run = evidence["runs"][0]
-
-    assert decision.decision == "blocked"
-    assert evidence["status"] == "blocked"
-    assert evidence["file_mapping"] == {str(eeg_path): str(events_path)}
+    candidate, _decision, run = _blocked_placement_review(root, eeg_path, events_path)
     assert run["bids_schema"] == {
         "status": "valid",
         "issues": [],
@@ -446,9 +459,7 @@ def test_strict_bids_legal_special_values_remain_schema_evidence_but_block_apply
         "onset_before_stored_recording",
         "onset_unknown",
     }
-    assert run["placement"]["status"] == "blocked"
     assert run["placement"]["usable_event_count"] == 2
-    assert run["placement"]["excluded_event_count"] == 0
     assert run["placement"]["unknown_duration_count"] == 1
     assert run["placement"]["excluded_rows"] == []
     assert run["placement"]["unknown_duration_rows"] == [
@@ -459,12 +470,6 @@ def test_strict_bids_legal_special_values_remain_schema_evidence_but_block_apply
         }
     ]
     assert candidate.label_carrier_plan[0]["placement_review"]["status"] == "blocked"
-    assert any(
-        item["severity"] == "blocked"
-        and item["target_step"] == "Match Labels"
-        and eeg_path.name in item["issue"]
-        for item in decision.action_items
-    )
 
     raw = MagicMock()
     raw.get_filepath.return_value = str(eeg_path)
@@ -689,19 +694,10 @@ def test_strict_bids_blocks_when_no_selected_label_event_is_placeable(
         ],
     )
 
-    candidate = _candidate_for_bids(root)
-    decision = validate_interpretation_candidate(candidate)
-    evidence = candidate.bids["event_validation"]
-    run = evidence["runs"][0]
-
-    assert decision.decision == "blocked"
-    assert evidence["status"] == "blocked"
-    assert evidence["file_mapping"] == {str(eeg_path): str(events_path)}
+    _candidate, decision, run = _blocked_placement_review(root, eeg_path, events_path)
     assert run["bids_schema"]["status"] == "valid"
     assert run["bids_schema"]["issues"] == []
-    assert run["placement"]["status"] == "blocked"
     assert run["placement"]["usable_event_count"] == 0
-    assert run["placement"]["excluded_event_count"] == 0
     assert {issue["code"] for issue in run["issues"]} == {
         "interval_exceeds_recording_end",
         "onset_at_or_after_recording_end",
@@ -712,12 +708,6 @@ def test_strict_bids_blocks_when_no_selected_label_event_is_placeable(
     assert any(
         "event placement" in reason.lower() and eeg_path.name in reason
         for reason in decision.blocked_reasons
-    )
-    assert any(
-        item["severity"] == "blocked"
-        and item["target_step"] == "Match Labels"
-        and eeg_path.name in item["issue"]
-        for item in decision.action_items
     )
 
 
@@ -890,18 +880,21 @@ def test_strict_bids_preview_uses_admitted_header_bounds_without_loading_raw(
     assert run["recording_duration_seconds"] == 10.0
 
 
+def _write_two_runs(
+    root: Path, first: tuple[str, str, str, str], second: tuple[str, str, str, str]
+):
+    return (
+        write_bids_run(root, event_rows=[first]),
+        write_bids_run(root, run="2", event_rows=[second]),
+    )
+
+
 def test_strict_bids_rejects_events_carriers_swapped_between_runs(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "bids"
-    eeg_1, events_1 = write_bids_run(
-        root,
-        event_rows=[("1", "0", "left", "1")],
-    )
-    eeg_2, events_2 = write_bids_run(
-        root,
-        run="2",
-        event_rows=[("2", "0", "right", "2")],
+    (eeg_1, events_1), (eeg_2, events_2) = _write_two_runs(
+        root, ("1", "0", "left", "1"), ("2", "0", "right", "2")
     )
 
     candidate = _candidate_for_bids(
@@ -931,14 +924,8 @@ def test_strict_bids_namespaces_same_event_code_by_selected_run(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "bids"
-    eeg_1, _events_1 = write_bids_run(
-        root,
-        event_rows=[("1", "0", "left", "1")],
-    )
-    eeg_2, _events_2 = write_bids_run(
-        root,
-        run="2",
-        event_rows=[("1", "0", "right", "1")],
+    (eeg_1, _events_1), (eeg_2, _events_2) = _write_two_runs(
+        root, ("1", "0", "left", "1"), ("1", "0", "right", "1")
     )
 
     candidate = _candidate_for_bids(root)
@@ -1020,14 +1007,8 @@ def test_strict_bids_keeps_run_specific_events_json_levels_as_suggestions(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "bids"
-    eeg_1, events_1 = write_bids_run(
-        root,
-        event_rows=[("1", "0", "1", "1")],
-    )
-    eeg_2, events_2 = write_bids_run(
-        root,
-        run="2",
-        event_rows=[("1", "0", "1", "1")],
+    (eeg_1, events_1), (eeg_2, events_2) = _write_two_runs(
+        root, ("1", "0", "1", "1"), ("1", "0", "1", "1")
     )
     events_1.with_suffix(".json").write_text(
         json.dumps({"trial_type": {"Levels": {"1": "left hand"}}}),

@@ -728,10 +728,7 @@ def test_preview_blocks_unbounded_compressed_set_before_internal_event_read(
     assert diagnostics["files"][0]["size_bound_known"] is False
 
 
-def test_preview_skip_labels_excludes_carrier_from_resource_scope(
-    large_mat, monkeypatch
-):
-    eeg_path, label_path = large_mat
+def _scan_recording_with_labels(eeg_path: Path, label_path: Path):
     service = _service()
     run_discovery(
         service,
@@ -740,6 +737,14 @@ def test_preview_skip_labels_excludes_carrier_from_resource_scope(
             label_sources=[str(label_path)],
         ),
     )
+    return service
+
+
+def test_preview_skip_labels_excludes_carrier_from_resource_scope(
+    large_mat, monkeypatch
+):
+    eeg_path, label_path = large_mat
+    service = _scan_recording_with_labels(eeg_path, label_path)
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 10_000_000)
 
     payload = _discovery_payload(
@@ -1540,15 +1545,7 @@ def test_validate_blocks_when_label_content_changes_after_preview(
     label_path = tmp_path / "subject_labels.csv"
     eeg_path.write_bytes(b"reviewed EEG scope")
     label_path.write_text("event_code,label\n1,left\n", encoding="utf-8")
-    service = _service()
-
-    run_discovery(
-        service,
-        ScanSourceCommand(
-            source_path=str(eeg_path),
-            label_sources=[str(label_path)],
-        ),
-    )
+    service = _scan_recording_with_labels(eeg_path, label_path)
     run_discovery(
         service,
         PreviewInterpretationCommand(

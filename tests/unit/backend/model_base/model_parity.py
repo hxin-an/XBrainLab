@@ -1,6 +1,7 @@
 """Shared numerical checks for the bundled and installed Braindecode providers."""
 
 import importlib
+from copy import deepcopy
 from pathlib import Path
 
 import torch
@@ -38,6 +39,11 @@ def assert_offline(module_name, *extra):
 
 def inputs_for(seed, *shape):
     return torch.randn(*shape, generator=torch.Generator().manual_seed(seed))
+
+
+def four_channel_kwargs(overrides: dict[str, object]) -> dict[str, object]:
+    """Give each constructor pair fresh mutable settings, including nested lists."""
+    return {"n_chans": 4, "n_outputs": 3, "n_times": 256, **deepcopy(overrides)}
 
 
 def assert_parity(module_name, class_name, kwargs, inputs, *, seed, **forward):

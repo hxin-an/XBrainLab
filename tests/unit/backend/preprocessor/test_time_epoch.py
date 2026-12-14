@@ -1,14 +1,12 @@
-from threading import Event, Thread
+from threading import Event
 
 import mne
 import numpy as np
 import pytest
 
+from tests.unit.backend.preprocessor.cancellation import cancel_during_second_recording
 from XBrainLab.backend.application.owned_work import (
-    OwnedOperationCancelledError,
     OwnedWorkKind,
-    OwnedWorkPhase,
-    OwnedWorkRegistry,
 )
 from XBrainLab.backend.application.resource_guard import ResourceChecker
 from XBrainLab.backend.preprocessor.time_epoch import (
@@ -104,42 +102,11 @@ def test_multi_recording_epoch_reports_progress_and_cancels_between_records(reco
                 entered_second_recording.set()
                 assert release_second_recording.wait(timeout=2.0)
 
-    registry = OwnedWorkRegistry()
-    operation = registry.begin(OwnedWorkKind.EPOCH, cancellable=True)
-    cancellation_errors: list[OwnedOperationCancelledError] = []
-    thread_errors: list[BaseException] = []
-
-    def run_epoch() -> None:
-        try:
-            with registry.bind(operation.operation_id):
-                registry.claim_start(operation.operation_id)
-                CancellableTimeEpoch(rows).data_preprocess(
-                    None,
-                    ["Event1"],
-                    -0.1,
-                    0.5,
-                )
-        except OwnedOperationCancelledError as exc:
-            cancellation_errors.append(exc)
-        except BaseException as exc:
-            thread_errors.append(exc)
-
-    worker = Thread(target=run_epoch, daemon=True)
-    worker.start()
-    assert entered_second_recording.wait(timeout=2.0)
-
-    active = registry.snapshot(operation.operation_id)
-    assert active.stage == "Creating EEG epochs"
-    assert active.completed == 1
-    assert active.total == 3
-    assert active.indeterminate is False
-
-    assert registry.cancel(operation.operation_id) is True
-    release_second_recording.set()
-    worker.join(timeout=2.0)
-
-    assert not worker.is_alive()
-    assert thread_errors == []
-    assert len(cancellation_errors) == 1
-    assert registry.snapshot(operation.operation_id).phase is OwnedWorkPhase.CANCELLED
+    cancel_during_second_recording(
+        OwnedWorkKind.EPOCH,
+        "Creating EEG epochs",
+        entered_second_recording,
+        release_second_recording,
+        lambda: CancellableTimeEpoch(rows).data_preprocess(None, ["Event1"], -0.1, 0.5),
+    )
     assert processed_recordings == [0, 1]

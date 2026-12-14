@@ -19,8 +19,12 @@ from XBrainLab.backend.load_data.bids_channels import (
 )
 
 
-def _review_channels(eeg, channels):
-    return review_bids_channel_sidecars(
+def _review_channels(tmp_path: Path, stem: str, content: str):
+    eeg = tmp_path / f"{stem}_eeg.fif"
+    channels = tmp_path / f"{stem}_channels.tsv"
+    channels.write_text(content, encoding="utf-8")
+
+    review = review_bids_channel_sidecars(
         bids={
             "is_bids": True,
             "layout": [
@@ -32,6 +36,7 @@ def _review_channels(eeg, channels):
         },
         selected_eeg_files=[str(eeg)],
     )
+    return eeg, channels, review
 
 
 def _apply_channels(review, raws):
@@ -157,14 +162,11 @@ def test_apply_rejects_duplicate_exact_canonical_paths(tmp_path: Path) -> None:
 def test_review_marks_missing_required_columns_as_ready_with_warnings(
     tmp_path: Path,
 ) -> None:
-    eeg = tmp_path / "sub-01_task-mi_run-1_eeg.fif"
-    channels = tmp_path / "sub-01_task-mi_run-1_channels.tsv"
-    channels.write_text(
+    eeg, channels, review = _review_channels(
+        tmp_path,
+        "sub-01_task-mi_run-1",
         "name\tstatus\tstatus_description\nC3\tgood\tn/a\nC4\tbad\tflat\n",
-        encoding="utf-8",
     )
-
-    review = _review_channels(eeg, channels)
 
     assert review.status == "ready_with_warnings"
     assert review.blocked_reasons == []
@@ -248,14 +250,11 @@ def test_unknown_or_unavailable_status_preserves_loader_bad_channels(
 def test_review_accepts_na_status_without_clearing_existing_quality(
     tmp_path: Path,
 ) -> None:
-    eeg = tmp_path / "sub-01_task-mi_eeg.fif"
-    channels = tmp_path / "sub-01_task-mi_channels.tsv"
-    channels.write_text(
+    _eeg, _channels, review = _review_channels(
+        tmp_path,
+        "sub-01_task-mi",
         "name\ttype\tunits\tstatus\nC3\tEEG\tuV\tn/a\nC4\tEEG\tuV\tbad\n",
-        encoding="utf-8",
     )
-
-    review = _review_channels(eeg, channels)
 
     assert review.status == "ready"
     assert review.runs[0]["channel_statuses"] == {
@@ -298,16 +297,14 @@ def test_multi_run_apply_rolls_back_earlier_channel_mutations_on_failure(
 def test_apply_sets_reviewed_bids_types_units_and_status_on_mne_raw(
     tmp_path: Path,
 ) -> None:
-    eeg = tmp_path / "sub-01_task-monitoring_eeg.fif"
-    channels = tmp_path / "sub-01_task-monitoring_channels.tsv"
-    channels.write_text(
+    eeg, _channels, review = _review_channels(
+        tmp_path,
+        "sub-01_task-monitoring",
         "name\ttype\tunits\tstatus\n"
         "Cz\tEEG\tmicroV\tgood\n"
         "EOG horizontal\tEOG\tmicroV\tgood\n"
         "Temp\tTEMP\toC\tbad\n",
-        encoding="utf-8",
     )
-    review = _review_channels(eeg, channels)
     raw = _eeg_raw(eeg, ["Cz", "EOG horizontal", "Temp"])
 
     applied = _apply_channels(review, [raw])
@@ -347,13 +344,11 @@ def test_apply_sets_reviewed_bids_types_units_and_status_on_mne_raw(
 def test_unmapped_bids_type_and_unit_remain_explicit_without_guessing(
     tmp_path: Path,
 ) -> None:
-    eeg = tmp_path / "sub-01_task-monitoring_eeg.fif"
-    channels = tmp_path / "sub-01_task-monitoring_channels.tsv"
-    channels.write_text(
+    eeg, _channels, review = _review_channels(
+        tmp_path,
+        "sub-01_task-monitoring",
         "name\ttype\tunits\tstatus\nAux\tVENDOR_AUX\tvendor-unit\tgood\n",
-        encoding="utf-8",
     )
-    review = _review_channels(eeg, channels)
     raw = _eeg_raw(eeg, ["Aux"])
 
     applied = _apply_channels(review, [raw])
@@ -368,14 +363,9 @@ def test_unmapped_bids_type_and_unit_remain_explicit_without_guessing(
 
 
 def test_review_blocks_unknown_channel_status(tmp_path: Path) -> None:
-    eeg = tmp_path / "sub-01_task-mi_eeg.fif"
-    channels = tmp_path / "sub-01_task-mi_channels.tsv"
-    channels.write_text(
-        "name\tstatus\nC3\tgood\nC4\tquestionable\n",
-        encoding="utf-8",
+    _eeg, _channels, review = _review_channels(
+        tmp_path, "sub-01_task-mi", "name\tstatus\nC3\tgood\nC4\tquestionable\n"
     )
-
-    review = _review_channels(eeg, channels)
 
     assert review.status == "blocked"
     assert review.runs[0]["status"] == "blocked"

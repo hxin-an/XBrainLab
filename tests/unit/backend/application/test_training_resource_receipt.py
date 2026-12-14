@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from tests.unit.backend.training.option_inputs import receipt_training_option
 from XBrainLab.backend.application import training_resource_receipt as receipt_module
 from XBrainLab.backend.application.commands import TrainCommand
 from XBrainLab.backend.application.resource_guard import (
@@ -82,19 +83,7 @@ def _context() -> tuple[TrainingRuntimeContext, _Dataset]:
     return (
         TrainingRuntimeContext(
             datasets=(dataset,),
-            training_option=SimpleNamespace(
-                use_cpu=True,
-                bs=8,
-                epoch=2,
-                lr=0.001,
-                repeat_num=1,
-                optim_params={},
-                checkpoint_epoch=0,
-                output_dir="./output",
-                evaluation_option="last_epoch",
-                get_device=lambda: "cpu",
-                get_optim_name=lambda: "Adam",
-            ),
+            training_option=receipt_training_option(),
             model_holder=SimpleNamespace(
                 target_model=type("EEGNet", (), {}),
                 model_params_map={"input_size": 256, "num_classes": 2},

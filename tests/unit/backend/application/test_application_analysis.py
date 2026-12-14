@@ -19,13 +19,16 @@ import torch
 
 from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
+    _mark_training_completed,
     _paused_command,
     _positive_epoch_data,
     _raw_mock,
     _RecoveryBlockingPlan,
+    _saliency_recompute_service,
     _valid_training_option,
 )
 from tests.unit.backend.resource_fixtures import stub_system_ram
+from tests.unit.backend.training.plan_fixtures import prediction_record
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyMontageCommand,
@@ -63,7 +66,7 @@ from XBrainLab.backend.training.manager import (
 )
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.record import (
-    TrainRecord,
+    EvalRecord,
 )
 from XBrainLab.backend.training.record.train import _off_class_weighting
 from XBrainLab.backend.training.state import (
@@ -624,75 +627,6 @@ def test_saliency_schedule_rejection_is_a_failed_command_result() -> None:
     )
 
 
-def _saliency_recompute_service() -> tuple[
-    ApplicationService,
-    Trainer,
-    TrainingPlanHolder,
-    TrainRecord,
-    object,
-]:
-    service = ApplicationService(Study())
-    old_eval_record = object()
-    option = _valid_training_option(batch_size=1)
-    model_holder = ModelHolder(type("EEGNet", (), {}), {})
-    epoch_data = _positive_epoch_data()
-    sample_count = len(epoch_data.get_label_list())
-    dataset = SimpleNamespace(
-        get_name=lambda: "saliency-dataset",
-        get_epoch_data=lambda: epoch_data,
-        get_test_len=lambda: sample_count,
-        get_val_len=lambda: 0,
-        train_mask=np.ones(sample_count, dtype=bool),
-        val_mask=np.zeros(sample_count, dtype=bool),
-        test_mask=np.ones(sample_count, dtype=bool),
-    )
-    record = object.__new__(TrainRecord)
-    record._state_tracker = None
-    record.epoch = option.epoch
-    record.option = cast(Any, option)
-    record.eval_record = cast(Any, old_eval_record)
-    record.model = torch.nn.Linear(1, 1, bias=False)
-    record.repeat = 0
-    record.seed = 7
-    record.plan_id = "saliency-plan"
-    record.model_identity = model_holder.catalog_identity
-    record.class_weighting = _off_class_weighting()
-
-    holder = object.__new__(TrainingPlanHolder)
-    holder.model_holder = cast(Any, model_holder)
-    holder.dataset = cast(Any, dataset)
-    holder.option = cast(Any, option)
-    holder.plan_id = "saliency-plan"
-    holder.saliency_params = {"Gradient": {}}
-    holder.train_record_list = [record]
-    holder._state_tracker = None
-    holder._interrupt = Event()
-    holder.error = None
-    holder.status = "Done"
-    test_loader = object()
-    holder.get_loader = MagicMock(return_value=(None, None, test_loader))
-    holder.get_eval_pair = MagicMock(return_value=(object(), test_loader))
-
-    trainer = Trainer([holder])
-    service.study.training_manager.apply_configuration(
-        model_holder=model_holder, training_option=option
-    )
-    service.study.training_manager.trainer = trainer
-    service.study.training_manager.saliency_params = holder.saliency_params
-    return service, trainer, holder, record, old_eval_record
-
-
-def _mark_training_completed(trainer):
-    run = TrainingRunIdentity(
-        trainer_id=trainer.get_state_snapshot_identity(),
-        run_id=1,
-    )
-    trainer._terminal_outcome = TrainingTerminalOutcome(
-        state=TrainingOutcomeState.COMPLETED,
-        run=run,
-    )
-
-
 def test_explicit_saliency_compute_runs_outside_shared_command_lock() -> None:
     service, trainer, _holder, _record, _old_eval_record = _saliency_recompute_service()
     _mark_training_completed(trainer)
@@ -822,18 +756,30 @@ def test_saliency_stale_prepare_returns_retryable_precondition_without_commit(
     manager = service.study.training_manager
     old_manager_params = manager.saliency_params
     old_holder_params = holder.saliency_params
-    newer_eval_record = object()
-    prepared_eval_record = MagicMock() if stage == "publish" else object()
+    epochs = holder.dataset.get_epoch_data()
+    labels = np.asarray(epochs.get_label_list())
+    # Keep split and predictions fixed so only the record identity goes stale.
+    newer_eval_record = prediction_record(labels, np.eye(2)[labels], split="test")
+    prepared_eval_record = EvalRecord(
+        labels,
+        np.eye(2)[labels],
+        {index: np.ones_like(epochs.get_data()[labels == index]) for index in (0, 1)},
+        {},
+        {},
+        {},
+        {},
+        evaluation_split="test",
+    )
     generation_before = trainer.get_state_generation()
     observed = []
 
     def replace_evaluation():
         if stage == "tracked":
             record.set_evaluation_records(
-                {"test": cast(Any, newer_eval_record)}, primary_split="test"
+                {"test": newer_eval_record}, primary_split="test"
             )
         else:
-            record.eval_record = cast(Any, newer_eval_record)
+            record.eval_record = newer_eval_record
         observed.append(trainer.get_state_generation())
 
     def invalidate_target(*args, **kwargs):

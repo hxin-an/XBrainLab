@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.workflow_states import epoch_ready_state, pending_import, running_training
 from XBrainLab.backend.application.capabilities import (
     CapabilityPolicy,
     build_capability_policy,
@@ -54,39 +55,28 @@ def test_projection_owns_data_interpretation_lifecycle_order() -> None:
 
 
 def test_projection_routes_pending_import_decisions_to_exact_wizard_steps() -> None:
-    state = replace(
-        ApplicationStateSnapshot.empty(),
-        interpretation=InterpretationStateSnapshot(
-            source_path="/datasets/demo",
-            has_scan_result=True,
-            has_candidate=True,
-            has_validation_decision=True,
-            validation_decision="needs_confirmation",
-            pending_confirmation=True,
-            action_items=[
-                {
-                    "issue": "Task metadata is missing.",
-                    "impact": "Task grouping is incomplete.",
-                    "next_action": "Review task metadata.",
-                    "target_step": "Review Metadata",
-                    "severity": "needs_confirmation",
-                },
-                {
-                    "issue": "Event roles need review.",
-                    "impact": "Training labels are unresolved.",
-                    "next_action": "Choose event roles.",
-                    "target_step": "Match Labels",
-                    "severity": "needs_confirmation",
-                },
-                {
-                    "issue": "No external labels are attached.",
-                    "impact": "Supervised training may be limited.",
-                    "next_action": "Load labels if needed.",
-                    "target_step": "Load Labels",
-                    "severity": "warning",
-                },
-            ],
-        ),
+    state = pending_import(
+        {
+            "issue": "Task metadata is missing.",
+            "impact": "Task grouping is incomplete.",
+            "next_action": "Review task metadata.",
+            "target_step": "Review Metadata",
+            "severity": "needs_confirmation",
+        },
+        {
+            "issue": "Event roles need review.",
+            "impact": "Training labels are unresolved.",
+            "next_action": "Choose event roles.",
+            "target_step": "Match Labels",
+            "severity": "needs_confirmation",
+        },
+        {
+            "issue": "No external labels are attached.",
+            "impact": "Supervised training may be limited.",
+            "next_action": "Load labels if needed.",
+            "target_step": "Load Labels",
+            "severity": "warning",
+        },
     )
 
     projection = _projection(state)
@@ -96,17 +86,7 @@ def test_projection_routes_pending_import_decisions_to_exact_wizard_steps() -> N
 
 
 def test_projection_falls_back_to_import_review_for_unclassified_confirmation() -> None:
-    state = replace(
-        ApplicationStateSnapshot.empty(),
-        interpretation=InterpretationStateSnapshot(
-            source_path="/datasets/demo",
-            has_scan_result=True,
-            has_candidate=True,
-            has_validation_decision=True,
-            validation_decision="needs_confirmation",
-            pending_confirmation=True,
-        ),
-    )
+    state = pending_import()
 
     assert _projection(state).decision_fields == ("import_review",)
 
@@ -191,6 +171,20 @@ def test_command_decision_schema_is_available_outside_next_step_projection() -> 
     assert decision_fields_for_command("preprocess", state) == ("preprocess_settings",)
 
 
+def _configured_training(state: ApplicationStateSnapshot) -> ApplicationStateSnapshot:
+    return replace(
+        state,
+        training=TrainingStateSnapshot(
+            has_model=True,
+            has_training_option=True,
+        ),
+        active_training=ActiveTrainingSnapshot(
+            has_model=True,
+            has_training_option=True,
+        ),
+    )
+
+
 def test_projection_chooses_train_only_after_configuration_is_complete() -> None:
     base = replace(
         ApplicationStateSnapshot.empty(),
@@ -210,17 +204,7 @@ def test_projection_chooses_train_only_after_configuration_is_complete() -> None
     )
 
     incomplete = _projection(base)
-    configured_state = replace(
-        base,
-        training=TrainingStateSnapshot(
-            has_model=True,
-            has_training_option=True,
-        ),
-        active_training=ActiveTrainingSnapshot(
-            has_model=True,
-            has_training_option=True,
-        ),
-    )
+    configured_state = _configured_training(base)
     configured = _projection(configured_state)
 
     assert incomplete.recommended_command == "configure_training"
@@ -234,22 +218,7 @@ def test_projection_chooses_train_only_after_configuration_is_complete() -> None
 
 
 def test_running_training_is_not_projected_as_an_implicit_stop_action() -> None:
-    state = replace(
-        ApplicationStateSnapshot.empty(),
-        pipeline_stage="training",
-        active_dataset=ActiveDatasetSnapshot(
-            has_raw_data=True,
-            has_preprocessed_data=True,
-            has_epoch_data=True,
-            has_datasets=True,
-        ),
-        active_training=ActiveTrainingSnapshot(
-            has_model=True,
-            has_training_option=True,
-            has_trainer=True,
-            is_running=True,
-        ),
-    )
+    state = running_training()
 
     projection = _projection(state)
 
@@ -308,22 +277,8 @@ def test_trained_projection_skips_a_missing_evaluate_capability() -> None:
 
 
 def test_disabled_dataset_command_is_a_blocker_not_a_recommendation() -> None:
-    state = replace(
-        ApplicationStateSnapshot.empty(),
-        pipeline_stage="epoch_ready",
-        epoch=EpochStateSnapshot(available=True, exists=True, epoch_count=12),
-        active_dataset=ActiveDatasetSnapshot(
-            has_raw_data=True,
-            has_preprocessed_data=True,
-            has_epoch_data=True,
-        ),
-        interpretation=InterpretationStateSnapshot(
-            has_applied_interpretation=True,
-            epoch_handoff={
-                "supervised_ready": False,
-                "supervised_blockers": ["Resolve label mapping before training."],
-            },
-        ),
+    state = epoch_ready_state(
+        epoch_count=12, blocker="Resolve label mapping before training."
     )
 
     projection = _projection(state)
@@ -336,22 +291,7 @@ def test_disabled_dataset_command_is_a_blocker_not_a_recommendation() -> None:
 
 def _epoch_ready_state_with_missing_import_defaults() -> ApplicationStateSnapshot:
     return replace(
-        ApplicationStateSnapshot.empty(),
-        pipeline_stage="epoch_ready",
-        epoch=EpochStateSnapshot(
-            available=True,
-            exists=True,
-            epoch_count=6,
-            n_channels=4,
-            n_times=33,
-            event_names=["left", "right"],
-            event_ids={"left": 0, "right": 1},
-        ),
-        active_dataset=ActiveDatasetSnapshot(
-            has_raw_data=True,
-            has_preprocessed_data=True,
-            has_epoch_data=True,
-        ),
+        epoch_ready_state(epoch_count=6, n_channels=4, n_times=33),
         interpretation=InterpretationStateSnapshot(
             has_applied_interpretation=True,
             class_map={},
@@ -388,17 +328,7 @@ def test_deferred_split_projection_advances_from_configuration_to_training() -> 
         "training starts.",
     )
 
-    state = replace(
-        state,
-        training=TrainingStateSnapshot(
-            has_model=True,
-            has_training_option=True,
-        ),
-        active_training=ActiveTrainingSnapshot(
-            has_model=True,
-            has_training_option=True,
-        ),
-    )
+    state = _configured_training(state)
 
     projection = _projection(state)
 

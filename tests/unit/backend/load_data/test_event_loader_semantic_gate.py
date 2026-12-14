@@ -196,7 +196,7 @@ def test_timestamp_sample_conversion_is_batched_without_changing_semantics(
     events, event_id = loader.create_event({"left": "Left", "right": "Right"})
     loader.apply()
 
-    assert converted_onsets == [(0.1001, 0.2049), (0.1001, 0.2049)]
+    assert converted_onsets == [(0.1001, 0.2049)]
     assert events is not None
     assert events.tolist() == [[510, 0, 1], [520, 0, 2]]
     assert event_id == {"Left": 1, "Right": 2}

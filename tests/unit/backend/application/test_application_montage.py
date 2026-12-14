@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from threading import Event
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -13,6 +14,7 @@ from tests.unit.backend.application.application_test_support import (
     _positive_epoch_data,
     _raw_mock,
 )
+from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyMontageCommand,
@@ -34,12 +36,16 @@ from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.trainer import Trainer
 
 
-def test_apply_montage_command_routes_confirmed_positions():
-    service = ApplicationService(Study())
-    raw = _raw_mock()
-    raw.get_mne.return_value.ch_names = ["C3", "Cz", "C4"]
-    service.study.data_manager.loaded_data_list = [raw]
+def _three_channel_study() -> Study:
+    study = Study()
+    study.data_manager.loaded_data_list = [
+        _minimal_raw(Path("sub-01_task-rest_eeg.fif"), channel_names=("C3", "Cz", "C4"))
+    ]
+    return study
 
+
+def test_apply_montage_command_routes_confirmed_positions():
+    service = ApplicationService(_three_channel_study())
     result = service.execute(
         ApplyMontageCommand(
             channels=["C3", "Cz", "C4"],
@@ -267,10 +273,7 @@ def test_apply_montage_rejects_partial_layout_without_changing_epoch_identity():
 
 
 def test_apply_montage_rejects_partial_current_channel_mapping_atomically() -> None:
-    study = Study()
-    raw = _raw_mock()
-    raw.get_mne.return_value.ch_names = ["C3", "Cz", "C4"]
-    study.data_manager.loaded_data_list = [raw]
+    study = _three_channel_study()
     service = ApplicationService(study)
     service.bids_montage_preparation.select_manual(
         ManualMontageOverride(
@@ -296,10 +299,7 @@ def test_apply_montage_rejects_partial_current_channel_mapping_atomically() -> N
 
 
 def test_apply_montage_accepts_complete_topographic_current_channel_mapping() -> None:
-    study = Study()
-    raw = _raw_mock()
-    raw.get_mne.return_value.ch_names = ["C3", "Cz", "C4"]
-    study.data_manager.loaded_data_list = [raw]
+    study = _three_channel_study()
     service = ApplicationService(study)
 
     result = service.execute(
@@ -348,10 +348,7 @@ def _publish_retained_geometry(service, request, positions):
 
 
 def test_restore_bids_rejects_partial_retained_geometry_atomically() -> None:
-    study = Study()
-    raw = _raw_mock()
-    raw.get_mne.return_value.ch_names = ["C3", "Cz", "C4"]
-    study.data_manager.loaded_data_list = [raw]
+    study = _three_channel_study()
     service = ApplicationService(study)
     request = BidsMontageRecordingRequest(
         recording_path="/tmp/sub-01_task-rest_eeg.fif",
@@ -381,10 +378,7 @@ def test_restore_bids_rejects_partial_retained_geometry_atomically() -> None:
 
 
 def test_restore_bids_accepts_complete_retained_topographic_geometry() -> None:
-    study = Study()
-    raw = _raw_mock()
-    raw.get_mne.return_value.ch_names = ["C3", "Cz", "C4"]
-    study.data_manager.loaded_data_list = [raw]
+    study = _three_channel_study()
     service = ApplicationService(study)
     request = BidsMontageRecordingRequest(
         recording_path="/tmp/sub-01_task-rest_eeg.fif",
@@ -482,10 +476,7 @@ def test_invalid_montage_payload_preserves_existing_effective_layout(command) ->
 
 
 def test_apply_montage_trainer_allows_first_attach_then_freezes_layout() -> None:
-    study = Study()
-    raw = _raw_mock()
-    raw.get_mne.return_value.ch_names = ["C3", "Cz", "C4"]
-    study.data_manager.loaded_data_list = [raw]
+    study = _three_channel_study()
     study.training_manager.trainer = Trainer([])
     service = ApplicationService(study)
     command = ApplyMontageCommand(
@@ -513,16 +504,17 @@ def test_apply_montage_trainer_allows_first_attach_then_freezes_layout() -> None
     assert effective.channel_names == ("C3", "Cz", "C4")
 
 
-def _service_with_retained_bids_layout() -> ApplicationService:
-    study = Study()
-    raw = _raw_mock()
-    raw.get_mne.return_value.ch_names = ["C3", "Cz", "C4"]
-    study.data_manager.loaded_data_list = [raw]
+def _three_channel_service() -> ApplicationService:
+    study = _three_channel_study()
     epoch = _positive_epoch_data()
     epoch.data = np.zeros((len(epoch.label), 3, 16), dtype=np.float32)
     epoch.ch_names = ["C3", "Cz", "C4"]
     study.data_manager.epoch_data = epoch
-    service = ApplicationService(study)
+    return ApplicationService(study)
+
+
+def _service_with_retained_bids_layout() -> ApplicationService:
+    service = _three_channel_service()
     request = BidsMontageRecordingRequest(
         recording_path="/tmp/sub-01_task-rest_eeg.fif",
         channel_names=("C3", "Cz", "C4"),
@@ -560,15 +552,7 @@ def test_restore_bids_rejects_mixed_manual_payload_without_replacing_manual() ->
 
 
 def test_restore_bids_without_snapshot_preserves_manual_layout() -> None:
-    study = Study()
-    raw = _raw_mock()
-    raw.get_mne.return_value.ch_names = ["C3", "Cz", "C4"]
-    study.data_manager.loaded_data_list = [raw]
-    epoch = _positive_epoch_data()
-    epoch.data = np.zeros((len(epoch.label), 3, 16), dtype=np.float32)
-    epoch.ch_names = ["C3", "Cz", "C4"]
-    study.data_manager.epoch_data = epoch
-    service = ApplicationService(study)
+    service = _three_channel_service()
     try:
         assert service.execute(
             ApplyMontageCommand(

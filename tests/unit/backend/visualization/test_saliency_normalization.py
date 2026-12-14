@@ -11,6 +11,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 
+from tests.unit.backend.application.analysis_data import gradient_maps
 from XBrainLab.backend.application.saliency_render import SaliencyRenderData
 from XBrainLab.backend.visualization import (
     saliency_spectrogram_map as spectrogram_module,
@@ -25,26 +26,7 @@ from XBrainLab.backend.visualization.saliency_spectrogram_map import (
 
 
 def _render_data() -> SaliencyRenderData:
-    rng = np.random.default_rng(17)
-    arrays = {
-        class_index: rng.standard_normal((4, 4, 64), dtype=np.float32)
-        for class_index in range(2)
-    }
-    return SaliencyRenderData(
-        method="Gradient",
-        saliency_by_class=arrays,
-        class_map=((0, "left"), (1, "right")),
-        event_ids={"left": 0, "right": 1},
-        channel_names=("C3", "C4", "Cz", "Pz"),
-        channel_positions=(
-            (-0.04, 0.0, 0.08),
-            (0.04, 0.0, 0.08),
-            (0.0, 0.03, 0.09),
-            (0.0, -0.04, 0.07),
-        ),
-        sfreq=128.0,
-        tmin=-0.2,
-    )
+    return gradient_maps("left", "right", seed=17)
 
 
 def _empty_prepared() -> spectrogram_module._PreparedSpectrogram:

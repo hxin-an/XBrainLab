@@ -825,8 +825,17 @@ def test_interactive_train_retries_terminal_delivery_without_waiting(
         state=service.get_view_publication().state,
         changed_state=ChangedState(),
     )
-    retry = MagicMock(return_value=True)
-    wait = MagicMock()
+    retried = []
+    retry_pending = service.training_publications.retry_training_terminal_delivery
+
+    def retry():
+        delivered = retry_pending()
+        retried.append(delivered)
+        return delivered
+
+    def wait(*args, **kwargs):
+        pytest.fail("interactive training must not block on background tasks")
+
     monkeypatch.setattr(service, "_execute_serialized", lambda _command: expected)
     monkeypatch.setattr(service, "wait_for_background_tasks", wait)
     monkeypatch.setattr(
@@ -834,8 +843,7 @@ def test_interactive_train_retries_terminal_delivery_without_waiting(
     )
 
     assert service.execute(TrainCommand(interactive=True)) is expected
-    retry.assert_called_once_with()
-    wait.assert_not_called()
+    assert len(retried) == 1
 
 
 def test_published_state_query_does_not_retry_training_terminal_delivery() -> None:

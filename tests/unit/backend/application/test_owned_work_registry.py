@@ -10,7 +10,10 @@ import pytest
 
 from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
+    _mark_training_completed,
     _paused_command,
+    _saliency_recompute_service,
+    _validated_candidate,
 )
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
@@ -21,13 +24,11 @@ from XBrainLab.backend.application.commands import (
     EvaluateCommand,
     PreprocessCommand,
     PreprocessOperation,
-    PreviewInterpretationCommand,
     ReviewInterpretationCommand,
     SaliencyCommand,
     ScanSourceCommand,
     StopTrainingCommand,
     TrainCommand,
-    ValidateInterpretationCommand,
 )
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
@@ -40,6 +41,7 @@ from XBrainLab.backend.application.owned_work import (
 )
 from XBrainLab.backend.application.results import ChangedState, CommandResult, ErrorType
 from XBrainLab.backend.application.service import ApplicationService
+from XBrainLab.backend.saliency import attribution
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
@@ -48,6 +50,7 @@ from XBrainLab.backend.training.state import (
     TrainingRunIdentity,
     TrainingTerminalOutcome,
 )
+from XBrainLab.backend.training.trainer import Trainer
 
 
 def test_service_bulk_cancel_preserves_committed_and_terminal_operations() -> None:
@@ -106,14 +109,9 @@ def reviewed_import(tmp_path: Path, request):
     service = ApplicationService(study)
     request.addfinalizer(service.close)
     assert service.execute(ScanSourceCommand(source_path=str(path))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={"selected_eeg_files": [str(path)], "skip_labels": True}
-        )
+    candidate_id = _validated_candidate(
+        service, selected_eeg_files=[str(path)], skip_labels=True
     )
-    assert preview.ok
-    candidate_id = preview.diagnostics["candidate"]["candidate_id"]
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
     return (
         service,
         ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True),
@@ -589,43 +587,44 @@ def scheduled_saliency(monkeypatch):
 
 def test_shutdown_fence_terminalizes_owned_saliency_without_delivery_ack(
     monkeypatch,
-    scheduled_saliency,
 ) -> None:
-    service, command, operation = scheduled_saliency
-    job_finished = Event()
+    service, trainer, _holder, record, previous = _saliency_recompute_service()
+    _mark_training_completed(trainer)
+    command = SaliencyCommand(method="Gradient", params={"profile": "recommended"})
+    operation = service.begin_owned_operation(command)
+    started = Event()
+    release = Event()
     delivery_wait_calls: list[float | None] = []
-    status = PostTrainingSaliencyStatus(
-        generation=9,
-        phase=PostTrainingSaliencyPhase.CANCELLED,
-        run=TrainingRunIdentity(trainer_id="trainer-1", run_id=1),
-        training_generation=4,
-        methods=("Gradient",),
-    )
-    monkeypatch.setattr(
-        service.training_runtime,
-        "wait_for_saliency_job",
-        lambda *, timeout=None: job_finished.wait(timeout=timeout),
-    )
-    monkeypatch.setattr(service.training_runtime, "saliency_status", lambda: status)
+
+    def compute(*_args, should_cancel, **_kwargs):
+        started.set()
+        assert release.wait(timeout=THREAD_WATCHDOG_SECONDS)
+        assert should_cancel()
+        return previous
+
+    monkeypatch.setattr(attribution, "evaluate_with_saliency", compute)
     monkeypatch.setattr(
         service.training_runtime,
         "wait_for_saliency_delivery",
         lambda *, timeout=None: delivery_wait_calls.append(timeout) or False,
     )
-    monkeypatch.setattr(
-        service.training_runtime,
-        "cancel_saliency_job",
-        lambda: job_finished.set(),
-    )
-
-    observed = service.execute(command, operation_id=operation.operation_id)
-    assert observed.ok
-    service.request_shutdown_fence()
+    try:
+        observed = service.execute(command, operation_id=operation.operation_id)
+        assert observed.ok
+        assert started.wait(timeout=THREAD_WATCHDOG_SECONDS)
+        service.request_shutdown_fence()
+        assert (
+            service.training_runtime.saliency_status().phase
+            is PostTrainingSaliencyPhase.CANCELLED
+        )
+    finally:
+        release.set()
 
     assert service.owned_work.wait_for_idle(timeout=1.0)
     assert service.get_owned_operation(operation.operation_id).phase is (
         OwnedWorkPhase.CANCELLED
     )
+    assert record.eval_record is previous
     assert delivery_wait_calls == []
     assert service.wait_for_background_tasks(timeout=0.0)
 
@@ -639,7 +638,11 @@ def test_interactive_training_operation_stays_active_until_exact_run_completes(
     command = TrainCommand(confirmed=True, interactive=True)
     operation = service.begin_owned_operation(command)
     release_training = Event()
-    run = TrainingRunIdentity(trainer_id="trainer-1", run_id=1)
+    trainer = Trainer([])
+    service.study.training_manager.trainer = trainer
+    run = TrainingRunIdentity(
+        trainer_id=trainer.get_state_snapshot_identity(), run_id=1
+    )
     state = service.get_state()
     admitted = TrainingTerminalOutcome(TrainingOutcomeState.RUNNING, run)
     completed_outcome = TrainingTerminalOutcome(
@@ -654,7 +657,7 @@ def test_interactive_training_operation_stays_active_until_exact_run_completes(
         ),
         changed_state=ChangedState(training_changed=True),
         diagnostics={
-            "training_trainer_identity": "trainer-1",
+            "training_trainer_identity": run.trainer_id,
             "training_handoff_generation": 4,
         },
     )
@@ -668,11 +671,6 @@ def test_interactive_training_operation_stays_active_until_exact_run_completes(
 
     monkeypatch.setattr(
         service.training_runtime, "wait_for_training_completion", wait_for_run
-    )
-    monkeypatch.setattr(
-        service.training_runtime,
-        "terminal_outcome",
-        lambda: completed_outcome,
     )
     terminal_published = Event()
     release_monitor = Event()
@@ -694,6 +692,10 @@ def test_interactive_training_operation_stays_active_until_exact_run_completes(
         is OwnedWorkPhase.RUNNING
     )
     assert service.wait_for_background_tasks(timeout=0.0) is False
+    trainer.run()
+    if restart:
+        trainer.run()
+    assert service.training_runtime.terminal_outcome() == completed_outcome
     release_training.set()
     if restart:
         release_monitor.set()
@@ -719,7 +721,6 @@ def test_old_monitor_does_not_join_new_worker_on_same_trainer():
     from tests.unit.backend.application.application_test_support import (
         _SlowCancellationPlan,
     )
-    from XBrainLab.backend.training.trainer import Trainer
 
     study = Study()
     service = ApplicationService(study)

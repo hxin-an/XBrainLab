@@ -114,7 +114,7 @@ def test_typed_outcome_reader_fails_closed_for_invalid_backend() -> None:
     assert malformed.detail
 
 
-def test_trainer_runtime_generation_tracks_nested_record_mutations():
+def _plan_with_record():
     record = object.__new__(TrainRecord)
     record._state_tracker = None
     record.epoch = 0
@@ -129,6 +129,11 @@ def test_trainer_runtime_generation_tracks_nested_record_mutations():
     holder.error = None
     holder.status = "Pending"
 
+    return holder, record
+
+
+def test_trainer_runtime_generation_tracks_nested_record_mutations():
+    holder, record = _plan_with_record()
     trainer = Trainer([holder])
     initial = trainer.get_state_generation()
 
@@ -144,15 +149,7 @@ def test_trainer_runtime_generation_tracks_nested_record_mutations():
 
 
 def test_nested_record_mutation_exception_restores_stable_token():
-    record = object.__new__(TrainRecord)
-    record._state_tracker = None
-    record.epoch = 0
-    record.train = {key: [] for key in TrainRecordKey()}
-
-    holder = object.__new__(TrainingPlanHolder)
-    holder.train_record_list = [record]
-    holder._state_tracker = None
-
+    holder, record = _plan_with_record()
     trainer = Trainer([holder])
 
     with pytest.raises(KeyError):
@@ -263,23 +260,16 @@ def test_training_state_tracker_concurrent_overlap_stays_unstable():
 
 @pytest.mark.parametrize("add_many", [False, True])
 def test_added_training_plans_bind_epoch_and_eval_mutations_to_tracker(add_many):
-    record = object.__new__(TrainRecord)
-    record._state_tracker = None
-    record.epoch = 0
-    record.train = {key: [] for key in TrainRecordKey()}
-    record.val = {key: [] for key in RecordKey()}
-    record.eval_record = None
-
-    holder = object.__new__(TrainingPlanHolder)
-    holder.train_record_list = [record]
-    holder._state_tracker = None
+    holder, record = _plan_with_record()
+    plans = [holder]
+    if add_many:
+        first, _ = _plan_with_record()
+        plans.insert(0, first)
 
     trainer = Trainer([])
     initial = trainer.get_state_generation()
-    if add_many:
-        trainer.add_training_plan_holders([holder])
-    else:
-        trainer.add_training_plan_holders([holder])
+    trainer.add_training_plan_holders(plans)
+    assert trainer.get_training_plan_holders() == plans
     after_add = trainer.get_state_generation()
 
     record.step()

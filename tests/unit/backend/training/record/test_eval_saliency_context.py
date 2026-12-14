@@ -9,6 +9,9 @@ import numpy as np
 import pytest
 import torch
 
+from tests.unit.backend.training.plan_fixtures import (
+    two_class_saliency_record as _record,
+)
 from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.saliency import provenance as saliency_provenance
@@ -88,23 +91,6 @@ def _real_epochs_with_channels() -> Epochs:
     )
     wrapped.set_event(events, {"left": 1, "right": 2})
     return Epochs([wrapped])
-
-
-def _record(*, context: SaliencyArtifactContext | None) -> EvalRecord:
-    saliency = {
-        0: np.ones((1, 2, 51), dtype=np.float32),
-        1: np.ones((1, 2, 51), dtype=np.float32) * 2,
-    }
-    return EvalRecord(
-        np.array([0, 1]),
-        np.array([[0.9, 0.1], [0.1, 0.9]]),
-        saliency,
-        {},
-        {},
-        {},
-        {},
-        saliency_context=context,
-    )
 
 
 def _read_eval_manifest(path: Path) -> dict[str, Any]:
@@ -279,7 +265,7 @@ def test_model_state_fingerprint_handles_noncontiguous_tensors() -> None:
     assert changed != first
 
 
-@pytest.mark.parametrize(
+_producer_mismatch = pytest.mark.parametrize(
     ("component", "expected_detail"),
     [
         ("dataset", "dataset identity"),
@@ -288,6 +274,9 @@ def test_model_state_fingerprint_handles_noncontiguous_tensors() -> None:
         ("model", "model identity"),
     ],
 )
+
+
+@_producer_mismatch
 def test_validation_rejects_each_producer_identity_mismatch(
     component: str,
     expected_detail: str,
@@ -303,15 +292,7 @@ def test_validation_rejects_each_producer_identity_mismatch(
         record.validate_saliency_producer_identity(_producer_identity(**changed))
 
 
-@pytest.mark.parametrize(
-    ("component", "expected_detail"),
-    [
-        ("dataset", "dataset identity"),
-        ("split", "data split"),
-        ("run", "training run"),
-        ("model", "model identity"),
-    ],
-)
+@_producer_mismatch
 def test_load_rejects_expected_producer_mismatch_without_losing_metrics(
     tmp_path,
     component: str,

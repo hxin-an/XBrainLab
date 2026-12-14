@@ -383,16 +383,7 @@ def test_stale_serialized_provenance_fails_closed_after_reload(
 @pytest.mark.parametrize("changed_axis", ["time", "rate", "metadata_end"])
 @pytest.mark.parametrize("resample", [False, True])
 def test_stale_live_epoch_timing_is_not_verified(changed_axis, resample):
-    source = Raw(
-        "reviewed-source.fif",
-        mne.io.RawArray(
-            np.zeros((1, 500)),
-            mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg"),
-            verbose=False,
-        ),
-    )
-    source.set_event(np.asarray([[100, 0, 1]]), {"rest": 1})
-    data = TimeEpoch([source]).data_preprocess(None, None, 0.0, 0.99)[0].get_mne()
+    data = recording_fixtures.reviewed_rest_epoch().get_mne()
     metadata = data.metadata.copy()
     if changed_axis == "time":
         data.shift_time(0.02, relative=True)
@@ -423,16 +414,11 @@ def test_stale_live_epoch_timing_is_not_verified(changed_axis, resample):
 
 def test_noninteger_rate_off_grid_epoch_provenance_survives_fif(tmp_path):
     sfreq = 128.3
-    source = Raw(
-        "reviewed-source.fif",
-        mne.io.RawArray(
-            np.zeros((1, 1000)),
-            mne.create_info(["Cz"], sfreq=sfreq, ch_types="eeg"),
-            verbose=False,
-        ),
-    )
-    source.set_event(np.asarray([[100, 0, 1]]), {"rest": 1})
-    produced = TimeEpoch([source]).data_preprocess(None, None, -1 / sfreq, 0.99)
+    produced = [
+        recording_fixtures.reviewed_rest_epoch(
+            sfreq=sfreq, samples=1000, tmin=-1 / sfreq
+        )
+    ]
     resampled = Resample(produced).data_preprocess(sfreq / 2)[0]
     before = Epochs([resampled]).get_epoch_window_provenance()
     path = tmp_path / "noninteger-off-grid-epo.fif"

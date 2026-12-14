@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, create_autospec
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -19,6 +19,7 @@ from tests.unit.backend.application.application_test_support import (
 )
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from tests.unit.backend.application.split_inputs import split_rule
+from tests.unit.backend.training.plan_fixtures import prediction_record
 from XBrainLab.backend.application import (
     ApplicationService,
     CommandName,
@@ -215,9 +216,9 @@ def _allow_start(service):
 
 
 def _next_split(service, dataset):
-    generator = MagicMock()
-    generator.generate.return_value = [dataset]
-    service.study.get_datasets_generator = MagicMock(return_value=generator)
+    generator = service.study.get_datasets_generator(dataset.config)
+    generator.generate = MagicMock(return_value=[dataset])
+    service.study.get_datasets_generator = lambda _config: generator
     return generator
 
 
@@ -1147,7 +1148,9 @@ def test_train_failure_result_and_state_share_bounded_audit_and_preserve_old_sta
     old_trainer = Trainer([])
     old_trainer.run(interact=False)
     service.study.data_manager.datasets = [old_dataset]
-    service.study.data_manager.dataset_generator = MagicMock(name="old_generator")
+    service.study.data_manager.dataset_generator = service.study.get_datasets_generator(
+        old_dataset.config
+    )
     service.study.training_manager.trainer = old_trainer
 
     candidate = materialized_dataset(epoch)
@@ -1197,10 +1200,21 @@ def test_train_failure_result_and_state_share_bounded_audit_and_preserve_old_sta
     full_serializer.assert_not_called()
 
 
-def _add_completed_history(trainer: Trainer) -> TrainingPlanHolder:
-    history = create_autospec(TrainingPlanHolder, instance=True)
-    history.get_name.return_value = "completed sentinel"
-    history.get_plans.return_value = []
+def _add_completed_history(
+    service, trainer: Trainer, dataset: Dataset
+) -> TrainingPlanHolder:
+    manager = service.study.training_manager
+    history = TrainingPlanHolder(
+        manager.model_holder, dataset, manager.training_option, {}
+    )
+    [record] = history.get_plans()
+    record.epoch = history.option.epoch
+    record.eval_record = prediction_record(
+        dataset.get_epoch_data().get_label_list()[dataset.test_mask],
+        np.array([[0.2, 0.8], [0.9, 0.1], [0.4, 0.6]]),
+        split="test",
+    )
+    assert record.is_finished()
     trainer.add_training_plan_holders([history])
     return history
 
@@ -1212,9 +1226,11 @@ def _install_existing_training_state(
     old_dataset = materialized_dataset(epoch)
     old_trainer = Trainer([])
     old_trainer.run(interact=False)
-    completed_history = _add_completed_history(old_trainer)
+    completed_history = _add_completed_history(service, old_trainer, old_dataset)
     service.study.data_manager.datasets = [old_dataset]
-    service.study.data_manager.dataset_generator = MagicMock(name="old_generator")
+    service.study.data_manager.dataset_generator = service.study.get_datasets_generator(
+        old_dataset.config
+    )
     service.study.training_manager.trainer = old_trainer
     return old_dataset, old_trainer, completed_history
 
@@ -1277,30 +1293,39 @@ def _allow_training_with_dataset_ids(monkeypatch):
     )
 
 
-def test_training_start_failure_restores_active_dataset_trainer_and_history(
-    service_factory,
-    monkeypatch,
+@pytest.mark.parametrize(
+    "restart", [False, True], ids=["new-split", "verified-restart"]
+)
+def test_failed_training_replacement_restores_dataset_trainer_and_history(
+    service_factory, monkeypatch, restart
 ) -> None:
     service, epoch = service_factory()
     _save_split_and_configure_training(service)
-    old_dataset, old_trainer, history = _install_existing_training_state(service, epoch)
+    _allow_training_with_dataset_ids(monkeypatch)
+    if restart:
+        _next_split(service, materialized_dataset(epoch))
+        _allow_start(service)
+        assert service.execute(TrainCommand(confirmed=True)).ok
+        old_dataset = service.study.datasets[0]
+        old_trainer = service.study.training_manager.trainer
+        assert old_trainer is not None
+        history = _add_completed_history(service, old_trainer, old_dataset)
+    else:
+        old_dataset, old_trainer, history = _install_existing_training_state(
+            service, epoch
+        )
+        _next_split(service, materialized_dataset(epoch))
     old_generator = service.study.data_manager.dataset_generator
     history_before = old_trainer.training_plan_holders
+    replacement = Trainer([])
 
-    candidate = materialized_dataset(epoch)
-    _next_split(service, candidate)
-    failed_replacement_trainer = MagicMock(name="failed_replacement_trainer")
-
-    def fail_after_replacement_trainer_is_published(**_kwargs) -> None:
-        service.study.training_manager.trainer = failed_replacement_trainer
+    def fail_after_publication(**_kwargs):
+        service.study.training_manager.trainer = replacement
         raise RuntimeError("training startup failed")
 
-    service.training.start_training = MagicMock(
-        side_effect=fail_after_replacement_trainer_is_published
-    )
-    _allow_training_with_dataset_ids(monkeypatch)
-
-    result = service.execute(TrainCommand(confirmed=True))
+    service.training.start_training = fail_after_publication
+    with patch.object(replacement, "clean", wraps=replacement.clean) as cleanup:
+        result = service.execute(TrainCommand(confirmed=True))
 
     assert result.failed is True
     assert result.diagnostics["state_preserved"] is True
@@ -1311,7 +1336,8 @@ def test_training_start_failure_restores_active_dataset_trainer_and_history(
     assert service.study.training_manager.trainer is old_trainer
     assert old_trainer.training_plan_holders is history_before
     assert old_trainer.training_plan_holders == [history]
-    failed_replacement_trainer.clean.assert_called_once_with(force_update=True)
+    assert history.get_plans()[0].is_finished()
+    cleanup.assert_called_once_with(force_update=True)
     assert service.dataset_generation.discard_prepared_split() is False
 
 
@@ -1449,44 +1475,6 @@ def test_real_deferred_start_failure_restores_saliency_and_pipeline_identities(
     assert restored_record.get_saliency_eval_record() is saliency_result
 
 
-def test_training_restart_failure_restores_verified_split_history(
-    service_factory, monkeypatch
-) -> None:
-    service, epoch = service_factory()
-    _save_split_and_configure_training(service)
-    candidate = materialized_dataset(epoch)
-    _next_split(service, candidate)
-    _allow_training_with_dataset_ids(monkeypatch)
-    _allow_start(service)
-    assert service.execute(TrainCommand(confirmed=True)).ok is True
-
-    verified_dataset = service.study.datasets[0]
-    verified_generator = service.study.data_manager.dataset_generator
-    previous_trainer = service.study.training_manager.trainer
-    assert previous_trainer is not None
-    history = _add_completed_history(previous_trainer)
-    failed_replacement_trainer = MagicMock(name="failed_restart_trainer")
-
-    def fail_restart_after_replacement(**_kwargs) -> None:
-        service.study.training_manager.trainer = failed_replacement_trainer
-        raise RuntimeError("training restart failed")
-
-    service.training.start_training = MagicMock(
-        side_effect=fail_restart_after_replacement
-    )
-
-    result = service.execute(TrainCommand(confirmed=True))
-
-    assert result.failed is True
-    assert result.diagnostics["state_preserved"] is True
-    assert result.diagnostics["split_rollback"] is True
-    assert service.study.datasets[0] is verified_dataset
-    assert service.study.data_manager.dataset_generator is verified_generator
-    assert service.study.training_manager.trainer is previous_trainer
-    assert previous_trainer.training_plan_holders == [history]
-    failed_replacement_trainer.clean.assert_called_once_with(force_update=True)
-
-
 def test_real_append_restart_failure_removes_only_new_training_plans(
     service_factory,
     monkeypatch,
@@ -1501,8 +1489,7 @@ def test_real_append_restart_failure_removes_only_new_training_plans(
     assert service.execute(TrainCommand(confirmed=True)).ok is True
 
     previous_trainer = Trainer([])
-    completed_history = MagicMock(name="completed_history")
-    previous_trainer.training_plan_holders.append(completed_history)
+    completed_history = _add_completed_history(service, previous_trainer, candidate)
     previous_trainer.current_idx = 1
     service.study.training_manager.trainer = previous_trainer
     service.training.start_training = real_start_training
@@ -1534,14 +1521,19 @@ def test_cleanup_failure_keeps_candidate_dataset_and_trainer_paired(
     )
     candidate = materialized_dataset(epoch)
     _next_split(service, candidate)
-    failed_trainer = MagicMock(name="failed_trainer")
-    failed_trainer.clean.side_effect = RuntimeError("cleanup failed")
+    failed_trainer = Trainer([])
+
+    def fail_cleanup(*, force_update: bool):
+        assert force_update
+        raise RuntimeError("cleanup failed")
+
+    monkeypatch.setattr(failed_trainer, "clean", fail_cleanup)
 
     def fail_after_replacement(**_kwargs) -> None:
         service.study.training_manager.trainer = failed_trainer
         raise RuntimeError("training startup failed")
 
-    service.training.start_training = MagicMock(side_effect=fail_after_replacement)
+    service.training.start_training = fail_after_replacement
     _allow_training_resources(monkeypatch)
 
     result = service.execute(TrainCommand(confirmed=True))

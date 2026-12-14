@@ -9,6 +9,7 @@ import mne
 import numpy as np
 import pytest
 
+from tests.unit.backend.load_data.interpretation_fixtures import csv_timestamp_plan
 from XBrainLab.backend.application.data_interpretation_apply import (
     DataInterpretationApplyService,
     TimestampLabelStateUnknownError,
@@ -164,19 +165,10 @@ def test_public_timestamp_apply_preserves_nonrecoverable_state_unknown_error(
     eeg_path = tmp_path / "subject.fif"
     label_path = tmp_path / "subject_labels.csv"
     label_path.write_text("onset,label\n0.75,left\n", encoding="utf-8")
-    plan = {
-        "path": str(label_path),
-        "name": label_path.name,
-        "format": "CSV",
-        "selected_target_file": str(eeg_path),
-        "selected_label_field": "label",
-        "selected_anchor": "onset",
-        "selected_duration_field": "",
-        "time_model": "seconds",
-        "placement_method": "time_field",
-        "granularity": "event",
-        "placement_review": {"status": "ready"},
-        "value_decisions": {
+    plan = csv_timestamp_plan(
+        label_path,
+        eeg_path,
+        decisions={
             "left": {
                 "decision": "resolved",
                 "keep_event": True,
@@ -185,8 +177,8 @@ def test_public_timestamp_apply_preserves_nonrecoverable_state_unknown_error(
                 "class_name": "Left hand",
             }
         },
-        "run_class_map": {"left": "Left hand"},
-    }
+        run_class_map={"left": "Left hand"},
+    )
     candidate = InterpretationCandidate(
         candidate_id="candidate-atomicity",
         scan_id="scan-atomicity",

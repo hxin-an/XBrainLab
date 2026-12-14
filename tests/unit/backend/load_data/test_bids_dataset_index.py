@@ -83,14 +83,7 @@ def _write_bids_dataset(root: Path) -> dict[str, Path]:
     return paths
 
 
-def test_index_is_immutable_and_projects_catalog_and_subjects_without_rewalking(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    selected_root = tmp_path / "container" / "selected-bids"
-    sibling_root = tmp_path / "container" / "sibling-bids"
-    paths = _write_bids_dataset(selected_root)
-    sibling_paths = _write_bids_dataset(sibling_root)
+def _index_in_one_pass(root: Path, monkeypatch: pytest.MonkeyPatch):
     directory_reads: Counter[str] = Counter()
     original_iterdir = Path.iterdir
 
@@ -99,20 +92,33 @@ def test_index_is_immutable_and_projects_catalog_and_subjects_without_rewalking(
         return original_iterdir(path)
 
     monkeypatch.setattr(Path, "iterdir", _observed_iterdir)
-    index = build_bids_dataset_index(selected_root)
+    index = build_bids_dataset_index(root)
+    assert max(directory_reads.values()) == 1
+
+    def _forbid_rewalk(path: Path):
+        pytest.fail(f"index projection re-walked {path}")
+
+    monkeypatch.setattr(Path, "iterdir", _forbid_rewalk)
+    return index
+
+
+def test_index_is_immutable_and_projects_catalog_and_subjects_without_rewalking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    selected_root = tmp_path / "container" / "selected-bids"
+    sibling_root = tmp_path / "container" / "sibling-bids"
+    paths = _write_bids_dataset(selected_root)
+    sibling_paths = _write_bids_dataset(sibling_root)
+    index = _index_in_one_pass(selected_root, monkeypatch)
 
     assert index.root == str(selected_root.resolve())
     assert index.completeness.complete is True
     assert index.completeness.blocked_reasons == ()
-    assert max(directory_reads.values()) == 1
     assert len(index.recordings) == 2
     with pytest.raises(FrozenInstanceError):
         index.root = str(sibling_root)  # type: ignore[misc]
 
-    def _forbid_rewalk(_path: Path):
-        pytest.fail("an immutable BIDS index projection re-walked the dataset")
-
-    monkeypatch.setattr(Path, "iterdir", _forbid_rewalk)
     catalog = index.subject_catalog()
     projection = index.project(["sub-02"])
 
@@ -305,26 +311,13 @@ def test_container_with_one_nested_bids_root_resolves_once_for_catalog_and_scan(
     container = tmp_path / "selected-container"
     nested_root = container / "download" / "converted-bids"
     paths = _write_bids_dataset(nested_root)
-    directory_reads: Counter[str] = Counter()
-    original_iterdir = Path.iterdir
-
-    def _observed_iterdir(path: Path):
-        directory_reads[str(path.resolve())] += 1
-        return original_iterdir(path)
-
-    monkeypatch.setattr(Path, "iterdir", _observed_iterdir)
-    index = build_bids_dataset_index(container)
+    index = _index_in_one_pass(container, monkeypatch)
 
     assert index.root == str(nested_root.resolve())
     assert index.selection_root == str(container.resolve())
     assert index.nested_bids_candidates == (str(nested_root.resolve()),)
     assert index.matches_root(container) is True
-    assert max(directory_reads.values()) == 1
 
-    def _forbid_rewalk(_path: Path):
-        pytest.fail("catalog/scan projection re-walked the selected container")
-
-    monkeypatch.setattr(Path, "iterdir", _forbid_rewalk)
     catalog = inspect_bids_subject_catalog(container, bids_index=index)
     scope = discover_source_preflight_scope(
         source_path=str(container),

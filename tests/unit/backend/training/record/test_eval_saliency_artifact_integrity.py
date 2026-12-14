@@ -14,6 +14,7 @@ import torch
 from tests.unit.backend.resource_fixtures import (
     observe_numpy_hash_chunks,
 )
+from tests.unit.backend.training.plan_fixtures import saliency_context
 from XBrainLab.backend.saliency.artifact_integrity import (
     SALIENCY_ARTIFACT_MANIFEST_SCHEMA_VERSION,
     SaliencyArtifactIntegrityError,
@@ -23,7 +24,6 @@ from XBrainLab.backend.saliency.artifact_integrity import (
 from XBrainLab.backend.saliency.provenance import (
     SaliencyArtifactContext,
     SaliencyContextError,
-    SaliencyProducerIdentity,
 )
 from XBrainLab.backend.training.record.eval import EvalRecord
 
@@ -31,23 +31,7 @@ AttributionPayload = np.ndarray | torch.Tensor
 
 
 def _context(*, model: str = "model-1") -> SaliencyArtifactContext:
-    producer = SaliencyProducerIdentity.from_components(
-        dataset={"identity": "dataset"},
-        split={"identity": "test"},
-        run={"identity": "run-1"},
-        model={"identity": model},
-    )
-    return SaliencyArtifactContext(
-        class_map=((0, "left"), (1, "right")),
-        channel_names=("C3", "C4"),
-        sampling_frequency_hz=100.0,
-        epoch_start_seconds=0.0,
-        epoch_end_seconds=0.01,
-        epoch_sample_count=2,
-        montage_fingerprint=None,
-        epoch_data_fingerprint=producer.dataset_fingerprint,
-        producer_identity=producer,
-    )
+    return saliency_context(class_map=((0, "left"), (1, "right")), model=model)
 
 
 def _record(
@@ -458,69 +442,18 @@ def test_noncontiguous_numpy_and_torch_payloads_share_logical_identity() -> None
     assert not numpy_noncontiguous.flags.c_contiguous
     assert not torch_noncontiguous.is_contiguous()
 
-    numpy_manifest = build_saliency_artifact_manifest(
-        {
-            "Gradient": {
-                0: numpy_noncontiguous,
-                1: numpy_noncontiguous + 1,
-            }
-        },
-        context=_context(),
-        method_parameters={"Gradient": {}},
-        noise_seeds={},
-        runtime_contract={"schema_version": 1, "runtime": "test"},
-    )
-    torch_manifest = build_saliency_artifact_manifest(
-        {
-            "Gradient": {
-                0: torch_noncontiguous,
-                1: torch_noncontiguous + 1,
-            }
-        },
-        context=_context(),
-        method_parameters={"Gradient": {}},
-        noise_seeds={},
-        runtime_contract={"schema_version": 1, "runtime": "test"},
-    )
-    numpy_contiguous_manifest = build_saliency_artifact_manifest(
-        {
-            "Gradient": {
-                0: numpy_contiguous,
-                1: numpy_contiguous + 1,
-            }
-        },
-        context=_context(),
-        method_parameters={"Gradient": {}},
-        noise_seeds={},
-        runtime_contract={"schema_version": 1, "runtime": "test"},
-    )
-    torch_contiguous_manifest = build_saliency_artifact_manifest(
-        {
-            "Gradient": {
-                0: torch_contiguous,
-                1: torch_contiguous + 1,
-            }
-        },
-        context=_context(),
-        method_parameters={"Gradient": {}},
-        noise_seeds={},
-        runtime_contract={"schema_version": 1, "runtime": "test"},
-    )
+    def identity(values: AttributionPayload) -> str:
+        manifest = build_saliency_artifact_manifest(
+            {"Gradient": {0: values, 1: values + 1}},
+            context=_context(),
+            method_parameters={"Gradient": {}},
+            noise_seeds={},
+            runtime_contract={"schema_version": 1, "runtime": "test"},
+        )
+        return cast(dict[str, Any], manifest)["entries"][0]["identity_sha256"]
 
-    numpy_manifest_payload = cast(dict[str, Any], numpy_manifest)
-    torch_manifest_payload = cast(dict[str, Any], torch_manifest)
-    numpy_contiguous_payload = cast(dict[str, Any], numpy_contiguous_manifest)
-    torch_contiguous_payload = cast(dict[str, Any], torch_contiguous_manifest)
-    numpy_entries = numpy_manifest_payload["entries"]
-    torch_entries = torch_manifest_payload["entries"]
-    assert (
-        numpy_entries[0]["identity_sha256"]
-        == numpy_contiguous_payload["entries"][0]["identity_sha256"]
-    )
-    assert (
-        torch_entries[0]["identity_sha256"]
-        == torch_contiguous_payload["entries"][0]["identity_sha256"]
-    )
+    assert identity(numpy_noncontiguous) == identity(numpy_contiguous)
+    assert identity(torch_noncontiguous) == identity(torch_contiguous)
 
 
 def test_noise_manifest_covers_effective_parameters_seed_and_runtime_contract() -> None:

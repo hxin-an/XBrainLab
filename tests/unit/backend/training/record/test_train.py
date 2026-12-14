@@ -68,16 +68,14 @@ def test_train_record_does_not_implicitly_load_existing_output(
     load.assert_not_called()
 
 
-def test_train_record_getter(
-    eval_record,
-    dataset,
-    training_option,
-    model_holder,
-):
-    repeat = 0
+@pytest.fixture
+def fresh_record(dataset, training_option, model_holder):
     seed = set_seed(0)
-    model = model_holder.get_model({})
-    record = TrainRecord(repeat, dataset, model, training_option, seed)
+    return TrainRecord(0, dataset, model_holder.get_model({}), training_option, seed)
+
+
+def test_train_record_getter(eval_record, training_option, fresh_record):
+    record = fresh_record
     assert record.get_name() == "Repeat-0"
     assert record.get_epoch() == 0
 
@@ -112,15 +110,8 @@ def test_resume_and_pause_preserve_training_interval_boundaries(train_record):
     assert train_record.end_timestamp is None
 
 
-def test_train_record_init_dir(
-    dataset,
-    training_option,
-    model_holder,
-):
-    repeat = 0
-    seed = set_seed(0)
-    model = model_holder.get_model({})
-    record = TrainRecord(repeat, dataset, model, training_option, seed)
+def test_train_record_init_dir(dataset, training_option, fresh_record):
+    record = fresh_record
     expected_path = (
         Path(training_option.get_output_dir()).resolve()
         / filesystem_safe_identity(

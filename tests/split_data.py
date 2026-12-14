@@ -57,3 +57,47 @@ def materialized_dataset(epoch: Epochs) -> Dataset:
     dataset.val_mask[6:9] = True
     dataset.test_mask[9:] = True
     return dataset
+
+
+def configured_trial_split(study, *, training_mode: str):
+    """Use a real recording and saved split without allocating training datasets."""
+    import mne
+
+    from XBrainLab.backend.application import (
+        ConfigureTrainingCommand,
+        SaveDatasetSplitCommand,
+        get_application_service,
+    )
+    from XBrainLab.backend.dataset.recording import Raw
+
+    service = get_application_service(study)
+    info = mne.create_info(["C3", "C4"], 128, ch_types="eeg")
+    recording = Raw(
+        "/test-data/assistant-split.fif",
+        mne.io.RawArray(np.zeros((2, 12 * 512)), info, verbose=False),
+    )
+    recording.set_subject_name("S01")
+    recording.set_session_name("001")
+    study.data_manager.loaded_data_list = [recording]
+    study.data_manager.preprocessed_data_list = [recording]
+    study.data_manager.epoch_data = split_epochs(stride=512)
+    saved = service.execute(
+        SaveDatasetSplitCommand(split_strategy="trial", training_mode=training_mode)
+    )
+    assert saved.ok, saved.message
+    assert saved.state.dataset.split_spec_saved is True
+    assert saved.state.active_dataset.has_saved_split is True
+    assert saved.state.dataset.available is False
+    assert saved.state.dataset.split_materialized is False
+    assert study.datasets == []
+    configured = service.execute(
+        ConfigureTrainingCommand(
+            model_name="EEGNet",
+            epoch=1,
+            batch_size=2,
+            learning_rate=0.001,
+            device="cpu",
+        )
+    )
+    assert configured.ok, configured.message
+    return service

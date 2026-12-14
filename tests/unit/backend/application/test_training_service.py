@@ -14,8 +14,13 @@ import numpy as np
 import pytest
 import torch
 
+from tests.split_data import materialized_dataset, split_epochs
+from tests.unit.backend.resource_fixtures import training_preview_context
 from tests.unit.backend.training import plan_fixtures
-from tests.unit.backend.training.option_inputs import cpu_option_args
+from tests.unit.backend.training.option_inputs import (
+    cpu_option_args,
+    receipt_training_option,
+)
 from XBrainLab.backend.application import resource_guard
 from XBrainLab.backend.application import (
     training_resource_receipt as training_receipt_module,
@@ -160,25 +165,14 @@ def _resource_dataset(samples=1_000):
     return SimpleNamespace(epoch_data=epochs, get_epoch_data=lambda: epochs)
 
 
+def _receipt_dataset():
+    return materialized_dataset(split_epochs(stride=128, samples=128))
+
+
 def _receipt_training_context() -> dict[str, Any]:
     return {
-        "datasets": [
-            _resource_dataset(),
-        ],
-        "training_option": SimpleNamespace(
-            use_cpu=True,
-            gpu_idx=None,
-            bs=8,
-            epoch=2,
-            lr=0.001,
-            repeat_num=1,
-            optim_params={},
-            checkpoint_epoch=0,
-            output_dir="./output",
-            evaluation_option="last_epoch",
-            get_device=lambda: "cpu",
-            get_optim_name=lambda: "Adam",
-        ),
+        "datasets": [_receipt_dataset()],
+        "training_option": receipt_training_option(),
         "model_holder": SimpleNamespace(
             target_model=torch.nn.Linear,
             model_params_map={"input_size": 256, "num_classes": 2},
@@ -864,12 +858,7 @@ def test_training_service_draft_resource_preview_does_not_commit_configuration(
         batch_size=16,
         optimizer="Adam",
     )
-    context = resource_guard.TrainingResourcePreviewContext(
-        input_shape=(22, 256),
-        sample_count=128,
-        class_count=4,
-        sampling_frequency=250.0,
-    )
+    context = training_preview_context()
     expected = TrainingResourcePreviewResult(
         request_generation=2,
         publication_generation=9,
@@ -1316,14 +1305,14 @@ def test_training_receipt_is_consumed_once_under_concurrent_replay(
             lambda context: setattr(
                 context["datasets"][0].epoch_data,
                 "data",
-                np.zeros((20, 500), dtype=np.uint8),
+                np.zeros((12, 4, 64), dtype=np.float32),
             ),
             id="input-shape",
         ),
         pytest.param(
             lambda context: context.__setitem__(
                 "datasets",
-                [_resource_dataset()],
+                [_receipt_dataset()],
             ),
             id="dataset-instance",
         ),

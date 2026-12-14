@@ -13,12 +13,20 @@ from XBrainLab.backend.load_data.event_values import (
 )
 
 
-def test_bids_levels_are_suggestions_not_automatic_classes() -> None:
-    review = review_event_values(
-        value_counts={"left": 2, "button_press": 1},
+def _review_trial_values(*, value_counts, suggested_names, choices):
+    return review_event_values(
+        value_counts=value_counts,
         selected_field="trial_type",
         carrier_format="BIDS events",
         carrier_role="external labels",
+        suggested_names=suggested_names,
+        choices=choices,
+    )
+
+
+def test_bids_levels_are_suggestions_not_automatic_classes() -> None:
+    review = _review_trial_values(
+        value_counts={"left": 2, "button_press": 1},
         suggested_names={"left": "Left hand", "button_press": "Button press"},
         choices={},
     )
@@ -93,11 +101,8 @@ def test_ambiguous_generic_label_field_requires_explicit_class_carrier_role() ->
 
 
 def test_role_and_use_as_class_are_orthogonal() -> None:
-    review = review_event_values(
+    review = _review_trial_values(
         value_counts={"button_press": 4, "bad_segment": 1},
-        selected_field="trial_type",
-        carrier_format="BIDS events",
-        carrier_role="external labels",
         suggested_names={},
         choices={
             "button_press": {
@@ -124,11 +129,8 @@ def test_role_and_use_as_class_are_orthogonal() -> None:
 
 
 def test_incomplete_explicit_decision_remains_unresolved() -> None:
-    review = review_event_values(
+    review = _review_trial_values(
         value_counts={"left": 1},
-        selected_field="trial_type",
-        carrier_format="BIDS events",
-        carrier_role="external labels",
         suggested_names={},
         choices={
             "left": {
@@ -145,11 +147,8 @@ def test_incomplete_explicit_decision_remains_unresolved() -> None:
 
 
 def test_disappeared_recipe_values_warn_and_new_values_are_unresolved() -> None:
-    review = review_event_values(
+    review = _review_trial_values(
         value_counts={"left": 2, "new_value": 1},
-        selected_field="trial_type",
-        carrier_format="BIDS events",
-        carrier_role="external labels",
         suggested_names={},
         choices={
             "left": {

@@ -477,7 +477,7 @@ def test_epoching_context_uses_interval_duration_for_default_window():
     assert context["window_mode"] is EpochWindowMode.DURATION
 
 
-def test_bids_epoching_context_missing_duration_uses_event_locked_default():
+def _two_event_bids_context(duration_stats, **counts):
     data = _Data(
         np.array([[0, 0, 1], [250, 0, 2]], dtype=np.int32),
         {"left": 1, "right": 2},
@@ -487,14 +487,20 @@ def test_bids_epoching_context_missing_duration_uses_event_locked_default():
             "label_field": "trial_type",
             "time_field": "onset",
             "duration_field": "duration",
-            "duration_stats": {"numeric_count": 0, "min": None, "max": None},
-            "placement_event_count": 2,
-            "unknown_duration_count": 2,
+            "duration_stats": duration_stats,
+            **counts,
             "class_map": {"left": "left", "right": "right"},
         },
     )
+    return _build_ready_context([data])
 
-    context = _build_ready_context([data])
+
+def test_bids_epoching_context_missing_duration_uses_event_locked_default():
+    context = _two_event_bids_context(
+        {"numeric_count": 0, "min": None, "max": None},
+        placement_event_count=2,
+        unknown_duration_count=2,
+    )
 
     assert context["suggested_t_min"] == -0.2
     assert context["suggested_t_max"] == 1.0
@@ -504,21 +510,7 @@ def test_bids_epoching_context_missing_duration_uses_event_locked_default():
 
 
 def test_bids_epoching_context_flags_long_or_uneven_durations():
-    data = _Data(
-        np.array([[0, 0, 1], [250, 0, 2]], dtype=np.int32),
-        {"left": 1, "right": 2},
-        {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "label_field": "trial_type",
-            "time_field": "onset",
-            "duration_field": "duration",
-            "duration_stats": {"numeric_count": 3, "min": 0.25, "max": 12.0},
-            "class_map": {"left": "left", "right": "right"},
-        },
-    )
-
-    context = _build_ready_context([data])
+    context = _two_event_bids_context({"numeric_count": 3, "min": 0.25, "max": 12.0})
 
     assert context["suggested_t_min"] == 0.0
     assert context["suggested_t_max"] == 12.0

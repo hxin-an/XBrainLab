@@ -64,20 +64,17 @@ def _process_timed_saliency(
     tmin: float,
 ) -> Saliency3DEngine:
     monkeypatch.setattr(Saliency3DEngine, "_load_models", lambda _self: None)
-    saliency_cap = MagicMock()
-    saliency_cap.scale.return_value = saliency_cap
-    saliency_cap.n_points = 1
-    saliency_cap.points = np.array([[0.0, 0.0, 0.0]], dtype=float)
+    pv = saliency_3d_module.pv
+    # A single electrode cannot form a convex hull. Keep the real scaling and
+    # interpolation path with a one-point cap and minimal surface geometry.
     monkeypatch.setattr(
         saliency_3d_module,
         "channel_convex_hull",
-        lambda _positions: saliency_cap,
+        lambda _positions: pv.PolyData(np.zeros((1, 3))),
     )
-
     engine = Saliency3DEngine()
-    engine.head_mesh = MagicMock()
-    engine.head_mesh.bounds = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
-    engine.brain_mesh = MagicMock()
+    engine.head_mesh = pv.PolyData(np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]))
+    engine.brain_mesh = engine.head_mesh.copy()
     epoch_data = _TimedEpochData(
         sample_count=values.shape[-1],
         sfreq=sfreq,
@@ -238,16 +235,20 @@ def test_3d_process_data_rejects_channel_identity_count_mismatch(
     assert engine.saliency is None
 
 
-def test_3d_time_axis_uses_epoch_tmin_and_sampling_frequency(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    engine = _process_timed_saliency(
+@pytest.fixture
+def four_sample_engine(monkeypatch):
+    return _process_timed_saliency(
         monkeypatch,
         values=np.ones((2, 1, 4)),
         sfreq=8.0,
         tmin=-0.25,
     )
 
+
+def test_3d_time_axis_uses_epoch_tmin_and_sampling_frequency(
+    four_sample_engine,
+) -> None:
+    engine = four_sample_engine
     np.testing.assert_allclose(
         engine.time_axis_seconds,
         np.array([-0.25, -0.125, 0.0, 0.125]),
@@ -260,23 +261,17 @@ def test_3d_time_axis_uses_epoch_tmin_and_sampling_frequency(
 
 
 def test_3d_process_data_prepares_default_interpolation_before_return(
-    monkeypatch: pytest.MonkeyPatch,
+    four_sample_engine,
 ) -> None:
-    engine = _process_timed_saliency(
-        monkeypatch,
-        values=np.ones((2, 1, 4)),
-        sfreq=8.0,
-        tmin=-0.25,
-    )
-
+    engine = four_sample_engine
     assert engine._prepared_interpolation is not None
     assert engine._prepared_interpolation.nearest_indices.shape == (1, 1)
 
 
-def test_failed_geometry_update_keeps_the_previous_scalars_and_time_axis(monkeypatch):
-    engine = _process_timed_saliency(
-        monkeypatch, values=np.ones((2, 1, 4)), sfreq=8.0, tmin=-0.25
-    )
+def test_failed_geometry_update_keeps_the_previous_scalars_and_time_axis(
+    monkeypatch, four_sample_engine
+):
+    engine = four_sample_engine
     previous = engine.update_scalars(0)
     cap, channels = engine.saliency_cap, engine.pos_on_3d
     times = engine.time_axis_seconds.copy()

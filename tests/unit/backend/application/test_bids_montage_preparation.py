@@ -657,6 +657,17 @@ def test_manual_override_takes_precedence_then_restores_bids_without_reparsing(
     assert lifecycle.effective_montage() == effective
 
 
+def _select_manual_cz(lifecycle: MontagePreparationLifecycle) -> None:
+    lifecycle.select_manual(
+        ManualMontageOverride(
+            name="manual",
+            channel_names=("Cz",),
+            positions_m=((0.0, 0.1, 0.0),),
+            coordinate_frame="head",
+        )
+    )
+
+
 def test_restore_availability_is_cleared_by_new_begin_and_reset(
     recording: Path,
 ) -> None:
@@ -666,14 +677,7 @@ def test_restore_availability_is_cleared_by_new_begin_and_reset(
     assert lifecycle.publish(
         work, prepare_bids_montage(work.recordings, generation=work.generation)
     ).accepted
-    lifecycle.select_manual(
-        ManualMontageOverride(
-            name="manual",
-            channel_names=("Cz",),
-            positions_m=((0.0, 0.1, 0.0),),
-            coordinate_frame="head",
-        )
-    )
+    _select_manual_cz(lifecycle)
     assert lifecycle.can_restore_bids() is True
 
     lifecycle.begin((BidsMontageRecordingRequest(str(recording), ("Cz",)),))
@@ -684,14 +688,7 @@ def test_restore_availability_is_cleared_by_new_begin_and_reset(
 
 def test_restore_without_retained_bids_snapshot_preserves_manual_geometry() -> None:
     lifecycle = MontagePreparationLifecycle()
-    lifecycle.select_manual(
-        ManualMontageOverride(
-            name="manual",
-            channel_names=("Cz",),
-            positions_m=((0.0, 0.1, 0.0),),
-            coordinate_frame="head",
-        )
-    )
+    _select_manual_cz(lifecycle)
     before = lifecycle.effective_montage()
 
     with pytest.raises(ValueError, match="No retained BIDS"):

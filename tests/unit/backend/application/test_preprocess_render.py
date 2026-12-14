@@ -273,6 +273,15 @@ def test_publication_change_discards_copied_signal() -> None:
     assert exc_info.value.diagnostics["publication_generation_after"] == 4
 
 
+def _raw_publisher(wrapped: Raw) -> PreprocessRenderPublisher:
+    return PreprocessRenderPublisher(
+        dataset=SimpleNamespace(
+            get_preprocessed_data_list=lambda: [wrapped], get_loaded_data_list=list
+        ),
+        get_publication=lambda: _publication(),
+    )
+
+
 @pytest.mark.parametrize(
     ("start", "duration", "samples"),
     [
@@ -289,12 +298,7 @@ def test_real_preview_window_clips_to_recording_without_padding(
     wrapped = Raw(
         "bounds.fif", mne.io.RawArray(values, mne.create_info(["Cz"], 100, "eeg"))
     )
-    publisher = PreprocessRenderPublisher(
-        dataset=SimpleNamespace(
-            get_preprocessed_data_list=lambda: [wrapped], get_loaded_data_list=list
-        ),
-        get_publication=lambda: _publication(),
-    )
+    publisher = _raw_publisher(wrapped)
     data = publisher.publish(
         PreprocessRenderRequest(
             publication_generation=3, start_seconds=start, duration_seconds=duration
@@ -340,12 +344,7 @@ def test_preview_final_cursor_uses_final_sample_despite_float_roundoff(rate, n_t
         "final-sample.fif",
         mne.io.RawArray(values, mne.create_info(["Cz"], rate, "eeg")),
     )
-    publisher = PreprocessRenderPublisher(
-        dataset=SimpleNamespace(
-            get_preprocessed_data_list=lambda: [wrapped], get_loaded_data_list=list
-        ),
-        get_publication=lambda: _publication(),
-    )
+    publisher = _raw_publisher(wrapped)
     data = publisher.publish(
         PreprocessRenderRequest(publication_generation=3, start_seconds=100.0)
     ).data

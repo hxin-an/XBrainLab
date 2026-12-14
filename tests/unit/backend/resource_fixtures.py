@@ -6,7 +6,10 @@ from typing import Any
 
 import numpy as np
 
-from XBrainLab.backend.application.resource_guard import ResourceChecker
+from XBrainLab.backend.application.resource_guard import (
+    ResourceChecker,
+    TrainingResourcePreviewContext,
+)
 
 
 def stub_system_ram(
@@ -70,3 +73,12 @@ def observe_numpy_hash_chunks(monkeypatch, chunk_bytes: int) -> list[int]:
     )
 
     return seen_chunk_bytes
+
+
+def training_preview_context() -> TrainingResourcePreviewContext:
+    return TrainingResourcePreviewContext(
+        input_shape=(22, 256),
+        sample_count=128,
+        class_count=4,
+        sampling_frequency=250.0,
+    )

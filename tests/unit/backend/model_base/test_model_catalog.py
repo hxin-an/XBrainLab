@@ -229,9 +229,6 @@ def test_catalog_surfaces_restricted_and_non_classification_models_as_unavailabl
 
 def test_braindecode_provider_status_requires_exact_pinned_version(monkeypatch) -> None:
     monkeypatch.setattr(
-        model_catalog.importlib.util, "find_spec", lambda _name: object()
-    )
-    monkeypatch.setattr(
         model_catalog.importlib.metadata, "version", lambda _name: "1.6.2"
     )
 
@@ -243,13 +240,6 @@ def test_braindecode_provider_status_requires_exact_pinned_version(monkeypatch) 
 
 
 def test_braindecode_provider_status_rejects_import_failure(monkeypatch) -> None:
-    monkeypatch.setattr(
-        model_catalog.importlib.util, "find_spec", lambda _name: object()
-    )
-    monkeypatch.setattr(
-        model_catalog.importlib.metadata, "version", lambda _name: "1.6.1"
-    )
-
     def fail_import(_name: str):
         raise ImportError("missing transitive dependency")
 
@@ -272,12 +262,6 @@ def test_braindecode_provider_status_rejects_import_failure(monkeypatch) -> None
 def test_braindecode_provider_preflight_contains_matplotlib_style_changes(
     monkeypatch,
 ) -> None:
-    monkeypatch.setattr(
-        model_catalog.importlib.util, "find_spec", lambda _name: object()
-    )
-    monkeypatch.setattr(
-        model_catalog.importlib.metadata, "version", lambda _name: "1.6.1"
-    )
     original_import_module = model_catalog.importlib.import_module
     original_font_size = matplotlib.rcParams["font.size"]
 
@@ -528,6 +512,18 @@ def test_braindecode_factory_contains_third_party_matplotlib_style_changes(
     assert matplotlib.rcParams["font.size"] == original_font_size
 
 
+def _build_two_channel_model(spec):
+    chs_info = [{"ch_name": "C3"}, {"ch_name": "C4"}]
+
+    return spec.factory(
+        n_classes=2,
+        channels=2,
+        samples=128,
+        sfreq=128.0,
+        chs_info=chs_info,
+    )
+
+
 def test_factory_passes_only_declared_signal_context(monkeypatch) -> None:
     spec = get_model_spec(
         "braindecode.interpolatedeegpt",
@@ -536,17 +532,13 @@ def test_factory_passes_only_declared_signal_context(monkeypatch) -> None:
     monkeypatch.setitem(
         sys.modules, "braindecode.models.eegpt", SimpleNamespace(InterpolatedEEGPT=dict)
     )
-    chs_info = [{"ch_name": "C3"}, {"ch_name": "C4"}]
+    built = _build_two_channel_model(spec)
 
-    built = spec.factory(
-        n_classes=2,
-        channels=2,
-        samples=128,
-        sfreq=128.0,
-        chs_info=chs_info,
-    )
-
-    assert built == {"n_outputs": 2, "n_times": 128, "chs_info": chs_info}
+    assert built == {
+        "n_outputs": 2,
+        "n_times": 128,
+        "chs_info": [{"ch_name": "C3"}, {"ch_name": "C4"}],
+    }
 
 
 def test_factory_passes_local_steegformer_channel_mapping(monkeypatch) -> None:
@@ -557,15 +549,7 @@ def test_factory_passes_local_steegformer_channel_mapping(monkeypatch) -> None:
     monkeypatch.setitem(
         sys.modules, "braindecode.models.steegformer", SimpleNamespace(STEEGFormer=dict)
     )
-    chs_info = [{"ch_name": "C3"}, {"ch_name": "C4"}]
-
-    built = spec.factory(
-        n_classes=2,
-        channels=2,
-        samples=128,
-        sfreq=128.0,
-        chs_info=chs_info,
-    )
+    built = _build_two_channel_model(spec)
 
     assert built == {
         "n_chans": 2,

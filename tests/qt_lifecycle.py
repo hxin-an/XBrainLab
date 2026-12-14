@@ -6,9 +6,13 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from XBrainLab.llm.agent.rag_process_lifecycle import (
+    ProcessRAGRetrieverLifecycle,
+    RAGResultCallback,
+)
 
 if TYPE_CHECKING:
     from XBrainLab.ui.chat.message_bubble import MessageBubble
@@ -77,8 +81,10 @@ def close_controller_and_wait(controller: Any, qtbot: Any) -> None:
     assert not terminals or terminals == [(True, "")]
 
 
-class EmptyRagLifecycle:
+class EmptyRagLifecycle(ProcessRAGRetrieverLifecycle):
     """Complete retrieval immediately without loading an embedding model."""
+
+    context = ""
 
     def start(self) -> bool:
         return True
@@ -86,16 +92,10 @@ class EmptyRagLifecycle:
     def retrieve(
         self,
         turn_id: int,
-        query: str,
-        callback: Callable[[int, str, str, str], None],
+        query_text: str,
+        callback: RAGResultCallback,
         *,
         allowed_tool_names: frozenset[str] | None = None,
     ) -> bool:
-        callback(turn_id, query, "", "")
-        return True
-
-    def cancel_retrieval(self, turn_id: int) -> bool:
-        return False
-
-    def close(self) -> bool:
+        callback(turn_id, query_text, self.context, "")
         return True

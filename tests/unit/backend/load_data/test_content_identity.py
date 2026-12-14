@@ -1,11 +1,12 @@
 import hashlib
-import os
 import threading
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    simulate_distinct_handle_metadata,
+)
 from tests.unit.backend.path_assertions import (
     assert_filesystem_path_lists_equal,
 )
@@ -297,45 +298,9 @@ def test_stream_hash_uses_content_when_path_and_handle_metadata_differ(
     path = tmp_path / "events.tsv"
     payload = b"onset\tduration\n0\t1\n"
     path.write_bytes(payload)
-    original_stat = path.stat()
-
-    def _metadata_stat(
-        *,
-        device: int,
-        inode: int,
-        timestamp: int,
-        file_bytes: int,
-    ) -> SimpleNamespace:
-        return SimpleNamespace(
-            st_mode=original_stat.st_mode,
-            st_size=file_bytes,
-            st_dev=device,
-            st_ino=inode,
-            st_mtime_ns=timestamp,
-            st_ctime_ns=timestamp + 1,
-        )
-
-    path_stat = _metadata_stat(
-        device=1,
-        inode=2,
-        timestamp=3,
-        file_bytes=len(payload) + 7,
+    simulate_distinct_handle_metadata(
+        monkeypatch, path, path_bytes=len(payload) + 7, handle_bytes=len(payload) + 13
     )
-    handle_stat = _metadata_stat(
-        device=4,
-        inode=5,
-        timestamp=6,
-        file_bytes=len(payload) + 13,
-    )
-    real_stat = Path.stat
-
-    def _path_stat(candidate: Path, *args: object, **kwargs: object) -> object:
-        if candidate == path:
-            return path_stat
-        return real_stat(candidate, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "stat", _path_stat)
-    monkeypatch.setattr(os, "fstat", lambda _descriptor: handle_stat)
 
     assert data_interpretation_content_identity._stable_stream_sha256(path) == (
         len(payload),
@@ -463,6 +428,17 @@ def test_review_identity_detects_same_size_bids_event_sidecar_rewrite(
     assert raised.value.diagnostics["next_action"] == "preview_and_review_again"
 
 
+def _forbid_stream_hash(monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    def _unexpected_stream_read(_path: Path) -> tuple[int, str]:
+        raise AssertionError(reason)
+
+    monkeypatch.setattr(
+        data_interpretation_content_identity,
+        "_stable_stream_sha256",
+        _unexpected_stream_read,
+    )
+
+
 def test_review_identity_reuses_parser_admitted_bids_sidecar_digest(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -473,13 +449,8 @@ def test_review_identity_reuses_parser_admitted_bids_sidecar_digest(
     reader = BidsEventsJsonReader.from_paths([str(sidecar)])
     reader.read_object(sidecar)
 
-    def _unexpected_stream_read(_path: Path) -> tuple[int, str]:
-        raise AssertionError("admitted BIDS sidecar must not be fingerprinted twice")
-
-    monkeypatch.setattr(
-        data_interpretation_content_identity,
-        "_stable_stream_sha256",
-        _unexpected_stream_read,
+    _forbid_stream_hash(
+        monkeypatch, "admitted BIDS sidecar must not be fingerprinted twice"
     )
 
     identity = build_review_content_identity(
@@ -507,13 +478,8 @@ def test_review_identity_rejects_size_change_before_hashing_expanded_file(
     expected = build_review_content_identity(label_carrier_plan=[_plan(events)])
     events.write_bytes(b"x" * 1_000_000)
 
-    def _unexpected_stream_read(_path: Path) -> tuple[int, str]:
-        raise AssertionError("size mismatch must fail before hashing the new payload")
-
-    monkeypatch.setattr(
-        data_interpretation_content_identity,
-        "_stable_stream_sha256",
-        _unexpected_stream_read,
+    _forbid_stream_hash(
+        monkeypatch, "size mismatch must fail before hashing the new payload"
     )
 
     with pytest.raises(PreconditionError) as raised:

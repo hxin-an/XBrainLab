@@ -11,6 +11,9 @@ import numpy as np
 import pytest
 from scipy.io import savemat
 
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    write_external_set_header,
+)
 from tests.unit.backend.resource_fixtures import ObservedReader
 from XBrainLab.backend.application.resource_guard import (
     check_import_resource_preflight,
@@ -210,18 +213,7 @@ def _write_bids_external_set(eeg_dir: Path) -> tuple[Path, Path]:
     fdt_path = eeg_dir / "sub-01_task-rest_eeg.fdt"
     fdt_path.write_bytes(b"\0" * (2 * 20 * 4))
     set_path = eeg_dir / "sub-01_task-rest_eeg.set"
-    savemat(
-        set_path,
-        {
-            "EEG": {
-                "data": fdt_path.name,
-                "nbchan": 2.0,
-                "pnts": 20.0,
-                "trials": 1.0,
-            }
-        },
-        do_compression=True,
-    )
+    write_external_set_header(set_path, fdt_path, points=20, compressed=True)
     return set_path, fdt_path
 
 
@@ -298,17 +290,7 @@ def test_missing_or_mismatched_external_sidecar_fails_closed(
     fdt_path = tmp_path / "actual-signal.fdt"
     if sidecar_bytes is not None:
         fdt_path.write_bytes(b"\0" * sidecar_bytes)
-    savemat(
-        set_path,
-        {
-            "EEG": {
-                "data": fdt_path.name,
-                "nbchan": 2.0,
-                "pnts": 20.0,
-                "trials": 1.0,
-            }
-        },
-    )
+    write_external_set_header(set_path, fdt_path, points=20, compressed=False)
 
     preflight = check_import_resource_preflight([str(set_path)])
     detail = preflight.diagnostics["files"][0]

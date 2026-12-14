@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import replace
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Thread
 from typing import Any, cast
@@ -15,13 +15,14 @@ import pytest
 from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
     _paused_command,
+    assert_training_publication_restored,
 )
 from tests.unit.backend.application.preprocess_test_support import (
     _apply_reviewed_epoch_fixture,
     _minimal_raw,
     _reviewed_boundary,
     _write_reviewed_epoch_fixture,
-    settle_reviewed_montage,
+    settle_montage_after_capture,
 )
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -545,8 +546,8 @@ def _pause_processing(monkeypatch, processor, *, fail=False):
     return processing_started, release_processing
 
 
-def _cancel_during_prepare(service, command, monkeypatch, processor):
-    before = service.get_view_publication()
+@contextmanager
+def _paused_processing(service, command, monkeypatch, processor, scenario):
     processing_started, release_processing = _pause_processing(monkeypatch, processor)
     operation = service.begin_owned_operation(command)
     with _paused_command(
@@ -555,8 +556,17 @@ def _cancel_during_prepare(service, command, monkeypatch, processor):
         operation,
         started=processing_started,
         release=release_processing,
-        name=f"{processor.__name__}-cancel",
+        name=f"{processor.__name__}-{scenario}",
     ) as results:
+        yield operation, results
+
+
+def _cancel_during_prepare(service, command, monkeypatch, processor):
+    before = service.get_view_publication()
+    with _paused_processing(service, command, monkeypatch, processor, "cancel") as (
+        operation,
+        results,
+    ):
         progress = service.get_owned_operation(operation.operation_id)
         assert service._command_lock.acquire(blocking=False)
         service._command_lock.release()
@@ -791,7 +801,7 @@ def _select_reviewed_channel(service, boundary):
 def test_channel_selection_allows_reviewed_montage_settle_before_admission() -> None:
     study = _two_channel_study()
     service = ApplicationService(study)
-    reviewed_boundary = settle_reviewed_montage(service)
+    reviewed_boundary = _reviewed_boundary(settle_montage_after_capture(service))
     loaded_publications = 0
     original_set_loaded_data_list = study.set_loaded_data_list
 
@@ -918,15 +928,7 @@ def test_preprocess_retirement_failure_restores_pipeline_and_training_history(
     assert pipeline_after == pipeline_before
     assert study.training_manager.trainer is trainer
     assert trainer.get_training_plan_holders() == [history_holder]
-    publication_after = service.get_view_publication()
-    assert (
-        replace(
-            publication_after.state.training,
-            read_generation=publication_before.state.training.read_generation,
-        )
-        == publication_before.state.training
-    )
-    assert publication_after.training_history == publication_before.training_history
+    assert_training_publication_restored(service, publication_before)
 
 
 def test_preprocess_stale_training_boundary_preserves_newer_training_truth(
@@ -991,27 +993,29 @@ def test_preprocess_base_exception_survives_best_effort_rollback_failure(
         "commit_pipeline_replacement",
         _publish_then_abort,
     )
-    restore_training = MagicMock(
-        side_effect=RuntimeError("training rollback failed"),
-    )
+    restored = []
+    original_restore = service.pipeline_transaction.restore
+
+    def fail_training_rollback(*args, **kwargs):
+        restored.append("training")
+        raise RuntimeError("training rollback failed")
+
+    def restore_pipeline(*args, **kwargs):
+        restored.append("pipeline")
+        return original_restore(*args, **kwargs)
+
     monkeypatch.setattr(
         study.training_manager,
         "restore_startup_rollback_snapshot",
-        restore_training,
+        fail_training_rollback,
     )
-    restore_pipeline = MagicMock(wraps=service.pipeline_transaction.restore)
-    monkeypatch.setattr(
-        service.pipeline_transaction,
-        "restore",
-        restore_pipeline,
-    )
+    monkeypatch.setattr(service.pipeline_transaction, "restore", restore_pipeline)
 
     with pytest.raises(_SentinelControlFlow) as exc_info:
         service.execute(_normalize())
 
     assert exc_info.value is sentinel
-    restore_training.assert_called_once()
-    restore_pipeline.assert_called_once()
+    assert sorted(restored) == ["pipeline", "training"]
     assert service.pipeline_transaction.capture() == pipeline_before
 
 
@@ -1058,16 +1062,10 @@ def test_concurrent_metadata_edit_invalidates_prepared_channels_or_epochs(
             operation=PreprocessOperation.SELECT_CHANNELS, channels=["C3"]
         )
     study = service.study
-    processing_started, release_processing = _pause_processing(monkeypatch, processor)
-    operation = service.begin_owned_operation(command)
-    with _paused_command(
-        service,
-        command,
+    with _paused_processing(service, command, monkeypatch, processor, "stale") as (
         operation,
-        started=processing_started,
-        release=release_processing,
-        name=f"{processor.__name__}-stale",
-    ) as results:
+        results,
+    ):
         assert service._command_lock.acquire(blocking=False) is True
         service._command_lock.release()
         concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))

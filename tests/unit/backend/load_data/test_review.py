@@ -2,12 +2,14 @@ from typing import Any
 
 import pytest
 
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    metadata_field as _field,
+)
 from XBrainLab.backend.load_data.candidate import (
     InterpretationCandidate,
 )
 from XBrainLab.backend.load_data.metadata import (
     FileMetadataResolution,
-    MetadataFieldResolution,
 )
 from XBrainLab.backend.load_data.recipe import ImportRecipe
 from XBrainLab.backend.load_data.review import (
@@ -18,16 +20,6 @@ from XBrainLab.backend.load_data.review import (
     validate_interpretation_candidate,
 )
 from XBrainLab.backend.load_data.scan import ScanResult
-
-
-def _field(name: str, value: str | None = None) -> MetadataFieldResolution:
-    return MetadataFieldResolution(
-        field=name,
-        value=value,
-        source="test",
-        decision="safe" if value else "needs_confirmation",
-        reason="test",
-    )
 
 
 def _candidate(**overrides) -> InterpretationCandidate:

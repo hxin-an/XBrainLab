@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from tests.unit.backend.resource_fixtures import observe_numpy_hash_chunks
+from tests.unit.backend.training.plan_fixtures import FakeCudaTensor
 from XBrainLab.backend.saliency import provenance
 from XBrainLab.backend.saliency.provenance import (
     SALIENCY_CONTEXT_SCHEMA_VERSION,
@@ -48,32 +49,6 @@ class _NoWholeArrayMaterialization(np.ndarray):
 
     def copy(self, *args: Any, **kwargs: Any) -> np.ndarray:
         raise AssertionError("fingerprinting copied the complete NumPy array")
-
-
-class _FakeCudaTensor(torch.Tensor):
-    """CPU-backed tensor that exercises CUDA transfer logic without a GPU."""
-
-    transferred_bytes: list[int] | None = None
-
-    @staticmethod
-    def __new__(cls, value: torch.Tensor) -> _FakeCudaTensor:
-        return torch.Tensor._make_subclass(  # pyright: ignore[reportPrivateUsage]
-            cls,
-            value,
-            value.requires_grad,
-        )
-
-    @property
-    def device(self) -> torch.device:
-        return torch.device("cuda")
-
-    def to(self, *args: Any, **kwargs: Any) -> torch.Tensor:
-        device = kwargs.get("device", args[0] if args else None)
-        if device is not None and torch.device(device).type == "cpu":
-            if self.transferred_bytes is not None:
-                self.transferred_bytes.append(self.numel() * self.element_size())
-            return self.as_subclass(torch.Tensor)
-        return super().to(*args, **kwargs)
 
 
 def _producer_identity() -> SaliencyProducerIdentity:
@@ -157,7 +132,7 @@ def test_noncontiguous_cpu_tensor_matches_same_logical_content() -> None:
 def test_noncontiguous_cuda_tensor_matches_cpu_logical_content() -> None:
     cpu_source = _torch_arange(1200, dtype_name="float32").reshape(30, 40)
     cpu_noncontiguous = cpu_source.transpose(0, 1)
-    fake_cuda_noncontiguous = _FakeCudaTensor(cpu_noncontiguous)
+    fake_cuda_noncontiguous = FakeCudaTensor(cpu_noncontiguous)
     assert not fake_cuda_noncontiguous.is_contiguous()
 
     expected = fingerprint_saliency_model_state({"weight": cpu_noncontiguous})
@@ -177,10 +152,10 @@ def test_cuda_hashing_transfers_only_bounded_chunks(monkeypatch) -> None:
     chunk_bytes = 64
     source = _torch_arange(4096, dtype_name="float32").reshape(64, 64)
     seen_transfer_bytes: list[int] = []
-    source = _FakeCudaTensor(source.transpose(0, 1))
+    source = FakeCudaTensor(source.transpose(0, 1))
 
     monkeypatch.setattr(provenance, "_ARRAY_HASH_CHUNK_BYTES", chunk_bytes)
-    monkeypatch.setattr(_FakeCudaTensor, "transferred_bytes", seen_transfer_bytes)
+    monkeypatch.setattr(FakeCudaTensor, "transferred_bytes", seen_transfer_bytes)
 
     fingerprint_saliency_model_state({"weight": source})
 

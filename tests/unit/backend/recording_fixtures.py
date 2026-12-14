@@ -5,6 +5,7 @@ import pytest
 import XBrainLab.backend.dataset.epochs as epochs_module
 from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.preprocessor.time_epoch import TimeEpoch
 
 base_fs = 50
 base_duration = 1
@@ -23,14 +24,16 @@ def _set_event(raw):
     raw.set_event(events, event_id)
 
 
-def stub_internal_event_counts(monkeypatch, counts):
+def stub_internal_event_counts(monkeypatch, counts, *, descriptions=None):
     """Supply a fresh MNE-style event summary for each source recording."""
     from XBrainLab.backend.load_data import internal_events
+
+    descriptions = descriptions or {}
 
     def read_events(_path):
         return {
             "events": {
-                code: {"count": count, "description": code}
+                code: {"count": count, "description": descriptions.get(code, code)}
                 for code, count in counts.items()
             }
         }
@@ -120,3 +123,18 @@ def preprocessed_data_list():
 @pytest.fixture
 def epochs(preprocessed_data_list):
     return Epochs(preprocessed_data_list)
+
+
+def reviewed_rest_epoch(
+    *, sfreq: float = 100.0, samples: int = 500, tmin: float = 0.0
+) -> Raw:
+    source = Raw(
+        "reviewed-source.fif",
+        mne.io.RawArray(
+            np.zeros((1, samples)),
+            mne.create_info(["Cz"], sfreq=sfreq, ch_types="eeg"),
+            verbose=False,
+        ),
+    )
+    source.set_event(np.asarray([[100, 0, 1]]), {"rest": 1})
+    return TimeEpoch([source]).data_preprocess(None, None, tmin, 0.99)[0]

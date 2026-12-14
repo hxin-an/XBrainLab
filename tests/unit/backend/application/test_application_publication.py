@@ -18,6 +18,7 @@ from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
     _raw_mock,
 )
+from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationService,
@@ -497,8 +498,10 @@ def test_deferred_view_ack_releases_retained_training_terminal_event() -> None:
 def test_saliency_delivery_requires_a_current_acknowledged_view(monkeypatch, stale):
     service = ApplicationService(Study())
     publish_view = MagicMock(return_value=stale)
-    notify_visualization = MagicMock()
-    service.visualization.subscribe("saliency_changed", notify_visualization)
+    changes = []
+    service.visualization.subscribe(
+        "saliency_changed", lambda *args: changes.append(args)
+    )
     monkeypatch.setattr(
         service.publication_lifecycle,
         "_publish_view_changed",
@@ -510,7 +513,7 @@ def test_saliency_delivery_requires_a_current_acknowledged_view(monkeypatch, sta
         monkeypatch.setattr(service, "_mutation_in_progress", True)
     assert service.publication_lifecycle.notify_saliency_publication_changed() is False
     assert publish_view.call_count == (0 if stale else 1)
-    notify_visualization.assert_not_called()
+    assert changes == []
 
 
 @pytest.mark.parametrize("mismatch", ["trainer", "publication"])
@@ -542,12 +545,17 @@ def test_invalid_terminal_identity_prevents_view_and_terminal_delivery(
     lifecycle = service.publication_lifecycle
     monkeypatch.setattr(lifecycle, "_refresh_training_publication", lambda: state)
     monkeypatch.setattr(lifecycle, "_committed_view_publication", lambda: publication)
-    publish = MagicMock()
-    monkeypatch.setattr(lifecycle, "_publish_view_changed", publish)
+    publications = []
+
+    def forbidden_publish(*args, **kwargs):
+        pytest.fail("invalid identity reached the publication boundary")
+
+    monkeypatch.setattr(lifecycle, "_publish_view_changed", forbidden_publish)
+    service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, publications.append)
     terminal_events = []
     service.training.subscribe("training_terminal_published", terminal_events.append)
     assert lifecycle.publish_training_terminal_state() is False
-    publish.assert_not_called()
+    assert publications == []
     assert terminal_events == []
     assert service.training_publications.training_delivery_state().pending_count == 0
 
@@ -717,15 +725,19 @@ def test_training_history_query_reuses_live_event_publication(
 ) -> None:
     service = ApplicationService(Study())
     before = service.get_view_publication()
-    updated_state = _training_state(before.state, "Epoch 1/5")
-    build = MagicMock(return_value=updated_state)
+    trainer = Trainer([])
+    service.study.training_manager.trainer = trainer
+    trainer.progress_text = "Epoch 1/5"
+    build = MagicMock(wraps=service.state_snapshot.build)
     monkeypatch.setattr(service.state_snapshot, "build", build)
 
     service.training.notify("training_updated")
     published = service.get_view_publication()
-    assert published.state == updated_state
-    get_state = MagicMock(side_effect=AssertionError("unexpected live snapshot"))
-    monkeypatch.setattr(service, "get_state", get_state)
+    assert published.generation > before.generation
+    assert published.state.training.progress_message == "Epoch 1/5"
+    monkeypatch.setattr(
+        service, "get_state", lambda: pytest.fail("unexpected live snapshot")
+    )
     result = service.execute(
         QueryStateCommand(query="training_history"),
     )
@@ -733,7 +745,6 @@ def test_training_history_query_reuses_live_event_publication(
     assert result.ok is True
     assert result.state == published.state
     assert result.changed_state == ChangedState()
-    get_state.assert_not_called()
     assert build.call_count == 1
 
 
@@ -754,14 +765,13 @@ def test_training_history_query_rejects_when_training_token_outgrows_publication
         result = service.execute(QueryStateCommand(query="training_history"))
         assert result.diagnostics["query"] == "training_history"
     else:
+        initial_generation = trainer.get_state_generation()
         capture = service.state_snapshot.capture_training_read_boundary
 
         def advance_after_capture():
             boundary = capture()
-            monkeypatch.setattr(
-                service.state_snapshot, "capture_training_read_boundary", capture
-            )
-            trainer.add_training_plan_holders([])
+            if trainer.get_state_generation() == initial_generation:
+                trainer.add_training_plan_holders([])
             return boundary
 
         monkeypatch.setattr(
@@ -954,12 +964,16 @@ def test_object_query_uses_committed_generation_without_refresh_side_effects(
     monkeypatch,
 ) -> None:
     service = ApplicationService(Study())
-    service.study.data_manager.loaded_data_list = [_raw_mock()]
+    service.study.data_manager.loaded_data_list = [
+        _minimal_raw(Path("/tmp/sample.fif"), channel_names=("C3", "C4"))
+    ]
     service.get_state()
+    before = service.get_view_publication()
     build = MagicMock(wraps=service.state_snapshot.build)
-    reconcile = MagicMock(
-        side_effect=AssertionError("read-only query must not reconcile callbacks")
-    )
+
+    def reconcile(*args, **kwargs):
+        pytest.fail("read-only query must not reconcile callbacks")
+
     monkeypatch.setattr(service.state_snapshot, "build", build)
     monkeypatch.setattr(
         service.publication_lifecycle,
@@ -971,7 +985,7 @@ def test_object_query_uses_committed_generation_without_refresh_side_effects(
 
     assert result.ok is True
     assert build.call_count == 0
-    reconcile.assert_not_called()
+    assert service.get_view_publication() == before
     assert result.diagnostics["count"] == result.state.raw.count == 1
 
 

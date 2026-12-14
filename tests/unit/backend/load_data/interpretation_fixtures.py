@@ -1,13 +1,17 @@
 """Real signals and BIDS runs for backend import tests."""
 
 import json
+import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import mne
 import numpy as np
+import pytest
 
 from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
+from XBrainLab.backend.load_data.metadata import MetadataFieldResolution
 from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
 
 
@@ -82,11 +86,7 @@ def admitted_reader(paths: list[str], monkeypatch=None) -> AdmittedResourceReade
     )
 
 
-def brainvision_integrity_fixture(
-    tmp_path: Path,
-    *,
-    dependency_suffix: str,
-) -> tuple[Path, Path]:
+def copy_brainvision_recording(tmp_path: Path) -> tuple[Path, Path, Path]:
     fixture_root = (
         Path(__file__).resolve().parents[4]
         / "tests"
@@ -95,10 +95,21 @@ def brainvision_integrity_fixture(
         / "multiformat"
     )
     stem = "A01T-mini-real"
-    for suffix in (".vhdr", ".eeg", ".vmrk"):
-        source = fixture_root / f"{stem}{suffix}"
-        (tmp_path / source.name).write_bytes(source.read_bytes())
-    return tmp_path / f"{stem}.vhdr", tmp_path / f"{stem}{dependency_suffix}"
+    header = tmp_path / f"{stem}.vhdr"
+    signal = header.with_suffix(".eeg")
+    marker = header.with_suffix(".vmrk")
+    for target in (header, signal, marker):
+        target.write_bytes((fixture_root / target.name).read_bytes())
+    return header, signal, marker
+
+
+def brainvision_integrity_fixture(
+    tmp_path: Path,
+    *,
+    dependency_suffix: str,
+) -> tuple[Path, Path]:
+    header, _, _ = copy_brainvision_recording(tmp_path)
+    return header, header.with_suffix(dependency_suffix)
 
 
 def write_brainvision_fixture(
@@ -143,3 +154,97 @@ def write_opaque_compressed_set(tmp_path: Path) -> Path:
         do_compression=True,
     )
     return set_path
+
+
+def write_external_set_header(path: Path, fdt: Path, *, points: int, compressed: bool):
+    from scipy.io import savemat
+
+    savemat(
+        path,
+        {
+            "EEG": {
+                "data": fdt.name,
+                "nbchan": 2.0,
+                "pnts": float(points),
+                "trials": 1.0,
+            }
+        },
+        do_compression=compressed,
+    )
+
+
+def write_bids_levels(tmp_path: Path) -> Path:
+    events = tmp_path / "sub-01_task-mi_events.tsv"
+    write_bids_level_files(events, events.with_suffix(".json"))
+    return events
+
+
+def write_bids_level_files(events: Path, sidecar: Path) -> None:
+    events.write_text(
+        "onset\tduration\ttrial_type\n0.0\t1.0\tleft\n1.0\t1.0\tright\n",
+        encoding="utf-8",
+    )
+    sidecar.write_text(
+        '{"trial_type":{"Levels":{"left":"Left hand","right":"Right hand"}}}',
+        encoding="utf-8",
+    )
+
+
+def metadata_field(name: str, value: str | None = None) -> MetadataFieldResolution:
+    return MetadataFieldResolution(
+        field=name,
+        value=value,
+        source="test",
+        decision="safe" if value else "needs_confirmation",
+        reason="test",
+    )
+
+
+def simulate_distinct_handle_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    path: Path,
+    *,
+    path_bytes: int,
+    handle_bytes: int,
+) -> None:
+    mode = path.stat().st_mode
+    real_stat = Path.stat
+
+    def metadata(device: int, inode: int, timestamp: int, size: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            st_mode=mode,
+            st_size=size,
+            st_dev=device,
+            st_ino=inode,
+            st_mtime_ns=timestamp,
+            st_ctime_ns=timestamp + 1,
+        )
+
+    path_stat = metadata(1, 2, 3, path_bytes)
+    handle_stat = metadata(4, 5, 6, handle_bytes)
+
+    def stat(candidate: Path, *, follow_symlinks: bool = True) -> object:
+        if candidate == path:
+            return path_stat
+        return real_stat(candidate, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(os, "fstat", lambda _descriptor: handle_stat)
+
+
+def csv_timestamp_plan(labels: Path, eeg: Path, *, decisions, run_class_map):
+    return {
+        "path": str(labels),
+        "name": labels.name,
+        "format": "CSV",
+        "selected_target_file": str(eeg),
+        "selected_label_field": "label",
+        "selected_anchor": "onset",
+        "selected_duration_field": "",
+        "time_model": "seconds",
+        "placement_method": "time_field",
+        "granularity": "event",
+        "placement_review": {"status": "ready"},
+        "value_decisions": decisions,
+        "run_class_map": run_class_map,
+    }

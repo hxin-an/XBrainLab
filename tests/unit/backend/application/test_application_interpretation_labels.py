@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 from unittest.mock import Mock
 
 import numpy as np
@@ -11,10 +10,13 @@ import pytest
 
 from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.application.application_test_support import (
+    _patch_internal_events,
     _raw_mock,
     _recording_service,
     _review_rest_recording,
     _use_test_raw_factory,
+    mixed_placement_sources,
+    trial_order_label_choice,
 )
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
@@ -35,9 +37,6 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.application.workflow_projection import build_workflow_projection
 from XBrainLab.backend.dataset.recording import Raw
-from XBrainLab.backend.load_data import (
-    internal_events as data_interpretation_internal_events,
-)
 from XBrainLab.backend.study import Study
 
 
@@ -772,24 +771,10 @@ def test_apply_interpretation_blocks_mixed_label_placement_modes(
     tmp_path,
     monkeypatch,
 ):
-    from scipy.io import savemat
-
-    source_dir, eeg_path = _source(tmp_path, "mixed_label_placement")
-    second_eeg_path = source_dir / "B01T.gdf"
-    sequence_labels = source_dir / "A01T.mat"
-    timed_labels = source_dir / "B01T_events.tsv"
-    second_eeg_path.write_bytes(b"not loaded during scan")
-    savemat(sequence_labels, {"classlabel": np.array([1, 2])})
-    timed_labels.write_text(
-        "onset\ttrial_type\n0.5\tleft\n1.5\tright\n",
-        encoding="utf-8",
-    )
+    eeg_path, second_eeg_path, choices = mixed_placement_sources(tmp_path, monkeypatch)
+    source_dir = eeg_path.parent
     sentinel_path = tmp_path / "existing_interpretation.fif"
     sentinel_path.write_bytes(b"existing reviewed EEG identity")
-    _patch_internal_events(
-        monkeypatch,
-        {"A01T.gdf": {"768": {"count": 2, "description": "768"}}},
-    )
     sentinel_raw = _minimal_raw(sentinel_path)
     raw = _raw_with_event_codes(eeg_path, [768, 768])
     second_raw = _minimal_raw(second_eeg_path)
@@ -826,34 +811,7 @@ def test_apply_interpretation_blocks_mixed_label_placement_modes(
     )
 
     service.execute(ScanSourceCommand(source_path=str(source_dir)))
-    service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(sequence_labels): {
-                        "label_field": "classlabel",
-                        "target_event_codes": ["768"],
-                        "placement_method": "eeg_event",
-                        "time_model": "trial_order",
-                        "granularity": "trial",
-                        "value_decisions": class_value_decisions(
-                            {"1": "Left hand", "2": "Right hand"}
-                        ),
-                    },
-                    str(timed_labels): {
-                        "label_field": "trial_type",
-                        "anchor": "onset",
-                        "placement_method": "time_field",
-                        "time_model": "seconds",
-                        "granularity": "trial",
-                        "value_decisions": class_value_decisions(
-                            {"left": "Left hand", "right": "Right hand"}
-                        ),
-                    },
-                },
-            },
-        ),
-    )
+    service.execute(PreviewInterpretationCommand(choices=choices))
     service.execute(ValidateInterpretationCommand())
     state_before = service.get_state()
     loaded_before = service.study.data_manager.loaded_data_list
@@ -909,15 +867,7 @@ def test_apply_interpretation_blocks_sequence_label_apply_count_mismatch(
         source_dir,
         PreviewInterpretationCommand(
             choices={
-                "label_carrier_choices": {
-                    str(label_path): {
-                        "label_field": "classlabel",
-                        "target_event_codes": ["768"],
-                        "placement_method": "eeg_event",
-                        "time_model": "trial_order",
-                        "granularity": "trial",
-                    }
-                },
+                "label_carrier_choices": {str(label_path): trial_order_label_choice()},
                 "class_map": {"1": "Left hand", "2": "Right hand"},
             },
         ),
@@ -1249,18 +1199,3 @@ def test_apply_interpretation_blocks_after_preprocessing_operations(tmp_path):
     assert result.failed is True
     assert result.error_type == ErrorType.PRECONDITION
     load.assert_not_called()
-
-
-def _patch_internal_events(
-    monkeypatch: Any,
-    events_by_file: dict[str, dict[str, dict[str, Any]]],
-) -> None:
-    def read_events(path: str) -> dict[str, Any]:
-        name = Path(str(path)).name
-        return {"events": events_by_file.get(name, events_by_file.get("*", {}))}
-
-    monkeypatch.setattr(
-        data_interpretation_internal_events,
-        "_read_internal_events_for_file",
-        read_events,
-    )

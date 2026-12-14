@@ -100,22 +100,28 @@ def test_set_epochs_probe_is_debug_not_warning(capture_product_logs) -> None:
     assert not any(record.levelno >= logging.WARNING for record in caplog.records)
 
 
+def _duplicate_channel_reader(source):
+    def fake_read(*args, **kwargs):
+        warnings.warn(
+            "Channel names are not unique, found duplicates for: {'EEG'}. "
+            "Applying running numbers for duplicates.",
+            RuntimeWarning,
+            stacklevel=1,
+        )
+        return source
+
+    return fake_read
+
+
 class TestRawDataLoaderUnit:
     def test_load_gdf_logs_duplicate_channel_signal(self, capture_product_logs):
         """Surface a warning when MNE auto-renames duplicate names."""
         source = _raw(["EEG-Fz", "EEG-0", "EEG-1", "EEG-Cz"])
 
-        def fake_read(*args, **kwargs):
-            warnings.warn(
-                "Channel names are not unique, found duplicates for: {'EEG'}. "
-                "Applying running numbers for duplicates.",
-                RuntimeWarning,
-                stacklevel=1,
-            )
-            return source
-
         with (
-            patch.object(mne.io, "read_raw_gdf", side_effect=fake_read),
+            patch.object(
+                mne.io, "read_raw_gdf", side_effect=_duplicate_channel_reader(source)
+            ),
             warnings.catch_warnings(record=True) as caught_warnings,
             capture_product_logs(level=logging.WARNING) as caplog,
         ):
@@ -234,19 +240,10 @@ class TestRawDataLoaderUnit:
         original_waveform = source.get_data().copy()
         original_types = source.get_channel_types()
 
-        def fake_read(*args, **kwargs):
-            warnings.warn(
-                "Channel names are not unique, found duplicates for: {'EEG'}. "
-                "Applying running numbers for duplicates.",
-                RuntimeWarning,
-                stacklevel=1,
-            )
-            return source
-
         with (
             patch(
                 "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_gdf",
-                side_effect=fake_read,
+                side_effect=_duplicate_channel_reader(source),
             ) as reader,
             warnings.catch_warnings(record=True) as caught_warnings,
             capture_product_logs(level=logging.INFO) as caplog,
@@ -426,23 +423,48 @@ class TestRawDataLoaderUnit:
         [TypeError("not raw"), ValueError("not raw")],
         ids=("type-error", "value-error"),
     )
-    def test_load_fif_falls_back_to_epochs(self, raw_error):
+    @pytest.mark.parametrize(
+        ("path", "load", "raw_reader", "epochs_reader", "raw_kwargs", "epochs_kwargs"),
+        [
+            (
+                "epochs.fif",
+                load_fif_file,
+                "mne.io.read_raw_fif",
+                "mne.read_epochs",
+                {"preload": False},
+                {"preload": False},
+            ),
+            (
+                "epochs.set",
+                load_set_file,
+                "mne.io.read_raw_eeglab",
+                "mne.io.read_epochs_eeglab",
+                {"uint16_codec": "latin1", "preload": False},
+                {"uint16_codec": "latin1"},
+            ),
+        ],
+        ids=("fif", "set"),
+    )
+    def test_load_falls_back_to_epochs(
+        self,
+        raw_error,
+        path,
+        load,
+        raw_reader,
+        epochs_reader,
+        raw_kwargs,
+        epochs_kwargs,
+    ):
         epochs = _epochs()
         with (
-            patch(
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_fif",
-                side_effect=raw_error,
-            ) as read_raw,
-            patch(
-                "XBrainLab.backend.load_data.raw_data_loader.mne.read_epochs",
-                return_value=epochs,
-            ) as read_epochs,
+            patch(raw_reader, side_effect=raw_error) as read_raw,
+            patch(epochs_reader, return_value=epochs) as read_epochs,
         ):
-            result = load_fif_file("epochs.fif")
+            result = load(path)
 
         assert result.get_mne() is epochs
-        read_raw.assert_called_once_with("epochs.fif", preload=False)
-        read_epochs.assert_called_once_with("epochs.fif", preload=False)
+        read_raw.assert_called_once_with(path, **raw_kwargs)
+        read_epochs.assert_called_once_with(path, **epochs_kwargs)
 
     def test_load_fif_reports_raw_failure_when_epochs_fallback_also_fails(self):
         raw_error = ValueError("not raw")
@@ -475,33 +497,6 @@ class TestRawDataLoaderUnit:
         )
         assert isinstance(result, Raw)
         assert result.get_mne() is source
-
-    @pytest.mark.parametrize(
-        "raw_error",
-        [TypeError("not raw"), ValueError("not raw")],
-        ids=("type-error", "value-error"),
-    )
-    def test_load_set_falls_back_to_epochs(self, raw_error):
-        epochs = _epochs()
-        with (
-            patch(
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_eeglab",
-                side_effect=raw_error,
-            ) as read_raw,
-            patch(
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_epochs_eeglab",
-                return_value=epochs,
-            ) as read_epochs,
-        ):
-            result = load_set_file("epochs.set")
-
-        assert result.get_mne() is epochs
-        read_raw.assert_called_once_with(
-            "epochs.set",
-            uint16_codec="latin1",
-            preload=False,
-        )
-        read_epochs.assert_called_once_with("epochs.set", uint16_codec="latin1")
 
     @pytest.mark.parametrize(
         "raw_error",

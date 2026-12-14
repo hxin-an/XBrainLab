@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -16,6 +17,7 @@ from tests.unit.backend.application.application_test_support import (
     _review_rest_recording,
     _use_test_raw_factory,
     _validated_candidate,
+    trial_order_label_choice,
 )
 from tests.unit.backend.application.discovery_commands import (
     resource_preflight,
@@ -47,6 +49,9 @@ from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
 )
 from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.load_data import (
+    content_identity,
+)
 from XBrainLab.backend.load_data import (
     internal_events as data_interpretation_internal_events,
 )
@@ -502,11 +507,7 @@ def test_prepared_apply_confirmation_cannot_override_sequence_placement_needing_
             choices={
                 "label_carrier_choices": {
                     str(label_path): {
-                        "label_field": "classlabel",
-                        "target_event_codes": ["768"],
-                        "placement_method": "eeg_event",
-                        "time_model": "trial_order",
-                        "granularity": "trial",
+                        **trial_order_label_choice(),
                         "value_decisions": class_value_decisions(
                             {"1": "left", "2": "right"}
                         ),
@@ -551,16 +552,12 @@ def test_apply_safe_review_admission_checks_content(tmp_path, monkeypatch, chang
     source_dir = tmp_path / "reviewed"
     source_dir.mkdir()
     eeg = source_dir / "subject01_run1.fif"
-    eeg.write_bytes(b"reviewed EEG identity a")
+    payload = b"reviewed EEG identity a"
+    eeg.write_bytes(payload)
     service, _ = _recording_service()
     if not changed:
         assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
     check = track_preflight(monkeypatch)
-    coordinator = data_interpretation_service.DataInterpretationCommandService
-    identity = Mock(wraps=coordinator._reviewed_content_identity)
-    monkeypatch.setattr(
-        coordinator, "_reviewed_content_identity", staticmethod(identity)
-    )
 
     review = service.execute(
         ReviewInterpretationCommand(
@@ -581,6 +578,16 @@ def test_apply_safe_review_admission_checks_content(tmp_path, monkeypatch, chang
         assert service.study.data_manager.loaded_data_list == []
         assert rejected.state.interpretation.has_applied_interpretation is False
     else:
+        # Count full payload reads during apply, independently of preflight reuse.
+        hashed = []
+        read_hash = content_identity._stable_stream_sha256
+
+        def observe_hash(path: Path) -> tuple[int, str]:
+            result = read_hash(path)
+            hashed.append((path, *result))
+            return result
+
+        monkeypatch.setattr(content_identity, "_stable_stream_sha256", observe_hash)
         applied = service.execute(
             ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
         )
@@ -588,7 +595,7 @@ def test_apply_safe_review_admission_checks_content(tmp_path, monkeypatch, chang
         assert check.call_count == (
             1 if data_interpretation_service._stat_change_time_is_reliable() else 2
         )
-        identity.assert_called_once()
+        assert hashed == [(eeg, len(payload), hashlib.sha256(payload).hexdigest())]
 
 
 def test_cancelled_command_fails_closed_when_rollback_state_does_not_match(

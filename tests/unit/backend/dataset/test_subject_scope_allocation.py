@@ -367,20 +367,23 @@ def _uneven_group_epochs(class_counts, split_type, *, extra_training_class=False
     return epochs
 
 
+_SIX_GROUP_COUNTS = (
+    (0, 4, 6, 7),
+    (0, 7, 6, 7),
+    (0, 3, 6, 1),
+    (7, 3, 4, 0),
+    (7, 4, 0, 7),
+    (2, 2, 6, 2),
+)
+
+
 @pytest.mark.parametrize("split_type", list(SplitByType))
 @pytest.mark.parametrize("extra_training_class", [False, True])
 @pytest.mark.parametrize(
     "class_counts,test_count,validation_unit,validation_value,train_group",
     [
         (
-            [
-                (0, 4, 6, 7),
-                (0, 7, 6, 7),
-                (0, 3, 6, 1),
-                (7, 3, 4, 0),
-                (7, 4, 0, 7),
-                (2, 2, 6, 2),
-            ],
+            _SIX_GROUP_COUNTS,
             4,
             SplitUnit.RATIO,
             "0.25",
@@ -469,14 +472,7 @@ def test_paired_holdout_retains_feasible_training_groups(
 
 def _six_group_paired_config(*, finer_validation=False):
     epochs = _uneven_group_epochs(
-        [
-            (0, 4, 6, 7),
-            (0, 7, 6, 7),
-            (0, 3, 6, 1),
-            (7, 3, 4, 0),
-            (7, 4, 0, 7),
-            (2, 2, 6, 2),
-        ],
+        _SIX_GROUP_COUNTS,
         SplitByType.SESSION if finer_validation else SplitByType.TRIAL,
     )
     specification = config(

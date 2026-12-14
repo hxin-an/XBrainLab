@@ -1,8 +1,12 @@
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event
 
 import pytest
 
+from tests.unit.backend.application.application_test_support import (
+    THREAD_WATCHDOG_SECONDS,
+    _paused_command,
+)
 from tests.unit.backend.application.discovery_commands import run_discovery
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -15,7 +19,10 @@ from XBrainLab.backend.application.commands import (
 from XBrainLab.backend.application.data_interpretation_service import (
     DataInterpretationCommandService,
 )
-from XBrainLab.backend.application.owned_work import OwnedWorkPhase
+from XBrainLab.backend.application.owned_work import (
+    OwnedOperationSnapshot,
+    OwnedWorkPhase,
+)
 from XBrainLab.backend.load_data.bids_subject_catalog import (
     inspect_bids_subject_catalog,
 )
@@ -23,8 +30,6 @@ from XBrainLab.backend.load_data.scan import (
     discover_source_preflight_scope,
 )
 from XBrainLab.backend.study import Study
-
-_THREAD_WATCHDOG_SECONDS = 5.0
 
 
 def _write_bids_dataset(root: Path) -> None:
@@ -172,6 +177,37 @@ def test_review_command_materializes_only_selected_bids_subject(tmp_path: Path) 
     assert all("sub-02" in path for path in scan["label_carriers"])
 
 
+def _review_at_checkpoint(
+    service: ApplicationService,
+    command: ReviewInterpretationCommand,
+    operation: OwnedOperationSnapshot,
+    *,
+    started: Event,
+    release: Event,
+    name: str,
+    cancel: bool = False,
+):
+    with _paused_command(
+        service, command, operation, started=started, release=release, name=name
+    ) as results:
+        snapshot = service.get_owned_operation(operation.operation_id)
+        if cancel:
+            assert service.cancel_owned_operation(operation.operation_id) is True
+
+    assert snapshot.phase is OwnedWorkPhase.RUNNING
+    assert len(results) == 1
+    result = results[0]
+    if cancel:
+        assert result.failed
+        assert result.error_type is ErrorType.CANCELLED
+        assert service.get_owned_operation(operation.operation_id).phase is (
+            OwnedWorkPhase.CANCELLED
+        )
+    else:
+        assert result.ok
+    return snapshot, result
+
+
 def test_cached_bids_review_publishes_cancellable_metadata_materialization_stage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -190,7 +226,7 @@ def test_cached_bids_review_publishes_cancellable_metadata_materialization_stage
         if kwargs.get("materialize") is not True:
             return original_bids_summary(*args, **kwargs)
         materialization_started.set()
-        assert release_materialization.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        assert release_materialization.wait(timeout=THREAD_WATCHDOG_SECONDS)
         return original_bids_summary(*args, **kwargs)
 
     monkeypatch.setattr(
@@ -200,36 +236,22 @@ def test_cached_bids_review_publishes_cancellable_metadata_materialization_stage
     )
     command = _subject_review(tmp_path, "02")
     operation = service.begin_owned_operation(command)
-    results = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    snapshot, cancelled = _review_at_checkpoint(
+        service,
+        command,
+        operation,
+        started=materialization_started,
+        release=release_materialization,
         name="cached-bids-review-cancel",
+        cancel=True,
     )
 
-    worker.start()
-    assert materialization_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-    snapshot = service.get_owned_operation(operation.operation_id)
-    assert service.cancel_owned_operation(operation.operation_id) is True
-    release_materialization.set()
-    worker.join(timeout=_THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
-    assert snapshot.phase is OwnedWorkPhase.RUNNING
     assert snapshot.stage == "Materializing BIDS review metadata"
     assert snapshot.completed == 0
     assert snapshot.total == 8
-    assert len(results) == 1
-    cancelled = results[0]
-    assert cancelled.failed
-    assert cancelled.error_type is ErrorType.CANCELLED
     assert cancelled.diagnostics["state_preserved"] is True
     assert cancelled.changed_state.interpretation_changed is False
     assert service.get_view_publication() == before
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.CANCELLED
-    )
 
 
 def test_bids_review_advances_progress_before_slow_channel_metadata_read(
@@ -256,7 +278,7 @@ def test_bids_review_advances_progress_before_slow_channel_metadata_read(
     def _blocking_channel_read(path: Path):
         if path.name.endswith("_channels.tsv"):
             channel_read_started.set()
-            assert release_channel_read.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+            assert release_channel_read.wait(timeout=THREAD_WATCHDOG_SECONDS)
         return original_read_tsv(path)
 
     monkeypatch.setattr(
@@ -265,28 +287,18 @@ def test_bids_review_advances_progress_before_slow_channel_metadata_read(
         _blocking_channel_read,
     )
     command = _subject_review(tmp_path, "02")
-    operation = service.begin_owned_operation(command)
-    results = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    snapshot, _result = _review_at_checkpoint(
+        service,
+        command,
+        service.begin_owned_operation(command),
+        started=channel_read_started,
+        release=release_channel_read,
         name="bids-review-progress",
     )
 
-    worker.start()
-    assert channel_read_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-    snapshot = service.get_owned_operation(operation.operation_id)
-    release_channel_read.set()
-    worker.join(timeout=_THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
-    assert snapshot.phase is OwnedWorkPhase.RUNNING
     assert snapshot.stage == "Materializing BIDS review metadata"
     assert snapshot.completed == 7
     assert snapshot.total == 10
-    assert len(results) == 1
-    assert results[0].ok
 
 
 def test_bids_review_checkpoints_before_slow_metadata_preparation(
@@ -312,7 +324,7 @@ def test_bids_review_checkpoints_before_slow_metadata_preparation(
         ):
             block_first_call = False
             preparation_started.set()
-            assert release_preparation.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+            assert release_preparation.wait(timeout=THREAD_WATCHDOG_SECONDS)
         return original_canonical_paths(values)
 
     monkeypatch.setattr(
@@ -322,35 +334,22 @@ def test_bids_review_checkpoints_before_slow_metadata_preparation(
     )
     command = _subject_review(tmp_path, "02")
     operation = service.begin_owned_operation(command)
-    results = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    snapshot, _cancelled = _review_at_checkpoint(
+        service,
+        command,
+        operation,
+        started=preparation_started,
+        release=release_preparation,
         name="bids-review-metadata-preparation-progress",
+        cancel=True,
     )
 
-    worker.start()
-    assert preparation_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-    snapshot = service.get_owned_operation(operation.operation_id)
-    assert service.cancel_owned_operation(operation.operation_id) is True
-    release_preparation.set()
-    worker.join(timeout=_THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
-    assert snapshot.phase is OwnedWorkPhase.RUNNING
     assert snapshot.stage == "Materializing BIDS review metadata"
     assert snapshot.completed == 1
     assert snapshot.total == 8
     assert (
         snapshot.updated_at_monotonic - snapshot.started_at_monotonic
-        < _THREAD_WATCHDOG_SECONDS
-    )
-    assert len(results) == 1
-    assert results[0].failed
-    assert results[0].error_type is ErrorType.CANCELLED
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.CANCELLED
+        < THREAD_WATCHDOG_SECONDS
     )
 
 
@@ -400,7 +399,7 @@ def test_bids_review_publishes_candidate_preparation_before_slow_label_review(
 
     def _blocking_build_candidate(*args, **kwargs):
         candidate_started.set()
-        assert release_candidate.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        assert release_candidate.wait(timeout=THREAD_WATCHDOG_SECONDS)
         return original_build_candidate(*args, **kwargs)
 
     monkeypatch.setattr(
@@ -409,26 +408,16 @@ def test_bids_review_publishes_candidate_preparation_before_slow_label_review(
         _blocking_build_candidate,
     )
     command = _subject_review(tmp_path, "02")
-    operation = service.begin_owned_operation(command)
-    results = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
+    snapshot, _result = _review_at_checkpoint(
+        service,
+        command,
+        service.begin_owned_operation(command),
+        started=candidate_started,
+        release=release_candidate,
         name="bids-review-candidate-progress",
     )
 
-    worker.start()
-    assert candidate_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-    snapshot = service.get_owned_operation(operation.operation_id)
-    release_candidate.set()
-    worker.join(timeout=_THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
-    assert snapshot.phase is OwnedWorkPhase.RUNNING
     assert snapshot.stage == "Preparing interpretation candidate"
     assert snapshot.indeterminate is True
     assert snapshot.completed is None
     assert snapshot.total is None
-    assert len(results) == 1
-    assert results[0].ok

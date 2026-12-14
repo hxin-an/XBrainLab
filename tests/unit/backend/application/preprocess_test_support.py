@@ -18,6 +18,7 @@ from XBrainLab.backend.application.bids_montage_preparation import (
     MontagePreparationSnapshot,
 )
 from XBrainLab.backend.application.state import PreparedCommandBoundary
+from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.dataset.recording import Raw
 
 
@@ -117,7 +118,10 @@ def _reviewed_boundary(reviewed) -> PreparedCommandBoundary:
     )
 
 
-def settle_reviewed_montage(service: ApplicationService) -> PreparedCommandBoundary:
+def settle_montage_after_capture(
+    service: ApplicationService,
+) -> ApplicationViewPublication:
+    """Capture the pending layout, then advance only the montage publication."""
     montage_status = [
         MontagePreparationSnapshot.pending(
             generation=1,
@@ -126,7 +130,6 @@ def settle_reviewed_montage(service: ApplicationService) -> PreparedCommandBound
     ]
     service.state_snapshot.montage_snapshot_provider = lambda: montage_status[0]
     reviewed = service._view_coordinator.refresh_opportunistic()
-    reviewed_boundary = _reviewed_boundary(reviewed)
     montage_status[0] = MontagePreparationSnapshot(
         state="ready",
         generation=1,
@@ -134,4 +137,4 @@ def settle_reviewed_montage(service: ApplicationService) -> PreparedCommandBound
     )
     current = service._view_coordinator.refresh_opportunistic()
     assert current.generation > reviewed.generation
-    return reviewed_boundary
+    return reviewed

@@ -18,6 +18,19 @@ def class_value_decisions(
     }
 
 
+def embedded_run_choices(filename: str, classes: dict[str, str]) -> dict:
+    """Carry the same reviewed classes at all three levels of a single run."""
+    return {
+        "label_carrier": "embedded_events",
+        "class_map": classes,
+        "internal_event_selection": {
+            "label_event_codes": list(classes),
+            "class_map": classes,
+        },
+        "run_event_mappings": {filename: classes},
+    }
+
+
 def mixed_bids_recording(tmp_path: Path, *, channels: str) -> tuple[Path, Path, Path]:
     """Write a real FIF and mixed BIDS events with the requested channel schema."""
     import mne

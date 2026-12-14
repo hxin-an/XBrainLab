@@ -78,14 +78,7 @@ def _write_publication_fixture(manifest: Path, epoch: int) -> None:
     )
 
 
-@pytest.mark.parametrize("existing", [False, True])
-def test_failed_manifest_publication_preserves_previous_artifact(
-    tmp_path, monkeypatch, existing
-):
-    manifest = tmp_path / "record"
-    if existing:
-        _write_publication_fixture(manifest, 1)
-    previous = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+def _fail_manifest_replacement(monkeypatch, manifest):
     original_replace = StableDirectoryIdentity.replace_entry
 
     def fail_manifest(identity, source, target):
@@ -96,6 +89,17 @@ def test_failed_manifest_publication_preserves_previous_artifact(
     monkeypatch.setattr(StableDirectoryIdentity, "replace_entry", fail_manifest)
     with pytest.raises(OSError, match="manifest failed"):
         _write_publication_fixture(manifest, 2)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_failed_manifest_publication_preserves_previous_artifact(
+    tmp_path, monkeypatch, existing
+):
+    manifest = tmp_path / "record"
+    if existing:
+        _write_publication_fixture(manifest, 1)
+    previous = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    _fail_manifest_replacement(monkeypatch, manifest)
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == previous
     if existing:
         payload, arrays = read_json_npz_artifact(
@@ -292,16 +296,7 @@ def test_artifact_backup_and_restore_support_native_long_paths(tmp_path, monkeyp
     directory.mkdir()
     manifest = directory / "record"
     _write_publication_fixture(manifest, 1)
-    original_replace = StableDirectoryIdentity.replace_entry
-
-    def fail_manifest(identity, source, target):
-        if Path(target) == manifest:
-            raise OSError("manifest failed")
-        original_replace(identity, source, target)
-
-    monkeypatch.setattr(StableDirectoryIdentity, "replace_entry", fail_manifest)
-    with pytest.raises(OSError, match="manifest failed"):
-        _write_publication_fixture(manifest, 2)
+    _fail_manifest_replacement(monkeypatch, manifest)
     payload, _arrays = read_json_npz_artifact(
         manifest, expected_artifact_type="test.record"
     )

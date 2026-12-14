@@ -5,7 +5,13 @@ import pytest
 
 from tests.unit.backend.load_data.interpretation_fixtures import (
     admitted_reader,
+    copy_brainvision_recording,
     eeg_signal,
+    write_bids_levels,
+    write_external_set_header,
+)
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    metadata_field as _field,
 )
 from tests.unit.backend.path_assertions import (
     assert_filesystem_path_lists_equal,
@@ -25,23 +31,12 @@ from XBrainLab.backend.load_data.candidate import (
 )
 from XBrainLab.backend.load_data.metadata import (
     FileMetadataResolution,
-    MetadataFieldResolution,
 )
 from XBrainLab.backend.load_data.review import (
     build_interpretation_preview,
     validate_interpretation_candidate,
 )
 from XBrainLab.backend.load_data.scan import ScanResult
-
-
-def _field(name: str, value: str | None = None) -> MetadataFieldResolution:
-    return MetadataFieldResolution(
-        field=name,
-        value=value,
-        source="test",
-        decision="safe" if value else "needs_confirmation",
-        reason="test",
-    )
 
 
 def _class_value_decision(class_name: str) -> dict[str, object]:
@@ -683,16 +678,7 @@ def test_excluded_label_carrier_full_path_does_not_remove_duplicate_basename(
 
 
 def test_build_interpretation_candidate_uses_bids_levels_as_suggestions_only(tmp_path):
-    events = tmp_path / "sub-01_task-mi_events.tsv"
-    sidecar = tmp_path / "sub-01_task-mi_events.json"
-    events.write_text(
-        "onset\tduration\ttrial_type\n0.0\t1.0\tleft\n1.0\t1.0\tright\n",
-        encoding="utf-8",
-    )
-    sidecar.write_text(
-        '{"trial_type":{"Levels":{"left":"Left hand","right":"Right hand"}}}',
-        encoding="utf-8",
-    )
+    events = write_bids_levels(tmp_path)
 
     candidate = _candidate(
         _events_scan(events),
@@ -1049,23 +1035,10 @@ def test_duplicate_basename_required_label_carrier_requires_explicit_remap(
 
 
 def test_resource_scope_includes_referenced_eeglab_external_data(tmp_path: Path):
-    from scipy.io import savemat
-
     set_path = tmp_path / "subject.set"
     fdt_path = tmp_path / "Signal-Case.FDT"
     fdt_path.write_bytes(b"\0" * (2 * 20 * 4))
-    savemat(
-        set_path,
-        {
-            "EEG": {
-                "data": fdt_path.name,
-                "nbchan": 2.0,
-                "pnts": 20.0,
-                "trials": 1.0,
-            }
-        },
-        do_compression=True,
-    )
+    write_external_set_header(set_path, fdt_path, points=20, compressed=True)
 
     scope = resolve_interpretation_resource_scope(
         _scan(eeg_files=[str(set_path)], label_carriers=[]),
@@ -1193,23 +1166,11 @@ def test_candidate_rebinds_changed_brainvision_reference_to_admitted_scope(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fixture_root = (
-        Path(__file__).resolve().parents[4]
-        / "tests"
-        / "fixtures"
-        / "data"
-        / "multiformat"
-    )
-    stem = "A01T-mini-real"
-    copied_paths: list[str] = []
-    for suffix in (".vhdr", ".eeg", ".vmrk"):
-        source = fixture_root / f"{stem}{suffix}"
-        target = tmp_path / source.name
-        target.write_bytes(source.read_bytes())
-        copied_paths.append(str(target))
-    vhdr_path = tmp_path / f"{stem}.vhdr"
+    vhdr_path, signal, marker = copy_brainvision_recording(tmp_path)
+    copied_paths = [str(path) for path in (vhdr_path, signal, marker)]
+    stem = vhdr_path.stem
     changed_eeg_path = tmp_path / "changed.eeg"
-    changed_eeg_path.write_bytes((tmp_path / f"{stem}.eeg").read_bytes())
+    changed_eeg_path.write_bytes(signal.read_bytes())
     reader = admitted_reader(copied_paths, monkeypatch)
     vhdr_path.write_text(
         vhdr_path.read_text(encoding="utf-8").replace(
@@ -1591,19 +1552,7 @@ def _event_order_candidate(
         "768": "768" if "anchor" in selection else "trial start",
     }
 
-    def read_events(_path):
-        return {
-            "events": {
-                code: {"count": count, "description": descriptions.get(code, code)}
-                for code, count in counts.items()
-            }
-        }
-
-    monkeypatch.setattr(
-        data_interpretation_internal_events,
-        "_read_internal_events_for_file",
-        read_events,
-    )
+    stub_internal_event_counts(monkeypatch, counts, descriptions=descriptions)
     choice = {"label_field": "classlabel", "placement_method": "eeg_event", **selection}
     return _candidate(
         _gdf_scan(label_path),

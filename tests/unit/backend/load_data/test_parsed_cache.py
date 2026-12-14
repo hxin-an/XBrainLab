@@ -25,6 +25,7 @@ from XBrainLab.backend.load_data.metadata import (
 )
 from XBrainLab.backend.load_data.parsed_cache import (
     ParsedContentCache,
+    ParsedDelimitedTable,
     default_parsed_content_cache,
 )
 from XBrainLab.backend.load_data.resource_reader import (
@@ -89,6 +90,23 @@ def test_returned_json_cannot_mutate_cached_truth() -> None:
     assert repeated["trial_type"]["Levels"]["1"] == "Left"
 
 
+def _use_reliable_change_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        data_interpretation_parsed_cache,
+        "_STAT_CHANGE_TIME_IS_RELIABLE",
+        True,
+    )
+
+
+def _write_complete_events_table(tmp_path: Path) -> Path:
+    events = tmp_path / "sub-01_task-mi_events.tsv"
+    events.write_text(
+        "onset\tduration\ttrial_type\tvalue\n0\t1\tleft\t1\n1\t1\tright\t2\n",
+        encoding="utf-8",
+    )
+    return events
+
+
 def test_path_cache_reuses_unchanged_bytes_and_invalidates_changed_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -96,24 +114,18 @@ def test_path_cache_reuses_unchanged_bytes_and_invalidates_changed_file(
     cache = ParsedContentCache(max_entries=8, max_retained_bytes=16_384)
     path = tmp_path / "events.tsv"
     path.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
-    monkeypatch.setattr(
-        data_interpretation_parsed_cache,
-        "_STAT_CHANGE_TIME_IS_RELIABLE",
-        True,
-    )
+    _use_reliable_change_time(monkeypatch)
 
-    first = cache.delimited_table_from_path(
-        path,
-        delimiter="\t",
-        parser_id="bids-events-table",
-        schema_version=1,
-    )
-    repeated = cache.delimited_table_from_path(
-        path,
-        delimiter="\t",
-        parser_id="bids-events-table",
-        schema_version=1,
-    )
+    def read_table() -> ParsedDelimitedTable:
+        return cache.delimited_table_from_path(
+            path,
+            delimiter="\t",
+            parser_id="bids-events-table",
+            schema_version=1,
+        )
+
+    first = read_table()
+    repeated = read_table()
     assert first.dict_rows() == repeated.dict_rows()
     assert cache.diagnostics()["file_read_count"] == 1
     projected = first.dict_rows()
@@ -121,12 +133,7 @@ def test_path_cache_reuses_unchanged_bytes_and_invalidates_changed_file(
     assert repeated.dict_rows()[0]["trial_type"] == "left"
 
     path.write_text("onset\ttrial_type\n0\tfoot\n", encoding="utf-8")
-    changed = cache.delimited_table_from_path(
-        path,
-        delimiter="\t",
-        parser_id="bids-events-table",
-        schema_version=1,
-    )
+    changed = read_table()
 
     assert changed.dict_rows()[0]["trial_type"] == "foot"
     assert cache.diagnostics()["file_read_count"] == 2
@@ -258,16 +265,8 @@ def test_match_labels_reuses_one_complete_events_table(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    events = tmp_path / "sub-01_task-mi_events.tsv"
-    events.write_text(
-        "onset\tduration\ttrial_type\tvalue\n0\t1\tleft\t1\n1\t1\tright\t2\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(
-        data_interpretation_parsed_cache,
-        "_STAT_CHANGE_TIME_IS_RELIABLE",
-        True,
-    )
+    events = _write_complete_events_table(tmp_path)
+    _use_reliable_change_time(monkeypatch)
 
     first, _, _ = data_interpretation_label_carriers.review_label_carriers(
         [str(events)],
@@ -310,6 +309,17 @@ def test_changed_events_table_invalidates_match_labels_projection(
     assert changed[0]["label_value_counts"] == {"foot": 1}
 
 
+def _read_admitted_table(
+    cache: ParsedContentCache, path: Path, *, parser_id: str
+) -> ParsedDelimitedTable:
+    with data_interpretation_parsed_cache.verified_parsed_content_paths(
+        {path: _current_identity(path)}
+    ):
+        return cache.delimited_table_from_path(
+            path, delimiter="\t", parser_id=parser_id
+        )
+
+
 def test_unreliable_change_time_re_reads_same_size_middle_rewrite(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -337,14 +347,7 @@ def test_unreliable_change_time_re_reads_same_size_middle_rewrite(
         False,
     )
 
-    with data_interpretation_parsed_cache.verified_parsed_content_paths(
-        {path: _current_identity(path)}
-    ):
-        repeated = cache.delimited_table_from_path(
-            path,
-            delimiter="\t",
-            parser_id="windows-middle-rewrite",
-        )
+    repeated = _read_admitted_table(cache, path, parser_id="windows-middle-rewrite")
 
     admitted_stat = path.stat()
     path.write_text(changed, encoding="utf-8")
@@ -352,14 +355,7 @@ def test_unreliable_change_time_re_reads_same_size_middle_rewrite(
         path,
         ns=(admitted_stat.st_atime_ns, admitted_stat.st_mtime_ns),
     )
-    with data_interpretation_parsed_cache.verified_parsed_content_paths(
-        {path: _current_identity(path)}
-    ):
-        observed = cache.delimited_table_from_path(
-            path,
-            delimiter="\t",
-            parser_id="windows-middle-rewrite",
-        )
+    observed = _read_admitted_table(cache, path, parser_id="windows-middle-rewrite")
 
     assert first.dict_rows()[512]["trial_type"] == "left"
     assert repeated.dict_rows()[512]["trial_type"] == "left"
@@ -383,14 +379,7 @@ def test_new_admission_identity_cannot_reuse_an_old_same_path_binding(
     )
 
     path.write_text("onset\ttrial_type\n0\tfoot\n", encoding="utf-8")
-    with data_interpretation_parsed_cache.verified_parsed_content_paths(
-        {path: _current_identity(path)}
-    ):
-        changed = cache.delimited_table_from_path(
-            path,
-            delimiter="\t",
-            parser_id="new-admission",
-        )
+    changed = _read_admitted_table(cache, path, parser_id="new-admission")
 
     assert first.dict_rows()[0]["trial_type"] == "left"
     assert changed.dict_rows()[0]["trial_type"] == "foot"
@@ -405,11 +394,7 @@ def test_label_plan_and_strict_bids_review_share_one_table_parse(
         "onset\tduration\ttrial_type\n0\t1\tleft\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(
-        data_interpretation_parsed_cache,
-        "_STAT_CHANGE_TIME_IS_RELIABLE",
-        True,
-    )
+    _use_reliable_change_time(monkeypatch)
 
     data_interpretation_label_carriers.review_label_carriers(
         [str(events)],
@@ -433,11 +418,7 @@ def test_admitted_review_groups_avoid_per_projection_file_reopens(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    events = tmp_path / "sub-01_task-mi_events.tsv"
-    events.write_text(
-        "onset\tduration\ttrial_type\tvalue\n0\t1\tleft\t1\n1\t1\tright\t2\n",
-        encoding="utf-8",
-    )
+    events = _write_complete_events_table(tmp_path)
     resolved = str(events.resolve())
     reader = AdmittedResourceReader.from_resource_preflight(
         [resolved],
@@ -469,11 +450,7 @@ def test_admitted_review_groups_avoid_per_projection_file_reopens(
         return real_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", _counted_open)
-    monkeypatch.setattr(
-        data_interpretation_parsed_cache,
-        "_STAT_CHANGE_TIME_IS_RELIABLE",
-        True,
-    )
+    _use_reliable_change_time(monkeypatch)
 
     data_interpretation_label_carriers.review_label_carriers(
         [resolved],
@@ -506,11 +483,7 @@ def test_dataset_description_reuses_parse_and_changed_content_invalidates(
         '{"Name":"First","BIDSVersion":"1.9.0"}',
         encoding="utf-8",
     )
-    monkeypatch.setattr(
-        data_interpretation_parsed_cache,
-        "_STAT_CHANGE_TIME_IS_RELIABLE",
-        True,
-    )
+    _use_reliable_change_time(monkeypatch)
 
     first, first_issue = _read_bids_dataset_description(
         description,

@@ -30,6 +30,26 @@ def test_get_application_service_caches_service_on_study():
     replacement.close()
 
 
+def test_failed_runtime_initialization_is_not_cached_and_can_retry(monkeypatch):
+    study = Study()
+
+    def fail(*args):
+        raise RuntimeError("initialization failed")
+
+    with monkeypatch.context() as temporary:
+        temporary.setattr(ApplicationService, "__init__", fail)
+        with pytest.raises(RuntimeError, match="initialization failed"):
+            get_application_service(study)
+    assert get_initialized_application_service(study) is None
+    service = get_application_service(study)
+    try:
+        assert service.study is study
+        assert get_initialized_application_service(study) is service
+        assert get_application_service(study) is service
+    finally:
+        service.close()
+
+
 def test_get_initialized_application_service_never_constructs_runtime():
     study = Study()
 

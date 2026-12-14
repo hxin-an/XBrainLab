@@ -3,6 +3,10 @@ from pathlib import Path
 
 import pytest
 
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    write_bids_level_files,
+    write_bids_levels,
+)
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
 from XBrainLab.backend.load_data import label_carriers
@@ -357,16 +361,7 @@ def test_mat_interval_preview_reads_once_per_review(tmp_path, monkeypatch):
 
 
 def test_bids_events_json_levels_are_suggestions_not_classes(tmp_path):
-    events = tmp_path / "sub-01_task-mi_events.tsv"
-    sidecar = tmp_path / "sub-01_task-mi_events.json"
-    events.write_text(
-        "onset\tduration\ttrial_type\n0.0\t1.0\tleft\n1.0\t1.0\tright\n",
-        encoding="utf-8",
-    )
-    sidecar.write_text(
-        '{"trial_type":{"Levels":{"left":"Left hand","right":"Right hand"}}}',
-        encoding="utf-8",
-    )
+    events = write_bids_levels(tmp_path)
 
     plan = _label_plan(events, label_field="trial_type", anchor="onset")
 
@@ -846,14 +841,7 @@ def test_inherited_bids_levels_are_suggestions_not_classes(tmp_path):
     eeg_dir.mkdir(parents=True)
     events = eeg_dir / "sub-01_task-mi_run-1_events.tsv"
     inherited_sidecar = bids_root / "task-mi_events.json"
-    events.write_text(
-        "onset\tduration\ttrial_type\n0.0\t1.0\tleft\n1.0\t1.0\tright\n",
-        encoding="utf-8",
-    )
-    inherited_sidecar.write_text(
-        '{"trial_type":{"Levels":{"left":"Left hand","right":"Right hand"}}}',
-        encoding="utf-8",
-    )
+    write_bids_level_files(events, inherited_sidecar)
 
     plan = _label_plan(events, label_field="trial_type", anchor="onset")
 

@@ -4,9 +4,9 @@ import mne
 import numpy as np
 import pytest
 
+from tests.unit.backend.recording_fixtures import reviewed_rest_epoch
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.preprocessor.resample import Resample
-from XBrainLab.backend.preprocessor.time_epoch import TimeEpoch
 
 
 @pytest.mark.parametrize("first_samp", [0, 500])
@@ -32,16 +32,7 @@ def test_resample_keeps_last_sample_event_inside_recording(first_samp):
 
 
 def test_epoch_resample_rejects_changed_event_grid_without_mutating_source(monkeypatch):
-    source = Raw(
-        "reviewed-source.fif",
-        mne.io.RawArray(
-            np.zeros((1, 500)),
-            mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg"),
-            verbose=False,
-        ),
-    )
-    source.set_event(np.asarray([[100, 0, 1]]), {"rest": 1})
-    epoched = TimeEpoch([source]).data_preprocess(None, None, 0.0, 0.99)[0]
+    epoched = reviewed_rest_epoch()
     events = epoched.get_mne().events.copy()
     metadata = epoched.get_mne().metadata.copy()
     original_resample = mne.BaseEpochs.resample

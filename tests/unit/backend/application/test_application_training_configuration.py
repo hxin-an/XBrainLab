@@ -371,14 +371,17 @@ def test_only_receipted_adjustment_survives_configure_snapshot_and_reopen(
 
 def test_get_training_recommendation_does_not_touch_payload_or_resource_queries():
     service = ApplicationService(Study())
-    epoch_get_data = MagicMock(
-        side_effect=AssertionError("recommendation materialized epoch payload")
-    )
-    get_epoch_data = MagicMock(return_value=SimpleNamespace(get_data=epoch_get_data))
-    service.study.data_manager.datasets = [
-        SimpleNamespace(name="payload-trap", get_epoch_data=get_epoch_data)
-    ]
 
+    class UnreadableDataset:
+        @property
+        def epoch_data(self):
+            pytest.fail("Recommendation reached the live EEG payload")
+
+        def get_epoch_data(self):
+            return self.epoch_data
+
+    service.study.data_manager.datasets = [UnreadableDataset()]
+    publication = service.get_view_publication()
     with (
         patch.object(ResourceChecker, "check_training_config_safe") as resource_check,
         patch.object(ResourceChecker, "get_gpu_vram_status") as gpu_query,
@@ -399,8 +402,7 @@ def test_get_training_recommendation_does_not_touch_payload_or_resource_queries(
         recommendation = service.get_training_recommendation()
 
     assert recommendation.is_starting_point is True
-    get_epoch_data.assert_not_called()
-    epoch_get_data.assert_not_called()
+    assert service.get_view_publication().revision == publication.revision
     resource_check.assert_not_called()
     gpu_query.assert_not_called()
     direct_estimator.assert_not_called()

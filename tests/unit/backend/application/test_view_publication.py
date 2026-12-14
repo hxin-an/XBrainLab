@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.summary_data import raw_summary_row
 from XBrainLab.backend.application.commands import QueryStateCommand
 from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.application.state import ApplicationStateSnapshot
@@ -603,21 +604,7 @@ def test_application_service_publication_captures_detached_data_summary_rows(
 ) -> None:
     """Visible aggregate summaries must share the committed view revision."""
     service = ApplicationService(Study())
-    raw_rows = [
-        {
-            "filepath": "/data/sub-01.edf",
-            "filename": "sub-01.edf",
-            "subject": "01",
-            "session": "baseline",
-            "n_channels": 22,
-            "sampling_frequency": 250.0,
-            "epochs_length": 0,
-            "is_raw": True,
-            "event": {"count": 48, "labels": ["left", "right"]},
-            "highpass": 1.0,
-            "lowpass": 40.0,
-        }
-    ]
+    raw_rows = [raw_summary_row()]
     monkeypatch.setattr(service.dataset, "get_loaded_data_rows", lambda: raw_rows)
     monkeypatch.setattr(service.dataset, "get_preprocessed_data_rows", list)
 

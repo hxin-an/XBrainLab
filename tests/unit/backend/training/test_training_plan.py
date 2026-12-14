@@ -59,6 +59,7 @@ from XBrainLab.backend.training.training_plan import (
     TrainRecord,
 )
 from XBrainLab.backend.utils import set_seed
+from XBrainLab.backend.utils.seed import get_random_state
 
 epoch_template = plan_fixtures.epoch_template
 epochs = plan_fixtures.epochs
@@ -91,28 +92,6 @@ def _mark_process_local_evaluation_pause(record) -> None:
     """Represent completed in-memory training that still needs evaluation."""
     record.start_timestamp = 1.0
     record.end_timestamp = 2.0
-
-
-class _FakeCudaTensor(torch.Tensor):
-    """CPU-backed optimizer tensor that records a logical CUDA-to-CPU move."""
-
-    @staticmethod
-    def __new__(cls, value: torch.Tensor) -> "_FakeCudaTensor":
-        return torch.Tensor._make_subclass(  # pyright: ignore[reportPrivateUsage]
-            cls,
-            value,
-            value.requires_grad,
-        )
-
-    @property
-    def device(self) -> torch.device:
-        return torch.device("cuda")
-
-    def to(self, *args, **kwargs) -> torch.Tensor:
-        device = kwargs.get("device", args[0] if args else None)
-        if device is not None and torch.device(device).type == "cpu":
-            return self.as_subclass(torch.Tensor)
-        return super().to(*args, **kwargs)
 
 
 def _gradient_training_manager(base_holder):
@@ -386,15 +365,16 @@ def test_explicit_seed_derives_repeat_seeds_before_model_creation(
     )
 
 
-def test_explicit_repeat_seed_owns_each_data_loader_rng(
-    model_holder,
-    dataset,
-    training_option,
-):
+@pytest.fixture
+def seeded_plan(model_holder, dataset, training_option):
     training_option.repeat_num = 2
     training_option.seed = 8128
     training_option.validate()
-    holder = TrainingPlanHolder(model_holder, dataset, training_option, {})
+    return TrainingPlanHolder(model_holder, dataset, training_option, {})
+
+
+def test_explicit_repeat_seed_owns_each_data_loader_rng(seeded_plan):
+    holder = seeded_plan
 
     for repeat_index, record in enumerate(holder.get_plans()):
         expected_seed = 8128 + repeat_index
@@ -414,15 +394,8 @@ def test_explicit_repeat_seed_owns_each_data_loader_rng(
         assert list(train_loader.sampler) == expected_order
 
 
-def test_each_fresh_repeat_reapplies_seed_before_stochastic_training(
-    model_holder,
-    dataset,
-    training_option,
-):
-    training_option.repeat_num = 2
-    training_option.seed = 8128
-    training_option.validate()
-    holder = TrainingPlanHolder(model_holder, dataset, training_option, {})
+def test_each_fresh_repeat_reapplies_seed_before_stochastic_training(seeded_plan):
+    holder = seeded_plan
     events = []
     expected_draws = {
         seed: torch.rand((), generator=torch.Generator().manual_seed(seed)).item()
@@ -492,14 +465,20 @@ def test_partial_repeat_cannot_resume_without_optimizer_and_loader_state(
     record.start_timestamp, record.end_timestamp = timestamps
 
     def unexpected(*_args, **_kwargs):
-        pytest.fail("A partial run resumed or touched its RNG, loader or training loop")
+        pytest.fail("A partial run opened its loader or entered the training loop")
 
-    monkeypatch.setattr("XBrainLab.backend.training.training_plan.set_seed", unexpected)
-    monkeypatch.setattr(record, "resume", unexpected)
     monkeypatch.setattr(base_holder, "get_loader", unexpected)
     monkeypatch.setattr(base_holder, "train_one_epoch", unexpected)
-    with pytest.raises(RuntimeError, match="cannot be resumed reproducibly"):
-        base_holder.train_one_repeat(record)
+    # Advance from the saved seed, so a reset to that same seed is observable.
+    with torch.random.fork_rng(devices=[]):
+        torch.rand(1)
+        before = get_random_state(include_cuda=False)
+        with pytest.raises(RuntimeError, match="cannot be resumed reproducibly"):
+            base_holder.train_one_repeat(record)
+        after = get_random_state(include_cuda=False)
+        assert before[0].equal(after[0])
+        assert before[1] == after[1]
+        np.testing.assert_equal(before[2], after[2])
     assert (record.start_timestamp, record.end_timestamp) == timestamps
 
 
@@ -1168,8 +1147,8 @@ def test_safe_move_to_cpu_releases_model_and_optimizer_gpu_state(base_holder):
     optimizer = record.optim
     parameter = next(record.model.parameters())
     optimizer.state[parameter] = {
-        "exp_avg": _FakeCudaTensor(torch.ones_like(parameter)),
-        "exp_avg_sq": _FakeCudaTensor(torch.ones_like(parameter)),
+        "exp_avg": plan_fixtures.FakeCudaTensor(torch.ones_like(parameter)),
+        "exp_avg_sq": plan_fixtures.FakeCudaTensor(torch.ones_like(parameter)),
     }
 
     with patch.object(record.model, "cpu", wraps=record.model.cpu) as move_model:
@@ -1799,20 +1778,24 @@ def test_saliency_update_does_not_open_test_split_before_training_finishes(
     record = base_holder.get_plans()[0]
     assert record.is_finished() is False
 
+    # With no checkpoint the real get_eval_pair would raise. Guard the
+    # data and inference boundaries as well as checking the published result.
+    assert record.selected_evaluation_state() is None
     with (
         patch.object(base_holder, "get_loader") as get_loader,
-        patch.object(base_holder, "get_eval_pair") as get_eval_pair,
         patch.object(Evaluator, "evaluate") as evaluate,
         patch.object(attribution, "evaluate_with_saliency") as evaluate_with_saliency,
     ):
         prepared = base_holder.prepare_saliency_update(
             {"SmoothGrad": {"nt_samples": 1}}
         )
+        assert prepared.plan.records == ()
+        assert prepared.eval_records == ()
         publish_prepared_saliency_updates([prepared])
 
     assert base_holder.saliency_params == {"SmoothGrad": {"nt_samples": 1}}
+    assert record.eval_record is None
     get_loader.assert_not_called()
-    get_eval_pair.assert_not_called()
     evaluate.assert_not_called()
     evaluate_with_saliency.assert_not_called()
 

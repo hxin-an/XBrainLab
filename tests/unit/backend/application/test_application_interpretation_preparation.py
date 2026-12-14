@@ -5,14 +5,14 @@ from __future__ import annotations
 import os
 import time
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
 from pathlib import Path
 from threading import Event
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
+from tests.split_data import materialized_dataset, split_epochs
 from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
     _paused_command,
@@ -20,6 +20,7 @@ from tests.unit.backend.application.application_test_support import (
     _review_replacement,
     _review_rest_recording,
     _use_test_raw_factory,
+    assert_training_publication_restored,
 )
 from tests.unit.backend.application.preprocess_test_support import (
     _apply_reviewed_epoch_fixture,
@@ -29,6 +30,8 @@ from tests.unit.backend.application.preprocess_test_support import (
 from tests.unit.backend.load_data.interpretation_fixtures import (
     write_brainvision_fixture,
 )
+from tests.unit.backend.training.option_inputs import cpu_option_args
+from tests.unit.backend.training.plan_fixtures import FakeModel, prediction_record
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationService,
@@ -54,6 +57,8 @@ from XBrainLab.backend.application.owned_work import (
 )
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingOption
 from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
@@ -194,15 +199,20 @@ def test_apply_retirement_failure_restores_pipeline_and_training_history(
     replay = interpretation.state.import_replay_source()
     assert replay is not None
     previous_interpretation_id = applied.state.interpretation.latest_interpretation_id
-    record = SimpleNamespace(
-        epoch=7,
-        is_finished=lambda: True,
-        get_eval_record=lambda: None,
-        get_saliency_eval_record=lambda: None,
-        get_saved_evaluation_record=lambda _split: None,
+    options = cpu_option_args(str(tmp_path / "history"), bs=2)
+    options.update(epoch=7, seed=7)
+    history_holder = TrainingPlanHolder(
+        ModelHolder(FakeModel, {}),
+        materialized_dataset(split_epochs(stride=4, samples=4)),
+        TrainingOption(**options),
+        {},
     )
-    history_holder = MagicMock(spec=TrainingPlanHolder)
-    history_holder.get_plans.return_value = [record]
+    [record] = history_holder.get_plans()
+    record.epoch = 7
+    record.eval_record = prediction_record(
+        np.array([0, 1]), np.array([[0.8, 0.2], [0.1, 0.9]]), split="test"
+    )
+    assert record.is_finished()
     trainer = Trainer([history_holder])
     study.training_manager.trainer = trainer
     service.get_state()
@@ -260,15 +270,7 @@ def test_apply_retirement_failure_restores_pipeline_and_training_history(
         interpretation.state.checkpoint_session_state().recipe.to_dict()
         == previous_recipe
     )
-    publication_after = service.get_view_publication()
-    assert (
-        replace(
-            publication_after.state.training,
-            read_generation=publication_before.state.training.read_generation,
-        )
-        == publication_before.state.training
-    )
-    assert publication_after.training_history == publication_before.training_history
+    assert_training_publication_restored(service, publication_before)
 
 
 @pytest.mark.parametrize("previously_applied", [False, True])
@@ -371,6 +373,16 @@ def test_apply_base_exception_survives_best_effort_rollback_failure(
     assert service.get_state().interpretation.has_applied_interpretation is False
 
 
+def _service_with_previous_recording(tmp_path: Path):
+    old_path = tmp_path / "previous.fif"
+    old_path.write_bytes(b"previous EEG identity")
+    old_raw = _minimal_raw(old_path)
+    study = Study()
+    study.set_loaded_data_list([old_raw], force_update=True)
+    service = ApplicationService(study)
+    return service, old_raw
+
+
 def _review_two_recordings(
     tmp_path: Path,
 ) -> tuple[ApplicationService, ApplyInterpretationCommand, list[Path]]:
@@ -383,12 +395,7 @@ def _review_two_recordings(
     for path in recording_paths:
         path.write_bytes(b"reviewed EEG identity")
 
-    old_path = tmp_path / "previous.fif"
-    old_path.write_bytes(b"previous EEG identity")
-    old_raw = _minimal_raw(old_path)
-    study = Study()
-    study.set_loaded_data_list([old_raw], force_update=True)
-    service = ApplicationService(study)
+    service, _previous = _service_with_previous_recording(tmp_path)
     candidate_id = _review_replacement(service, *recording_paths)
     return (
         service,
@@ -449,6 +456,7 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
         cancelled = service.cancel_owned_operation(operation.operation_id)
         cancel_elapsed = time.monotonic() - started_at
     assert command_lock_available is True
+    assert operation.cancellable is True
     assert cancelled is True
     assert cancel_elapsed < 0.1
     assert progress_during_second_load.stage == "Loading EEG recording 2 of 2"
@@ -598,12 +606,8 @@ def test_apply_commit_rejects_same_value_interpretation_revision_change(
     source_dir.mkdir()
     eeg_path = source_dir / "subject01_run1.fif"
     eeg_path.write_bytes(b"reviewed EEG identity")
-    old_path = tmp_path / "previous.fif"
-    old_path.write_bytes(b"previous EEG identity")
-    old_raw = _minimal_raw(old_path)
-    study = Study()
-    study.set_loaded_data_list([old_raw], force_update=True)
-    service = ApplicationService(study)
+    service, old_raw = _service_with_previous_recording(tmp_path)
+    study = service.study
     _use_test_raw_factory(service)
     candidate_id = _review_replacement(service, eeg_path)
     interpretation = service.interpretation
@@ -1145,12 +1149,8 @@ def test_apply_interpretation_rehashes_content_before_short_commit_admission(
     assert len(reviewed_bytes) == len(rewritten_bytes)
     eeg_path.write_bytes(reviewed_bytes)
     _set_reproducible_mtime(eeg_path)
-    old_path = tmp_path / "previous.fif"
-    old_path.write_bytes(b"previous EEG identity")
-    old_raw = _minimal_raw(old_path)
-    study = Study()
-    study.set_loaded_data_list([old_raw], force_update=True)
-    service = ApplicationService(study)
+    service, old_raw = _service_with_previous_recording(tmp_path)
+    study = service.study
     _use_test_raw_factory(service)
 
     candidate_id = _review_replacement(service, eeg_path)
@@ -1387,7 +1387,6 @@ def test_brainvision_apply_uses_only_reviewed_marker(
 def test_eeglab_apply_uses_reviewed_external_samples(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    import numpy as np
     from scipy.io import savemat
 
     header = tmp_path / "subject.set"

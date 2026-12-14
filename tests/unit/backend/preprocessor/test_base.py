@@ -3,6 +3,7 @@ from threading import Event, Thread, current_thread
 import numpy as np
 import pytest
 
+from tests.unit.backend.preprocessor.cancellation import cancel_during_second_recording
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
     OwnedWorkKind,
@@ -63,44 +64,21 @@ def test_multi_recording_preprocess_reports_progress_and_stops_at_checkpoint(raw
     rows = [raw, raw.copy(), raw.copy()]
     for index, row in enumerate(rows):
         row.set_subject_name(str(index))
-    registry = OwnedWorkRegistry()
-    operation = registry.begin(OwnedWorkKind.PREPROCESS, cancellable=True)
-    cancellation_errors: list[OwnedOperationCancelledError] = []
-    thread_errors: list[BaseException] = []
-
-    def run_preprocess() -> None:
-        try:
-            with registry.bind(operation.operation_id):
-                registry.claim_start(operation.operation_id)
-                CancellablePreprocessor(rows).data_preprocess()
-        except OwnedOperationCancelledError as exc:
-            cancellation_errors.append(exc)
-        except BaseException as exc:
-            thread_errors.append(exc)
-
-    worker = Thread(target=run_preprocess, daemon=True)
-    worker.start()
-    assert entered_second_recording.wait(timeout=2.0)
-
-    active = registry.snapshot(operation.operation_id)
-    assert active.stage == "Preprocessing EEG recordings"
-    assert active.completed == 1
-    assert active.total == 3
-    assert active.indeterminate is False
-
-    assert registry.cancel(operation.operation_id) is True
-    release_second_recording.set()
-    worker.join(timeout=2.0)
-
-    assert not worker.is_alive()
-    assert thread_errors == []
-    assert len(cancellation_errors) == 1
-    assert registry.snapshot(operation.operation_id).phase is OwnedWorkPhase.CANCELLED
+    cancel_during_second_recording(
+        OwnedWorkKind.PREPROCESS,
+        "Preprocessing EEG recordings",
+        entered_second_recording,
+        release_second_recording,
+        lambda: CancellablePreprocessor(rows).data_preprocess(),
+    )
     assert processed_subjects == ["0", "1"]
     assert all(row.get_preprocess_history() == [] for row in rows)
 
 
-def test_independent_recordings_use_at_most_two_workers_and_keep_order(raw):
+@pytest.mark.parametrize(
+    "cancel", [False, True], ids=["ordered", "cancel-before-third"]
+)
+def test_parallel_preprocessing_limits_admission_to_two_workers(raw, cancel):
     entered_two_workers = Event()
     release_workers = Event()
     started_subjects: list[str] = []
@@ -138,66 +116,33 @@ def test_independent_recordings_use_at_most_two_workers_and_keep_order(raw):
 
     worker = Thread(target=run_preprocess, daemon=True)
     worker.start()
-    assert entered_two_workers.wait(timeout=2.0)
-    assert len(started_subjects) == 2
-    release_workers.set()
-    worker.join(timeout=2.0)
+    try:
+        assert entered_two_workers.wait(timeout=2.0)
+        assert len(started_subjects) == 2
+        if cancel:
+            assert registry.cancel(operation.operation_id) is True
+    finally:
+        release_workers.set()
+        worker.join(timeout=2.0)
 
     assert not worker.is_alive()
+    if cancel:
+        assert len(errors) == 1
+        assert isinstance(errors[0], OwnedOperationCancelledError)
+        assert len(started_subjects) == 2
+        assert set(started_subjects) == {"0", "1"}
+        assert (
+            registry.snapshot(operation.operation_id).phase is OwnedWorkPhase.CANCELLED
+        )
+        assert all(row.get_preprocess_history() == [] for row in rows)
+        return
+
     assert errors == []
     assert [row.get_subject_name() for row in result] == ["0", "1", "2"]
     assert all(
         operation_id == operation.operation_id for operation_id in worker_operation_ids
     )
     assert registry.snapshot(operation.operation_id).phase is OwnedWorkPhase.COMPLETED
-
-
-def test_parallel_preprocess_cancellation_stops_unscheduled_recordings(raw):
-    entered_two_workers = Event()
-    release_workers = Event()
-    started_subjects: list[str] = []
-
-    class ParallelPreprocessor(PreprocessBase):
-        max_parallel_recordings = 2
-
-        def get_preprocess_desc(self, *_args, **_kwargs):
-            return "parallel preprocess"
-
-        def _data_preprocess(self, preprocessed_data, *_args, **_kwargs):
-            started_subjects.append(preprocessed_data.get_subject_name())
-            if len(started_subjects) == 2:
-                entered_two_workers.set()
-            assert release_workers.wait(timeout=2.0)
-
-    rows = [raw, raw.copy(), raw.copy()]
-    for index, row in enumerate(rows):
-        row.set_subject_name(str(index))
-    registry = OwnedWorkRegistry()
-    operation = registry.begin(OwnedWorkKind.PREPROCESS, cancellable=True)
-    errors: list[BaseException] = []
-
-    def run_preprocess() -> None:
-        try:
-            with registry.bind(operation.operation_id):
-                registry.claim_start(operation.operation_id)
-                ParallelPreprocessor(rows).data_preprocess()
-        except BaseException as exc:
-            errors.append(exc)
-
-    worker = Thread(target=run_preprocess, daemon=True)
-    worker.start()
-    assert entered_two_workers.wait(timeout=2.0)
-    assert registry.cancel(operation.operation_id) is True
-    release_workers.set()
-    worker.join(timeout=2.0)
-
-    assert not worker.is_alive()
-    assert len(errors) == 1
-    assert isinstance(errors[0], OwnedOperationCancelledError)
-    assert len(started_subjects) == 2
-    assert set(started_subjects) == {"0", "1"}
-    assert registry.snapshot(operation.operation_id).phase is OwnedWorkPhase.CANCELLED
-    assert all(row.get_preprocess_history() == [] for row in rows)
 
 
 def test_parallel_preprocess_falls_back_when_detached_rows_share_one_buffer(raw):

@@ -5,11 +5,13 @@ import os
 import shutil
 from collections import Counter
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from tests.unit.backend.load_data.interpretation_fixtures import write_bids_run
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    simulate_distinct_handle_metadata,
+    write_bids_run,
+)
 from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -573,6 +575,24 @@ def test_repeated_preview_rehashes_same_size_carrier_after_stat_identity_change(
     assert second_row["sha256"] != first_row["sha256"]
 
 
+def _assert_sidecar_rejected_before_parse(root: Path, sidecar: Path):
+    result = ApplicationService().execute(
+        ReviewInterpretationCommand(
+            source_path=str(root),
+            source_hint="bids",
+        ),
+    )
+
+    assert result.failed is True
+    diagnostics = result.diagnostics["bids_events_json"]
+    assert diagnostics["path"] == str(sidecar.resolve())
+    assert diagnostics["json_parsing_started"] is False
+    assert diagnostics["state_preserved"] is True
+    assert result.state.interpretation.has_scan_result is False
+    assert result.state.interpretation.has_candidate is False
+    return diagnostics
+
+
 def test_oversized_events_json_fails_before_parse_or_state_mutation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -591,23 +611,10 @@ def test_oversized_events_json_fails_before_parse_or_state_mutation(
         _safe_preflight,
     )
 
-    result = ApplicationService().execute(
-        ReviewInterpretationCommand(
-            source_path=str(root),
-            source_hint="bids",
-        ),
-    )
-
-    assert result.failed is True
-    diagnostics = result.diagnostics["bids_events_json"]
+    diagnostics = _assert_sidecar_rejected_before_parse(root, sidecar)
     assert diagnostics["code"] == "events_json_sidecar_too_large"
-    assert diagnostics["path"] == str(sidecar.resolve())
     assert diagnostics["admitted_bytes"] == sidecar.stat().st_size
     assert diagnostics["read_limit_bytes"] == 1_048_576
-    assert diagnostics["json_parsing_started"] is False
-    assert diagnostics["state_preserved"] is True
-    assert result.state.interpretation.has_scan_result is False
-    assert result.state.interpretation.has_candidate is False
 
 
 def test_events_json_growth_after_admission_fails_closed_before_parse(
@@ -632,24 +639,11 @@ def test_events_json_growth_after_admission_fails_closed_before_parse(
         _admit_then_grow,
     )
 
-    result = ApplicationService().execute(
-        ReviewInterpretationCommand(
-            source_path=str(root),
-            source_hint="bids",
-        ),
-    )
-
-    assert result.failed is True
-    diagnostics = result.diagnostics["bids_events_json"]
+    diagnostics = _assert_sidecar_rejected_before_parse(root, sidecar)
     assert diagnostics["code"] == "events_json_sidecar_changed_after_admission"
-    assert diagnostics["path"] == str(sidecar.resolve())
     assert diagnostics["admitted_bytes"] == admitted_bytes
     assert diagnostics["observed_bytes"] == admitted_bytes + 1
     assert diagnostics["bytes_read"] == 0
-    assert diagnostics["json_parsing_started"] is False
-    assert diagnostics["state_preserved"] is True
-    assert result.state.interpretation.has_scan_result is False
-    assert result.state.interpretation.has_candidate is False
 
 
 def test_events_json_is_accounted_as_scan_metadata_by_ram_preflight(
@@ -755,29 +749,10 @@ def test_reader_allows_same_content_when_path_and_handle_metadata_differ(
     sidecar = tmp_path / "task-mi_events.json"
     sidecar.write_bytes(b'{"a":1}')
     reader = bids_resources.BidsEventsJsonReader.from_paths([str(sidecar)])
-    original_stat = sidecar.stat()
-
-    def _metadata_stat(*, device: int, inode: int, timestamp: int) -> SimpleNamespace:
-        return SimpleNamespace(
-            st_mode=original_stat.st_mode,
-            st_size=original_stat.st_size,
-            st_dev=device,
-            st_ino=inode,
-            st_mtime_ns=timestamp,
-            st_ctime_ns=timestamp + 1,
-        )
-
-    path_stat = _metadata_stat(device=1, inode=2, timestamp=3)
-    handle_stat = _metadata_stat(device=4, inode=5, timestamp=6)
-    real_stat = Path.stat
-
-    def _path_stat(path: Path, *args: object, **kwargs: object) -> object:
-        if path == sidecar:
-            return path_stat
-        return real_stat(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "stat", _path_stat)
-    monkeypatch.setattr(os, "fstat", lambda _descriptor: handle_stat)
+    size = sidecar.stat().st_size
+    simulate_distinct_handle_metadata(
+        monkeypatch, sidecar, path_bytes=size, handle_bytes=size
+    )
 
     assert reader.read_object(sidecar) == {"a": 1}
 

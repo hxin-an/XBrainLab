@@ -8,7 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.unit.backend.load_data.interpretation_fixtures import admitted_reader
+from tests.unit.backend.load_data.interpretation_fixtures import (
+    admitted_reader,
+    write_external_set_header,
+)
 from tests.unit.backend.path_assertions import (
     assert_filesystem_path_lists_equal,
     assert_filesystem_paths_equal,
@@ -207,23 +210,10 @@ def test_guard_expands_eeglab_set_to_its_admitted_external_data_file(
     tmp_path,
     monkeypatch,
 ) -> None:
-    from scipy.io import savemat
-
     set_path = tmp_path / "subject.set"
     fdt_path = tmp_path / "Arbitrary-Data.FDT"
     fdt_path.write_bytes(b"\0" * (2 * 10 * 4))
-    savemat(
-        set_path,
-        {
-            "EEG": {
-                "data": fdt_path.name,
-                "nbchan": 2.0,
-                "pnts": 10.0,
-                "trials": 1.0,
-            }
-        },
-        do_compression=True,
-    )
+    write_external_set_header(set_path, fdt_path, points=10, compressed=True)
     paths = [str(set_path), str(fdt_path)]
     reader = admitted_reader(paths, monkeypatch)
 
@@ -290,15 +280,21 @@ def test_reader_reuses_an_admitted_canonical_path_without_resolving_again(
     assert resolve_calls == 0
 
 
-def test_reader_rejects_symlink_replacement_without_opening_its_target(
-    tmp_path,
-    monkeypatch,
-) -> None:
+@pytest.fixture
+def admitted_table_and_replacement(tmp_path, monkeypatch):
     path = (tmp_path / "events.tsv").resolve()
     outside = (tmp_path / "outside.tsv").resolve()
     path.write_text("onset\tvalue\n0\tleft\n", encoding="utf-8")
     outside.write_text("onset\tvalue\n0\tEVIL\n", encoding="utf-8")
     reader = admitted_reader([str(path)], monkeypatch)
+    return reader, path, outside
+
+
+def test_reader_rejects_symlink_replacement_without_opening_its_target(
+    admitted_table_and_replacement,
+    monkeypatch,
+) -> None:
+    reader, path, outside = admitted_table_and_replacement
     path.unlink()
     try:
         path.symlink_to(outside)
@@ -325,14 +321,10 @@ def test_reader_rejects_symlink_replacement_without_opening_its_target(
 
 
 def test_reader_rejects_open_race_before_reading_replacement_target(
-    tmp_path,
+    admitted_table_and_replacement,
     monkeypatch,
 ) -> None:
-    path = (tmp_path / "events.tsv").resolve()
-    outside = (tmp_path / "outside.tsv").resolve()
-    path.write_text("onset\tvalue\n0\tleft\n", encoding="utf-8")
-    outside.write_text("onset\tvalue\n0\tEVIL\n", encoding="utf-8")
-    reader = admitted_reader([str(path)], monkeypatch)
+    reader, path, outside = admitted_table_and_replacement
     original_open = os.open
 
     def _raced_open(candidate, flags, *args, **kwargs):

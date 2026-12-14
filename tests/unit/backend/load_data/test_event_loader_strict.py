@@ -246,6 +246,17 @@ def test_timestamp_labels_preserve_existing_annotations_without_event_pollution(
     )
 
 
+def _apply_duplicate_class_rows(raw: Raw, label: str, class_name: str):
+    loader = EventLoader(raw)
+    loader.label_list = [
+        {"onset": 1.0, "duration": 0.0, "label": label},
+        {"onset": 1.0, "duration": 0.0, "label": label},
+    ]
+    events, event_id = loader.create_event({label: class_name})
+    loader.apply()
+    return events, event_id
+
+
 def test_timestamp_annotation_merge_deduplicates_and_orders_exact_rows():
     """Exact duplicates collapse and equal-onset rows have canonical order."""
     raw_mne = _generate_mne_raw(duration=5)
@@ -257,14 +268,7 @@ def test_timestamp_annotation_merge_deduplicates_and_orders_exact_rows():
         )
     )
     raw = Raw("test.fif", raw_mne)
-    loader = EventLoader(raw)
-    loader.label_list = [
-        {"onset": 1.0, "duration": 0.0, "label": "right"},
-        {"onset": 1.0, "duration": 0.0, "label": "right"},
-    ]
-
-    events, event_id = loader.create_event({"right": "Right hand"})
-    loader.apply()
+    events, event_id = _apply_duplicate_class_rows(raw, "right", "Right hand")
 
     assert events is not None
     assert len(events) == 1
@@ -442,14 +446,7 @@ def test_timestamp_out_of_range_rows_are_rejected_without_partial_clipping(row):
 def test_timestamp_exact_duplicates_dedupe_but_conflicting_class_placement_blocks():
     raw_mne = _generate_mne_raw(duration=3, first_samp=500)
     raw = Raw("dedupe.fif", raw_mne)
-    loader = EventLoader(raw)
-    loader.label_list = [
-        {"onset": 1.0, "duration": 0.0, "label": "left"},
-        {"onset": 1.0, "duration": 0.0, "label": "left"},
-    ]
-
-    events, event_id = loader.create_event({"left": "Left hand"})
-    loader.apply()
+    events, event_id = _apply_duplicate_class_rows(raw, "left", "Left hand")
 
     assert events is not None
     assert events[:, 0].tolist() == [600]

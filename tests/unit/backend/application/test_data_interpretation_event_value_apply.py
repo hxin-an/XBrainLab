@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from tests.unit.backend.load_data.interpretation_fixtures import (
+    csv_timestamp_plan,
     eeg_signal,
     reviewed_decision,
 )
@@ -207,26 +208,17 @@ def test_generic_timestamp_apply_keeps_semantic_annotations_and_class_only_event
         "onset,label\n0.5,left\n1.0,button\n1.5,bad_segment\n2.0,ignored\n",
         encoding="utf-8",
     )
-    plan = {
-        "path": str(labels),
-        "name": labels.name,
-        "format": "CSV",
-        "selected_target_file": str(eeg),
-        "selected_label_field": "label",
-        "selected_anchor": "onset",
-        "selected_duration_field": "",
-        "time_model": "seconds",
-        "placement_method": "time_field",
-        "granularity": "event",
-        "placement_review": {"status": "ready"},
-        "value_decisions": {
+    plan = csv_timestamp_plan(
+        labels,
+        eeg,
+        decisions={
             "left": _decision("stimulus", True, "Left hand"),
             "button": _decision("response", False),
             "bad_segment": _decision("artifact", False),
             "ignored": _decision("annotation", False, keep_event=False),
         },
-        "run_class_map": {"left": "Left hand"},
-    }
+        run_class_map={"left": "Left hand"},
+    )
     candidate = InterpretationCandidate(
         candidate_id="candidate-1",
         scan_id="scan-1",

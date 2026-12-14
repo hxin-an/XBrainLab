@@ -54,31 +54,46 @@ def test_label_carrier_plan_auto_resolves_generic_classlabel_series(
     assert plan["unresolved_values"] == []
 
 
-def test_mixed_bids_values_require_complete_decisions_and_levels_only_suggest(
-    tmp_path: Path,
-) -> None:
+def _scan_mixed_events(tmp_path):
     bids_root, eeg, events = mixed_bids_recording(tmp_path, channels=CHANNELS)
     scan = scan_source_path(
-        scan_id="scan-1",
-        source_path=str(bids_root),
-        source_hint="bids",
+        scan_id="scan-1", source_path=str(bids_root), source_hint="bids"
     )
+    return scan, eeg, events
 
-    incomplete = build_interpretation_candidate(
-        candidate_id="candidate-incomplete",
+
+def _mixed_candidate(scan, eeg, events, candidate_id, *, include_nonclass=True):
+    decisions = {
+        "left": event_value_choice("stimulus", True, "Left class"),
+        "right": event_value_choice("stimulus", True, "Right class"),
+    }
+    if include_nonclass:
+        decisions.update(
+            button_press=event_value_choice("response", False),
+            bad_segment=event_value_choice("artifact", False, keep_event=False),
+            boundary=event_value_choice("boundary", False),
+        )
+    return build_interpretation_candidate(
+        candidate_id=candidate_id,
         scan=scan,
         choices={
             "selected_eeg_files": [str(eeg)],
             "label_carrier_choices": {
                 str(events): {
                     **_carrier_placement_choices(),
-                    "value_decisions": {
-                        "left": event_value_choice("stimulus", True, "Left class"),
-                        "right": event_value_choice("stimulus", True, "Right class"),
-                    },
+                    "value_decisions": decisions,
                 }
             },
         },
+    )
+
+
+def test_mixed_bids_values_require_complete_decisions_and_levels_only_suggest(
+    tmp_path: Path,
+) -> None:
+    scan, eeg, events = _scan_mixed_events(tmp_path)
+    incomplete = _mixed_candidate(
+        scan, eeg, events, "candidate-incomplete", include_nonclass=False
     )
 
     incomplete_plan = incomplete.label_carrier_plan[0]
@@ -106,27 +121,7 @@ def test_mixed_bids_values_require_complete_decisions_and_levels_only_suggest(
         for reason in incomplete.blocked_reasons
     )
 
-    complete = build_interpretation_candidate(
-        candidate_id="candidate-complete",
-        scan=scan,
-        choices={
-            "selected_eeg_files": [str(eeg)],
-            "label_carrier_choices": {
-                str(events): {
-                    **_carrier_placement_choices(),
-                    "value_decisions": {
-                        "left": event_value_choice("stimulus", True, "Left class"),
-                        "right": event_value_choice("stimulus", True, "Right class"),
-                        "button_press": event_value_choice("response", False),
-                        "bad_segment": event_value_choice(
-                            "artifact", False, keep_event=False
-                        ),
-                        "boundary": event_value_choice("boundary", False),
-                    },
-                }
-            },
-        },
-    )
+    complete = _mixed_candidate(scan, eeg, events, "candidate-complete")
 
     complete_plan = complete.label_carrier_plan[0]
     assert complete.blocked_reasons == []
@@ -153,33 +148,9 @@ def test_mixed_bids_values_require_complete_decisions_and_levels_only_suggest(
 def test_channels_sidecar_change_after_preview_blocks_validation(
     tmp_path: Path,
 ) -> None:
-    bids_root, eeg, events = mixed_bids_recording(tmp_path, channels=CHANNELS)
+    scan, eeg, events = _scan_mixed_events(tmp_path)
     channels = events.with_name("sub-01_task-mi_channels.tsv")
-    scan = scan_source_path(
-        scan_id="scan-1",
-        source_path=str(bids_root),
-        source_hint="bids",
-    )
-    decisions = {
-        "left": event_value_choice("stimulus", True, "Left class"),
-        "right": event_value_choice("stimulus", True, "Right class"),
-        "button_press": event_value_choice("response", False),
-        "bad_segment": event_value_choice("artifact", False, keep_event=False),
-        "boundary": event_value_choice("boundary", False),
-    }
-    candidate = build_interpretation_candidate(
-        candidate_id="candidate-1",
-        scan=scan,
-        choices={
-            "selected_eeg_files": [str(eeg)],
-            "label_carrier_choices": {
-                str(events): {
-                    **_carrier_placement_choices(),
-                    "value_decisions": decisions,
-                }
-            },
-        },
-    )
+    candidate = _mixed_candidate(scan, eeg, events, "candidate-1")
     channels.write_text(
         "name\tstatus\nC3\tbad\nC4\tbad\n",
         encoding="utf-8",

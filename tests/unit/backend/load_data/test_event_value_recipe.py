@@ -87,15 +87,10 @@ def test_legacy_recipe_class_map_becomes_unconfirmed_migration_suggestion() -> N
     migrated = choices["label_carrier_choices"]["/data/labels.csv"]["value_decisions"]
 
     assert "class_map" not in choices
-    assert migrated == {
-        "1": {
-            "suggested_name": "left",
+    assert set(migrated) == {"1", "2"}
+    for code, label in (("1", "left"), ("2", "right")):
+        assert migrated[code] == {
+            "suggested_name": label,
             "decision_source": "legacy_recipe_class_map_suggestion",
             "provenance": "legacy_recipe:class_map",
-        },
-        "2": {
-            "suggested_name": "right",
-            "decision_source": "legacy_recipe_class_map_suggestion",
-            "provenance": "legacy_recipe:class_map",
-        },
-    }
+        }

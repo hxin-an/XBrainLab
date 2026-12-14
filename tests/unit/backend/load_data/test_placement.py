@@ -168,19 +168,7 @@ def test_shared_carrier_scopes_duplicate_basenames_by_full_target_path(
     tmp_path: Path,
 ) -> None:
     target_a, target_b, carrier = _shared_session_carrier(tmp_path)
-    internal_events = {
-        "candidate_label_events": [
-            {
-                "event_code": code,
-                "event_count": 144,
-                "file_counts": {
-                    str(target_a): 72,
-                    str(target_b): 72,
-                },
-            }
-            for code in ("769", "770", "771", "772")
-        ]
-    }
+    internal_events = _two_run_event_counts(target_a, target_b)
 
     reviewed = annotate_label_carrier_placements([carrier], internal_events)[0]
 
@@ -278,8 +266,7 @@ def test_invalid_committed_event_scope_cannot_fall_back_to_ready_preview(
     committed_case: str,
     expected_decision_code: str,
 ) -> None:
-    target_a = (tmp_path / "subject-a" / "session.gdf").resolve()
-    target_b = (tmp_path / "subject-b" / "session.gdf").resolve()
+    target_a, target_b, carrier = _shared_session_carrier(tmp_path)
     mismatched_target = (tmp_path / "other" / "session.gdf").resolve()
     if committed_case == "missing_target":
         committed_counts: object = {str(target_a): 288}
@@ -290,30 +277,10 @@ def test_invalid_committed_event_scope_cannot_fall_back_to_ready_preview(
         }
     else:
         committed_counts = {}
-    carrier = {
-        "path": str((tmp_path / "shared.mat").resolve()),
-        "selected_label_field": "classlabel",
-        "selected_target_files": [str(target_a), str(target_b)],
-        "selected_target_event_codes": ["769", "770", "771", "772"],
-        "label_row_count": 288,
-        "applied_event_counts_by_target": committed_counts,
-        "placement_method": "eeg_event",
-    }
+    carrier["applied_event_counts_by_target"] = committed_counts
     if committed_case == "aggregate_only":
         carrier["applied_event_count"] = 576
-    preview = {
-        "candidate_label_events": [
-            {
-                "event_code": code,
-                "event_count": 144,
-                "file_counts": {
-                    str(target_a): 72,
-                    str(target_b): 72,
-                },
-            }
-            for code in ("769", "770", "771", "772")
-        ]
-    }
+    preview = _two_run_event_counts(target_a, target_b)
 
     reviewed = annotate_label_carrier_placements([carrier], preview)[0]
 
@@ -322,26 +289,43 @@ def test_invalid_committed_event_scope_cannot_fall_back_to_ready_preview(
     assert "committed" in reviewed["placement_review"]["summary"].lower()
 
 
-def test_committed_zero_label_and_event_scope_is_blocked(tmp_path: Path) -> None:
-    target_a = (tmp_path / "subject-a" / "session.gdf").resolve()
-    target_b = (tmp_path / "subject-b" / "session.gdf").resolve()
+def _committed_placement(tmp_path: Path, label_rows, event_counts):
+    targets = [
+        str((tmp_path / subject / "session.gdf").resolve())
+        for subject in ("subject-a", "subject-b")[: len(event_counts)]
+    ]
     carrier = {
         "path": str((tmp_path / "shared.mat").resolve()),
-        "selected_target_files": [str(target_a), str(target_b)],
+        "selected_target_files": targets,
         "selected_target_event_codes": ["769"],
-        "label_row_count": 0,
-        "applied_event_counts_by_target": {
-            str(target_a): 0,
-            str(target_b): 0,
-        },
+        "label_row_count": label_rows,
+        "applied_event_counts_by_target": dict(zip(targets, event_counts, strict=True)),
         "placement_method": "eeg_event",
     }
+    return annotate_label_carrier_placements([carrier], {})[0]["placement_review"]
 
-    review = annotate_label_carrier_placements([carrier], {})[0]["placement_review"]
 
+@pytest.mark.parametrize(
+    ("label_rows", "event_counts", "decision", "detail"),
+    [
+        (0, (0, 0), "post_commit_event_scope_empty", "at least one applied EEG event"),
+        (
+            288,
+            (288, 0),
+            "post_commit_event_scope_empty",
+            "at least one applied EEG event",
+        ),
+        (0, (1,), "post_commit_label_scope_empty", "at least one label row"),
+    ],
+    ids=("all-empty", "one-empty-target", "no-labels"),
+)
+def test_committed_empty_scope_is_blocked(
+    tmp_path, label_rows, event_counts, decision, detail
+):
+    review = _committed_placement(tmp_path, label_rows, event_counts)
     assert review["status"] == "blocked"
-    assert review["decision_code"] == "post_commit_event_scope_empty"
-    assert "at least one applied EEG event" in review["summary"]
+    assert review["decision_code"] == decision
+    assert detail in review["summary"]
 
 
 def test_pre_import_zero_count_preview_keeps_empty_preview_semantics(
@@ -371,99 +355,25 @@ def test_pre_import_zero_count_preview_keeps_empty_preview_semantics(
     assert "0 label rows match 0 selected EEG events" in review["summary"]
 
 
-def test_committed_zero_label_count_with_positive_event_scope_is_blocked(
-    tmp_path: Path,
-) -> None:
-    target = (tmp_path / "subject-a" / "session.gdf").resolve()
-    carrier = {
-        "path": str((tmp_path / "shared.mat").resolve()),
-        "selected_target_files": [str(target)],
-        "selected_target_event_codes": ["769"],
-        "label_row_count": 0,
-        "applied_event_counts_by_target": {str(target): 1},
-        "placement_method": "eeg_event",
-    }
-
-    review = annotate_label_carrier_placements([carrier], {})[0]["placement_review"]
-
-    assert review["status"] == "blocked"
-    assert review["decision_code"] == "post_commit_label_scope_empty"
-    assert "at least one label row" in review["summary"]
-
-
-def test_committed_mixed_multi_target_zero_event_scope_is_blocked(
-    tmp_path: Path,
-) -> None:
-    target_a = (tmp_path / "subject-a" / "session.gdf").resolve()
-    target_b = (tmp_path / "subject-b" / "session.gdf").resolve()
-    carrier = {
-        "path": str((tmp_path / "shared.mat").resolve()),
-        "selected_target_files": [str(target_a), str(target_b)],
-        "selected_target_event_codes": ["769"],
-        "label_row_count": 288,
-        "applied_event_counts_by_target": {
-            str(target_a): 288,
-            str(target_b): 0,
-        },
-        "placement_method": "eeg_event",
-    }
-
-    review = annotate_label_carrier_placements([carrier], {})[0]["placement_review"]
-
-    assert review["status"] == "blocked"
-    assert review["decision_code"] == "post_commit_event_scope_empty"
-    assert "at least one applied EEG event" in review["summary"]
-
-
 @pytest.mark.parametrize(
-    "label_row_count",
+    "invalid_count",
     (-1, True, "288", None),
     ids=("NEGATIVE", "BOOLEAN", "NUMERIC_STRING", "MISSING"),
 )
-def test_committed_invalid_label_count_is_blocked(
-    tmp_path: Path,
-    label_row_count: object,
-) -> None:
-    target = (tmp_path / "subject-a" / "session.gdf").resolve()
-    carrier = {
-        "path": str((tmp_path / "shared.mat").resolve()),
-        "selected_target_files": [str(target)],
-        "selected_target_event_codes": ["769"],
-        "label_row_count": label_row_count,
-        "applied_event_counts_by_target": {str(target): 288},
-        "placement_method": "eeg_event",
-    }
-
-    review = annotate_label_carrier_placements([carrier], {})[0]["placement_review"]
-
-    assert review["status"] == "blocked"
-    assert review["decision_code"] == "post_commit_label_count_invalid"
-    assert "positive integer" in review["summary"]
-
-
 @pytest.mark.parametrize(
-    "event_count",
-    (-1, True, "288", None),
-    ids=("NEGATIVE", "BOOLEAN", "NUMERIC_STRING", "MISSING"),
+    ("field", "expected_code"),
+    [
+        ("label", "post_commit_label_count_invalid"),
+        ("event", "post_commit_event_scope_invalid"),
+    ],
 )
-def test_committed_invalid_target_event_count_is_blocked(
-    tmp_path: Path,
-    event_count: object,
-) -> None:
-    target = (tmp_path / "subject-a" / "session.gdf").resolve()
-    carrier = {
-        "path": str((tmp_path / "shared.mat").resolve()),
-        "selected_target_files": [str(target)],
-        "selected_target_event_codes": ["769"],
-        "label_row_count": 288,
-        "applied_event_counts_by_target": {str(target): event_count},
-        "placement_method": "eeg_event",
-    }
-
-    review = annotate_label_carrier_placements([carrier], {})[0]["placement_review"]
-
+def test_committed_invalid_count_is_blocked(
+    tmp_path, field, invalid_count, expected_code
+):
+    labels, events = (invalid_count, 288) if field == "label" else (288, invalid_count)
+    review = _committed_placement(tmp_path, labels, (events,))
     assert review["status"] == "blocked"
-    assert review["decision_code"] == "post_commit_event_scope_invalid"
+    assert review["decision_code"] == expected_code
     assert "positive integer" in review["summary"]
 
 
@@ -499,3 +409,19 @@ def test_trial_scope_and_codebook_keep_distinct_evidence_per_recording():
     assert second["event_code"]["unlabeled_eeg_events"][0]["event_count"] == 5
     first["interval"]["sample_index_contract"]["base"] = "one_based"
     assert first["time_field"]["sample_index_contract"]["base"] == ""
+
+
+def _two_run_event_counts(target_a, target_b):
+    return {
+        "candidate_label_events": [
+            {
+                "event_code": code,
+                "event_count": 144,
+                "file_counts": {
+                    str(target_a): 72,
+                    str(target_b): 72,
+                },
+            }
+            for code in ("769", "770", "771", "772")
+        ]
+    }

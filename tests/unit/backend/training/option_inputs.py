@@ -4,7 +4,7 @@ from typing import Any
 
 import torch
 
-from XBrainLab.backend.training.option import TrainingEvaluation
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 
 
 def cpu_option_args(output_dir: str, *, bs: int) -> dict[str, Any]:
@@ -21,3 +21,10 @@ def cpu_option_args(output_dir: str, *, bs: int) -> dict[str, Any]:
         "evaluation_option": TrainingEvaluation.LAST_EPOCH,
         "repeat_num": 1,
     }
+
+
+def receipt_training_option() -> TrainingOption:
+    """Use the same actual CPU configuration when issuing and checking receipts."""
+    options = cpu_option_args("./output", bs=8)
+    options.update(epoch=2, seed=7)
+    return TrainingOption(**options)

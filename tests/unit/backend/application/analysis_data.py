@@ -43,3 +43,27 @@ def partial_saliency_record():
         smoothgrad_sq={},
         vargrad={},
     )
+
+
+def gradient_maps(*names: str, seed: int):
+    from XBrainLab.backend.application.saliency_render import SaliencyRenderData
+
+    rng = np.random.default_rng(seed)
+    return SaliencyRenderData(
+        method="Gradient",
+        saliency_by_class={
+            i: rng.standard_normal((4, 4, 64), dtype=np.float32)
+            for i in range(len(names))
+        },
+        class_map=tuple(enumerate(names)),
+        event_ids={name: i for i, name in enumerate(names)},
+        channel_names=("C3", "C4", "Cz", "Pz"),
+        channel_positions=(
+            (-0.04, 0.0, 0.08),
+            (0.04, 0.0, 0.08),
+            (0.0, 0.03, 0.09),
+            (0.0, -0.04, 0.07),
+        ),
+        sfreq=128.0,
+        tmin=-0.2,
+    )

@@ -500,9 +500,13 @@ def test_application_service_keeps_training_admitted_until_delivery(
     monkeypatch.setattr(service, "_execute_serialized", lambda _command: started)
     monkeypatch.setattr(lifecycle, "complete_deferred", complete)
     monkeypatch.setattr(service, "wait_for_background_tasks", wait)
-    monkeypatch.setattr(
-        service, "_publish_committed_view", lambda: checkpoint("publication")
-    )
+    publish = service._publish_committed_view
+
+    def publish_and_check():
+        checkpoint("publication")
+        return publish()
+
+    monkeypatch.setattr(service, "_publish_committed_view", publish_and_check)
     command = TrainCommand(interactive=False)
     if interrupt:
         with pytest.raises(InterruptedError, match=interrupt):

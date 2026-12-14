@@ -16,9 +16,14 @@ import torch
 from tests.split_data import materialized_dataset
 from tests.unit.backend.load_data.interpretation_fixtures import (
     write_brainvision_fixture,
+    write_external_set_header,
     write_opaque_compressed_set,
 )
-from tests.unit.backend.resource_fixtures import ObservedReader, stub_system_ram
+from tests.unit.backend.resource_fixtures import (
+    ObservedReader,
+    stub_system_ram,
+    training_preview_context,
+)
 from XBrainLab.backend.application import resource_guard
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
@@ -427,23 +432,10 @@ def test_eeglab_external_fdt_shape_size_mismatch_is_blocking(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from scipy.io import savemat
-
     set_path = tmp_path / "subject.set"
     fdt_path = tmp_path / "actual-data.fdt"
     fdt_path.write_bytes(b"\0" * (2 * 10 * 4 + 4))
-    savemat(
-        set_path,
-        {
-            "EEG": {
-                "data": fdt_path.name,
-                "nbchan": 2.0,
-                "pnts": 10.0,
-                "trials": 1.0,
-            }
-        },
-        do_compression=False,
-    )
+    write_external_set_header(set_path, fdt_path, points=10, compressed=False)
     stub_system_ram(monkeypatch)
 
     preflight = resource_guard.check_import_resource_preflight([str(set_path)])
@@ -1431,6 +1423,14 @@ def test_draft_preview_matches_full_gpu_estimate_for_same_epoch_input(
     )
 
 
+def _stub_preview_gpu(monkeypatch, status):
+    monkeypatch.setattr(
+        resource_guard.ResourceChecker,
+        "get_gpu_vram_status",
+        staticmethod(lambda _gpu_idx=None: dict(status)),
+    )
+
+
 def test_draft_training_preview_keeps_batch_and_warning_empty_when_vram_unknown(
     monkeypatch,
 ) -> None:
@@ -1443,29 +1443,21 @@ def test_draft_training_preview_keeps_batch_and_warning_empty_when_vram_unknown(
         batch_size=32,
         optimizer="Adam",
     )
-    context = resource_guard.TrainingResourcePreviewContext(
-        input_shape=(22, 256),
-        sample_count=128,
-        class_count=4,
-        sampling_frequency=250.0,
-    )
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_gpu_vram_status",
-        staticmethod(
-            lambda _gpu_idx=None: {
-                "gpu_name": None,
-                "available_bytes": None,
-                "total_bytes": None,
-                "used_bytes": None,
-                "allocated_bytes": None,
-                "reserved_bytes": None,
-                "gpu_index": 0,
-                "device_count": 1,
-                "reason": "gpu_memory_query_failed",
-                "query_error_type": "RuntimeError",
-            }
-        ),
+    context = training_preview_context()
+    _stub_preview_gpu(
+        monkeypatch,
+        {
+            "gpu_name": None,
+            "available_bytes": None,
+            "total_bytes": None,
+            "used_bytes": None,
+            "allocated_bytes": None,
+            "reserved_bytes": None,
+            "gpu_index": 0,
+            "device_count": 1,
+            "reason": "gpu_memory_query_failed",
+            "query_error_type": "RuntimeError",
+        },
     )
 
     result = resource_guard.preview_training_resources(request, context)
@@ -1517,23 +1509,20 @@ def test_draft_training_preview_only_reduces_batch_to_known_vram_budget(
         class_count=4,
         sampling_frequency=250.0,
     )
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_gpu_vram_status",
-        staticmethod(
-            lambda _gpu_idx=None: {
-                "gpu_name": "Test GPU",
-                "available_bytes": 256 * 1024**2,
-                "total_bytes": 512 * 1024**2,
-                "used_bytes": 256 * 1024**2,
-                "allocated_bytes": 0,
-                "reserved_bytes": 0,
-                "gpu_index": 0,
-                "device_count": 1,
-                "reason": None,
-                "query_error_type": None,
-            }
-        ),
+    _stub_preview_gpu(
+        monkeypatch,
+        {
+            "gpu_name": "Test GPU",
+            "available_bytes": 256 * 1024**2,
+            "total_bytes": 512 * 1024**2,
+            "used_bytes": 256 * 1024**2,
+            "allocated_bytes": 0,
+            "reserved_bytes": 0,
+            "gpu_index": 0,
+            "device_count": 1,
+            "reason": None,
+            "query_error_type": None,
+        },
     )
 
     result = resource_guard.preview_training_resources(request, context)

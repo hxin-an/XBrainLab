@@ -762,6 +762,22 @@ def test_edf_with_complete_header_but_truncated_payload_is_not_annotation_sideca
     assert scan.eeg_files == [str(malformed.resolve())]
 
 
+def _folder_sidecar_capability(eeg_file, sidecar):
+    scan = scan_source_path(
+        scan_id="scan-1",
+        source_path=str(eeg_file.parent),
+        source_hint="folder",
+    )
+
+    assert scan.eeg_files == [str(eeg_file.resolve())]
+    assert scan.label_carriers == []
+    return next(
+        item
+        for item in scan.format_capabilities
+        if item["path"] == str(sidecar.resolve())
+    )
+
+
 def test_folder_scan_does_not_treat_human_readable_summary_as_label_sequence(
     tmp_path: Path,
 ) -> None:
@@ -773,19 +789,7 @@ def test_folder_scan_does_not_treat_human_readable_summary_as_label_sequence(
         encoding="utf-8",
     )
 
-    scan = scan_source_path(
-        scan_id="scan-1",
-        source_path=str(tmp_path),
-        source_hint="folder",
-    )
-
-    assert scan.eeg_files == [str(eeg_file.resolve())]
-    assert scan.label_carriers == []
-    summary_capability = next(
-        item
-        for item in scan.format_capabilities
-        if item["path"] == str(summary.resolve())
-    )
+    summary_capability = _folder_sidecar_capability(eeg_file, summary)
     assert summary_capability["format"] == "Text metadata / report"
     assert summary_capability["role"] == "sidecar"
     assert summary_capability["status"] == "limited"
@@ -825,19 +829,7 @@ def test_chbmit_seizure_binary_is_visible_as_an_unsupported_sidecar(
     eeg_file.write_bytes(b"header")
     seizure_sidecar.write_bytes(b"\x00CHB-MIT seizure annotations")
 
-    scan = scan_source_path(
-        scan_id="scan-1",
-        source_path=str(tmp_path),
-        source_hint="folder",
-    )
-
-    assert scan.eeg_files == [str(eeg_file.resolve())]
-    assert scan.label_carriers == []
-    capability = next(
-        item
-        for item in scan.format_capabilities
-        if item["path"] == str(seizure_sidecar.resolve())
-    )
+    capability = _folder_sidecar_capability(eeg_file, seizure_sidecar)
     assert capability["format"] == "Seizure annotation sidecar"
     assert capability["role"] == "sidecar"
     assert capability["status"] == "unsupported"
@@ -996,6 +988,13 @@ def test_scan_source_path_skips_symbolic_links(tmp_path: Path):
     assert any("Skipped symbolic link" in warning for warning in scan.warnings)
 
 
+def _assert_rejected_folder(root: Path, warning_text: str) -> None:
+    scope = discover_source_preflight_scope(source_path=str(root), source_hint="folder")
+    assert scope.eeg_files == []
+    assert scope.all_files == []
+    assert any(warning_text in warning for warning in scope.discovery_warnings)
+
+
 def test_regular_folder_scan_rejects_changed_parent_directory_identity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1021,16 +1020,7 @@ def test_regular_folder_scan_rejects_changed_parent_directory_identity(
 
     monkeypatch.setattr(Path, "lstat", _changed_parent_identity)
 
-    scope = discover_source_preflight_scope(
-        source_path=str(selected_root),
-        source_hint="folder",
-    )
-
-    assert scope.eeg_files == []
-    assert scope.all_files == []
-    assert any(
-        "directory identity changed" in warning for warning in scope.discovery_warnings
-    )
+    _assert_rejected_folder(selected_root, "directory identity changed")
 
 
 def test_regular_folder_scan_rejects_post_enumeration_outside_entry(
@@ -1050,16 +1040,8 @@ def test_regular_folder_scan_rejects_post_enumeration_outside_entry(
 
     monkeypatch.setattr(Path, "iterdir", _iterdir_with_outside_entry)
 
-    scope = discover_source_preflight_scope(
-        source_path=str(selected_root),
-        source_hint="folder",
-    )
-
-    assert scope.eeg_files == []
-    assert scope.all_files == []
-    assert any(
-        "outside the selected source root after directory enumeration" in warning
-        for warning in scope.discovery_warnings
+    _assert_rejected_folder(
+        selected_root, "outside the selected source root after directory enumeration"
     )
 
 
@@ -1074,17 +1056,7 @@ def test_regular_folder_scan_rejects_simulated_windows_directory_reparse_point(
     escaped_eeg.write_bytes(b"outside through junction")
     _simulate_directory_reparse_point(monkeypatch, junction)
 
-    scope = discover_source_preflight_scope(
-        source_path=str(selected_root),
-        source_hint="folder",
-    )
-
-    assert scope.eeg_files == []
-    assert scope.all_files == []
-    assert any(
-        "directory junction or reparse point" in warning
-        for warning in scope.discovery_warnings
-    )
+    _assert_rejected_folder(selected_root, "directory junction or reparse point")
 
 
 def test_scan_source_path_warns_when_folder_depth_budget_is_reached(tmp_path: Path):
