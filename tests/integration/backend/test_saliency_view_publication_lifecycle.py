@@ -173,7 +173,7 @@ def _completed_training_service(
     record = object.__new__(TrainRecord)
     record._state_tracker = None
     record.epoch = option.epoch
-    record.option = cast(Any, option)
+    record.option = option
     record.eval_record = initial_eval_record
     record.model = torch.nn.Linear(1, 1, bias=False)
     record.repeat = 0
@@ -183,9 +183,9 @@ def _completed_training_service(
     record.class_weighting = _off_class_weighting()
 
     holder = object.__new__(TrainingPlanHolder)
-    holder.model_holder = cast(Any, model_holder)
+    holder.model_holder = model_holder
     holder.dataset = cast(Any, dataset)
-    holder.option = cast(Any, option)
+    holder.option = option
     holder.plan_id = "saliency-publication"
     holder.saliency_params = {}
     holder.train_record_list = [record]
@@ -210,13 +210,7 @@ def _completed_training_service(
         if runtime_owned
         else ApplicationService(target_study)
     )
-    return (
-        service,
-        trainer,
-        holder,
-        record,
-        initial_eval_record,
-    )
+    return service, trainer, holder, record, initial_eval_record
 
 
 def _method_coverage(publication, method: str):
@@ -225,17 +219,14 @@ def _method_coverage(publication, method: str):
     return next(item for item in runs[0].methods if item.method == method)
 
 
-def _publish_renderable_saliency(
-    service: ApplicationService,
-    holder: TrainingPlanHolder,
-    record: TrainRecord,
-) -> tuple[EvalRecord, Any]:
+def _renderable_service(*, study: Study | None = None):
+    service, _, holder, record, _ = _completed_training_service(study=study)
     eval_record = _bound_saliency_eval_record(holder, record)
     record.set_evaluation_records({"test": eval_record}, primary_split="test")
     service.get_state()
     publication = service.get_view_publication()
     assert publication.state.visualization.saliency_available is True
-    return eval_record, publication
+    return service, holder, record, eval_record, publication
 
 
 def _pause_saliency_compute(
@@ -292,6 +283,26 @@ def _schedule_baseline(service: ApplicationService, trainer: Trainer):
             PostTrainingSaliencyPhase.PENDING
         )
     return pending
+
+
+@contextmanager
+def _paused_baseline(monkeypatch, *, expect_cancel: bool | None = False):
+    service, trainer, holder, record, initial = _completed_training_service()
+    started, release = _pause_saliency_compute(
+        monkeypatch, holder, record, initial, expect_cancel=expect_cancel
+    )
+    try:
+        pending = _schedule_baseline(service, trainer)
+        assert started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        yield service, pending, release
+    finally:
+        release.set()
+
+
+def _analysis_events(service: ApplicationService) -> list[TrainingLifecycleEvent]:
+    events: list[TrainingLifecycleEvent] = []
+    service.training.subscribe("training_analysis_published", events.append)
+    return events
 
 
 def _wait_for_manager_phase(service: ApplicationService, phase) -> bool:
@@ -533,17 +544,23 @@ def test_real_mne_eegnet_all_finished_compute_republishes_coverage(
 def _observe_publications(
     service: ApplicationService,
 ) -> tuple[list[TrainingLifecycleEvent], list[str]]:
-    application_events: list[TrainingLifecycleEvent] = []
+    application_events = _analysis_events(service)
     saliency_events: list[str] = []
-    service.training.subscribe(
-        "training_analysis_published",
-        application_events.append,
-    )
     service.visualization.subscribe(
         "saliency_changed",
         lambda: saliency_events.append("saliency_changed"),
     )
     return application_events, saliency_events
+
+
+def _delivery_lock_states(service: ApplicationService) -> tuple[bool, bool, bool]:
+    return (
+        _lock_available_from_another_thread(
+            service.study.training_manager._saliency_job_lock
+        ),
+        _lock_available_from_another_thread(service._command_admission_lock),
+        _lock_available_from_another_thread(service._command_lock),
+    )
 
 
 def _lock_available_from_another_thread(lock) -> bool:
@@ -689,25 +706,12 @@ def test_real_main_window_close_quiesces_active_owned_saliency_without_livelock(
 def test_saliency_worker_terminal_state_republishes_query_and_coverage(
     monkeypatch,
 ) -> None:
-    service, trainer, holder, record, initial_eval_record = (
-        _completed_training_service()
-    )
-    compute_started, release_compute = _pause_saliency_compute(
-        monkeypatch, holder, record, initial_eval_record, expect_cancel=False
-    )
-    pending = _schedule_baseline(service, trainer)
-    terminal_events: list[TrainingLifecycleEvent] = []
-    service.training.subscribe(
-        "training_analysis_published",
-        terminal_events.append,
-    )
-    pending_status_generation = (
-        pending.state.visualization.post_training_saliency.generation
-    )
-    assert _method_coverage(pending, "Gradient").complete is False
-
-    assert compute_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-    release_compute.set()
+    with _paused_baseline(monkeypatch) as (service, pending, _):
+        terminal_events = _analysis_events(service)
+        pending_status_generation = (
+            pending.state.visualization.post_training_saliency.generation
+        )
+        assert _method_coverage(pending, "Gradient").complete is False
     assert service.study.training_manager.wait_for_saliency_job(
         timeout=_THREAD_WATCHDOG_SECONDS
     )
@@ -739,9 +743,7 @@ def test_saliency_worker_terminal_state_republishes_query_and_coverage(
 def test_scheduler_thread_start_failure_publishes_failed_view_and_events_once(
     monkeypatch,
 ) -> None:
-    service, trainer, _holder, _record, _initial_eval_record = (
-        _completed_training_service()
-    )
+    service, trainer, *_ = _completed_training_service()
     target = _completed_run_target(trainer)
 
     class _ThreadStartFailure:
@@ -779,48 +781,36 @@ def test_worker_terminal_notification_survives_get_state_prepublish_race(
     monkeypatch,
 ) -> None:
     def run_iteration(iteration: int) -> None:
-        service, trainer, holder, record, initial_eval_record = (
-            _completed_training_service()
-        )
         manager_notify_entered = Event()
         release_manager_notify = Event()
         manager_notify_completed = Event()
-        compute_started, release_compute = _pause_saliency_compute(
-            monkeypatch, holder, record, initial_eval_record, expect_cancel=False
-        )
-        pending = _schedule_baseline(service, trainer)
-        manager = service.study.training_manager
-        original_notify = manager._saliency_lifecycle_events.notify
+        with _paused_baseline(monkeypatch) as (service, pending, _):
+            manager = service.study.training_manager
+            original_notify = manager._saliency_lifecycle_events.notify
 
-        def notify_after_barrier(event_name, status) -> None:
-            if status.phase is PostTrainingSaliencyPhase.SUCCEEDED:
-                manager_notify_entered.set()
-                assert release_manager_notify.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-            original_notify(event_name, status)
-            if status.phase is PostTrainingSaliencyPhase.SUCCEEDED:
-                manager_notify_completed.set()
+            def notify_after_barrier(event_name, status) -> None:
+                if status.phase is PostTrainingSaliencyPhase.SUCCEEDED:
+                    manager_notify_entered.set()
+                    assert release_manager_notify.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+                original_notify(event_name, status)
+                if status.phase is PostTrainingSaliencyPhase.SUCCEEDED:
+                    manager_notify_completed.set()
 
-        monkeypatch.setattr(
-            manager._saliency_lifecycle_events,
-            "notify",
-            notify_after_barrier,
-        )
-        application_events: list[TrainingLifecycleEvent] = []
-        saliency_publications = []
-        service.training.subscribe(
-            "training_analysis_published",
-            application_events.append,
-        )
-        service.visualization.subscribe(
-            "saliency_changed",
-            lambda: saliency_publications.append(service.get_view_publication()),
-        )
-
-        assert compute_started.wait(timeout=_THREAD_WATCHDOG_SECONDS), iteration
-        release_compute.set()
-        assert manager_notify_entered.wait(timeout=_THREAD_WATCHDOG_SECONDS), iteration
-
+            monkeypatch.setattr(
+                manager._saliency_lifecycle_events,
+                "notify",
+                notify_after_barrier,
+            )
+            application_events = _analysis_events(service)
+            saliency_publications = []
+            service.visualization.subscribe(
+                "saliency_changed",
+                lambda: saliency_publications.append(service.get_view_publication()),
+            )
         try:
+            assert manager_notify_entered.wait(timeout=_THREAD_WATCHDOG_SECONDS), (
+                iteration
+            )
             terminal_state = service.get_state()
             prepublished = service.get_view_publication()
             manager_status = manager.get_post_training_saliency_status()
@@ -856,26 +846,23 @@ def test_worker_terminal_notification_survives_get_state_prepublish_race(
         run_iteration(iteration)
 
 
+@contextmanager
 def _pause_with_failed_refresh(monkeypatch, terminal_refresh_failed):
-    service, trainer, holder, record, initial_eval_record = (
-        _completed_training_service()
-    )
-    compute_started, release_compute = _pause_saliency_compute(
-        monkeypatch, holder, record, initial_eval_record, expect_cancel=False
-    )
-    pending = _schedule_baseline(service, trainer)
-    manager = service.study.training_manager
-    original_build = service.state_snapshot.build
+    with _paused_baseline(monkeypatch) as (service, pending, _):
+        manager = service.study.training_manager
+        original_build = service.state_snapshot.build
 
-    def fail_first_terminal_refresh(**kwargs):
-        status = manager.get_post_training_saliency_status()
-        if status.phase.terminal and not terminal_refresh_failed.is_set():
-            terminal_refresh_failed.set()
-            raise RuntimeError("transient terminal snapshot failure")
-        return original_build(**kwargs)
+        def fail_first_terminal_refresh(**kwargs):
+            status = manager.get_post_training_saliency_status()
+            if status.phase.terminal and not terminal_refresh_failed.is_set():
+                terminal_refresh_failed.set()
+                raise RuntimeError("transient terminal snapshot failure")
+            return original_build(**kwargs)
 
-    monkeypatch.setattr(service.state_snapshot, "build", fail_first_terminal_refresh)
-    return service, compute_started, release_compute, pending
+        monkeypatch.setattr(
+            service.state_snapshot, "build", fail_first_terminal_refresh
+        )
+        yield service, pending
 
 
 def test_terminal_refresh_failure_retries_delivery_from_public_state_reads(
@@ -883,44 +870,34 @@ def test_terminal_refresh_failure_retries_delivery_from_public_state_reads(
 ) -> None:
     def run_iteration(iteration: int) -> None:
         terminal_refresh_failed = Event()
-        service, compute_started, release_compute, pending = _pause_with_failed_refresh(
-            monkeypatch, terminal_refresh_failed
-        )
-        manager = service.study.training_manager
-        application_events: list[TrainingLifecycleEvent] = []
-        saliency_publications = []
-        delivery_lock_states: list[tuple[bool, bool, bool]] = []
+        with _pause_with_failed_refresh(monkeypatch, terminal_refresh_failed) as (
+            service,
+            pending,
+        ):
+            manager = service.study.training_manager
+            application_events: list[TrainingLifecycleEvent] = []
+            saliency_publications = []
+            delivery_lock_states: list[tuple[bool, bool, bool]] = []
 
-        def observe_delivery_locks() -> None:
-            delivery_lock_states.append(
-                (
-                    _lock_available_from_another_thread(manager._saliency_job_lock),
-                    _lock_available_from_another_thread(
-                        service._command_admission_lock
-                    ),
-                    _lock_available_from_another_thread(service._command_lock),
-                )
+            def observe_delivery_locks() -> None:
+                delivery_lock_states.append(_delivery_lock_states(service))
+
+            def observe_application(event: TrainingLifecycleEvent) -> None:
+                observe_delivery_locks()
+                application_events.append(event)
+
+            def observe_saliency() -> None:
+                observe_delivery_locks()
+                saliency_publications.append(service.get_view_publication())
+
+            service.training.subscribe(
+                "training_analysis_published",
+                observe_application,
             )
-
-        def observe_application(event: TrainingLifecycleEvent) -> None:
-            observe_delivery_locks()
-            application_events.append(event)
-
-        def observe_saliency() -> None:
-            observe_delivery_locks()
-            saliency_publications.append(service.get_view_publication())
-
-        service.training.subscribe(
-            "training_analysis_published",
-            observe_application,
-        )
-        service.visualization.subscribe(
-            "saliency_changed",
-            observe_saliency,
-        )
-
-        assert compute_started.wait(timeout=_THREAD_WATCHDOG_SECONDS), iteration
-        release_compute.set()
+            service.visualization.subscribe(
+                "saliency_changed",
+                observe_saliency,
+            )
         assert manager.wait_for_saliency_job(timeout=_THREAD_WATCHDOG_SECONDS), (
             iteration
         )
@@ -970,14 +947,12 @@ def test_terminal_queue_handoff_failure_retries_once_after_shutdown_fence(
 ) -> None:
     terminal_refresh_failed = Event()
     handoff_failed = Event()
-    service, compute_started, release_compute, pending = _pause_with_failed_refresh(
-        monkeypatch, terminal_refresh_failed
-    )
-    manager = service.study.training_manager
-    application_events, saliency_events = _observe_publications(service)
-
-    assert compute_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-    release_compute.set()
+    with _pause_with_failed_refresh(monkeypatch, terminal_refresh_failed) as (
+        service,
+        pending,
+    ):
+        manager = service.study.training_manager
+        application_events, saliency_events = _observe_publications(service)
     assert manager.wait_for_saliency_job(timeout=_THREAD_WATCHDOG_SECONDS)
     assert terminal_refresh_failed.is_set()
     terminal_status = manager.get_post_training_saliency_status()
@@ -1049,11 +1024,37 @@ def test_terminal_queue_handoff_failure_retries_once_after_shutdown_fence(
     assert saliency_events == ["saliency_changed"]
 
 
+def _successful_statuses(
+    generation: int,
+    run: TrainingRunIdentity,
+    training_generation: int,
+) -> tuple[PostTrainingSaliencyStatus, PostTrainingSaliencyStatus]:
+    pending = PostTrainingSaliencyStatus.pending(
+        generation=generation,
+        run=run,
+        training_generation=training_generation,
+        methods=_BASELINE_METHODS,
+    )
+    running = pending.transition(
+        generation=generation,
+        phase=PostTrainingSaliencyPhase.RUNNING,
+        message="Automatic saliency is running.",
+    )
+    return pending, running.transition(
+        generation=generation,
+        phase=PostTrainingSaliencyPhase.SUCCEEDED,
+        message="Automatic saliency finished.",
+    )
+
+
+def _set_manager_status(manager, status: PostTrainingSaliencyStatus) -> None:
+    with manager._saliency_job_lock:
+        manager._post_training_saliency_status = status
+
+
 def _failed_terminal_before_notification(*, publish_pending=False):
     """Pause at the manager-to-application handoff for delivery fault injection."""
-    service, trainer, _holder, _record, _initial_eval_record = (
-        _completed_training_service()
-    )
+    service, trainer, *_ = _completed_training_service()
     manager = service.study.training_manager
     outcome = trainer.get_terminal_outcome()
     assert outcome.run is not None
@@ -1071,13 +1072,11 @@ def _failed_terminal_before_notification(*, publish_pending=False):
         diagnostic_type=RuntimeError.__name__,
     )
     if publish_pending:
-        with manager._saliency_job_lock:
-            manager._post_training_saliency_status = pending_status
+        _set_manager_status(manager, pending_status)
         assert (
             service.get_state().visualization.post_training_saliency == pending_status
         )
-    with manager._saliency_job_lock:
-        manager._post_training_saliency_status = terminal_status
+    _set_manager_status(manager, terminal_status)
     return service, manager, terminal_status
 
 
@@ -1186,9 +1185,7 @@ def test_nested_public_observer_failures_retry_each_event_to_one_success() -> No
 
 
 def test_newer_terminal_generation_supersedes_failed_old_public_delivery() -> None:
-    service, trainer, _holder, _record, _initial_eval_record = (
-        _completed_training_service()
-    )
+    service, trainer, *_ = _completed_training_service()
     manager = service.study.training_manager
     first_run = trainer.get_terminal_outcome().run
     assert first_run is not None
@@ -1235,11 +1232,9 @@ def test_newer_terminal_generation_supersedes_failed_old_public_delivery() -> No
     service.training.subscribe("training_analysis_published", fail_old_analysis)
     service.visualization.subscribe("saliency_changed", observe_saliency)
 
-    with manager._saliency_job_lock:
-        manager._post_training_saliency_status = first
+    _set_manager_status(manager, first)
     service.publication_lifecycle.publish_post_training_saliency_terminal_state(first)
-    with manager._saliency_job_lock:
-        manager._post_training_saliency_status = second
+    _set_manager_status(manager, second)
     service.publication_lifecycle.publish_post_training_saliency_terminal_state(second)
 
     assert second_delivered.wait(timeout=_THREAD_WATCHDOG_SECONDS)
@@ -1444,37 +1439,16 @@ def test_shutdown_release_stays_fenced_when_refresh_fails_before_pending_exists(
 def test_close_discards_retryable_terminal_after_queue_handoff_failure(
     monkeypatch,
 ) -> None:
-    service, trainer, _holder, _record, _initial_eval_record = (
-        _completed_training_service()
-    )
+    service, trainer, *_ = _completed_training_service()
     manager = service.study.training_manager
     outcome = trainer.get_terminal_outcome()
     assert outcome.run is not None
-    generation = 1
-    pending_status = PostTrainingSaliencyStatus.pending(
-        generation=generation,
-        run=outcome.run,
-        training_generation=trainer.get_state_snapshot_token().generation,
-        methods=_BASELINE_METHODS,
+    pending_status, terminal_status = _successful_statuses(
+        1, outcome.run, trainer.get_state_snapshot_token().generation
     )
-    running_status = pending_status.transition(
-        generation=generation,
-        phase=PostTrainingSaliencyPhase.RUNNING,
-        message="Automatic saliency is running.",
-    )
-    terminal_status = running_status.transition(
-        generation=generation,
-        phase=PostTrainingSaliencyPhase.SUCCEEDED,
-        message="Automatic saliency finished.",
-    )
-
-    def set_manager_status(status: PostTrainingSaliencyStatus) -> None:
-        with manager._saliency_job_lock:
-            manager._post_training_saliency_status = status
-
-    set_manager_status(pending_status)
+    _set_manager_status(manager, pending_status)
     assert service.get_state().visualization.post_training_saliency == pending_status
-    set_manager_status(terminal_status)
+    _set_manager_status(manager, terminal_status)
 
     application_events, saliency_events = _observe_publications(service)
     boundary = service.publication_lifecycle.coordinator._saliency_boundary
@@ -1541,22 +1515,22 @@ def test_saliency_worker_failure_republishes_terminal_application_view(
     service, trainer, holder, _record, _initial_eval_record = (
         _completed_training_service()
     )
-    compute_started = Event()
+    started, release = Event(), Event()
 
     def failed_compute(_plan, *, should_cancel, epoch_data_fingerprints=None):
-        compute_started.set()
+        started.set()
+        assert release.wait(timeout=_THREAD_WATCHDOG_SECONDS)
         assert should_cancel() is False
         raise RuntimeError("bounded saliency failure")
 
     monkeypatch.setattr(holder, "compute_saliency_update", failed_compute)
-    pending = _schedule_baseline(service, trainer)
-    terminal_events: list[TrainingLifecycleEvent] = []
-    service.training.subscribe(
-        "training_analysis_published",
-        terminal_events.append,
-    )
-
-    assert compute_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+    # Keep the failure behind the subscription even on an immediate worker start.
+    try:
+        pending = _schedule_baseline(service, trainer)
+        terminal_events = _analysis_events(service)
+        assert started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+    finally:
+        release.set()
     assert service.study.training_manager.wait_for_saliency_job(
         timeout=_THREAD_WATCHDOG_SECONDS
     )
@@ -1579,23 +1553,9 @@ def test_saliency_worker_failure_republishes_terminal_application_view(
 def test_stale_automatic_command_preserves_current_application_publication(
     monkeypatch,
 ) -> None:
-    service, trainer, holder, record, initial_eval_record = (
-        _completed_training_service()
-    )
-    terminal_eval_record = _bound_saliency_eval_record(holder, record)
-
-    def complete_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-        assert should_cancel() is False
-        return PreparedSaliencyUpdate(
-            plan=plan,
-            eval_records=((record, initial_eval_record, terminal_eval_record),),
-        )
-
-    monkeypatch.setattr(holder, "compute_saliency_update", complete_compute)
-    _schedule_baseline(service, trainer)
-    assert service.study.training_manager.wait_for_saliency_job(
-        timeout=_THREAD_WATCHDOG_SECONDS
-    )
+    with _paused_baseline(monkeypatch) as (service, _, _):
+        manager = service.study.training_manager
+    assert manager.wait_for_saliency_job(timeout=_THREAD_WATCHDOG_SECONDS)
     current = service.get_view_publication()
     current_status = current.state.visualization.post_training_saliency
     assert current_status.phase is PostTrainingSaliencyPhase.SUCCEEDED
@@ -1634,35 +1594,39 @@ def test_stale_automatic_command_preserves_current_application_publication(
     assert observed_events == []
 
 
+def _cancellable_baseline(monkeypatch, *, publish_replacement: bool):
+    """Wait for the real cancellation token even when compute has a result ready."""
+    service, trainer, holder, record, initial = _completed_training_service()
+    started, cancelled = Event(), Event()
+    result = (
+        _bound_saliency_eval_record(holder, record) if publish_replacement else initial
+    )
+
+    def compute(plan, *, should_cancel, epoch_data_fingerprints=None):
+        worker = service.study.training_manager._saliency_worker
+        assert worker is not None
+        started.set()
+        assert worker.cancel.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        assert should_cancel()
+        cancelled.set()
+        return PreparedSaliencyUpdate(
+            plan=plan, eval_records=((record, initial, result),)
+        )
+
+    monkeypatch.setattr(holder, "compute_saliency_update", compute)
+    pending = _schedule_baseline(service, trainer)
+    assert started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+    return service, pending, cancelled
+
+
 def test_explicit_saliency_cancellation_republishes_current_application_view(
     monkeypatch,
 ) -> None:
-    service, trainer, holder, record, initial_eval_record = (
-        _completed_training_service()
+    service, pending, cancellation_seen = _cancellable_baseline(
+        monkeypatch, publish_replacement=False
     )
-    compute_started = Event()
-    cancellation_seen = Event()
-
-    def cancellable_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-        compute_started.set()
-        while not should_cancel():
-            cancellation_seen.wait(0.01)
-        cancellation_seen.set()
-        return PreparedSaliencyUpdate(
-            plan=plan,
-            eval_records=((record, initial_eval_record, initial_eval_record),),
-        )
-
-    monkeypatch.setattr(holder, "compute_saliency_update", cancellable_compute)
-    pending = _schedule_baseline(service, trainer)
     pending_status = pending.state.visualization.post_training_saliency
-    terminal_events: list[TrainingLifecycleEvent] = []
-    service.training.subscribe(
-        "training_analysis_published",
-        terminal_events.append,
-    )
-    assert compute_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-
+    terminal_events = _analysis_events(service)
     service.study.training_manager.cancel_saliency_job()
 
     publication = service.get_view_publication()
@@ -1685,30 +1649,12 @@ def test_explicit_saliency_cancellation_republishes_current_application_view(
 def test_reset_cancellation_retires_worker_generation_without_stale_republish(
     monkeypatch,
 ) -> None:
-    service, trainer, holder, record, initial_eval_record = (
-        _completed_training_service()
+    service, pending, cancellation_seen = _cancellable_baseline(
+        monkeypatch, publish_replacement=True
     )
-    compute_started = Event()
-    cancellation_seen = Event()
-    terminal_eval_record = _bound_saliency_eval_record(holder, record)
-
-    def cancellable_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-        compute_started.set()
-        while not should_cancel():
-            cancellation_seen.wait(0.01)
-        cancellation_seen.set()
-        return PreparedSaliencyUpdate(
-            plan=plan,
-            eval_records=((record, initial_eval_record, terminal_eval_record),),
-        )
-
-    monkeypatch.setattr(holder, "compute_saliency_update", cancellable_compute)
-    pending = _schedule_baseline(service, trainer)
     pending_status_generation = (
         pending.state.visualization.post_training_saliency.generation
     )
-    assert compute_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-
     reset = service.execute(ResetSessionCommand(confirmed=True))
 
     assert reset.ok is True, reset.message
@@ -1731,26 +1677,22 @@ def _hold_terminal_publication(
     monkeypatch, terminal_events: list[TrainingLifecycleEvent] | None = None
 ):
     """Hold the callback at the command lock while reset or shutdown runs."""
-    service, trainer, holder, record, initial_eval_record = (
-        _completed_training_service()
-    )
-    compute_started, release_compute = _pause_saliency_compute(
-        monkeypatch, holder, record, initial_eval_record, expect_cancel=None
-    )
-    pending = _schedule_baseline(service, trainer)
-    if terminal_events is not None:
-        service.training.subscribe(
-            "training_analysis_published", terminal_events.append
-        )
-    assert compute_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-
-    with service._command_lock:
-        release_compute.set()
-        assert _wait_for_manager_phase(
-            service,
-            PostTrainingSaliencyPhase.SUCCEEDED,
-        )
-        yield service, pending
+    with _paused_baseline(monkeypatch, expect_cancel=None) as (
+        service,
+        pending,
+        release_compute,
+    ):
+        if terminal_events is not None:
+            service.training.subscribe(
+                "training_analysis_published", terminal_events.append
+            )
+        with service._command_lock:
+            release_compute.set()
+            assert _wait_for_manager_phase(
+                service,
+                PostTrainingSaliencyPhase.SUCCEEDED,
+            )
+            yield service, pending
 
 
 def test_reset_does_not_deadlock_with_terminal_publication_callback(
@@ -1808,7 +1750,7 @@ def test_shutdown_fence_blocks_late_worker_terminal_publication(monkeypatch) -> 
 def test_delayed_old_terminal_delivery_is_monotonic_and_cannot_revert_publication(
     monkeypatch,
 ) -> None:
-    service, trainer, _holder, _record, _eval_record = _completed_training_service()
+    service, trainer, *_ = _completed_training_service()
     manager = service.study.training_manager
     outcome = trainer.get_terminal_outcome()
     assert outcome.run is not None
@@ -1818,29 +1760,12 @@ def test_delayed_old_terminal_delivery_is_monotonic_and_cannot_revert_publicatio
         run_id=outcome.run.run_id + 1,
     )
 
-    def terminal_status(
-        generation: int,
-        run: TrainingRunIdentity,
-    ) -> tuple[PostTrainingSaliencyStatus, PostTrainingSaliencyStatus]:
-        pending = PostTrainingSaliencyStatus.pending(
-            generation=generation,
-            run=run,
-            training_generation=training_generation,
-            methods=_BASELINE_METHODS,
-        )
-        running = pending.transition(
-            generation=generation,
-            phase=PostTrainingSaliencyPhase.RUNNING,
-            message="Automatic saliency is running.",
-        )
-        return pending, running.transition(
-            generation=generation,
-            phase=PostTrainingSaliencyPhase.SUCCEEDED,
-            message="Automatic saliency finished.",
-        )
-
-    first_pending, first_terminal = terminal_status(1, outcome.run)
-    second_pending, second_terminal = terminal_status(2, second_run)
+    first_pending, first_terminal = _successful_statuses(
+        1, outcome.run, training_generation
+    )
+    second_pending, second_terminal = _successful_statuses(
+        2, second_run, training_generation
+    )
     old_notify_entered = Event()
     release_old_notify = Event()
     old_notify_completed = Event()
@@ -1871,26 +1796,25 @@ def test_delayed_old_terminal_delivery_is_monotonic_and_cannot_revert_publicatio
         notify_after_barrier,
     )
 
-    def set_manager_status(status: PostTrainingSaliencyStatus) -> None:
-        with manager._saliency_job_lock:
-            manager._post_training_saliency_status = status
-
-    set_manager_status(first_pending)
+    _set_manager_status(manager, first_pending)
     assert service.get_state().visualization.post_training_saliency == first_pending
-    set_manager_status(first_terminal)
+    _set_manager_status(manager, first_terminal)
     old_delivery = Thread(
         target=manager._notify_post_training_saliency_terminal,
         args=(first_terminal,),
         daemon=True,
     )
     old_delivery.start()
-    assert old_notify_entered.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-
-    set_manager_status(second_pending)
-    assert service.get_state().visualization.post_training_saliency == second_pending
-    set_manager_status(second_terminal)
-    manager._notify_post_training_saliency_terminal(second_terminal)
-    release_old_notify.set()
+    try:
+        assert old_notify_entered.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        _set_manager_status(manager, second_pending)
+        assert (
+            service.get_state().visualization.post_training_saliency == second_pending
+        )
+        _set_manager_status(manager, second_terminal)
+        manager._notify_post_training_saliency_terminal(second_terminal)
+    finally:
+        release_old_notify.set()
 
     assert old_notify_completed.wait(timeout=_THREAD_WATCHDOG_SECONDS)
     assert second_delivered.wait(timeout=_THREAD_WATCHDOG_SECONDS)
@@ -2003,13 +1927,7 @@ def test_saliency_terminal_observers_run_after_their_owner_releases_locks(
             (
                 event_name,
                 status.phase,
-                (
-                    _lock_available_from_another_thread(manager._saliency_job_lock),
-                    _lock_available_from_another_thread(
-                        service._command_admission_lock
-                    ),
-                    _lock_available_from_another_thread(service._command_lock),
-                ),
+                _delivery_lock_states(service),
             )
         )
 
@@ -2093,14 +2011,7 @@ def test_saliency_terminal_observers_run_after_their_owner_releases_locks(
 
 
 def test_saliency_render_rejects_a_stale_publication_generation() -> None:
-    service, _trainer, holder, record, _initial_eval_record = (
-        _completed_training_service()
-    )
-    _first_record, first_publication = _publish_renderable_saliency(
-        service,
-        holder,
-        record,
-    )
+    service, holder, record, _first_record, first_publication = _renderable_service()
     stale_request = _render_request(first_publication)
 
     replacement = _bound_saliency_eval_record(holder, record, saliency_value=2.0)
@@ -2252,14 +2163,7 @@ def test_sealed_saliency_renders_after_complete_montage_apply(tmp_path: Path) ->
 def test_saliency_render_rejects_a_commit_that_crosses_the_copy_barrier(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service, _trainer, holder, record, _initial_eval_record = (
-        _completed_training_service()
-    )
-    _source_record, publication = _publish_renderable_saliency(
-        service,
-        holder,
-        record,
-    )
+    service, holder, record, _source_record, publication = _renderable_service()
     request = _render_request(publication)
     replacement = _bound_saliency_eval_record(holder, record, saliency_value=3.0)
 
@@ -2290,14 +2194,7 @@ def test_saliency_render_rejects_a_commit_that_crosses_the_copy_barrier(
 
 
 def test_saliency_render_arrays_are_readonly_and_detached() -> None:
-    service, _trainer, holder, record, _initial_eval_record = (
-        _completed_training_service()
-    )
-    source_record, publication = _publish_renderable_saliency(
-        service,
-        holder,
-        record,
-    )
+    service, _, _, source_record, publication = _renderable_service()
 
     render = service.get_saliency_render(_render_request(publication))
     copied = render.data.saliency_by_class[0]
@@ -2315,8 +2212,7 @@ def test_saliency_render_arrays_are_readonly_and_detached() -> None:
 def test_sealed_single_render_does_not_rehash_eeg_or_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service, _trainer, holder, record, _initial = _completed_training_service()
-    _source, publication = _publish_renderable_saliency(service, holder, record)
+    service, *_, publication = _renderable_service()
 
     def unexpected_hash(*_args: object, **_kwargs: object) -> str:
         raise AssertionError("sealed display must not hash source or payload")
@@ -2343,8 +2239,7 @@ def test_sealed_render_rejects_live_model_mask_and_metadata_mutation(
     monkeypatch: pytest.MonkeyPatch,
     mutation: str,
 ) -> None:
-    service, _trainer, holder, record, _initial = _completed_training_service()
-    _source, publication = _publish_renderable_saliency(service, holder, record)
+    service, holder, record, _source, publication = _renderable_service()
 
     def unexpected_eeg_hash(*_args: object, **_kwargs: object) -> str:
         raise AssertionError("sealed display must not hash complete EEG")
@@ -2366,13 +2261,8 @@ def test_sealed_render_rejects_live_model_mask_and_metadata_mutation(
 
 
 def test_saliency_render_reads_training_history_from_runtime_not_study_alias() -> None:
-    service, _trainer, holder, record, _initial_eval_record = (
-        _completed_training_service(study=_TrainerAliasRaisesStudy())
-    )
-    _source_record, publication = _publish_renderable_saliency(
-        service,
-        holder,
-        record,
+    service, _, _, _source_record, publication = _renderable_service(
+        study=_TrainerAliasRaisesStudy()
     )
 
     render = service.get_saliency_render(_render_request(publication))
@@ -2381,10 +2271,7 @@ def test_saliency_render_reads_training_history_from_runtime_not_study_alias() -
 
 
 def test_saliency_render_accepts_a_safely_recovered_view_publication() -> None:
-    service, _trainer, holder, record, _initial_eval_record = (
-        _completed_training_service()
-    )
-    _eval_record, initial = _publish_renderable_saliency(service, holder, record)
+    service, _, _, _eval_record, initial = _renderable_service()
     service._view_coordinator.mark_stale("transient visualization read failure")
 
     recovered = service.get_view_publication()
@@ -2399,10 +2286,7 @@ def test_saliency_render_accepts_a_safely_recovered_view_publication() -> None:
 
 
 def test_saliency_render_rejects_unverified_class_identity() -> None:
-    service, _trainer, holder, record, _initial_eval_record = (
-        _completed_training_service()
-    )
-    eval_record, publication = _publish_renderable_saliency(service, holder, record)
+    service, _, _, eval_record, publication = _renderable_service()
     cast(Any, eval_record).validate_sealed_saliency_render_snapshot = None
 
     with pytest.raises(PreconditionError, match="identity context"):

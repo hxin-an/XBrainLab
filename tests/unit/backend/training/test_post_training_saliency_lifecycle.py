@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
+from dataclasses import replace
 from threading import Event, Lock
 from threading import Thread as WorkerThread
 from typing import Any, cast
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 
+from tests.unit.backend.training.plan_fixtures import prediction_record
 from XBrainLab.backend.exceptions import (
     SaliencyCancellationTimeoutError,
     StaleSaliencyUpdateError,
@@ -22,9 +24,9 @@ from XBrainLab.backend.training.manager import (
     TrainingManager,
     post_training_saliency_target,
 )
+from XBrainLab.backend.training.record import EvalRecord, TrainRecord
 from XBrainLab.backend.training.saliency_update import (
     PreparedSaliencyUpdate,
-    SaliencySource,
     SaliencyUpdatePlan,
 )
 from XBrainLab.backend.training.state import (
@@ -42,6 +44,7 @@ from XBrainLab.backend.training.state import (
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyScheduleReason as ScheduleReason,
 )
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 _BASELINE_PARAMS = {
     "_profile": "recommended",
@@ -49,60 +52,55 @@ _BASELINE_PARAMS = {
 }
 
 
-@dataclass
-class _FinishedRecord:
-    eval_record: object
+def _prediction() -> EvalRecord:
+    return prediction_record(np.array([0, 1]), np.eye(2))
 
-    def _replace_saliency_evaluation_record(self, evaluation):
-        self.eval_record = evaluation
+
+class _FinishedRecord(TrainRecord):
+    """Use the production evaluation store without creating a training directory."""
+
+    def __init__(self) -> None:
+        self.eval_record = _prediction()
+        self.evaluation_records = {}
 
     def is_finished(self) -> bool:
         return True
 
 
-class _Holder:
+class _Holder(TrainingPlanHolder):
+    """Keep production source membership and commit checks around controlled work."""
+
     def __init__(self, compute) -> None:
-        self.records = [_FinishedRecord(eval_record=object())]
+        self.train_record_list = [_FinishedRecord()]
         self.compute = compute
         self.generation = 7
         self._state_tracker = None
 
-    @property
-    def train_record_list(self):
-        return self.records
+    def get_saliency_evaluation_split(self, train_record: TrainRecord) -> None:
+        # These legacy records have a primary evaluation only.
+        return None
 
-    def _state_mutation(self):
-        return contextlib.nullcontext()
-
-    def get_plans(self) -> list[_FinishedRecord]:
-        return self.records
-
-    def prepare_saliency_update_plan(self, _params, *, records):
+    def prepare_saliency_update_plan(self, saliency_params, *, records=None):
         assert records
-        return SaliencyUpdatePlan(
-            holder=self,
-            saliency_params=dict(_params),
-            tracker=None,
-            tracker_generation=self.generation,
-            records=tuple(
-                SaliencySource(record, record.eval_record, None, None)
-                for record in records
-            ),
-        )
+        plan = super().prepare_saliency_update_plan(saliency_params, records=records)
+        return replace(plan, tracker_generation=self.generation)
 
     def compute_saliency_update(
-        self, plan, *, should_cancel, epoch_data_fingerprints=None
-    ):
-        result = self.compute(plan, should_cancel)
-        if isinstance(result, PreparedSaliencyUpdate):
-            return result
-        # Most lifecycle cases only need an opaque successful expensive-compute
-        # sentinel. Keep the production seam typed: the fixture translates that
-        # sentinel into one real PreparedSaliencyUpdate.
+        self,
+        plan: SaliencyUpdatePlan,
+        *,
+        should_cancel=None,
+        epoch_data_fingerprints=None,
+    ) -> PreparedSaliencyUpdate:
+        if self.compute is not None:
+            result = self.compute(plan, should_cancel)
+            if isinstance(result, PreparedSaliencyUpdate):
+                return result
         return PreparedSaliencyUpdate(
             plan=plan,
             eval_records=tuple(
-                (source.record, source.primary, object()) for source in plan.records
+                (source.record, source.primary, _prediction())
+                for source in plan.records
             ),
         )
 
@@ -110,6 +108,7 @@ class _Holder:
 class _Trainer:
     def __init__(self, holder: _Holder, run: TrainingRunIdentity) -> None:
         self.holder = holder
+        self.additional_holders: list[_Holder] = []
         self.outcome = TrainingTerminalOutcome(
             state=TrainingOutcomeState.COMPLETED,
             run=run,
@@ -131,7 +130,7 @@ class _Trainer:
         return run.trainer_id
 
     def get_training_plan_holders(self) -> list[_Holder]:
-        return [self.holder]
+        return [self.holder, *self.additional_holders]
 
     def is_running(self) -> bool:
         return False
@@ -150,12 +149,52 @@ def _target(run: TrainingRunIdentity) -> PostTrainingSaliencyTarget:
     )
 
 
-def _manager_with_compute(compute) -> tuple[TrainingManager, TrainingRunIdentity]:
-    run = TrainingRunIdentity(trainer_id="saliency-lifecycle", run_id=1)
-    manager = TrainingManager()
-    manager._saliency_job_lock = Lock()
-    manager.trainer = cast(Any, _Trainer(_Holder(compute), run))
-    return manager, run
+@pytest.fixture
+def make_manager(monkeypatch):
+    def create(
+        compute=None, *, trainer_id="saliency-lifecycle"
+    ) -> tuple[TrainingManager, TrainingRunIdentity]:
+        run = TrainingRunIdentity(trainer_id=trainer_id, run_id=1)
+        manager = TrainingManager()
+        # Re-acquiring this lock from a lifecycle callback must fail the test.
+        monkeypatch.setattr(manager, "_saliency_job_lock", Lock())
+        monkeypatch.setattr(manager, "trainer", _Trainer(_Holder(compute), run))
+        return manager, run
+
+    return create
+
+
+def _trainer(manager: TrainingManager) -> _Trainer:
+    trainer = manager.trainer
+    assert isinstance(trainer, _Trainer)
+    return trainer
+
+
+def _run_baseline(
+    manager: TrainingManager, run: TrainingRunIdentity, *, count: int = 1
+):
+    """Verify scheduling and wait for the worker to release ownership."""
+    target = PostTrainingSaliencyTarget(run=run, finished_runs_after=count)
+    with post_training_saliency_target(target):
+        schedule = manager.set_saliency_params(_BASELINE_PARAMS)
+    assert isinstance(schedule, PostTrainingSaliencyScheduleOutcome)
+    assert schedule.disposition is ScheduleDisposition.SCHEDULED
+    assert target.schedule_outcome == schedule
+    assert manager.wait_for_saliency_job(timeout=2.0)
+    return manager.get_post_training_saliency_status()
+
+
+def _assert_stale_request(manager, run, current, reason):
+    delayed = _target(run)
+    with post_training_saliency_target(delayed):
+        stale = manager.set_saliency_params(_BASELINE_PARAMS)
+    assert isinstance(stale, PostTrainingSaliencyScheduleOutcome)
+    assert stale.disposition is ScheduleDisposition.STALE
+    assert stale.reason is reason
+    assert delayed.schedule_outcome == stale
+    if reason is ScheduleReason.TRAINING_RUN_CHANGED:
+        assert stale.status.run == run
+    assert manager.get_post_training_saliency_status() == current
 
 
 def test_post_training_saliency_is_idle_before_any_job() -> None:
@@ -168,7 +207,7 @@ def test_post_training_saliency_is_idle_before_any_job() -> None:
 
 
 @pytest.fixture
-def blocked_job():
+def blocked_job(make_manager):
     compute_started = Event()
     release_compute = Event()
 
@@ -177,7 +216,7 @@ def blocked_job():
         assert release_compute.wait(timeout=2.0)
         return object()
 
-    manager, run = _manager_with_compute(compute)
+    manager, run = make_manager(compute)
     try:
         yield manager, run, compute_started, release_compute
     finally:
@@ -215,8 +254,8 @@ def test_post_training_saliency_reports_pending_running_and_succeeded(
     assert manager.saliency_params == _BASELINE_PARAMS
 
 
-def test_pipeline_replacement_blocks_saliency_admission() -> None:
-    manager, run = _manager_with_compute(lambda *_: pytest.fail("unadmitted work ran"))
+def test_pipeline_replacement_blocks_saliency_admission(make_manager) -> None:
+    manager, run = make_manager(lambda *_: pytest.fail("unadmitted work ran"))
     boundary = manager.capture_pipeline_mutation_boundary()
 
     def publish():
@@ -231,9 +270,9 @@ def test_pipeline_replacement_blocks_saliency_admission() -> None:
 
 @pytest.mark.parametrize("use_prior_boundary", [True, False])
 def test_terminal_worker_blocks_retirement_until_gpu_cleanup(
-    monkeypatch, use_prior_boundary
+    make_manager, monkeypatch, use_prior_boundary
 ):
-    manager, run = _manager_with_compute(lambda *_: object())
+    manager, run = make_manager()
     trainer = manager.trainer
     before = manager.capture_pipeline_mutation_boundary()
     cleaning = Event()
@@ -266,8 +305,10 @@ def test_terminal_worker_blocks_retirement_until_gpu_cleanup(
     )
 
 
-def test_post_training_saliency_schedule_outcome_is_published_on_target() -> None:
-    manager, run = _manager_with_compute(lambda _plan, _should_cancel: object())
+def test_post_training_saliency_schedule_outcome_is_published_on_target(
+    make_manager,
+) -> None:
+    manager, run = make_manager()
     target = _target(run)
 
     with post_training_saliency_target(target):
@@ -278,21 +319,15 @@ def test_post_training_saliency_schedule_outcome_is_published_on_target() -> Non
     assert manager.wait_for_saliency_job(timeout=2.0)
 
 
-def test_post_training_saliency_reports_expected_class_coverage_unavailability_without_generic_failure() -> (
-    None
-):
-    manager, run = _manager_with_compute(
+def test_post_training_saliency_reports_expected_class_coverage_unavailability_without_generic_failure(
+    make_manager,
+) -> None:
+    manager, run = make_manager(
         lambda plan, _should_cancel: PreparedSaliencyUpdate(plan, ())
     )
-    record = cast(_Trainer, manager.trainer).holder.records[0]
+    record = _trainer(manager).holder.train_record_list[0]
     previous = record.eval_record
-    with post_training_saliency_target(_target(run)):
-        schedule = manager.set_saliency_params(_BASELINE_PARAMS)
-    assert schedule is not None
-    assert schedule.disposition is ScheduleDisposition.SCHEDULED
-    assert manager.wait_for_saliency_job(timeout=2.0)
-
-    status = manager.get_post_training_saliency_status()
+    status = _run_baseline(manager, run)
     assert status.phase is PostTrainingSaliencyPhase.FAILED
     assert status.error_code == "evaluation_unavailable"
     assert "unavailable" in (status.message or "")
@@ -311,7 +346,9 @@ def test_post_training_saliency_reports_expected_class_coverage_unavailability_w
         "wrong_plan",
     ],
 )
-def test_all_finished_failure_keeps_both_folds_and_params_unchanged(failure):
+def test_all_finished_failure_keeps_both_folds_and_params_unchanged(
+    make_manager, failure
+):
     calls = []
 
     def compute(plan, _should_cancel):
@@ -322,9 +359,10 @@ def test_all_finished_failure_keeps_both_folds_and_params_unchanged(failure):
             raise RuntimeError("second selected fold failed")
         if failure == "missing":
             return PreparedSaliencyUpdate(plan=plan, eval_records=())
-        record = holders[0 if failure == "substitution" else 1].records[0]
-        previous = object() if failure == "wrong_previous" else record.eval_record
-        update = (record, previous, object())
+        record = holders[0 if failure == "substitution" else 1].train_record_list[0]
+        previous = _prediction() if failure == "wrong_previous" else record.eval_record
+        assert previous is not None
+        update = (record, previous, _prediction())
         if failure == "wrong_plan":
             plan = plan.holder.prepare_saliency_update_plan(
                 plan.saliency_params, records=[record]
@@ -333,65 +371,56 @@ def test_all_finished_failure_keeps_both_folds_and_params_unchanged(failure):
             plan=plan, eval_records=(update,) * (2 if failure == "duplicate" else 1)
         )
 
-    manager, run = _manager_with_compute(compute)
-    trainer = cast(_Trainer, manager.trainer)
+    manager, run = make_manager(compute)
+    trainer = _trainer(manager)
     holders = [trainer.holder, _Holder(compute)]
-    trainer.get_training_plan_holders = lambda: holders
+    trainer.additional_holders = holders[1:]
     manager.saliency_params = {"_methods": ["Gradient"]}
-    before = [holder.records[0].eval_record for holder in holders]
-    with post_training_saliency_target(PostTrainingSaliencyTarget(run, 2)):
-        outcome = manager.set_saliency_params(_BASELINE_PARAMS)
-    assert outcome is not None
-    assert outcome.disposition is ScheduleDisposition.SCHEDULED
-    assert manager.wait_for_saliency_job(timeout=2.0)
+    before = [holder.train_record_list[0].eval_record for holder in holders]
+    status = _run_baseline(manager, run, count=2)
     assert calls == holders
-    status = manager.get_post_training_saliency_status()
     assert status.phase is PostTrainingSaliencyPhase.FAILED
     assert status.error_code == (
         "computation_failed" if failure == "exception" else "evaluation_unavailable"
     )
     assert manager.saliency_params == {"_methods": ["Gradient"]}
-    assert [holder.records[0].eval_record for holder in holders] == before
+    assert [holder.train_record_list[0].eval_record for holder in holders] == before
 
 
-def test_duplicate_source_record_cannot_complete_a_two_record_request():
-    manager, run = _manager_with_compute(lambda *_: object())
+def test_duplicate_source_record_cannot_complete_a_two_record_request(make_manager):
+    manager, run = make_manager()
     assert isinstance(manager.trainer, _Trainer)
     holder = manager.trainer.holder
-    previous = holder.records[0].eval_record
-    holder.records *= 2
-    with post_training_saliency_target(PostTrainingSaliencyTarget(run, 2)):
-        manager.set_saliency_params(_BASELINE_PARAMS)
-    assert manager.wait_for_saliency_job(timeout=2)
-    status = manager.get_post_training_saliency_status()
+    previous = holder.train_record_list[0].eval_record
+    holder.train_record_list *= 2
+    status = _run_baseline(manager, run, count=2)
     assert status.phase is PostTrainingSaliencyPhase.FAILED
     assert status.error_code == "evaluation_unavailable"
-    assert holder.records[0].eval_record is previous
+    assert holder.train_record_list[0].eval_record is previous
     assert manager.saliency_params is None
 
 
 @pytest.mark.parametrize("replacement", ["holder", "append"])
-def test_untracked_membership_change_cancels_publication(replacement):
+def test_untracked_membership_change_cancels_publication(make_manager, replacement):
     def compute(plan, _should_cancel):
         if replacement == "holder":
             trainer.holder = _Holder(compute)
         else:
-            plan.holder.records.append(_FinishedRecord(object()))
+            plan.holder.train_record_list.append(_FinishedRecord())
 
-    manager, run = _manager_with_compute(compute)
-    trainer = cast(_Trainer, manager.trainer)
-    record = trainer.holder.records[0]
+    manager, run = make_manager(compute)
+    trainer = _trainer(manager)
+    record = trainer.holder.train_record_list[0]
     previous = record.eval_record
-    with post_training_saliency_target(_target(run)):
-        manager.set_saliency_params(_BASELINE_PARAMS)
-    assert manager.wait_for_saliency_job(timeout=2)
-    status = manager.get_post_training_saliency_status()
+    status = _run_baseline(manager, run)
     assert status.phase is PostTrainingSaliencyPhase.CANCELLED
     assert record.eval_record is previous
     assert manager.saliency_params is None
 
 
-def test_manual_all_finished_cancel_then_retry_publishes_one_atomic_batch() -> None:
+def test_manual_all_finished_cancel_then_retry_publishes_one_atomic_batch(
+    make_manager,
+) -> None:
     """A cancelled all-finished computation keeps artifacts and retries atomically."""
     first_member_started = Event()
     cancellation_poll = Event()
@@ -402,7 +431,7 @@ def test_manual_all_finished_cancel_then_retry_publishes_one_atomic_batch() -> N
 
     def compute(plan, should_cancel):
         holder_index = holders.index(plan.holder)
-        record_index = plan.holder.records.index(plan.records[0].record)
+        record_index = plan.holder.train_record_list.index(plan.records[0].record)
         attempt = "cancelled" if cancelled_attempt else "retry"
         calls.append((attempt, holder_index, record_index))
         if cancelled_attempt:
@@ -412,13 +441,10 @@ def test_manual_all_finished_cancel_then_retry_publishes_one_atomic_batch() -> N
             raise StaleSaliencyUpdateError
         return object()
 
-    holders.extend([_Holder(compute), _Holder(compute)])
-    run = TrainingRunIdentity(trainer_id="retry-selected-members", run_id=1)
-    trainer = _Trainer(holders[0], run)
-    trainer.get_training_plan_holders = lambda: holders  # type: ignore[method-assign]
-    manager = TrainingManager()
-    manager._saliency_job_lock = Lock()
-    manager.trainer = cast(Any, trainer)
+    manager, run = make_manager(compute, trainer_id="retry-selected-members")
+    trainer = _trainer(manager)
+    trainer.additional_holders.append(_Holder(compute))
+    holders.extend(trainer.get_training_plan_holders())
     manager.saliency_params = {"_methods": ["Gradient"]}
 
     def target() -> PostTrainingSaliencyTarget:
@@ -427,7 +453,7 @@ def test_manual_all_finished_cancel_then_retry_publishes_one_atomic_batch() -> N
             finished_runs_after=2,
         )
 
-    before = [holder.records[0].eval_record for holder in holders]
+    before = [holder.train_record_list[0].eval_record for holder in holders]
     with post_training_saliency_target(target()):
         first_schedule = manager.set_saliency_params(_BASELINE_PARAMS)
     assert first_member_started.wait(timeout=2.0)
@@ -439,7 +465,7 @@ def test_manual_all_finished_cancel_then_retry_publishes_one_atomic_batch() -> N
     assert manager.get_post_training_saliency_status().phase is (
         PostTrainingSaliencyPhase.CANCELLED
     )
-    assert [holder.records[0].eval_record for holder in holders] == before
+    assert [holder.train_record_list[0].eval_record for holder in holders] == before
     assert manager.saliency_params == {"_methods": ["Gradient"]}
 
     cancelled_attempt = False
@@ -454,7 +480,7 @@ def test_manual_all_finished_cancel_then_retry_publishes_one_atomic_batch() -> N
     )
     assert calls == [("cancelled", 0, 0), ("retry", 0, 0), ("retry", 1, 0)]
     assert all(
-        holder.records[0].eval_record is not original
+        holder.train_record_list[0].eval_record is not original
         for holder, original in zip(holders, before, strict=True)
     )
     assert manager.saliency_params == _BASELINE_PARAMS
@@ -508,11 +534,12 @@ def _replace_trainer_on_cancel(
     ],
 )
 def test_scheduler_returns_typed_terminal_outcome_for_every_rejection(
+    make_manager,
     reason: ScheduleReason,
     disposition: ScheduleDisposition,
 ) -> None:
-    manager, run = _manager_with_compute(lambda _plan, _should_cancel: object())
-    trainer = cast(_Trainer, manager.trainer)
+    manager, run = make_manager()
+    trainer = _trainer(manager)
     target = _target(run)
     params = dict(_BASELINE_PARAMS)
     fault: contextlib.AbstractContextManager[Any] = contextlib.nullcontext()
@@ -543,7 +570,7 @@ def test_scheduler_returns_typed_terminal_outcome_for_every_rejection(
             finished_runs_after=2,
         )
     elif reason is ScheduleReason.NO_FINISHED_RECORDS:
-        trainer.holder.records = []
+        trainer.holder.train_record_list = []
         target = PostTrainingSaliencyTarget(
             run=run,
             finished_runs_after=0,
@@ -588,8 +615,10 @@ def test_scheduler_returns_typed_terminal_outcome_for_every_rejection(
         assert status.phase is PostTrainingSaliencyPhase.CANCELLED
 
 
-def test_thread_start_failure_publishes_terminal_after_scheduler_lock_release() -> None:
-    manager, run = _manager_with_compute(lambda _plan, _should_cancel: object())
+def test_thread_start_failure_publishes_terminal_after_scheduler_lock_release(
+    make_manager,
+) -> None:
+    manager, run = make_manager()
     target = _target(run)
     terminal_events: list[PostTrainingSaliencyStatus] = []
     lock_states: list[bool] = []
@@ -620,10 +649,11 @@ def test_thread_start_failure_publishes_terminal_after_scheduler_lock_release() 
 
 @pytest.mark.parametrize("scenario", ["trainer_replaced", "thread_construction_failed"])
 def test_scheduler_terminal_paths_do_not_reacquire_non_reentrant_job_lock(
+    make_manager,
     scenario: str,
 ) -> None:
-    manager, run = _manager_with_compute(lambda _plan, _should_cancel: object())
-    trainer = cast(_Trainer, manager.trainer)
+    manager, run = make_manager()
+    trainer = _trainer(manager)
     target = _target(run)
     schedules: list[PostTrainingSaliencyScheduleOutcome | None] = []
     errors: list[BaseException] = []
@@ -665,14 +695,12 @@ def test_scheduler_terminal_paths_do_not_reacquire_non_reentrant_job_lock(
     assert outcome.status.phase.terminal is True
 
 
-def test_clean_trainer_retires_previous_saliency_success_generation() -> None:
+def test_clean_trainer_retires_previous_saliency_success_generation(
+    make_manager,
+) -> None:
     """A removed trainer must not leave its saliency status looking current."""
-    manager, run = _manager_with_compute(lambda _plan, _should_cancel: object())
-    with post_training_saliency_target(_target(run)):
-        manager.set_saliency_params(_BASELINE_PARAMS)
-    assert manager.wait_for_saliency_job(timeout=2.0)
-
-    succeeded = manager.get_post_training_saliency_status()
+    manager, run = make_manager()
+    succeeded = _run_baseline(manager, run)
     assert succeeded.phase is PostTrainingSaliencyPhase.SUCCEEDED
 
     manager.clean_trainer()
@@ -684,44 +712,35 @@ def test_clean_trainer_retires_previous_saliency_success_generation() -> None:
     assert manager.trainer is None
 
 
-def test_delayed_target_cannot_recreate_owner_after_trainer_deletion() -> None:
-    manager, run = _manager_with_compute(lambda _plan, _should_cancel: object())
+def test_delayed_target_cannot_recreate_owner_after_trainer_deletion(
+    make_manager,
+) -> None:
+    manager, run = make_manager()
     terminal_events: list[PostTrainingSaliencyStatus] = []
     manager.subscribe_post_training_saliency_terminal(terminal_events.append)
-    with post_training_saliency_target(_target(run)):
-        manager.set_saliency_params(_BASELINE_PARAMS)
-    assert manager.wait_for_saliency_job(timeout=2.0)
+    succeeded = _run_baseline(manager, run)
+    assert succeeded.phase is PostTrainingSaliencyPhase.SUCCEEDED
 
     manager.clean_trainer()
     retired = manager.get_post_training_saliency_status()
     observed_events = list(terminal_events)
 
     for _ in range(10):
-        delayed = _target(run)
-        with post_training_saliency_target(delayed):
-            stale = manager.set_saliency_params(_BASELINE_PARAMS)
-
-        assert isinstance(stale, PostTrainingSaliencyScheduleOutcome)
-        assert stale.disposition is ScheduleDisposition.STALE
-        assert stale.reason is ScheduleReason.TRAINER_UNAVAILABLE
-        assert delayed.schedule_outcome == stale
-        assert manager.get_post_training_saliency_status() == retired
+        _assert_stale_request(manager, run, retired, ScheduleReason.TRAINER_UNAVAILABLE)
         assert terminal_events == observed_events
 
     assert retired.phase is PostTrainingSaliencyPhase.IDLE
     assert retired.run is None
 
 
-def test_starting_new_training_retires_previous_saliency_success_generation() -> None:
+def test_starting_new_training_retires_previous_saliency_success_generation(
+    make_manager,
+) -> None:
     """A new run starts from idle even when the previous baseline succeeded."""
-    manager, run = _manager_with_compute(lambda _plan, _should_cancel: object())
-    with post_training_saliency_target(_target(run)):
-        manager.set_saliency_params(_BASELINE_PARAMS)
-    assert manager.wait_for_saliency_job(timeout=2.0)
-
-    succeeded = manager.get_post_training_saliency_status()
+    manager, run = make_manager()
+    succeeded = _run_baseline(manager, run)
     assert succeeded.phase is PostTrainingSaliencyPhase.SUCCEEDED
-    trainer = cast(_Trainer, manager.trainer)
+    trainer = _trainer(manager)
 
     manager.train(interact=True)
 
@@ -732,18 +751,16 @@ def test_starting_new_training_retires_previous_saliency_success_generation() ->
     assert trainer.run_calls == [True]
 
 
-def test_post_training_saliency_general_failure_is_safe_and_terminal() -> None:
+def test_post_training_saliency_general_failure_is_safe_and_terminal(
+    make_manager,
+) -> None:
     raw_error = "private/path/subject-01 failed"
 
     def compute(_plan, _should_cancel):
         raise RuntimeError(raw_error)
 
-    manager, run = _manager_with_compute(compute)
-    with post_training_saliency_target(_target(run)):
-        manager.set_saliency_params(_BASELINE_PARAMS)
-    assert manager.wait_for_saliency_job(timeout=2.0)
-
-    failed = manager.get_post_training_saliency_status()
+    manager, run = make_manager(compute)
+    failed = _run_baseline(manager, run)
     assert failed.phase is PostTrainingSaliencyPhase.FAILED
     assert failed.error_code == "computation_failed"
     assert failed.diagnostic_type == "RuntimeError"
@@ -751,21 +768,20 @@ def test_post_training_saliency_general_failure_is_safe_and_terminal() -> None:
     assert manager.saliency_params is None
 
 
-def test_post_training_saliency_cuda_oom_releases_cache_and_fails_safely() -> None:
+def test_post_training_saliency_cuda_oom_releases_cache_and_fails_safely(
+    make_manager,
+) -> None:
     raw_error = "CUDA out of memory: allocation 123456 at private kernel"
 
     def compute(_plan, _should_cancel):
         raise torch.cuda.OutOfMemoryError(raw_error)
 
-    manager, run = _manager_with_compute(compute)
-    with (
-        patch("XBrainLab.backend.training.manager.release_cuda_cache") as release_cache,
-    ):
-        with post_training_saliency_target(_target(run)):
-            manager.set_saliency_params(_BASELINE_PARAMS)
-        assert manager.wait_for_saliency_job(timeout=2.0)
+    manager, run = make_manager(compute)
+    with patch(
+        "XBrainLab.backend.training.manager.release_cuda_cache"
+    ) as release_cache:
+        failed = _run_baseline(manager, run)
 
-    failed = manager.get_post_training_saliency_status()
     assert failed.phase is PostTrainingSaliencyPhase.FAILED
     assert failed.error_code == "cuda_oom"
     assert failed.diagnostic_type == "OutOfMemoryError"
@@ -778,7 +794,7 @@ def test_post_training_saliency_cancel_is_terminal_and_never_publishes(
     blocked_job,
 ) -> None:
     manager, run, compute_started, release_compute = blocked_job
-    record = cast(_Trainer, manager.trainer).holder.records[0]
+    record = _trainer(manager).holder.train_record_list[0]
     previous = record.eval_record
     with post_training_saliency_target(_target(run)):
         manager.set_saliency_params(_BASELINE_PARAMS)
@@ -801,14 +817,10 @@ def test_stale_request_cannot_cancel_or_replace_newer_running_generation(
         trainer_id=initial_run.trainer_id,
         run_id=initial_run.run_id + 1,
     )
-    trainer = cast(_Trainer, manager.trainer)
+    trainer = _trainer(manager)
     trainer.outcome = TrainingTerminalOutcome(
         state=TrainingOutcomeState.COMPLETED,
         run=newer_run,
-    )
-    stale_run = TrainingRunIdentity(
-        trainer_id=newer_run.trainer_id,
-        run_id=newer_run.run_id - 1,
     )
     newer_target = _target(newer_run)
 
@@ -822,19 +834,9 @@ def test_stale_request_cannot_cancel_or_replace_newer_running_generation(
 
     try:
         for _ in range(10):
-            stale_target = _target(stale_run)
-            with post_training_saliency_target(stale_target):
-                stale_schedule = manager.set_saliency_params(_BASELINE_PARAMS)
-
-            assert isinstance(
-                stale_schedule,
-                PostTrainingSaliencyScheduleOutcome,
+            _assert_stale_request(
+                manager, initial_run, newer_status, ScheduleReason.TRAINING_RUN_CHANGED
             )
-            assert stale_schedule.disposition is (ScheduleDisposition.STALE)
-            assert stale_schedule.reason is (ScheduleReason.TRAINING_RUN_CHANGED)
-            assert stale_schedule.status.run == stale_run
-            assert stale_target.schedule_outcome == stale_schedule
-            assert manager.get_post_training_saliency_status() == newer_status
     finally:
         release_compute.set()
 
@@ -855,6 +857,7 @@ def test_stale_request_cannot_cancel_or_replace_newer_running_generation(
     ],
 )
 def test_stale_request_after_terminal_cleanup_cannot_rewrite_current_lifecycle(
+    make_manager,
     terminal_phase: PostTrainingSaliencyPhase,
 ) -> None:
     """Delayed work from an older training run is request-local after cleanup."""
@@ -870,12 +873,12 @@ def test_stale_request_after_terminal_cleanup_cannot_rewrite_current_lifecycle(
             assert should_cancel() is True
         return object()
 
-    manager, stale_run = _manager_with_compute(compute)
+    manager, stale_run = make_manager(compute)
     current_run = TrainingRunIdentity(
         trainer_id=stale_run.trainer_id,
         run_id=stale_run.run_id + 1,
     )
-    trainer = cast(_Trainer, manager.trainer)
+    trainer = _trainer(manager)
     trainer.outcome = TrainingTerminalOutcome(
         state=TrainingOutcomeState.COMPLETED,
         run=current_run,
@@ -903,16 +906,9 @@ def test_stale_request_after_terminal_cleanup_cannot_rewrite_current_lifecycle(
     assert terminal_events == [current]
 
     for _ in range(10):
-        delayed = _target(stale_run)
-        with post_training_saliency_target(delayed):
-            stale = manager.set_saliency_params(_BASELINE_PARAMS)
-
-        assert isinstance(stale, PostTrainingSaliencyScheduleOutcome)
-        assert stale.disposition is ScheduleDisposition.STALE
-        assert stale.reason is ScheduleReason.TRAINING_RUN_CHANGED
-        assert stale.status.run == stale_run
-        assert delayed.schedule_outcome == stale
-        assert manager.get_post_training_saliency_status() == current
+        _assert_stale_request(
+            manager, stale_run, current, ScheduleReason.TRAINING_RUN_CHANGED
+        )
         assert terminal_events == [current]
 
 
@@ -927,7 +923,7 @@ def _schedule_next_completed_run(manager, trainer, first_run):
     )
     trainer.generation += 1
     trainer.holder.generation = trainer.generation
-    trainer.holder.records.append(_FinishedRecord(eval_record=object()))
+    trainer.holder.train_record_list.append(_FinishedRecord())
     second_target = PostTrainingSaliencyTarget(
         run=second_run,
         finished_runs_after=2,
@@ -937,22 +933,18 @@ def _schedule_next_completed_run(manager, trainer, first_run):
     return second_run, second_schedule
 
 
-def test_newer_training_run_supersedes_terminal_saliency_owner() -> None:
+def test_newer_training_run_supersedes_terminal_saliency_owner(make_manager) -> None:
     compute_calls: list[tuple[TrainingRunIdentity, int]] = []
-    manager, first_run = _manager_with_compute(
-        lambda plan, _should_cancel: compute_calls.append(
-            (
-                cast(TrainingRunIdentity, cast(_Trainer, manager.trainer).outcome.run),
-                len(plan.records),
-            )
-        )
-    )
-    trainer = cast(_Trainer, manager.trainer)
 
-    with post_training_saliency_target(_target(first_run)):
-        first_schedule = manager.set_saliency_params(_BASELINE_PARAMS)
-    assert manager.wait_for_saliency_job(timeout=2.0)
-    first_status = manager.get_post_training_saliency_status()
+    def compute(plan, _should_cancel):
+        run = trainer.outcome.run
+        assert run is not None
+        compute_calls.append((run, len(plan.records)))
+
+    manager, first_run = make_manager(compute)
+    trainer = _trainer(manager)
+
+    first_status = _run_baseline(manager, first_run)
 
     second_run, second_schedule = _schedule_next_completed_run(
         manager, trainer, first_run
@@ -960,7 +952,6 @@ def test_newer_training_run_supersedes_terminal_saliency_owner() -> None:
     assert manager.wait_for_saliency_job(timeout=2.0)
 
     second_status = manager.get_post_training_saliency_status()
-    assert isinstance(first_schedule, PostTrainingSaliencyScheduleOutcome)
     assert isinstance(second_schedule, PostTrainingSaliencyScheduleOutcome)
     assert second_schedule.disposition is ScheduleDisposition.SCHEDULED
     assert first_status.phase is PostTrainingSaliencyPhase.SUCCEEDED
@@ -985,6 +976,7 @@ def _accumulated_params():
     "fail_recompute", [False, True], ids=["commit", "preserve-baseline"]
 )
 def test_explicit_same_lineage_recompute_supersedes_terminal_owner(
+    make_manager,
     fail_recompute,
 ) -> None:
     compute_calls: list[tuple[str, ...]] = []
@@ -996,14 +988,11 @@ def test_explicit_same_lineage_recompute_supersedes_terminal_owner(
             raise RuntimeError("advanced attribution failed")
         return object()
 
-    manager, run = _manager_with_compute(compute)
+    manager, run = make_manager(compute)
     explicit_target = _target(run)
     accumulated_params = _accumulated_params()
 
-    with post_training_saliency_target(_target(run)):
-        first_schedule = manager.set_saliency_params(_BASELINE_PARAMS)
-    assert manager.wait_for_saliency_job(timeout=2.0)
-    first_status = manager.get_post_training_saliency_status()
+    first_status = _run_baseline(manager, run)
     assert manager.saliency_params == _BASELINE_PARAMS
 
     with post_training_saliency_target(explicit_target):
@@ -1011,7 +1000,6 @@ def test_explicit_same_lineage_recompute_supersedes_terminal_owner(
     assert manager.wait_for_saliency_job(timeout=2.0)
 
     second_status = manager.get_post_training_saliency_status()
-    assert isinstance(first_schedule, PostTrainingSaliencyScheduleOutcome)
     assert isinstance(second_schedule, PostTrainingSaliencyScheduleOutcome)
     assert first_status.phase is PostTrainingSaliencyPhase.SUCCEEDED
     assert second_schedule.disposition is ScheduleDisposition.SCHEDULED
@@ -1056,13 +1044,13 @@ def test_explicit_same_lineage_recompute_does_not_supersede_active_owner(
     )
 
 
-def test_terminal_delivery_remains_monotonic_when_older_notify_is_delayed() -> None:
+def test_terminal_delivery_remains_monotonic_when_older_notify_is_delayed(
+    make_manager,
+) -> None:
     """A checked old terminal event cannot overtake a newer run publication."""
     for iteration in range(10):
-        manager, first_run = _manager_with_compute(
-            lambda _plan, _should_cancel: object()
-        )
-        trainer = cast(_Trainer, manager.trainer)
+        manager, first_run = make_manager()
+        trainer = _trainer(manager)
         old_notify_entered = Event()
         release_old_notify = Event()
         old_notify_completed = Event()
@@ -1133,8 +1121,8 @@ def test_terminal_delivery_remains_monotonic_when_older_notify_is_delayed() -> N
         assert terminal_events[-1] == current_after_release
 
 
-def test_terminal_delivery_is_idempotent_for_reentrant_subscriber() -> None:
-    manager, run = _manager_with_compute(lambda _plan, _should_cancel: object())
+def test_terminal_delivery_is_idempotent_for_reentrant_subscriber(make_manager) -> None:
+    manager, run = make_manager()
     terminal_events: list[PostTrainingSaliencyStatus] = []
 
     def observe_terminal(status: PostTrainingSaliencyStatus) -> None:
@@ -1143,20 +1131,14 @@ def test_terminal_delivery_is_idempotent_for_reentrant_subscriber() -> None:
             manager._notify_post_training_saliency_terminal(status)
 
     manager.subscribe_post_training_saliency_terminal(observe_terminal)
-    with post_training_saliency_target(_target(run)):
-        schedule = manager.set_saliency_params(_BASELINE_PARAMS)
-    assert isinstance(schedule, PostTrainingSaliencyScheduleOutcome)
-    assert manager.wait_for_saliency_job(timeout=2.0)
-
-    current = manager.get_post_training_saliency_status()
+    current = _run_baseline(manager, run)
     assert current.phase is PostTrainingSaliencyPhase.SUCCEEDED
     assert terminal_events == [current]
 
 
-def _manager_with_failed_saliency_status() -> tuple[
-    TrainingManager, PostTrainingSaliencyStatus
-]:
-    manager, run = _manager_with_compute(lambda _plan, _should_cancel: object())
+@pytest.fixture
+def failed_job(make_manager) -> tuple[TrainingManager, PostTrainingSaliencyStatus]:
+    manager, run = make_manager()
     status = PostTrainingSaliencyStatus.pending(
         generation=1,
         run=run,
@@ -1174,8 +1156,10 @@ def _manager_with_failed_saliency_status() -> tuple[
     return manager, status
 
 
-def test_terminal_observer_failure_retains_ledger_until_scheduled_retry() -> None:
-    manager, status = _manager_with_failed_saliency_status()
+def test_terminal_observer_failure_retains_ledger_until_scheduled_retry(
+    failed_job,
+) -> None:
+    manager, status = failed_job
 
     attempts: list[PostTrainingSaliencyStatus] = []
     callback_lock_states: list[bool] = []
@@ -1212,8 +1196,10 @@ def test_terminal_observer_failure_retains_ledger_until_scheduled_retry() -> Non
     manager.discard_post_training_saliency_terminal_delivery()
 
 
-def test_terminal_retry_survives_timer_start_failure_without_external_trigger() -> None:
-    manager, status = _manager_with_failed_saliency_status()
+def test_terminal_retry_survives_timer_start_failure_without_external_trigger(
+    failed_job,
+) -> None:
+    manager, status = failed_job
 
     attempts: list[PostTrainingSaliencyStatus] = []
     delivered = Event()
@@ -1246,10 +1232,10 @@ def test_terminal_retry_survives_timer_start_failure_without_external_trigger() 
     assert not state.retry_owner_active
 
 
-def test_manager_retains_generation_if_retry_cannot_start() -> None:
+def test_manager_retains_generation_if_retry_cannot_start(failed_job) -> None:
     # The application queue exercises all constructor/start combinations on
     # the shared delivery implementation. Here verify the manager retry entry.
-    manager, status = _manager_with_failed_saliency_status()
+    manager, status = failed_job
 
     attempts: list[PostTrainingSaliencyStatus] = []
 
@@ -1286,8 +1272,8 @@ def test_manager_retains_generation_if_retry_cannot_start() -> None:
     assert state.retry_unavailable is False
 
 
-def test_discard_terminal_delivery_releases_pending_retry_ownership() -> None:
-    manager, status = _manager_with_failed_saliency_status()
+def test_discard_terminal_delivery_releases_pending_retry_ownership(failed_job) -> None:
+    manager, status = failed_job
 
     def reject_delivery(_status: PostTrainingSaliencyStatus) -> None:
         raise RuntimeError("terminal observer is unavailable")
@@ -1309,7 +1295,9 @@ def test_discard_terminal_delivery_releases_pending_retry_ownership() -> None:
     assert manager.wait_for_saliency_terminal_delivery(timeout=0.1)
 
 
-def test_reset_during_post_training_saliency_cancels_before_retiring_status() -> None:
+def test_reset_during_post_training_saliency_cancels_before_retiring_status(
+    make_manager,
+) -> None:
     compute_started = Event()
     cancelled = Event()
 
@@ -1321,8 +1309,8 @@ def test_reset_during_post_training_saliency_cancels_before_retiring_status() ->
         cancelled.set()
         return object()
 
-    manager, run = _manager_with_compute(compute)
-    record = cast(_Trainer, manager.trainer).holder.records[0]
+    manager, run = make_manager(compute)
+    record = _trainer(manager).holder.train_record_list[0]
     previous = record.eval_record
     with post_training_saliency_target(_target(run)):
         manager.set_saliency_params(_BASELINE_PARAMS)
@@ -1342,23 +1330,23 @@ def test_reset_during_post_training_saliency_cancels_before_retiring_status() ->
     assert manager.saliency_params is None
 
 
-def test_cancel_during_plan_preparation_invalidates_request_and_waits_for_cleanup() -> (
-    None
-):
+def test_cancel_during_plan_preparation_invalidates_request_and_waits_for_cleanup(
+    make_manager,
+) -> None:
     prepare_started = Event()
     release_prepare = Event()
     compute_started = Event()
     schedule_outcomes: list[PostTrainingSaliencyScheduleOutcome | None] = []
-    manager, run = _manager_with_compute(
+    manager, run = make_manager(
         lambda _plan, _should_cancel: compute_started.set(),
     )
-    trainer = cast(_Trainer, manager.trainer)
+    trainer = _trainer(manager)
     original_prepare = trainer.holder.prepare_saliency_update_plan
 
-    def prepare_after_barrier(_params, *, records):
+    def prepare_after_barrier(saliency_params, *, records=None):
         prepare_started.set()
         assert release_prepare.wait(timeout=2.0)
-        return original_prepare(_params, records=records)
+        return original_prepare(saliency_params, records=records)
 
     trainer.holder.prepare_saliency_update_plan = prepare_after_barrier
 
@@ -1368,15 +1356,14 @@ def test_cancel_during_plan_preparation_invalidates_request_and_waits_for_cleanu
 
     scheduler = WorkerThread(target=schedule, daemon=True)
     scheduler.start()
-    assert prepare_started.wait(timeout=1.0)
-
-    manager.cancel_saliency_job()
-
-    assert manager.wait_for_saliency_job(timeout=0.05) is False
-    release_prepare.set()
-    scheduler.join(timeout=2.0)
-
-    assert not scheduler.is_alive()
+    try:
+        assert prepare_started.wait(timeout=1.0)
+        manager.cancel_saliency_job()
+        assert manager.wait_for_saliency_job(timeout=0.05) is False
+    finally:
+        release_prepare.set()
+        scheduler.join(timeout=2.0)
+        assert not scheduler.is_alive()
     assert manager.wait_for_saliency_job(timeout=1.0)
     assert len(schedule_outcomes) == 1
     outcome = schedule_outcomes[0]
@@ -1386,19 +1373,13 @@ def test_cancel_during_plan_preparation_invalidates_request_and_waits_for_cleanu
     assert not compute_started.is_set()
 
 
-def test_successful_request_handoff_keeps_wait_pending_until_worker_cleanup() -> None:
-    compute_started = Event()
-    release_compute = Event()
+def test_successful_request_handoff_keeps_wait_pending_until_worker_cleanup(
+    blocked_job,
+):
+    manager, run, compute_started, release_compute = blocked_job
     handoff_complete = Event()
     release_scheduler = Event()
     schedule_outcomes: list[PostTrainingSaliencyScheduleOutcome | None] = []
-
-    def compute(_plan, _should_cancel):
-        compute_started.set()
-        assert release_compute.wait(timeout=2.0)
-        return object()
-
-    manager, run = _manager_with_compute(compute)
     target = _target(run)
 
     def schedule() -> None:
@@ -1409,12 +1390,13 @@ def test_successful_request_handoff_keeps_wait_pending_until_worker_cleanup() ->
 
     scheduler = WorkerThread(target=schedule, daemon=True)
     scheduler.start()
-    assert handoff_complete.wait(timeout=1.0)
-
-    assert manager.wait_for_saliency_job(timeout=0.05) is False
-    release_scheduler.set()
-    scheduler.join(timeout=1.0)
-    assert not scheduler.is_alive()
+    try:
+        assert handoff_complete.wait(timeout=1.0)
+        assert manager.wait_for_saliency_job(timeout=0.05) is False
+    finally:
+        release_scheduler.set()
+        scheduler.join(timeout=1.0)
+        assert not scheduler.is_alive()
     assert target._command_completed.is_set()
     assert compute_started.wait(timeout=1.0)
     assert manager.wait_for_saliency_job(timeout=0.05) is False
