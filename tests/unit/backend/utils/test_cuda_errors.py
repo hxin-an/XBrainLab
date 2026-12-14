@@ -9,6 +9,10 @@ from XBrainLab.backend.utils.cuda_errors import is_cuda_oom_error, release_cuda_
 def test_is_cuda_oom_error_recognizes_typed_and_message_failures():
     assert is_cuda_oom_error(OutOfMemoryError("unrelated detail"))
     assert is_cuda_oom_error(RuntimeError("CUDA out of memory while allocating"))
+    assert is_cuda_oom_error(RuntimeError("CUDA out of memory"))
+    assert is_cuda_oom_error(RuntimeError("CUBLAS_STATUS_ALLOC_FAILED"))
+    assert not is_cuda_oom_error(MemoryError("out of memory"))
+    assert not is_cuda_oom_error(RuntimeError("CPU out of memory"))
     assert not is_cuda_oom_error(RuntimeError("CUDA driver is unavailable"))
 
 

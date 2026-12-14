@@ -32,12 +32,12 @@ from XBrainLab.backend.application.resource_guard import (
     VRAM_WARNING_RATIO,
     ResourceChecker,
     estimate_training_resources,
-    is_cuda_oom_error,
 )
 from XBrainLab.backend.model_base.EEGNet import EEGNet
 from XBrainLab.backend.model_base.SCCNet import SCCNet
 from XBrainLab.backend.model_base.ShallowConvNet import ShallowConvNet
 from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.utils.cuda_errors import is_cuda_oom_error
 
 CALIBRATION_BATCH_SIZE = 8
 CALIBRATION_CHANNELS = 22

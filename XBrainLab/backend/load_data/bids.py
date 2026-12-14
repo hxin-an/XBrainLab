@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from XBrainLab.backend.load_data.event_loader import (
+    finite_timestamp_number,
     timestamp_interval_exceeds_recording,
     timestamp_onset_exceeds_recording,
     timestamp_rows_from_sample_index,
@@ -814,8 +815,12 @@ def prepare_bids_timestamp_rows_for_placement(
         if raw_review.get("duration_provenance") == "unknown_n/a":
             row["duration"] = 0.0
             unknown_duration_rows.append(index)
-        onset = _finite_float(row.get("onset"), field="onset", row=index)
-        duration = _finite_float(row.get("duration"), field="duration", row=index)
+        onset = finite_timestamp_number(
+            row.get("onset"), field="onset", row=index, source="BIDS event"
+        )
+        duration = finite_timestamp_number(
+            row.get("duration"), field="duration", row=index, source="BIDS event"
+        )
         if onset < 0 or duration < 0:
             raise ValueError(
                 f"BIDS event row {index} failed reviewed placement bounds."
@@ -904,16 +909,6 @@ def _run_placement_warnings(run_evidence: dict[str, Any]) -> list[str]:
             "value(s); XBrainLab uses point placement while preserving n/a provenance."
         )
     return warnings
-
-
-def _finite_float(value: Any, *, field: str, row: int) -> float:
-    try:
-        result = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"BIDS event row {row} has non-numeric {field}.") from exc
-    if not math.isfinite(result):
-        raise ValueError(f"BIDS event row {row} has non-finite {field}.")
-    return result
 
 
 def _recording_metadata(

@@ -15,9 +15,9 @@ from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.resource_guard import (
     check_model_load_resource_preflight,
     enforce_model_load_resource_preflight,
-    is_cuda_oom_error,
     release_cuda_cache,
 )
+from XBrainLab.backend.utils.cuda_errors import is_cuda_oom_error
 from XBrainLab.chat_contract import LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.generation import ResolvedGenerationOptions

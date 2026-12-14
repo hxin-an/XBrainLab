@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from XBrainLab.backend.training.lifecycle import DATA_SPLITTING_REQUIREMENT
+
 from .training_runtime import TrainingProjectionReadPort
 
 
@@ -55,7 +57,7 @@ class TrainingStateReadModel:
         context = self._training_runtime.resource_context()
         missing: list[str] = []
         if not context.datasets:
-            missing.append("Data Splitting")
+            missing.append(DATA_SPLITTING_REQUIREMENT)
         if context.model_holder is None:
             missing.append("Model Selection")
         if context.training_option is None:

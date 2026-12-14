@@ -351,19 +351,21 @@ def _timestamp_channel_names(item: dict[str, Any], raw_mne: Any) -> tuple[str, .
     return names
 
 
-def _finite_timestamp_number(value: Any, *, field: str, row: int) -> float:
+def finite_timestamp_number(
+    value: Any, *, field: str, row: int, source: str = "Timestamp label"
+) -> float:
     try:
         result = float(value)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"Timestamp label row {row} has non-numeric {field}.") from exc
+        raise ValueError(f"{source} row {row} has non-numeric {field}.") from exc
     if not math.isfinite(result):
-        raise ValueError(f"Timestamp label row {row} has non-finite {field}.")
+        raise ValueError(f"{source} row {row} has non-finite {field}.")
     return result
 
 
 def timestamp_row_duration(value: Any, *, row: int) -> float:
     """Require a finite non-negative duration before placing a timestamp row."""
-    duration = _finite_timestamp_number(value, field="duration", row=row)
+    duration = finite_timestamp_number(value, field="duration", row=row)
     if duration < 0:
         raise ValueError(f"Timestamp label row {row} is outside the stored EEG range.")
     return duration
@@ -373,7 +375,7 @@ def timestamp_row_timing(
     item: dict[str, Any], *, row: int, sfreq: float, n_times: int
 ) -> tuple[float, float]:
     """Normalize one point or interval against the recording's stored samples."""
-    onset = _finite_timestamp_number(
+    onset = finite_timestamp_number(
         item.get("onset"),
         field="onset",
         row=row,

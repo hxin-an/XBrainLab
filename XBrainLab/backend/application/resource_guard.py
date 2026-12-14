@@ -22,9 +22,6 @@ from XBrainLab.backend.preprocessor.epoch_validation import (
     epoch_sample_offsets,
 )
 from XBrainLab.backend.utils.cuda_errors import (
-    is_cuda_oom_error as _is_cuda_oom_error,
-)
-from XBrainLab.backend.utils.cuda_errors import (
     release_cuda_cache as _release_cuda_cache,
 )
 from XBrainLab.backend.utils.logger import logger
@@ -1429,11 +1426,6 @@ def available_ram_bytes() -> int | None:
         return int(page_size * available_pages)
     except (AttributeError, OSError, ValueError):
         return None
-
-
-def is_cuda_oom_error(exc: BaseException) -> bool:
-    """Return whether an exception represents CUDA memory exhaustion."""
-    return _is_cuda_oom_error(exc)
 
 
 def release_cuda_cache() -> None:

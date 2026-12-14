@@ -1347,7 +1347,7 @@ def test_gpu_status_reports_cause_and_queries_only_valid_devices(
         assert result["query_error_type"] == "RuntimeError"
 
 
-def test_cuda_oom_detection_matches_common_runtime_errors(monkeypatch) -> None:
+def test_resource_guard_releases_the_lazy_cuda_runtime_cache(monkeypatch) -> None:
     calls: list[str] = []
     cuda = SimpleNamespace(
         is_available=lambda: True,
@@ -1358,14 +1358,6 @@ def test_cuda_oom_detection_matches_common_runtime_errors(monkeypatch) -> None:
         "_torch_module",
         lambda: SimpleNamespace(cuda=cuda),
     )
-
-    assert resource_guard.is_cuda_oom_error(RuntimeError("CUDA out of memory")) is True
-    assert (
-        resource_guard.is_cuda_oom_error(RuntimeError("CUBLAS_STATUS_ALLOC_FAILED"))
-        is True
-    )
-    assert resource_guard.is_cuda_oom_error(MemoryError("out of memory")) is False
-    assert resource_guard.is_cuda_oom_error(RuntimeError("CPU out of memory")) is False
 
     resource_guard.release_cuda_cache()
 
