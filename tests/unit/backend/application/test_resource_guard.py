@@ -580,6 +580,8 @@ def test_dataset_ram_estimate_includes_deduplicated_external_label_carriers(
     assert label_estimation.LABEL_CARRIER_FILE_SIZE_MULTIPLIERS[".mat"] >= 64.0
     assert estimate["eeg_path_count"] == 1
     assert estimate["label_carrier_count"] == 2
+    assert estimate["file_bytes"] == 60
+    assert [item["file_bytes"] for item in estimate["files"]] == [10, 20, 30]
     assert estimate["label_carrier_file_bytes"] == 50
     assert estimate["label_carrier_working_set_bytes"] == expected_label_working_set
     assert estimate["path_count"] == 3

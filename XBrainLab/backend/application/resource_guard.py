@@ -1722,6 +1722,11 @@ def _epoch_class_count(epoch_data: Any, labels: Any) -> int:
     return _class_count(labels)
 
 
+def model_parameter_size(parameters: Iterable[Any]) -> int:
+    """Count parameter bytes for both training and saliency preflight."""
+    return sum(int(p.numel()) * int(p.element_size()) for p in parameters)
+
+
 def _estimate_model_parameter_memory(
     model_holder: Any | None,
     args: dict[str, Any],
@@ -1736,10 +1741,7 @@ def _estimate_model_parameter_memory(
         owned_work_checkpoint("Instantiating training preview model")
         model = model_holder.get_model(args)
         owned_work_checkpoint("Reading training preview model parameters")
-        total = sum(
-            int(parameter.numel()) * int(parameter.element_size())
-            for parameter in model.parameters()
-        )
+        total = model_parameter_size(model.parameters())
         with suppress(Exception):
             model.cpu()
         del model

@@ -71,6 +71,38 @@ def _write_embedded_set(
     )
 
 
+def test_transient_link_does_not_bound_an_unknown_recording(tmp_path, monkeypatch):
+    original = tmp_path / "unknown.set"
+    other = tmp_path / "small.set"
+    saved = original.with_suffix(".bak")
+    original.write_bytes(b"MATLAB 7.3 MAT-file" + bytes(128))
+    _write_embedded_set(other, data=np.zeros((2, 32)), compressed=False)
+    assert inspect_eeglab_set_header(other).bound_known
+
+    transitions = []
+
+    def retarget(stage, **_progress):
+        if stage.startswith("Inspecting EEGLAB"):
+            original.rename(saved)
+            try:
+                original.symlink_to(other)
+                transitions.append(original.samefile(other))
+            except OSError as exc:
+                saved.rename(original)
+                pytest.skip(f"File links unavailable on this system: {exc}")
+        elif stage.startswith("Inspecting import resource"):
+            saved.replace(original)
+            transitions.append(original.samefile(other))
+
+    monkeypatch.setattr(import_resource_estimation, "owned_work_checkpoint", retarget)
+    result = check_import_resource_preflight([str(original)])
+    assert transitions == [True, False]
+    assert result.blocking
+    assert result.diagnostics["files"][0]["reason_code"] == "mat_v73_not_bounded"
+    assert not original.is_symlink()
+    assert not saved.exists()
+
+
 def _detail_for(path: Path) -> dict[str, Any]:
     estimate = import_resource_estimation.estimate_dataset_ram([str(path)])
     return next(row for row in estimate["files"] if row["path"] == str(path))

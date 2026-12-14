@@ -6,6 +6,7 @@ import math
 import os
 from collections.abc import Iterable
 from contextlib import suppress
+from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
 from typing import Any
@@ -37,20 +38,45 @@ EEGLAB_FDT_TO_FLOAT64_MULTIPLIER = 2.0
 IMPORT_METADATA_BYTES_PER_FILE = 1_048_576
 
 
+@dataclass
+class _CarrierMemory:
+    """Payloads persist across files, but only one parser runs at a time."""
+
+    count: int = 0
+    file_bytes: int = 0
+    persistent: int = 0
+    parser_peak: int = 0
+
+    def include(self, size: int, working_set: int, details: dict[str, Any]) -> None:
+        self.count += 1
+        self.file_bytes += size
+        self.persistent += int(details.get("persistent_bytes", working_set))
+        self.parser_peak = max(
+            self.parser_peak, int(details.get("parser_transient_bytes", 0))
+        )
+
+
 def estimate_dataset_ram(paths: Iterable[str]) -> dict[str, Any]:
     """Estimate EEG and label-carrier RAM without loading their payloads."""
-    path_list = _deduplicated_resource_paths(paths)
-    path_keys = {resolved_path_identity(Path(path)) for path in path_list}
+    # Keep the first source spelling for the report, even for symlinks.
+    sources: dict[str, str] = {}
+    for raw_path in paths:
+        text = str(raw_path).strip()
+        if text:
+            source = Path(text).expanduser()
+            sources.setdefault(resolved_path_identity(source), str(source))
     eeglab_headers: dict[str, EeglabSetHeaderInspection] = {}
     dependency_details: dict[str, tuple[str, str]] = {}
     brainvision_headers: dict[str, dict[str, Any]] = {}
-    for path in tuple(path_list):
+    for path in tuple(sources.values()):
         if _normalized_suffix(Path(path)) != ".vhdr":
             continue
         header = _estimate_eeg_file_from_header(path)
         if header is None:
             # An unreadable header must not suppress fallback payload accounting.
             continue
+        # A link can change between discovery and I/O. Resolve again when
+        # caching and consuming a header, never bind it to the discovery key.
         brainvision_headers[resolved_path_identity(Path(path))] = header
         for dependency in brainvision_parser_dependencies(path):
             dependency_key = resolved_path_identity(Path(dependency))
@@ -58,11 +84,9 @@ def estimate_dataset_ram(paths: Iterable[str]) -> dict[str, Any]:
                 path,
                 "brainvision_parser_dependency",
             )
-            if dependency_key not in path_keys:
-                path_list.append(dependency)
-                path_keys.add(dependency_key)
+            sources.setdefault(dependency_key, dependency)
     eeglab_paths = [
-        path for path in path_list if _normalized_suffix(Path(path)) == ".set"
+        path for path in sources.values() if _normalized_suffix(Path(path)) == ".set"
     ]
     eeglab_path_count = len(eeglab_paths)
     for index, path in enumerate(eeglab_paths):
@@ -82,29 +106,17 @@ def estimate_dataset_ram(paths: Iterable[str]) -> dict[str, Any]:
             str(resource_path),
             "eeglab_external_data_dependency",
         )
-        if dependency_key not in path_keys:
-            path_list.append(dependency)
-            path_keys.add(dependency_key)
-    total_file_bytes = sum(_path_size(path) for path in path_list)
-    raw_bytes = 0
-    metadata_bytes = 0
-    label_carrier_file_bytes = 0
-    label_carrier_persistent_bytes = 0
-    label_parser_transient_peak_bytes = 0
-    scan_metadata_file_bytes = 0
-    scan_metadata_persistent_bytes = 0
-    scan_metadata_parser_transient_peak_bytes = 0
-    preprocessing_buffer_bytes = 0
-    epoch_cache_bytes = 0
-    eeg_path_count = 0
-    label_carrier_count = 0
-    scan_metadata_count = 0
+        sources.setdefault(dependency_key, dependency)
+
+    raw_bytes = metadata_bytes = eeg_path_count = 0
+    labels = _CarrierMemory()
+    metadata = _CarrierMemory()
     unbounded_eeg_files: list[dict[str, str]] = []
     file_details: list[dict[str, Any]] = []
     mat_read_budget = create_mat_preflight_read_budget()
 
-    resource_count = len(path_list)
-    for index, path in enumerate(path_list):
+    resource_count = len(sources)
+    for index, path in enumerate(sources.values()):
         owned_work_checkpoint(
             f"Inspecting import resource {index + 1} of {resource_count}",
             completed=index,
@@ -139,26 +151,8 @@ def estimate_dataset_ram(paths: Iterable[str]) -> dict[str, Any]:
                 mat_read_budget=mat_read_budget,
             )
             resource_kind = "scan_metadata" if is_scan_metadata else "label_carrier"
-            if is_scan_metadata:
-                scan_metadata_count += 1
-                scan_metadata_file_bytes += file_bytes
-                scan_metadata_persistent_bytes += int(
-                    carrier_details.get("persistent_bytes", working_set_bytes)
-                )
-                scan_metadata_parser_transient_peak_bytes = max(
-                    scan_metadata_parser_transient_peak_bytes,
-                    int(carrier_details.get("parser_transient_bytes", 0)),
-                )
-            else:
-                label_carrier_count += 1
-                label_carrier_file_bytes += file_bytes
-                label_carrier_persistent_bytes += int(
-                    carrier_details.get("persistent_bytes", working_set_bytes)
-                )
-                label_parser_transient_peak_bytes = max(
-                    label_parser_transient_peak_bytes,
-                    int(carrier_details.get("parser_transient_bytes", 0)),
-                )
+            memory = metadata if is_scan_metadata else labels
+            memory.include(file_bytes, working_set_bytes, carrier_details)
             file_details.append(
                 {
                     "path": path,
@@ -179,9 +173,8 @@ def estimate_dataset_ram(paths: Iterable[str]) -> dict[str, Any]:
             )
         )
         if header is None:
-            fallback_bytes = int(
-                _path_size(path) * IMPORT_FILE_SIZE_FALLBACK_MULTIPLIER
-            )
+            file_bytes = _path_size(path)
+            fallback_bytes = int(file_bytes * IMPORT_FILE_SIZE_FALLBACK_MULTIPLIER)
             raw_bytes += fallback_bytes
             metadata_bytes += IMPORT_METADATA_BYTES_PER_FILE
             file_details.append(
@@ -189,7 +182,7 @@ def estimate_dataset_ram(paths: Iterable[str]) -> dict[str, Any]:
                     "path": path,
                     "resource_kind": "eeg",
                     "estimate_source": "file_size_fallback",
-                    "file_bytes": _path_size(path),
+                    "file_bytes": file_bytes,
                     "estimated_raw_bytes": fallback_bytes,
                 }
             )
@@ -215,66 +208,41 @@ def estimate_dataset_ram(paths: Iterable[str]) -> dict[str, Any]:
         completed=resource_count,
         total=resource_count or None,
     )
-    label_carrier_working_set_bytes = (
-        label_carrier_persistent_bytes + label_parser_transient_peak_bytes
-    )
-    scan_metadata_working_set_bytes = (
-        scan_metadata_persistent_bytes + scan_metadata_parser_transient_peak_bytes
-    )
-    external_parser_transient_peak_bytes = max(
-        label_parser_transient_peak_bytes,
-        scan_metadata_parser_transient_peak_bytes,
+    parser_peak = max(labels.parser_peak, metadata.parser_peak)
+    labels_metadata_bytes = (
+        metadata_bytes + labels.persistent + metadata.persistent + parser_peak
     )
     preprocessing_buffer_bytes = int(
         raw_bytes * (IMPORT_HEADER_OVERHEAD_MULTIPLIER - 1.0)
     )
     partial_required = int(
-        (
-            raw_bytes
-            + metadata_bytes
-            + label_carrier_persistent_bytes
-            + scan_metadata_persistent_bytes
-            + external_parser_transient_peak_bytes
-            + preprocessing_buffer_bytes
-            + epoch_cache_bytes
-        )
+        (raw_bytes + labels_metadata_bytes + preprocessing_buffer_bytes)
         * RAM_SAFETY_MARGIN
     )
     required: int | None = None if unbounded_eeg_files else partial_required
     return {
-        "path_count": len(path_list),
+        "path_count": resource_count,
         "eeg_path_count": eeg_path_count,
-        "label_carrier_count": label_carrier_count,
-        "scan_metadata_count": scan_metadata_count,
-        "file_bytes": int(total_file_bytes),
-        "raw_eeg_bytes": int(raw_bytes),
-        "metadata_bytes": int(metadata_bytes),
-        "label_carrier_file_bytes": int(label_carrier_file_bytes),
-        "label_carrier_working_set_bytes": int(label_carrier_working_set_bytes),
-        "label_carrier_persistent_bytes": int(label_carrier_persistent_bytes),
-        "label_parser_transient_peak_bytes": int(label_parser_transient_peak_bytes),
-        "scan_metadata_file_bytes": int(scan_metadata_file_bytes),
-        "scan_metadata_working_set_bytes": int(
-            scan_metadata_working_set_bytes,
-        ),
-        "scan_metadata_persistent_bytes": int(scan_metadata_persistent_bytes),
-        "scan_metadata_parser_transient_peak_bytes": int(
-            scan_metadata_parser_transient_peak_bytes
-        ),
-        "external_parser_transient_peak_bytes": int(
-            external_parser_transient_peak_bytes
-        ),
+        "label_carrier_count": labels.count,
+        "scan_metadata_count": metadata.count,
+        "file_bytes": sum(item["file_bytes"] for item in file_details),
+        "raw_eeg_bytes": raw_bytes,
+        "metadata_bytes": metadata_bytes,
+        "label_carrier_file_bytes": labels.file_bytes,
+        "label_carrier_working_set_bytes": labels.persistent + labels.parser_peak,
+        "label_carrier_persistent_bytes": labels.persistent,
+        "label_parser_transient_peak_bytes": labels.parser_peak,
+        "scan_metadata_file_bytes": metadata.file_bytes,
+        "scan_metadata_working_set_bytes": metadata.persistent + metadata.parser_peak,
+        "scan_metadata_persistent_bytes": metadata.persistent,
+        "scan_metadata_parser_transient_peak_bytes": metadata.parser_peak,
+        "external_parser_transient_peak_bytes": parser_peak,
         "mat_preflight_read_budget_bytes": mat_read_budget.limit_bytes,
         "mat_preflight_bytes_read": mat_read_budget.bytes_read,
         "mat_preflight_budget_exhausted": mat_read_budget.exhausted,
-        "labels_metadata_bytes": int(
-            metadata_bytes
-            + label_carrier_persistent_bytes
-            + scan_metadata_persistent_bytes
-            + external_parser_transient_peak_bytes
-        ),
-        "preprocessing_intermediate_bytes": int(preprocessing_buffer_bytes),
-        "epoch_cache_bytes": int(epoch_cache_bytes),
+        "labels_metadata_bytes": labels_metadata_bytes,
+        "preprocessing_intermediate_bytes": preprocessing_buffer_bytes,
+        "epoch_cache_bytes": 0,
         "estimated_ram_working_set_bytes": required,
         "partial_estimated_ram_working_set_bytes": partial_required,
         "size_bound_known": not unbounded_eeg_files,
@@ -438,20 +406,3 @@ def _path_size(path: str) -> int:
     except OSError:
         return 0
     return 0
-
-
-def _deduplicated_resource_paths(paths: Iterable[str]) -> list[str]:
-    """Return stable unique resource paths without opening their contents."""
-    result: list[str] = []
-    seen: set[str] = set()
-    for raw_path in paths:
-        text = str(raw_path).strip()
-        if not text:
-            continue
-        path = Path(text).expanduser()
-        normalized = resolved_path_identity(path)
-        if normalized in seen:
-            continue
-        seen.add(normalized)
-        result.append(str(path))
-    return result

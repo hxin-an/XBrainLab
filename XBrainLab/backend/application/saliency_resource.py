@@ -33,6 +33,7 @@ from .resource_guard import (
     ResourceCheckResult,
     ResourcePreflightResult,
     model_activation_factor,
+    model_parameter_size,
     read_optional_resource_input,
     training_gpu_index,
 )
@@ -546,7 +547,7 @@ def _estimate_model_memory(
         if not callable(parameters):
             continue
         try:
-            parameter_bytes = _parameter_bytes(parameters())
+            parameter_bytes = model_parameter_size(cast(Iterable[Any], parameters()))
         except Exception:
             logger.debug(
                 "Saliency model parameter inspection failed",
@@ -569,7 +570,7 @@ def _estimate_model_memory(
             break
     try:
         model = model_holder.get_model(model_args)
-        parameter_bytes = _parameter_bytes(model.parameters())
+        parameter_bytes = model_parameter_size(model.parameters())
         with suppress(Exception):
             model.cpu()
         del model
@@ -579,13 +580,6 @@ def _estimate_model_memory(
             f"model ({type(exc).__name__})."
         ) from exc
     return _ModelMemoryEstimate(parameter_bytes, "instantiated")
-
-
-def _parameter_bytes(parameters: object) -> int:
-    return sum(
-        int(parameter.numel()) * int(parameter.element_size())
-        for parameter in cast(Iterable[Any], parameters)
-    )
 
 
 def _positive_int(value: Any, *, field: str) -> int:
