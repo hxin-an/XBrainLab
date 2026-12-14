@@ -85,17 +85,14 @@ def build_capture_manifest(
     """Build a manifest whose publication ceiling is derived from stage evidence."""
     timestamp = datetime.now(UTC).isoformat()
     dataset_rows = [dict(item) for item in datasets]
-    source_at_start = dict(application_source_at_start or application_source)
-    source_stable = bool(
-        source_at_start.get("source_digest")
-        and source_at_start.get("source_digest")
-        == application_source.get("source_digest")
+    start_digest = (application_source_at_start or application_source).get(
+        "source_digest"
     )
+    end_digest = application_source.get("source_digest")
+    source_stable = bool(start_digest and start_digest == end_digest)
     capture_session = {
-        "source_digest_at_start": str(source_at_start.get("source_digest") or ""),
-        "source_digest_at_completion": str(
-            application_source.get("source_digest") or ""
-        ),
+        "source_digest_at_start": str(start_digest or ""),
+        "source_digest_at_completion": str(end_digest or ""),
         "source_identity_stable": source_stable,
     }
     qualification = _qualification(
@@ -150,45 +147,8 @@ def validate_capture_manifest(
     output_dir: Path,
 ) -> tuple[bool, str]:
     """Validate exact sources, Qt screenshots, and derived site qualification."""
-    if payload.get("schema_version") != SCHEMA_VERSION:
-        return False, "MOABB Qt evidence schema version is unsupported."
-    if payload.get("artifact_type") != ARTIFACT_TYPE:
-        return False, "Artifact is not MOABB Qt user-journey evidence."
-    if payload.get("generator") != GENERATOR:
-        return False, "MOABB Qt evidence generator identity is unsupported."
-    if not str(payload.get("run_id") or "").strip():
-        return False, "MOABB Qt evidence run id is missing."
-    registry = _mapping(payload.get("registry"))
-    if not str(registry.get("profile_id") or "") or not _HEX_SHA256.fullmatch(
-        str(registry.get("sha256") or "")
-    ):
-        return False, "MOABB Qt evidence registry identity is invalid."
-    if not str(payload.get("plan_id") or ""):
-        return False, "MOABB Qt evidence plan identity is missing."
-    app_source = _mapping(payload.get("application_source"))
-    if not _HEX_GIT.fullmatch(str(app_source.get("commit_sha") or "")) or not (
-        _HEX_SHA256.fullmatch(str(app_source.get("source_digest") or ""))
-    ):
-        return False, "MOABB Qt evidence application source identity is invalid."
-    if not isinstance(app_source.get("dirty"), bool):
-        return False, "MOABB Qt evidence dirty-source state is invalid."
-    capture_session = _mapping(payload.get("capture_session"))
-    source_stable = bool(
-        capture_session.get("source_identity_stable") is True
-        and capture_session.get("source_digest_at_start")
-        == capture_session.get("source_digest_at_completion")
-        == app_source.get("source_digest")
-    )
-    if not all(
-        _HEX_SHA256.fullmatch(str(capture_session.get(field) or ""))
-        for field in ("source_digest_at_start", "source_digest_at_completion")
-    ):
-        return False, "MOABB Qt capture source binding is invalid."
-    environment = _mapping(payload.get("capture_environment"))
-    if environment.get("capture_kind") != "qt_product_widget" or not str(
-        environment.get("qt_platform") or ""
-    ):
-        return False, "MOABB Qt capture environment is incomplete."
+    if reason := _manifest_header_error(payload):
+        return False, reason
 
     rows = payload.get("datasets")
     if not isinstance(rows, list) or not all(
@@ -200,10 +160,17 @@ def validate_capture_manifest(
         return False, "MOABB Qt evidence does not cover the exact dataset inventory."
     root = output_dir.expanduser().resolve()
     for item in rows:
-        ok, reason = _validate_dataset_record(item, root=root)
-        if not ok:
-            return ok, reason
+        if reason := _dataset_error(item, root=root):
+            return False, reason
 
+    app_source = _mapping(payload.get("application_source"))
+    capture_session = _mapping(payload.get("capture_session"))
+    source_stable = bool(
+        capture_session.get("source_identity_stable") is True
+        and capture_session.get("source_digest_at_start")
+        == capture_session.get("source_digest_at_completion")
+        == app_source.get("source_digest")
+    )
     expected_qualification = _qualification(
         rows,
         source_identity_stable=source_stable,
@@ -224,109 +191,146 @@ def validate_capture_manifest(
     return True, ""
 
 
-def _validate_dataset_record(
+def _manifest_header_error(payload: Mapping[str, Any]) -> str | None:
+    if payload.get("schema_version") != SCHEMA_VERSION:
+        return "MOABB Qt evidence schema version is unsupported."
+    if payload.get("artifact_type") != ARTIFACT_TYPE:
+        return "Artifact is not MOABB Qt user-journey evidence."
+    if payload.get("generator") != GENERATOR:
+        return "MOABB Qt evidence generator identity is unsupported."
+    if not str(payload.get("run_id") or "").strip():
+        return "MOABB Qt evidence run id is missing."
+    registry = _mapping(payload.get("registry"))
+    if not str(registry.get("profile_id") or "") or not _HEX_SHA256.fullmatch(
+        str(registry.get("sha256") or "")
+    ):
+        return "MOABB Qt evidence registry identity is invalid."
+    if not str(payload.get("plan_id") or ""):
+        return "MOABB Qt evidence plan identity is missing."
+    app_source = _mapping(payload.get("application_source"))
+    if not _HEX_GIT.fullmatch(str(app_source.get("commit_sha") or "")) or not (
+        _HEX_SHA256.fullmatch(str(app_source.get("source_digest") or ""))
+    ):
+        return "MOABB Qt evidence application source identity is invalid."
+    if not isinstance(app_source.get("dirty"), bool):
+        return "MOABB Qt evidence dirty-source state is invalid."
+    capture_session = _mapping(payload.get("capture_session"))
+    if not all(
+        _HEX_SHA256.fullmatch(str(capture_session.get(field) or ""))
+        for field in ("source_digest_at_start", "source_digest_at_completion")
+    ):
+        return "MOABB Qt capture source binding is invalid."
+    environment = _mapping(payload.get("capture_environment"))
+    if environment.get("capture_kind") != "qt_product_widget" or not str(
+        environment.get("qt_platform") or ""
+    ):
+        return "MOABB Qt capture environment is incomplete."
+
+    return None
+
+
+def _dataset_error(
     item: Mapping[str, Any],
     *,
     root: Path,
-) -> tuple[bool, str]:
+) -> str | None:
     dataset_id = str(item.get("dataset_id") or "")
     if not _HEX_SHA256.fullmatch(str(item.get("dataset_revision") or "")):
-        return False, f"{dataset_id}: dataset revision is invalid."
+        return f"{dataset_id}: dataset revision is invalid."
     exact_source = _mapping(item.get("exact_source"))
     if exact_source.get("status") != "verified" or not str(
         exact_source.get("plan_id") or ""
     ):
-        return False, f"{dataset_id}: exact-source evidence is not verified."
+        return f"{dataset_id}: exact-source evidence is not verified."
     files = exact_source.get("files")
     if not isinstance(files, list) or not files:
-        return False, f"{dataset_id}: exact-source evidence has no files."
+        return f"{dataset_id}: exact-source evidence has no files."
     for source in files:
-        ok, reason = _validate_source_file(source)
-        if not ok:
-            return False, f"{dataset_id}: exact-source {reason}"
+        if reason := _source_file_error(source):
+            return f"{dataset_id}: exact-source {reason}"
 
     execution = _mapping(item.get("execution"))
     execution_status = str(execution.get("status") or "")
     if execution_status not in {"completed", "failed", "not_run", "pending"}:
-        return False, f"{dataset_id}: execution status is invalid."
+        return f"{dataset_id}: execution status is invalid."
     if execution_status in {"completed", "failed"}:
-        ok, reason = _validate_execution_evidence(execution, root=root)
-        if not ok:
-            return False, f"{dataset_id}: {reason}"
+        if reason := _execution_error(execution, root=root):
+            return f"{dataset_id}: {reason}"
 
     stages = _mapping(item.get("stages"))
     if set(stages) != set(REQUIRED_STAGES):
-        return False, f"{dataset_id}: capture stages are incomplete."
-    for stage_name in REQUIRED_STAGES:
-        stage = _mapping(stages.get(stage_name))
-        status = str(stage.get("status") or "")
-        if status not in {*PROMOTED_STAGE_STATUSES, "unverified"}:
-            if status.upper() == "UNVERIFIED":
-                return False, "UNVERIFIED placeholders can never qualify the user site."
-            return False, f"{dataset_id}: {stage_name} status is invalid."
-        placeholder = stage.get("placeholder")
-        if status == "unverified":
-            if placeholder:
-                if stage.get("label") != "UNVERIFIED":
-                    return (
-                        False,
-                        f"{dataset_id}: placeholder is not labeled UNVERIFIED.",
-                    )
-                screenshot = _mapping(stage.get("screenshot"))
-                if screenshot:
-                    ok, reason = _validate_screenshot(screenshot, root=root)
-                    if not ok:
-                        return False, f"{dataset_id}: {stage_name} {reason}"
-            elif stage.get("screenshot"):
-                return False, f"{dataset_id}: unverified stage exposes evidence."
-            if not str(stage.get("reason") or ""):
-                return False, f"{dataset_id}: unverified stage has no limitation."
-            continue
+        return f"{dataset_id}: capture stages are incomplete."
+    for name in REQUIRED_STAGES:
+        if issue := _stage_error(dataset_id, name, _mapping(stages[name]), root=root):
+            return issue
+    return None
+
+
+def _stage_error(
+    dataset_id: str, name: str, stage: Mapping[str, Any], *, root: Path
+) -> str | None:
+    status = str(stage.get("status") or "")
+    if status not in {*PROMOTED_STAGE_STATUSES, "unverified"}:
+        if status.upper() == "UNVERIFIED":
+            return "UNVERIFIED placeholders can never qualify the user site."
+        return f"{dataset_id}: {name} status is invalid."
+
+    screenshot = _mapping(stage.get("screenshot"))
+    if status == "unverified":
+        if stage.get("placeholder"):
+            if stage.get("label") != "UNVERIFIED":
+                return f"{dataset_id}: placeholder is not labeled UNVERIFIED."
+        elif stage.get("screenshot"):
+            return f"{dataset_id}: unverified stage exposes evidence."
+    else:
         commands = stage.get("application_service_commands")
         if not isinstance(commands, list) or not all(
             isinstance(command, str) and command for command in commands
         ):
-            return False, f"{dataset_id}: {stage_name} has no ApplicationService trace."
-        ok, reason = _validate_screenshot(_mapping(stage.get("screenshot")), root=root)
-        if not ok:
-            return False, f"{dataset_id}: {stage_name} {reason}"
-        ok, reason = _validate_stage_product_facts(stage_name, stage)
-        if not ok:
-            return False, f"{dataset_id}: {reason}"
-    return True, ""
+            return f"{dataset_id}: {name} has no ApplicationService trace."
+
+    if screenshot or status != "unverified":
+        if issue := _screenshot_error(screenshot, root=root):
+            return f"{dataset_id}: {name} {issue}"
+    if status == "unverified":
+        if not str(stage.get("reason") or ""):
+            return f"{dataset_id}: unverified stage has no limitation."
+    elif issue := _product_facts_error(name, stage):
+        return f"{dataset_id}: {issue}"
+    return None
 
 
-def _validate_execution_evidence(
+def _execution_error(
     execution: Mapping[str, Any],
     *,
     root: Path,
-) -> tuple[bool, str]:
+) -> str | None:
     relative = Path(str(execution.get("evidence_path") or ""))
     if not relative.parts or relative.is_absolute() or ".." in relative.parts:
-        return False, "journey evidence path is not canonical."
+        return "journey evidence path is not canonical."
     path = (root / relative).resolve()
     digest = str(execution.get("evidence_sha256") or "")
     if not path.is_relative_to(root) or not path.is_file():
-        return False, "journey evidence file is missing."
+        return "journey evidence file is missing."
     try:
         content = path.read_bytes()
         if (
             not _HEX_SHA256.fullmatch(digest)
             or hashlib.sha256(content).hexdigest() != digest
         ):
-            return False, "journey evidence hash does not match."
+            return "journey evidence hash does not match."
         payload = json.loads(content.decode("utf-8"))
     except (OSError, ValueError):
-        return False, "journey evidence file is unreadable."
+        return "journey evidence file is unreadable."
     if not isinstance(payload, dict):
-        return False, "journey evidence root is invalid."
-    return True, ""
+        return "journey evidence root is invalid."
+    return None
 
 
-def _validate_stage_product_facts(
+def _product_facts_error(
     stage_name: str,
     stage: Mapping[str, Any],
-) -> tuple[bool, str]:
+) -> str | None:
     commands = {str(item) for item in stage.get("application_service_commands", [])}
     if stage_name == "import_review":
         expected = {
@@ -335,13 +339,13 @@ def _validate_stage_product_facts(
             "validate_interpretation",
         }
         if not expected.issubset(commands):
-            return False, "import/review command trace is incomplete."
+            return "import/review command trace is incomplete."
         if not _mapping(stage.get("application_state")):
-            return False, "import/review ApplicationService state is missing."
-        return True, ""
+            return "import/review ApplicationService state is missing."
+        return None
     if stage_name == "evaluation":
         if "evaluate" not in commands:
-            return False, "evaluation command trace is incomplete."
+            return "evaluation command trace is incomplete."
         expected_labels = _string_list(stage.get("expected_class_labels"))
         observed_labels = _string_list(stage.get("observed_class_labels"))
         if (
@@ -352,14 +356,14 @@ def _validate_stage_product_facts(
             or not observed_labels
             or not isinstance(stage.get("route_semantics_match"), bool)
         ):
-            return False, "evaluation held-out render facts are incomplete."
+            return "evaluation held-out render facts are incomplete."
         if stage["route_semantics_match"] != (
             set(expected_labels) == set(observed_labels)
         ):
-            return False, "evaluation route semantics contradict recorded class labels."
-        return True, ""
+            return "evaluation route semantics contradict recorded class labels."
+        return None
     if "saliency" not in commands:
-        return False, "saliency command trace is incomplete."
+        return "saliency command trace is incomplete."
     render = _mapping(stage.get("render_evidence"))
     if (
         not str(stage.get("method") or "")
@@ -370,61 +374,61 @@ def _validate_stage_product_facts(
         or render.get("canvas_visible") is not True
         or not str(render.get("explanation_context") or "")
     ):
-        return False, "saliency product render facts are incomplete."
-    return True, ""
+        return "saliency product render facts are incomplete."
+    return None
 
 
-def _validate_source_file(value: object) -> tuple[bool, str]:
+def _source_file_error(value: object) -> str | None:
     source = _mapping(value)
     path = Path(str(source.get("path") or "")).expanduser()
     if not path.is_absolute() or not path.is_file():
-        return False, "file is missing."
+        return "file is missing."
     expected_size = source.get("size_bytes")
     expected_sha = str(source.get("sha256") or "")
     if isinstance(expected_size, bool) or not isinstance(expected_size, int):
-        return False, "size is invalid."
+        return "size is invalid."
     if path.stat().st_size != expected_size:
-        return False, "size no longer matches."
+        return "size no longer matches."
     if not _HEX_SHA256.fullmatch(expected_sha) or file_sha256(path) != expected_sha:
-        return False, "hash no longer matches."
+        return "hash no longer matches."
     checksum = _mapping(source.get("expected_checksum"))
     if not str(checksum.get("algorithm") or "") or not str(checksum.get("value") or ""):
-        return False, "declared checksum is missing."
+        return "declared checksum is missing."
     if not str(source.get("url") or "").startswith("https://"):
-        return False, "source URL is invalid."
-    return True, ""
+        return "source URL is invalid."
+    return None
 
 
-def _validate_screenshot(
+def _screenshot_error(
     value: Mapping[str, Any],
     *,
     root: Path,
-) -> tuple[bool, str]:
+) -> str | None:
     relative = Path(str(value.get("path") or ""))
     if not relative.parts or relative.is_absolute() or ".." in relative.parts:
-        return False, "screenshot path is not canonical."
+        return "screenshot path is not canonical."
     path = (root / relative).resolve()
     if not path.is_relative_to(root) or not path.is_file():
-        return False, "screenshot is missing."
+        return "screenshot is missing."
     content = path.read_bytes()
     if int(value.get("size_bytes") or 0) != len(content):
-        return False, "screenshot size does not match."
+        return "screenshot size does not match."
     digest = str(value.get("sha256") or "")
     if (
         not _HEX_SHA256.fullmatch(digest)
         or hashlib.sha256(content).hexdigest() != digest
     ):
-        return False, "screenshot hash does not match."
+        return "screenshot hash does not match."
     try:
         with Image.open(BytesIO(content)) as image:
             dimensions = [int(image.width), int(image.height)]
             image_format = str(image.format or "")
             image.verify()
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
-        return False, "screenshot is unreadable."
+        return "screenshot is unreadable."
     if value.get("dimensions") != dimensions or value.get("format") != image_format:
-        return False, "screenshot decode metadata does not match."
-    return True, ""
+        return "screenshot decode metadata does not match."
+    return None
 
 
 def _qualification(

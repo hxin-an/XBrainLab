@@ -382,30 +382,7 @@ def _validate_quality_acceptance(
             errors.append(f"{rule_prefix}.metric is unsupported")
         if rule.get("operator") not in {">", ">="}:
             errors.append(f"{rule_prefix}.operator must be > or >=")
-        threshold = rule.get("threshold")
-        if not isinstance(threshold, dict):
-            errors.append(f"{rule_prefix}.threshold must be an object")
-        elif threshold.get("kind") == "observed_baseline":
-            if threshold.get("name") not in {
-                "chance_baseline",
-                "majority_baseline",
-                "auc_chance_baseline",
-            }:
-                errors.append(f"{rule_prefix}.threshold baseline is unsupported")
-        elif threshold.get("kind") == "fixed":
-            value = threshold.get("value")
-            if not str(threshold.get("name") or "").strip():
-                errors.append(f"{rule_prefix}.threshold fixed name is required")
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not 0 <= value <= 1
-            ):
-                errors.append(f"{rule_prefix}.threshold fixed value must be in [0, 1]")
-        else:
-            errors.append(
-                f"{rule_prefix}.threshold must be an observed baseline or fixed value"
-            )
+        _validate_threshold(rule.get("threshold"), f"{rule_prefix}.threshold", errors)
         if not str(rule.get("rationale") or "").strip():
             errors.append(f"{rule_prefix}.rationale is required")
     if "p300" in paradigm.casefold() or "erp" in paradigm.casefold():
@@ -413,6 +390,32 @@ def _validate_quality_acceptance(
             errors.append(
                 f"{acceptance_prefix} for P300/ERP must use an imbalance-aware metric"
             )
+
+
+def _validate_threshold(threshold: Any, prefix: str, errors: list[str]) -> None:
+    if not isinstance(threshold, dict):
+        errors.append(f"{prefix} must be an object")
+        return
+    kind = threshold.get("kind")
+    if kind == "observed_baseline":
+        if threshold.get("name") not in {
+            "chance_baseline",
+            "majority_baseline",
+            "auc_chance_baseline",
+        }:
+            errors.append(f"{prefix} baseline is unsupported")
+    elif kind == "fixed":
+        value = threshold.get("value")
+        if not str(threshold.get("name") or "").strip():
+            errors.append(f"{prefix} fixed name is required")
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not 0 <= value <= 1
+        ):
+            errors.append(f"{prefix} fixed value must be in [0, 1]")
+    else:
+        errors.append(f"{prefix} must be an observed baseline or fixed value")
 
 
 def _is_safe_relative_path(value: str) -> bool:
