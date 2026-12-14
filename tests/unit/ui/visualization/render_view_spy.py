@@ -160,36 +160,11 @@ def expect_view_calls(panel, method):
             call.assert_called_once_with()
 
 
-def _observed_view(widget):
-    """Keep the real Qt view and signals. Only native plot submission is controlled."""
-
-    class ObservedView(widget):
-        # A test can stage an in-flight native submission without Matplotlib or VTK.
-        active_render_generation = None
-        active_render_publication_generation = None
-
-        def __init__(self, parent=None):
-            super().__init__(parent)
-            self.update_plot = MagicMock(spec=self.update_plot)
-            for name in ("show_message", "show_error"):
-                method = getattr(self, name)
-                setattr(self, name, MagicMock(spec=method, wraps=method))
-
-    return ObservedView
-
-
-@contextmanager
-def isolated_render_views():
-    from XBrainLab.ui.panels.visualization import panel
-
-    with patch.multiple(
-        panel,
-        SaliencyMapWidget=_observed_view(panel.SaliencyMapWidget),
-        SaliencySpectrogramWidget=_observed_view(panel.SaliencySpectrogramWidget),
-        SaliencyTopographicMapWidget=_observed_view(panel.SaliencyTopographicMapWidget),
-        Saliency3DPlotWidget=_observed_view(panel.Saliency3DPlotWidget),
-    ):
-        yield
+def observe_render_view(view):
+    """Keep the actual Qt view and its signals. Stop only native plot submission."""
+    view.update_plot = MagicMock(spec=view.update_plot)
+    view.show_message = MagicMock(spec=view.show_message, wraps=view.show_message)
+    view.show_error = MagicMock(spec=view.show_error, wraps=view.show_error)
 
 
 def single_channel_publication(

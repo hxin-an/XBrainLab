@@ -21,8 +21,8 @@ from tests.unit.ui.visualization.render_view_spy import (
     NativeInteractor,
     current_view,
     expect_view_calls,
-    isolated_render_views,
     method_coverage,
+    observe_render_view,
     publish_panel_state,
     render_panel,
     render_publication,
@@ -136,8 +136,10 @@ def _service_panel(qtbot, *, parent=None):
 
 
 def _observed_panel(qtbot, *, parent=None):
-    with isolated_render_views():
-        return _service_panel(qtbot, parent=parent)
+    panel = _service_panel(qtbot, parent=parent)
+    for view in panel._saliency_views():
+        observe_render_view(view)
+    return panel
 
 
 def test_visualization_selectors_have_visible_dropdown_affordance(qtbot):
@@ -1826,8 +1828,11 @@ def test_native_render_terminal_does_not_reclassify_successful_compute(
         view="channel_time",
     )
     operation_id = render_service(panel).begin_saliency_render(request).operation_id
-    view.active_render_generation = 1
-    view.active_render_publication_generation = publication.generation
+    if isinstance(view, BaseSaliencyView):
+        view._render_publication_generation = publication.generation
+    else:
+        view._current_publication_generation = publication.generation
+    generation = view.active_render_generation
     panel._bind_native_render_terminal(
         view,
         replace(
@@ -1837,11 +1842,12 @@ def test_native_render_terminal_does_not_reclassify_successful_compute(
         display_key=(False, False, "all", None),
     )
 
+    assert view in panel._native_render_bindings
     if phase == "user_cancel":
         panel._saliency_operation_presenter.bind(operation_id)
         panel.cancel_saliency_btn.click()
     else:
-        view.render_terminal.emit(1, publication.generation, phase)
+        view.render_terminal.emit(generation, publication.generation, phase)
     qtbot.waitUntil(lambda: view not in panel._native_render_bindings)
 
     assert panel.saliency_action_bar.isVisible() is new_compute
@@ -2039,13 +2045,12 @@ def test_visualization_panel_unconfigured_saliency_requires_explicit_action(
     spy(current_widget.show_message).assert_called_with("Computing saliency...")
 
 
-def _request_saliency(qtbot, monkeypatch, *, approve=False, **extra_params):
+def _request_saliency(panel, monkeypatch, *, approve=False, **extra_params):
     """Click Compute, then hold the backend reply at the command boundary."""
-    panel = render_panel(qtbot)
     _publish_run_for_settings(panel)
     generation = panel.saliency_settings_generation()
     params = {"profile": "recommended", "methods": ["Gradient"], **extra_params}
-    assert panel.stage_saliency_params(params, reviewed_generation=generation)
+    assert panel.stage_saliency_params(deepcopy(params), reviewed_generation=generation)
     submit = MagicMock(return_value=True)
     question = []
 
@@ -2069,7 +2074,7 @@ def _request_saliency(qtbot, monkeypatch, *, approve=False, **extra_params):
     assert submit.call_args.kwargs["expected_publication_generation"] == generation
     assert panel.compute_saliency_btn.text() == "Computing..."
     assert not question
-    return panel, submit, question
+    return submit, question
 
 
 def _saliency_success(**diagnostics):
@@ -2082,10 +2087,15 @@ def _saliency_success(**diagnostics):
     )
 
 
+@pytest.fixture(name="panel")
+def preflight_panel(qtbot):
+    return render_panel(qtbot)
+
+
 def test_saliency_resource_preflight_safe_dispatches_once_without_confirmation(
-    qtbot, monkeypatch
+    panel, monkeypatch
 ):
-    _, submit, question = _request_saliency(qtbot, monkeypatch)
+    submit, question = _request_saliency(panel, monkeypatch)
     outcome = submit.call_args.kwargs["on_result"](
         _saliency_success(
             resource_preflight={
@@ -2103,10 +2113,10 @@ def test_saliency_resource_preflight_safe_dispatches_once_without_confirmation(
 
 @pytest.mark.parametrize("risk_level", ["warning", "unknown"])
 def test_saliency_resource_preflight_approval_uses_host_receipt_not_param_token(
-    qtbot, monkeypatch, risk_level
+    panel, monkeypatch, risk_level
 ):
-    panel, submit, question = _request_saliency(
-        qtbot,
+    submit, question = _request_saliency(
+        panel,
         monkeypatch,
         approve=True,
         resource_preflight_confirmed=True,
@@ -2143,25 +2153,26 @@ def test_saliency_resource_preflight_approval_uses_host_receipt_not_param_token(
 
 
 def test_saliency_resource_preflight_cancel_never_dispatches_confirmed_command(
-    qtbot, monkeypatch
+    panel, monkeypatch
 ):
-    with isolated_render_views():
-        panel, submit, question = _request_saliency(qtbot, monkeypatch)
-    outcome = submit.call_args.kwargs["on_result"](
-        _saliency_resource_failure("warning", receipt_id="cancel-receipt")
-    )
+    view = current_view(panel)
+    with patch.object(view, "show_error", wraps=view.show_error) as error:
+        submit, question = _request_saliency(panel, monkeypatch)
+        outcome = submit.call_args.kwargs["on_result"](
+            _saliency_resource_failure("warning", receipt_id="cancel-receipt")
+        )
     assert outcome.status is InteractionStatus.CANCELLED
     assert len(question) == 1
     submit.assert_called_once()
     assert not panel._saliency_compute_in_progress
     assert panel.compute_saliency_btn.isEnabled()
-    spy(current_view(panel).show_error).assert_not_called()
+    error.assert_not_called()
 
 
 def test_saliency_resource_preflight_blocking_does_not_dispatch_confirmation(
-    qtbot, monkeypatch
+    panel, monkeypatch
 ):
-    panel, submit, question = _request_saliency(qtbot, monkeypatch)
+    submit, question = _request_saliency(panel, monkeypatch)
     resource_message = "Saliency exceeds the available memory limit."
     with patch.object(panel_module, "show_alert") as critical:
         outcome = submit.call_args.kwargs["on_result"](
@@ -2179,9 +2190,9 @@ def test_saliency_resource_preflight_blocking_does_not_dispatch_confirmation(
 
 
 def test_saliency_resource_preflight_rejects_mismatched_host_challenge(
-    qtbot, monkeypatch
+    panel, monkeypatch
 ):
-    _, submit, question = _request_saliency(qtbot, monkeypatch)
+    submit, question = _request_saliency(panel, monkeypatch)
     outcome = submit.call_args.kwargs["on_result"](
         _saliency_resource_failure(
             "warning", receipt_id="training-receipt", challenge_command="start_training"
@@ -2194,9 +2205,9 @@ def test_saliency_resource_preflight_rejects_mismatched_host_challenge(
 
 
 def test_saliency_confirmation_replays_the_reviewed_settings_after_dispatch_mutation(
-    qtbot, monkeypatch
+    panel, monkeypatch
 ):
-    panel, submit, _ = _request_saliency(qtbot, monkeypatch, approve=True)
+    submit, _ = _request_saliency(panel, monkeypatch, approve=True)
     first = submit.call_args
     first.args[1].params["methods"].append("SmoothGrad")
     receipt = "confirmed"
@@ -2212,9 +2223,9 @@ def test_saliency_confirmation_replays_the_reviewed_settings_after_dispatch_muta
 
 
 def test_saliency_resource_preflight_rejected_receipt_never_retries_twice(
-    qtbot, monkeypatch
+    panel, monkeypatch
 ):
-    panel, submit, question = _request_saliency(qtbot, monkeypatch, approve=True)
+    submit, question = _request_saliency(panel, monkeypatch, approve=True)
     receipt = "first-receipt"
     first = submit.call_args.kwargs["on_result"](
         _saliency_resource_failure("warning", receipt_id=receipt)

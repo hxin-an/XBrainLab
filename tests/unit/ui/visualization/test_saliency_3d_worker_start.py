@@ -15,9 +15,9 @@ from PyQt6.QtWidgets import QWidget
 
 from tests.unit.ui.visualization.render_view_spy import (
     NativeInteractor,
+    method_coverage,
     single_channel_publication,
 )
-from XBrainLab.backend.application import state
 from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderData,
     SaliencyRenderPublication,
@@ -118,18 +118,16 @@ class _CollectingPool:
 
 def _install_manual_workers(widget, monkeypatch):
     workers: list[Worker] = []
-    worker_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
     pool = _CollectingPool()
 
     def make_worker(*args, **kwargs):
         worker = Worker(*args, **kwargs)
         workers.append(worker)
-        worker_calls.append((args, kwargs))
         return worker
 
     monkeypatch.setattr(plot_3d_view, "Worker", make_worker)
     monkeypatch.setattr(widget._worker_pool_owner, "_thread_pool", pool)
-    return workers, pool, worker_calls
+    return workers, pool
 
 
 def _start_engine_for_publication(
@@ -162,7 +160,7 @@ def test_3d_background_paths_do_not_depend_on_the_global_qthreadpool():
 
 def test_3d_cancelled_commit_cannot_create_a_scene(widget, monkeypatch):
     """A real 3D widget obeys parent cancellation before native canvas mutation."""
-    workers, _, _ = _install_manual_workers(widget, monkeypatch)
+    workers, _ = _install_manual_workers(widget, monkeypatch)
     publication = single_channel_publication()
     terminal = []
     widget.render_terminal.connect(lambda *args: terminal.append(args))
@@ -182,7 +180,7 @@ def test_3d_cancelled_commit_cannot_create_a_scene(widget, monkeypatch):
 
 
 def test_3d_failed_worker_emits_exact_terminal_for_parent(widget, monkeypatch):
-    workers, _, _ = _install_manual_workers(widget, monkeypatch)
+    workers, _ = _install_manual_workers(widget, monkeypatch)
     publication = single_channel_publication()
     terminal = []
     widget.render_terminal.connect(lambda *args: terminal.append(args))
@@ -214,7 +212,16 @@ def widget(qtbot, monkeypatch):
     monkeypatch.setattr(plot_3d_view, "pyvistaqt", MagicMock())
     instance = Saliency3DPlotWidget(parent=None)
     qtbot.addWidget(instance)
-    return instance
+    owner = instance._worker_pool_owner
+    yield instance
+    # A manual pool never runs its queued workers. Complete any retained retry
+    # after shutdown has fenced its callbacks, including on assertion failure.
+    if isinstance(owner.thread_pool, _CollectingPool) and owner.active_worker_count:
+        if not sip.isdeleted(instance):
+            instance.begin_render_shutdown()
+        for worker in tuple(owner._workers):
+            worker.signals.finished.emit()
+        assert owner.active_worker_count == 0
 
 
 def _fail_start(widget, monkeypatch, stage, kind):
@@ -268,7 +275,7 @@ def test_3d_engine_start_failure_releases_worker_and_allows_retry(
             failed_worker.signals.result.emit((object(), 1))
         assert widget._engine_worker is None
 
-    workers, pool, worker_calls = _install_manual_workers(widget, monkeypatch)
+    workers, pool = _install_manual_workers(widget, monkeypatch)
     retry_request_id = _start_engine_for_publication(
         widget,
         publication,
@@ -279,13 +286,9 @@ def test_3d_engine_start_failure_releases_worker_and_allows_retry(
     assert widget._engine_worker is workers[0]
     assert widget._engine_request_id == retry_request_id
     assert widget._current_publication_generation == publication.generation
-    worker_args, worker_kwargs = worker_calls[0]
-    assert worker_args == (
-        plot_3d_view.Saliency3D.prepare_engine,
-        publication.data,
-        "left",
-    )
-    assert worker_kwargs == {"method": "SmoothGrad", "absolute": True}
+    assert workers[0].fn is plot_3d_view.Saliency3D.prepare_engine
+    assert workers[0].args == (publication.data, "left")
+    assert workers[0].kwargs == {"method": "SmoothGrad", "absolute": True}
     with patch.object(widget, "show_error", wraps=widget.show_error) as show_error:
         workers[0].signals.error.emit((RuntimeError, RuntimeError("engine failed"), ""))
         workers[0].signals.error.emit((RuntimeError, RuntimeError("engine failed"), ""))
@@ -303,25 +306,14 @@ def test_failed_3d_engine_preparation_allows_retry_of_the_same_scene(
 ):
     """A failed preparation must not reserve its scene key indefinitely."""
     publication = single_channel_publication(generation=13)
-    widget.set_saliency_coverage(
-        state.SaliencyMethodCoverageSnapshot(
-            method="Gradient",
-            available=True,
-            complete=True,
-            classes=[
-                state.SaliencyClassCoverageSnapshot(
-                    class_index=0, display_name="left", available=True
-                ),
-            ],
-        )
-    )
+    widget.set_saliency_coverage(method_coverage())
 
     monkeypatch.setattr(
         Saliency3DPlotWidget,
         "_interactive_3d_runtime_available",
         staticmethod(lambda: (True, "")),
     )
-    workers, pool, _ = _install_manual_workers(widget, monkeypatch)
+    workers, pool = _install_manual_workers(widget, monkeypatch)
     widget.update_plot(publication, False)
     workers[0].signals.error.emit((RuntimeError, RuntimeError("engine failed"), ""))
     workers[0].signals.finished.emit()
@@ -340,16 +332,24 @@ def test_failed_final_3d_render_allows_retry_of_the_same_scene(
 ):
     """A head-plot failure releases the current scene key for an exact retry."""
     publication = single_channel_publication(generation=14)
-    plotter = QWidget(widget.plot_container)
-    widget.plot_layout.addWidget(plotter)
-    widget.plotter_widget = plotter
-    request_id = widget._invalidate_async_requests()
-    widget._current_publication_generation = publication.generation
-    widget._active_scene_key = widget._prepared_engine_cache_key(
-        publication,
-        "left",
-        absolute=False,
-    )
+
+    def render(scene):
+        plotter = QWidget(widget.plot_container)
+        widget.plot_layout.addWidget(plotter)
+        widget.plotter_widget = plotter
+        request_id = widget._invalidate_async_requests()
+        widget._current_publication_generation = publication.generation
+        widget._active_scene_key = widget._prepared_engine_cache_key(
+            publication, "left", absolute=False
+        )
+        widget._do_3d_plot_if_alive(
+            request_id,
+            plotter,
+            prepared_engine=scene.engine,
+            prepared_channel_count=2,
+            publication_generation=publication.generation,
+        )
+
     time_axis = np.array([-0.2, 0.0])
     engine_contract = {
         "time_axis_seconds": time_axis,
@@ -369,36 +369,15 @@ def test_failed_final_3d_render_allows_retry_of_the_same_scene(
         engine=SimpleNamespace(**engine_contract),
         get_3d_head_plot=MagicMock(),
     )
-    monkeypatch.setattr(
-        plot_3d_view,
-        "Saliency3D",
-        MagicMock(side_effect=(failed_scene, rendered_scene)),
-    )
+    create_scene = MagicMock(side_effect=(failed_scene, rendered_scene))
+    monkeypatch.setattr(plot_3d_view, "Saliency3D", create_scene)
 
-    widget._do_3d_plot_if_alive(
-        request_id,
-        plotter,
-        prepared_engine=failed_scene.engine,
-        prepared_channel_count=2,
-        publication_generation=publication.generation,
-    )
-
+    render(failed_scene)
     assert widget._active_scene_key is None
+    render(rendered_scene)
 
-    retry_request_id = widget._invalidate_async_requests()
-    widget._current_publication_generation = publication.generation
-    retry_plotter = QWidget(widget.plot_container)
-    widget.plot_layout.addWidget(retry_plotter)
-    widget.plotter_widget = retry_plotter
-    widget._do_3d_plot_if_alive(
-        retry_request_id,
-        retry_plotter,
-        prepared_engine=rendered_scene.engine,
-        prepared_channel_count=2,
-        publication_generation=publication.generation,
-    )
-
-    assert plot_3d_view.Saliency3D.call_count == 2
+    assert create_scene.call_count == 2
+    rendered_scene.get_3d_head_plot.assert_called_once()
     assert widget._saliency_scene is rendered_scene
 
 
@@ -497,7 +476,7 @@ def test_3d_runtime_probe_start_failure_releases_worker_and_allows_retry(
         update_plot.assert_not_called()
         assert widget._pending_3d_request is None
 
-    workers, pool, worker_calls = _install_manual_workers(widget, monkeypatch)
+    workers, pool = _install_manual_workers(widget, monkeypatch)
     widget._start_interactive_3d_runtime_probe(
         publication,
         True,
@@ -508,9 +487,10 @@ def test_3d_runtime_probe_start_failure_releases_worker_and_allows_retry(
     request_id = widget._engine_request_id
     assert widget._pending_3d_request == (request_id, (publication, True))
     assert widget._current_publication_generation == publication.generation
-    assert worker_calls == [
-        ((widget._probe_interactive_3d_runtime,), {}),
-    ]
+    (probe,) = workers
+    assert probe.fn == widget._probe_interactive_3d_runtime
+    assert probe.args == ()
+    assert probe.kwargs == {}
     workers[0].signals.result.emit((False, "3D runtime unavailable"))
     assert widget._runtime_probe_worker is workers[0]
     workers[0].signals.finished.emit()
@@ -527,7 +507,7 @@ def test_3d_geometry_handoff_failure_is_typed_and_cleaned_once(
         method="VarGrad",
         generation=17,
     )
-    workers, pool, worker_calls = _install_manual_workers(widget, monkeypatch)
+    workers, pool = _install_manual_workers(widget, monkeypatch)
     request_id = _start_engine_for_publication(
         widget,
         publication,
@@ -535,11 +515,11 @@ def test_3d_geometry_handoff_failure_is_typed_and_cleaned_once(
     )
 
     assert pool.workers == workers
-    worker_args, worker_kwargs = worker_calls[0]
-    assert isinstance(worker_args[1], SaliencyRenderData)
-    assert worker_args[1] is publication.data
-    assert worker_args[2] == "left"
-    assert worker_kwargs == {"method": "VarGrad", "absolute": True}
+    data, selected_event = workers[0].args
+    assert isinstance(data, SaliencyRenderData)
+    assert data is publication.data
+    assert selected_event == "left"
+    assert workers[0].kwargs == {"method": "VarGrad", "absolute": True}
 
     with (
         patch.object(widget, "show_error", wraps=widget.show_error) as show_error,
@@ -573,7 +553,7 @@ def test_3d_engine_terminal_error_is_sanitized_and_logged(
     capture_product_logs,
 ) -> None:
     publication = single_channel_publication(generation=19)
-    workers, _pool, _worker_calls = _install_manual_workers(widget, monkeypatch)
+    workers, _pool = _install_manual_workers(widget, monkeypatch)
     _start_engine_for_publication(widget, publication)
 
     with capture_product_logs(logging.ERROR):
@@ -601,7 +581,7 @@ def test_stale_3d_worker_callbacks_do_not_clear_newer_worker_or_mutate_ui(
         class_names=("left", "right"),
         generation=22,
     )
-    workers, pool, _worker_calls = _install_manual_workers(widget, monkeypatch)
+    workers, pool = _install_manual_workers(widget, monkeypatch)
 
     first_request_id = _start_engine_for_publication(widget, first_publication)
     current_request_id = _start_engine_for_publication(
@@ -684,7 +664,7 @@ def test_3d_worker_is_owned_until_finished_and_serializes_replacement(
 ):
     first_publication = single_channel_publication(generation=61)
     second_publication = single_channel_publication(generation=62)
-    workers, pool, _worker_calls = _install_manual_workers(widget, monkeypatch)
+    workers, pool = _install_manual_workers(widget, monkeypatch)
 
     if worker_kind == "engine":
         _start_engine_for_publication(widget, first_publication)
@@ -728,7 +708,7 @@ def test_new_plot_state_invalidates_old_engine_completion(
     expected_message,
 ):
     publication = single_channel_publication(generation=31)
-    workers, _pool, _worker_calls = _install_manual_workers(widget, monkeypatch)
+    workers, _pool = _install_manual_workers(widget, monkeypatch)
     old_request_id = _start_engine_for_publication(widget, publication)
     old_worker = workers[0]
 
@@ -768,7 +748,7 @@ def test_runtime_probe_completion_is_isolated_to_its_request_generation(
     widget,
     monkeypatch,
 ):
-    workers, pool, worker_calls = _install_manual_workers(widget, monkeypatch)
+    workers, pool = _install_manual_workers(widget, monkeypatch)
     first_publication = single_channel_publication(
         method="Gradient",
         generation=41,
@@ -790,7 +770,7 @@ def test_runtime_probe_completion_is_isolated_to_its_request_generation(
     widget._start_interactive_3d_runtime_probe(second_publication, True)
     second_request_id = widget._engine_request_id
     assert pool.workers == [first_probe]
-    assert len(worker_calls) == 1
+    assert len(workers) == 1
     assert second_request_id > first_request_id
     assert widget._current_publication_generation == second_publication.generation
     assert widget._pending_3d_request == (
@@ -812,7 +792,7 @@ def test_runtime_probe_completion_is_isolated_to_its_request_generation(
         first_probe.signals.finished.emit()
         second_probe = workers[1]
         assert pool.workers == [first_probe, second_probe]
-        assert len(worker_calls) == 2
+        assert len(workers) == 2
         assert widget._runtime_probe_worker is second_probe
         second_probe.signals.result.emit((True, ""))
 
@@ -831,7 +811,7 @@ def test_close_invalidates_engine_completion_before_geometry_initialization(
     monkeypatch,
 ):
     publication = single_channel_publication(generation=51)
-    workers, _pool, _worker_calls = _install_manual_workers(widget, monkeypatch)
+    workers, _pool = _install_manual_workers(widget, monkeypatch)
     request_id = _start_engine_for_publication(widget, publication)
     old_worker = workers[0]
     assert widget._current_publication_generation == publication.generation
@@ -878,7 +858,7 @@ def test_close_invalidates_runtime_probe_completion_before_render_restart(
     monkeypatch,
 ):
     publication = single_channel_publication(generation=52)
-    workers, _pool, _worker_calls = _install_manual_workers(widget, monkeypatch)
+    workers, _pool = _install_manual_workers(widget, monkeypatch)
 
     widget._start_interactive_3d_runtime_probe(publication, True)
     probe_worker = workers[0]
@@ -918,7 +898,7 @@ def test_deleted_3d_widget_does_not_receive_worker_callbacks(
 ):
     instance = Saliency3DPlotWidget(parent=None)
     publication = single_channel_publication(generation=71)
-    workers, _pool, _worker_calls = _install_manual_workers(instance, monkeypatch)
+    workers, _pool = _install_manual_workers(instance, monkeypatch)
     # Result and error deliveries must both claim the callback on a live
     # receiver. Finished is independent and must release only the pool owner.
     callbacks = MagicMock()
