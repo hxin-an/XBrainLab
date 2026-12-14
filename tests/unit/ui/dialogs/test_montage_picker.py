@@ -871,16 +871,7 @@ class TestMontageSelection:
 
     def test_non_bids_no_match_stays_unselected_and_cannot_save(self, qtbot):
         QSettings("XBrainLab", "MontagePicker").setValue("last_montage", "candidate")
-        with (
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_builtin_montages",
-                return_value=["candidate"],
-            ),
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
-                return_value={"ch_pos": {"C3": (0, 0, 0)}},
-            ),
-        ):
+        with _montage_catalog({"C3": (0, 0, 0)}, ["candidate"]):
             picker = PickMontageDialog(parent=None, channel_names=["unknown"])
         qtbot.addWidget(picker)
 
@@ -898,22 +889,8 @@ class TestMontageSelection:
         assert picker.settings.value("mapping_v2/candidate", {}) == before_mapping
 
     def test_saved_mapping_requires_exact_ordered_channel_schema(self, qtbot):
-        with (
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_builtin_montages",
-                return_value=["candidate"],
-            ),
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
-                return_value={
-                    "ch_pos": {
-                        "C3": (-1, 0, 0),
-                        "Cz": (0, 1, 0),
-                        "C4": (1, 0, 0),
-                    }
-                },
-            ),
-        ):
+        positions = {"C3": (-1, 0, 0), "Cz": (0, 1, 0), "C4": (1, 0, 0)}
+        with _montage_catalog(positions, ["candidate"]):
             first = PickMontageDialog(parent=None, channel_names=["C3", "Cz", "C4"])
             qtbot.addWidget(first)
             first.table.cellWidget(0, 1).setCurrentText("C4")

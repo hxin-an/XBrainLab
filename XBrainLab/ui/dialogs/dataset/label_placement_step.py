@@ -375,7 +375,6 @@ class LabelPlacementStepMixin(WizardStepHost):
             selector.setObjectName("DataImportTimeFieldSelector")
             fields.append(("Time numbers mean", self.rule_time_model_combo))
         elif method == "interval":
-            self.interval_start_combo = selector
             self.interval_duration_combo = self._rule_combo(
                 self._duration_field_choices(),
                 self._common_carrier_value("selected_duration_field"),

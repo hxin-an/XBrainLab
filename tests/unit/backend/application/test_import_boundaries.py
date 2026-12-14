@@ -2,40 +2,13 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
-import textwrap
-
 import pytest
 
-
-def _run_import_probe(code: str) -> None:
-    env = {
-        **os.environ,
-        "MNE_DONTWRITE_HOME": "true",
-        "QT_QPA_PLATFORM": "offscreen",
-    }
-    check = """
-def assert_light(modules, roots):
-    loaded = sorted(
-        name for name in modules
-        if any(name == root or name.startswith(root + ".") for root in roots)
-    )
-    assert not loaded, loaded
-"""
-    result = subprocess.run(  # noqa: S603 - subprocess isolates import side effects.
-        [sys.executable, "-c", check + textwrap.dedent(code) + '\nprint("PASS")'],
-        check=True,
-        capture_output=True,
-        env=env,
-        text=True,
-    )
-    assert "PASS" in result.stdout
+from tests.import_probe import run_import_probe
 
 
 def test_public_session_import_is_headless() -> None:
-    _run_import_probe(
+    run_import_probe(
         """
         import sys
         from XBrainLab import Session
@@ -48,7 +21,7 @@ def test_public_session_import_is_headless() -> None:
 
 def test_application_package_root_is_contract_light() -> None:
     """Importing command contracts must not load runtime/training stacks."""
-    _run_import_probe(
+    run_import_probe(
         """
         import sys
 
@@ -98,7 +71,7 @@ def test_application_package_root_is_contract_light() -> None:
 @pytest.mark.parametrize("action", ["reset", "read"])
 def test_application_service_stays_light_after_study_startup(action):
     command = "ResetSessionCommand" if action == "reset" else "QueryStateCommand"
-    _run_import_probe(
+    run_import_probe(
         f"""
         import sys
         from XBrainLab.backend.application.commands import {command}
@@ -132,7 +105,7 @@ def test_application_service_stays_light_after_study_startup(action):
 
 
 def test_dataset_state_import_does_not_load_io_or_preprocessor_stack():
-    _run_import_probe(
+    run_import_probe(
         """
         import sys
         import XBrainLab.backend.dataset.state
@@ -146,7 +119,7 @@ def test_dataset_state_import_does_not_load_io_or_preprocessor_stack():
 
 
 def test_public_domain_packages_are_light_until_their_exports_are_requested() -> None:
-    _run_import_probe(
+    run_import_probe(
         """
         import sys
         from XBrainLab.backend import dataset, load_data, preprocessor, training

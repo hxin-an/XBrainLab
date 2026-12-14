@@ -302,7 +302,6 @@ class DataSplittingDialog(BaseDialog):
         self.blocked_label: QLabel | None = None
         self.content_layout: QBoxLayout | None = None
         self.content_scroll: QScrollArea | None = None
-        self.preview_group: QFrame | None = None
         self.options_group: QFrame | None = None
 
         super().__init__(parent, title="Data Splitting Setting")
@@ -340,7 +339,6 @@ class DataSplittingDialog(BaseDialog):
 
         # Left: Preview
         preview_group = QFrame()
-        self.preview_group = preview_group
         preview_group.setObjectName("DataSplitPreviewGroup")
         preview_group.setFrameShape(QFrame.Shape.NoFrame)
         left_layout = QVBoxLayout(preview_group)

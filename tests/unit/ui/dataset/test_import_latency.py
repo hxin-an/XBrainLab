@@ -2,94 +2,16 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
-import textwrap
+import pytest
 
-_BAD_DATASET_IMPORT_ROOTS = (
-    "torch",
-    "sklearn",
-    "mne",
-    "matplotlib",
-    "numpy",
-    "pandas",
-    "pyvista",
-    "pyvistaqt",
-    "vtk",
-    "scipy",
-    "XBrainLab.backend.application.service",
-    "XBrainLab.backend.application.runtime",
-    "XBrainLab.backend.application.training_service",
-    "XBrainLab.backend.application.analysis_service",
-    "XBrainLab.backend.application.dataset_generation_service",
-    "XBrainLab.backend.application.preprocess_service",
-    "XBrainLab.backend.application.data_interpretation_service",
-    "XBrainLab.backend.training",
-    "XBrainLab.backend.model_base",
-    "XBrainLab.backend.visualization",
-    "XBrainLab.backend.controller",
-    "XBrainLab.backend.load_data",
-    "XBrainLab.backend.preprocessor",
-    "XBrainLab.backend.dataset",
-    "XBrainLab.ui.dialogs.dataset",
-)
-
-
-def _run_import_probe(code: str) -> str:
-    env = {
-        **os.environ,
-        "MNE_DONTWRITE_HOME": "true",
-        "QT_QPA_PLATFORM": "offscreen",
-    }
-    result = subprocess.run(  # noqa: S603 - subprocess isolates import side effects.
-        [sys.executable, "-c", textwrap.dedent(code)],
-        check=False,
-        capture_output=True,
-        env=env,
-        text=True,
-        timeout=60,
-    )
-    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-    return result.stdout
-
-
-def loaded_bad_modules(*, standalone_panel: bool = False) -> list[str]:
-    """Allow the relocated state owners, while rejecting their heavy siblings."""
-    allowed = {
-        "XBrainLab.backend.dataset",
-        "XBrainLab.backend.dataset.state",
-        "XBrainLab.backend.preprocessor",
-        "XBrainLab.backend.preprocessor.state",
-        "XBrainLab.backend.training",
-        "XBrainLab.backend.training.input_contract",
-        "XBrainLab.backend.training.state",
-        "XBrainLab.backend.training.manager",
-        "XBrainLab.backend.training.lifecycle",
-    }
-    roots = set(_BAD_DATASET_IMPORT_ROOTS)
-    if not standalone_panel:
-        roots.difference_update(
-            {
-                "XBrainLab.backend.application.service",
-                "XBrainLab.backend.application.runtime",
-                "XBrainLab.backend.application.preprocess_service",
-                "XBrainLab.backend.controller",
-            }
-        )
-    return sorted(
-        module
-        for module in sys.modules
-        if module not in allowed
-        and any(module == root or module.startswith(root + ".") for root in roots)
-    )
+from tests.import_probe import run_import_probe
 
 
 def test_dataset_panel_import_and_empty_creation_do_not_load_heavy_stacks() -> None:
     """The Dataset page shell must not import dialogs/training/data IO stacks."""
-    output = _run_import_probe(
+    run_import_probe(
         """
-        from tests.unit.ui.dataset.test_import_latency import loaded_bad_modules
+        from tests.import_probe import loaded_bad_modules
 
         import XBrainLab.ui.panels.dataset.panel
         assert not loaded_bad_modules(standalone_panel=True), ("after import", loaded_bad_modules(standalone_panel=True))
@@ -102,19 +24,23 @@ def test_dataset_panel_import_and_empty_creation_do_not_load_heavy_stacks() -> N
         panel.show()
         app.processEvents()
         assert not loaded_bad_modules(standalone_panel=True), ("after creation", loaded_bad_modules(standalone_panel=True))
-        print("PASS")
         """,
     )
-    assert "PASS" in output
 
 
-def test_dataset_dialog_package_is_lazy() -> None:
-    """Importing the dialog package must not import every Dataset dialog."""
-    output = _run_import_probe(
-        """
+@pytest.mark.parametrize(
+    "module",
+    [
+        pytest.param("XBrainLab.ui.dialogs.dataset", id="dialog-package"),
+        pytest.param("XBrainLab.ui.panels.dataset.actions", id="action-handlers"),
+    ],
+)
+def test_dataset_import_defers_dialog_modules(module: str) -> None:
+    """Neither entry point should import concrete dialogs before first use."""
+    run_import_probe(
+        f"""
         import sys
-
-        import XBrainLab.ui.dialogs.dataset
+        import {module}
 
         loaded_dialogs = sorted(
             module
@@ -122,35 +48,13 @@ def test_dataset_dialog_package_is_lazy() -> None:
             if module.startswith("XBrainLab.ui.dialogs.dataset.")
         )
         assert not loaded_dialogs, loaded_dialogs
-        print("PASS")
         """,
     )
-    assert "PASS" in output
-
-
-def test_dataset_actions_import_does_not_load_dialogs() -> None:
-    """Action handlers should load dialog classes only at button-action time."""
-    output = _run_import_probe(
-        """
-        import sys
-
-        import XBrainLab.ui.panels.dataset.actions
-
-        loaded_dialogs = sorted(
-            module
-            for module in sys.modules
-            if module.startswith("XBrainLab.ui.dialogs.dataset.")
-        )
-        assert not loaded_dialogs, loaded_dialogs
-        print("PASS")
-        """,
-    )
-    assert "PASS" in output
 
 
 def test_application_errors_import_does_not_load_label_data_stack() -> None:
     """Exception mapping must stay lightweight on Dataset first open."""
-    output = _run_import_probe(
+    run_import_probe(
         """
         import sys
 
@@ -171,23 +75,21 @@ def test_application_errors_import_does_not_load_label_data_stack() -> None:
             )
         )
         assert not loaded, loaded
-        print("PASS")
         """,
     )
-    assert "PASS" in output
 
 
 def test_main_window_dataset_first_open_does_not_load_training_or_dialog_stack() -> (
     None
 ):
     """MainWindow construction and first Dataset open must stay lightweight."""
-    output = _run_import_probe(
+    run_import_probe(
         """
         import sys
 
         from PyQt6.QtWidgets import QApplication
 
-        from tests.unit.ui.dataset.test_import_latency import loaded_bad_modules
+        from tests.import_probe import loaded_bad_modules
 
         assert not loaded_bad_modules(), ("after QApplication import", loaded_bad_modules())
 
@@ -217,21 +119,19 @@ def test_main_window_dataset_first_open_does_not_load_training_or_dialog_stack()
         assert not loaded_bad_modules(), ("after Dataset first open", loaded_bad_modules())
         window.close()
         app.processEvents()
-        print("PASS")
         """,
     )
-    assert "PASS" in output
 
 
 def test_main_window_default_startup_prepares_dataset_without_heavy_stacks() -> None:
     """Default startup should prepare Dataset before show without broad imports."""
-    output = _run_import_probe(
+    run_import_probe(
         """
         import sys
 
         from PyQt6.QtWidgets import QApplication
 
-        from tests.unit.ui.dataset.test_import_latency import loaded_bad_modules
+        from tests.import_probe import loaded_bad_modules
 
         from XBrainLab.backend.study import Study
         from XBrainLab.ui.main_window import MainWindow
@@ -248,7 +148,5 @@ def test_main_window_default_startup_prepares_dataset_without_heavy_stacks() -> 
         assert not loaded_bad_modules(), ("after MainWindow show", loaded_bad_modules())
         window.close()
         app.processEvents()
-        print("PASS")
         """,
     )
-    assert "PASS" in output

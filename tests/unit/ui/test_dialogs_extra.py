@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from PyQt6.QtCore import QPoint, Qt
@@ -12,7 +13,10 @@ from PyQt6.QtWidgets import (
     QScrollArea,
 )
 
-from XBrainLab.backend.application.epoch_context import build_epoching_context
+from XBrainLab.backend.application.epoch_context import (
+    EPOCH_HINT_KEY,
+    build_epoching_context,
+)
 from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
 
 # ============ ChannelSelectionDialog ============
@@ -54,30 +58,29 @@ class TestChannelSelectionDialog:
         )
 
 
-# ============ EpochingDialog ============
+def _uncounted_events(events, hint=None):
+    """A recording with an event catalog but no sample counts yet."""
+    return SimpleNamespace(
+        get_event_list=lambda: (None, events),
+        get_runtime_detail=lambda key: hint if key == EPOCH_HINT_KEY else None,
+    )
 
 
 class TestEpochingDialog:
     @pytest.fixture
     def dlg(self, qtbot):
-        data_list = [MagicMock()]
-        data_list[0].get_events_from_annotations.return_value = (
+        data = _uncounted_events(
             {"left": 1, "right": 2},
-            [],
+            {
+                "source": "Labels inside EEG files",
+                "placement_method": "internal_events",
+                "class_map": {"left": "left", "right": "right"},
+            },
         )
-        data_list[0].get_event_list.return_value = (
-            None,
-            {"left": 1, "right": 2},
-        )
-        data_list[0].get_runtime_detail.return_value = {
-            "source": "Labels inside EEG files",
-            "placement_method": "internal_events",
-            "class_map": {"left": "left", "right": "right"},
-        }
         d = EpochingDialog(
             None,
             epoch_context=build_epoching_context(
-                data_list,
+                [data],
                 epoch_handoff={
                     "ready": True,
                     "supervised_ready": True,
@@ -308,19 +311,20 @@ class TestEpochingDialog:
 
     @staticmethod
     def _bids_epoch_dialog(qtbot, events, *, blockers=()):
-        data = MagicMock()
-        data.get_event_list.return_value = (None, events)
-        data.get_runtime_detail.return_value = {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "label_field": "trial_type",
-            "time_field": "onset",
-            "duration_field": "duration",
-            "duration_stats": {"numeric_count": 0, "min": None, "max": None},
-            "placement_event_count": len(events),
-            "unknown_duration_count": len(events),
-            "class_map": {"left": "Left hand", "right": "Right hand"},
-        }
+        data = _uncounted_events(
+            events,
+            {
+                "source": "BIDS events.tsv",
+                "placement_method": "interval",
+                "label_field": "trial_type",
+                "time_field": "onset",
+                "duration_field": "duration",
+                "duration_stats": {"numeric_count": 0, "min": None, "max": None},
+                "placement_event_count": len(events),
+                "unknown_duration_count": len(events),
+                "class_map": {"left": "Left hand", "right": "Right hand"},
+            },
+        )
         handoff = {
             "ready": not blockers,
             "supervised_ready": not blockers,
@@ -361,14 +365,15 @@ class TestEpochingDialog:
     def test_epoch_event_table_exposes_applied_nonclass_event_catalog(self, qtbot):
         """The visible epoch surface must retain Apply's non-class semantics."""
 
-        data = MagicMock()
-        data.get_event_list.return_value = (None, {"left": 1, "right": 2})
-        data.get_runtime_detail.return_value = {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "label_field": "trial_type",
-            "time_field": "onset",
-        }
+        data = _uncounted_events(
+            {"left": 1, "right": 2},
+            {
+                "source": "BIDS events.tsv",
+                "placement_method": "interval",
+                "label_field": "trial_type",
+                "time_field": "onset",
+            },
+        )
         handoff = {
             "ready": True,
             "supervised_ready": True,
@@ -438,11 +443,7 @@ class TestEpochingDialog:
         ]
 
     def test_assistant_handoff_prefills_explicit_event_and_window(self, qtbot):
-        data = MagicMock()
-        data.get_event_list.return_value = (
-            None,
-            {"768": 1, "769": 2, "770": 3},
-        )
+        data = _uncounted_events({"768": 1, "769": 2, "770": 3})
         dialog = EpochingDialog(
             None,
             epoch_context=build_epoching_context([data]),
@@ -460,26 +461,26 @@ class TestEpochingDialog:
             if dialog.event_list.item(row, 0).checkState() == Qt.CheckState.Checked
         ]
         assert checked == ["769"]
+        count_item = dialog.event_list.item(0, 3)
+        assert count_item is not None and count_item.text() == "-"
         assert dialog.tmin_spin.value() == pytest.approx(-0.2)
         assert dialog.tmax_spin.value() == pytest.approx(0.8)
 
     def test_bids_epoch_dialog_surfaces_duration_policy(self, qtbot):
-        data = MagicMock()
-        data.get_event_list.return_value = (
-            None,
+        data = _uncounted_events(
             {"left": 1, "right": 2},
+            {
+                "source": "BIDS events.tsv",
+                "placement_method": "interval",
+                "label_field": "trial_type",
+                "time_field": "onset",
+                "duration_field": "duration",
+                "duration_stats": {"numeric_count": 3, "min": 0.25, "max": 12.0},
+                "placement_event_count": 3,
+                "unknown_duration_count": 0,
+                "class_map": {"left": "left", "right": "right"},
+            },
         )
-        data.get_runtime_detail.return_value = {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "label_field": "trial_type",
-            "time_field": "onset",
-            "duration_field": "duration",
-            "duration_stats": {"numeric_count": 3, "min": 0.25, "max": 12.0},
-            "placement_event_count": 3,
-            "unknown_duration_count": 0,
-            "class_map": {"left": "left", "right": "right"},
-        }
 
         dialog = EpochingDialog(
             None,
@@ -529,11 +530,7 @@ class TestEpochingDialog:
         assert dialog.get_result() is None
 
     def test_rejects_baseline_outside_epoch_window(self, qtbot):
-        data = MagicMock()
-        data.get_event_list.return_value = (
-            None,
-            {"Left hand": 1},
-        )
+        data = _uncounted_events({"Left hand": 1})
         dialog = EpochingDialog(
             None,
             epoch_context=build_epoching_context([data]),

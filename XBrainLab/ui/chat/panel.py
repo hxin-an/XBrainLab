@@ -202,7 +202,6 @@ class ChatPanel(QWidget):
             QSizePolicy.Policy.Maximum,
         )
         control_layout = QVBoxLayout(control_panel)
-        self.control_layout = control_layout
         control_layout.setContentsMargins(12, 10, 12, 11)
         control_layout.setSpacing(8)
 
