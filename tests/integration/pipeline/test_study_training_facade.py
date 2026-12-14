@@ -6,7 +6,7 @@ construct facade state directly; they are not product-workflow evidence.
 """
 
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import patch
 
 import pytest
 
@@ -124,23 +124,25 @@ class TestAppendPlan:
     def test_append_doubles_plans(self, tmp_path):
         study = _configured_study(tmp_path, folds=2)
         study.generate_plan(force_update=True)
-        first_round = study.trainer.get_training_plan_holders()
+        trainer = study.trainer
+        assert trainer is not None
+        first_round = trainer.get_training_plan_holders()
         assert len(first_round) == 2
-        first_round_ids = {holder.training_round_id for holder in first_round}
-        assert len(first_round_ids) == 1
-        first_round_id = next(iter(first_round_ids))
-        assert first_round_id
+        first_round_id = first_round[0].training_round_id
+        assert first_round_id and first_round[1].training_round_id == first_round_id
         study.generate_plan(append=True)
-        both_rounds = study.trainer.get_training_plan_holders()
+        assert study.trainer is trainer
+        both_rounds = trainer.get_training_plan_holders()
         assert len(both_rounds) == 4
-        assert {holder.training_round_id for holder in both_rounds[:2]} == {
-            first_round_id
-        }
-        second_round_ids = {holder.training_round_id for holder in both_rounds[2:]}
-        assert len(second_round_ids) == 1
-        second_round_id = next(iter(second_round_ids))
-        assert second_round_id
-        assert second_round_id != first_round_id
+        assert both_rounds[:2] == first_round
+        second_round_id = both_rounds[2].training_round_id
+        assert second_round_id and second_round_id != first_round_id
+        assert [p.training_round_id for p in both_rounds] == [
+            first_round_id,
+            first_round_id,
+            second_round_id,
+            second_round_id,
+        ]
 
 
 @pytest.mark.parametrize(
@@ -168,12 +170,11 @@ class TestStopTraining:
 
     def test_stop_delegates_to_trainer(self):
         study = Study()
-        trainer = MagicMock()
-        trainer.stop.return_value = True
+        trainer = Trainer([])
         study.training_manager.trainer = trainer
-
-        assert study.stop_training() is True
-        trainer.stop.assert_called_once_with(wait_timeout=None)
+        with patch.object(trainer, "stop", wraps=trainer.stop) as stop:
+            assert study.stop_training() is True
+        stop.assert_called_once_with(wait_timeout=None)
 
     def test_stop_no_trainer_raises(self):
         study = Study()
@@ -188,9 +189,12 @@ class TestIsTraining:
 
     def test_delegates_to_trainer(self):
         study = Study()
-        study.training_manager.trainer = MagicMock()
-        study.trainer.is_running.return_value = True
-        assert study.is_training() is True
+        trainer = Trainer([])
+        study.training_manager.trainer = trainer
+        assert not study.is_training()
+        with patch.object(trainer, "is_running", return_value=True) as running:
+            assert study.is_training() is True
+        running.assert_called_once_with()
 
 
 def test_saliency_settings_reach_existing_plan_holders(tmp_path):

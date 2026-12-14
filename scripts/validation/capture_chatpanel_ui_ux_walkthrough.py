@@ -916,6 +916,7 @@ def _screen_evidence(
         ),
         "request_id": confirmation_card.request_id,
     }
+    overflow, placeholder = human_evidence.assistant_text_evidence(panel)
     evidence: dict[str, Any] = {
         "name": spec.name,
         "file": spec.filename,
@@ -941,10 +942,8 @@ def _screen_evidence(
         "composer_height": panel.input_field.height(),
         "activity": activity,
         "confirmation": confirmation,
-        "composer_placeholder": human_evidence.assistant_composer_placeholder_evidence(
-            panel
-        ),
-        "text_overflow": human_evidence._assistant_text_overflow(panel),
+        "composer_placeholder": placeholder,
+        "text_overflow": overflow,
         "outside_buttons": outside_buttons,
         "panel_relative_geometry": _panel_relative_geometry(panel),
     }
@@ -1126,6 +1125,7 @@ def _scaled_child_regions(
 
 def _first_paint_panel_state(panel: ChatPanel, *, surface: str) -> dict[str, Any]:
     """Read the narrow idle contract while the first paint event is dispatched."""
+    overflow, _ = human_evidence.assistant_text_evidence(panel)
     evidence: dict[str, Any] = {
         "surface": surface,
         "assistant_usable_width": panel.width(),
@@ -1136,7 +1136,7 @@ def _first_paint_panel_state(panel: ChatPanel, *, surface: str) -> dict[str, Any
         "manual_mode_selector_present": human_evidence.has_manual_mode_selector(panel),
         "composer_enabled": panel.input_field.isEnabled(),
         "send_enabled": panel.send_btn.isEnabled(),
-        "text_overflow": human_evidence._assistant_text_overflow(panel),
+        "text_overflow": overflow,
         "panel_relative_geometry": _panel_relative_geometry(panel),
         "settle_layout_called_before_observation": False,
     }
@@ -1342,6 +1342,7 @@ def _main_window_screen_record(
             panel.width() == window.ASSISTANT_DOCK_STANDARD_WIDTH
         ),
     }
+    dock_state = human_evidence.assistant_dock_evidence(dock, panel)
     evidence: dict[str, Any] = {
         "name": name,
         "file": filename,
@@ -1350,10 +1351,8 @@ def _main_window_screen_record(
         "message_kinds": [bubble.presentation_kind.value for bubble in bubbles],
         "state_labels": {},
         "checks": checks,
-        "dock": human_evidence.assistant_dock_evidence(dock, panel),
-        "composer_placeholder": human_evidence.assistant_composer_placeholder_evidence(
-            panel
-        ),
+        "dock": dock_state,
+        "composer_placeholder": dock_state["composer_placeholder"].copy(),
         "panel_relative_geometry": _panel_relative_geometry(panel),
         "data_summary_empty_copy": _wrapped_label_text_fit(summary_label),
     }
@@ -2023,8 +2022,10 @@ def _capture_assistant_settings(
 
 
 def _screenshot_failures(
-    directory: Path, record: dict[str, Any], label: str, *, settings: bool = False
+    directory: Path, record: object, label: str, *, settings: bool = False
 ) -> list[str]:
+    if not isinstance(record, dict):
+        return [f"{label}: screenshot record is missing"]
     screenshot = directory / str(record.get("file") or "")
     observed = inspect_screenshot_artifact(screenshot)
     if not observed["exists"]:
@@ -2055,10 +2056,20 @@ def _screens(section: object) -> list[dict[str, Any]] | None:
     return None
 
 
-def _display_scale_failures(
-    screen: dict[str, Any], name: str, observed_dpr: float
+def _panel_observation_failures(
+    screen: dict[str, Any], name: str, observed_dpr: float, observed_labels: set[str]
 ) -> list[str]:
-    failures: list[str] = []
+    """Check each screen and count only labels that match the semantic contract."""
+    failures = screen_observation_failures(screen, name)
+    labels = screen.get("state_labels")
+    labels = labels if isinstance(labels, dict) else {}
+    required = _REQUIRED_KINDS.get(str(screen.get("file")), ())
+    for kind, expected in EXPECTED_STATE_LABELS.items():
+        if labels.get(kind) == expected:
+            observed_labels.add(expected)
+        elif kind in required or kind in labels:
+            failures.append(f"{name}: state label {kind!r} is missing or changed")
+
     pixel_size = screen.get("pixel_size")
     logical_size = screen.get("logical_size")
     ratio = screen.get("render_pixel_ratio")
@@ -2269,18 +2280,9 @@ def _validate_observations(
     observed_labels: set[str] = set()
     for screen in screens:
         name = str(screen.get("name") or screen.get("file") or "unknown")
-        failures.extend(screen_observation_failures(screen, name))
-        labels = screen.get("state_labels")
-        labels = labels if isinstance(labels, dict) else {}
-        required = _REQUIRED_KINDS.get(str(screen.get("file")), ())
-        for kind, expected_label in EXPECTED_STATE_LABELS.items():
-            if kind not in required and kind not in labels:
-                continue
-            if labels.get(kind) != expected_label:
-                failures.append(f"{name}: state label {kind!r} is missing or changed")
-            else:
-                observed_labels.add(expected_label)
-        failures.extend(_display_scale_failures(screen, name, observed_dpr))
+        failures.extend(
+            _panel_observation_failures(screen, name, observed_dpr, observed_labels)
+        )
         failures.extend(_screenshot_failures(artifact_directory, screen, name))
     first_paint = payload.get("first_paint_320_contract")
     for label, section, key in (
@@ -2290,9 +2292,6 @@ def _validate_observations(
         ("metric first-data", transition, "first_data"),
     ):
         record = section.get(key) if isinstance(section, dict) else None
-        if not isinstance(record, dict):
-            failures.append(f"{label}: screenshot record is missing")
-            continue
         failures.extend(_screenshot_failures(artifact_directory, record, label))
     if len(observed_labels) != len(EXPECTED_STATE_LABELS):
         failures.append("semantic state labels are missing or not distinct")

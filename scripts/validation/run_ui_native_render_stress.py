@@ -12,7 +12,7 @@ import threading
 import time
 import traceback
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -57,7 +57,7 @@ import psutil
 from matplotlib.figure import Figure
 from PyQt6 import sip
 from PyQt6.QtCore import QCoreApplication, QEvent, QRunnable, QThreadPool, QTimer
-from PyQt6.QtWidgets import QApplication, QLabel
+from PyQt6.QtWidgets import QApplication, QLabel, QWidget
 
 from scripts.validation.ui_navigation import open_workflow_panel
 from XBrainLab.backend.application import (
@@ -606,28 +606,43 @@ def _exercise_product_saliency_tabs(
     }
 
 
-def _exercise_one_active_3d_worker_deletion(
-    *,
-    app: QApplication,
-    worker_kind: str,
-) -> tuple[bool, int, int]:
-    """Delete one 3D view while its owned engine or probe worker is active."""
-    started = threading.Event()
+@contextmanager
+def _gui_heartbeat() -> Iterator[Callable[[], int]]:
+    ticks = 0
+    timer = QTimer()
+
+    def heartbeat() -> None:
+        nonlocal ticks
+        ticks += 1
+
+    timer.timeout.connect(heartbeat)
+    timer.start(1)
+    try:
+        yield lambda: ticks
+    finally:
+        timer.stop()
+
+
+@contextmanager
+def _held_render(view: QWidget) -> Iterator[threading.Event]:
+    """Hold the worker through view deletion and always release it on failure."""
     release = threading.Event()
-    late_callbacks: list[str] = []
-    heartbeat_ticks = 0
-    heartbeat = QTimer()
+    try:
+        yield release
+    finally:
+        release.set()
+        if not sip.isdeleted(view):
+            view.close()
+            view.deleteLater()
 
-    def on_heartbeat() -> None:
-        nonlocal heartbeat_ticks
-        heartbeat_ticks += 1
 
-    heartbeat.timeout.connect(on_heartbeat)
-    heartbeat.start(1)
-    view = Saliency3DPlotWidget(parent=None)
-    view.resize(320, 240)
-    view.show()
-    _pump_events(app, 4)
+def _start_held_3d_worker(
+    view: Saliency3DPlotWidget,
+    worker_kind: str,
+    release: threading.Event,
+    late_callbacks: list[str],
+) -> threading.Event:
+    started = threading.Event()
     view_ref = weakref.ref(view)
 
     def record_late_callback(*_args, **_kwargs) -> None:
@@ -666,56 +681,67 @@ def _exercise_one_active_3d_worker_deletion(
         with patch.object(view, "_probe_interactive_3d_runtime", controlled_worker):
             view._start_interactive_3d_runtime_probe(publication, False)
     else:
-        heartbeat.stop()
         raise ValueError(f"Unsupported active 3D worker kind: {worker_kind}")
+    return started
 
-    owner = view._worker_pool_owner
-    try:
-        _pump_until(
-            app,
-            lambda started_event=started, cleanup_owner=owner: (
-                started_event.is_set() and cleanup_owner.active_worker_count == 1
-            ),
-            timeout_seconds=3.0,
-        )
-        view.deleteLater()
-        _pump_until(app, lambda target=view: sip.isdeleted(target))
-        heartbeat_after_delete = heartbeat_ticks
-        try:
+
+def _exercise_one_active_3d_worker_deletion(
+    *,
+    app: QApplication,
+    worker_kind: str,
+) -> tuple[bool, int, int]:
+    """Delete one 3D view while its owned engine or probe worker is active."""
+    late_callbacks: list[str] = []
+    with _gui_heartbeat() as ticks:
+        view = Saliency3DPlotWidget(parent=None)
+        with _held_render(view) as release:
+            view.resize(320, 240)
+            view.show()
+            _pump_events(app, 4)
+            started = _start_held_3d_worker(view, worker_kind, release, late_callbacks)
+            owner = view._worker_pool_owner
             _pump_until(
                 app,
-                lambda: (
-                    heartbeat_ticks > heartbeat_after_delete
-                    and not sip.isdeleted(owner)
-                    and owner.active_worker_count == 1
+                lambda started_event=started, cleanup_owner=owner: (
+                    started_event.is_set() and cleanup_owner.active_worker_count == 1
                 ),
-                timeout_seconds=1.0,
+                timeout_seconds=3.0,
             )
-        except RuntimeError:
-            gui_remained_responsive = False
-        else:
-            gui_remained_responsive = True
-    finally:
-        release.set()
+            view.deleteLater()
+            _pump_until(app, lambda target=view: sip.isdeleted(target))
+            heartbeat_after_delete = ticks()
+            try:
+                _pump_until(
+                    app,
+                    lambda: (
+                        ticks() > heartbeat_after_delete
+                        and not sip.isdeleted(owner)
+                        and owner.active_worker_count == 1
+                    ),
+                    timeout_seconds=1.0,
+                )
+            except RuntimeError:
+                gui_remained_responsive = False
+            else:
+                gui_remained_responsive = True
 
-    _pump_until(
-        app,
-        lambda cleanup_owner=owner: cleanup_owner.active_worker_count == 0,
-        timeout_seconds=5.0,
-    )
-    _pump_until(
-        app,
-        lambda cleanup_owner=owner: sip.isdeleted(cleanup_owner),
-        timeout_seconds=3.0,
-    )
-    safe = bool(
-        sip.isdeleted(view)
-        and not late_callbacks
-        and gui_remained_responsive
-        and sip.isdeleted(owner)
-    )
-    heartbeat.stop()
-    return safe, len(late_callbacks), heartbeat_ticks
+        _pump_until(
+            app,
+            lambda cleanup_owner=owner: cleanup_owner.active_worker_count == 0,
+            timeout_seconds=5.0,
+        )
+        _pump_until(
+            app,
+            lambda cleanup_owner=owner: sip.isdeleted(cleanup_owner),
+            timeout_seconds=3.0,
+        )
+        safe = bool(
+            sip.isdeleted(view)
+            and not late_callbacks
+            and gui_remained_responsive
+            and sip.isdeleted(owner)
+        )
+        return safe, len(late_callbacks), ticks()
 
 
 def _exercise_active_3d_worker_deletion(
@@ -789,15 +815,6 @@ def _exercise_saliency_lifecycle(
         "saliency_signals_released": 0,
         "saliency_gui_heartbeat_ticks": 0,
     }
-    heartbeat_ticks = 0
-    timer = QTimer()
-
-    def heartbeat() -> None:
-        nonlocal heartbeat_ticks
-        heartbeat_ticks += 1
-
-    timer.timeout.connect(heartbeat)
-    timer.start(1)
 
     @contextmanager
     def expect_plot_release(view: BaseSaliencyView, missing: str) -> Iterator[None]:
@@ -817,87 +834,84 @@ def _exercise_saliency_lifecycle(
         )
         metrics["saliency_figures_released"] += 1
 
-    for cycle in range(cycles):
+    def exercise_cycle(cycle: int, ticks: Callable[[], int]) -> None:
         view = BaseSaliencyView()
-        view.resize(320, 240)
-        view.show()
-        _pump_events(app, 4)
+        with _held_render(view) as release_render:
+            view.resize(320, 240)
+            view.show()
+            _pump_events(app, 4)
 
-        with expect_plot_release(
-            view, "Saliency view did not create its initial Qt canvas."
-        ):
-            replacement = Figure(figsize=(3, 2), dpi=80)
-            replacement.add_subplot(111).plot([0, 1], [cycle, cycle + 1])
-            if not view._replace_figure(replacement):
+            with expect_plot_release(
+                view, "Saliency view did not create its initial Qt canvas."
+            ):
+                replacement = Figure(figsize=(3, 2), dpi=80)
+                replacement.add_subplot(111).plot([0, 1], [cycle, cycle + 1])
+                if not view._replace_figure(replacement):
+                    raise RuntimeError(
+                        "Saliency replacement figure could not be installed."
+                    )
+
+            rendered_figure_refs: list[weakref.ReferenceType[Figure]] = []
+            render_started = threading.Event()
+
+            def render() -> Figure:
+                figure = Figure(figsize=(3, 2), dpi=80)
+                figure.add_subplot(111).plot(
+                    [0, 1],
+                    [cycle + 1, cycle],
+                )
+                rendered_figure_refs.append(weakref.ref(figure))
+                render_started.set()
+                if not release_render.wait(timeout=3.0):
+                    raise RuntimeError("Stress render release timed out.")
+                return figure
+
+            with expect_plot_release(view, "Replacement Qt canvas was not retained."):
+                del replacement
+                view._render_figure_async(render, error_context="native stress")
+                _pump_until(app, render_started.is_set)
+                owner = view._render_cleanup_owner
+                if owner.active_worker_count != 1:
+                    raise RuntimeError(
+                        "Cleanup owner did not retain the active worker."
+                    )
+                worker = owner.active_worker
+                if worker is None:
+                    raise RuntimeError(
+                        "Owned saliency worker disappeared during capture."
+                    )
+                worker_ref = weakref.ref(worker)
+                signals_ref = weakref.ref(worker.signals)
+                worker = None
+
+            heartbeat_before_wait = ticks()
+            _pump_events(app, 12)
+            if ticks() <= heartbeat_before_wait:
                 raise RuntimeError(
-                    "Saliency replacement figure could not be installed."
+                    "GUI heartbeat stopped during saliency worker render."
                 )
 
-        rendered_figure_refs: list[weakref.ReferenceType[Figure]] = []
-        render_started = threading.Event()
-        release_render = threading.Event()
-
-        def render(
-            *,
-            cycle_number: int = cycle,
-            figure_refs=rendered_figure_refs,
-            started=render_started,
-            release=release_render,
-        ) -> Figure:
-            figure = Figure(figsize=(3, 2), dpi=80)
-            figure.add_subplot(111).plot(
-                [0, 1],
-                [cycle_number + 1, cycle_number],
-            )
-            figure_refs.append(weakref.ref(figure))
-            started.set()
-            if not release.wait(timeout=3.0):
-                raise RuntimeError("Stress render release timed out.")
-            return figure
-
-        with expect_plot_release(view, "Replacement Qt canvas was not retained."):
-            del replacement
-            view._render_figure_async(render, error_context="native stress")
-            _pump_until(app, render_started.is_set)
-            owner = view._render_cleanup_owner
+            view.deleteLater()
+            _pump_until(app, lambda target=view: sip.isdeleted(target))
+            metrics["saliency_views_deleted"] += 1
             if owner.active_worker_count != 1:
-                raise RuntimeError("Cleanup owner did not retain the active worker.")
-            worker = owner.active_worker
-            if worker is None:
-                raise RuntimeError("Owned saliency worker disappeared during capture.")
-            worker_ref = weakref.ref(worker)
-            signals_ref = weakref.ref(worker.signals)
-            worker = None
+                raise RuntimeError("View deletion released its worker before finished.")
 
-        heartbeat_before_wait = heartbeat_ticks
-        _pump_events(app, 12)
-        if heartbeat_ticks <= heartbeat_before_wait:
-            raise RuntimeError("GUI heartbeat stopped during saliency worker render.")
-
-        view.deleteLater()
-        _pump_until(app, lambda target=view: sip.isdeleted(target))
-        metrics["saliency_views_deleted"] += 1
-        if owner.active_worker_count != 1:
-            raise RuntimeError("View deletion released its worker before finished.")
-
-        release_render.set()
         _pump_until(
             app,
-            lambda cleanup_owner=owner: cleanup_owner.active_worker_count == 0,
+            lambda: owner.active_worker_count == 0,
         )
         metrics["saliency_cleanup_owners_drained"] += 1
-        _pump_until(app, lambda cleanup_owner=owner: sip.isdeleted(cleanup_owner))
+        _pump_until(app, lambda: sip.isdeleted(owner))
         metrics["saliency_cleanup_owners_deleted"] += 1
-        view = None
+        del view
         _pump_until(
             app,
-            lambda worker_weakref=worker_ref,
-            signals_weakref=signals_ref,
-            figure_refs=rendered_figure_refs: (
-                worker_weakref() is None
-                and signals_weakref() is None
-                and figure_refs
-                and figure_refs[0]() is None
+            lambda: (
+                worker_ref() is None
+                and signals_ref() is None
+                and bool(rendered_figure_refs)
+                and rendered_figure_refs[0]() is None
             ),
             collect_garbage=True,
         )
@@ -905,8 +919,10 @@ def _exercise_saliency_lifecycle(
         metrics["saliency_signals_released"] += 1
         metrics["saliency_figures_released"] += 1
 
-    timer.stop()
-    metrics["saliency_gui_heartbeat_ticks"] = heartbeat_ticks
+    with _gui_heartbeat() as ticks:
+        for cycle in range(cycles):
+            exercise_cycle(cycle, ticks)
+        metrics["saliency_gui_heartbeat_ticks"] = ticks()
     return metrics
 
 

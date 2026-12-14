@@ -3,6 +3,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from scripts.validation.capture_artifacts import publication_io_path
 from tests.integration.data_interpretation_support import save_trial_split
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -202,7 +203,8 @@ def test_real_data_command_spine(tmp_path, request: pytest.FixtureRequest):
     assert evaluation_plan["evaluation_splits"]
     assert evaluation_plan["runs"][0]["finished"] is True
 
-    (checkpoint,) = (tmp_path / "training-output").rglob("best_val_accuracy_model")
+    output = publication_io_path(tmp_path / "training-output")
+    (checkpoint,) = output.rglob("best_val_accuracy_model")
     assert load_model_state_dict(checkpoint)
     saved = EvalRecord.load(str(checkpoint.parent))
     assert saved is not None and saved.evaluation_split == "test"

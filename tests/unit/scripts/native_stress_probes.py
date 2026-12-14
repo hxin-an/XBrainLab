@@ -285,3 +285,29 @@ def test_native_stress_observes_debounced_update_or_fails_closed(
     else:
         with pytest.raises(TimeoutError, match="plot update"):
             runner.run_stress(runner.DEFAULT_FIXTURE, cycles=1)
+
+
+def test_saliency_failure_releases_render_and_stops_timer(qapp, monkeypatch):
+    timer = stress.QTimer()
+    pump = stress._pump_events
+    owners = []
+
+    def abort_during_render(app, milliseconds=30):
+        for view in app.topLevelWidgets():
+            if isinstance(view, stress.BaseSaliencyView):
+                owner = view._render_cleanup_owner
+                if owner.active_worker_count:
+                    owners.append(owner)
+                    raise RuntimeError("injected GUI failure")
+        pump(app, milliseconds)
+
+    monkeypatch.setattr(stress, "QTimer", lambda: timer)
+    monkeypatch.setattr(stress, "_pump_events", abort_during_render)
+    with pytest.raises(RuntimeError, match="injected GUI failure"):
+        stress._exercise_saliency_lifecycle(app=qapp, cycles=1)
+
+    [owner] = owners
+    # The blocked render times out after three seconds if it is abandoned.
+    assert owner.thread_pool.waitForDone(1500)
+    assert not timer.isActive()
+    stress._pump_until(qapp, lambda: stress.sip.isdeleted(owner))

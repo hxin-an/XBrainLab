@@ -14,7 +14,11 @@ from threading import Event
 import numpy as np
 import pytest
 
-from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
+from scripts.validation.capture_artifacts import publication_io_path
+from scripts.validation.training_evidence_fixture import (
+    training_record_manifests,
+    write_training_ready_raw_fif,
+)
 from tests.integration.data_interpretation_support import (
     embedded_fif_commands,
     embedded_left_right_choices,
@@ -127,7 +131,8 @@ def test_application_service_fif_reaches_persisted_visualization_readiness(
             visualized.diagnostics["available_views"]
         )
 
-        persisted_files = [path for path in output_root.rglob("*") if path.is_file()]
+        output = publication_io_path(output_root)
+        persisted_files = [path for path in output.rglob("*") if path.is_file()]
         assert persisted_files
         assert any(path.name == "record" for path in persisted_files)
         assert any(path.name.startswith("Epoch-1-model") for path in persisted_files)
@@ -321,7 +326,7 @@ def test_command_subject_folds_stop_restart_and_reopen_exact_results(
             service.get_owned_operation(first_operation.operation_id).phase
             is OwnedWorkPhase.CANCELLED
         )
-        saved_before_restart = set(output_root.rglob("record"))
+        saved_before_restart = set(training_record_manifests(output_root))
         assert len(saved_before_restart) == 1
         previous_bytes = {path: path.read_bytes() for path in saved_before_restart}
 
@@ -353,7 +358,7 @@ def test_command_subject_folds_stop_restart_and_reopen_exact_results(
             path.read_bytes() == content for path, content in previous_bytes.items()
         )
 
-        records = set(output_root.rglob("record"))
+        records = set(training_record_manifests(output_root))
         assert len(records - saved_before_restart) == 15
         for path in records:
             reloaded = EvalRecord.load(str(path.parent))

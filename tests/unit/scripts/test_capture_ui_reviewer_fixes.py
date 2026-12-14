@@ -6,6 +6,7 @@ import shutil
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Event
 
 import pytest
 from PIL import Image
@@ -47,6 +48,15 @@ def _dispose(qapp: QApplication, widget) -> None:
     widget.close()
     widget.deleteLater()
     qapp.processEvents()
+
+
+@contextmanager
+def _shown(qapp: QApplication, widget: QWidget):
+    try:
+        _settle(qapp, widget)
+        yield
+    finally:
+        _dispose(qapp, widget)
 
 
 def test_dispose_widget_deletes_a_real_widget_and_allows_repeat_cleanup(qapp) -> None:
@@ -99,8 +109,7 @@ def test_surface_capture_can_skip_scroll_clipped_child_references(
     clipped_child = QLabel("Patience", surface)
     clipped_child.setGeometry(12, 90, 100, 24)
     screenshot = tmp_path / "surface.png"
-    try:
-        _settle(qapp, surface)
+    with _shown(qapp, surface):
         capture_script._save_capture(surface, screenshot)
 
         with Image.open(screenshot) as captured:
@@ -109,8 +118,6 @@ def test_surface_capture_can_skip_scroll_clipped_child_references(
             capture_script._assert_reviewer_surface_pixels(
                 surface, captured, compare_child_references=False
             )
-    finally:
-        _dispose(qapp, surface)
 
 
 @pytest.mark.parametrize(
@@ -132,8 +139,7 @@ def test_saliency_capture_factory_builds_requested_full_content_state(
     ok_enabled,
 ) -> None:
     dialog = saliency_setting_dialog(selected_methods)
-    try:
-        _settle(qapp, dialog)
+    with _shown(qapp, dialog):
         selected = {
             method
             for method, checkbox in dialog.method_checks.items()
@@ -149,8 +155,6 @@ def test_saliency_capture_factory_builds_requested_full_content_state(
         assert dialog.rect().contains(
             buttons.mapTo(dialog, buttons.rect().bottomRight())
         )
-    finally:
-        _dispose(qapp, dialog)
 
 
 @pytest.mark.parametrize(
@@ -167,8 +171,7 @@ def test_data_splitting_step_two_capture_factory_builds_representative_states(
     expected_test_unit,
 ) -> None:
     dialog = capture_script.data_split_capture_dialog(cross_validation=cross_validation)
-    try:
-        _settle(qapp, dialog)
+    with _shown(qapp, dialog):
         assert dialog.tree is not None
         labels = []
         for row in range(dialog.tree.topLevelItemCount()):
@@ -184,81 +187,73 @@ def test_data_splitting_step_two_capture_factory_builds_representative_states(
                 dialog.btn_confirm.rect().bottomRight(),
             )
         )
-    finally:
-        _dispose(qapp, dialog)
+
+
+@pytest.fixture
+def split_dialogs(qapp, monkeypatch):
+    """Keep failed constructions reachable until Qt owns their deletion."""
+    dialog_type = capture_script.DataSplittingPreviewDialog
+    initialize = dialog_type.__init__
+    created = []
+
+    def track_dialog(dialog, *args, **kwargs):
+        initialize(dialog, *args, **kwargs)
+        created.append(dialog)
+
+    monkeypatch.setattr(dialog_type, "__init__", track_dialog)
+    yield created
+    for dialog in created:
+        if not sip.isdeleted(dialog):
+            worker = dialog.preview_worker
+            if worker is not None:
+                worker.join(timeout=2)
+                assert not worker.is_alive()
+            _dispose(qapp, dialog)
 
 
 def test_split_capture_factory_disposes_dialog_after_settle_failure(
-    qapp, qtbot, monkeypatch
+    split_dialogs, qtbot, monkeypatch
 ):
-    dialog_type = capture_script.DataSplittingPreviewDialog
-    initialize = dialog_type.__init__
-    created = []
-
-    def track_dialog(dialog, *args, **kwargs):
-        initialize(dialog, *args, **kwargs)
-        created.append(dialog)
-
     def fail_table_update(_dialog):
         raise RuntimeError("capture table failed")
 
-    monkeypatch.setattr(dialog_type, "__init__", track_dialog)
-    monkeypatch.setattr(dialog_type, "update_table", fail_table_update)
-    try:
-        with pytest.raises(RuntimeError, match="capture table failed"):
-            capture_script.data_split_capture_dialog(cross_validation=True)
-        assert len(created) == 1
-        dialog = created[0]
-        assert not dialog.timer.isActive()
-        assert not dialog.preview_worker.is_alive()
-        qtbot.waitUntil(lambda: sip.isdeleted(dialog), timeout=1000)
-    finally:
-        for dialog in created:
-            if not sip.isdeleted(dialog):
-                _dispose(qapp, dialog)
+    monkeypatch.setattr(
+        capture_script.DataSplittingPreviewDialog, "update_table", fail_table_update
+    )
+    with pytest.raises(RuntimeError, match="capture table failed"):
+        capture_script.data_split_capture_dialog(cross_validation=True)
+    (dialog,) = split_dialogs
+    assert not dialog.timer.isActive()
+    assert not dialog.preview_worker.is_alive()
+    qtbot.waitUntil(lambda: sip.isdeleted(dialog), timeout=1000)
 
 
 def test_split_capture_timeout_waits_for_real_worker_before_deleting_dialog(
-    qapp, qtbot, monkeypatch
+    split_dialogs, qtbot, monkeypatch
 ):
-    from threading import Event
-
     from scripts.validation import training_evidence_fixture as fixture
 
-    dialog_type = capture_script.DataSplittingPreviewDialog
-    initialize = dialog_type.__init__
     provider = fixture.data_split_capture_provider
     release = Event()
-    created = []
-
-    def track_dialog(dialog, *args, **kwargs):
-        initialize(dialog, *args, **kwargs)
-        created.append(dialog)
 
     def delayed_provider(request):
         assert release.wait(5)
         return provider(request)
 
-    monkeypatch.setattr(dialog_type, "__init__", track_dialog)
     monkeypatch.setattr(fixture, "data_split_capture_provider", delayed_provider)
     try:
         with pytest.raises(RuntimeError, match="preview did not finish"):
             fixture.data_split_capture_dialog()
-        dialog = created[0]
+        (dialog,) = split_dialogs
         worker = dialog.preview_worker
         assert worker.is_alive()
         assert not sip.isdeleted(dialog)
         assert not dialog.timer.isActive()
-        release.set()
-        worker.join(timeout=2)
-        assert not worker.is_alive()
-        qtbot.waitUntil(lambda: sip.isdeleted(dialog), timeout=1000)
     finally:
         release.set()
-        for dialog in created:
-            if not sip.isdeleted(dialog):
-                dialog.preview_worker.join(timeout=2)
-                _dispose(qapp, dialog)
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    qtbot.waitUntil(lambda: sip.isdeleted(dialog), timeout=1000)
 
 
 def test_real_fixture_preview_publication_and_curve_integrity(qapp, monkeypatch):
@@ -331,27 +326,21 @@ def test_training_setting_geometry_is_observed_at_supported_font_scales(
     qapp,
     font_scale: float,
 ) -> None:
-    app = qapp
-    original_stylesheet = app.styleSheet()
-    dialog = None
+    original_stylesheet = qapp.styleSheet()
     try:
-        app.setStyleSheet(capture_script.Stylesheets.MAIN_WINDOW)
-        dialog = capture_script._training_setting_dialog()
-        assert dialog.bs_entry is not None
-        assert dialog.resource_preview_note is not None
-        assert dialog.bs_entry.text() == "32"
-        assert dialog.resource_preview_note.isHidden()
-        capture_script._apply_training_setting_font_scale(dialog, font_scale)
-        _settle(app, dialog)
-
-        check = capture_script._observe_training_setting_geometry(
-            dialog,
-            font_scale=font_scale,
-        )
+        qapp.setStyleSheet(capture_script.Stylesheets.MAIN_WINDOW)
+        with _training_dialog(qapp) as dialog:
+            assert dialog.bs_entry is not None
+            assert dialog.resource_preview_note is not None
+            assert dialog.bs_entry.text() == "32"
+            assert dialog.resource_preview_note.isHidden()
+            capture_script._apply_training_setting_font_scale(dialog, font_scale)
+            _settle(qapp, dialog)
+            check = capture_script._observe_training_setting_geometry(
+                dialog, font_scale=font_scale
+            )
     finally:
-        if dialog is not None:
-            _dispose(app, dialog)
-        app.setStyleSheet(original_stylesheet)
+        qapp.setStyleSheet(original_stylesheet)
 
     assert check["font_scale_percent"] == round(font_scale * 100)
     assert check["passed"] is True

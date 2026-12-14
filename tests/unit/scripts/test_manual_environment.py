@@ -175,6 +175,7 @@ def test_live_python_process_blocks_prepare_and_cleanup(source):
         text=True,
     )
     try:
+        assert process.stdout is not None
         assert process.stdout.readline().strip() == "ready"
         with pytest.raises(RuntimeError, match="in use"):
             manual.prepare(source, sha)

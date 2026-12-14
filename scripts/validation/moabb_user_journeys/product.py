@@ -11,6 +11,8 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from scripts.validation.training_evidence_fixture import training_record_manifests
+
 from .evidence import (
     artifact_record,
     empty_dataset_evidence,
@@ -209,7 +211,7 @@ def run_dataset_journey(
             model["resolved_training_state"],
             expected_seeds=expected_repeat_seeds,
         )
-        existing_training_records = set(training_output.rglob("record"))
+        existing_training_records = set(training_record_manifests(training_output))
         execute(
             "configure_saliency",
             app.SaliencyCommand(params=dict(evidence["saliency"]["params"])),
@@ -392,17 +394,17 @@ def _verify_persisted_training_seeds(
     ignored_record_paths: set[Path] | None = None,
 ) -> list[int]:
     """Read safe TrainRecord artifacts and verify every derived repeat seed."""
+    from scripts.validation.capture_artifacts import publication_io_path
     from XBrainLab.backend.training.record.artifact_store import (
         TRAINING_RECORD_ARTIFACT_TYPE,
         read_json_npz_artifact,
     )
 
-    ignored = ignored_record_paths or set()
-    record_paths = [
-        path for path in sorted(training_output.rglob("record")) if path not in ignored
-    ]
+    ignored = {publication_io_path(path) for path in ignored_record_paths or ()}
     observed_by_repeat: dict[int, list[int]] = {}
-    for record_path in record_paths:
+    for record_path in training_record_manifests(training_output):
+        if record_path in ignored:
+            continue
         match = re.fullmatch(r"Repeat-(\d+)", record_path.parent.name)
         if match is None:
             continue

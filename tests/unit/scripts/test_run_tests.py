@@ -767,7 +767,7 @@ def test_domains_dispatch_one_process_per_directory(pytest_calls, domain, shards
     assert run_tests.main([domain]) == 0
     integration = domain == "integration"
     root = Path("tests/integration") if integration else Path("tests/unit", domain)
-    directories = [
+    directories: list[tuple[str, ...]] = [
         (path.as_posix(),)
         for path in root.iterdir()
         if path.is_dir() and any(path.rglob("test_*.py"))

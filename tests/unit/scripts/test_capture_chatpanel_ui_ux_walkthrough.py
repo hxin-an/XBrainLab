@@ -30,17 +30,6 @@ from scripts.validation.human_like_walkthrough import evidence as human_evidence
 from XBrainLab.ui.chat.panel import ChatPanel
 
 
-@pytest.fixture
-def restore_capture_application_style(qapp):
-    """Keep the capture CLI's Fusion choice out of neighboring widget tests."""
-    previous_style = qapp.style().objectName()
-    try:
-        yield
-    finally:
-        assert qapp.setStyle(previous_style) is not None
-        assert qapp.style().objectName() == previous_style
-
-
 def test_scenario_contract_covers_required_surfaces_once() -> None:
     assert tuple(spec.filename for spec in SCENARIOS) == EXPECTED_SCREEN_FILES[:-4]
     assert EXPECTED_SCREEN_FILES[-4:] == (
@@ -164,6 +153,10 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
         with Image.open(path) as captured:
             assert list(captured.size) == screen["pixel_size"]
             assert captured.mode == screen["png_color_mode"] == "RGB"
+    assert all(
+        screen["composer_placeholder"] == screen["dock"]["composer_placeholder"]
+        for screen in payload["screens"][-4:]
+    )
     for screen in payload["screens"]:
         geometry = screen["panel_relative_geometry"]
         for required_control in ("composer", "send"):
@@ -222,12 +215,18 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
 
 
 def _assert_mutations_fail(report, source_identity):
-    def rejected(expected, *context):
-        failures = walkthrough_module._validate_observations(
-            report, current_source_identity=source_identity
-        )
+    def rejected(owner, key, value, expected):
+        original = owner[key]
+        owner[key] = value
+        try:
+            failures = walkthrough_module._validate_observations(
+                report, current_source_identity=source_identity
+            )
+        finally:
+            owner[key] = original
         assert any(expected.lower() in reason.lower() for reason in failures), (
-            *context,
+            key,
+            value,
             failures,
         )
 
@@ -243,9 +242,12 @@ def _assert_mutations_fail(report, source_identity):
     navigation = report["main_window_dock_walkthrough"]["response_and_navigation"]
     response = navigation["response_render_content"]
 
-    del dock_paint["assistant_entry"]
-    rejected("real dock first-paint")
-    dock_paint["assistant_entry"] = entry
+    dock_failure = "real dock first-paint"
+    without_entry = dock_paint.copy()
+    del without_entry["assistant_entry"]
+    rejected(
+        report["first_paint_320_contract"], "real_dock", without_entry, dock_failure
+    )
 
     # Forge self-consistent edges while preserving the recorded pass flags.
     for stage, width in (
@@ -254,16 +256,14 @@ def _assert_mutations_fail(report, source_identity):
     ):
         send = dock_paint[stage]["send"]
         left, top, _, height = send["bounds"]
-        dock_paint[stage]["send"] = {
+        damaged = {
             **send,
             "bounds": [left, top, width, height],
             "edges": {**send["edges"], "right": left + width},
         }
-        rejected("real dock first-paint")
-        dock_paint[stage]["send"] = send
+        rejected(dock_paint[stage], "send", damaged, dock_failure)
 
     # Change one observation at a time while leaving the saved pass flags intact.
-    dock_failure = "real dock first-paint"
     first_failure = "standalone first-paint"
     desktop = "desktop_conversation_states"
     prefs = "Assistant Settings"
@@ -409,9 +409,7 @@ def _assert_mutations_fail(report, source_identity):
             "metric first-data: screenshot hash",
         ),
     ):
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setitem(owner, key, bad_value)
-            rejected(expected, key, bad_value)
+        rejected(owner, key, bad_value, expected)
 
 
 def _assert_file_mutations_fail(report, tmp_path, source_identity):
@@ -669,7 +667,8 @@ def test_send_button_renders_its_visible_command_text(qapp, panel) -> None:
     assert panel.send_btn.accessibleName() == "Send request"
     assert panel.send_btn.icon().isNull() is True
     assert human_evidence._button_renders_text(panel.send_btn) is True
-    assert "send_btn" not in human_evidence._assistant_text_overflow(panel)
+    overflow, _ = human_evidence.assistant_text_evidence(panel)
+    assert "send_btn" not in overflow
     send_record = next(
         record
         for record in walkthrough_module._button_evidence(panel)[0]
@@ -749,7 +748,7 @@ def test_confirmation_card_labels_participate_in_overflow_evidence(qapp, panel) 
     panel.confirmation_card_widget.reason_label.setFixedHeight(1)
     qapp.processEvents()
 
-    overflow = human_evidence._assistant_text_overflow(panel)
+    overflow, _ = human_evidence.assistant_text_evidence(panel)
 
     assert "confirmation_card/reason_label" in overflow
 

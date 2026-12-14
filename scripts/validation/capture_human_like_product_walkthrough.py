@@ -73,6 +73,7 @@ from scripts.validation.capture_artifacts import (
     inspect_screenshot_artifact,
     publication_io_path,
     qt_control_bounds,
+    qt_control_text,
     qt_reference_image,
     replace_capture_directory,
     write_capture_manifest,
@@ -662,13 +663,8 @@ def _preview_candidate(
     fields: tuple[str, ...] = ("candidate", "preview")
     if reload:
         fields = ("scan_result", *fields, "validation_decision")
-    payload = _required_command_payload(
-        result,
-        expected_payload_type="recipe_reload_preview"
-        if reload
-        else "interpretation_preview",
-        required_fields=fields,
-    )
+    payload_type = "recipe_reload_preview" if reload else "interpretation_preview"
+    payload = _required_command_payload(result, payload_type, *fields)
     return payload, _candidate_id(
         payload["candidate"], f"{stage} interpretation preview"
     )
@@ -853,9 +849,7 @@ class _Walkthrough:
             if isinstance(command, ValidateInterpretationCommand)
             else "applied_interpretation"
         )
-        payload = _required_command_payload(
-            result, expected_payload_type=payload_type, required_fields=(payload_type,)
-        )
+        payload = _required_command_payload(result, payload_type)
         detail = payload[payload_type]
         identity = _candidate_id(detail, payload_type)
         if identity != command.candidate_id:
@@ -1009,11 +1003,7 @@ class _Walkthrough:
             ScanSourceCommand(source_path=str(self.source_path), source_hint="file")
         )
         preview, _, _ = self.execute_current(PreviewInterpretationCommand())
-        scan_result = _required_command_payload(
-            scan,
-            expected_payload_type="scan_result",
-            required_fields=("scan_result",),
-        )["scan_result"]
+        scan_result = _required_command_payload(scan, "scan_result")["scan_result"]
         preview_payload, preview_candidate_id = _preview_candidate(preview, "initial")
         _, validation_detail, _ = self._checked_candidate(
             ValidateInterpretationCommand(candidate_id=preview_candidate_id),
@@ -1279,10 +1269,7 @@ def dataset_page_geometry(window: Any) -> dict[str, Any]:
 
 
 def _required_command_payload(
-    result: CommandResult,
-    *,
-    expected_payload_type: str,
-    required_fields: tuple[str, ...],
+    result: CommandResult, expected_payload_type: str, *required_fields: str
 ) -> dict[str, Any]:
     """Read and validate one command's detached serializable diagnostics."""
     payload = result.diagnostics
@@ -1296,19 +1283,18 @@ def _required_command_payload(
         )
     actual_payload_type = payload.get("payload_type")
     if actual_payload_type != expected_payload_type:
-        raise RuntimeError(
-            f"{command_name} expected payload_type '{expected_payload_type}', "
-            f"received {actual_payload_type!r}; available fields: "
-            f"{sorted(str(key) for key in payload)}"
+        reason = f"expected payload_type '{expected_payload_type}', received {actual_payload_type!r}"
+    else:
+        fields = required_fields or (expected_payload_type,)
+        missing = [field for field in fields if field not in payload]
+        if not missing:
+            return payload
+        reason = (
+            f"payload '{expected_payload_type}' is missing required "
+            f"field(s): {', '.join(missing)}"
         )
-    missing = tuple(field for field in required_fields if field not in payload)
-    if missing:
-        raise RuntimeError(
-            f"{command_name} payload '{expected_payload_type}' is missing required "
-            f"field(s): {', '.join(missing)}; available fields: "
-            f"{sorted(str(key) for key in payload)}"
-        )
-    return payload
+    available = sorted(str(key) for key in payload)
+    raise RuntimeError(f"{command_name} {reason}; available fields: {available}")
 
 
 def _candidate_id(value: Any, context: str) -> str:
@@ -1674,7 +1660,7 @@ def _assert_step_navigation_rendered(
             raise RuntimeError(
                 f"Wizard step navigation is missing visible step {index}: {full_title}."
             )
-        actual_label = " ".join(label.text().split())
+        actual_label = qt_control_text(label)
         if actual_label not in {full_text, compact_text}:
             raise RuntimeError(
                 f"Wizard step navigation has stale label {index}: {label.text()!r}."
@@ -1756,20 +1742,13 @@ def _assert_main_navigation_rendered(
         if isinstance(widget, QMainWindow):
             raise RuntimeError("Main product capture is missing navigation controls.")
         return
-    observed_titles = tuple(
-        " ".join(button.text().split())
-        for button in nav_buttons
-        if isinstance(button, QAbstractButton)
-    )
+    buttons = [button for button in nav_buttons if isinstance(button, QAbstractButton)]
+    observed_titles = tuple(qt_control_text(button) for button in buttons)
     if observed_titles != MAIN_NAVIGATION_TITLES:
         raise RuntimeError(
             "Main navigation does not expose the five workflow destinations."
         )
-    visible_buttons = [
-        button
-        for button in nav_buttons
-        if isinstance(button, QAbstractButton) and button.isVisibleTo(widget)
-    ]
+    visible_buttons = [button for button in buttons if button.isVisibleTo(widget)]
     compact_combo = _visible_compact_selector(widget)
     if visible_buttons:
         if (
@@ -1812,9 +1791,15 @@ def _foreground_mask(region: Image.Image) -> Image.Image:
     )
 
 
-def _painted_text_span(region: Image.Image) -> int:
-    bounds = _foreground_mask(region).getbbox()
-    return bounds[2] - bounds[0] if bounds else 0
+def _clipped_text_ratio(
+    captured: Image.Image, bounds: tuple[int, int, int, int], expected_width: float
+) -> float | None:
+    """Return the painted fraction only when a text band fails the width gate."""
+    ink = _foreground_mask(captured.crop(bounds).convert("L")).getbbox()
+    span = ink[2] - ink[0] if ink else 0
+    if span < max(int(expected_width * 0.55), 3):
+        return span / max(expected_width, 1)
+    return None
 
 
 def _clipped_control_bounds(
@@ -1880,11 +1865,8 @@ def _assert_text_controls_rendered(
                     raise RuntimeError(
                         f"{surface_name} control is outside {_frame_name(screenshot)}: {name}."
                     )
-                painted_span = _painted_text_span(captured.crop(bounds).convert("L"))
-                expected_pixel_width = expected_width * scale_x
-                minimum_span = max(int(expected_pixel_width * 0.55), 3)
-                if painted_span < minimum_span:
-                    ratio = painted_span / max(expected_pixel_width, 1)
+                ratio = _clipped_text_ratio(captured, bounds, expected_width * scale_x)
+                if ratio is not None:
                     name = control.objectName() or (
                         f"{control.__class__.__name__}({text!r})"
                     )
@@ -2014,8 +1996,7 @@ def _assert_combo_text_rendered(
             min(round((top_left.x() + 14 + expected_width) * scale_x), captured.width),
             min(round((center + radius) * scale_y), captured.height),
         )
-        painted_span = _painted_text_span(captured.crop(bounds).convert("L"))
-        if painted_span < max(int(expected_width * scale_x * 0.55), 3):
+        if _clipped_text_ratio(captured, bounds, expected_width * scale_x) is not None:
             raise RuntimeError(
                 f"{surface_name} was not fully rendered in {_frame_name(screenshot)}."
             )
@@ -2153,7 +2134,7 @@ def _suggestion_labels(
             "Assistant empty-state capture is missing its visible suggestion cards."
         )
     for card in suggestion_cards:
-        action_text = " ".join(card.text().split())
+        action_text = qt_control_text(card)
         if (
             not action_text
             or card.accessibleName() != action_text
@@ -2318,19 +2299,7 @@ def visible_widget_snapshot(widget: QWidget) -> dict[str, Any]:
     for child in widget.findChildren(QWidget):
         if not child.isVisible():
             continue
-        if isinstance(child, QAbstractButton):
-            text = child.text()
-            label = " ".join((text or child.toolTip() or "").split())
-            if label:
-                buttons.append(
-                    {
-                        "text": label,
-                        "enabled": child.isEnabled(),
-                        "checked": child.isChecked() if child.isCheckable() else None,
-                        "tooltip": " ".join(child.toolTip().split()),
-                    }
-                )
-        elif isinstance(child, QLabel):
+        if isinstance(child, (QAbstractButton, QLabel)):
             text = child.text()
         elif isinstance(child, QLineEdit):
             text = child.text() or child.placeholderText()
@@ -2340,8 +2309,21 @@ def visible_widget_snapshot(widget: QWidget) -> dict[str, Any]:
             text = child.toPlainText()
         else:
             continue
-        if text and (normalized := " ".join(text.split())):
+        normalized = " ".join(text.split())
+        if normalized:
             texts[normalized] = None
+        if isinstance(child, QAbstractButton):
+            tooltip = " ".join(child.toolTip().split())
+            label = normalized if text else tooltip
+            if label:
+                buttons.append(
+                    {
+                        "text": label,
+                        "enabled": child.isEnabled(),
+                        "checked": child.isChecked() if child.isCheckable() else None,
+                        "tooltip": tooltip,
+                    }
+                )
     return {"visible_text": list(texts)[:160], "button_state": buttons[:120]}
 
 

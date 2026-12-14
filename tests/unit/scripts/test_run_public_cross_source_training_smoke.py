@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,8 +38,6 @@ from XBrainLab.backend.training.record import EvalRecord, RecordKey, TrainRecord
 
 @pytest.fixture
 def real_smoke_case(monkeypatch, request):
-    # Training adds model/plan/run names below this root; keep Windows artifact
-    # paths below MAX_PATH even in a deeply nested task checkout.
     directory = tempfile.TemporaryDirectory(prefix="xbl-public-")
     request.addfinalizer(directory.cleanup)
     tmp_path = Path(directory.name)
@@ -111,7 +110,7 @@ def test_public_runner_rejects_corrupted_actual_training_export(
 
     def corrupt_export(record):
         export(record)
-        artifact = Path(record.target_path) / "record.npz"
+        artifact = publication_io_path(Path(record.target_path)) / "record.npz"
         assert artifact.is_file()
         artifact.write_bytes(b"damaged training history")
         exported.append(artifact)
@@ -217,7 +216,7 @@ def persisted_training_artifacts(tmp_path, request):
         record.step()
         record.export_checkpoint()
     assert record.target_path is not None
-    artifact_dir = Path(record.target_path)
+    artifact_dir = publication_io_path(Path(record.target_path))
     EvalRecord(
         np.array([0, 1]),
         np.array([[0.8, 0.2], [0.1, 0.9]]),
@@ -233,6 +232,21 @@ def persisted_training_artifacts(tmp_path, request):
 @pytest.mark.parametrize("persisted_training_artifacts", [1, 2], indirect=True)
 def test_training_artifact_evidence_loads_real_record(persisted_training_artifacts):
     verify_real_training_artifacts(persisted_training_artifacts)
+
+
+def test_training_artifact_evidence_reloads_deep_repeat(
+    tmp_path, persisted_training_artifacts
+):
+    with tempfile.TemporaryDirectory(dir=publication_io_path(tmp_path)) as directory:
+        root = tmp_path / Path(directory).name
+        repeat = root.joinpath(*(["recording" * 7] * 4), "Repeat-0")
+        assert len(str(repeat)) > 260
+        native = publication_io_path(repeat)
+        shutil.copytree(persisted_training_artifacts, native)
+        verify_real_training_artifacts(root)
+        (native / "record.npz").write_bytes(b"damaged history")
+        with pytest.raises(RuntimeError, match="SHA-256"):
+            verify_real_training_artifacts(root)
 
 
 @pytest.mark.parametrize("persisted_training_artifacts", [1, 2], indirect=True)
@@ -306,7 +320,9 @@ def test_public_smoke_protocol_keeps_reviewed_roles_and_source_boundaries():
     assert set(fixtures) == REQUIRED_PUBLIC_SMOKE_CASE_IDS
     assert {item["name"] for item in boundary} == {"mne-cnt", "sccn-eeglab"}
     assert fixtures["mne-cnt"]["filename"] == "scan41_short.cnt"
-    assert "lacks protocol ground truth" in fixtures["sccn-eeglab"]["boundary_reason"]
+    assert "lacks protocol ground truth" in fixtures["sccn-eeglab"].get(
+        "boundary_reason", ""
+    )
     for name, labels, excluded in (
         ("physionet-edf", ["T1", "T2"], ["T0"]),
         ("bbci-gdf", ["769", "770"], ["768", "781", "783", "785"]),

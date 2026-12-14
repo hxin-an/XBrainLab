@@ -88,6 +88,17 @@ def public_runner_rows(monkeypatch):
     return rows
 
 
+@pytest.fixture
+def restore_capture_application_style(qapp):
+    """Keep the capture CLI's Fusion choice out of neighboring widget tests."""
+    previous_style = qapp.style().objectName()
+    try:
+        yield
+    finally:
+        assert qapp.setStyle(previous_style) is not None
+        assert qapp.style().objectName() == previous_style
+
+
 @pytest.fixture(scope="module")
 def offscreen_capture():
     """Run one real capture per test module, keeping the PNGs until its last test."""

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from scripts.validation.capture_artifacts import publication_io_path
 from scripts.validation.moabb_user_journeys.evidence import (
     artifact_record,
     empty_dataset_evidence,
@@ -508,49 +510,46 @@ def test_showcase_journey_fails_closed_when_configured_seed_is_unverifiable(
     assert "train" not in [row["command"] for row in evidence["command_trace"]]
 
 
-def test_persisted_training_seed_verification_fails_closed_on_mismatch(
-    tmp_path: Path,
-) -> None:
+def _save_repeat_seed(plan: Path, seed: int) -> Path:
     from XBrainLab.backend.training.record.artifact_store import (
         TRAINING_RECORD_ARTIFACT_TYPE,
         write_json_npz_artifact,
     )
 
-    record_dir = tmp_path / "dataset" / "model-plan" / "Repeat-0"
-    record_dir.mkdir(parents=True)
+    record = plan / "Repeat-0" / "record"
     write_json_npz_artifact(
-        record_dir / "record",
+        publication_io_path(record),
         artifact_type=TRAINING_RECORD_ARTIFACT_TYPE,
-        payload={"record_schema_version": 1, "seed": 1730},
+        payload={"record_schema_version": 1, "seed": seed},
         arrays={},
     )
+    return record
 
+
+def test_persisted_training_seed_verification_fails_closed_on_mismatch(
+    tmp_path: Path,
+) -> None:
+    _save_repeat_seed(tmp_path / "dataset" / "model-plan", 1730)
     with pytest.raises(RuntimeError, match="Persisted TrainRecord seeds"):
-        _verify_persisted_training_seeds(
-            tmp_path,
-            expected_seeds=[1729],
-        )
+        _verify_persisted_training_seeds(tmp_path, expected_seeds=[1729])
 
 
 def test_persisted_training_seed_verification_accepts_each_dataset_plan(
     tmp_path: Path,
 ) -> None:
-    from XBrainLab.backend.training.record.artifact_store import (
-        TRAINING_RECORD_ARTIFACT_TYPE,
-        write_json_npz_artifact,
-    )
-
     for plan_name in ("model-plan-a", "model-plan-b"):
-        record_dir = tmp_path / plan_name / "Repeat-0"
-        record_dir.mkdir(parents=True)
-        write_json_npz_artifact(
-            record_dir / "record",
-            artifact_type=TRAINING_RECORD_ARTIFACT_TYPE,
-            payload={"record_schema_version": 1, "seed": 1729},
-            arrays={},
-        )
+        _save_repeat_seed(tmp_path / plan_name, 1729)
+    assert _verify_persisted_training_seeds(tmp_path, expected_seeds=[1729]) == [1729]
 
-    assert _verify_persisted_training_seeds(
-        tmp_path,
-        expected_seeds=[1729],
-    ) == [1729]
+
+def test_short_valid_record_cannot_hide_wrong_seed_in_deep_plan(tmp_path: Path):
+    with tempfile.TemporaryDirectory(dir=publication_io_path(tmp_path)) as directory:
+        root = tmp_path / Path(directory).name
+        _save_repeat_seed(root / "current", 1729)
+        older = _save_repeat_seed(root.joinpath(*(["recording" * 7] * 4)), 1730)
+        assert len(str(older)) > 260
+        with pytest.raises(RuntimeError, match="Persisted TrainRecord seeds"):
+            _verify_persisted_training_seeds(root, expected_seeds=[1729])
+        assert _verify_persisted_training_seeds(
+            root, expected_seeds=[1729], ignored_record_paths={older}
+        ) == [1729]

@@ -68,6 +68,13 @@ def write_training_ready_raw_fif(
     return path
 
 
+def training_record_manifests(output_root: Path) -> list[Path]:
+    """Enumerate real repeat records even when Windows model paths exceed MAX_PATH."""
+    from scripts.validation.capture_artifacts import publication_io_path
+
+    return sorted(publication_io_path(output_root).rglob("record"))
+
+
 def verify_real_training_artifacts(output_root: Path) -> None:
     """Reload one completed evidence run through the product artifact decoders."""
     from XBrainLab.backend.training.record import EvalRecord, RecordKey
@@ -78,7 +85,7 @@ def verify_real_training_artifacts(output_root: Path) -> None:
     )
     from XBrainLab.backend.training.record.train import _decode_training_artifact
 
-    record_manifests = list(output_root.rglob("record"))
+    record_manifests = training_record_manifests(output_root)
     if len(record_manifests) != 1:
         raise RuntimeError(
             "training persistence did not produce exactly one record manifest"

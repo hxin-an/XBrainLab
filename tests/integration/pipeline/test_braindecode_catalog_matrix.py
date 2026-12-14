@@ -143,7 +143,7 @@ def test_selectable_upstream_model_builds_and_supports_finite_gradient(
 
     assert isinstance(output, torch.Tensor)
     assert tuple(output.shape) == (1, 4)
-    assert torch.isfinite(output).all()
+    assert output.isfinite().all()
 
     output.float().square().mean().backward()
     gradients = [
@@ -152,7 +152,7 @@ def test_selectable_upstream_model_builds_and_supports_finite_gradient(
         if parameter.requires_grad and parameter.grad is not None
     ]
     assert gradients
-    assert all(torch.isfinite(gradient).all() for gradient in gradients)
+    assert all(gradient.isfinite().all() for gradient in gradients)
 
     del output, inputs, model
     gc.collect()

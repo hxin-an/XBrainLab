@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDockWidget,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QPushButton,
     QScrollArea,
@@ -89,7 +90,6 @@ from scripts.validation.human_like_walkthrough.driver import (
     install_walkthrough_assistant,
 )
 from scripts.validation.human_like_walkthrough.evidence import (
-    _assistant_text_overflow,
     _evaluation_scroll_reachability,
     _overlapping_x_tick_labels,
     aggregate_info_readability_evidence,
@@ -97,6 +97,7 @@ from scripts.validation.human_like_walkthrough.evidence import (
     assistant_main_window_evidence,
     assistant_notice_evidence,
     assistant_runtime_evidence,
+    assistant_text_evidence,
     chat_panel_geometry,
     evaluation_plot_readability_evidence,
 )
@@ -152,15 +153,9 @@ from XBrainLab.ui.panels.evaluation.panel import EvaluationPanel
 
 
 @pytest.fixture
-def capture_cli_style(qapp):
-    """Use the real CLI's Fusion rendering without leaking into other tests."""
-    previous_style = qapp.style().objectName()
-    try:
-        qapp.setStyle("Fusion")
-        yield
-    finally:
-        assert qapp.setStyle(previous_style) is not None
-        assert qapp.style().objectName() == previous_style
+def capture_cli_style(qapp, restore_capture_application_style):
+    """Use the real CLI's Fusion rendering for this test."""
+    qapp.setStyle("Fusion")
 
 
 @pytest.fixture(scope="module")
@@ -509,14 +504,14 @@ def test_assistant_overflow_checks_every_rendered_prose_block(
     bubble = panel.findChild(MessageBubble)
     assert bubble is not None
     assert bubble.isVisible()
-    assert not any(
-        name.startswith("message_bubble_") for name in _assistant_text_overflow(panel)
-    )
+    overflow, _ = assistant_text_evidence(panel)
+    assert not any(name.startswith("message_bubble_") for name in overflow)
 
     if bubble.content_view.text_views:
         # A clipped later prose block must fail even when the first still fits.
         bubble.content_view.text_views[-1].setFixedHeight(1)
-        assert "message_bubble_0" in _assistant_text_overflow(panel)
+        overflow, _ = assistant_text_evidence(panel)
+        assert "message_bubble_0" in overflow
     else:
         assert len(bubble.code_blocks) == 1
 
@@ -1031,29 +1026,36 @@ def test_walkthrough_processing_request_shows_workflow_feedback(qtbot):
         )
 
 
-def test_capture_named_settles_layout_before_recording(qtbot, tmp_path) -> None:
-    widget = QWidget()
+def test_capture_named_settles_layout_before_recording(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    widget = QLabel("Pending")
     qtbot.addWidget(widget)
     widget.resize(420, 760)
     widget.show()
+    capture = walkthrough_module.capture_widget
     calls: list[str] = []
 
-    with (
-        patch.object(
-            walkthrough_module,
-            "settle_widget_for_capture",
-            side_effect=lambda *_args, **_kwargs: calls.append("settle"),
-        ),
-        patch.object(
-            walkthrough_module,
-            "capture_widget",
-            side_effect=lambda *_args, **_kwargs: calls.append("capture"),
-        ),
-    ):
-        result = capture_named(widget, tmp_path, "assistant_failed", frame_readiness={})
+    def relayout():
+        widget.setText("Walkthrough screenshot")
+        calls.append("settle")
 
+    def record(target, path):
+        calls.append("capture")
+        assert target is widget
+        assert widget.text() == "Walkthrough screenshot"
+        return capture(target, path)
+
+    monkeypatch.setattr(walkthrough_module, "capture_widget", record)
+    QTimer.singleShot(0, relayout)
+    readiness = {}
+    result = capture_named(
+        widget, tmp_path, "assistant_failed", frame_readiness=readiness
+    )
     assert calls == ["settle", "capture"]
     assert result.endswith(SCREENSHOT_NAMES["assistant_failed"])
+    assert readiness[Path(result)]["stable"]
+    assert not is_nearly_black(Path(result))
 
 
 @pytest.mark.parametrize("raises", [True, False])
@@ -1858,11 +1860,7 @@ def scan_command():
 
 
 def test_required_command_payload_reads_serializable_diagnostics(scan_command):
-    payload = _required_command_payload(
-        scan_command,
-        expected_payload_type="scan_result",
-        required_fields=("scan_result",),
-    )
+    payload = _required_command_payload(scan_command, "scan_result")
     assert payload["scan_result"]["scan_id"] == "scan:1"
 
 
@@ -1885,11 +1883,7 @@ def test_required_command_payload_rejects_missing_or_wrong_diagnostics(
     )
     scan_command.diagnostics["payload_type"] = payload_type
     with pytest.raises(RuntimeError, match=error):
-        _required_command_payload(
-            scan_command,
-            expected_payload_type="scan_result",
-            required_fields=("scan_result",),
-        )
+        _required_command_payload(scan_command, "scan_result")
 
 
 def test_failed_walkthrough_cli_publishes_diagnostic_and_source_fingerprint(
@@ -2002,6 +1996,13 @@ def test_visible_widget_snapshot_collects_chat_and_button_state(qtbot) -> None:
         "Choose a file, folder, BIDS root, or saved recipe before I can scan it."
     )
     layout.addWidget(bubble_text)
+    entry = QLineEdit()
+    entry.setPlaceholderText("Type   a message")
+    layout.addWidget(entry)
+    layout.addWidget(QLabel("Review   data"))
+    combo = QComboBox()
+    combo.addItem("Review data")
+    layout.addWidget(combo)
     action = QPushButton()
     action.setToolTip("Show   history")
     action.setCheckable(True)
@@ -2020,6 +2021,8 @@ def test_visible_widget_snapshot_collects_chat_and_button_state(qtbot) -> None:
     ]
     texts = snapshot["visible_text"]
     assert "Show history" not in texts
+    assert "Type a message" in texts
+    assert texts.count("Review data") == 1
 
     assert (
         "Choose a file, folder, BIDS root, or saved recipe before I can scan it."

@@ -872,8 +872,8 @@ def icon_only_control_contrast_evidence(
     }
 
 
-def _assistant_text_overflow(panel: Any) -> list[str]:
-    """Return named assistant widgets whose rendered text exceeds bounds."""
+def assistant_text_evidence(panel: Any) -> tuple[list[str], dict[str, Any]]:
+    """Measure placeholder fit and text overflow together for one frame."""
     overflows = [
         name
         for name in ("send_btn", "setup_btn", "workflow_run_status_label")
@@ -900,7 +900,7 @@ def _assistant_text_overflow(panel: Any) -> list[str]:
     placeholder = assistant_composer_placeholder_evidence(panel)
     if placeholder["visible"] and not placeholder["fits"]:
         overflows.append("input_field_placeholder")
-    return overflows
+    return overflows, placeholder
 
 
 def _single_line_overflow(widget: Any) -> bool:
@@ -1002,7 +1002,7 @@ def assistant_composer_placeholder_evidence(panel: Any) -> dict[str, Any]:
 def assistant_dock_evidence(dock: QWidget, panel: Any) -> dict[str, Any]:
     """Record full-dock geometry, title visibility, scrolling, and text fit."""
     title_bar = getattr(dock, "titleBarWidget", lambda: None)()
-    overflowing = _assistant_text_overflow(panel)
+    overflowing, placeholder = assistant_text_evidence(panel)
     title_text = ""
     title_text_fits = False
     if title_bar is not None:
@@ -1032,7 +1032,6 @@ def assistant_dock_evidence(dock: QWidget, panel: Any) -> dict[str, Any]:
         chat_content.findChildren(MessageBubble) if chat_content is not None else []
     )
     visible_messages = collect_visible_messages(panel)
-    placeholder = assistant_composer_placeholder_evidence(panel)
     panel_origin = panel.mapTo(dock, QPoint(0, 0))
     dock_content = dock.contentsRect()
     panel_left_gap = panel_origin.x() - dock_content.x()

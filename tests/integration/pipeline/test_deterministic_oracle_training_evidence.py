@@ -20,6 +20,7 @@ import pytest
 import torch
 from sklearn.metrics import cohen_kappa_score, roc_auc_score
 
+from scripts.validation.capture_artifacts import publication_io_path
 from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.dataset.recording import Raw
@@ -189,14 +190,17 @@ def test_individual_subject_folds_finish_and_reload_from_nested_output(
         loaded = load_model_state_dict(checkpoint)
         assert loaded
         for name, value in record.model.state_dict().items():
-            assert torch.equal(loaded[name], value.cpu())
-        assert (directory / "record").is_file()
-        payload = json.loads((directory / "record").read_text(encoding="utf-8"))[
-            "payload"
-        ]
+            assert loaded[name].equal(value.cpu())
+        published = publication_io_path(directory.absolute())
+        manifest = published / "record"
+        assert manifest.is_file()
+        payload = json.loads(manifest.read_text(encoding="utf-8"))["payload"]
         assert payload["split_seed"] == 173
         assert payload["seed"] == 1729
-        assert not list(directory.glob("*.tmp"))
+        # Unlike glob, iterdir propagates scan errors on long Windows paths.
+        entries = {path.name for path in published.iterdir()}
+        assert {manifest.name, checkpoint.name} <= entries
+        assert not {name for name in entries if name.casefold().endswith(".tmp")}
 
 
 def _assert_finite_history(
@@ -281,14 +285,15 @@ def test_deterministic_oracle_preserves_semantics_and_held_out_outputs(
     np.testing.assert_array_equal(targets, EXPECTED_CLASSES[test_indices])
     assert np.isfinite(logits).all()
 
-    probabilities = torch.softmax(torch.from_numpy(logits), dim=1).numpy()
+    scores = torch.from_numpy(logits)
+    probabilities = scores.softmax(dim=1).numpy()
     assert probabilities.shape == logits.shape
     assert np.isfinite(probabilities).all()
     np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, rtol=1e-6, atol=1e-6)
 
     accuracy = float(evaluation.get_acc())
-    auc = Evaluator.compute_auc(targets, torch.from_numpy(logits))
-    kappa = float(cohen_kappa_score(targets, logits.argmax(axis=1)))
+    auc = Evaluator.compute_auc(targets, scores)
+    kappa = float(cohen_kappa_score(targets, predictions))
     assert auc is not None
     assert auc == pytest.approx(roc_auc_score(targets, probabilities[:, 1]))
     assert np.isfinite(np.asarray([accuracy, auc, kappa], dtype=float)).all()
