@@ -566,51 +566,11 @@ class TestDataSplittingPreviewDialogSplitters:
         assert len(calls) == 2
         assert dlg.get_preview_receipt().request_id == calls[1]
 
-    def test_close_waits_for_preview_worker_ownership_release(self, dlg):
-        from PyQt6.QtGui import QCloseEvent
-
-        dlg.timer.start()
-        dlg.preview_canceller = MagicMock(return_value=True)
-        dlg.preview_worker = MagicMock()
-        dlg.preview_worker.is_alive.return_value = True
-        dlg._active_preview_request = (9, "active-preview")
-        event = QCloseEvent()
-
-        with patch(
-            "XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog.QTimer.singleShot"
-        ) as retry:
-            dlg.closeEvent(event)
-            dlg.closeEvent(QCloseEvent())
-
-        assert event.isAccepted() is False
-        assert not dlg.timer.isActive()
-        assert dlg.preview_worker is not None
-        dlg.preview_canceller.assert_called()
-        retry.assert_called_once()
-        dlg.preview_worker.is_alive.return_value = False
-
-    def test_close_retry_only_closes_after_preview_worker_exits(self, dlg):
-        dlg.preview_worker = MagicMock()
-        dlg.preview_worker.is_alive.return_value = True
-
-        dlg.show()
-        with patch(
-            "XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog.QTimer.singleShot"
-        ) as retry:
-            dlg._close_when_preview_worker_stops()
-            assert dlg.isVisible()
-            retry.assert_called_once()
-
-            dlg.preview_worker.is_alive.return_value = False
-            retry.call_args.args[1]()
-            assert not dlg.isVisible()
-            retry.assert_called_once()
-
     @pytest.mark.parametrize(
         ("action", "timeout"), [("reject", False), ("close", False), ("reject", True)]
     )
     def test_close_waits_for_real_preview_worker_and_clears_timers(
-        self, dlg, qtbot, action, timeout, modal_alerts
+        self, dlg, qtbot, action, timeout, modal_alerts, monkeypatch
     ):
         from XBrainLab.ui.dialogs.dataset import (
             data_splitting_preview_dialog as preview,
@@ -631,42 +591,54 @@ class TestDataSplittingPreviewDialogSplitters:
             dlg._active_preview_request = (9, "active-preview")
             dlg.preview_worker = worker
             dlg.show()
-            with patch.object(
+            dlg.timer.start()
+            monkeypatch.setattr(
                 preview.QTimer,
                 "singleShot",
-                side_effect=lambda _delay, callback: callbacks.append(callback),
-            ):
-                if timeout:
-                    dlg.reject()
-                elif action == "reject":
-                    qtbot.keyClick(dlg, Qt.Key.Key_Escape)
-                else:
-                    assert dlg.close() is False
-                assert cancelled == ["active-preview"]
+                lambda _delay, callback: callbacks.append(callback),
+            )
+            if timeout:
+                dlg.reject()
+            elif action == "reject":
+                qtbot.keyClick(dlg, Qt.Key.Key_Escape)
+            else:
+                assert dlg.close() is False
+            assert cancelled == ["active-preview"]
+            assert not dlg.timer.isActive()
+            assert len(callbacks) == 1
+            if action == "close":
+                # A repeated close shares the timer. An early retry keeps
+                # the live worker and schedules exactly one successor.
+                assert not dlg.close()
                 assert len(callbacks) == 1
-                if timeout:
-                    started = dlg._preview_close_started_at
-                    assert started is not None
-                    with patch.object(preview, "time") as clock:
-                        clock.monotonic.return_value = started + 4
-                        callbacks[0]()
-                        assert not modal_alerts
-                        assert len(callbacks) == 2
-                        clock.monotonic.return_value = started + 6
-                        callbacks[1]()
-                    assert len(callbacks) == 3
-                    [alert] = modal_alerts
-                    assert alert[2] == "Preview is still stopping"
-                else:
+                callbacks[0]()
+                assert len(callbacks) == 2
+                assert dlg.preview_worker is worker
+            if timeout:
+                started = dlg._preview_close_started_at
+                assert started is not None
+                with patch.object(preview, "time") as clock:
+                    clock.monotonic.return_value = started + 4
+                    callbacks[0]()
                     assert not modal_alerts
-                assert dlg.isVisible()
-                assert dlg._preview_close_retry_pending
-                assert dlg._preview_pending_close_action == action
+                    assert len(callbacks) == 2
+                    clock.monotonic.return_value = started + 6
+                    callbacks[1]()
+                assert len(callbacks) == 3
+                [alert] = modal_alerts
+                assert alert[2] == "Preview is still stopping"
+            else:
+                assert not modal_alerts
+            assert dlg.isVisible()
+            assert dlg._preview_close_retry_pending
+            assert dlg._preview_pending_close_action == action
         finally:
             release_worker.set()
             worker.join(timeout=1.0)
         assert not worker.is_alive()
+        scheduled = len(callbacks)
         callbacks[-1]()
+        assert len(callbacks) == scheduled
         assert dlg.result() == QDialog.DialogCode.Rejected
         qtbot.waitUntil(lambda: not dlg.isVisible(), timeout=1000)
         assert dlg._preview_pending_close_action is None
