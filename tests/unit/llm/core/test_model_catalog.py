@@ -219,36 +219,23 @@ def test_download_preflight_allows_primary_under_limits(tmp_path: Path):
     assert result.projected_cache_bytes < result.max_total_cache_bytes
 
 
-def test_download_preflight_fails_closed_when_disk_capacity_is_unknown(
-    tmp_path: Path,
-) -> None:
+@pytest.mark.parametrize(
+    ("free_bytes", "reason"),
+    [
+        (0, "could not be verified"),
+        (10_000_000_000, "free after the download"),
+    ],
+)
+def test_download_preflight_requires_verified_disk_reserve(
+    tmp_path, free_bytes, reason
+):
     with patch(
-        "XBrainLab.llm.core.model_catalog.available_disk_bytes",
-        return_value=0,
+        "XBrainLab.llm.core.model_catalog.available_disk_bytes", return_value=free_bytes
     ):
-        result = plan_model_download(
-            PRIMARY_MODEL_ID,
-            str(tmp_path / "models"),
-        )
+        result = plan_model_download(PRIMARY_MODEL_ID, str(tmp_path / "models"))
 
     assert result.ok is False
-    assert "could not be verified" in result.message
-
-
-def test_download_preflight_preserves_disk_reserve_after_download(
-    tmp_path: Path,
-) -> None:
-    with patch(
-        "XBrainLab.llm.core.model_catalog.available_disk_bytes",
-        return_value=10_000_000_000,
-    ):
-        result = plan_model_download(
-            PRIMARY_MODEL_ID,
-            str(tmp_path / "models"),
-        )
-
-    assert result.ok is False
-    assert "free after the download" in result.message
+    assert reason in result.message
 
 
 @pytest.mark.parametrize(
