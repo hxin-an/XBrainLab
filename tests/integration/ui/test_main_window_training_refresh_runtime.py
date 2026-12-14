@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
 from pytestqt.exceptions import TimeoutError as QtWaitTimeoutError
 
 from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
+from tests.integration.backend.training_inputs import write_synthetic_raw_fif
 from tests.integration.data_interpretation_support import (
     embedded_fif_commands,
 )
@@ -122,15 +123,6 @@ def _show_training(qtbot, window: MainWindow, *, wait_exposed=False, timeout=5_0
     return panel
 
 
-def _write_synthetic_raw_fif(tmp_path: Path) -> Path:
-    return write_training_ready_raw_fif(
-        tmp_path / "synthetic_raw.fif",
-        seed=42,
-        duration=26,
-        channels=("EEG0", "EEG1", "EEG2", "EEG3"),
-    )
-
-
 def _prepare_training_runtime(tmp_path: Path):
     study, service = _prepare_epoch_runtime(tmp_path)
     commands = (
@@ -162,7 +154,7 @@ def _prepare_epoch_runtime(tmp_path: Path):
     study = Study()
     service = get_application_service(study)
     assert service is get_application_service(study)
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
     commands = (
         *embedded_fif_commands(fif_path),
         PreprocessCommand(
