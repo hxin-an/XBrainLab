@@ -28,6 +28,12 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.load_data.recipe import ImportRecipe
 
 
+@pytest.fixture
+def service():
+    with closing(ApplicationService()) as instance:
+        yield instance
+
+
 def _write_runs(root: Path, *, same_name: bool = False) -> list[Path]:
     paths = []
     for index, run in enumerate(("04", "08")):
@@ -107,7 +113,7 @@ def test_shared_internal_class_choices_survive_apply_recipe_and_epoch(
 
 
 def test_recipe_cannot_replace_a_missing_recording_with_its_namesake(
-    tmp_path: Path, request: pytest.FixtureRequest
+    tmp_path: Path, service: ApplicationService
 ) -> None:
     root = tmp_path.resolve() / "source"
     first, second = _write_runs(root, same_name=True)
@@ -122,8 +128,6 @@ def test_recipe_cannot_replace_a_missing_recording_with_its_namesake(
         skip_labels=True,
     ).write_json(str(recipe))
     renamed = first.rename(first.with_name("moved_raw.fif"))
-    service = ApplicationService()
-    request.addfinalizer(service.close)
     replay = execute_ok(service, ReloadInterpretationRecipeCommand(str(recipe)))
     assert replay.diagnostics["validation_decision"]["decision"] == "blocked"
     summary = replay.diagnostics["preview"]["recipe_reload_summary"]
@@ -160,13 +164,11 @@ def test_recipe_cannot_replace_a_missing_recording_with_its_namesake(
 @pytest.mark.parametrize(
     "alias", ["same_name", "short_source", "short_target", "both_short"]
 )
-def test_remap_cannot_overwrite_another_recordings_metadata(tmp_path, request, alias):
+def test_remap_cannot_overwrite_another_recordings_metadata(tmp_path, service, alias):
     root = tmp_path.resolve() / "source"
     first, second = _write_runs(root, same_name=alias == "same_name")
     source = first.name if alias in {"short_source", "both_short"} else str(first)
     target = second.name if alias in {"short_target", "both_short"} else str(second)
-    service = ApplicationService()
-    request.addfinalizer(service.close)
     review = execute_ok(
         service,
         ReviewInterpretationCommand(
@@ -194,7 +196,7 @@ def test_remap_cannot_overwrite_another_recordings_metadata(tmp_path, request, a
     "case", ["unused_remap", "missing_target", "moved", "explicit", "original"]
 )
 def test_recording_remaps_apply_only_to_selected_sources_and_exact_destinations(
-    tmp_path: Path, request: pytest.FixtureRequest, case: str
+    tmp_path: Path, service: ApplicationService, case: str
 ):
     root = tmp_path.resolve() / "source"
     current, _ = _write_runs(root)
@@ -207,8 +209,6 @@ def test_recording_remaps_apply_only_to_selected_sources_and_exact_destinations(
         "explicit": (old, {str(old): str(current)}),
         "original": (current, {}),
     }[case]
-    service = ApplicationService()
-    request.addfinalizer(service.close)
     review = execute_ok(
         service,
         ReviewInterpretationCommand(
@@ -242,12 +242,10 @@ def test_recording_remaps_apply_only_to_selected_sources_and_exact_destinations(
 
 
 def test_file_review_admits_the_unique_basename_remap_before_reading(
-    tmp_path: Path, request: pytest.FixtureRequest
+    tmp_path: Path, service: ApplicationService
 ) -> None:
     current, _ = _write_runs(tmp_path.resolve() / "source")
     old = current.with_name("old_raw.fif")
-    service = ApplicationService()
-    request.addfinalizer(service.close)
     reviewed = execute_ok(
         service,
         ReviewInterpretationCommand(
@@ -271,11 +269,9 @@ def test_file_review_admits_the_unique_basename_remap_before_reading(
 @pytest.mark.parametrize(
     "invalid", ["recording_raw.fif", {"path": "recording_raw.fif"}, [" "]]
 )
-def test_invalid_selection_cannot_import_the_whole_folder(tmp_path, request, invalid):
+def test_invalid_selection_cannot_import_the_whole_folder(tmp_path, service, invalid):
     root = tmp_path.resolve() / "source"
     _write_runs(root)
-    service = ApplicationService()
-    request.addfinalizer(service.close)
     review = service.execute(
         ReviewInterpretationCommand(
             str(root),

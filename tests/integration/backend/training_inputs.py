@@ -93,3 +93,43 @@ def write_synthetic_raw_fif(tmp_path: Path) -> Path:
         duration=26,
         channels=("EEG0", "EEG1", "EEG2", "EEG3"),
     )
+
+
+STANDARD_CHANNEL_NAMES = (
+    "Fp1",
+    "Fp2",
+    "F7",
+    "F3",
+    "Fz",
+    "F4",
+    "F8",
+    "T7",
+    "C3",
+    "Cz",
+    "C4",
+    "T8",
+    "P7",
+    "P3",
+    "Pz",
+    "P4",
+    "P8",
+    "O1",
+    "Oz",
+    "O2",
+    "FC1",
+    "FC2",
+)
+
+
+EXPECTED_SYNTHETIC_SPLIT_25_25_SUMMARY = {
+    "count": 1,
+    "train_count": 6,
+    "val_count": 3,
+    "test_count": 3,
+    "audit": {
+        "ok": True,
+        "dataset_count": 1,
+        "issues": [],
+        "truncated_issue_count": 0,
+    },
+}

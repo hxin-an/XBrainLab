@@ -181,38 +181,43 @@ def test_training_panel_recovers_after_async_cuda_oom(
         fail_once_then_complete,
     )
 
+    def wait_for_outcome(state: TrainingOutcomeState) -> None:
+        qtbot.waitUntil(
+            lambda: (
+                study.trainer is not None
+                and study.trainer.get_terminal_outcome().state is state
+                and not study.is_training()
+            ),
+            timeout=10_000,
+        )
+        qtbot.waitUntil(
+            lambda: application_command_registry().active_count(panel.sidebar) == 0,
+            timeout=5_000,
+        )
+
+    def wait_for_retry_controls() -> None:
+        qtbot.waitUntil(
+            lambda: (
+                not panel.sidebar.btn_stop.isEnabled()
+                and panel.sidebar.btn_start.isEnabled()
+            ),
+            timeout=5_000,
+        )
+
     qtbot.mouseClick(panel.sidebar.btn_start, Qt.MouseButton.LeftButton)
 
     assert panel.isEnabled() is True
     assert host.isEnabled() is True
     assert panel.sidebar.btn_start.isEnabled() is False
 
-    qtbot.waitUntil(
-        lambda: (
-            study.trainer is not None
-            and study.trainer.get_terminal_outcome().state
-            is TrainingOutcomeState.FAILED
-            and not study.is_training()
-        ),
-        timeout=10_000,
-    )
-    qtbot.waitUntil(
-        lambda: application_command_registry().active_count(panel.sidebar) == 0,
-        timeout=5_000,
-    )
+    wait_for_outcome(TrainingOutcomeState.FAILED)
 
     outcome = study.trainer.get_terminal_outcome()
     assert outcome.state is TrainingOutcomeState.FAILED
     assert outcome.detail is not None
     assert "CUDA out of memory during training" in outcome.detail
     assert cache_release_calls == [torch]
-    qtbot.waitUntil(
-        lambda: (
-            not panel.sidebar.btn_stop.isEnabled()
-            and panel.sidebar.btn_start.isEnabled()
-        ),
-        timeout=5_000,
-    )
+    wait_for_retry_controls()
     qtbot.waitUntil(
         lambda: (
             "Training failed:" in panel.log_text.toPlainText()
@@ -231,26 +236,8 @@ def test_training_panel_recovers_after_async_cuda_oom(
 
     qtbot.mouseClick(panel.sidebar.btn_start, Qt.MouseButton.LeftButton)
 
-    qtbot.waitUntil(
-        lambda: (
-            study.trainer is not None
-            and study.trainer.get_terminal_outcome().state
-            is TrainingOutcomeState.COMPLETED
-            and not study.is_training()
-        ),
-        timeout=10_000,
-    )
-    qtbot.waitUntil(
-        lambda: application_command_registry().active_count(panel.sidebar) == 0,
-        timeout=5_000,
-    )
-    qtbot.waitUntil(
-        lambda: (
-            not panel.sidebar.btn_stop.isEnabled()
-            and panel.sidebar.btn_start.isEnabled()
-        ),
-        timeout=5_000,
-    )
+    wait_for_outcome(TrainingOutcomeState.COMPLETED)
+    wait_for_retry_controls()
 
     trainer = study.trainer
     assert trainer is not None

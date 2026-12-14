@@ -14,25 +14,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from tests.summary_data import EXPECTED_SUMMARY_LABELS
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.main_window import MainWindow
 
 TARGET_WINDOW_SIZES = ((840, 520), (960, 620), (1280, 800))
-EXPECTED_SUMMARY_LABELS = (
-    "Type",
-    "EEG files",
-    "Subjects",
-    "Sessions",
-    "Epochs",
-    "Events",
-    "Channels",
-    "Sample rate",
-    "Epoch start",
-    "Epoch length",
-    "High pass",
-    "Low pass",
-    "Classes",
-)
 
 
 def _widget_rect_in(widget: QWidget, ancestor: QWidget) -> QRect:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -108,11 +109,28 @@ def _trial_split_specification() -> DatasetSplitSpecification:
     )
 
 
+@pytest.fixture
+def service():
+    with closing(ApplicationService()) as instance:
+        yield instance
+
+
+def _assert_selected_scope(scan, subjects):
+    expected_scope = _selected_scope(subjects)
+    expected_eeg_files = expected_scope["eeg_files"]
+    expected_events_files = expected_scope["events_files"]
+    assert isinstance(expected_eeg_files, list)
+    assert isinstance(expected_events_files, list)
+
+    assert scan["eeg_files"] == expected_eeg_files
+    assert scan["label_carriers"] == expected_events_files
+    assert scan["bids"]["selected_scope"] == expected_scope
+    return expected_scope, expected_eeg_files, expected_events_files
+
+
 def test_catalog_reports_three_complete_subjects_and_nine_recordings(
-    request: pytest.FixtureRequest,
+    service: ApplicationService,
 ) -> None:
-    service = ApplicationService()
-    request.addfinalizer(service.close)
     result = service.execute(
         ScanSourceCommand(
             source_path=str(OPENNEURO_P300_ROOT),
@@ -152,10 +170,8 @@ def test_catalog_reports_three_complete_subjects_and_nine_recordings(
 )
 def test_scan_uses_only_the_exact_selected_subject_scope(
     subjects: tuple[str, ...],
-    request: pytest.FixtureRequest,
+    service: ApplicationService,
 ) -> None:
-    service = ApplicationService()
-    request.addfinalizer(service.close)
     result = service.execute(
         ScanSourceCommand(
             source_path=str(OPENNEURO_P300_ROOT),
@@ -166,23 +182,13 @@ def test_scan_uses_only_the_exact_selected_subject_scope(
 
     assert result.ok, result.message
     scan = result.diagnostics["scan_result"]
-    expected_scope = _selected_scope(subjects)
-    expected_eeg_files = expected_scope["eeg_files"]
-    expected_events_files = expected_scope["events_files"]
-    assert isinstance(expected_eeg_files, list)
-    assert isinstance(expected_events_files, list)
-
-    assert scan["eeg_files"] == expected_eeg_files
-    assert scan["label_carriers"] == expected_events_files
-    assert scan["bids"]["selected_scope"] == expected_scope
+    _assert_selected_scope(scan, subjects)
 
 
 def test_review_pairs_events_only_with_selected_subjects_002_and_003(
-    request: pytest.FixtureRequest,
+    service: ApplicationService,
 ) -> None:
     subjects = ("002", "003")
-    service = ApplicationService()
-    request.addfinalizer(service.close)
     result = service.execute(
         ReviewInterpretationCommand(
             source_path=str(OPENNEURO_P300_ROOT),
@@ -195,15 +201,9 @@ def test_review_pairs_events_only_with_selected_subjects_002_and_003(
     scan = result.diagnostics["scan_result"]
     candidate = result.diagnostics["candidate"]
     preview = result.diagnostics["preview"]
-    expected_scope = _selected_scope(subjects)
-    expected_eeg_files = expected_scope["eeg_files"]
-    expected_events_files = expected_scope["events_files"]
-    assert isinstance(expected_eeg_files, list)
-    assert isinstance(expected_events_files, list)
-
-    assert scan["eeg_files"] == expected_eeg_files
-    assert scan["label_carriers"] == expected_events_files
-    assert scan["bids"]["selected_scope"] == expected_scope
+    expected_scope, expected_eeg_files, expected_events_files = _assert_selected_scope(
+        scan, subjects
+    )
     assert candidate["selected_eeg_files"] == expected_eeg_files
     assert candidate["label_carriers"] == expected_events_files
     assert preview["bids"]["selected_scope"] == expected_scope
@@ -225,6 +225,7 @@ def test_review_pairs_events_only_with_selected_subjects_002_and_003(
 
 def test_selected_subjects_reach_epochs_and_deferred_split_without_scope_leakage(
     request: pytest.FixtureRequest,
+    service: ApplicationService,
 ) -> None:
     subjects = ("002", "003")
     expected_eeg_files = _run_paths(subjects, "eeg.set")
@@ -232,8 +233,6 @@ def test_selected_subjects_reach_epochs_and_deferred_split_without_scope_leakage
     expected_dataset_subjects = {
         f"Subject-{subject}_0": subject for subject in subjects
     }
-    service = ApplicationService()
-    request.addfinalizer(service.close)
 
     def wait_for_background_tasks() -> None:
         assert service.wait_for_background_tasks(timeout=30.0)

@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from tests.integration.backend.training_inputs import (
+    STANDARD_CHANNEL_NAMES,
     tiny_training_option,
 )
 from XBrainLab.backend.dataset.dataset import Dataset
@@ -37,30 +38,7 @@ _HEALTHY_PROVIDER = BraindecodeProviderStatus(
     reason="",
     checked=True,
 )
-_CHANNEL_NAMES = (
-    "Fp1",
-    "Fp2",
-    "F7",
-    "F3",
-    "Fz",
-    "F4",
-    "F8",
-    "T7",
-    "C3",
-    "Cz",
-    "C4",
-    "T8",
-    "P7",
-    "P3",
-    "Pz",
-    "P4",
-    "P8",
-    "O1",
-    "Oz",
-    "O2",
-    "FC1",
-    "FC2",
-)
+
 _FAMILY_REPRESENTATIVES = (
     ("Convolutional", "braindecode.eegnet"),
     ("Attention", "braindecode.eegconformer"),
@@ -73,7 +51,7 @@ _FAMILY_REPRESENTATIVES = (
 
 def _make_dataset(model_id: str) -> Dataset:
     trial_count = 12
-    channel_count = len(_CHANNEL_NAMES)
+    channel_count = len(STANDARD_CHANNEL_NAMES)
     sample_count = 256
     class_count = 2
     rng = np.random.default_rng(2401)
@@ -85,7 +63,7 @@ def _make_dataset(model_id: str) -> Dataset:
     events = np.column_stack(
         (np.arange(trial_count), np.zeros(trial_count, dtype=int), labels),
     )
-    info = mne.create_info(_CHANNEL_NAMES, sfreq=128.0, ch_types="eeg")
+    info = mne.create_info(STANDARD_CHANNEL_NAMES, sfreq=128.0, ch_types="eeg")
     info.set_montage(mne.channels.make_standard_montage("standard_1020"))
     mne_epochs = mne.EpochsArray(
         data,
@@ -96,7 +74,7 @@ def _make_dataset(model_id: str) -> Dataset:
     )
     epoch_data = Epochs([Raw(f"{model_id}-workflow-epo.fif", mne_epochs)])
     epoch_data.set_channels(
-        list(_CHANNEL_NAMES),
+        list(STANDARD_CHANNEL_NAMES),
         [tuple(channel["loc"][:3]) for channel in info["chs"]],
     )
     dataset = Dataset(

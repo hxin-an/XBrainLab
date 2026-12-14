@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic
@@ -855,31 +856,37 @@ def test_worker_terminal_notification_survives_get_state_prepublish_race(
         run_iteration(iteration)
 
 
+def _pause_with_failed_refresh(monkeypatch, terminal_refresh_failed):
+    service, trainer, holder, record, initial_eval_record = (
+        _completed_training_service()
+    )
+    compute_started, release_compute = _pause_saliency_compute(
+        monkeypatch, holder, record, initial_eval_record, expect_cancel=False
+    )
+    pending = _schedule_baseline(service, trainer)
+    manager = service.study.training_manager
+    original_build = service.state_snapshot.build
+
+    def fail_first_terminal_refresh(**kwargs):
+        status = manager.get_post_training_saliency_status()
+        if status.phase.terminal and not terminal_refresh_failed.is_set():
+            terminal_refresh_failed.set()
+            raise RuntimeError("transient terminal snapshot failure")
+        return original_build(**kwargs)
+
+    monkeypatch.setattr(service.state_snapshot, "build", fail_first_terminal_refresh)
+    return service, compute_started, release_compute, pending
+
+
 def test_terminal_refresh_failure_retries_delivery_from_public_state_reads(
     monkeypatch,
 ) -> None:
     def run_iteration(iteration: int) -> None:
-        service, trainer, holder, record, initial_eval_record = (
-            _completed_training_service()
-        )
         terminal_refresh_failed = Event()
-        compute_started, release_compute = _pause_saliency_compute(
-            monkeypatch, holder, record, initial_eval_record, expect_cancel=False
+        service, compute_started, release_compute, pending = _pause_with_failed_refresh(
+            monkeypatch, terminal_refresh_failed
         )
-        pending = _schedule_baseline(service, trainer)
         manager = service.study.training_manager
-        original_build = service.state_snapshot.build
-
-        def fail_first_terminal_refresh(**kwargs):
-            status = manager.get_post_training_saliency_status()
-            if status.phase.terminal and not terminal_refresh_failed.is_set():
-                terminal_refresh_failed.set()
-                raise RuntimeError("transient terminal snapshot failure")
-            return original_build(**kwargs)
-
-        monkeypatch.setattr(
-            service.state_snapshot, "build", fail_first_terminal_refresh
-        )
         application_events: list[TrainingLifecycleEvent] = []
         saliency_publications = []
         delivery_lock_states: list[tuple[bool, bool, bool]] = []
@@ -961,26 +968,12 @@ def test_terminal_refresh_failure_retries_delivery_from_public_state_reads(
 def test_terminal_queue_handoff_failure_retries_once_after_shutdown_fence(
     monkeypatch,
 ) -> None:
-    service, trainer, holder, record, initial_eval_record = (
-        _completed_training_service()
-    )
     terminal_refresh_failed = Event()
     handoff_failed = Event()
-    compute_started, release_compute = _pause_saliency_compute(
-        monkeypatch, holder, record, initial_eval_record, expect_cancel=False
+    service, compute_started, release_compute, pending = _pause_with_failed_refresh(
+        monkeypatch, terminal_refresh_failed
     )
-    pending = _schedule_baseline(service, trainer)
     manager = service.study.training_manager
-    original_build = service.state_snapshot.build
-
-    def fail_first_terminal_refresh(**kwargs):
-        status = manager.get_post_training_saliency_status()
-        if status.phase.terminal and not terminal_refresh_failed.is_set():
-            terminal_refresh_failed.set()
-            raise RuntimeError("transient terminal snapshot failure")
-        return original_build(**kwargs)
-
-    monkeypatch.setattr(service.state_snapshot, "build", fail_first_terminal_refresh)
     application_events, saliency_events = _observe_publications(service)
 
     assert compute_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
@@ -1056,7 +1049,7 @@ def test_terminal_queue_handoff_failure_retries_once_after_shutdown_fence(
     assert saliency_events == ["saliency_changed"]
 
 
-def _failed_terminal_before_notification():
+def _failed_terminal_before_notification(*, publish_pending=False):
     """Pause at the manager-to-application handoff for delivery fault injection."""
     service, trainer, _holder, _record, _initial_eval_record = (
         _completed_training_service()
@@ -1077,6 +1070,12 @@ def _failed_terminal_before_notification():
         message="Injected terminal failure.",
         diagnostic_type=RuntimeError.__name__,
     )
+    if publish_pending:
+        with manager._saliency_job_lock:
+            manager._post_training_saliency_status = pending_status
+        assert (
+            service.get_state().visualization.post_training_saliency == pending_status
+        )
     with manager._saliency_job_lock:
         manager._post_training_saliency_status = terminal_status
     return service, manager, terminal_status
@@ -1400,30 +1399,9 @@ def test_shutdown_release_retries_unowned_manager_terminal_after_primitive_failu
 def test_shutdown_release_stays_fenced_when_refresh_fails_before_pending_exists(
     monkeypatch,
 ) -> None:
-    service, trainer, _holder, _record, _initial_eval_record = (
-        _completed_training_service()
+    service, manager, terminal_status = _failed_terminal_before_notification(
+        publish_pending=True
     )
-    manager = service.study.training_manager
-    outcome = trainer.get_terminal_outcome()
-    assert outcome.run is not None
-    pending_status = PostTrainingSaliencyStatus.pending(
-        generation=1,
-        run=outcome.run,
-        training_generation=trainer.get_state_snapshot_token().generation,
-        methods=_BASELINE_METHODS,
-    )
-    terminal_status = pending_status.transition(
-        generation=1,
-        phase=PostTrainingSaliencyPhase.FAILED,
-        error_code="fault_injection",
-        message="Injected terminal failure.",
-        diagnostic_type=RuntimeError.__name__,
-    )
-    with manager._saliency_job_lock:
-        manager._post_training_saliency_status = pending_status
-    assert service.get_state().visualization.post_training_saliency == pending_status
-    with manager._saliency_job_lock:
-        manager._post_training_saliency_status = terminal_status
 
     application_events, saliency_events = _observe_publications(service)
     original_build = service.state_snapshot.build
@@ -1748,9 +1726,11 @@ def test_reset_cancellation_retires_worker_generation_without_stale_republish(
     assert publication.state.visualization.saliency_coverage == []
 
 
-def test_reset_does_not_deadlock_with_terminal_publication_callback(
-    monkeypatch,
-) -> None:
+@contextmanager
+def _hold_terminal_publication(
+    monkeypatch, terminal_events: list[TrainingLifecycleEvent] | None = None
+):
+    """Hold the callback at the command lock while reset or shutdown runs."""
     service, trainer, holder, record, initial_eval_record = (
         _completed_training_service()
     )
@@ -1758,9 +1738,10 @@ def test_reset_does_not_deadlock_with_terminal_publication_callback(
         monkeypatch, holder, record, initial_eval_record, expect_cancel=None
     )
     pending = _schedule_baseline(service, trainer)
-    pending_status_generation = (
-        pending.state.visualization.post_training_saliency.generation
-    )
+    if terminal_events is not None:
+        service.training.subscribe(
+            "training_analysis_published", terminal_events.append
+        )
     assert compute_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
 
     with service._command_lock:
@@ -1768,6 +1749,16 @@ def test_reset_does_not_deadlock_with_terminal_publication_callback(
         assert _wait_for_manager_phase(
             service,
             PostTrainingSaliencyPhase.SUCCEEDED,
+        )
+        yield service, pending
+
+
+def test_reset_does_not_deadlock_with_terminal_publication_callback(
+    monkeypatch,
+) -> None:
+    with _hold_terminal_publication(monkeypatch) as (service, pending):
+        pending_status_generation = (
+            pending.state.visualization.post_training_saliency.generation
         )
         reset = service.execute(ResetSessionCommand(confirmed=True))
 
@@ -1783,26 +1774,8 @@ def test_reset_does_not_deadlock_with_terminal_publication_callback(
 
 
 def test_shutdown_fence_blocks_late_worker_terminal_publication(monkeypatch) -> None:
-    service, trainer, holder, record, initial_eval_record = (
-        _completed_training_service()
-    )
-    compute_started, release_compute = _pause_saliency_compute(
-        monkeypatch, holder, record, initial_eval_record, expect_cancel=None
-    )
-    pending = _schedule_baseline(service, trainer)
     terminal_events: list[TrainingLifecycleEvent] = []
-    service.training.subscribe(
-        "training_analysis_published",
-        terminal_events.append,
-    )
-    assert compute_started.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-
-    with service._command_lock:
-        release_compute.set()
-        assert _wait_for_manager_phase(
-            service,
-            PostTrainingSaliencyPhase.SUCCEEDED,
-        )
+    with _hold_terminal_publication(monkeypatch, terminal_events) as (service, pending):
         service.request_shutdown_fence()
 
     assert service.study.training_manager.wait_for_saliency_job(

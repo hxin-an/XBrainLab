@@ -5,16 +5,15 @@ from __future__ import annotations
 import mne
 import numpy as np
 
-from tests.integration.data_interpretation_support import embedded_left_right_choices
+from tests.integration.data_interpretation_support import (
+    embedded_fif_commands,
+    execute_ok,
+)
 from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import (
     ApplicationService,
-    ApplyInterpretationCommand,
     CreateEpochCommand,
     ErrorType,
-    PreviewInterpretationCommand,
-    ScanSourceCommand,
-    ValidateInterpretationCommand,
 )
 
 
@@ -41,24 +40,7 @@ def test_all_dropped_epochs_fail_without_committing_or_locking(
     stub_system_ram(monkeypatch, total=2 * 10**12)
 
     try:
-        scanned = service.execute(
-            ScanSourceCommand(source_path=str(fif_path), source_hint="file")
-        )
-        previewed = service.execute(
-            PreviewInterpretationCommand(
-                choices={
-                    "selected_eeg_files": [str(fif_path)],
-                    **embedded_left_right_choices(),
-                }
-            )
-        )
-        validated = service.execute(ValidateInterpretationCommand())
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-        assert scanned.ok, scanned.message
-        assert previewed.ok, previewed.message
-        assert validated.ok, validated.message
-        assert applied.ok, applied.message
+        applied = execute_ok(service, *embedded_fif_commands(fif_path))
         assert applied.state.interpretation.epoch_handoff["ready"] is True
         assert set(
             applied.state.interpretation.epoch_handoff["default_epoch_events"]

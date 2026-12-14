@@ -6,7 +6,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -15,7 +14,6 @@ from PyQt6.QtWidgets import (
     QAbstractButton,
     QDialog,
     QLabel,
-    QMessageBox,
     QWidget,
 )
 
@@ -23,7 +21,15 @@ import XBrainLab.backend.application.training_service as training_service_module
 from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
 from tests.integration.agent.runtime_workflow_support import (
     acknowledge_generation,
+    emit_runtime_ready,
     local_test_launch_spec,
+)
+from tests.integration.backend.training_inputs import (
+    EXPECTED_SYNTHETIC_SPLIT_25_25_SUMMARY,
+)
+from tests.integration.ui.modal_helpers import (
+    answer_dialogs,
+    capture_modal_alerts,
 )
 from tests.qt_lifecycle import EmptyRagLifecycle
 from XBrainLab.backend.application import (
@@ -50,12 +56,7 @@ from XBrainLab.backend.splitting.options import (
 )
 from XBrainLab.backend.training.option import TrainingEvaluation
 from XBrainLab.llm.agent.controller import LLMController
-from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
 from XBrainLab.llm.agent.response_presentation import AssistantResponsePresentation
-from XBrainLab.llm.agent.runtime_state import (
-    AssistantRuntimePhase,
-    AssistantRuntimeSnapshot,
-)
 from XBrainLab.llm.agent.turn import (
     AssistantGenerationRequest,
     AssistantTurnCorrelation,
@@ -65,6 +66,7 @@ from XBrainLab.llm.agent.turn import (
 )
 from XBrainLab.llm.agent.ui_handoff import WorkflowUiHandoffRequest
 from XBrainLab.llm.agent.worker import AgentWorker
+from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.model_catalog import PRIMARY_LOCAL_MODEL_ID
 from XBrainLab.llm.core.runtime_selection import AssistantRuntimeLaunchSpec
 from XBrainLab.ui.chat.assistant_dock import AssistantDockView
@@ -77,38 +79,25 @@ from XBrainLab.ui.components.assistant_runtime_lifecycle import (
 from XBrainLab.ui.components.assistant_status_projection import (
     build_assistant_status_projection,
 )
+from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import DataSplittingDialog
+from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
+    DataSplittingPreviewDialog,
+)
+from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
+from XBrainLab.ui.dialogs.preprocess.filtering_dialog import FilteringDialog
+from XBrainLab.ui.dialogs.training.model_selection_dialog import ModelSelectionDialog
+from XBrainLab.ui.dialogs.training.training_setting_dialog import TrainingSettingDialog
 from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
     _dataset_dialog_start_directory,
 )
 from XBrainLab.ui.product_language import command_label, decision_field_labels
-
-EXPECTED_PRODUCT_WALKTHROUGH_SPLIT_SUMMARY = {
-    "count": 1,
-    "train_count": 6,
-    "val_count": 3,
-    "test_count": 3,
-    "audit": {
-        "ok": True,
-        "dataset_count": 1,
-        "issues": [],
-        "truncated_issue_count": 0,
-    },
-}
 
 
 class _ImportEegToolWorker(AgentWorker):
     """Return one strict target action at the external model boundary."""
 
     def initialize_agent(self, launch_spec: AssistantRuntimeLaunchSpec) -> None:
-        self.runtime_snapshot_changed.emit(
-            AssistantRuntimeSnapshot(
-                phase=AssistantRuntimePhase.READY,
-                initialized=True,
-                backend_mode=launch_spec.backend_mode,
-                model_id=launch_spec.model_id,
-                activation_id=launch_spec.activation_id,
-            )
-        )
+        emit_runtime_ready(self, launch_spec)
 
     def generate_from_messages(self, request: AssistantGenerationRequest) -> None:
         generation_id = request.generation_id
@@ -434,8 +423,7 @@ def test_assistant_dock_restores_product_width_across_states_and_reopens(
     dock = manager.chat_dock
     panel = manager.chat_panel
 
-    assert dock.isHidden()
-    with _unavailable_assistant(manager):
+    def open_at_standard_width() -> None:
         _click(qtbot, test_app.ai_btn)
         assert dock.isVisible()
         qtbot.waitUntil(
@@ -444,6 +432,10 @@ def test_assistant_dock_restores_product_width_across_states_and_reopens(
         )
         assert dock.width() == 420
         assert panel.width() == 420
+
+    assert dock.isHidden()
+    with _unavailable_assistant(manager):
+        open_at_standard_width()
 
         for phase, message in (
             ("idle", "Choose a local model."),
@@ -473,14 +465,7 @@ def test_assistant_dock_restores_product_width_across_states_and_reopens(
         for _cycle in range(2):
             _click(qtbot, test_app.ai_btn)
             assert dock.isHidden()
-            _click(qtbot, test_app.ai_btn)
-            assert dock.isVisible()
-            qtbot.waitUntil(
-                lambda: dock.width() == 420 and panel.width() == 420,
-                timeout=2_000,
-            )
-            assert dock.width() == 420
-            assert panel.width() == 420
+            open_at_standard_width()
 
 
 def test_assistant_dock_width_stays_within_responsive_product_bounds(
@@ -549,18 +534,11 @@ def test_assistant_dock_preserves_workflow_width_with_wide_platform_title(
 def test_assistant_first_open_uses_inline_setup_without_activation(test_app, qtbot):
     test_app.init_agent()
     manager = test_app.agent_manager
-    config = SimpleNamespace(model_name=PRIMARY_LOCAL_MODEL_ID)
+    config = LLMConfig(
+        model_name=PRIMARY_LOCAL_MODEL_ID, local_runtime_notice_acknowledged=False
+    )
     with (
-        patch.object(
-            manager.assistant_runtime,
-            "load_config",
-            return_value=config,
-        ),
-        patch.object(
-            manager.assistant_runtime,
-            "needs_first_run",
-            return_value=True,
-        ),
+        patch.object(manager.assistant_runtime, "load_config", return_value=config),
         patch.object(
             manager.assistant_runtime,
             "preview_launch",
@@ -617,7 +595,7 @@ def test_model_import_action_opens_typed_product_surface_directly(
         controller_factory=lambda study: LLMController(
             study,
             worker_factory=_ImportEegToolWorker,
-            rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, EmptyRagLifecycle()),
+            rag_lifecycle=EmptyRagLifecycle(),
         ),
     )
     submissions: list[AssistantTurnRequest] = []
@@ -854,6 +832,19 @@ def test_import_command_success_refreshes_dataset_table_without_stale_controller
     assert ledger._attempts == 0
 
 
+@pytest.fixture
+def walkthrough_blockers(allow_real_modals):
+    with capture_modal_alerts() as messages:
+        yield messages
+    assert not messages, messages
+
+
+def _click_through_dialogs(qtbot, button, *steps):
+    qtbot.waitUntil(button.isEnabled, timeout=10000)
+    with answer_dialogs(*steps):
+        _click(qtbot, button)
+
+
 def _accept_filter(dialog):
     assert dialog.sampling_rate_hz == pytest.approx(128.0)
     dialog.bandpass_check.setChecked(True)
@@ -935,21 +926,10 @@ def _accept_cpu_settings(qtbot, tmp_path, dialog):
 
 
 def test_pipeline_product_walkthrough_uses_user_facing_actions(
-    test_app, qtbot, tmp_path, monkeypatch
+    test_app, qtbot, tmp_path, monkeypatch, walkthrough_blockers
 ):
     """Drive import -> preprocess -> epoch -> split -> configure -> one CPU training epoch."""
-    monkeypatch.setattr(
-        QMessageBox,
-        "information",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Ok,
-    )
-    blocking_messages: list[tuple[str, str]] = []
-
-    def record_blocker(_parent, title, text, *_args, **_kwargs):
-        blocking_messages.append((str(title), str(text)))
-
-    for kind in ("warning", "critical"):
-        monkeypatch.setattr(QMessageBox, kind, record_blocker)
+    blocking_messages = walkthrough_blockers
     fif_path = _write_synthetic_raw_fif(tmp_path)
     train_calls: list[TrainCommand] = []
 
@@ -1004,10 +984,11 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         is test_app.preprocess_panel.preview_widget.plot_content
     )
 
-    with patch(
-        "XBrainLab.ui.panels.preprocess.sidebar.FilteringDialog.exec", _accept_filter
-    ):
-        _click(qtbot, test_app.preprocess_panel.sidebar.btn_filter)
+    _click_through_dialogs(
+        qtbot,
+        test_app.preprocess_panel.sidebar.btn_filter,
+        (FilteringDialog, _accept_filter),
+    )
     qtbot.waitUntil(
         lambda: bool(_application_state(test_app.study)["preprocessed"]["operations"])
         and test_app.preprocess_panel.sidebar.isEnabled(),
@@ -1025,11 +1006,11 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         timeout=5000,
     )
 
-    with patch(
-        "XBrainLab.ui.panels.preprocess.sidebar.EpochingDialog.exec",
-        _accept_epochs,
-    ):
-        _click(qtbot, test_app.preprocess_panel.sidebar.btn_epoch)
+    _click_through_dialogs(
+        qtbot,
+        test_app.preprocess_panel.sidebar.btn_epoch,
+        (EpochingDialog, _accept_epochs),
+    )
     qtbot.waitUntil(
         lambda: bool(_application_state(test_app.study)["epoch"]["exists"])
         or bool(blocking_messages),
@@ -1053,17 +1034,15 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
     _wait_for_workflow_panel(qtbot, test_app, 2, "training_panel")
 
     split_preview_receipts: list[DatasetSplitPreviewReceipt] = []
-    with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog.exec",
-            _select_trial_split,
-        ),
-        patch(
-            "XBrainLab.ui.dialogs.dataset.data_splitting_dialog.DataSplittingPreviewDialog.exec",
+    _click_through_dialogs(
+        qtbot,
+        test_app.training_panel.sidebar.btn_split,
+        (DataSplittingDialog, _select_trial_split),
+        (
+            DataSplittingPreviewDialog,
             lambda dialog: _confirm_split(dialog, qtbot, split_preview_receipts),
         ),
-    ):
-        _click(qtbot, test_app.training_panel.sidebar.btn_split)
+    )
     qtbot.waitUntil(
         lambda: _application_state(test_app.study)["dataset"]["split_spec_saved"]
         or bool(blocking_messages),
@@ -1086,41 +1065,42 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         decision_fields=("model", "training_options"),
     )
 
-    with patch(
-        "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog.exec", _select_eegnet
-    ):
-        _click(qtbot, test_app.training_panel.sidebar.btn_model)
+    _click_through_dialogs(
+        qtbot,
+        test_app.training_panel.sidebar.btn_model,
+        (ModelSelectionDialog, _select_eegnet),
+    )
     training_state = _application_state(test_app.study)["training"]
     assert training_state["has_model"] is True
     assert training_state["model_name"] == "EEGNet (XBrainLab)"
 
-    with patch(
-        "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog.exec",
-        lambda dialog: _accept_cpu_settings(qtbot, tmp_path, dialog),
-    ):
-        _click(qtbot, test_app.training_panel.sidebar.btn_setting)
+    _click_through_dialogs(
+        qtbot,
+        test_app.training_panel.sidebar.btn_setting,
+        (
+            TrainingSettingDialog,
+            lambda dialog: _accept_cpu_settings(qtbot, tmp_path, dialog),
+        ),
+    )
     training_state = _application_state(test_app.study)["training"]
     assert training_state["has_training_option"] is True
     assert training_state["training_option"]["epoch"] == 1
     assert training_state["training_option"]["batch_size"] == 2
     assert test_app.training_panel.sidebar.btn_start.isEnabled()
 
-    with patch.object(
-        QMessageBox,
-        "question",
-        return_value=QMessageBox.StandardButton.Yes,
-    ):
-        _click(qtbot, test_app.training_panel.sidebar.btn_start)
-        qtbot.waitUntil(lambda: len(train_calls) == 1, timeout=5000)
+    _click(qtbot, test_app.training_panel.sidebar.btn_start)
+    qtbot.waitUntil(
+        lambda: len(train_calls) == 1 or bool(blocking_messages), timeout=5000
+    )
+    assert not blocking_messages, blocking_messages
 
     assert len(train_calls) == 1
     _wait_for_dataset_count(qtbot, test_app.study, 1)
     dataset_state = _application_state(test_app.study)["dataset"]
-    assert dataset_state["count"] == EXPECTED_PRODUCT_WALKTHROUGH_SPLIT_SUMMARY["count"]
+    assert dataset_state["count"] == EXPECTED_SYNTHETIC_SPLIT_25_25_SUMMARY["count"]
     assert dataset_state["split_materialized"] is True
     assert (
-        dataset_state["active_split_summary"]
-        == EXPECTED_PRODUCT_WALKTHROUGH_SPLIT_SUMMARY
+        dataset_state["active_split_summary"] == EXPECTED_SYNTHETIC_SPLIT_25_25_SUMMARY
     )
     qtbot.waitUntil(
         lambda: _application_state(test_app.study)["training"]["finished_run_count"]

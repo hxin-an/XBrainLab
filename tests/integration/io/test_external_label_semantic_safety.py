@@ -17,6 +17,7 @@ from tests.integration.data_interpretation_support import (
     apply_reviewed,
     execute_ok,
     import_recording_through_interpretation,
+    interval_choices,
     preview_bids,
 )
 from XBrainLab.backend.application import (
@@ -159,33 +160,25 @@ def test_bids_artifact_and_boundary_rows_reject_overlapping_class_epoch(
         "4.1\t0.2\tocular\t2\n",
         encoding="utf-8",
     )
-    choices = {
-        "selected_eeg_files": [str(eeg_path.resolve())],
-        "label_carrier_choices": {
-            str(events_path.resolve()): {
-                "label_field": "trial_type",
-                "anchor": "onset",
-                "duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "interval",
-                "granularity": "event",
-                "value_decisions": {
-                    "left": _decision(
-                        "stimulus",
-                        use_as_class=True,
-                        class_name="Left hand",
-                    ),
-                    "right": _decision(
-                        "stimulus",
-                        use_as_class=True,
-                        class_name="Right hand",
-                    ),
-                    "ocular": _decision("artifact", use_as_class=False),
-                    "run_break": _decision("boundary", use_as_class=False),
-                },
-            }
+    choices = interval_choices(
+        eeg_path.resolve(),
+        events_path.resolve(),
+        {
+            "left": _decision(
+                "stimulus",
+                use_as_class=True,
+                class_name="Left hand",
+            ),
+            "right": _decision(
+                "stimulus",
+                use_as_class=True,
+                class_name="Right hand",
+            ),
+            "ocular": _decision("artifact", use_as_class=False),
+            "run_break": _decision("boundary", use_as_class=False),
         },
-    }
+        granularity="event",
+    )
     service = ApplicationService()
     request.addfinalizer(service.close)
 

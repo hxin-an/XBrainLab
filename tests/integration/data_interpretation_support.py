@@ -50,6 +50,13 @@ def bandpass_for_training(service: ApplicationService) -> None:
     )
 
 
+def normalize_z_score(service: ApplicationService) -> None:
+    execute_ok(
+        service,
+        PreprocessCommand(operation=PreprocessOperation.NORMALIZE, method="z-score"),
+    )
+
+
 def save_trial_split(service: ApplicationService) -> CommandResult:
     return execute_ok(
         service,
@@ -254,29 +261,52 @@ MNE_BIDS_CHANNELS = MNE_BIDS_EEG_DIR / "sub-01_ses-eeg_task-rest_channels.tsv"
 
 
 def mne_bids_choices() -> dict[str, Any]:
+    return interval_choices(
+        MNE_BIDS_EEG,
+        MNE_BIDS_EVENTS,
+        value_decisions={
+            "show_stimulus": {
+                "role": "stimulus",
+                "keep_event": True,
+                "use_as_class": True,
+                "class_name": "show_stimulus",
+            },
+            "start_experiment": {
+                "role": "system",
+                "keep_event": True,
+                "use_as_class": True,
+                "class_name": "start_experiment",
+            },
+        },
+    )
+
+
+def embedded_fif_commands(path: Path):
+    """Import the selected motor imagery annotations through all four commands."""
+    return (
+        ScanSourceCommand(source_path=str(path), source_hint="file"),
+        PreviewInterpretationCommand(
+            choices={"selected_eeg_files": [str(path)], **embedded_left_right_choices()}
+        ),
+        ValidateInterpretationCommand(),
+        ApplyInterpretationCommand(confirmed=True),
+    )
+
+
+def interval_choices(eeg: Path, events: Path, value_decisions=None, **options):
+    """Leave values unresolved for label review unless decisions are supplied."""
+    if value_decisions is not None:
+        options["value_decisions"] = value_decisions
     return {
-        "selected_eeg_files": [str(MNE_BIDS_EEG)],
+        "selected_eeg_files": [str(eeg)],
         "label_carrier_choices": {
-            str(MNE_BIDS_EVENTS): {
+            str(events): {
                 "label_field": "trial_type",
                 "anchor": "onset",
                 "duration_field": "duration",
                 "time_model": "seconds",
                 "placement_method": "interval",
-                "value_decisions": {
-                    "show_stimulus": {
-                        "role": "stimulus",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": "show_stimulus",
-                    },
-                    "start_experiment": {
-                        "role": "system",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": "start_experiment",
-                    },
-                },
+                **options,
             }
         },
     }

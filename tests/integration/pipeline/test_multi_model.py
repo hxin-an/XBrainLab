@@ -1,29 +1,29 @@
+from pathlib import Path
 from unittest.mock import patch
 
+from tests.model_cache import create_hf_cache
 from XBrainLab.llm.agent.runtime_state import AssistantRuntimePhase
 from XBrainLab.llm.core.config import LLMConfig
 
 
-def test_reselecting_current_model_in_settings_is_idempotent(test_app, qtbot):
+def test_reselecting_current_model_in_settings_is_idempotent(
+    test_app, qtbot, tmp_path, monkeypatch
+):
     """
     Verify that accepting the current model in Settings does not reload the runtime.
 
     Mocks the owned local process to avoid real model initialization.
     """
     primary_model = LLMConfig.default_local_model_id()
-    config = LLMConfig()
-    config.local_model_enabled = True
-    config.local_runtime_notice_acknowledged = True
-    config.model_name = primary_model
-    config.inference_mode = "local"
-    config.active_mode = "local"
-    config.has_local_model_cache = lambda _model=None: True  # type: ignore[method-assign]
-    config.missing_local_runtime_packages = list  # type: ignore[method-assign]
-
+    monkeypatch.setenv("XBRAINLAB_CONFIG_DIR", str(tmp_path / "configuration"))
+    monkeypatch.setenv("XBRAINLAB_MODEL_CACHE_DIR", str(tmp_path / "models"))
+    config = LLMConfig(local_runtime_notice_acknowledged=True)
+    create_hf_cache(Path(config.cache_dir), primary_model, monkeypatch)
+    assert config.save_to_file()
+    assert config.has_local_model_cache()
     with (
         patch("XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner") as MockEngine,
-        patch.object(LLMConfig, "load_from_file", return_value=config),
-        patch.object(LLMConfig, "save_to_file"),
+        patch.object(LLMConfig, "missing_local_runtime_packages", return_value=[]),
     ):
         mock_engine_instance = MockEngine.return_value
         agent_mgr = None

@@ -402,6 +402,28 @@ def test_import_case_rejects_choice_for_a_different_recording(tmp_path: Path) ->
     assert "selected_eeg_files" in result["failure"]["message"]
 
 
+@pytest.mark.parametrize(
+    "key", ["excluded_label_carriers", "label_sources", "required_label_carriers"]
+)
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [("events.tsv", "must be a list"), (["../events.tsv"], "portable relative path")],
+)
+def test_import_case_rejects_invalid_label_paths_before_writing_recipe(
+    tmp_path: Path, key: str, value: object, error: str
+) -> None:
+    data_root, case = _write_case_fixture(tmp_path)
+    case["choices"] = {key: value}
+    output = tmp_path / "out"
+
+    result = run_import_case(case, data_root, output)
+
+    assert result["status"] == "failed"
+    assert result["failure"]["stage"] == "admission"
+    assert error in result["failure"]["message"]
+    assert not output.exists()
+
+
 class _Wave:
     def __init__(self, values: np.ndarray) -> None:
         self.ch_names = ["C3"]

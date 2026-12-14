@@ -20,9 +20,10 @@ from PyQt6.QtWidgets import QApplication, QDialogButtonBox, QWidget
 from pytestqt.exceptions import TimeoutError as QtWaitTimeoutError
 
 from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
-from tests.integration.data_interpretation_support import embedded_left_right_choices
+from tests.integration.data_interpretation_support import (
+    embedded_fif_commands,
+)
 from XBrainLab.backend.application import (
-    ApplyInterpretationCommand,
     ChangedState,
     ClearTrainingHistoryCommand,
     CommandResult,
@@ -31,14 +32,11 @@ from XBrainLab.backend.application import (
     EvaluateCommand,
     PreprocessCommand,
     PreprocessOperation,
-    PreviewInterpretationCommand,
     QueryStateCommand,
     ResetPreprocessCommand,
     SaliencyCommand,
     SaveDatasetSplitCommand,
-    ScanSourceCommand,
     TrainCommand,
-    ValidateInterpretationCommand,
 )
 from XBrainLab.backend.application.evaluation_render import (
     EvaluationPlanIdentity,
@@ -118,15 +116,7 @@ def _prepare_epoch_runtime(tmp_path: Path):
     assert service is get_application_service(study)
     fif_path = _write_synthetic_raw_fif(tmp_path)
     commands = (
-        ScanSourceCommand(source_path=str(fif_path), source_hint="file"),
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(fif_path)],
-                **embedded_left_right_choices(),
-            },
-        ),
-        ValidateInterpretationCommand(),
-        ApplyInterpretationCommand(confirmed=True),
+        *embedded_fif_commands(fif_path),
         PreprocessCommand(
             operation=PreprocessOperation.NORMALIZE,
             method="z-score",
@@ -1224,13 +1214,8 @@ def _cached_gradient_coverage(window: Any):
     )
 
 
-def _terminal_ui_has_refreshed(
-    window: Any,
-    *,
-    initial_evaluation_query: object,
-    initial_visualization_query: object,
-    initial_visualization_revision: int,
-) -> bool:
+def _terminal_ui_has_refreshed(window: Any, initial) -> bool:
+    initial_evaluation_query, initial_visualization_query, initial_publication = initial
     training = window.training_panel
     evaluation = window.evaluation_panel
     visualization = window.visualization_panel
@@ -1241,7 +1226,7 @@ def _terminal_ui_has_refreshed(
         and visualization.last_application_query is not initial_visualization_query
         and visualization._application_view_publication is not None
         and visualization._application_view_publication.revision
-        > initial_visualization_revision
+        > initial_publication.revision
         and application_command_registry().active_count(training.sidebar) == 0
     )
 
@@ -1353,6 +1338,18 @@ def _emit_lifecycle_events_from_distinct_threads(
     assert errors == []
 
 
+def _summary_command(*, select_run: bool) -> EvaluateCommand:
+    plan_identity = EvaluationPlanIdentity(plan_index=0)
+    return EvaluateCommand(
+        summary_identity=EvaluationSummaryIdentity(
+            plan=plan_identity,
+            run=EvaluationRunIdentity(plan=plan_identity, run_index=0)
+            if select_run
+            else None,
+        )
+    )
+
+
 @pytest.mark.parametrize("select_run", [False, True], ids=["plan", "run"])
 @pytest.mark.parametrize("replace_training", [False, True], ids=["other-fold", "clear"])
 def test_completed_model_summary_tracks_selected_result_during_training(
@@ -1375,15 +1372,7 @@ def test_completed_model_summary_tracks_selected_result_during_training(
 
     try:
         assert service.execute(TrainCommand(interactive=False, confirmed=True)).ok
-        plan_identity = EvaluationPlanIdentity(plan_index=0)
-        command = EvaluateCommand(
-            summary_identity=EvaluationSummaryIdentity(
-                plan=plan_identity,
-                run=EvaluationRunIdentity(plan=plan_identity, run_index=0)
-                if select_run
-                else None,
-            )
-        )
+        command = _summary_command(select_run=select_run)
         before = service.get_view_publication()
         monkeypatch.setattr(torchinfo, "summary", held_summary)
         worker = Thread(target=lambda: results.append(service.execute(command)))
@@ -1454,15 +1443,7 @@ def test_model_summary_revalidates_exact_target_after_detached_inspection(
         assert trainer is not None
         holder = trainer.get_training_plan_holders()[0]
         run = holder.get_plans()[0]
-        plan_identity = EvaluationPlanIdentity(plan_index=0)
-        command = EvaluateCommand(
-            summary_identity=EvaluationSummaryIdentity(
-                plan=plan_identity,
-                run=EvaluationRunIdentity(plan=plan_identity, run_index=0)
-                if select_run
-                else None,
-            )
-        )
+        command = _summary_command(select_run=select_run)
         inspect_model = service.analysis.build_prepared_model_summary
         inspections = []
 
@@ -1472,19 +1453,22 @@ def test_model_summary_revalidates_exact_target_after_detached_inspection(
             inspections.append(summary)
             # Inject one same-trainer target substitution at the unlocked
             # inspection seam. Actual command admission and revalidation run.
-            if changed_target == "plan":
-                target_patch.setattr(trainer, "training_plan_holders", [copy(holder)])
-            elif changed_target == "run":
-                target_patch.setattr(holder, "train_record_list", [copy(run)])
-            elif changed_target == "dataset":
-                target = run if select_run else holder
-                target_patch.setattr(target, "dataset", copy(target.dataset))
-            elif changed_target == "model":
-                target_patch.setattr(run, "model", copy(run.model))
-            elif changed_target == "model_holder":
-                target_patch.setattr(holder, "model_holder", copy(holder.model_holder))
+            # Replace one identity, retaining the original nested values.
+            target, field = {
+                "plan": (trainer, "training_plan_holders"),
+                "run": (holder, "train_record_list"),
+                "dataset": (run if select_run else holder, "dataset"),
+                "model": (run, "model"),
+                "model_holder": (holder, "model_holder"),
+                "terminal": (run, "model"),
+            }[changed_target]
+            original = getattr(target, field)
+            if changed_target in ("plan", "run"):
+                replacement = [copy(original[0])]
             else:
-                target_patch.setattr(run, "model", None)
+                replacement = None if changed_target == "terminal" else copy(original)
+            assert replacement is not original
+            target_patch.setattr(target, field, replacement)
             return summary
 
         with monkeypatch.context() as target_patch:
@@ -1913,6 +1897,17 @@ def training_publications(qtbot, tmp_path, runtime_lifecycle):
     return window, service, terminal, analysis
 
 
+def _initial_panel_readings(window):
+    visualization = window.visualization_panel
+    publication = visualization._application_view_publication
+    assert publication is not None
+    return (
+        window.evaluation_panel._application_generation,
+        visualization.last_application_query,
+        publication,
+    )
+
+
 def test_training_refreshes_metrics_before_explicit_saliency_click(
     qtbot, tmp_path, monkeypatch, training_publications
 ) -> None:
@@ -1922,10 +1917,7 @@ def test_training_refreshes_metrics_before_explicit_saliency_click(
     training = window.training_panel
     evaluation = window.evaluation_panel
     visualization = window.visualization_panel
-    initial_evaluation_query = evaluation._application_generation
-    initial_visualization_query = visualization.last_application_query
-    initial_publication = visualization._application_view_publication
-    assert initial_publication is not None
+    initial = _initial_panel_readings(window)
     saliency_started, release_saliency = _pause_saliency_computation(monkeypatch)
     qtbot.mouseClick(training.sidebar.btn_start, Qt.MouseButton.LeftButton)
 
@@ -2006,12 +1998,7 @@ def test_training_refreshes_metrics_before_explicit_saliency_click(
         release_saliency.set()
 
     def assert_terminal_ui() -> None:
-        assert _terminal_ui_has_refreshed(
-            window,
-            initial_evaluation_query=initial_evaluation_query,
-            initial_visualization_query=initial_visualization_query,
-            initial_visualization_revision=initial_publication.revision,
-        )
+        assert _terminal_ui_has_refreshed(window, initial)
         status_item = training.history_table.item(0, 3)
         assert status_item is not None
         assert status_item.text() == "Completed"
@@ -2077,7 +2064,7 @@ def test_training_refreshes_metrics_before_explicit_saliency_click(
     assert visualization.plan_combo.currentText().startswith("Fold 1")
     assert visualization.run_combo.currentText() == "Run 1"
     terminal_publication = visualization._application_view_publication
-    assert terminal_publication.generation > initial_publication.generation
+    assert terminal_publication.generation > initial[2].generation
     terminal_status = terminal_publication.state.visualization.post_training_saliency
     assert terminal_status.phase is PostTrainingSaliencyPhase.SUCCEEDED
     assert set(terminal_status.methods) == {"Gradient", "Gradient * Input"}
@@ -2279,10 +2266,7 @@ def test_start_training_click_publishes_oom_failure_to_all_runtime_panels(
     training = window.training_panel
     evaluation = window.evaluation_panel
     visualization = window.visualization_panel
-    initial_evaluation_query = evaluation._application_generation
-    initial_visualization_query = visualization.last_application_query
-    initial_publication = visualization._application_view_publication
-    assert initial_publication is not None
+    initial = _initial_panel_readings(window)
 
     def raise_oom(_holder, _record) -> None:
         raise torch.cuda.OutOfMemoryError(
@@ -2294,12 +2278,7 @@ def test_start_training_click_publishes_oom_failure_to_all_runtime_panels(
     qtbot.mouseClick(training.sidebar.btn_start, Qt.MouseButton.LeftButton)
 
     def assert_terminal_ui() -> None:
-        assert _terminal_ui_has_refreshed(
-            window,
-            initial_evaluation_query=initial_evaluation_query,
-            initial_visualization_query=initial_visualization_query,
-            initial_visualization_revision=initial_publication.revision,
-        )
+        assert _terminal_ui_has_refreshed(window, initial)
         status_item = training.history_table.item(0, 3)
         assert status_item is not None
         assert status_item.text() == "Failed"

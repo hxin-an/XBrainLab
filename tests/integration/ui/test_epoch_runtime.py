@@ -8,7 +8,11 @@ from unittest.mock import patch
 import mne
 import numpy as np
 
-from tests.integration.data_interpretation_support import embedded_left_right_choices
+from tests.integration.data_interpretation_support import (
+    embedded_fif_commands,
+    execute_ok,
+)
+from tests.integration.ui.modal_helpers import answer_dialogs, capture_modal_alerts
 from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
@@ -17,7 +21,6 @@ from XBrainLab.backend.application import (
     ScanSourceCommand,
     ValidateInterpretationCommand,
     get_application_service,
-    resource_guard,
 )
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
@@ -138,6 +141,7 @@ def test_real_gdf_epoching_does_not_block_on_success_modal(qtbot, monkeypatch):
 
 def test_epoch_ram_block_is_shown_without_copy_or_materialization(
     qtbot,
+    allow_real_modals,
     monkeypatch,
     tmp_path: Path,
 ):
@@ -161,20 +165,7 @@ def test_epoch_ram_block_is_shown_without_copy_or_materialization(
     mne_raw.save(fif_path, overwrite=True, verbose=False)
     study = Study()
     service = get_application_service(study)
-    commands = (
-        ScanSourceCommand(source_path=str(fif_path), source_hint="file"),
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(fif_path)],
-                **embedded_left_right_choices(),
-            },
-        ),
-        ValidateInterpretationCommand(),
-        ApplyInterpretationCommand(confirmed=True),
-    )
-    for command in commands:
-        result = service.execute(command)
-        assert result.ok, result.message
+    execute_ok(service, *embedded_fif_commands(fif_path))
     loaded_state = service.execute(QueryStateCommand(query="state"))
     assert loaded_state.ok, loaded_state.message
     assert loaded_state.diagnostics["state"]["raw"]["count"] == 1
@@ -184,26 +175,22 @@ def test_epoch_ram_block_is_shown_without_copy_or_materialization(
     qtbot.waitExposed(window)
     preprocess_panel = _switch_and_wait_for_panel(window, 1, qtbot)
 
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(lambda: {"available_bytes": 1000, "total_bytes": 2000}),
-    )
+    stub_system_ram(monkeypatch, available=1000, total=2000)
     with (
-        patch.object(EpochingDialog, "exec", _accept_epoch_defaults),
+        capture_modal_alerts() as alerts,
         patch("XBrainLab.backend.preprocessor.base.deepcopy") as copy_spy,
         patch(
             "XBrainLab.backend.preprocessor.time_epoch.mne.Epochs",
         ) as epoch_constructor,
-        patch(
-            "XBrainLab.ui.panels.preprocess.sidebar.show_error",
-        ) as critical,
     ):
-        outcome = preprocess_panel.sidebar.open_epoching()
+        with answer_dialogs((EpochingDialog, _accept_epoch_defaults)):
+            outcome = preprocess_panel.sidebar.open_epoching()
         assert outcome.status is InteractionStatus.ACCEPTED
-        qtbot.waitUntil(lambda: critical.call_count == 1, timeout=5_000)
+        qtbot.waitUntil(lambda: bool(alerts), timeout=5_000)
 
-    assert "too large for available RAM" in critical.call_args.args[2]
+    [(_title, message, critical)] = alerts
+    assert critical
+    assert "too large for available RAM" in message
     copy_spy.assert_not_called()
     epoch_constructor.assert_not_called()
     state_result = service.execute(QueryStateCommand(query="state"))

@@ -126,30 +126,26 @@ def _apply_duration_review_bids_run(
     )
 
 
-def test_bids_long_uneven_duration_requires_receipt_before_create_epoch(
-    tmp_path: Path,
-) -> None:
-    bids_root = tmp_path / "bids"
+@pytest.fixture
+def challenged_epoch(tmp_path: Path):
     with closing(ApplicationService()) as service:
-        _context, command = _apply_duration_review_bids_run(
-            service,
-            bids_root,
-        )
+        _context, command = _apply_duration_review_bids_run(service, tmp_path / "bids")
         challenged = service.execute(command)
-
         assert challenged.ok is False
         assert challenged.error_type is ErrorType.CONFIRMATION_REQUIRED
         requirement = challenged.diagnostics["confirmation_requirement"]
         assert requirement["code"] == "bids_duration_review"
         assert challenged.state.epoch.available is False
+        yield service, replace(command, confirmation_receipt=requirement["receipt"])
 
-        accepted = execute_ok(
-            service,
-            replace(command, confirmation_receipt=requirement["receipt"]),
-        )
 
-        assert accepted.state.epoch.available is True
-        assert accepted.state.epoch.epoch_count == 2
+def test_bids_long_uneven_duration_requires_receipt_before_create_epoch(
+    challenged_epoch,
+) -> None:
+    service, command = challenged_epoch
+    accepted = execute_ok(service, command)
+    assert accepted.state.epoch.available is True
+    assert accepted.state.epoch.epoch_count == 2
 
 
 @pytest.mark.parametrize(
@@ -162,23 +158,11 @@ def test_bids_long_uneven_duration_requires_receipt_before_create_epoch(
     ids=("t-min", "t-max", "event-ids"),
 )
 def test_bids_duration_receipt_rejects_changed_epoch_scope(
-    tmp_path: Path,
+    challenged_epoch,
     scope_change: dict[str, float | list[str]],
 ) -> None:
-    bids_root = tmp_path / "bids"
-    with closing(ApplicationService()) as service:
-        _context, command = _apply_duration_review_bids_run(
-            service,
-            bids_root,
-        )
-        challenged = service.execute(command)
-        requirement = challenged.diagnostics["confirmation_requirement"]
-        _assert_stale_receipt(
-            service,
-            replace(
-                command, confirmation_receipt=requirement["receipt"], **scope_change
-            ),
-        )
+    service, command = challenged_epoch
+    _assert_stale_receipt(service, replace(command, **scope_change))
 
 
 def _assert_stale_receipt(service, command):

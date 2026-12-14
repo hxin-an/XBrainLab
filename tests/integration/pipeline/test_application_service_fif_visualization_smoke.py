@@ -15,7 +15,11 @@ import numpy as np
 import pytest
 
 from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
-from tests.integration.data_interpretation_support import embedded_left_right_choices
+from tests.integration.data_interpretation_support import (
+    embedded_fif_commands,
+    embedded_left_right_choices,
+    execute_ok,
+)
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -59,24 +63,7 @@ def test_application_service_fif_reaches_persisted_visualization_readiness(
     service = ApplicationService()
 
     try:
-        scanned = service.execute(
-            ScanSourceCommand(source_path=str(fif_path), source_hint="file")
-        )
-        previewed = service.execute(
-            PreviewInterpretationCommand(
-                choices={
-                    "selected_eeg_files": [str(fif_path)],
-                    **embedded_left_right_choices(),
-                }
-            )
-        )
-        validated = service.execute(ValidateInterpretationCommand())
-        imported = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-        assert scanned.ok, scanned.message
-        assert previewed.ok, previewed.message
-        assert validated.ok, validated.message
-        assert imported.ok, imported.message
+        imported = execute_ok(service, *embedded_fif_commands(fif_path))
         assert imported.state.raw.files == [fif_path.name]
         assert imported.state.interpretation.epoch_handoff["supervised_ready"] is True
 

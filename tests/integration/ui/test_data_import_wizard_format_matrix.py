@@ -12,11 +12,14 @@ from scripts.validation.report_data_interpretation_format_matrix import (
     FormatCase,
     _write_case_fixture,
 )
-from tests.integration.data_interpretation_support import execute_ok
+from tests.integration.data_interpretation_support import (
+    MNE_BIDS_EEG,
+    MNE_BIDS_EVENTS,
+    MNE_BIDS_ROOT,
+    execute_ok,
+    interval_choices,
+)
 from tests.integration.ui.data_import_wizard_harness import (
-    PUBLIC_BIDS_EEG,
-    PUBLIC_BIDS_EVENTS,
-    PUBLIC_BIDS_ROOT,
     STEP_TITLES,
     open_review_dialog,
     visible_step_text,
@@ -134,28 +137,17 @@ def test_public_bids_wizard_completes_through_visible_next_and_apply_buttons(
     request,
 ) -> None:
     """A downloaded public BIDS source must survive the user-facing click path."""
-    if not PUBLIC_BIDS_EEG.exists():
+    if not MNE_BIDS_EEG.exists():
         pytest.skip(
             "MNE-BIDS tiny fixture not downloaded; run "
             "scripts/validation/fetch_public_eeg_fixtures.py first."
         )
 
-    choices = {
-        "selected_eeg_files": [str(PUBLIC_BIDS_EEG)],
-        "label_carrier_choices": {
-            str(PUBLIC_BIDS_EVENTS): {
-                "label_field": "trial_type",
-                "anchor": "onset",
-                "duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "interval",
-            }
-        },
-    }
+    choices = interval_choices(MNE_BIDS_EEG, MNE_BIDS_EVENTS)
     service = ApplicationService(Study())
     request.addfinalizer(service.close)
     scan = execute_ok(
-        service, ScanSourceCommand(str(PUBLIC_BIDS_ROOT), source_hint="bids")
+        service, ScanSourceCommand(str(MNE_BIDS_ROOT), source_hint="bids")
     )
     dialog = open_review_dialog(
         qtbot,
@@ -229,7 +221,7 @@ def test_public_bids_wizard_completes_through_visible_next_and_apply_buttons(
     assert fresh_dialog.result() == QDialog.DialogCode.Accepted
     applied = service.execute(ApplyInterpretationCommand(confirmed=True))
     assert applied.ok, applied.message
-    assert applied.state.raw.files == [PUBLIC_BIDS_EEG.name]
+    assert applied.state.raw.files == [MNE_BIDS_EEG.name]
     assert applied.state.interpretation.epoch_handoff["label_source"] == ("bids_events")
 
 

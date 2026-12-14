@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.integration.data_interpretation_support import interval_choices, preview_bids
 from tests.interpretation_choices import event_value_choice, mixed_bids_recording
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -13,10 +14,8 @@ from XBrainLab.backend.application import (
     CreateEpochCommand,
     PreprocessCommand,
     PreprocessOperation,
-    PreviewInterpretationCommand,
     ReloadInterpretationRecipeCommand,
     SaveInterpretationRecipeCommand,
-    ScanSourceCommand,
     ValidateInterpretationCommand,
 )
 
@@ -48,27 +47,14 @@ def test_save_reload_apply_epoch_preserves_event_value_truth(
 ) -> None:
     bids_root, eeg, events = mixed_bids_recording(tmp_path, channels=CHANNELS)
     recipe_path = tmp_path / "mixed-events-recipe.json"
-    choices = {
-        "selected_eeg_files": [str(eeg)],
-        "label_carrier_choices": {
-            str(events): {
-                "label_field": "trial_type",
-                "anchor": "onset",
-                "duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "interval",
-                "granularity": "event",
-                "value_decisions": _mixed_event_decisions(),
-            }
-        },
-    }
-
     writer = service_factory()
-    assert writer.execute(
-        ScanSourceCommand(source_path=str(bids_root), source_hint="bids")
-    ).ok
-    preview = writer.execute(PreviewInterpretationCommand(choices=choices))
-    assert preview.ok
+    preview = preview_bids(
+        writer,
+        bids_root,
+        interval_choices(
+            eeg, events, granularity="event", value_decisions=_mixed_event_decisions()
+        ),
+    )
     validated = writer.execute(ValidateInterpretationCommand())
     assert validated.ok
     assert validated.diagnostics["validation_decision"]["decision"] == "safe"
@@ -161,36 +147,23 @@ def test_confirmed_apply_cannot_override_unresolved_bids_values(
 ) -> None:
     bids_root, eeg, events = mixed_bids_recording(tmp_path, channels=CHANNELS)
     service = service_factory()
-    assert service.execute(
-        ScanSourceCommand(source_path=str(bids_root), source_hint="bids")
-    ).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(eeg)],
-                "class_map": {
-                    "left": "Left hand",
-                    "right": "Right hand",
-                    "button_press": "Button",
-                    "bad_segment": "Bad",
-                    "boundary": "Boundary",
-                },
-                "label_carrier_choices": {
-                    str(events): {
-                        "label_field": "trial_type",
-                        "anchor": "onset",
-                        "duration_field": "duration",
-                        "time_model": "seconds",
-                        "placement_method": "interval",
-                    }
-                },
-            }
-        )
+    preview_bids(
+        service,
+        bids_root,
+        {
+            **interval_choices(eeg, events),
+            "class_map": {
+                "left": "Left hand",
+                "right": "Right hand",
+                "button_press": "Button",
+                "bad_segment": "Bad",
+                "boundary": "Boundary",
+            },
+        },
     )
     validation = service.execute(ValidateInterpretationCommand())
     apply = service.execute(ApplyInterpretationCommand(confirmed=True))
 
-    assert preview.ok
     assert validation.diagnostics["validation_decision"]["decision"] == "blocked"
     assert apply.ok is False
     assert "selected event values have no complete semantic decision" in str(
@@ -208,26 +181,11 @@ def test_channels_name_mismatch_fails_apply_and_rolls_back(
         encoding="utf-8",
     )
     service = service_factory()
-    assert service.execute(
-        ScanSourceCommand(source_path=str(bids_root), source_hint="bids")
-    ).ok
-    assert service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(eeg)],
-                "label_carrier_choices": {
-                    str(events): {
-                        "label_field": "trial_type",
-                        "anchor": "onset",
-                        "duration_field": "duration",
-                        "time_model": "seconds",
-                        "placement_method": "interval",
-                        "value_decisions": _mixed_event_decisions(),
-                    }
-                },
-            }
-        )
-    ).ok
+    preview_bids(
+        service,
+        bids_root,
+        interval_choices(eeg, events, value_decisions=_mixed_event_decisions()),
+    )
     assert service.execute(ValidateInterpretationCommand()).ok
 
     apply = service.execute(ApplyInterpretationCommand(confirmed=True))

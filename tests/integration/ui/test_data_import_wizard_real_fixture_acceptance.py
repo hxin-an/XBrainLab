@@ -33,10 +33,14 @@ from scripts.validation.fetch_public_eeg_fixtures import (
     fixture_file_is_valid,
     resolve_public_fixture_dir,
 )
+from tests.integration.data_interpretation_support import (
+    MNE_BIDS_EEG,
+    MNE_BIDS_EVENTS,
+)
+from tests.integration.data_interpretation_support import (
+    MNE_BIDS_ROOT as PUBLIC_BIDS_ROOT,
+)
 from tests.integration.ui.data_import_wizard_harness import (
-    PUBLIC_BIDS_EEG,
-    PUBLIC_BIDS_EVENTS,
-    PUBLIC_BIDS_ROOT,
     STEP_TITLES,
     build_dataset_panel,
     capture_teacher_ui,
@@ -48,6 +52,7 @@ from tests.integration.ui.data_import_wizard_harness import (
     confirm_dataset_resources,
     continue_bids_subjects,
     fail_with_runtime_state,
+    install_file_chooser,
     replace_line_edit_text,
     select_combo_data,
     visible_step_text,
@@ -56,6 +61,7 @@ from tests.integration.ui.data_import_wizard_harness import (
     wait_for_import_publication as _wait_for_applied_interpretation,
 )
 from tests.integration.ui.modal_helpers import visible_modal_dialog
+from tests.interpretation_choices import embedded_run_choices
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -783,15 +789,7 @@ def test_physionet_r04_staged_review_restores_t1_t2_choices(qtbot: Any) -> None:
     _require_manifest_group("physionet-edf-motor")
     service = ApplicationService()
     class_map = {"T1": "left fist", "T2": "right fist"}
-    staged_choices = {
-        "label_carrier": "embedded_events",
-        "class_map": class_map,
-        "internal_event_selection": {
-            "label_event_codes": ["T1", "T2"],
-            "class_map": class_map,
-        },
-        "run_event_mappings": {PHYSIONET_MOTOR_EDF.name: class_map},
-    }
+    staged_choices = embedded_run_choices(PHYSIONET_MOTOR_EDF.name, class_map)
     try:
         scan_result = service.execute(
             ScanSourceCommand(
@@ -855,19 +853,7 @@ def test_bbci_subject_and_internal_event_review_republishes_safe_before_apply(
 ) -> None:
     """The visible coordinator revalidates BBCI before its second Confirm."""
     _require_manifest_group("bbci-gdf")
-    chooser_calls: list[str] = []
-
-    def _choose_files(
-        _parent: QWidget,
-        title: str,
-        _directory: str,
-        _filter_text: str,
-        **_kwargs: Any,
-    ) -> tuple[list[str], str]:
-        chooser_calls.append(title)
-        return [str(BBCI_GDF)], ""
-
-    monkeypatch.setattr(QFileDialog, "getOpenFileNames", staticmethod(_choose_files))
+    chooser_calls = install_file_chooser(monkeypatch, BBCI_GDF)
     host, panel, runtime = build_dataset_panel(qtbot)
     service = get_application_service(host.study)
     real_execute = service.execute
@@ -1064,11 +1050,7 @@ def test_public_recording_wizard_applies_only_eeg_without_labels(
     assert _table_text(panel, 0, 6) == summary
 
 
-def test_openneuro_p300_import_bids_uses_recommended_value_field_and_applies(
-    qtbot: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A user can choose the public BIDS root and review its real label values."""
+def _import_openneuro(qtbot, monkeypatch, field: Literal["value", "trial_type"]):
     _require_manifest_group("openneuro-ds003061-p300")
     chooser_calls: list[str] = []
 
@@ -1088,7 +1070,7 @@ def test_openneuro_p300_import_bids_uses_recommended_value_field_and_applies(
     )
     _host, panel, runtime = build_dataset_panel(qtbot)
 
-    driver = _WizardDriver(source_picker="folder", openneuro_field="value")
+    driver = _WizardDriver(source_picker="folder", openneuro_field=field)
     _import_and_wait(
         qtbot,
         driver,
@@ -1100,6 +1082,15 @@ def test_openneuro_p300_import_bids_uses_recommended_value_field_and_applies(
 
     assert chooser_calls == ["Choose EEG folder"]
     assert driver.phase == 5
+    return driver, _host, panel, runtime
+
+
+def test_openneuro_p300_import_bids_uses_recommended_value_field_and_applies(
+    qtbot: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A user can choose the public BIDS root and review its real label values."""
+    driver, _host, panel, runtime = _import_openneuro(qtbot, monkeypatch, "value")
     assert driver.trace == [
         "select BIDS subjects: 001",
         "Choose EEG Data",
@@ -1152,30 +1143,7 @@ def test_openneuro_p300_import_bids_trial_type_excludes_na_and_applies(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The visible trial_type flow must not block on sparse BIDS n/a rows."""
-    _require_manifest_group("openneuro-ds003061-p300")
-
-    monkeypatch.setattr(
-        QFileDialog,
-        "getExistingDirectory",
-        staticmethod(
-            lambda _parent, _title, _directory, **_kwargs: str(OPENNEURO_P300_ROOT)
-        ),
-    )
-    _host, panel, runtime = build_dataset_panel(qtbot)
-    driver = _WizardDriver(
-        openneuro_field="trial_type",
-        source_picker="folder",
-    )
-    _import_and_wait(
-        qtbot,
-        driver,
-        runtime,
-        panel,
-        timeout=300_000,
-        expected_rows=3,
-    )
-
-    assert driver.phase == 5
+    driver, _host, panel, runtime = _import_openneuro(qtbot, monkeypatch, "trial_type")
     assert driver.errors == []
     assert "review OpenNeuro trial_type values" in driver.trace
     publication = runtime.get_view_publication()
@@ -1662,7 +1630,7 @@ def test_bids_missing_events_preserves_data_state_then_valid_root_recovers(
     _require_manifest_group("mne-bids-tiny-eeg")
     broken_bids_root = tmp_path / "mne-bids-missing-events"
     shutil.copytree(PUBLIC_BIDS_ROOT, broken_bids_root)
-    broken_events = broken_bids_root / PUBLIC_BIDS_EVENTS.relative_to(PUBLIC_BIDS_ROOT)
+    broken_events = broken_bids_root / MNE_BIDS_EVENTS.relative_to(PUBLIC_BIDS_ROOT)
     broken_events.unlink()
 
     chooser_paths = iter((str(broken_bids_root), str(PUBLIC_BIDS_ROOT)))
@@ -1748,22 +1716,22 @@ def test_bids_missing_events_preserves_data_state_then_valid_root_recovers(
     interpretation = state.interpretation
     assert publication.usable is True
     assert state.raw.count == 1
-    assert state.raw.files == [PUBLIC_BIDS_EEG.name]
+    assert state.raw.files == [MNE_BIDS_EEG.name]
     assert state.active_dataset.has_raw_data is True
     assert interpretation.has_applied_interpretation is True
     assert interpretation.source_kind == "bids"
     assert interpretation.bids["is_bids"] is True
-    assert interpretation.label_carriers == [str(PUBLIC_BIDS_EVENTS.resolve())]
+    assert interpretation.label_carriers == [str(MNE_BIDS_EVENTS.resolve())]
     assert interpretation.class_map == {"show_stimulus": "show stimulus"}
     assert interpretation.epoch_handoff["label_source"] == "bids_events"
     assert interpretation.epoch_handoff["default_epoch_events"] == ["show stimulus"]
     [carrier] = interpretation.label_carrier_plan
-    assert carrier["path"] == str(PUBLIC_BIDS_EVENTS.resolve())
+    assert carrier["path"] == str(MNE_BIDS_EVENTS.resolve())
     assert carrier["selected_label_field"] == "trial_type"
     assert carrier["selected_anchor"] == "onset"
     assert carrier["selected_duration_field"] == "duration"
     assert carrier["placement_method"] == "interval"
     assert carrier["time_model"] == "seconds"
     assert panel.data_surface.currentWidget() is panel.table
-    assert _table_text(panel, 0, 0) == PUBLIC_BIDS_EEG.name
+    assert _table_text(panel, 0, 0) == MNE_BIDS_EEG.name
     assert _table_text(panel, 0, 6) == "Labels (1)"

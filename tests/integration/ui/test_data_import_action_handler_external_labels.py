@@ -31,6 +31,7 @@ from tests.integration.ui.data_import_wizard_harness import (
     build_dataset_panel,
     choose_eeg_source,
     confirm_dataset_resources,
+    install_file_chooser,
     select_combo_data,
     wait_for_import_publication,
 )
@@ -559,32 +560,38 @@ def _start_label_source_lifecycle_driver(expected_label_path: Path) -> _WizardDr
     return driver
 
 
+def _external_label_files(tmp_path: Path, *, event_table: bool = False):
+    if not GDF_PATH.exists() or not LABEL_PATH.exists():
+        pytest.skip("Checked-in A01T GDF/MAT fixtures are unavailable.")
+
+    eeg_dir = tmp_path / "selected-eeg"
+    label_dir = tmp_path / "external-labels"
+    eeg_dir.mkdir()
+    label_dir.mkdir()
+    selected_gdf = eeg_dir / GDF_PATH.name
+    external_label = label_dir / LABEL_PATH.name
+    shutil.copyfile(GDF_PATH, selected_gdf)
+    if event_table:
+        # The source vector remains the independent oracle for import and replay.
+        codes = loadmat(LABEL_PATH)["classlabel"].ravel()
+        samples = np.arange(1, len(codes) + 1) * 100
+        savemat(
+            external_label,
+            {"classlabel": np.column_stack((samples, np.zeros_like(codes), codes))},
+        )
+    else:
+        shutil.copyfile(LABEL_PATH, external_label)
+    return selected_gdf, external_label
+
+
 def _install_file_dialogs(
     monkeypatch: pytest.MonkeyPatch,
     selected_gdf: Path,
     external_label: Path,
     recipe_path: Path,
 ) -> list[str]:
-    chooser_calls: list[str] = []
-
-    def _choose_files(
-        _parent: QWidget,
-        title: str,
-        _directory: str,
-        _filter_text: str,
-        **_kwargs: Any,
-    ) -> tuple[list[str], str]:
-        chooser_calls.append(title)
-        if title == "Choose EEG files":
-            return [str(selected_gdf)], ""
-        if title == "Load label file":
-            return [str(external_label)], ""
-        raise AssertionError(f"Unexpected file chooser: {title}")
-
-    monkeypatch.setattr(
-        QFileDialog,
-        "getOpenFileNames",
-        staticmethod(_choose_files),
+    chooser_calls = install_file_chooser(
+        monkeypatch, selected_gdf, label=external_label
     )
     monkeypatch.setattr(
         QFileDialog,
@@ -613,30 +620,13 @@ def test_dataset_action_handler_imports_real_gdf_with_external_mat_labels(
     event_table: bool,
 ) -> None:
     """The visible Dataset action must publish one reviewed label import."""
-    if not GDF_PATH.exists() or not LABEL_PATH.exists():
-        pytest.skip("Checked-in A01T GDF/MAT fixtures are unavailable.")
-
-    eeg_dir = tmp_path / "selected-eeg"
-    label_dir = tmp_path / "external-labels"
-    eeg_dir.mkdir()
-    label_dir.mkdir()
-    selected_gdf = eeg_dir / GDF_PATH.name
-    external_label = label_dir / LABEL_PATH.name
+    selected_gdf, external_label = _external_label_files(
+        tmp_path, event_table=event_table
+    )
     recipe_path = tmp_path / "import-recipe.json"
-    shutil.copyfile(GDF_PATH, selected_gdf)
-    if event_table:
-        # The source vector remains the independent oracle for import and replay.
-        codes = loadmat(LABEL_PATH)["classlabel"].ravel()
-        samples = np.arange(1, len(codes) + 1) * 100
-        savemat(
-            external_label,
-            {"classlabel": np.column_stack((samples, np.zeros_like(codes), codes))},
-        )
-    else:
-        shutil.copyfile(LABEL_PATH, external_label)
     if restore_labels:
         # Removing the auto-detected copy must survive restoring the external one.
-        shutil.copyfile(LABEL_PATH, eeg_dir / LABEL_PATH.name)
+        shutil.copyfile(LABEL_PATH, selected_gdf.parent / LABEL_PATH.name)
     source_bytes = {path: path.read_bytes() for path in (selected_gdf, external_label)}
 
     chooser_calls = _install_file_dialogs(
@@ -792,18 +782,8 @@ def test_outer_async_review_remove_then_readd_keeps_one_real_label_source(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Remove/re-add must survive each real outer rescan without duplication."""
-    if not GDF_PATH.exists() or not LABEL_PATH.exists():
-        pytest.skip("Checked-in A01T GDF/MAT fixtures are unavailable.")
-
-    eeg_dir = tmp_path / "selected-eeg"
-    label_dir = tmp_path / "external-labels"
-    eeg_dir.mkdir()
-    label_dir.mkdir()
-    selected_gdf = eeg_dir / GDF_PATH.name
-    external_label = label_dir / LABEL_PATH.name
+    selected_gdf, external_label = _external_label_files(tmp_path)
     recipe_path = tmp_path / "remove-readd-recipe.json"
-    shutil.copyfile(GDF_PATH, selected_gdf)
-    shutil.copyfile(LABEL_PATH, external_label)
 
     chooser_calls = _install_file_dialogs(
         monkeypatch, selected_gdf, external_label, recipe_path

@@ -190,6 +190,16 @@ def _sequence_choices(gdf_path, label_path, targets, class_map=None):
     }
 
 
+def _preview_sequence(service, gdf_path, label_path, choices):
+    return execute_ok(
+        service,
+        ScanSourceCommand(
+            source_path=gdf_path, source_hint="file", label_sources=[label_path]
+        ),
+        PreviewInterpretationCommand(choices=choices),
+    )
+
+
 def _build_reviewed_label_service(
     stem: str, request: pytest.FixtureRequest
 ) -> ApplicationService:
@@ -202,15 +212,7 @@ def _build_reviewed_label_service(
     service = ApplicationService()
     request.addfinalizer(service.close)
     choices = _sequence_choices(gdf_path, label_path, ["769", "770", "771", "772"])
-    execute_ok(
-        service,
-        ScanSourceCommand(
-            source_path=gdf_path,
-            source_hint="file",
-            label_sources=[label_path],
-        ),
-    )
-    execute_ok(service, PreviewInterpretationCommand(choices=choices))
+    _preview_sequence(service, gdf_path, label_path, choices)
     apply_result = apply_reviewed(service)
 
     assert apply_result.diagnostics["label_apply"]["mode"] == "sequence"
@@ -390,15 +392,7 @@ def test_real_gdf_mat_data_interpretation_product_workflow(tmp_path, request):
         ["769", "770", "771", "772"],
         {"1": "left hand", "2": "right hand", "3": "feet", "4": "tongue"},
     )
-    execute_ok(
-        service,
-        ScanSourceCommand(
-            source_path=gdf_path,
-            source_hint="file",
-            label_sources=[label_path],
-        ),
-    )
-    preview = execute_ok(service, PreviewInterpretationCommand(choices=choices))
+    preview = _preview_sequence(service, gdf_path, label_path, choices)
     placement = preview.diagnostics["preview"]["label_carrier_preview"][0][
         "placement_review"
     ]

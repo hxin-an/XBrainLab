@@ -109,14 +109,6 @@ def test_debug_mode_ui_flow(qtbot, debug_script_file):
 
 def test_tool_debug_session_runs_backend_without_runtime_activation(qtbot, tmp_path):
     """The real diagnostic transport executes tools without loading Granite."""
-    from XBrainLab.backend.study import Study
-    from XBrainLab.llm.agent.controller import LLMController
-    from XBrainLab.ui.components.agent_manager import AgentManager
-    from XBrainLab.ui.components.assistant_runtime_lifecycle import (
-        AssistantRuntimeLifecycle,
-        AssistantRuntimeLifecycleState,
-    )
-
     script_path = tmp_path / "backend-blocked.json"
     script_path.write_text(
         json.dumps(
@@ -137,32 +129,10 @@ def test_tool_debug_session_runs_backend_without_runtime_activation(qtbot, tmp_p
         ),
         encoding="utf-8",
     )
-    app = QApplication.instance()
-    assert isinstance(app, QApplication)
-    app.setProperty("tool_debug_script", str(script_path))
-
-    window = QMainWindow()
-    window.ai_btn = QToolButton(window)
-    window.setCentralWidget(QWidget(window))
-    qtbot.addWidget(window)
-    study = Study()
-
-    def reject_config_load():
-        raise AssertionError("Tool diagnostics must not resolve model settings.")
-
-    runtime = AssistantRuntimeLifecycle(
-        study,
-        controller_factory=lambda current: LLMController(current),
-        config_loader=reject_config_load,
-    )
-    manager = AgentManager(window, study, runtime_lifecycle=runtime)
-    try:
-        manager.init_ui()
-        manager.toggle()
-        assert manager.chat_panel is not None
+    with _diagnostic_chat(qtbot, str(script_path)) as (_, manager, panel, runtime):
         assert runtime.current.backend_mode == "diagnostic"
 
-        qtbot.mouseClick(manager.chat_panel.send_btn, Qt.MouseButton.LeftButton)
+        qtbot.mouseClick(panel.send_btn, Qt.MouseButton.LeftButton)
         qtbot.waitUntil(
             lambda: any(
                 "Training can't start yet" in message["content"]
@@ -178,13 +148,6 @@ def test_tool_debug_session_runs_backend_without_runtime_activation(qtbot, tmp_p
         assert "Running a diagnostic action" not in visible
         assert "Save a valid data splitting specification" not in visible
         assert "Tool Output:" not in visible
-    finally:
-        manager.close()
-        qtbot.waitUntil(
-            lambda: runtime.state is AssistantRuntimeLifecycleState.CLOSED,
-            timeout=10_000,
-        )
-        app.setProperty("tool_debug_script", None)
 
 
 @contextmanager

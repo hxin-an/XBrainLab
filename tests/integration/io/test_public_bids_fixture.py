@@ -19,7 +19,9 @@ from tests.integration.data_interpretation_support import (
     PUBLIC_DATA_DIR,
     apply_reviewed,
     execute_ok,
+    interval_choices,
     mne_bids_choices,
+    normalize_z_score,
     preview_bids,
 )
 from tests.interpretation_choices import class_value_decisions
@@ -254,21 +256,11 @@ def test_public_mne_bids_numeric_trial_type_applies_and_publishes(
         ),
         encoding="utf-8",
     )
-    choices = {
-        "selected_eeg_files": [str(eeg_path.resolve())],
-        "label_carrier_choices": {
-            str(events_path.resolve()): {
-                "label_field": "trial_type",
-                "anchor": "onset",
-                "duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "interval",
-                "value_decisions": class_value_decisions(
-                    {"0.0": "Rest", "1.0": "Target"}
-                ),
-            }
-        },
-    }
+    choices = interval_choices(
+        eeg_path.resolve(),
+        events_path.resolve(),
+        class_value_decisions({"0.0": "Rest", "1.0": "Target"}),
+    )
 
     with closing(ApplicationService()) as service:
         preview_bids(service, bids_root, choices)
@@ -291,13 +283,7 @@ def test_public_mne_bids_numeric_trial_type_applies_and_publishes(
             build_capability_policy(applied.state).get(CommandName.PREPROCESS).enabled
             is True
         )
-        execute_ok(
-            service,
-            PreprocessCommand(
-                operation=PreprocessOperation.NORMALIZE,
-                method="z-score",
-            ),
-        )
+        normalize_z_score(service)
 
 
 def test_public_mne_bids_import_apply_recipe_and_epoch(
@@ -461,13 +447,7 @@ def test_public_mne_bids_import_apply_recipe_and_epoch(
         "events_files"
     ] == [str(MNE_BIDS_EVENTS.resolve())]
 
-    execute_ok(
-        service,
-        PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method="z-score",
-        ),
-    )
+    normalize_z_score(service)
     epoch_result = execute_ok(service, CreateEpochCommand(t_min=0.0, t_max=0.3))
 
     assert epoch_result.state.epoch.available is True

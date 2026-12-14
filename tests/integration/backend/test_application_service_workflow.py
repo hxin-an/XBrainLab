@@ -12,10 +12,15 @@ import numpy as np
 import pytest
 from scipy.io import savemat
 
-from tests.integration.backend.training_inputs import one_epoch, write_synthetic_raw_fif
+from tests.integration.backend.training_inputs import (
+    EXPECTED_SYNTHETIC_SPLIT_25_25_SUMMARY,
+    one_epoch,
+    write_synthetic_raw_fif,
+)
 from tests.integration.data_interpretation_support import (
     execute_ok,
     import_recording_through_interpretation,
+    interval_choices,
     save_trial_split,
 )
 from tests.interpretation_choices import class_value_decisions
@@ -64,19 +69,6 @@ from XBrainLab.backend.load_data.parsed_cache import (
     default_parsed_content_cache,
 )
 from XBrainLab.backend.training.trainer import Trainer
-
-EXPECTED_SYNTHETIC_SPLIT_25_25_SUMMARY = {
-    "count": 1,
-    "train_count": 6,
-    "val_count": 3,
-    "test_count": 3,
-    "audit": {
-        "ok": True,
-        "dataset_count": 1,
-        "issues": [],
-        "truncated_issue_count": 0,
-    },
-}
 
 EXPECTED_SYNTHETIC_SPLIT_20_20_SUMMARY = {
     "count": 1,
@@ -1213,22 +1205,9 @@ def test_data_interpretation_to_deferred_split_workflow_is_non_mocked(
 
 
 def _bids_motor_imagery_preview(eeg_path, events_path):
+    decisions = class_value_decisions({"left": "Left hand", "right": "Right hand"})
     return PreviewInterpretationCommand(
-        choices={
-            "selected_eeg_files": [str(eeg_path)],
-            "label_carrier_choices": {
-                str(events_path): {
-                    "label_field": "trial_type",
-                    "anchor": "onset",
-                    "duration_field": "duration",
-                    "time_model": "seconds",
-                    "placement_method": "interval",
-                    "value_decisions": class_value_decisions(
-                        {"left": "Left hand", "right": "Right hand"}
-                    ),
-                }
-            },
-        },
+        choices=interval_choices(eeg_path, events_path, decisions)
     )
 
 
@@ -1405,25 +1384,7 @@ def test_bids_montage_publication_stales_only_the_old_generation(tmp_path, monke
         assert service.execute(
             ScanSourceCommand(source_path=str(bids_root), source_hint="bids"),
         ).ok
-        assert service.execute(
-            PreviewInterpretationCommand(
-                choices={
-                    "selected_eeg_files": [str(eeg_path)],
-                    "label_carrier_choices": {
-                        str(events_path): {
-                            "label_field": "trial_type",
-                            "anchor": "onset",
-                            "duration_field": "duration",
-                            "time_model": "seconds",
-                            "placement_method": "interval",
-                            "value_decisions": class_value_decisions(
-                                {"left": "Left hand", "right": "Right hand"}
-                            ),
-                        }
-                    },
-                },
-            )
-        ).ok
+        assert service.execute(_bids_motor_imagery_preview(eeg_path, events_path)).ok
         assert service.execute(ValidateInterpretationCommand()).ok
         applied = service.execute(ApplyInterpretationCommand(confirmed=True))
 
@@ -1533,6 +1494,21 @@ def test_reload_recipe_blocks_missing_saved_label_carrier(tmp_path, service_fact
     assert reload_result.state.interpretation.validation_decision == "blocked"
 
 
+def _validate_recipe_remap(service, scan, choices, reload_result):
+    preview_result = service.execute(
+        PreviewInterpretationCommand(
+            scan_id=scan["scan_id"],
+            choices=choices,
+        ),
+    )
+    validation_result = service.execute(ValidateInterpretationCommand())
+
+    assert reload_result.diagnostics["validation_decision"]["decision"] == "blocked"
+    assert preview_result.ok is True
+    assert validation_result.ok is True
+    return preview_result, validation_result
+
+
 def test_reload_recipe_accepts_explicit_label_carrier_remap(tmp_path, service_factory):
     service = service_factory()
     fif_path = write_synthetic_raw_fif(tmp_path)
@@ -1586,17 +1562,9 @@ def test_reload_recipe_accepts_explicit_label_carrier_remap(tmp_path, service_fa
         class_value_decisions({"left": "Remapped left"})
     )
 
-    preview_result = service.execute(
-        PreviewInterpretationCommand(
-            scan_id=scan["scan_id"],
-            choices=choices,
-        ),
+    preview_result, validation_result = _validate_recipe_remap(
+        service, scan, choices, reload_result
     )
-    validation_result = service.execute(ValidateInterpretationCommand())
-
-    assert reload_result.diagnostics["validation_decision"]["decision"] == "blocked"
-    assert preview_result.ok is True
-    assert validation_result.ok is True
     assert validation_result.diagnostics["validation_decision"]["decision"] == (
         "needs_confirmation"
     )
@@ -1658,17 +1626,9 @@ def test_reload_recipe_accepts_explicit_eeg_file_remap(tmp_path, service_factory
         str(old_fif): str(fif_path),
     }
 
-    preview_result = service.execute(
-        PreviewInterpretationCommand(
-            scan_id=scan["scan_id"],
-            choices=choices,
-        ),
+    preview_result, validation_result = _validate_recipe_remap(
+        service, scan, choices, reload_result
     )
-    validation_result = service.execute(ValidateInterpretationCommand())
-
-    assert reload_result.diagnostics["validation_decision"]["decision"] == "blocked"
-    assert preview_result.ok is True
-    assert validation_result.ok is True
     assert validation_result.diagnostics["validation_decision"]["decision"] in {
         "safe",
         "needs_confirmation",

@@ -8,8 +8,13 @@ import pytest
 
 from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
 from tests.integration.data_interpretation_support import (
+    MNE_BIDS_EEG,
+    MNE_BIDS_EVENTS,
+    MNE_BIDS_ROOT,
     bandpass_for_training,
     execute_ok,
+    interval_choices,
+    normalize_z_score,
     save_trial_split,
 )
 from tests.interpretation_choices import class_value_decisions
@@ -19,8 +24,6 @@ from XBrainLab.backend.application import (
     CommandName,
     ConfigureTrainingCommand,
     CreateEpochCommand,
-    PreprocessCommand,
-    PreprocessOperation,
     PreviewInterpretationCommand,
     QueryStateCommand,
     ScanSourceCommand,
@@ -36,15 +39,9 @@ GRAZ_LABELS = (FIXTURE_ROOT / "label" / "A01T.mat").resolve()
 OTHER_GRAZ_LABELS = [
     (FIXTURE_ROOT / "label" / f"{stem}.mat").resolve() for stem in ("A02T", "A03T")
 ]
-PUBLIC_BIDS_ROOT = (PUBLIC_FIXTURE_ROOT / "mne-bids-tiny-eeg").resolve()
-PUBLIC_BIDS_EEG = (
-    PUBLIC_BIDS_ROOT
-    / "sub-01"
-    / "ses-eeg"
-    / "eeg"
-    / "sub-01_ses-eeg_task-rest_eeg.vhdr"
-)
-PUBLIC_BIDS_EVENTS = PUBLIC_BIDS_EEG.with_name("sub-01_ses-eeg_task-rest_events.tsv")
+PUBLIC_BIDS_ROOT = MNE_BIDS_ROOT.resolve()
+PUBLIC_BIDS_EEG = PUBLIC_BIDS_ROOT / MNE_BIDS_EEG.relative_to(MNE_BIDS_ROOT)
+PUBLIC_BIDS_EVENTS = PUBLIC_BIDS_ROOT / MNE_BIDS_EVENTS.relative_to(MNE_BIDS_ROOT)
 PHYSIONET_MOTOR_EDF = (PUBLIC_FIXTURE_ROOT / "physionet-eegmmidb-S008R04.edf").resolve()
 
 GRAZ_CLASS_NAMES = {
@@ -222,24 +219,16 @@ def test_public_bids_reaches_epoch_and_split_configuration_readiness(
 
     service = ApplicationService()
     request.addfinalizer(lambda: _close_service(service))
-    choices = {
-        "selected_eeg_files": [str(PUBLIC_BIDS_EEG)],
-        "label_carrier_choices": {
-            str(PUBLIC_BIDS_EVENTS): {
-                "label_field": "trial_type",
-                "anchor": "onset",
-                "duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "interval",
-                "value_decisions": class_value_decisions(
-                    {
-                        "show_stimulus": "show_stimulus",
-                        "start_experiment": "start_experiment",
-                    }
-                ),
+    choices = interval_choices(
+        PUBLIC_BIDS_EEG,
+        PUBLIC_BIDS_EVENTS,
+        class_value_decisions(
+            {
+                "show_stimulus": "show_stimulus",
+                "start_experiment": "start_experiment",
             }
-        },
-    }
+        ),
+    )
 
     scan = execute_ok(
         service,
@@ -272,13 +261,7 @@ def test_public_bids_reaches_epoch_and_split_configuration_readiness(
         PUBLIC_BIDS_EEG
     )
 
-    execute_ok(
-        service,
-        PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method="z-score",
-        ),
-    )
+    normalize_z_score(service)
     epoch = execute_ok(
         service,
         CreateEpochCommand(

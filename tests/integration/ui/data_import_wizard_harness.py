@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFrame,
     QLabel,
     QLineEdit,
@@ -24,7 +25,6 @@ from PyQt6.QtWidgets import (
 )
 from pytestqt.exceptions import TimeoutError as QtBotTimeoutError
 
-from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
 from tests.integration.data_interpretation_support import execute_ok
 from tests.integration.ui.modal_helpers import visible_modal_dialog
 from XBrainLab.backend.application import (
@@ -52,15 +52,29 @@ STEP_TITLES = (
     "Match Labels",
     "Review and Import",
 )
-PUBLIC_BIDS_ROOT = resolve_public_fixture_dir() / "mne-bids-tiny-eeg"
-PUBLIC_BIDS_EEG = (
-    PUBLIC_BIDS_ROOT
-    / "sub-01"
-    / "ses-eeg"
-    / "eeg"
-    / "sub-01_ses-eeg_task-rest_eeg.vhdr"
-)
-PUBLIC_BIDS_EVENTS = PUBLIC_BIDS_EEG.with_name("sub-01_ses-eeg_task-rest_events.tsv")
+
+
+def install_file_chooser(
+    monkeypatch: pytest.MonkeyPatch, eeg: Path, *, label: Path | None = None
+) -> list[str]:
+    calls: list[str] = []
+
+    def choose_files(
+        _parent: QWidget,
+        title: str,
+        _directory: str,
+        _filter_text: str,
+        **_kwargs: Any,
+    ) -> tuple[list[str], str]:
+        calls.append(title)
+        if title == "Choose EEG files":
+            return [str(eeg)], ""
+        if title == "Load label file" and label is not None:
+            return [str(label)], ""
+        raise AssertionError(f"Unexpected file chooser: {title}")
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", staticmethod(choose_files))
+    return calls
 
 
 def visible_step_text(dialog: DataInterpretationPreviewDialog) -> str:
