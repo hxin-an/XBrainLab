@@ -1,5 +1,3 @@
-from threading import Event
-
 import mne
 import numpy as np
 import pytest
@@ -23,8 +21,10 @@ from XBrainLab.backend.preprocessor.time_epoch import (
 def test_epoch_selection_returns_one_trial_and_preserves_source(recording, events):
     raw = recording(events)
     result = TimeEpoch([raw]).data_preprocess(None, ["Event1"], -0.1, 0.5)[0]
-    np.testing.assert_array_equal(result.get_mne().events, [[1000, 0, 1]])
-    assert result.get_mne().event_id == {"Event1": 1}
+    epochs = result.get_mne()
+    assert isinstance(epochs, mne.BaseEpochs)
+    np.testing.assert_array_equal(epochs.events, [[1000, 0, 1]])
+    assert epochs.event_id == {"Event1": 1}
     assert raw.is_raw()
     np.testing.assert_array_equal(raw.get_event_list()[0], events)
 
@@ -33,17 +33,19 @@ def test_resource_and_boundary_counts_match_inclusive_mne_samples(recording):
     # Rounding the duration instead of both endpoints would give 26 samples.
     raw = recording(((13, 0, 2), (100, 0, 1), (986, 0, 2)), sfreq=126, samples=1000)
     selection = {"Event2": 99}  # The recording owns the numeric code.
-    window = {"tmin": -0.1, "tmax": 0.1}
+    start, end = -0.1, 0.1
     estimate = ResourceChecker.estimate_epoch_ram(
-        [raw], selected_event_names=selection, **window
+        [raw], selected_event_names=selection, tmin=start, tmax=end
     )
-    summary = summarize_epoch_boundaries([raw], selection, **window)
-    epochs = TimeEpoch([raw]).data_preprocess(None, selection, **window)[0].get_mne()
+    summary = summarize_epoch_boundaries([raw], selection, tmin=start, tmax=end)
+    epochs = TimeEpoch([raw]).data_preprocess(None, selection, start, end)[0].get_mne()
+    assert isinstance(epochs, mne.BaseEpochs)
+    data = epochs.get_data()
 
     assert summary.selected_event_count == estimate["selected_event_count"] == 2
     assert summary.excluded_event_count == 0
-    assert epochs.get_data().shape == (2, 1, 27)
-    assert estimate["epoch_payload_bytes"] == epochs.get_data().nbytes
+    assert data.shape == (2, 1, 27)
+    assert estimate["epoch_payload_bytes"] == data.nbytes
     np.testing.assert_array_equal(epochs.events[:, 0], [13, 986])
 
 
@@ -66,17 +68,24 @@ def test_epoch_excludes_boundary_trials_only_after_review(recording):
         summary.remaining_event_count,
     ) == (2, 1, 1)
     result = TimeEpoch([raw]).data_preprocess(*args, allow_boundary_drop=True)[0]
-    np.testing.assert_array_equal(result.get_mne().events, [[1000, 0, 1]])
+    epochs = result.get_mne()
+    assert isinstance(epochs, mne.BaseEpochs)
+    np.testing.assert_array_equal(epochs.events, [[1000, 0, 1]])
     assert raw.is_raw()
     np.testing.assert_array_equal(raw.get_event_list()[0][:, 0], [1000, 9500])
 
 
 def test_epoch_rejects_when_mne_drops_every_selected_event(recording):
     raw = recording()
-    raw.get_mne().set_annotations(mne.Annotations([0.0], [10.0], ["BAD_motion"]))
+    source = raw.get_mne()
+    assert isinstance(source, mne.io.BaseRaw)
+    original = source.get_data()
+    source.set_annotations(mne.Annotations([0.0], [10.0], ["BAD_motion"]))
     with pytest.raises(ValueError, match="No usable epochs remain"):
         TimeEpoch([raw]).data_preprocess(None, ["Event1"], -0.1, 0.5)
     assert raw.is_raw()
+    assert raw.get_mne() is source
+    np.testing.assert_array_equal(source.get_data(), original)
     assert raw.get_preprocess_history() == []
 
 
@@ -89,24 +98,9 @@ def test_time_epoch_requires_one_sampling_frequency(recording):
 
 
 def test_multi_recording_epoch_reports_progress_and_cancels_between_records(recording):
-    rows = [recording() for _ in range(3)]
-
-    entered_second_recording = Event()
-    release_second_recording = Event()
-    processed_recordings: list[int] = []
-
-    class CancellableTimeEpoch(TimeEpoch):
-        def _data_preprocess(self, *_args, **_kwargs):
-            processed_recordings.append(len(processed_recordings))
-            if len(processed_recordings) == 2:
-                entered_second_recording.set()
-                assert release_second_recording.wait(timeout=2.0)
-
     cancel_during_second_recording(
         OwnedWorkKind.EPOCH,
         "Creating EEG epochs",
-        entered_second_recording,
-        release_second_recording,
-        lambda: CancellableTimeEpoch(rows).data_preprocess(None, ["Event1"], -0.1, 0.5),
+        recording(),
+        lambda rows: TimeEpoch(rows).data_preprocess(None, ["Event1"], -0.1, 0.5),
     )
-    assert processed_recordings == [0, 1]

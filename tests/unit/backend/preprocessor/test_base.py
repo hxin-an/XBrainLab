@@ -13,6 +13,8 @@ from XBrainLab.backend.application.owned_work import (
 )
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.preprocessor.base import PreprocessBase
+from XBrainLab.backend.preprocessor.channel_selection import ChannelSelection
+from XBrainLab.backend.preprocessor.time_epoch import TimeEpoch
 
 
 def test_base(raw):
@@ -26,7 +28,7 @@ def test_base(raw):
         base.get_preprocess_desc()
 
     with pytest.raises(NotImplementedError):
-        base._data_preprocess(None)
+        base._data_preprocess(raw)
 
 
 def test_inherit(raw):
@@ -47,32 +49,12 @@ def test_inherit(raw):
 
 
 def test_multi_recording_preprocess_reports_progress_and_stops_at_checkpoint(raw):
-    entered_second_recording = Event()
-    release_second_recording = Event()
-    processed_subjects: list[str] = []
-
-    class CancellablePreprocessor(PreprocessBase):
-        def get_preprocess_desc(self, *_args, **_kwargs):
-            return "cancellable preprocess"
-
-        def _data_preprocess(self, preprocessed_data, *_args, **_kwargs):
-            processed_subjects.append(preprocessed_data.get_subject_name())
-            if len(processed_subjects) == 2:
-                entered_second_recording.set()
-                assert release_second_recording.wait(timeout=2.0)
-
-    rows = [raw, raw.copy(), raw.copy()]
-    for index, row in enumerate(rows):
-        row.set_subject_name(str(index))
     cancel_during_second_recording(
         OwnedWorkKind.PREPROCESS,
         "Preprocessing EEG recordings",
-        entered_second_recording,
-        release_second_recording,
-        lambda: CancellablePreprocessor(rows).data_preprocess(),
+        raw,
+        lambda rows: ChannelSelection(rows).data_preprocess(["Fp1"]),
     )
-    assert processed_subjects == ["0", "1"]
-    assert all(row.get_preprocess_history() == [] for row in rows)
 
 
 @pytest.mark.parametrize(
@@ -182,7 +164,7 @@ def test_parallel_failure_drains_started_workers_without_admitting_more(raw):
         def _data_preprocess(self, row, *_args, **_kwargs):
             subject = row.get_subject_name()
             started.append(subject)
-            row.get_mne()._data[:] = 42.0
+            row.get_mne()[:, :] = 42.0
             if subject == "0":
                 assert second_started.wait(timeout=2.0)
                 first_failed.set()
@@ -220,13 +202,15 @@ def test_parallel_failure_drains_started_workers_without_admitting_more(raw):
         assert row.get_preprocess_history() == []
 
 
-def test_invalid_batch_is_rejected_before_copy_or_event_scan(raw):
-    from XBrainLab.backend.preprocessor.time_epoch import TimeEpoch
+class InvalidRecording:
+    def __deepcopy__(self, _memo):
+        raise AssertionError("Invalid input must be rejected before copying EEG")
 
-    class InvalidRecording:
-        def __deepcopy__(self, _memo):
-            raise AssertionError("Invalid input must be rejected before copying EEG")
 
+@pytest.mark.parametrize(
+    "invalid", [InvalidRecording(), None], ids=["foreign", "missing"]
+)
+def test_invalid_batch_is_rejected_before_copy_or_event_scan(raw, invalid):
     with pytest.raises(TypeError, match="preprocessed_data_list"):
-        TimeEpoch([raw, InvalidRecording()])
+        TimeEpoch([raw, invalid])
     assert not raw.get_event_summary(allow_scan=False)["scanned"]

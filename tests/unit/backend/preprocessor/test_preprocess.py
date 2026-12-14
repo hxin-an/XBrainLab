@@ -6,20 +6,30 @@ from XBrainLab.backend import preprocessor
 from XBrainLab.backend.dataset.recording import Raw
 
 
+def _four_events(onsets):
+    events = np.array([[sample, 0, code] for code, sample in enumerate(onsets, 1)])
+    return events, {"a": 1, "b": 2, "c": 3, "d": 4}
+
+
 @pytest.fixture
 def epoch(raw):
-    events = np.array([[1, 0, 1], [2, 0, 2], [3, 0, 3], [4, 0, 4]])
-    event_id = {"a": 1, "b": 2, "c": 3, "d": 4}
     epochs = mne.Epochs(
-        raw.get_mne(), events, event_id, tmin=0, tmax=5, baseline=None, preload=True
+        raw.get_mne(),
+        *_four_events([1, 2, 3, 4]),
+        tmin=0,
+        tmax=5,
+        baseline=None,
+        preload=True,
     )
     return Raw(raw.get_filepath(), epochs)
 
 
-# edit event
-@pytest.mark.parametrize("target", ["raw", "epoch"])
-def test_channel_selection(target, request):
-    target = request.getfixturevalue(target)
+@pytest.fixture(params=["raw", "epoch"])
+def target(request):
+    return request.getfixturevalue(request.param)
+
+
+def test_channel_selection(target):
     processor = preprocessor.ChannelSelection([target])
 
     with pytest.raises(ValueError):
@@ -32,49 +42,31 @@ def test_channel_selection(target, request):
     assert result.get_preprocess_history()[0] == "Select 2 Channel"
 
 
-# filtering
-@pytest.mark.parametrize("target_str", ["raw", "epoch"])
-def test_filtering(target_str, request):
-    target = request.getfixturevalue(target_str)
-    processor = preprocessor.Filtering([target])
-    fs = 100
-    processor.data_preprocess(1, fs)
-    result = processor.get_preprocessed_data_list()[0]
+def test_filtering(target):
+    result = preprocessor.Filtering([target]).data_preprocess(1, 100)[0]
     assert target.get_filter_range() == (0, 250)
-    assert result.get_filter_range() == (1, fs)
-    assert result.get_preprocess_history()[0] == "Filtering 1 ~ " + str(fs) + " Hz"
+    assert result.get_filter_range() == (1, 100)
+    assert result.get_preprocess_history()[0] == "Filtering 1 ~ 100 Hz"
 
 
-# resample
-@pytest.mark.parametrize("target_str", ["raw", "epoch"])
-def test_resample(target_str, request):
-    target = request.getfixturevalue(target_str)
-    processor = preprocessor.Resample([target])
-    fs = 50
-    processor.data_preprocess(fs)
-    result = processor.get_preprocessed_data_list()[0]
+def test_resample(target):
+    continuous = isinstance(target.get_mne(), mne.io.BaseRaw)
+    result = preprocessor.Resample([target]).data_preprocess(50)[0]
     assert target.get_sfreq() == 500
-    assert result.get_sfreq() == fs
-    assert result.get_preprocess_history()[-1] == "Resample to " + str(fs) + "Hz"
+    assert result.get_sfreq() == 50
+    assert result.get_preprocess_history()[-1] == "Resample to 50Hz"
 
-    events = np.array([[15, 0, 1], [20, 0, 2], [30, 0, 3], [40, 0, 4]])
-    event_id = {"a": 1, "b": 2, "c": 3, "d": 4}
-    # add event
-    target.set_event(events, event_id)
-
-    processor = preprocessor.Resample([target])
-    fs = 100
-    processor.data_preprocess(fs)
-    result = processor.get_preprocessed_data_list()[0]
-    assert result.get_sfreq() == fs
-    assert result.get_preprocess_history()[-1] == "Resample to " + str(fs) + "Hz"
-    # onset doesn't matter for already epoched data
-    if target_str == "raw":
+    events, labels = _four_events([15, 20, 30, 40])
+    target.set_event(events, labels)
+    result = preprocessor.Resample([target]).data_preprocess(100)[0]
+    assert result.get_sfreq() == 100
+    assert result.get_preprocess_history()[-1] == "Resample to 100Hz"
+    # Only continuous recordings have event positions on the resampled grid.
+    if continuous:
         new_events, _ = result.get_event_list()
-        assert np.allclose(new_events[:, 0] * 5, events[:, 0])
+        np.testing.assert_allclose(new_events[:, 0] * 5, events[:, 0])
 
 
-# epoch
 @pytest.mark.parametrize("method", [preprocessor.TimeEpoch, preprocessor.WindowEpoch])
 def test_epoch_wrong_type(method, epoch):
     with pytest.raises(ValueError, match=r"Only raw data can be epoched, got epochs"):
@@ -88,83 +80,63 @@ def test_epoch_wrong_events(method, raw):
 
 
 def test_sliding_epoch_error(raw):
-    events = np.array([[1, 0, 1], [2, 0, 2], [3, 0, 3], [4, 0, 4]])
-    event_id = {"a": 1, "b": 2, "c": 3, "d": 4}
-    raw.set_event(events, event_id)
+    raw.set_event(*_four_events([1, 2, 3, 4]))
     with pytest.raises(ValueError, match=r"Should only contain single event label.*"):
         preprocessor.WindowEpoch([raw])
 
 
-# time epoch
 @pytest.fixture
 def annotated_raw():
-    info = mne.create_info(ch_names=["Fp1", "Fp2"], sfreq=1, ch_types="eeg")
-    data = np.array(
-        [[1, 3, 5, 7, 9, 11, 13, 15, 17, 19], [2, 4, 6, 8, 10, 12, 14, 16, 18, 20]]
+    info = mne.create_info(["Fp1", "Fp2"], sfreq=1, ch_types="eeg")
+    # Interleaved odd and even samples identify both the channel and the time.
+    data = np.arange(1, 21).reshape(10, 2).T
+    source = Raw(
+        "tests/test_data/sub-01_ses-01_task-rest_eeg.fif", mne.io.RawArray(data, info)
     )
-    mne_raw = mne.io.RawArray(data, info)
-    annotated_raw = Raw("tests/test_data/sub-01_ses-01_task-rest_eeg.fif", mne_raw)
-    events = np.array([[1, 0, 1], [3, 0, 2], [5, 0, 3], [7, 0, 4]])
-    event_id = {"a": 1, "b": 2, "c": 3, "d": 4}
-    annotated_raw.set_event(events, event_id)
-    return annotated_raw
+    source.set_event(*_four_events([1, 3, 5, 7]))
+    return source
 
 
-def test_time_epoch_without_baseline(annotated_raw):
-    processor = preprocessor.TimeEpoch([annotated_raw])
-    processor.data_preprocess(
-        baseline=None, selected_event_names=["a", "b", "c", "d"], tmin=0, tmax=1
-    )
-    result = processor.get_preprocessed_data_list()[0]
-    assert list(result.get_event_list()[1]) == ["a", "b", "c", "d"]
-    assert result.get_mne().get_data().shape == (4, 2, 2)
-    assert np.allclose(
-        result.get_mne().get_data(),
-        np.array(
+@pytest.mark.parametrize(
+    "baseline, expected",
+    [
+        (
+            None,
             [
                 [[3, 5], [4, 6]],
                 [[7, 9], [8, 10]],
                 [[11, 13], [12, 14]],
                 [[15, 17], [16, 18]],
-            ]
+            ],
         ),
-    )
-    assert (
-        result.get_preprocess_history()[0] == "Epoching 0 ~ 1 by event (None baseline)"
-    )
-
-
-def test_time_epoch_with_baseline(annotated_raw):
-    processor = preprocessor.TimeEpoch([annotated_raw])
-    processor.data_preprocess(
-        baseline=(-1, 0), selected_event_names=["a", "b", "c", "d"], tmin=0, tmax=1
-    )
-    result = processor.get_preprocessed_data_list()[0]
+        ((-1, 0), [[[0, 2], [0, 2]]] * 4),
+    ],
+    ids=["without-baseline", "with-baseline"],
+)
+def test_time_epoch(annotated_raw, baseline, expected):
+    result = preprocessor.TimeEpoch([annotated_raw]).data_preprocess(
+        baseline=baseline, selected_event_names=["a", "b", "c", "d"], tmin=0, tmax=1
+    )[0]
     assert list(result.get_event_list()[1]) == ["a", "b", "c", "d"]
-    assert result.get_mne().get_data().shape == (4, 2, 2)
-    assert np.allclose(
-        result.get_mne().get_data(),
-        np.array(
-            [[[0, 2], [0, 2]], [[0, 2], [0, 2]], [[0, 2], [0, 2]], [[0, 2], [0, 2]]]
-        ),
-    )
+    data = result.get_mne().get_data()
+    assert data.shape == (4, 2, 2)
+    np.testing.assert_allclose(data, expected)
     assert (
         result.get_preprocess_history()[0]
-        == "Epoching 0 ~ 1 by event ((-1, 0) baseline)"
+        == f"Epoching 0 ~ 1 by event ({baseline} baseline)"
     )
 
 
 def test_window_epoch(annotated_raw):
-    events = np.array([[0, 0, 1]])
-    event_id = {"a": 1}
-    annotated_raw.set_event(events, event_id)
-    processor = preprocessor.WindowEpoch([annotated_raw])
-    processor.data_preprocess(duration=2, overlap=1)
-    result = processor.get_preprocessed_data_list()[0]
+    annotated_raw.set_event(np.array([[0, 0, 1]]), {"a": 1})
+    result = preprocessor.WindowEpoch([annotated_raw]).data_preprocess(
+        duration=2, overlap=1
+    )[0]
     assert list(result.get_event_list()[1]) == ["a"]
-    assert result.get_mne().get_data().shape == (9, 2, 2)
-    assert np.allclose(
-        result.get_mne().get_data(),
+    data = result.get_mne().get_data()
+    assert data.shape == (9, 2, 2)
+    np.testing.assert_allclose(
+        data,
         np.array(
             [
                 [[1, 3], [2, 4]],
@@ -185,14 +157,9 @@ def test_window_epoch(annotated_raw):
     )
 
 
-# normalization
-def test_raw_normalization_is_deferred_without_reading_recording_statistics(
-    raw,
-):
+def test_raw_normalization_is_deferred_without_reading_recording_statistics(raw):
     original = raw.get_mne().get_data().copy()
-    processor = preprocessor.Normalize([raw])
-    processor.data_preprocess("z score")
-    result = processor.get_preprocessed_data_list()[0]
+    result = preprocessor.Normalize([raw]).data_preprocess("z score")[0]
 
     np.testing.assert_array_equal(result.get_mne().get_data(), original)
     assert result.get_runtime_detail("normalization") == {
@@ -232,28 +199,19 @@ def test_pending_raw_normalization_is_applied_after_event_epoching(annotated_raw
     ]
 
 
-def test_epoched_z_score_normalization_is_per_epoch_and_channel(epoch):
-    processor = preprocessor.Normalize([epoch])
-    processor.data_preprocess("z-score")
-    result = processor.get_preprocessed_data_list()[0]
-
+@pytest.mark.parametrize(
+    "method, name, first_stat, second_stat",
+    [("z-score", "z score", np.mean, np.std), ("min-max", "minmax", np.min, np.max)],
+    ids=["z-score", "min-max"],
+)
+def test_epoched_normalization_is_per_epoch_and_channel(
+    epoch, method, name, first_stat, second_stat
+):
+    result = preprocessor.Normalize([epoch]).data_preprocess(method)[0]
     data = result.get_mne().get_data()
-    assert np.allclose(data.mean(axis=-1), 0, atol=1e-7)
-    assert np.allclose(data.std(axis=-1), 1, atol=1e-7)
+    assert np.allclose(first_stat(data, axis=-1), 0, atol=1e-7)
+    assert np.allclose(second_stat(data, axis=-1), 1, atol=1e-7)
     assert result.get_runtime_detail("normalization")["requested_on"] == "epochs"
     assert result.get_preprocess_history()[-1] == (
-        "z score normalization applied independently per epoch and channel"
-    )
-
-
-def test_epoched_minmax_normalization_is_per_epoch_and_channel(epoch):
-    processor = preprocessor.Normalize([epoch])
-    processor.data_preprocess("min-max")
-    result = processor.get_preprocessed_data_list()[0]
-
-    data = result.get_mne().get_data()
-    assert np.allclose(data.min(axis=-1), 0, atol=1e-7)
-    assert np.allclose(data.max(axis=-1), 1, atol=1e-7)
-    assert result.get_preprocess_history()[-1] == (
-        "minmax normalization applied independently per epoch and channel"
+        f"{name} normalization applied independently per epoch and channel"
     )

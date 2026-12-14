@@ -24,7 +24,9 @@ def test_resample_keeps_last_sample_event_inside_recording(first_samp):
     result = Resample([source]).data_preprocess(10.0)[0]
 
     events, event_ids = result.get_event_list()
-    assert events[0, 0] == result.get_mne().last_samp
+    resampled = result.get_mne()
+    assert isinstance(resampled, mne.io.BaseRaw)
+    assert events[0, 0] == resampled.last_samp
     assert event_ids == {"cue": 7}
     np.testing.assert_array_equal(events[:, 1:], source_events[:, 1:])
     np.testing.assert_array_equal(source.get_event_list()[0], source_events)
@@ -33,8 +35,11 @@ def test_resample_keeps_last_sample_event_inside_recording(first_samp):
 
 def test_epoch_resample_rejects_changed_event_grid_without_mutating_source(monkeypatch):
     epoched = reviewed_rest_epoch()
-    events = epoched.get_mne().events.copy()
-    metadata = epoched.get_mne().metadata.copy()
+    source = epoched.get_mne()
+    assert isinstance(source, mne.BaseEpochs)
+    assert source.metadata is not None
+    events = source.events.copy()
+    metadata = source.metadata.copy()
     original_resample = mne.BaseEpochs.resample
 
     def change_event_grid(epochs, *args, **kwargs):
@@ -47,8 +52,9 @@ def test_epoch_resample_rejects_changed_event_grid_without_mutating_source(monke
         Resample([epoched]).data_preprocess(50.0)
 
     assert epoched.get_sfreq() == 100.0
-    np.testing.assert_array_equal(epoched.get_mne().events, events)
-    assert epoched.get_mne().metadata.equals(metadata)
+    assert epoched.get_mne() is source
+    np.testing.assert_array_equal(source.events, events)
+    assert source.metadata is not None and source.metadata.equals(metadata)
     assert len(epoched.get_preprocess_history()) == 1
 
 
@@ -77,7 +83,7 @@ def test_resample_without_events_keeps_recording_unlabelled(recording):
 
 def test_resample_rejects_tail_nonfinite_before_fft_spreads_it(recording):
     raw = recording()
-    raw.get_mne()._data[0, -127:] = np.nan
+    raw.get_mne()[0, -127:] = np.nan
     original = raw.get_mne().get_data()
     with pytest.raises(
         ValueError, match=r"Resampling requires finite EEG data.*BAD_nonfinite"
