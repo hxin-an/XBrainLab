@@ -70,20 +70,20 @@ def verify(tmp_path, source_provenance):
         "absent",
         "empty",
         "duplicate",
-        "failed",
-        "missing",
-        "protocol",
-        "reload",
-        "summary",
-        "false-missing",
-        "boundary-datasets",
-        "boundary-reload",
+        pytest.param((0, {"status": "failed"}), id="failed"),
+        pytest.param((0, {"status": "missing"}), id="missing"),
+        pytest.param((0, {"protocol": "import-preprocess-only"}), id="protocol"),
+        pytest.param((0, {"artifacts_reloaded": False}), id="reload"),
+        pytest.param(("summary", {"passed_required_case_count": 999}), id="summary"),
+        pytest.param(("summary", {"missing": False}), id="false-missing"),
+        pytest.param((-1, {"dataset_count": 1}), id="boundary-datasets"),
+        pytest.param((-1, {"artifacts_reloaded": True}), id="boundary-reload"),
         "malformed-row",
-        "malformed-config",
-        "invalid-status",
-        "no-datasets",
-        "malformed-reload",
-        "unconfigured",
+        pytest.param(("summary", {"configured_case_ids": None}), id="malformed-config"),
+        pytest.param((0, {"status": "invalid-status"}), id="invalid-status"),
+        pytest.param((0, {"dataset_count": 0}), id="no-datasets"),
+        pytest.param((0, {"artifacts_reloaded": "yes"}), id="malformed-reload"),
+        pytest.param(("summary", {"configured_case_ids": []}), id="unconfigured"),
         "extra-result",
         "swapped-source",
         "missing-source",
@@ -96,43 +96,26 @@ def test_public_ci_consumer_checks_actual_cases(
 
     payload = build_snapshot()
     result_path = tmp_path / "public.json"
-    if damage == "absent":
+    rows = payload["results"]
+    if isinstance(damage, tuple):
+        target, change = damage
+        record = payload["summary"] if target == "summary" else rows[target]
+        record.update(change)
+    elif damage == "absent":
         payload.pop("results")
     elif damage == "empty":
-        payload["results"] = []
+        rows.clear()
     elif damage == "duplicate":
-        payload["results"].append(dict(payload["results"][0]))
-    elif damage in {"failed", "missing", "invalid-status"}:
-        payload["results"][0]["status"] = damage
-    elif damage == "protocol":
-        payload["results"][0]["protocol"] = "import-preprocess-only"
-    elif damage == "reload":
-        payload["results"][0]["artifacts_reloaded"] = False
-    elif damage == "summary":
-        payload["summary"]["passed_required_case_count"] = 999
-    elif damage == "false-missing":
-        payload["summary"]["missing"] = False
-    elif damage == "boundary-datasets":
-        payload["results"][-1]["dataset_count"] = 1
-    elif damage == "boundary-reload":
-        payload["results"][-1]["artifacts_reloaded"] = True
+        rows.append(dict(rows[0]))
     elif damage == "malformed-row":
-        payload["results"][0] = None
-    elif damage == "malformed-config":
-        payload["summary"]["configured_case_ids"] = None
-    elif damage == "no-datasets":
-        payload["results"][0]["dataset_count"] = 0
-    elif damage == "malformed-reload":
-        payload["results"][0]["artifacts_reloaded"] = "yes"
-    elif damage == "unconfigured":
-        payload["summary"]["configured_case_ids"] = []
+        rows[0] = None
     elif damage == "swapped-source":
         for key in ("filename", "source_family"):
-            payload["results"][1][key] = payload["results"][0][key]
+            rows[1][key] = rows[0][key]
     elif damage == "missing-source":
-        del payload["results"][1]["source_family"]
+        del rows[1]["source_family"]
     elif damage == "extra-result":
-        payload["results"].append({**payload["results"][0], "name": "unregistered"})
+        rows.append({**rows[0], "name": "unregistered"})
     result_path.write_text(json.dumps(payload), encoding="utf-8")
 
     failures = verify([("public-cross-source", result_path)])
