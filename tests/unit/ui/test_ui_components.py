@@ -169,6 +169,7 @@ class TestMetricsBarChart:
         qtbot.addWidget(w)
         assert w.canvas is not None
         w.update_plot({0: {"precision": 0.8, "recall": 0.7, "f1-score": 0.75}})
+        assert w.ax is not None
         assert len(w.ax.patches) == 3
         draws: list[object] = []
         w.canvas.mpl_connect("draw_event", draws.append)
@@ -177,6 +178,7 @@ class TestMetricsBarChart:
 
         assert len(draws) == 1
         assert not w.canvas._draw_pending
+        assert w.ax is not None
         assert not w.ax.patches
         assert [text.get_text() for text in w.ax.texts] == ["No Data Available"]
 
@@ -268,6 +270,7 @@ class TestMetricsBarChart:
 
         draw.assert_called_once_with()
         error_logger.assert_not_called()
+        assert w.ax is not None
         assert len(w.ax.patches) == 6
 
     def test_update_plot_styles_per_class_metric_text_for_dark_theme(self, qtbot):
@@ -283,6 +286,7 @@ class TestMetricsBarChart:
             },
         )
 
+        assert w.ax is not None
         legend = w.ax.legend_
         assert legend is not None
         assert {text.get_color() for text in legend.get_texts()} == {Theme.TEXT_PRIMARY}

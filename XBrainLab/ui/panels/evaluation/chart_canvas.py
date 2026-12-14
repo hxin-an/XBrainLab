@@ -3,6 +3,7 @@
 from contextlib import suppress
 from math import ceil
 
+import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 from PyQt6.QtCore import QPointF
 from PyQt6.QtGui import QWheelEvent
@@ -118,31 +119,56 @@ class EvaluationChartCanvas(OwnedDrawFigureCanvas):
             self.draw()
 
 
-def add_chart_placeholder(
-    parent: QWidget, figure: Figure, message: str
-) -> tuple[QVBoxLayout, EvaluationChartCanvas]:
-    """Install the initial figure and its scrollable plot area."""
-    container = QWidget()
-    plot_layout = QVBoxLayout(container)
-    plot_layout.setContentsMargins(0, 0, 0, 0)
-    canvas = EvaluationChartCanvas(figure)
-    axis = figure.add_subplot(111)
-    Theme.apply_matplotlib_dark_theme(figure, ax=axis)
-    axis.text(0.5, 0.5, message, color=Theme.TEXT_SECONDARY, ha="center", va="center")
-    axis.axis("off")
-    plot_layout.addWidget(canvas)
+class _EvaluationChart(QWidget):
+    """Own the scroll area, the current figure and its pending Qt draws."""
 
-    scroll = QScrollArea()
-    scroll.setFrameShape(QFrame.Shape.NoFrame)
-    scroll.setWidgetResizable(True)
-    scroll.setWidget(container)
-    layout = QVBoxLayout(parent)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.addWidget(scroll)
-    return plot_layout, canvas
+    placeholder: str
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        figure = Figure(figsize=(5, 4), dpi=100)
+        container = QWidget()
+        plot_layout = QVBoxLayout(container)
+        plot_layout.setContentsMargins(0, 0, 0, 0)
+        canvas = EvaluationChartCanvas(figure)
+        axis = figure.add_subplot(111)
+        Theme.apply_matplotlib_dark_theme(figure, ax=axis)
+        axis.text(
+            0.5,
+            0.5,
+            self.placeholder,
+            color=Theme.TEXT_SECONDARY,
+            ha="center",
+            va="center",
+        )
+        axis.axis("off")
+        plot_layout.addWidget(canvas)
+
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(container)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(scroll)
+        self.plot_layout = plot_layout
+        self.fig: Figure | None = figure
+        self.canvas: EvaluationChartCanvas | None = canvas
+
+    def cleanup(self) -> None:
+        """Stop painting before closing or replacing the figure."""
+        _clear_chart_layout(self.plot_layout)
+        self.canvas = None
+        if self.fig is not None:
+            plt.close(self.fig)
+            self.fig = None
+
+    def closeEvent(self, event):  # noqa: N802
+        self.cleanup()
+        super().closeEvent(event)
 
 
-def clear_chart_layout(layout: QVBoxLayout) -> None:
+def _clear_chart_layout(layout: QVBoxLayout) -> None:
     """Quiesce painting before a detached canvas can appear as a native window."""
     while layout.count():
         item = layout.takeAt(layout.count() - 1)

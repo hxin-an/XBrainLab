@@ -6,18 +6,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.figure import Figure
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QLabel, QWidget
+from PyQt6.QtWidgets import QLabel
 
 from XBrainLab.backend.application import EvaluationRenderData
 from XBrainLab.backend.evaluation.metrics import calculate_confusion
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.styles.theme import Theme
 
-from .chart_canvas import (
-    EvaluationChartCanvas,
-    add_chart_placeholder,
-    clear_chart_layout,
-)
+from .chart_canvas import EvaluationChartCanvas, _EvaluationChart
 
 CONFUSION_MATRIX_LOAD_FAILED_TEXT = (
     "Confusion matrix could not be displayed. "
@@ -25,36 +21,10 @@ CONFUSION_MATRIX_LOAD_FAILED_TEXT = (
 )
 
 
-class ConfusionMatrixWidget(QWidget):
-    """Widget for rendering a confusion matrix plot.
+class ConfusionMatrixWidget(_EvaluationChart):
+    """Render class counts or row percentages on a replaceable canvas."""
 
-    Displays per-class classification performance using a color-coded
-    matrix. Supports optional percentage display.
-
-    Attributes:
-        fig: Current ``matplotlib.figure.Figure`` instance.
-        canvas: ``FigureCanvas`` embedding the figure into Qt.
-
-    """
-
-    def __init__(self, parent=None):
-        """Initialize the confusion matrix widget.
-
-        Args:
-            parent: Optional parent widget.
-
-        """
-        super().__init__(parent)
-        self.init_ui()
-
-    def init_ui(self):
-        """Build the initial layout with a placeholder plot."""
-        figure = Figure(figsize=(5, 4), dpi=100)
-        self.plot_layout, canvas = add_chart_placeholder(
-            self, figure, "Select a group to view Confusion Matrix"
-        )
-        self.fig: Figure | None = figure
-        self.canvas: EvaluationChartCanvas | None = canvas
+    placeholder = "Select a group to view Confusion Matrix"
 
     def update_plot(
         self,
@@ -173,15 +143,3 @@ class ConfusionMatrixWidget(QWidget):
             return
         self.plot_layout.activate()
         self.canvas.fit_layout()
-
-    def cleanup(self) -> None:
-        """Synchronously quiesce Qt canvases before their parent is destroyed."""
-        clear_chart_layout(self.plot_layout)
-        self.canvas = None
-        if self.fig is not None:
-            plt.close(self.fig)
-            self.fig = None
-
-    def closeEvent(self, event):  # noqa: N802
-        self.cleanup()
-        super().closeEvent(event)

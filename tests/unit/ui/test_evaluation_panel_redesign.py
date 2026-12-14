@@ -182,6 +182,7 @@ def test_evaluation_metric_views_use_dataset_class_names(qtbot):
     chart.update_plot(metrics, class_names=class_names)
     table.update_data(metrics, class_names=class_names)
 
+    assert chart.ax is not None
     assert [label.get_text() for label in chart.ax.get_xticklabels()] == [
         "Left hand",
         "Right hand",
@@ -824,6 +825,7 @@ def test_evaluation_panel_logic_uses_detached_identity_bound_render(
         panel.run_combo.setCurrentIndex(1)
     assert panel.metrics_table.rowCount() == 0
     redraw.assert_called_with({})
+    assert chart.ax is not None
     assert [text.get_text() for text in chart.ax.texts] == ["No Data Available"]
 
     panel.model_combo.setCurrentIndex(1)

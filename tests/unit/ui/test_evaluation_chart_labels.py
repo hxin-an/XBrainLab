@@ -45,6 +45,27 @@ def _plot_classes(
         )
 
 
+def _scroll_area(chart):
+    scroll = chart.findChild(QScrollArea)
+    assert scroll is not None
+    horizontal, vertical = scroll.horizontalScrollBar(), scroll.verticalScrollBar()
+    assert horizontal is not None and vertical is not None
+    return scroll, horizontal, vertical
+
+
+def _draw(chart):
+    canvas, figure = chart.canvas, chart.fig
+    assert canvas is not None and figure is not None
+    canvas.draw()
+    return figure, figure.axes[0], canvas.get_renderer()
+
+
+def _assert_separate(labels, renderer):
+    boxes = [label.get_window_extent(renderer) for label in labels]
+    for previous, following in pairwise(boxes):
+        assert not previous.overlaps(following)
+
+
 def test_clearing_matrix_releases_the_placeholder_figure(qtbot):
     chart = ConfusionMatrixWidget()
     qtbot.addWidget(chart)
@@ -68,14 +89,13 @@ def test_wheel_over_chart_scrolls_both_directions(
     inverted,
 ):
     chart.resize(360, 240)
-    chart.show()
+    with qtbot.waitExposed(chart):
+        chart.show()
     names = {i: f"Imagined left hand movement condition {i}" for i in range(20)}
     _plot_classes(chart, names)
     QApplication.processEvents()
-    scroll = chart.findChild(QScrollArea)
-    assert scroll is not None
-    bar = scroll.horizontalScrollBar() if horizontal else scroll.verticalScrollBar()
-    assert bar is not None
+    _, horizontal_bar, vertical_bar = _scroll_area(chart)
+    bar = horizontal_bar if horizontal else vertical_bar
     qtbot.waitUntil(lambda: bar.maximum() > 0, timeout=1000)
 
     def wheel(delta):
@@ -120,16 +140,17 @@ def test_wheel_over_chart_scrolls_both_directions(
 @pytest.mark.parametrize("chart", [ConfusionMatrixWidget], indirect=True)
 def test_confusion_matrix_is_square_large_and_horizontally_centered(qtbot, chart):
     chart.resize(850, 520)
-    chart.show()
+    with qtbot.waitExposed(chart):
+        chart.show()
     _plot_classes(
         chart, {i: f"Left hand motor imagery condition {i}" for i in range(4)}
     )
     QApplication.processEvents()
-    chart.canvas.draw()
-    bounds = chart.fig.axes[0].get_window_extent(chart.canvas.get_renderer())
+    figure, axis, renderer = _draw(chart)
+    bounds = axis.get_window_extent(renderer)
     assert abs(bounds.width - bounds.height) < 1
     assert bounds.width / chart.canvas.device_pixel_ratio >= 280
-    assert abs((bounds.x0 + bounds.x1) / 2 - chart.fig.bbox.width / 2) < 1
+    assert abs((bounds.x0 + bounds.x1) / 2 - figure.bbox.width / 2) < 1
 
 
 def test_four_ordinary_eeg_names_fit_the_actual_panel_viewport(
@@ -141,21 +162,15 @@ def test_four_ordinary_eeg_names_fit_the_actual_panel_viewport(
         chart.resize(850, 520)
     else:
         chart.resize(460, 350)
-    chart.show()
+    with qtbot.waitExposed(chart):
+        chart.show()
     _plot_classes(chart, names)
-    qtbot.wait(50)
-    scroll = chart.findChild(QScrollArea)
-    assert scroll is not None
-    assert scroll.horizontalScrollBar().maximum() == 0
-    assert scroll.verticalScrollBar().maximum() == 0
-    chart.canvas.draw()
-    renderer = chart.canvas.get_renderer()
-    for labels in (
-        chart.fig.axes[0].get_xticklabels(),
-        chart.fig.axes[0].get_yticklabels(),
-    ):
-        boxes = [label.get_window_extent(renderer) for label in labels]
-        assert all(not a.overlaps(b) for a, b in pairwise(boxes))
+    QApplication.processEvents()
+    _, horizontal, vertical = _scroll_area(chart)
+    assert horizontal.maximum() == vertical.maximum() == 0
+    _, axis, renderer = _draw(chart)
+    _assert_separate(axis.get_xticklabels(), renderer)
+    _assert_separate(axis.get_yticklabels(), renderer)
 
 
 @pytest.mark.parametrize("class_count", [3, 12])
@@ -167,75 +182,69 @@ def test_chart_long_labels_remain_complete_separate_and_scrollable(
         for index in range(class_count)
     }
     chart.resize(480, 420)
-    chart.show()
+    with qtbot.waitExposed(chart):
+        chart.show()
     _plot_classes(chart, names)
 
     for width in (480, 320, 900, 480):
         chart.resize(width, 420)
-        qtbot.wait(30)
-        chart.canvas.draw()
-        renderer = chart.canvas.get_renderer()
-        axis = chart.fig.axes[0]
+        QApplication.processEvents()
+        figure, axis, renderer = _draw(chart)
         labels = axis.get_xticklabels()
         assert [" ".join(label.get_text().split()) for label in labels] == list(
             names.values()
         )
-        assert all(label.get_fontsize() >= 10 for label in labels)
-        boxes = [label.get_window_extent(renderer) for label in labels]
-        for previous, following in pairwise(boxes):
-            assert not previous.overlaps(following)
+        assert all(float(label.get_fontsize()) >= 10 for label in labels)
+        _assert_separate(labels, renderer)
         decorations = [*labels, axis.xaxis.label, axis.yaxis.label, axis.title]
         if isinstance(chart, ConfusionMatrixWidget):
             y_labels = axis.get_yticklabels()
             decorations.extend(y_labels)
-            y_boxes = [label.get_window_extent(renderer) for label in y_labels]
-            for previous, following in pairwise(y_boxes):
-                assert not previous.overlaps(following)
+            _assert_separate(y_labels, renderer)
         for text in decorations:
             bounds = text.get_window_extent(renderer)
             assert bounds.x0 >= 0 and bounds.y0 >= 0
-            assert bounds.x1 <= chart.fig.bbox.width
-            assert bounds.y1 <= chart.fig.bbox.height
+            assert bounds.x1 <= figure.bbox.width
+            assert bounds.y1 <= figure.bbox.height
         assert chart.width() == width
-        scroll = chart.findChild(QScrollArea)
-        assert scroll is not None
-        assert scroll.viewport().width() <= width
-        scroll.horizontalScrollBar().setValue(scroll.horizontalScrollBar().maximum())
-        scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
-        assert scroll.widget().geometry().right() <= scroll.viewport().width()
-        assert scroll.widget().geometry().bottom() <= scroll.viewport().height()
+        scroll, horizontal, vertical = _scroll_area(chart)
+        content, viewport = scroll.widget(), scroll.viewport()
+        assert content is not None and viewport is not None
+        assert viewport.width() <= width
+        horizontal.setValue(horizontal.maximum())
+        vertical.setValue(vertical.maximum())
+        assert content.geometry().right() <= viewport.width()
+        assert content.geometry().bottom() <= viewport.height()
 
 
 def test_chart_short_or_empty_results_release_previous_scroll_extent(qtbot, chart):
     chart.resize(600, 420)
-    chart.show()
+    with qtbot.waitExposed(chart):
+        chart.show()
 
-    def update(names):
+    _, horizontal, vertical = _scroll_area(chart)
+
+    def update(names, *, overflow=False):
         _plot_classes(chart, names)
-        qtbot.wait(30)
-
-    scroll = chart.findChild(QScrollArea)
-    assert scroll is not None
-    update(
-        {
-            index: f"VeryLongUnbrokenClassIdentifierForMovement{index}"
-            for index in range(4)
-        }
-    )
-    assert (
-        max(
-            scroll.horizontalScrollBar().maximum(), scroll.verticalScrollBar().maximum()
+        QApplication.processEvents()
+        qtbot.waitUntil(
+            lambda: (max(horizontal.maximum(), vertical.maximum()) > 0) == overflow,
+            timeout=1000,
         )
-        > 0
-    )
+
+    long_names = {
+        index: f"VeryLongUnbrokenClassIdentifierForMovement{index}"
+        for index in range(4)
+    }
+    update(long_names, overflow=True)
     chart.resize(900, 700)
     update({0: "Left hand", 1: "Right hand"})
-    assert scroll.horizontalScrollBar().maximum() == 0
-    assert scroll.verticalScrollBar().maximum() == 0
+    assert horizontal.maximum() == vertical.maximum() == 0
     assert [label.get_text() for label in chart.fig.axes[0].get_xticklabels()] == [
         "Left hand",
         "Right hand",
     ]
+    chart.resize(600, 420)
+    update(long_names, overflow=True)
     update({})
-    assert scroll.horizontalScrollBar().maximum() == 0
-    assert scroll.verticalScrollBar().maximum() == 0
+    assert horizontal.maximum() == vertical.maximum() == 0

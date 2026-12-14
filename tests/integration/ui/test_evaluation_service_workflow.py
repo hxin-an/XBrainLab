@@ -109,12 +109,13 @@ def _assert_result_values(panel, labels, outputs, *, percentages=False) -> None:
         *(f"{value:.4f}" for value in macro),
         str(len(labels)),
     ]
-    assert len(panel.bar_chart.ax.containers) == 3
-    assert [label.get_text() for label in panel.bar_chart.ax.get_xticklabels()] == [
+    bars = panel.bar_chart.ax
+    assert bars is not None and len(bars.containers) == 3
+    assert [label.get_text() for label in bars.get_xticklabels()] == [
         "left hand",
         "right hand",
     ]
-    for metric_index, container in enumerate(panel.bar_chart.ax.containers):
+    for metric_index, container in enumerate(bars.containers):
         np.testing.assert_allclose(
             [patch.get_height() for patch in container],
             np.asarray(expected_metrics)[:, metric_index],
@@ -199,7 +200,7 @@ def test_persisted_runs_splits_and_folds_render_then_reset_without_stale_results
 
         host.switch_page(3)
         qtbot.waitUntil(lambda: 3 in host._loaded_panel_indices, timeout=5000)
-        panel = host.evaluation_panel
+        panel = getattr(host, "evaluation_panel", None)
         assert isinstance(panel, EvaluationPanel)
 
         def wait_for_selection(selection, split):
@@ -211,6 +212,7 @@ def test_persisted_runs_splits_and_folds_render_then_reset_without_stale_results
                 timeout=5000,
             )
             rendered = panel._evaluation_render
+            assert rendered is not None and rendered.operation_id is not None
             assert (
                 service.get_owned_operation(rendered.operation_id).phase
                 is OwnedWorkPhase.COMPLETED
@@ -285,7 +287,7 @@ def test_persisted_runs_splits_and_folds_render_then_reset_without_stale_results
             failed_operation = panel.evaluation_background_work_snapshot()[
                 "operation_id"
             ]
-            assert failed_operation is not None
+            assert isinstance(failed_operation, str) and failed_operation
             qtbot.waitUntil(panel.evaluation_background_work_idle, timeout=5000)
             assert (
                 service.get_owned_operation(failed_operation).phase
