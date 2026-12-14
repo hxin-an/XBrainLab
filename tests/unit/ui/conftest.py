@@ -100,7 +100,8 @@ def choose_standard_montage(tmp_path, monkeypatch):
             combo = dialog.table.cellWidget(row, 1)
             assert isinstance(combo, QComboBox)
             combo.setCurrentText(channel)
-        dialog.accept()
+        assert dialog.apply_button is not None and dialog.apply_button.isEnabled()
+        dialog.apply_button.click()
         assert isinstance(dialog.get_result()[1], np.ndarray)
         return dialog.result()
 

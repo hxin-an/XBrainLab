@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
 from PyQt6.QtCore import QPoint, Qt, QTimer
-from PyQt6.QtWidgets import QApplication, QMainWindow, QMenu
+from PyQt6.QtWidgets import QApplication, QMenu
 
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from XBrainLab.backend.application import get_application_service
@@ -16,18 +15,13 @@ from XBrainLab.backend.application.commands import (
     RemoveFilesCommand,
     UpdateMetadataCommand,
 )
-from XBrainLab.backend.study import Study
 from XBrainLab.ui.panels.dataset import actions
-from XBrainLab.ui.panels.dataset import panel as panel_module
 from XBrainLab.ui.panels.dataset.panel import DatasetPanel
 
 
 @pytest.fixture
-def rendered_dataset(qtbot, monkeypatch):
-    window = QMainWindow()
-    qtbot.addWidget(window)
-    study = Study()
-    cast(Any, window).study = study
+def rendered_dataset(qtbot, dataset_window, monkeypatch):
+    study = dataset_window.study
     study.set_loaded_data_list(
         [
             _minimal_raw(
@@ -47,14 +41,10 @@ def rendered_dataset(qtbot, monkeypatch):
         return execute(command, **kwargs)
 
     monkeypatch.setattr(service, "execute", record)
-    panel = DatasetPanel(parent=window)
+    panel = DatasetPanel(parent=dataset_window)
     qtbot.addWidget(panel)
-    try:
-        panel.update_panel()
-        yield panel, study, mutations
-    finally:
-        panel.cleanup()
-        service.close()
+    panel.update_panel()
+    return panel, study, mutations
 
 
 def _reverse_files(study):
@@ -78,15 +68,9 @@ def test_dataset_table_stores_detached_identity_not_live_raw(rendered_dataset) -
 
 def test_inline_metadata_edit_rejects_replaced_rendered_row(
     rendered_dataset,
-    monkeypatch,
+    modal_alerts,
 ):
     panel, current, mutations = rendered_dataset
-    warnings: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(
-        panel_module,
-        "show_warning",
-        lambda *args: warnings.append(args),
-    )
     subject_item = panel.table.item(0, 1)
     assert subject_item is not None
 
@@ -94,8 +78,8 @@ def test_inline_metadata_edit_rejects_replaced_rendered_row(
     subject_item.setText("S99")
 
     assert mutations == []
-    assert warnings
-    assert warnings[0][1] == "Refresh Dataset and Edit Again"
+    (warning,) = modal_alerts
+    assert warning[2] == "Refresh Dataset and Edit Again"
 
 
 def test_batch_metadata_update_uses_product_runtime(
@@ -176,29 +160,26 @@ def test_context_menu_rejects_rows_reordered_while_menu_is_open(
     assert stale[2] == expected_title
     assert "Workflow state changed" in stale[3]
     assert "Refresh the Dataset table" in stale[3]
-    first = panel.table.item(0, 0).data(panel._ROW_IDENTITY_ROLE)
+    name_item = panel.table.item(0, 0)
+    assert name_item is not None
+    first = name_item.data(panel._ROW_IDENTITY_ROLE)
     assert first.endswith("sub-01_task-mi_run-02_raw.fif")
 
 
 @pytest.mark.parametrize("action_name", ["metadata", "remove"])
 def test_table_mutations_fail_before_prompt_without_product_review(
-    qtbot,
+    dataset_window,
     modal_alerts,
     monkeypatch,
     action_name,
 ):
-    panel = QMainWindow()
-    qtbot.addWidget(panel)
-    cast(Any, panel).study = Study()
-    handler = actions.DatasetActionHandler(panel)
+    handler = actions.DatasetActionHandler(dataset_window)
     selection = actions.DatasetTableSelection(
         publication_generation=17,
         canonical_paths=("/data/sub-01_raw.fif",),
     )
     monkeypatch.setattr(actions, "get_command_review_context", lambda *_args: None)
-    with (
-        patch.object(actions.QInputDialog, "getText") as input_dialog,
-    ):
+    with patch.object(actions.QInputDialog, "getText") as input_dialog:
         if action_name == "metadata":
             handler._batch_set(selection, "Subject")
         else:

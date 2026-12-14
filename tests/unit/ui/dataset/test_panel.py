@@ -1,8 +1,8 @@
-from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
-from PyQt6.QtCore import QRect, Qt
+from PyQt6.QtCore import QRect, QSignalBlocker, Qt
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QApplication,
@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
 )
 
 from tests.summary_data import detached_summary_row
+from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.application_capabilities import application_ui_runtime
@@ -35,45 +36,11 @@ FIXED_SUMMARY_SIDEBAR_WIDTH = 260
 NARROW_FIXED_SIDEBAR_SHELL_WIDTH = 840
 
 
-@pytest.fixture
-def mock_main_window(qtbot):
-    # Use a real QMainWindow so QWidget parenting works
-    window = QMainWindow()
-    qtbot.addWidget(window)
-
-    # Mock the study attribute and its methods
-    study = MagicMock()
-    study.loaded_data_list = []
-    cast(Any, window).study = study
-
-    # Add custom methods not in QMainWindow spec
-    cast(Any, window).refresh_panels = MagicMock()
-
-    yield window
-    window.close()
-
-
-def loaded_data_stub(filename: str) -> MagicMock:
-    data = MagicMock()
-    data.configure_mock(
-        **{
-            "get_filepath.return_value": f"/path/{filename}",
-            "get_filename.return_value": filename,
-            "get_subject_name.return_value": "S01",
-            "get_session_name.return_value": "session-01",
-            "get_nchan.return_value": 4,
-            "get_sfreq.return_value": 128.0,
-            "get_epochs_length.return_value": 1,
-            "has_event.return_value": True,
-            "is_raw.return_value": True,
-            "is_labels_imported.return_value": False,
-            "get_event_list.return_value": ([1, 2, 3, 4], {"left": 1}),
-            "get_filter_range.return_value": (0.0, 64.0),
-            "get_tmin.return_value": 0.0,
-            "get_epoch_duration.return_value": 1.0,
-        }
-    )
-    return data
+class _SummaryWindow(QMainWindow):
+    def __init__(self, study: Study | None):
+        super().__init__()
+        self.study = study
+        self.info_service = InfoPanelService()
 
 
 def dataset_shell_with_assistant(
@@ -83,10 +50,9 @@ def dataset_shell_with_assistant(
     shell_width: int = NARROW_FIXED_SIDEBAR_SHELL_WIDTH,
     shell_height: int = 800,
     assistant_width: int = 320,
-) -> tuple[QMainWindow, DatasetPanel, QDockWidget]:
-    window = QMainWindow()
-    cast(Any, window).study = study
-    cast(Any, window).info_service = InfoPanelService()
+) -> tuple[_SummaryWindow, DatasetPanel, QDockWidget]:
+    window = _SummaryWindow(study)
+    qtbot.addWidget(window)
 
     central_widget = QWidget(window)
     central_layout = QVBoxLayout(central_widget)
@@ -112,7 +78,6 @@ def dataset_shell_with_assistant(
         assistant_dock,
     )
     window.setFixedSize(shell_width, shell_height)
-    qtbot.addWidget(window)
     window.show()
     window.resizeDocks([assistant_dock], [assistant_width], Qt.Orientation.Horizontal)
     qtbot.wait(10)
@@ -271,15 +236,14 @@ def test_dataset_panel_empty_and_loaded_summary_scale_matrix(
         )
         runtime = application_ui_runtime(window)
         assert runtime is not None
-        assert cast(Any, window).info_service.render_publication(
-            runtime.get_view_publication()
-        )
+        assert window.info_service.render_publication(runtime.get_view_publication())
         panel.update_panel()
         assert assistant_dock.isVisible()
         assert assistant_dock.width() == assistant_width
         chat = assistant_dock.widget()
         assert isinstance(chat, ChatPanel)
-        assert chat.transcript_view.horizontalScrollBar().maximum() == 0
+        scrollbar = chat.transcript_view.horizontalScrollBar()
+        assert scrollbar is not None and scrollbar.maximum() == 0
         assert_fixed_summary_sidebar(panel)
         assert_widget_fits_panel(panel.content_column, panel)
         assert_widget_fits_panel(panel.sidebar, panel)
@@ -287,17 +251,18 @@ def test_dataset_panel_empty_and_loaded_summary_scale_matrix(
         if loaded:
             assert panel.data_surface.currentWidget() is panel.table
             assert panel.table.rowCount() == 1
-            assert panel.table.item(0, 0).text() == filename
+            file_item = panel.table.item(0, 0)
+            assert file_item is not None and file_item.text() == filename
             assert not panel.table.isColumnHidden(0)
             viewport = panel.table.viewport()
-            qtbot.waitUntil(
-                lambda: abs(panel.table.horizontalHeader().length() - viewport.width())
-                <= 2
-            )
+            header = panel.table.horizontalHeader()
+            assert header is not None and viewport is not None
+            qtbot.waitUntil(lambda: abs(header.length() - viewport.width()) <= 2)
             for column in range(panel.table.columnCount()):
                 if panel.table.isColumnHidden(column):
                     continue
                 item = panel.table.item(0, column)
+                assert item is not None
                 cell = panel.table.visualItemRect(item)
                 assert viewport.rect().contains(cell)
                 if (
@@ -306,7 +271,8 @@ def test_dataset_panel_empty_and_loaded_summary_scale_matrix(
                 ):
                     assert panel.table.textElideMode() == Qt.TextElideMode.ElideRight
             summary = panel.sidebar.info_panel
-            assert summary.table.item(summary.row_map["Type"], 1).text() == "Epochs"
+            summary_type = summary.table.item(summary.row_map["Type"], 1)
+            assert summary_type is not None and summary_type.text() == "Epochs"
             assert_info_cells_fit(summary)
         else:
             assert panel.data_surface.currentWidget() is panel.empty_state
@@ -381,16 +347,31 @@ def test_dataset_fixed_sidebar_ignores_wide_native_font_minimum_hints(qtbot):
         app.processEvents()
 
 
-def test_update_panel_uses_typed_runtime_rows_without_compatibility_controller(qtbot):
-    study = Study()
-    study.data_manager.loaded_data_list = [loaded_data_stub("sub-01_task-mi_raw.fif")]
+@pytest.fixture
+def loaded_window(dataset_window):
+    import numpy as np
 
-    real_window = QMainWindow()
-    cast(Any, real_window).study = study
-    runtime = application_ui_runtime(real_window)
+    raw = _minimal_raw(
+        Path("/path/sub-01_task-mi_raw.fif"),
+        sfreq=128,
+        duration_seconds=1,
+        channel_names=("C3", "C4", "Cz", "Pz"),
+    )
+    raw.set_subject_name("S01")
+    raw.set_session_name("session-01")
+    raw.set_event(
+        np.array([[10, 0, 1], [30, 0, 1], [50, 0, 1], [70, 0, 1]]), {"left": 1}
+    )
+    dataset_window.study.set_loaded_data_list([raw], force_update=True)
+    return dataset_window
+
+
+def test_update_panel_uses_typed_runtime_rows_without_compatibility_controller(
+    qtbot, loaded_window
+):
+    runtime = application_ui_runtime(loaded_window)
     assert runtime is not None
-    panel = DatasetPanel(parent=real_window, publication_port=runtime)
-    qtbot.addWidget(real_window)
+    panel = DatasetPanel(parent=loaded_window, publication_port=runtime)
     qtbot.addWidget(panel)
 
     panel.update_panel()
@@ -400,17 +381,12 @@ def test_update_panel_uses_typed_runtime_rows_without_compatibility_controller(q
     file_item = panel.table.item(0, 0)
     assert file_item is not None
     assert file_item.text() == "sub-01_task-mi_raw.fif"
-    real_window.close()
 
 
-def test_update_panel_refuses_real_study_query_none_controller_fallback(qtbot):
-    study = Study()
-    study.data_manager.loaded_data_list = [loaded_data_stub("sub-01_task-mi_raw.fif")]
-
-    real_window = QMainWindow()
-    cast(Any, real_window).study = study
-    panel = DatasetPanel(parent=real_window)
-    qtbot.addWidget(real_window)
+def test_update_panel_refuses_real_study_query_none_controller_fallback(
+    qtbot, loaded_window
+):
+    panel = DatasetPanel(parent=loaded_window)
     qtbot.addWidget(panel)
 
     with patch(
@@ -424,15 +400,10 @@ def test_update_panel_refuses_real_study_query_none_controller_fallback(qtbot):
     assert panel.data_surface.currentWidget() is panel.empty_state
     assert panel.empty_state_title.text() == "Dataset view unavailable"
     assert panel.empty_state_import_btn.isHidden()
-    real_window.close()
 
 
-def test_deferred_runtime_uses_actionable_empty_state(qtbot):
-    real_window = QMainWindow()
-    cast(Any, real_window).study = Study()
-    panel = DatasetPanel(parent=real_window)
-    qtbot.addWidget(real_window)
-    qtbot.addWidget(panel)
+def test_deferred_runtime_uses_actionable_empty_state(dataset_panel):
+    panel = dataset_panel
     panel.table.setRowCount(1)
     panel.data_surface.setCurrentWidget(panel.table)
     panel.empty_state_title.setText("Stale dataset state")
@@ -456,15 +427,12 @@ def test_deferred_runtime_uses_actionable_empty_state(qtbot):
         == "Import a file, folder, or BIDS folder to begin."
     )
     assert not panel.empty_state_import_btn.isHidden()
-    real_window.close()
 
 
 def test_dataset_panel_uses_product_empty_state_instead_of_blank_table(
-    mock_main_window,
-    qtbot,
+    dataset_panel, qtbot
 ):
-    panel = DatasetPanel(parent=mock_main_window)
-    qtbot.addWidget(panel)
+    panel = dataset_panel
     panel.resize(980, 520)
     panel.show()
 
@@ -482,11 +450,11 @@ def test_dataset_panel_uses_product_empty_state_instead_of_blank_table(
 
 
 def test_dataset_empty_state_primary_action_opens_import_flow(
-    mock_main_window,
+    dataset_window,
     qtbot,
 ):
     with patch.object(DatasetActionHandler, "import_data") as import_data:
-        panel = DatasetPanel(parent=mock_main_window)
+        panel = DatasetPanel(parent=dataset_window)
         qtbot.addWidget(panel)
         panel.resize(980, 520)
         panel.show()
@@ -500,157 +468,91 @@ def test_dataset_empty_state_primary_action_opens_import_flow(
     import_data.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ("width", "height", "columns"),
+    [
+        pytest.param(1280, 480, None, id="all"),
+        pytest.param(620, 420, DatasetPanel._COMPACT_COLUMNS, id="compact"),
+        pytest.param(425, 420, (0,), id="file-only-with-assistant"),
+    ],
+)
 def test_dataset_panel_table_columns_fill_available_width(
-    mock_main_window,
-    qtbot,
+    dataset_panel, qtbot, width, height, columns
 ):
-    panel = DatasetPanel(parent=mock_main_window)
-    qtbot.addWidget(panel)
-    panel.resize(1280, 480)
+    panel = dataset_panel
+    panel.resize(width, height)
     panel.show()
+    table = panel.table
+    header = table.horizontalHeader()
+    viewport = table.viewport()
+    assert header is not None and viewport is not None
+    all_columns = tuple(range(table.columnCount()))
 
-    header = panel.table.horizontalHeader()
-    viewport = panel.table.viewport()
-    assert header is not None
-    assert viewport is not None
-    qtbot.waitUntil(
-        lambda: (
-            abs(header.length() - viewport.width()) <= 2
-            and all(
-                not panel.table.isColumnHidden(column)
-                and panel.table.columnWidth(column) > DatasetPanel._TABLE_MIN_WIDTH
-                for column in range(panel.table.columnCount())
+    def assert_fit():
+        visible = tuple(i for i in all_columns if not table.isColumnHidden(i))
+        assert visible == (all_columns if columns is None else columns)
+        assert abs(header.length() - viewport.width()) <= 2
+        if columns is None:
+            assert all(
+                table.columnWidth(i) > DatasetPanel._TABLE_MIN_WIDTH for i in visible
             )
-        ),
-        timeout=1_000,
-    )
 
-    assert not header.stretchLastSection()
-    for column in range(panel.table.columnCount()):
-        assert header.sectionResizeMode(column) == QHeaderView.ResizeMode.Interactive
-    assert abs(header.length() - viewport.width()) <= 2
-    assert all(
-        panel.table.columnWidth(column) > DatasetPanel._TABLE_MIN_WIDTH
-        for column in range(panel.table.columnCount())
-    )
-    assert panel.table.textElideMode() == Qt.TextElideMode.ElideRight
-
-
-def test_dataset_panel_table_columns_shrink_to_fill_narrow_panel(
-    mock_main_window,
-    qtbot,
-):
-    panel = DatasetPanel(parent=mock_main_window)
-    qtbot.addWidget(panel)
-    panel.resize(620, 420)
-    panel.show()
-
-    header = panel.table.horizontalHeader()
-    viewport = panel.table.viewport()
-    assert header is not None
-    assert viewport is not None
-    qtbot.waitUntil(
-        lambda: (
-            tuple(
-                column
-                for column in range(panel.table.columnCount())
-                if not panel.table.isColumnHidden(column)
+    qtbot.waitUntil(assert_fit, timeout=1_000)
+    if columns is None:
+        assert not header.stretchLastSection()
+        for column in all_columns:
+            assert (
+                header.sectionResizeMode(column) == QHeaderView.ResizeMode.Interactive
             )
-            == DatasetPanel._COMPACT_COLUMNS
-            and abs(header.length() - viewport.width()) <= 2
-        ),
-        timeout=1_000,
-    )
-
-    assert abs(header.length() - viewport.width()) <= 2
-    assert (
-        tuple(
-            column
-            for column in range(panel.table.columnCount())
-            if not panel.table.isColumnHidden(column)
-        )
-        == DatasetPanel._COMPACT_COLUMNS
-    )
-    scrollbar = panel.table.horizontalScrollBar()
-    assert scrollbar is not None
-    assert scrollbar.maximum() == 0
+        assert table.textElideMode() == Qt.TextElideMode.ElideRight
+    else:
+        scrollbar = table.horizontalScrollBar()
+        assert scrollbar is not None and scrollbar.maximum() == 0
 
 
 def test_dataset_panel_refits_table_after_loaded_rows_settle(
-    mock_main_window,
+    dataset_window,
     qtbot,
     monkeypatch,
 ):
-    import mne
     import numpy as np
 
-    study = Study()
+    study = dataset_window.study
     rows = [
-        Raw(
-            filename,
-            mne.io.RawArray(
-                np.zeros((2, 100)),
-                mne.create_info(["C3", "C4"], 100.0, ch_types="eeg"),
-                verbose="ERROR",
-            ),
-        )
+        _minimal_raw(Path(filename), duration_seconds=1, channel_names=("C3", "C4"))
         for filename in ("internal_raw.fif", "labelled_raw.fif")
     ]
     for raw in rows:
         raw.set_event(np.array([[10, 0, 1], [30, 0, 2]]), {"left": 1, "right": 2})
     rows[1].set_labels_imported(True)
     study.set_loaded_data_list(rows, force_update=True)
-    cast(Any, mock_main_window).study = study
-    runtime = application_ui_runtime(mock_main_window)
+    runtime = application_ui_runtime(dataset_window)
     assert runtime is not None
+
+    # The initial state snapshot populates the event cache. Only the subsequent
+    # table query and render must avoid reading the event arrays again.
+    assert runtime.get_view_publication().usable
+
+    def unexpected_event_read():
+        pytest.fail("Table must use cached event metadata")
+
     for raw in rows:
-        monkeypatch.setattr(
-            raw,
-            "get_event_list",
-            MagicMock(
-                side_effect=AssertionError("Table must use cached event metadata")
-            ),
-        )
-    panel = DatasetPanel(parent=mock_main_window)
+        monkeypatch.setattr(raw, "get_event_list", unexpected_event_read)
+    panel = DatasetPanel(parent=dataset_window)
     qtbot.addWidget(panel)
     panel.resize(760, 420)
     panel.show()
 
     panel.update_panel()
-    qtbot.wait(10)
-
     assert panel.table.rowCount() == 2
-    assert panel.table.item(0, 6).text() == "Events (2)"
-    assert panel.table.item(0, 6).toolTip() == "Events detected in the recording."
-    assert panel.table.item(1, 6).text() == "Labels (2)"
-    assert (
-        panel.table.item(1, 6).toolTip()
-        == "External labels are attached to this recording."
-    )
-    assert (
-        panel.table.item(1, 6).foreground().color().name().lower()
-        == Theme.TEXT_MUTED.lower()
-    )
-    header = panel.table.horizontalHeader()
-    viewport = panel.table.viewport()
-    scrollbar = panel.table.horizontalScrollBar()
-    assert header is not None
-    assert viewport is not None
-    assert scrollbar is not None
-    assert abs(header.length() - viewport.width()) <= 2
-    assert scrollbar.maximum() == 0
-    runtime.close()
-
-
-def test_dataset_panel_keeps_file_column_when_assistant_reduces_width(
-    mock_main_window,
-    qtbot,
-):
-    panel = DatasetPanel(parent=mock_main_window)
-    qtbot.addWidget(panel)
-    panel.resize(425, 420)
-    panel.show()
-
+    events = panel.table.item(0, 6)
+    labels = panel.table.item(1, 6)
+    assert events is not None and labels is not None
+    assert events.text() == "Events (2)"
+    assert events.toolTip() == "Events detected in the recording."
+    assert labels.text() == "Labels (2)"
+    assert labels.toolTip() == "External labels are attached to this recording."
+    assert labels.foreground().color().name().lower() == Theme.TEXT_MUTED.lower()
     header = panel.table.horizontalHeader()
     viewport = panel.table.viewport()
     scrollbar = panel.table.horizontalScrollBar()
@@ -658,35 +560,20 @@ def test_dataset_panel_keeps_file_column_when_assistant_reduces_width(
     assert viewport is not None
     assert scrollbar is not None
     qtbot.waitUntil(
-        lambda: (
-            tuple(
-                column
-                for column in range(panel.table.columnCount())
-                if not panel.table.isColumnHidden(column)
-            )
-            == (0,)
-            and abs(header.length() - viewport.width()) <= 2
-        ),
+        lambda: abs(header.length() - viewport.width()) <= 2
+        and scrollbar.maximum() == 0,
         timeout=1_000,
     )
-    assert not panel.table.isColumnHidden(0)
-    assert tuple(
-        column
-        for column in range(panel.table.columnCount())
-        if not panel.table.isColumnHidden(column)
-    ) == (0,)
-    assert abs(header.length() - viewport.width()) <= 2
-    assert scrollbar.maximum() == 0
 
 
 def test_dataset_panel_keeps_data_summary_at_sidebar_top_across_widths(
-    mock_main_window,
+    dataset_window,
     qtbot,
 ):
-    panel = DatasetPanel(parent=mock_main_window)
-    mock_main_window.setCentralWidget(panel)
-    mock_main_window.resize(620, 520)
-    mock_main_window.show()
+    panel = DatasetPanel(parent=dataset_window)
+    dataset_window.setCentralWidget(panel)
+    dataset_window.resize(620, 520)
+    dataset_window.show()
     qtbot.wait(10)
 
     panel.sidebar.info_panel.render_summary(
@@ -701,22 +588,15 @@ def test_dataset_panel_keeps_data_summary_at_sidebar_top_across_widths(
             ]
         )
     )
-    qtbot.wait(10)
-
-    assert panel.main_layout.direction() == QBoxLayout.Direction.LeftToRight
-    assert panel.sidebar.info_panel.isVisibleTo(panel)
-    assert (
-        panel.sidebar.scroll_area.content_layout.indexOf(panel.sidebar.info_panel) == 0
-    )
-
-    mock_main_window.resize(1100, 520)
-    qtbot.wait(20)
-
-    assert panel.main_layout.direction() == QBoxLayout.Direction.LeftToRight
-    assert panel.sidebar.info_panel.isVisibleTo(panel)
-    assert (
-        panel.sidebar.scroll_area.content_layout.indexOf(panel.sidebar.info_panel) == 0
-    )
+    for width in (620, 1100):
+        dataset_window.resize(width, 520)
+        qtbot.wait(10 if width == 620 else 20)
+        assert panel.main_layout.direction() == QBoxLayout.Direction.LeftToRight
+        assert panel.sidebar.info_panel.isVisibleTo(panel)
+        assert (
+            panel.sidebar.scroll_area.content_layout.indexOf(panel.sidebar.info_panel)
+            == 0
+        )
 
 
 def test_dataset_summary_uses_one_vertical_scroll_owner_at_short_high_dpi_shell(
@@ -760,78 +640,57 @@ def test_dataset_summary_uses_one_vertical_scroll_owner_at_short_high_dpi_shell(
         app.setFont(original_font)
 
 
-def test_dataset_panel_has_no_post_import_interruption_bar(
-    mock_main_window,
-    qtbot,
+def test_dataset_panel_has_no_post_import_interruption_bar(dataset_panel):
+    assert dataset_panel.findChild(QFrame, "DatasetPostImportAction") is None
+
+
+def _edit_subject(panel, subject_item):
+    panel._capture_metadata_edit(0, 1)
+    with QSignalBlocker(panel.table):
+        subject_item.setText("S02")
+
+
+def test_dataset_panel_metadata_edit_commits_through_real_application(
+    qtbot, dataset_window
 ):
-    panel = DatasetPanel(parent=mock_main_window)
-    qtbot.addWidget(panel)
-
-    assert panel.findChild(QFrame, "DatasetPostImportAction") is None
-
-
-def test_dataset_panel_metadata_edit_commits_through_real_application(qtbot):
     """An inline edit changes the actual row through the reviewed command boundary."""
-    import mne
-    import numpy as np
-
-    study = Study()
-    raw = Raw(
-        "recording_raw.fif",
-        mne.io.RawArray(
-            np.zeros((2, 100)),
-            mne.create_info(["C3", "C4"], 100.0, ch_types="eeg"),
-            verbose="ERROR",
-        ),
+    study = dataset_window.study
+    raw = _minimal_raw(
+        Path("recording_raw.fif"), duration_seconds=1, channel_names=("C3", "C4")
     )
     study.set_loaded_data_list([raw], force_update=True)
-    window = QMainWindow()
-    qtbot.addWidget(window)
-    cast(Any, window).study = study
-    runtime = application_ui_runtime(window)
+    runtime = application_ui_runtime(dataset_window)
     assert runtime is not None
-    panel = DatasetPanel(parent=window, publication_port=runtime)
+    panel = DatasetPanel(parent=dataset_window, publication_port=runtime)
     qtbot.addWidget(panel)
     panel.update_panel()
     subject_item = panel.table.item(0, 1)
     assert subject_item is not None
     assert subject_item.flags() & Qt.ItemFlag.ItemIsEditable
-    panel._capture_metadata_edit(0, 1)
-    panel.table.blockSignals(True)
-    subject_item.setText("S02")
-    panel.table.blockSignals(False)
-
-    try:
-        panel.on_item_changed(subject_item)
-        assert study.loaded_data_list[0].get_subject_name() == "S02"
-        assert raw.get_subject_name() != "S02"  # Mutation used a detached row.
-        assert runtime.get_view_publication().state.raw.metadata[0]["subject"] == "S02"
-    finally:
-        runtime.close()
+    _edit_subject(panel, subject_item)
+    panel.on_item_changed(subject_item)
+    assert study.loaded_data_list[0].get_subject_name() == "S02"
+    assert raw.get_subject_name() != "S02"  # Mutation used a detached row.
+    assert runtime.get_view_publication().state.raw.metadata[0]["subject"] == "S02"
 
 
-def test_dataset_panel_metadata_edit_refuses_real_study_controller_fallback(qtbot):
+def test_dataset_panel_metadata_edit_refuses_real_study_controller_fallback(
+    dataset_panel, modal_alerts
+):
     """Inline metadata edits should block instead of falling back in real Study."""
 
-    window = QMainWindow()
-    qtbot.addWidget(window)
-    study = Study()
-    cast(Any, window).study = study
-
-    panel = DatasetPanel(parent=window)
-    qtbot.addWidget(panel)
-    panel.table.blockSignals(True)
-    panel.table.setRowCount(1)
-    panel.table.setColumnCount(7)
-    name_item = QTableWidgetItem("file.set")
-    name_item.setData(
-        panel._ROW_IDENTITY_ROLE,
-        "/data/file.set",
-    )
-    panel.table.setItem(0, 0, name_item)
-    subject_item = QTableWidgetItem("S02")
-    panel.table.setItem(0, 1, subject_item)
-    panel.table.blockSignals(False)
+    panel = dataset_panel
+    with QSignalBlocker(panel.table):
+        panel.table.setRowCount(1)
+        panel.table.setColumnCount(7)
+        name_item = QTableWidgetItem("file.set")
+        name_item.setData(
+            panel._ROW_IDENTITY_ROLE,
+            "/data/file.set",
+        )
+        panel.table.setItem(0, 0, name_item)
+        subject_item = QTableWidgetItem("S02")
+        panel.table.setItem(0, 1, subject_item)
 
     with (
         patch.object(panel, "update_panel") as mock_update,
@@ -839,15 +698,17 @@ def test_dataset_panel_metadata_edit_refuses_real_study_controller_fallback(qtbo
             "XBrainLab.ui.panels.dataset.panel.execute_application_command",
             return_value=None,
         ),
-        patch("XBrainLab.ui.panels.dataset.panel.show_warning") as mock_warning,
     ):
         panel.on_item_changed(subject_item)
 
-    mock_warning.assert_called_once()
-    assert mock_warning.call_args.args[1] == "Metadata blocked"
-    assert mock_warning.call_args.args[2] == (
-        "Metadata editing availability is unavailable right now."
-    )
+    assert modal_alerts == [
+        (
+            panel,
+            AlertSeverity.WARNING,
+            "Metadata blocked",
+            "Metadata editing availability is unavailable right now.",
+        )
+    ]
     mock_update.assert_called_once()
 
 
@@ -861,25 +722,22 @@ def _readonly_metadata_items(panel):
     return subject, session
 
 
-def test_dataset_panel_metadata_cells_use_backend_update_capability(qtbot):
+def test_dataset_panel_metadata_cells_use_backend_update_capability(
+    qtbot, dataset_window
+):
     """Locked real Study paths should show metadata as read-only."""
-    from pathlib import Path
 
     from tests.unit.backend.application.application_test_support import (
         _positive_epoch_data,
     )
-    from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 
-    window = QMainWindow()
-    qtbot.addWidget(window)
-    study = Study()
-    cast(Any, window).study = study
+    study = dataset_window.study
     study.set_loaded_data_list(
         [_minimal_raw(Path("/path/test.set"))], force_update=True
     )
     study.data_manager.epoch_data = _positive_epoch_data()
 
-    panel = DatasetPanel(parent=window)
+    panel = DatasetPanel(parent=dataset_window)
     qtbot.addWidget(panel)
     panel.update_panel()
     subject_item, session_item = _readonly_metadata_items(panel)
@@ -887,13 +745,9 @@ def test_dataset_panel_metadata_cells_use_backend_update_capability(qtbot):
     assert subject_item.toolTip() == session_item.toolTip()
 
 
-def test_dataset_panel_clears_state_when_product_publication_is_missing(qtbot):
+def test_dataset_panel_clears_state_when_product_publication_is_missing(dataset_panel):
     """Real Study state is not reconstructed from a controller fallback."""
-    window = QMainWindow()
-    qtbot.addWidget(window)
-    cast(Any, window).study = Study()
-    panel = DatasetPanel(parent=window)
-    qtbot.addWidget(panel)
+    panel = dataset_panel
 
     with (
         patch.object(panel.sidebar, "update_sidebar"),
@@ -909,29 +763,27 @@ def test_dataset_panel_clears_state_when_product_publication_is_missing(qtbot):
 
 def test_dataset_panel_metadata_cells_and_edits_fail_closed_without_product_capability(
     qtbot,
+    dataset_window,
     modal_alerts,
 ):
     """Real Study metadata cells stay read-only when capability truth is absent."""
-    window = QMainWindow()
-    qtbot.addWidget(window)
     from dataclasses import replace
-    from pathlib import Path
 
-    from tests.unit.backend.application.preprocess_test_support import _minimal_raw
     from tests.unit.ui.publication_support import PublicationPort
     from XBrainLab.backend.application.capabilities import CapabilityPolicy
 
-    study = Study()
-    cast(Any, window).study = study
+    study = dataset_window.study
     study.set_loaded_data_list(
         [_minimal_raw(Path("sub-01_task-mi_raw.fif"))], force_update=True
     )
-    runtime = application_ui_runtime(window)
+    runtime = application_ui_runtime(dataset_window)
     assert runtime is not None
     publication = replace(
         runtime.get_view_publication(), capabilities=CapabilityPolicy({})
     )
-    panel = DatasetPanel(parent=window, publication_port=PublicationPort(publication))
+    panel = DatasetPanel(
+        parent=dataset_window, publication_port=PublicationPort(publication)
+    )
     qtbot.addWidget(panel)
     panel.update_panel()
 
@@ -942,10 +794,7 @@ def test_dataset_panel_metadata_cells_and_edits_fail_closed_without_product_capa
     assert session_item.toolTip() == subject_item.toolTip()
 
     # A direct edit signal must not bypass the missing capability either.
-    panel._capture_metadata_edit(0, 1)
-    panel.table.blockSignals(True)
-    subject_item.setText("S02")
-    panel.table.blockSignals(False)
+    _edit_subject(panel, subject_item)
 
     with (
         patch.object(panel, "resolve_table_selection") as resolve_selection,
@@ -966,4 +815,3 @@ def test_dataset_panel_metadata_cells_and_edits_fail_closed_without_product_capa
             "Metadata editing availability is unavailable right now.",
         )
     ]
-    runtime.close()
