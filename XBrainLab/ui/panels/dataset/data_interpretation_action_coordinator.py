@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from PyQt6 import QtWidgets
 from PyQt6.QtCore import QObject, QTimer
@@ -32,6 +32,10 @@ from XBrainLab.backend.application.view_publication import (
     InterpretationReviewIdentity,
 )
 from XBrainLab.backend.utils.logger import logger
+from XBrainLab.backend.utils.public_diagnostics import (
+    public_diagnostic_text,
+    public_exception_message,
+)
 from XBrainLab.platform_paths import UserPaths
 from XBrainLab.ui import application_capabilities as capabilities
 from XBrainLab.ui.application_capabilities import (
@@ -62,6 +66,21 @@ from XBrainLab.ui.panels.dataset.data_interpretation_ui_payload import (
     optional_payload_id,
 )
 from XBrainLab.ui.status import show_status_message
+
+
+def _import_error_message(error: tuple, fallback: str) -> str:
+    detail = error[1] if len(error) > 1 else None
+    if issubclass(type(detail), OSError):
+        # Keep the OS reason without reading filenames or custom exception methods.
+        reason = cast(Any, OSError.strerror).__get__(detail)
+        if type(reason) is str:
+            detail = reason
+    if type(detail) is str:
+        return public_diagnostic_text(detail).strip() or fallback
+    if issubclass(type(detail), BaseException):
+        return public_exception_message(cast(BaseException, detail), fallback=fallback)
+    return fallback
+
 
 _DATA_INTERPRETATION_AVAILABILITY_UNAVAILABLE = (
     "Data interpretation availability is unavailable right now."
@@ -1057,7 +1076,7 @@ class DataInterpretationActionCoordinator:
                 error_title="Interpretation failed",
                 on_error=lambda error: self._show_loading_error(
                     loading_token,
-                    str(error[1]) if len(error) > 1 else "The import review failed.",
+                    _import_error_message(error, "The import review failed."),
                 )
                 if loading_token is not None
                 else None,
@@ -1089,8 +1108,7 @@ class DataInterpretationActionCoordinator:
             return outcome
 
         def _handle_async_error(error: tuple, fallback_message: str) -> None:
-            detail = str(error[1]).strip() if len(error) > 1 else ""
-            message = detail or fallback_message
+            message = _import_error_message(error, fallback_message)
             if loading_token is not None:
                 self._show_loading_error(loading_token, message)
                 return

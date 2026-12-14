@@ -850,13 +850,62 @@ def _submit_edit(monkeypatch, handler, choices, resume_step=None):
     _drain_deferred_deletes()
 
 
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (
+            (
+                RuntimeError,
+                RuntimeError("Import failed for /srv/private/sub-P0491/recording.edf"),
+                None,
+            ),
+            "Import failed",
+        ),
+        (
+            (ValueError, "Invalid file /srv/private/sub-P0491/recording.edf"),
+            "Invalid file",
+        ),
+        (
+            (
+                PermissionError,
+                PermissionError(
+                    13, "Permission denied", "/srv/private/sub-P0491/recording.edf"
+                ),
+                None,
+            ),
+            "Permission denied",
+        ),
+        ((), "The import review failed."),
+    ],
+)
+def test_import_review_worker_keeps_private_sources_out_of_loading_text(
+    pending_import, error, reason
+):
+    handler, _, execute = pending_import
+    coordinator = handler._data_interpretation
+    coordinator._start_interpretation_review_async("/data", "file", {}, [])
+    execute.call_args.kwargs["on_error"](error)
+    dialog = coordinator._loading_session.dialog
+    message = dialog.status_detail.text()
+    assert reason in message
+    assert dialog.retry_button.isEnabled()
+    assert not dialog.retry_button.isHidden()
+    assert "/srv/private" not in message and "P0491" not in message
+
+
 def test_confirm_import_revalidation_worker_failure_replaces_preparing_status(
     monkeypatch, pending_import, modal_alerts
 ) -> None:
     handler, statuses, execute = pending_import
     _submit_edit(monkeypatch, handler, {"class_map": {"1": "Target"}})
     execute.call_args.kwargs["on_error"](
-        (RuntimeError, RuntimeError("revalidation failed"), None)
+        (
+            RuntimeError,
+            RuntimeError(
+                "revalidation failed for /srv/private/sub-P0491/recording.edf"
+            ),
+            None,
+        )
     )
 
     assert statuses == [("Dataset import failed · Review the import settings", 7000)]
@@ -864,6 +913,7 @@ def test_confirm_import_revalidation_worker_failure_replaces_preparing_status(
     assert alert[1] is AlertSeverity.WARNING
     warning_text = alert[3]
     assert "revalidation failed" in warning_text
+    assert "/srv/private" not in warning_text and "P0491" not in warning_text
     assert "Reopen Import EEG Data" in warning_text
 
 
