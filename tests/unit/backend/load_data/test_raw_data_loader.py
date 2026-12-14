@@ -20,10 +20,12 @@ from XBrainLab.backend.load_data.raw_data_loader import (
 )
 
 
-def _raw(names, types="eeg"):
+def _raw(names, types=None, *, sfreq=100.0):
     data = np.arange(len(names) * 100, dtype=float).reshape(-1, 100) * 1e-6
     return mne.io.RawArray(
-        data, mne.create_info(names, sfreq=100.0, ch_types=types), verbose="ERROR"
+        data,
+        mne.create_info(names, sfreq=sfreq, ch_types=types or "eeg"),
+        verbose="ERROR",
     )
 
 
@@ -46,8 +48,10 @@ def test_real_fif_loader_retains_lazy_source_dependency(tmp_path) -> None:
     loaded = load_raw_data(str(path))
 
     assert isinstance(loaded, Raw)
-    assert loaded.get_mne().preload is False
-    assert str(path) in {str(item) for item in loaded.get_mne().filenames}
+    recording = loaded.get_mne()
+    assert isinstance(recording, mne.io.BaseRaw)
+    assert recording.preload is False
+    assert str(path) in {str(item) for item in recording.filenames}
 
 
 def test_real_epochs_fif_fallback_is_debug_not_warning(
@@ -80,11 +84,11 @@ def test_set_epochs_probe_is_debug_not_warning(capture_product_logs) -> None:
     epochs = _epochs()
     with (
         patch(
-            "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_eeglab",
+            "mne.io.read_raw_eeglab",
             side_effect=ValueError("not continuous raw"),
         ),
         patch(
-            "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_epochs_eeglab",
+            "mne.io.read_epochs_eeglab",
             return_value=epochs,
         ),
         capture_product_logs(level=logging.DEBUG) as caplog,
@@ -134,12 +138,10 @@ class TestRawDataLoaderUnit:
             record.getMessage() for record in caplog.records
         ] == result.get_runtime_signals()
         assert "dummy.gdf" in result.get_runtime_signals()[0]
-        assert result.get_runtime_signals()
         assert (
             "auto-renaming duplicate channel names" in result.get_runtime_signals()[0]
         )
         assert result.get_runtime_detail("gdf_duplicate_channel_names") is not None
-        assert result.get_gdf_duplicate_channel_detail() is not None
         assert result.get_gdf_duplicate_channel_detail() == {
             "kind": "gdf_duplicate_channel_names",
             "filepath": "dummy.gdf",
@@ -224,25 +226,18 @@ class TestRawDataLoaderUnit:
             ch_names.pop()
 
         # Distinct rows detect channel reordering as well as waveform mutation.
-        waveform = np.arange(len(ch_names) * 40, dtype=float).reshape(-1, 40) * 1e-6
-        source = mne.io.RawArray(
-            waveform,
-            mne.create_info(
-                ch_names,
-                sfreq=250.0,
-                ch_types=[
-                    "eog" if name.startswith("EOG") else "eeg" for name in ch_names
-                ],
-            ),
-            verbose="ERROR",
+        source = _raw(
+            ch_names,
+            ["eog" if name.startswith("EOG") else "eeg" for name in ch_names],
+            sfreq=250.0,
         )
         original_names = source.ch_names.copy()
-        original_waveform = source.get_data().copy()
+        original_waveform = np.copy(source.get_data())
         original_types = source.get_channel_types()
 
         with (
             patch(
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_gdf",
+                "mne.io.read_raw_gdf",
                 side_effect=_duplicate_channel_reader(source),
             ) as reader,
             warnings.catch_warnings(record=True) as caught_warnings,
@@ -378,7 +373,7 @@ class TestRawDataLoaderUnit:
 
     def test_load_edf_applies_inferred_types_without_renaming_channels(self):
         preserved_raw = _raw(["EOG horizontal", "Marker"])
-        waveform = preserved_raw.get_data().copy()
+        waveform = np.copy(preserved_raw.get_data())
         inferred_raw = _raw(["horizontal", "Marker"], ["eog", "eeg"])
         with (
             patch.object(
@@ -388,6 +383,7 @@ class TestRawDataLoaderUnit:
         ):
             result = load_edf_file("recording.edf")
 
+        assert isinstance(result, Raw)
         assert result.get_mne() is preserved_raw
         assert reader.call_args_list == [
             call("recording.edf", preload=False),
@@ -417,6 +413,44 @@ class TestRawDataLoaderUnit:
                 "reader's default EEG type; XBrainLab does not guess from names."
             ),
         }
+
+    @pytest.mark.parametrize("probe", ["wrong count", "unavailable"])
+    def test_edf_inference_failure_preserves_reader_types(
+        self, probe, capture_product_logs, monkeypatch
+    ):
+        data = _raw(["EOG horizontal", "Marker"], ["eog", "eeg"])
+        closed = []
+        if probe == "wrong count":
+            inference = _raw(["horizontal"])
+            monkeypatch.setattr(inference, "close", lambda: closed.append(True))
+            reason = "MNE EDF type inference returned a different channel count."
+        else:
+            inference = ValueError("cannot infer")
+            reason = "ValueError: cannot infer"
+        with (
+            patch.object(mne.io, "read_raw_edf", side_effect=[data, inference]),
+            capture_product_logs(level=logging.WARNING) as log,
+        ):
+            loaded = load_edf_file("recording.edf")
+        assert isinstance(loaded, Raw)
+        if probe == "wrong count":
+            assert closed == [True]
+        assert loaded.get_mne() is data
+        assert data.ch_names == ["EOG horizontal", "Marker"]
+        assert data.get_channel_types() == ["eog", "eeg"]
+        detail = loaded.get_runtime_detail("edf_channel_type_inference")
+        assert detail is not None
+        assert detail["status"] == "unavailable"
+        assert detail["reason"] == reason
+        assert detail["recognized_prefix_channels"] == []
+        assert detail["defaulted_to_eeg_channels"] == ["Marker"]
+        assert detail["inferred_channel_types"] == {
+            "EOG horizontal": "eog",
+            "Marker": "eeg",
+        }
+        assert any(
+            "inference was unavailable" in record.getMessage() for record in log.records
+        )
 
     @pytest.mark.parametrize(
         "raw_error",
@@ -466,25 +500,7 @@ class TestRawDataLoaderUnit:
         read_raw.assert_called_once_with(path, **raw_kwargs)
         read_epochs.assert_called_once_with(path, **epochs_kwargs)
 
-    def test_load_fif_reports_raw_failure_when_epochs_fallback_also_fails(self):
-        raw_error = ValueError("not raw")
-        with (
-            patch(
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_fif",
-                side_effect=raw_error,
-            ),
-            patch(
-                "XBrainLab.backend.load_data.raw_data_loader.mne.read_epochs",
-                side_effect=RuntimeError("epochs unreadable"),
-            ),
-            pytest.raises(FileCorruptedError) as raised,
-        ):
-            load_fif_file("broken.fif")
-
-        assert raised.value.__cause__ is raw_error
-        assert "Failed to load FIF as Raw or Epochs: not raw" in str(raised.value)
-
-    @patch("XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_eeglab")
+    @patch("mne.io.read_raw_eeglab")
     def test_load_set_raw_success(self, mock_read_eeglab):
         """Test successful SET loading as Raw."""
         source = _raw(["Cz"])
@@ -503,27 +519,43 @@ class TestRawDataLoaderUnit:
         [TypeError("not raw"), ValueError("not raw")],
         ids=("type-error", "value-error"),
     )
-    def test_load_set_translates_failure_from_both_readers(self, raw_error):
+    @pytest.mark.parametrize(
+        ("path", "load", "raw_reader", "epochs_reader", "prefix"),
+        [
+            (
+                "broken.fif",
+                load_fif_file,
+                "mne.io.read_raw_fif",
+                "mne.read_epochs",
+                "Failed to load FIF",
+            ),
+            (
+                "broken.set",
+                load_set_file,
+                "mne.io.read_raw_eeglab",
+                "mne.io.read_epochs_eeglab",
+                "Failed to load",
+            ),
+        ],
+        ids=("fif", "set"),
+    )
+    def test_failure_from_both_readers(
+        self, raw_error, path, load, raw_reader, epochs_reader, prefix
+    ):
         epochs_error = RuntimeError("epochs unreadable")
         with (
-            patch(
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_eeglab",
-                side_effect=raw_error,
-            ),
-            patch(
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_epochs_eeglab",
-                side_effect=epochs_error,
-            ),
+            patch(raw_reader, side_effect=raw_error),
+            patch(epochs_reader, side_effect=epochs_error),
             pytest.raises(FileCorruptedError) as raised,
         ):
-            load_set_file("broken.set")
+            load(path)
 
-        assert "broken.set" in str(raised.value)
+        assert path in str(raised.value)
         if isinstance(raw_error, TypeError):
-            assert "Failed to load as Epochs: epochs unreadable" in str(raised.value)
+            assert f"{prefix} as Epochs: epochs unreadable" in str(raised.value)
             assert raised.value.__cause__ is epochs_error
         else:
-            assert "Failed to load as Raw or Epochs: not raw" in str(raised.value)
+            assert f"{prefix} as Raw or Epochs: not raw" in str(raised.value)
             assert raised.value.__cause__ is raw_error
 
     def test_load_raw_data_rejects_empty_reader_result(self, tmp_path):

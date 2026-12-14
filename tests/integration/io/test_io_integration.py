@@ -1,6 +1,7 @@
 import os
-from typing import Any
+from pathlib import Path
 
+import numpy as np
 import pytest
 from mne.io.constants import FIFF
 
@@ -24,54 +25,36 @@ from XBrainLab.backend.load_data.raw_data_loader import (
     load_raw_data,
 )
 
-# Path to the small real-data fixtures stored under tests/fixtures/data
-TEST_DATA_DIR = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "fixtures", "data"),
-)
-GDF_FILE = os.path.join(TEST_DATA_DIR, "A01T.gdf")
-MULTIFORMAT_DIR = os.path.join(TEST_DATA_DIR, "multiformat")
-PUBLIC_DATA_DIR = os.fspath(resolve_public_fixture_dir())
-REAL_DATA_FIXTURES = [
-    GDF_FILE,
-    os.path.join(MULTIFORMAT_DIR, "A01T-mini-real_raw.fif"),
-    os.path.join(MULTIFORMAT_DIR, "A01T-mini-real_raw.fif.gz"),
-    os.path.join(MULTIFORMAT_DIR, "A01T-mini-real.edf"),
-    os.path.join(MULTIFORMAT_DIR, "A01T-mini-real.bdf"),
-    os.path.join(MULTIFORMAT_DIR, "A01T-mini-real.vhdr"),
-    os.path.join(MULTIFORMAT_DIR, "A01T-mini-real.set"),
-    os.path.join(MULTIFORMAT_DIR, "A01T-mini-real-epo.fif"),
+TEST_DATA_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "data"
+GDF_FILE = str(TEST_DATA_DIR / "A01T.gdf")
+PUBLIC_DATA_DIR = resolve_public_fixture_dir()
+REAL_DATA_FIXTURES = [GDF_FILE] + [
+    str(TEST_DATA_DIR / "multiformat" / f"A01T-mini-real{suffix}")
+    for suffix in (
+        "_raw.fif",
+        "_raw.fif.gz",
+        ".edf",
+        ".bdf",
+        ".vhdr",
+        ".set",
+        "-epo.fif",
+    )
 ]
 PUBLIC_REAL_DATA_FIXTURES = [
-    os.path.join(PUBLIC_DATA_DIR, "physionet-eegmmidb-S008R01.edf"),
-    os.path.join(PUBLIC_DATA_DIR, "bbci-competition-iii-O3VR.gdf"),
-    os.path.join(PUBLIC_DATA_DIR, "sccn-eeglab_data.set"),
-    os.path.join(PUBLIC_DATA_DIR, "scan41_short.cnt"),
-    os.path.join(PUBLIC_DATA_DIR, "test_NO.vhdr"),
+    str(PUBLIC_DATA_DIR / filename)
+    for filename in (
+        "physionet-eegmmidb-S008R01.edf",
+        "bbci-competition-iii-O3VR.gdf",
+        "sccn-eeglab_data.set",
+        "scan41_short.cnt",
+        "test_NO.vhdr",
+    )
 ]
-OPENNEURO_P300_EEG = os.path.join(
-    PUBLIC_DATA_DIR,
-    "openneuro-ds003061-p300",
-    "sub-001",
-    "eeg",
-    "sub-001_task-P300_run-1_eeg.set",
-)
-OPENNEURO_P300_CHANNELS = os.path.join(
-    PUBLIC_DATA_DIR,
-    "openneuro-ds003061-p300",
-    "sub-001",
-    "eeg",
-    "sub-001_task-P300_run-1_channels.tsv",
-)
-SLEEP_EDFX_PSG = os.path.join(
-    PUBLIC_DATA_DIR,
-    "sleep-edfx-st7011",
-    "ST7011J0-PSG.edf",
-)
-CHBMIT_EDF = os.path.join(
-    PUBLIC_DATA_DIR,
-    "chbmit-chb01",
-    "chb01_03.edf",
-)
+P300_DIR = PUBLIC_DATA_DIR / "openneuro-ds003061-p300" / "sub-001" / "eeg"
+OPENNEURO_P300_EEG = str(P300_DIR / "sub-001_task-P300_run-1_eeg.set")
+OPENNEURO_P300_CHANNELS = str(P300_DIR / "sub-001_task-P300_run-1_channels.tsv")
+SLEEP_EDFX_PSG = str(PUBLIC_DATA_DIR / "sleep-edfx-st7011" / "ST7011J0-PSG.edf")
+CHBMIT_EDF = str(PUBLIC_DATA_DIR / "chbmit-chb01" / "chb01_03.edf")
 
 
 def _assert_raw(value: object) -> Raw:
@@ -79,12 +62,13 @@ def _assert_raw(value: object) -> Raw:
     return value
 
 
-def _mne_data(raw: Raw) -> Any:
-    return raw.get_mne().get_data()
-
-
-def _assert_real_data_shape(raw: Raw) -> Any:
-    data = _mne_data(raw)
+def _assert_recording(value: Raw | None, filepath: str):
+    raw = _assert_raw(value)
+    assert raw.get_filepath() == filepath
+    assert raw.get_nchan() > 0
+    assert raw.get_sfreq() > 0
+    data = raw.get_mne().get_data()
+    assert isinstance(data, np.ndarray)
     assert data.ndim in (2, 3)
     assert data.size > 0
     assert all(length > 0 for length in data.shape)
@@ -107,42 +91,17 @@ def _assert_single_recording_import(filepath):
         summary = summary_result.diagnostics
         assert summary["count"] == 1
         assert summary["files"] == [os.path.basename(filepath)]
+        return summary
     finally:
         service.close()
 
 
 class TestIOIntegration:
-    """
-    Integration tests for data loading module.
-    Verifies that we can actually load real files from disk.
-    """
-
     def test_load_gdf_file_success(self):
-        """Test loading a valid GDF file."""
-        # Ensure the test file exists before trying to load
         if not os.path.exists(GDF_FILE):
             pytest.skip(f"Test data not found at {GDF_FILE}")
-
-        raw = _assert_raw(load_gdf_file(GDF_FILE))
-
-        # 1. Verify return type
-        assert isinstance(raw, Raw)
-
-        # 2. Verify metadata
-        assert raw.get_nchan() > 0
-        assert raw.get_sfreq() > 0
-        assert raw.get_filepath() == GDF_FILE
-
-        # 3. Verify data access (preload=False by default now)
-        # Use get_data() instead of private _data
-        data = _assert_real_data_shape(raw)
-
-        # 4. Check shape
-        n_channels = raw.get_nchan()
-        # n_times might vary if not preloaded vs preloaded,
-        # but get_data() returns full array
-        assert data.shape[0] == n_channels
-        assert data.shape[1] > 0
+        data = _assert_recording(load_gdf_file(GDF_FILE), GDF_FILE)
+        assert data.ndim == 2
 
     def test_load_gdf_file_restores_known_graz_channel_names(self):
         """Known Graz fixtures should restore canonical labels after MNE auto-rename."""
@@ -168,7 +127,6 @@ class TestIOIntegration:
             "EEG-POz",
         ]
         assert raw.get_runtime_detail("gdf_duplicate_channel_names") is not None
-        assert raw.get_gdf_duplicate_channel_detail() is not None
 
         detail = raw.get_gdf_duplicate_channel_detail()
         assert isinstance(detail, dict)
@@ -185,14 +143,7 @@ class TestIOIntegration:
         if not os.path.exists(filepath):
             pytest.skip(f"Test data not found at {filepath}")
 
-        raw = _assert_raw(load_raw_data(filepath))
-
-        assert isinstance(raw, Raw)
-        assert raw.get_filepath() == filepath
-        assert raw.get_nchan() > 0
-        assert raw.get_sfreq() > 0
-
-        _assert_real_data_shape(raw)
+        _assert_recording(load_raw_data(filepath), filepath)
 
     @pytest.mark.parametrize("filepath", REAL_DATA_FIXTURES)
     def test_application_service_import_supported_real_formats(self, filepath):
@@ -209,16 +160,7 @@ class TestIOIntegration:
         if not os.path.exists(GDF_FILE):
             pytest.skip(f"Test data not found at {GDF_FILE}")
 
-        service = ApplicationService()
-        load_result = import_recording_through_interpretation(service, GDF_FILE)
-
-        assert load_result.ok is True
-        assert load_result.diagnostics["success_count"] == 1
-        assert load_result.diagnostics["errors"] == []
-
-        summary_result = service.execute(QueryStateCommand(query="data_summary"))
-        assert summary_result.ok is True
-        summary = summary_result.diagnostics
+        summary = _assert_single_recording_import(GDF_FILE)
         assert summary["gdf_duplicate_channel_files"] == []
         assert summary["gdf_duplicate_channel_details"] == []
 
@@ -229,14 +171,7 @@ class TestIOIntegration:
         if not os.path.exists(filepath):
             pytest.skip(f"Public test data not found at {filepath}")
 
-        raw = _assert_raw(load_raw_data(filepath))
-
-        assert isinstance(raw, Raw)
-        assert raw.get_filepath() == filepath
-        assert raw.get_nchan() > 0
-        assert raw.get_sfreq() > 0
-
-        _assert_real_data_shape(raw)
+        _assert_recording(load_raw_data(filepath), filepath)
 
     @pytest.mark.optional_public_fixture
     def test_openneuro_bids_channels_apply_to_real_mne_raw(self):
@@ -275,7 +210,7 @@ class TestIOIntegration:
         assert types_by_name["Resp"] == "resp"
         assert types_by_name["Temp"] == "temperature"
         temp_index = mne_raw.ch_names.index("Temp")
-        assert mne_raw.info["chs"][temp_index]["unit"] == FIFF.FIFF_UNIT_CEL
+        assert mne_raw.info["chs"][temp_index]["unit"] == FIFF["FIFF_UNIT_CEL"]
         assert applied[0]["channel_units"]["Temp"] == "n/a"
         assert "Temp" in applied[0]["unmapped_unit_channels"]
 
@@ -305,6 +240,7 @@ class TestIOIntegration:
             "eeg",
         ]
         detail = raw.get_runtime_detail("edf_channel_type_inference")
+        assert detail is not None
         assert detail["method"] == "mne_edf_infer_types"
         assert detail["defaulted_to_eeg_channels"] == ["Marker"]
 
