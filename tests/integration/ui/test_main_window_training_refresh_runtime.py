@@ -8,6 +8,7 @@ from copy import copy
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread, get_ident
+from time import monotonic
 from typing import Any, TypeVar, cast
 
 import mne
@@ -30,6 +31,7 @@ from scripts.validation.training_evidence_fixture import write_training_ready_ra
 from tests.integration.data_interpretation_support import (
     embedded_fif_commands,
 )
+from tests.integration.ui.modal_helpers import visible_modal_dialog
 from XBrainLab.backend.application import (
     ChangedState,
     ClearTrainingHistoryCommand,
@@ -718,19 +720,18 @@ def runtime_lifecycle(request, qtbot):
     return own
 
 
-def _open_runtime_panels(
-    qtbot,
-    study: Study,
-    service: Any,
-    own_runtime: Any,
-) -> Any:
+def _show_runtime_window(qtbot, study, service, own_runtime, size):
     window = cast(Any, MainWindow(study))
     qtbot.addWidget(window)
     own_runtime(window, service)
-    window.resize(1220, 820)
+    window.resize(*size)
     window.show()
     qtbot.waitExposed(window)
+    return window
 
+
+def _open_runtime_panels(qtbot, study: Study, service: Any, own_runtime: Any) -> Any:
+    window = _show_runtime_window(qtbot, study, service, own_runtime, (1220, 820))
     for page_index in (2, 3, 4, 2):
         _switch_page(qtbot, window, page_index)
 
@@ -746,87 +747,10 @@ def _open_runtime_panels(
     return window
 
 
-def test_gui_import_to_subject_training_and_reopened_results(
-    qtbot,
-    tmp_path: Path,
-    monkeypatch,
-    allow_real_modals,
-    runtime_lifecycle,
-    record_property,
-) -> None:
-    """Author the complete CPU workflow in real dialogs, without Command stubs.
-
-    Three synthetic recordings test GUI routing and persisted-result identity,
-    not EEG scientific validity or a fresh application's saved-result import.
-    """
-    from time import monotonic
-
-    from PyQt6.QtWidgets import QFileDialog, QMessageBox
-
+def _import_three_subjects(qtbot, window, service):
     from tests.integration.ui.data_import_wizard_harness import (
         SuggestedLabelWizardDriver,
-        replace_line_edit_text,
     )
-    from tests.integration.ui.modal_helpers import visible_modal_dialog
-    from tests.integration.ui.test_saliency_compute_entrypoints import (
-        _wait_for_visible_finite_saliency,
-    )
-    from XBrainLab.backend.training.record import EvalRecord
-    from XBrainLab.ui.components.modal_presentation import ModalAlertDialog
-    from XBrainLab.ui.dialogs.dataset.channel_selection_dialog import (
-        ChannelSelectionDialog,
-    )
-    from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import DataSplittingDialog
-    from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
-        PREVIEW_STATUS_SUCCEEDED,
-        DataSplittingPreviewDialog,
-    )
-    from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
-    from XBrainLab.ui.dialogs.preprocess.resampling_dialog import ResampleDialog
-    from XBrainLab.ui.dialogs.training.model_selection_dialog import (
-        ModelSelectionDialog,
-    )
-    from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-        PickMontageDialog,
-    )
-
-    record_property("qt_platform", QApplication.platformName())
-    sources = [write_training_ready_raw_fif(tmp_path / "subject-1_raw.fif")]
-    template = mne.io.read_raw_fif(sources[0], preload=True, verbose=False)
-    for subject in (2, 3):
-        # Distinct recordings, not renamed byte-identical copies: the genuine
-        # leakage guard intentionally recognizes the latter as one recording.
-        raw = mne.io.RawArray(
-            np.random.default_rng(43 + subject).normal(
-                size=(len(template.ch_names), template.n_times)
-            ),
-            template.info.copy(),
-            verbose=False,
-        )
-        raw.set_annotations(template.annotations.copy())
-        source = tmp_path / f"subject-{subject}_raw.fif"
-        raw.save(source, overwrite=True, verbose=False)
-        sources.append(source)
-    output_dir = tmp_path / "gui-training"
-    output_dir.mkdir()
-    # Only the OS file pickers are substituted; each real dialog still reviews
-    # and submits its own choices through the actual application boundary.
-    monkeypatch.setattr(
-        QFileDialog,
-        "getOpenFileNames",
-        lambda *_a, **_k: ([str(p) for p in sources], ""),
-    )
-    monkeypatch.setattr(
-        QFileDialog, "getExistingDirectory", lambda *_a, **_k: str(output_dir)
-    )
-    study = Study()
-    service = get_application_service(study)
-    window = cast(Any, MainWindow(study))
-    qtbot.addWidget(window)
-    runtime_lifecycle(window, service)
-    window.resize(1280, 920)
-    window.show()
-    qtbot.waitExposed(window)
 
     wizard = SuggestedLabelWizardDriver(visible_modal_dialog)
     wizard_watchdog = QTimer(window)
@@ -914,6 +838,13 @@ def test_gui_import_to_subject_training_and_reopened_results(
         raise
     assert len({item["subject"] for item in service.get_state().raw.metadata}) == 3
 
+
+@contextmanager
+def _training_dialogs(qtbot, window):
+    from PyQt6.QtWidgets import QMessageBox
+
+    from XBrainLab.ui.components.modal_presentation import ModalAlertDialog
+
     # One bounded driver handles the real nested modal event loops. Unexpected
     # warning/error dialogs fail the test instead of being silently accepted.
     pending: list[tuple[type, Any, Any]] = []
@@ -932,13 +863,15 @@ def test_gui_import_to_subject_training_and_reopened_results(
             assert not isinstance(dialog, QMessageBox), (
                 f"{dialog.windowTitle()}: {dialog.text()}"
             )
-            if pending:
-                dialog = _visible_dialog(pending[0][0]) or dialog
-                assert monotonic() <= deadline, (
-                    f"Modal timed out: {pending[0][0].__name__}; visible={type(dialog).__name__}; visited={visited}; preview={getattr(dialog, '_preview_status', None)!r}; error={getattr(dialog, '_preview_error', None)!r}"
-                )
-            if pending and isinstance(dialog, pending[0][0]) and pending[0][1](dialog):
-                _, _, complete = pending.pop(0)
+            if not pending:
+                return
+            kind, ready, complete = pending[0]
+            dialog = _visible_dialog(kind) or dialog
+            assert monotonic() <= deadline, (
+                f"Modal timed out: {kind.__name__}; visible={type(dialog).__name__}; visited={visited}; preview={getattr(dialog, '_preview_status', None)!r}; error={getattr(dialog, '_preview_error', None)!r}"
+            )
+            if isinstance(dialog, kind) and (ready is None or ready(dialog)):
+                pending.pop(0)
                 deadline = monotonic() + 10
                 visited.append(type(dialog).__name__)
                 # A callback can open the next nested modal. Rearm before it
@@ -952,50 +885,130 @@ def test_gui_import_to_subject_training_and_reopened_results(
             if isinstance(dialog, QDialog):
                 dialog.reject()
 
-    def ok(dialog) -> None:
-        button = _dialog_button(dialog, QDialogButtonBox.StandardButton.Ok)
-        qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
-
     def click(button) -> None:
         assert button.isEnabled()
         qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
         assert not failures, failures
 
-    def open_page(index: int) -> None:
-        click(window.nav_btns[index])
-        qtbot.waitUntil(
-            lambda: index in window._loaded_panel_indices
-            and window.stack.currentIndex() == index,
-            timeout=10_000,
-        )
+    def wait(condition, timeout=10_000):
+        qtbot.waitUntil(lambda: bool(failures) or condition(), timeout=timeout)
+        assert not failures, failures
+
+    def expect(dialog_type, complete, *, ready=None):
+        nonlocal deadline
+        if not pending:
+            deadline = monotonic() + 10
+        pending.append((dialog_type, ready, complete))
 
     timer.timeout.connect(poll_dialogs)
     timer.start(10)
     try:
+        yield expect, click, wait
+        assert not pending and not failures, (pending, failures)
+        assert visited.count("DataSplittingPreviewDialog") == 2
+        assert {
+            "ChannelSelectionDialog",
+            "PickMontageDialog",
+            "EpochingDialog",
+            "TrainingSettingDialog",
+        } <= set(visited)
+    finally:
+        timer.stop()
+
+
+def test_gui_import_to_subject_training_and_reopened_results(
+    qtbot,
+    tmp_path: Path,
+    monkeypatch,
+    allow_real_modals,
+    runtime_lifecycle,
+    record_property,
+) -> None:
+    """Author the complete CPU workflow in real dialogs, without Command stubs.
+
+    Three synthetic recordings test GUI routing and persisted-result identity,
+    not EEG scientific validity or a fresh application's saved-result import.
+    """
+    from PyQt6.QtWidgets import QFileDialog
+
+    from tests.integration.ui.data_import_wizard_harness import replace_line_edit_text
+    from tests.integration.ui.test_saliency_compute_entrypoints import (
+        _wait_for_visible_finite_saliency,
+    )
+    from XBrainLab.backend.training.record import EvalRecord
+    from XBrainLab.ui.dialogs.dataset.channel_selection_dialog import (
+        ChannelSelectionDialog,
+    )
+    from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import DataSplittingDialog
+    from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
+        PREVIEW_STATUS_SUCCEEDED,
+        DataSplittingPreviewDialog,
+    )
+    from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
+    from XBrainLab.ui.dialogs.preprocess.resampling_dialog import ResampleDialog
+    from XBrainLab.ui.dialogs.training.model_selection_dialog import (
+        ModelSelectionDialog,
+    )
+    from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
+        PickMontageDialog,
+    )
+
+    record_property("qt_platform", QApplication.platformName())
+    # Independent signals keep the three subjects distinct under leakage checks.
+    sources = [
+        write_training_ready_raw_fif(tmp_path / f"subject-{subject}_raw.fif", seed=seed)
+        for subject, seed in enumerate((43, 45, 46), start=1)
+    ]
+    output_dir = tmp_path / "gui-training"
+    output_dir.mkdir()
+    # Only the OS file pickers are substituted; each real dialog still reviews
+    # and submits its own choices through the actual application boundary.
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileNames",
+        lambda *_a, **_k: ([str(p) for p in sources], ""),
+    )
+    monkeypatch.setattr(
+        QFileDialog, "getExistingDirectory", lambda *_a, **_k: str(output_dir)
+    )
+    study = Study()
+    service = get_application_service(study)
+    window = _show_runtime_window(qtbot, study, service, runtime_lifecycle, (1280, 920))
+    _import_three_subjects(qtbot, window, service)
+
+    def ok(dialog) -> None:
+        button = _dialog_button(dialog, QDialogButtonBox.StandardButton.Ok)
+        qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
+
+    def open_page(index: int) -> None:
+        click(window.nav_btns[index])
+        wait(
+            lambda: index in window._loaded_panel_indices
+            and window.stack.currentIndex() == index,
+        )
+
+    with _training_dialogs(qtbot, window) as (expect, click, wait):
 
         def select_channels(dialog) -> None:
             assert dialog.list_widget.count() == 4
             dialog.list_widget.item(3).setCheckState(Qt.CheckState.Unchecked)
             ok(dialog)
 
-        pending.append((ChannelSelectionDialog, lambda _d: True, select_channels))
+        expect(ChannelSelectionDialog, select_channels)
         click(window.dataset_panel.sidebar.chan_select_btn)
-        qtbot.waitUntil(
+        wait(
             lambda: service.get_state().preprocessed.channel_names
             == ["C3", "C4", "Cz"],
-            timeout=10_000,
         )
 
         def choose_montage(dialog) -> None:
             dialog.montage_combo.setCurrentText("standard_1020")
-            assert dialog.apply_button.isEnabled()
             click(dialog.apply_button)
 
-        pending.append((PickMontageDialog, lambda _d: True, choose_montage))
+        expect(PickMontageDialog, choose_montage)
         click(window.dataset_panel.sidebar.electrode_layout_btn)
-        qtbot.waitUntil(
+        wait(
             lambda: service.get_state().electrode_layout.positioned_channel_count == 3,
-            timeout=10_000,
         )
         open_page(1)
 
@@ -1003,18 +1016,16 @@ def test_gui_import_to_subject_training_and_reopened_results(
             dialog.sfreq_spin.setValue(64)
             ok(dialog)
 
-        pending.append((ResampleDialog, lambda _d: True, resample))
+        expect(ResampleDialog, resample)
         click(window.preprocess_panel.sidebar.btn_resample)
-        qtbot.waitUntil(
+        wait(
             lambda: all(
                 raw.get_mne().info["sfreq"] == 64
                 for raw in study.preprocessed_data_list
             ),
-            timeout=10_000,
         )
-        qtbot.waitUntil(
+        wait(
             lambda: window.preprocess_panel.sidebar.btn_epoch.isEnabled(),
-            timeout=10_000,
         )
 
         def epoch(dialog) -> None:
@@ -1025,13 +1036,11 @@ def test_gui_import_to_subject_training_and_reopened_results(
                 dialog.confirmation_check.setChecked(True)
             click(dialog.create_button)
 
-        pending.append((EpochingDialog, lambda _d: True, epoch))
+        expect(EpochingDialog, epoch)
         click(window.preprocess_panel.sidebar.btn_epoch)
-        qtbot.waitUntil(
-            lambda: bool(failures) or service.get_state().preprocessed.is_epoched,
-            timeout=10_000,
+        wait(
+            lambda: service.get_state().preprocessed.is_epoched,
         )
-        assert not failures, failures
         assert all(
             isinstance(raw.get_mne(), mne.BaseEpochs)
             for raw in study.preprocessed_data_list
@@ -1053,13 +1062,10 @@ def test_gui_import_to_subject_training_and_reopened_results(
             entry.setText("3")
             # Editing the real field invalidates the prior preview. Wait for
             # the newly generated receipt before clicking Save.
-            pending.insert(
-                0,
-                (
-                    DataSplittingPreviewDialog,
-                    preview_ready,
-                    lambda d: click(d.btn_confirm),
-                ),
+            expect(
+                DataSplittingPreviewDialog,
+                lambda d: click(d.btn_confirm),
+                ready=preview_ready,
             )
 
         def preview_ready(dialog) -> bool:
@@ -1069,20 +1075,14 @@ def test_gui_import_to_subject_training_and_reopened_results(
                 and dialog.btn_confirm.isEnabled()
             )
 
-        pending.extend(
-            [
-                (DataSplittingDialog, lambda _d: True, split_strategy),
-                (
-                    DataSplittingPreviewDialog,
-                    lambda d: bool(d.test_widgets),
-                    split_preview,
-                ),
-            ]
+        expect(DataSplittingDialog, split_strategy)
+        expect(
+            DataSplittingPreviewDialog,
+            split_preview,
+            ready=lambda d: bool(d.test_widgets),
         )
         click(sidebar.btn_split)
-        qtbot.waitUntil(
-            lambda: service.get_state().dataset.split_spec_saved, timeout=10_000
-        )
+        wait(lambda: service.get_state().dataset.split_spec_saved)
         specification = service.get_state().dataset.split_specification
         assert service.get_state().dataset.split_preview_summary["total_count"] == 3
         assert specification["test_splitters"][0] == {
@@ -1102,8 +1102,8 @@ def test_gui_import_to_subject_training_and_reopened_results(
             dialog.model_results.setCurrentItem(item)
             click(dialog.confirm_btn)
 
-        pending.append(
-            (ModelSelectionDialog, lambda d: not d._provider_check_pending, model)
+        expect(
+            ModelSelectionDialog, model, ready=lambda d: not d._provider_check_pending
         )
         click(sidebar.btn_model)
 
@@ -1134,23 +1134,18 @@ def test_gui_import_to_subject_training_and_reopened_results(
             assert (dialog.epoch_entry.text(), dialog.bs_entry.text()) == ("1", "2")
             ok(dialog)
 
-        pending.append((TrainingSettingDialog, lambda _d: True, settings))
+        expect(TrainingSettingDialog, settings)
         click(sidebar.btn_setting)
-        qtbot.waitUntil(
-            lambda: bool(failures) or sidebar.btn_start.isEnabled(), timeout=10_000
-        )
-        assert not failures, failures
+        wait(lambda: sidebar.btn_start.isEnabled())
         options = service.get_state().training.training_option
         assert options["epoch"] == 1
         assert options["batch_size"] == 2
         assert options["device"] == "cpu"
         click(sidebar.btn_start)
-        qtbot.waitUntil(
-            lambda: bool(failures)
-            or service.get_state().training.terminal_outcome.is_terminal,
+        wait(
+            lambda: service.get_state().training.terminal_outcome.is_terminal,
             timeout=60_000,
         )
-        assert not failures, failures
         state = service.get_state().training
         assert state.terminal_outcome.state is TrainingOutcomeState.COMPLETED
         assert state.finished_run_count == 3
@@ -1163,10 +1158,9 @@ def test_gui_import_to_subject_training_and_reopened_results(
             saved.append(record)
         open_page(3)
         evaluation = window.evaluation_panel
-        qtbot.waitUntil(
+        wait(
             lambda: evaluation._evaluation_render is not None
             and evaluation.evaluation_background_work_idle(),
-            timeout=10_000,
         )
         np.testing.assert_array_equal(
             evaluation._evaluation_render.data.labels, saved[0].label
@@ -1178,30 +1172,18 @@ def test_gui_import_to_subject_training_and_reopened_results(
         open_page(4)
         panel = window.visualization_panel
         panel.tabs.setCurrentWidget(panel.tab_map)
-        qtbot.waitUntil(lambda: panel.compute_saliency_btn.isEnabled(), timeout=10_000)
+        wait(lambda: panel.compute_saliency_btn.isEnabled())
         click(panel.compute_saliency_btn)
         _wait_for_visible_finite_saliency(qtbot, panel)
         selection = evaluation._evaluation_render.request.selection
         open_page(3)
-        qtbot.waitUntil(
-            lambda: evaluation.evaluation_background_work_idle(), timeout=10_000
-        )
+        wait(lambda: evaluation.evaluation_background_work_idle())
         assert evaluation._evaluation_render.request.selection == selection
         np.testing.assert_array_equal(
             evaluation._evaluation_render.data.outputs, saved[0].output
         )
         open_page(4)
         _wait_for_visible_finite_saliency(qtbot, panel)
-        assert not pending and not failures, (pending, failures)
-        assert visited.count("DataSplittingPreviewDialog") == 2
-        assert {
-            "ChannelSelectionDialog",
-            "PickMontageDialog",
-            "EpochingDialog",
-            "TrainingSettingDialog",
-        } <= set(visited)
-    finally:
-        timer.stop()
 
 
 def _cached_gradient_coverage(window: Any):
@@ -1498,15 +1480,7 @@ def test_active_saliency_protects_formal_pipeline_and_current_training_inputs(
     monkeypatch,
 ) -> None:
     study, service = _prepare_training_runtime(tmp_path)
-    started = Event()
-    release = Event()
-    compute = TrainingPlanHolder.compute_saliency_update
-
-    def held_compute(holder, plan, **kwargs):
-        started.set()
-        assert release.wait(timeout=20.0)
-        return compute(holder, plan, **kwargs)
-
+    release = None
     try:
         trained = service.execute(TrainCommand(interactive=False, confirmed=True))
         assert trained.ok, trained.message
@@ -1525,7 +1499,7 @@ def test_active_saliency_protects_formal_pipeline_and_current_training_inputs(
         producer = holder.build_saliency_producer_identity(
             record, evaluation_split=evaluation_split
         )
-        monkeypatch.setattr(TrainingPlanHolder, "compute_saliency_update", held_compute)
+        started, release = _pause_saliency_computation(monkeypatch, timeout=20.0)
         scheduled = service.execute(
             SaliencyCommand(method="Gradient", params={"profile": "recommended"})
         )
@@ -1578,7 +1552,8 @@ def test_active_saliency_protects_formal_pipeline_and_current_training_inputs(
         assert methods["Gradient"] is True
         assert methods["Gradient * Input"] is True
     finally:
-        release.set()
+        if release is not None:
+            release.set()
         service.wait_for_background_tasks(timeout=10.0)
         service.close()
 
@@ -1592,6 +1567,8 @@ def _stage_saliency_settings(
     qtbot, panel, method: str, nt_samples: int, stdevs: float, expected_results
 ):
     """Accept new settings, then cancel a second edit without losing the draft."""
+
+    assert nt_samples is not None and stdevs is not None
 
     def accept_settings():
         dialog = QApplication.activeModalWidget()
@@ -1643,6 +1620,35 @@ def _saliency_records(study: Study):
     )
 
 
+def _fail_next_saliency_render(monkeypatch, tab):
+    render = tab._render_figure_async
+
+    def broken_canvas():
+        raise RuntimeError("test canvas failure")
+
+    def fail_once(render_fn, **kwargs):
+        monkeypatch.setattr(tab, "_render_figure_async", render)
+        return render(broken_canvas, **kwargs)
+
+    monkeypatch.setattr(tab, "_render_figure_async", fail_once)
+
+
+def _capture_saliency_action(qtbot, panel, path):
+    def assert_action_text_fits():
+        title = panel.saliency_action_title
+        detail = panel.saliency_action_detail
+        assert title.wordWrap()
+        assert title.height() >= title.heightForWidth(title.width())
+        assert detail.height() >= detail.heightForWidth(detail.width())
+        assert (
+            panel.compute_saliency_btn.width()
+            >= panel.compute_saliency_btn.sizeHint().width()
+        )
+
+    qtbot.waitUntil(assert_action_text_fits, timeout=2_000)
+    assert panel.grab().save(str(path))
+
+
 @pytest.mark.parametrize("interruption", [None, "failure", "cancel", "render_failure"])
 def test_settings_recompute_keeps_completed_methods_and_reports_actual_work(
     qtbot,
@@ -1672,40 +1678,17 @@ def test_settings_recompute_keeps_completed_methods_and_reports_actual_work(
         return finish_failure(**kwargs)
 
     monkeypatch.setattr(panel, "_finish_saliency_compute_failure", record_failure)
-    held = Event()
-    release = Event()
     fail_compute = Event()
-    fail_render = Event()
-    original_compute = TrainingPlanHolder.compute_saliency_update
-
-    def controlled_compute(holder, plan, **kwargs):
-        held.set()
-        assert release.wait(timeout=15.0)
-        if fail_compute.is_set():
-            raise RuntimeError("test attribution failure")
-        return original_compute(holder, plan, **kwargs)
-
-    monkeypatch.setattr(
-        TrainingPlanHolder, "compute_saliency_update", controlled_compute
+    held, release = _pause_saliency_computation(
+        monkeypatch, timeout=15.0, failure=fail_compute
     )
-    render_figure = panel.tab_map._render_figure_async
-
-    def broken_canvas():
-        raise RuntimeError("test canvas failure")
-
-    def controlled_render(render_fn, **kwargs):
-        if fail_render.is_set():
-            fail_render.clear()
-            return render_figure(broken_canvas, **kwargs)
-        return render_figure(render_fn, **kwargs)
-
-    monkeypatch.setattr(panel.tab_map, "_render_figure_async", controlled_render)
     expected_results = {"Gradient", "Gradient * Input"}
     selected_run = panel.run_combo.currentData()
     get_status = study.training_manager.get_post_training_saliency_status
 
     @contextmanager
     def running_job(*, recompute=False):
+        previous_generation = get_status().generation
         held.clear()
         release.clear()
         try:
@@ -1715,7 +1698,7 @@ def test_settings_recompute_keeps_completed_methods_and_reports_actual_work(
             else:
                 qtbot.mouseClick(panel.compute_saliency_btn, Qt.MouseButton.LeftButton)
             qtbot.waitUntil(held.is_set, timeout=10_000)
-            yield
+            yield previous_generation
         finally:
             release.set()
 
@@ -1733,134 +1716,108 @@ def test_settings_recompute_keeps_completed_methods_and_reports_actual_work(
 
         qtbot.waitUntil(assert_current_result, timeout=20_000)
 
-    def assert_action_text_fits():
-        title = panel.saliency_action_title
-        detail = panel.saliency_action_detail
-        assert title.wordWrap()
-        assert title.height() >= title.heightForWidth(title.width())
-        assert detail.height() >= detail.heightForWidth(detail.width())
+        assert panel.method_combo.currentText() == "Gradient"
+        assert panel.run_combo.currentData() == selected_run
+
+    def assert_computing(methods):
+        assert not panel.compute_saliency_btn.isEnabled()
+        assert set(get_status().methods) == methods
+        names = ", ".join(name for name in ALL_SALIENCY_METHODS if name in methods)
         assert (
-            panel.compute_saliency_btn.width()
-            >= panel.compute_saliency_btn.sizeHint().width()
+            panel.saliency_action_detail.text()
+            == f"Computing {names} in the background."
         )
 
-    settings_sequence = (
-        (None, None, None),
-        ("SmoothGrad", 2, 0.1),
+    with running_job() as previous:
+        assert_computing(expected_results)
+    wait_for_result(previous, expected_results)
+    assert panel.grab().save(str(tmp_path / "saliency-baseline.png"))
+
+    # Interrupt only the first SmoothGrad request. Later edits must retain
+    # the already-computed methods, including after recovery.
+    _stage_saliency_settings(qtbot, panel, "SmoothGrad", 2, 0.1, expected_results)
+    if interruption is None:
+        _capture_saliency_action(
+            qtbot, panel, tmp_path / "saliency-settings-staged.png"
+        )
+    with running_job() as previous:
+        assert_computing({"SmoothGrad"})
+        if interruption == "failure":
+            fail_compute.set()
+        elif interruption == "cancel":
+            qtbot.mouseClick(panel.cancel_saliency_btn, Qt.MouseButton.LeftButton)
+        elif interruption == "render_failure":
+            _fail_next_saliency_render(monkeypatch, panel.tab_map)
+        else:
+            _capture_saliency_action(
+                qtbot, panel, tmp_path / "saliency-settings-computing.png"
+            )
+
+    if interruption == "render_failure":
+        qtbot.waitUntil(
+            lambda: not panel._saliency_compute_in_progress
+            and "could not be rendered" in panel.tab_map.error_label.text(),
+            timeout=10_000,
+        )
+        assert not failures, failures
+        assert "could not be rendered" in panel.tab_map.error_label.text()
+        records = _saliency_records(study)
+        panel.on_update()
+        assert records == _saliency_records(study)
+    elif interruption:
+        qtbot.waitUntil(lambda: not panel._saliency_compute_in_progress, timeout=10_000)
+        assert panel._pending_saliency_params["methods"] == ["SmoothGrad"]
+        assert panel.saliency_action_bar.isVisible()
+        assert _visible_methods(panel) == expected_results
+        assert bool(failures) == (interruption == "failure")
+        failures.clear()
+        fail_compute.clear()
+        with running_job():
+            assert set(get_status().methods) == {"SmoothGrad"}
+
+    expected_results.add("SmoothGrad")
+    wait_for_result(previous, {"SmoothGrad"})
+    if interruption is None:
+        # Recompute follows the applied settings even while Gradient is displayed.
+        assert panel.pending_saliency_params is None
+        assert panel._saliency_compute_method_name() == "SmoothGrad"
+        assert selected_saliency_methods_from_params(
+            panel._effective_saliency_params()
+        ) == {"SmoothGrad"}
+        with running_job(recompute=True) as previous:
+            assert set(get_status().methods) == {"SmoothGrad"}
+            assert "SmoothGrad" in panel.saliency_action_detail.text()
+            assert "Gradient * Input" not in panel.saliency_action_detail.text()
+        wait_for_result(previous, {"SmoothGrad"})
+        assert panel.grab().save(str(tmp_path / "saliency-smoothgrad-recompute.png"))
+    assert panel.grab().save(str(tmp_path / "saliency-SmoothGrad.png"))
+
+    for method, nt_samples, stdevs in (
         ("SmoothGrad_Squared", 2, 0.1),
         ("VarGrad", 2, 0.1),
         ("SmoothGrad", 3, 0.2),
-    )
-    for method, nt_samples, stdevs in settings_sequence:
-        interruption_case = method == "SmoothGrad" and nt_samples == 2
-        if method is not None:
-            assert nt_samples is not None and stdevs is not None
-            _stage_saliency_settings(
-                qtbot, panel, method, nt_samples, stdevs, expected_results
-            )
-            if interruption is None and interruption_case:
-                qtbot.waitUntil(assert_action_text_fits, timeout=2_000)
-                assert panel.grab().save(str(tmp_path / "saliency-settings-staged.png"))
-            expected_results.add(method)
-        previous_generation = get_status().generation
-        with running_job():
-            assert not panel.compute_saliency_btn.isEnabled()
-            expected_job_methods = (
-                {"Gradient", "Gradient * Input"} if method is None else {method}
-            )
-            running_status = get_status()
-            assert set(running_status.methods) == expected_job_methods
-            names = ", ".join(
-                name for name in ALL_SALIENCY_METHODS if name in expected_job_methods
-            )
-            assert (
-                panel.saliency_action_detail.text()
-                == f"Computing {names} in the background."
-            )
-            if interruption is None and interruption_case:
-                qtbot.waitUntil(assert_action_text_fits, timeout=2_000)
-                assert panel.grab().save(
-                    str(tmp_path / "saliency-settings-computing.png")
-                )
-            if interruption_case and interruption:
-                if interruption == "failure":
-                    fail_compute.set()
-                elif interruption == "cancel":
-                    qtbot.mouseClick(
-                        panel.cancel_saliency_btn, Qt.MouseButton.LeftButton
-                    )
-                else:
-                    fail_render.set()
-
-        if interruption_case and interruption == "render_failure":
-            qtbot.waitUntil(
-                lambda: not panel._saliency_compute_in_progress
-                and "could not be rendered" in panel.tab_map.error_label.text(),
-                timeout=10_000,
-            )
-            assert not failures, failures
-            assert "could not be rendered" in panel.tab_map.error_label.text()
-            records = _saliency_records(study)
-            panel.on_update()
-            assert records == _saliency_records(study)
-        elif interruption_case and interruption:
-            qtbot.waitUntil(
-                lambda: not panel._saliency_compute_in_progress, timeout=10_000
-            )
-            assert panel._pending_saliency_params["methods"] == [method]
-            assert panel.saliency_action_bar.isVisible()
-            assert _visible_methods(panel) == expected_results - {method}
-            assert bool(failures) == (interruption == "failure")
-            failures.clear()
-            fail_compute.clear()
-            with running_job():
-                assert set(get_status().methods) == expected_job_methods
-
-        wait_for_result(previous_generation, expected_job_methods)
-        assert panel.method_combo.currentText() == "Gradient"
-        assert panel.run_combo.currentData() == selected_run
-        if interruption is None and interruption_case:
-            # Gradient remains the displayed retained result, but a later
-            # Recompute action must still derive compute intent from the
-            # applied SmoothGrad settings.
-            assert panel.pending_saliency_params is None
-            assert panel._saliency_compute_method_name() == "SmoothGrad"
-            assert selected_saliency_methods_from_params(
-                panel._effective_saliency_params()
-            ) == {"SmoothGrad"}
-            repeated_generation = get_status().generation
-            with running_job(recompute=True):
-                assert set(get_status().methods) == {"SmoothGrad"}
-                assert "SmoothGrad" in panel.saliency_action_detail.text()
-                assert "Gradient * Input" not in panel.saliency_action_detail.text()
-
-            wait_for_result(repeated_generation, {"SmoothGrad"})
-            assert panel.grab().save(
-                str(tmp_path / "saliency-smoothgrad-recompute.png")
-            )
-        assert panel.grab().save(str(tmp_path / f"saliency-{method or 'baseline'}.png"))
+    ):
+        _stage_saliency_settings(
+            qtbot, panel, method, nt_samples, stdevs, expected_results
+        )
+        expected_results.add(method)
+        with running_job() as previous:
+            assert_computing({method})
+        wait_for_result(previous, {method})
+        assert panel.grab().save(str(tmp_path / f"saliency-{method}.png"))
 
 
-def _pause_saliency_computation(monkeypatch):
+def _pause_saliency_computation(monkeypatch, *, timeout=30.0, failure=None):
     saliency_started = Event()
     release_saliency = Event()
     compute_saliency_update = TrainingPlanHolder.compute_saliency_update
 
-    def compute_behind_barrier(
-        holder,
-        plan,
-        *,
-        should_cancel=None,
-        epoch_data_fingerprints=None,
-    ):
+    def compute_behind_barrier(holder, plan, **kwargs):
         saliency_started.set()
-        assert release_saliency.wait(timeout=30.0)
-        return compute_saliency_update(
-            holder,
-            plan,
-            should_cancel=should_cancel,
-            epoch_data_fingerprints=epoch_data_fingerprints,
-        )
+        assert release_saliency.wait(timeout=timeout)
+        if failure is not None and failure.is_set():
+            raise RuntimeError("test attribution failure")
+        return compute_saliency_update(holder, plan, **kwargs)
 
     monkeypatch.setattr(
         TrainingPlanHolder,
@@ -1882,6 +1839,17 @@ def training_publications(qtbot, tmp_path, runtime_lifecycle):
     return window, service, terminal, analysis
 
 
+def _show_saliency_action(qtbot, window, visualization, *, expected_text=None):
+    assert _switch_page(qtbot, window, 4) is visualization
+    button = visualization.compute_saliency_btn
+    qtbot.waitUntil(
+        lambda: button.isVisible()
+        and button.isEnabled()
+        and (expected_text is None or button.text() == expected_text),
+        timeout=5_000,
+    )
+
+
 def _initial_panel_readings(window):
     visualization = window.visualization_panel
     publication = visualization._application_view_publication
@@ -1894,7 +1862,7 @@ def _initial_panel_readings(window):
 
 
 def test_training_refreshes_metrics_before_explicit_saliency_click(
-    qtbot, tmp_path, monkeypatch, training_publications
+    qtbot, tmp_path, monkeypatch, training_publications, request
 ) -> None:
     window, _service, terminal_publications, analysis_publications = (
         training_publications
@@ -1904,6 +1872,7 @@ def test_training_refreshes_metrics_before_explicit_saliency_click(
     visualization = window.visualization_panel
     initial = _initial_panel_readings(window)
     saliency_started, release_saliency = _pause_saliency_computation(monkeypatch)
+    request.addfinalizer(release_saliency.set)
     qtbot.mouseClick(training.sidebar.btn_start, Qt.MouseButton.LeftButton)
 
     def training_terminal_rendered() -> bool:
@@ -1937,12 +1906,8 @@ def test_training_refreshes_metrics_before_explicit_saliency_click(
     assert metric_coverage is not None
     assert metric_coverage.complete is False
 
-    assert _switch_page(qtbot, window, 4) is visualization
-    qtbot.waitUntil(
-        lambda: visualization.compute_saliency_btn.isVisible()
-        and visualization.compute_saliency_btn.isEnabled()
-        and visualization.compute_saliency_btn.text() == "Compute Saliency",
-        timeout=5_000,
+    _show_saliency_action(
+        qtbot, window, visualization, expected_text="Compute Saliency"
     )
     selected_run = visualization.run_combo.currentData()
     render_commit_states = []
@@ -2091,6 +2056,7 @@ def test_explicit_saliency_publishes_once_during_unrelated_nested_commands(
     tmp_path: Path,
     monkeypatch,
     runtime_lifecycle,
+    request,
 ) -> None:
     study, service = _prepare_training_runtime(tmp_path)
     window = _open_runtime_panels(qtbot, study, service, runtime_lifecycle)
@@ -2098,6 +2064,7 @@ def test_explicit_saliency_publishes_once_during_unrelated_nested_commands(
     evaluation = window.evaluation_panel
     visualization = window.visualization_panel
     saliency_started, release_saliency = _pause_saliency_computation(monkeypatch)
+    request.addfinalizer(release_saliency.set)
     saliency_published = Event()
     service.visualization.subscribe(
         "saliency_changed",
@@ -2120,12 +2087,7 @@ def test_explicit_saliency_publishes_once_during_unrelated_nested_commands(
     assert saliency_started.is_set() is False
     _deliver_pending_qt_events()
 
-    assert _switch_page(qtbot, window, 4) is visualization
-    qtbot.waitUntil(
-        lambda: visualization.compute_saliency_btn.isVisible()
-        and visualization.compute_saliency_btn.isEnabled(),
-        timeout=5_000,
-    )
+    _show_saliency_action(qtbot, window, visualization)
     qtbot.mouseClick(
         visualization.compute_saliency_btn,
         Qt.MouseButton.LeftButton,
@@ -2571,15 +2533,17 @@ def test_deleted_async_owner_drops_callbacks_and_releases_runtime_ownership(
         registry=registry,
     )
 
-    assert runner.start() is True
-    assert worker_started.wait(timeout=1.0)
-    assert registry.active_count(owner) == 1
-    assert busy_target.busy_states == [True]
-    assert not busy_target.isEnabled()
+    try:
+        assert runner.start() is True
+        assert worker_started.wait(timeout=1.0)
+        assert registry.active_count(owner) == 1
+        assert busy_target.busy_states == [True]
+        assert not busy_target.isEnabled()
 
-    owner.deleteLater()
-    qtbot.waitUntil(lambda: sip.isdeleted(owner), timeout=1_000)
-    worker_release.set()
+        owner.deleteLater()
+        qtbot.waitUntil(lambda: sip.isdeleted(owner), timeout=1_000)
+    finally:
+        worker_release.set()
     qtbot.waitUntil(lambda: registry.active_count(owner) == 0, timeout=3_000)
     qtbot.waitUntil(busy_target.isEnabled, timeout=1_000)
 

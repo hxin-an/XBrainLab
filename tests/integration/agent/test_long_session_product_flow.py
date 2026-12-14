@@ -6,12 +6,13 @@ import json
 import os
 import sys
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import pairwise
 from math import ceil
 from operator import attrgetter
 from time import monotonic
-from typing import Any, cast
+from typing import Any
 
 import mne
 import numpy as np
@@ -165,13 +166,65 @@ class _DeterministicModelWorker(AgentWorker):
         self.generation_finished.emit(generation_id, [])
 
 
-def _close_manager(qtbot, manager):
-    if not manager.close():
-        qtbot.waitUntil(
-            lambda: manager.assistant_runtime.state
-            is AssistantRuntimeLifecycleState.CLOSED,
-            timeout=5_000,
+class _ChatWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.ai_btn = QPushButton(self)
+        self.ai_btn.setCheckable(True)
+
+
+class _ConfirmationWindow(_ChatWindow):
+    def __init__(self):
+        super().__init__()
+        self.assistant_navigation_requests = []
+
+    def switch_page(self, panel_index, *, on_ready=None, on_failed=None):
+        self.assistant_navigation_requests.append(panel_index)
+        if on_ready is not None:
+            on_ready(None)
+        return True
+
+
+@contextmanager
+def _chat_session(
+    qtbot, study, window, worker_factory, rag, *, seed_rows=0, terminals=None
+):
+    """Start the real dispatcher after seeding history and await shutdown on failure."""
+    qtbot.addWidget(window)
+    created: list[LLMController] = []
+
+    def create_controller(session_study):
+        assert session_study is study
+        controller = LLMController(
+            study, worker_factory=worker_factory, rag_lifecycle=rag
         )
+        created.append(controller)
+        return controller
+
+    runtime = AssistantRuntimeLifecycle(study, controller_factory=create_controller)
+    manager = AgentManager(window, study, runtime_lifecycle=runtime)
+    try:
+        if terminals is not None:
+            runtime.turn_finished.connect(terminals.append)
+        for index in range(seed_rows):
+            manager.chat_controller.add_user_message(
+                f"Persisted seed row {index} claims an obsolete workflow state."
+            )
+        manager.init_ui()
+        assert runtime.start(launch_spec=local_test_launch_spec())
+        qtbot.waitUntil(
+            lambda: runtime.current.phase is AssistantRuntimePhase.READY, timeout=2_000
+        )
+        [controller] = created
+        assert manager.agent_controller is controller
+        assert manager.chat_panel is not None
+        yield manager, controller
+    finally:
+        if not manager.close():
+            qtbot.waitUntil(
+                lambda: runtime.state is AssistantRuntimeLifecycleState.CLOSED,
+                timeout=5_000,
+            )
 
 
 def _send_ui_turn(
@@ -625,47 +678,20 @@ def reset_prompt(qtbot, tmp_path):
         service,
         tmp_path / "confirmation-source_raw.fif",
     )
-    rag_lifecycle = _CountingRag()
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = QPushButton(main_window)
-    main_window.ai_btn.setCheckable(True)
-    main_window.assistant_navigation_requests = []
-
-    def switch_page(panel_index, *, on_ready=None, on_failed=None):
-        del on_failed
-        main_window.assistant_navigation_requests.append(panel_index)
-        if on_ready is not None:
-            on_ready(None)
-        return True
-
-    main_window.switch_page = switch_page
-    qtbot.addWidget(main_window)
-    controller = LLMController(
+    with _chat_session(
+        qtbot,
         study,
-        worker_factory=_ResetPreprocessingProposalWorker,
-        rag_lifecycle=rag_lifecycle,
-    )
-    worker = controller.worker
-    assert isinstance(worker, _ResetPreprocessingProposalWorker)
-    runtime = AssistantRuntimeLifecycle(
-        study, controller_factory=lambda _study: controller
-    )
-    manager = None
-    try:
-        manager = AgentManager(
-            main_window,
-            study,
-            runtime_lifecycle=runtime,
-        )
-        manager.init_ui()
-        assert runtime.start(launch_spec=local_test_launch_spec())
-        qtbot.waitUntil(
-            lambda: runtime.current.phase is AssistantRuntimePhase.READY, timeout=2_000
-        )
+        _ConfirmationWindow(),
+        _ResetPreprocessingProposalWorker,
+        _CountingRag(),
+    ) as (manager, controller):
+        worker = controller.worker
+        assert isinstance(worker, _ResetPreprocessingProposalWorker)
+        runtime = manager.assistant_runtime
         chat = manager.chat_panel
         assert chat is not None
+        manager.main_window.show()
         assert manager.chat_dock is not None
-        main_window.show()
         manager.chat_dock.show()
         chat.input_field.setText("Reset preprocessing changes.")
         chat._on_send()
@@ -679,11 +705,6 @@ def reset_prompt(qtbot, tmp_path):
         )
         assert chat.confirmation_card_widget.command_name == ("reset_preprocessing")
         yield service, manager, runtime, controller, worker, source_bytes, loaded_raw
-    finally:
-        if manager is not None:
-            _close_manager(qtbot, manager)
-        else:
-            controller.close()
 
 
 @pytest.mark.parametrize("outcome", ["completed", "cancelled", "blocked"])
@@ -771,6 +792,47 @@ def test_model_confirmation_card_only_resets_the_reviewed_recording(
     assert len(starts) == len(completions) == 1
 
 
+def _wait_for_projection(qtbot, service, manager, stage: str | None = None):
+    publication = service.get_view_publication()
+    if stage is not None:
+        assert publication.state.pipeline_stage == stage
+    qtbot.waitUntil(
+        lambda: manager.assistant_status_projection is not None
+        and manager.assistant_status_projection.publication_revision
+        == publication.revision,
+        timeout=2_000,
+    )
+
+    return publication
+
+
+def _wait_for_transcript(qtbot, manager, turn_index, *, timeout):
+    panel = manager.chat_panel
+    expected = [
+        record.message_id for record in manager.chat_controller.get_typed_history()
+    ]
+    try:
+        qtbot.waitUntil(lambda: _layout_bubble_ids(panel) == expected, timeout=timeout)
+    except Exception as exc:
+        view = panel.transcript_view
+        pytest.fail(
+            "typed transcript did not converge after turn "
+            f"{turn_index}: expected={len(expected)} actual={len(_layout_bubble_ids(panel))} "
+            f"phase={view._history_rebuild_phase} deltas={len(view._history_rebuild_deltas)}; {exc}"
+        )
+
+
+def _assert_plain_response(manager):
+    response = manager.chat_controller.get_typed_history()[-1]
+    assert response.presentation_kind is ChatMessagePresentationKind.ASSISTANT
+    assert not hasattr(response, "actions")
+    assert not hasattr(manager.chat_panel, "response_actions_widget")
+
+
+def _wait_for_next_tick(qtbot, ticks, previous_count):
+    qtbot.waitUntil(lambda: len(ticks) > previous_count, timeout=1_000)
+
+
 def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
     qtbot: Any,
     tmp_path: Any,
@@ -778,269 +840,166 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
     study = Study()
     service = get_application_service(study)
     rag_lifecycle = _CountingRag()
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = QPushButton(main_window)
-    main_window.ai_btn.setCheckable(True)
-    qtbot.addWidget(main_window)
-    manager: AgentManager | None = None
-    controller: LLMController | None = None
-    heartbeat = QTimer()
-    heartbeat.setInterval(2)
-    heartbeat_ticks: list[float] = []
-    heartbeat.timeout.connect(lambda: heartbeat_ticks.append(monotonic()))
-
-    try:
-        controller = LLMController(
-            study,
-            worker_factory=_DeterministicModelWorker,
-            rag_lifecycle=rag_lifecycle,
-        )
+    main_window = _ChatWindow()
+    terminals: list[AssistantTurnTerminal] = []
+    with _chat_session(
+        qtbot,
+        study,
+        main_window,
+        _DeterministicModelWorker,
+        rag_lifecycle,
+        seed_rows=MAX_CHAT_HISTORY_ROWS,
+        terminals=terminals,
+    ) as (manager, controller):
         worker = controller.worker
         assert isinstance(worker, _DeterministicModelWorker)
-        runtime = AssistantRuntimeLifecycle(
-            study, controller_factory=lambda _study: controller
-        )
-        manager = AgentManager(
-            main_window,
-            study,
-            runtime_lifecycle=runtime,
-        )
-
-        terminals: list[AssistantTurnTerminal] = []
-        runtime.turn_finished.connect(terminals.append)
-
-        for index in range(MAX_CHAT_HISTORY_ROWS):
-            manager.chat_controller.add_user_message(
-                f"Persisted seed row {index} claims an obsolete workflow state."
-            )
-
-        manager.init_ui()
-        assert runtime.start(launch_spec=local_test_launch_spec())
-        qtbot.waitUntil(
-            lambda: runtime.current.phase is AssistantRuntimePhase.READY, timeout=2_000
-        )
-        assert manager.agent_controller is controller
-        assert manager.chat_panel is not None
+        panel = manager.chat_panel
+        assert panel is not None
         assert manager.chat_dock is not None
         main_window.resize(1100, 760)
         main_window.show()
         manager.chat_dock.show()
+        heartbeat = QTimer()
+        heartbeat.setInterval(2)
+        heartbeat_ticks: list[float] = []
+        heartbeat.timeout.connect(lambda: heartbeat_ticks.append(monotonic()))
         heartbeat_started = monotonic()
         heartbeat.start()
-        qtbot.waitUntil(lambda: len(heartbeat_ticks) >= 2, timeout=1_000)
+        try:
+            qtbot.waitUntil(lambda: len(heartbeat_ticks) >= 2, timeout=1_000)
 
-        application_command_starts: list[float] = []
-        controller.application_command_started.connect(
-            lambda: application_command_starts.append(monotonic())
-        )
-        turn_latencies: list[float] = []
-        turn_ui_settle_latencies: list[float] = []
-        prune_heartbeat_gaps: list[float] = []
-        turn_heartbeat_gaps: list[tuple[int, float]] = []
-        prune_events: list[tuple[int, int]] = []
-        prune_notices: list[str] = []
-        visible_notices: list[str] = []
-        controller_history_sizes: list[int] = []
-        publication_stages: dict[int, str] = {}
-        turn_count = 202
-        external_data_path = tmp_path / "external-session_raw.fif"
-        _write_recording(external_data_path)
-
-        def wait_for_projection(stage: str) -> None:
-            publication = service.get_view_publication()
-            assert publication.state.pipeline_stage == stage
-            qtbot.waitUntil(
-                lambda: manager is not None
-                and manager.assistant_status_projection is not None
-                and manager.assistant_status_projection.publication_revision
-                == publication.revision,
-                timeout=2_000,
+            application_command_starts: list[float] = []
+            controller.application_command_started.connect(
+                lambda: application_command_starts.append(monotonic())
             )
+            turn_latencies: list[float] = []
+            turn_ui_settle_latencies: list[float] = []
+            prune_heartbeat_gaps: list[float] = []
+            turn_heartbeat_gaps: list[tuple[int, float]] = []
+            prune_events: list[tuple[int, int]] = []
+            prune_notices: list[str] = []
+            visible_notices: list[str] = []
+            controller_history_sizes: list[int] = []
+            publication_stages: dict[int, str] = {}
+            turn_count = 202
+            external_data_path = tmp_path / "external-session_raw.fif"
+            _write_recording(external_data_path)
 
-        for turn_index in range(turn_count):
-            # Start each measurement from a newly delivered tick. Otherwise the
-            # gap includes assertions from the preceding turn, which coverage
-            # instrumentation can incorrectly report as product UI starvation.
-            heartbeat_count_before_boundary = len(heartbeat_ticks)
-            qtbot.waitUntil(
-                lambda heartbeat_count_before_boundary=(
-                    heartbeat_count_before_boundary
-                ): len(heartbeat_ticks) > heartbeat_count_before_boundary,
-                timeout=1_000,
-            )
-            turn_started = monotonic()
-            heartbeat_count_before_turn = len(heartbeat_ticks)
-            if turn_index == 0:
-                text = "Help me process the data."
-            elif turn_index == 200:
-                evidence_before_reference = (
-                    len(rag_lifecycle.requests),
-                    len(worker.requests),
-                    len(application_command_starts),
-                )
-                text = _EARLIER_ACTION_REQUEST
-            else:
-                text = f"Record a bounded session checkpoint for turn {turn_index}."
-
-            if turn_index == turn_count // 4:
-                _import_recording(service, external_data_path)
-                wait_for_projection("data_loaded")
-            elif turn_index == (turn_count * 3) // 4:
-                result = service.execute(ResetSessionCommand(confirmed=True))
-                assert result.success is True
-                wait_for_projection("empty")
-
-            if turn_index in {turn_count // 3, (turn_count * 2) // 3}:
-                main_window.resize(
-                    960 if turn_index == turn_count // 3 else 1240,
-                    700 if turn_index == turn_count // 3 else 820,
-                )
-
-            records_before_turn = manager.chat_controller.get_typed_history()
-            bubble_ids_before_turn = _layout_bubble_ids(manager.chat_panel)
-            latency = _send_ui_turn(
-                manager,
-                terminals,
-                text,
-                qtbot,
-            )
-            surviving_ids = {
-                row.message_id for row in manager.chat_controller.get_typed_history()
+            resize_at = {
+                turn_count // 3: (960, 700),
+                (turn_count * 2) // 3: (1240, 820),
             }
-            rows_pruned = sum(
-                row.message_id not in surviving_ids for row in records_before_turn
-            )
-            turn_latencies.append(latency)
-            if rows_pruned:
-                prune_events.append((turn_index, rows_pruned))
-                prune_notices.append(manager.chat_panel.notice_label.text())
-                assert (
-                    manager.chat_controller.get_typed_history()[0].role
-                    is ChatMessageRole.USER
+            load_turn = turn_count // 4
+            reset_turn = (turn_count * 3) // 4
+            for turn_index in range(turn_count):
+                # Start each measurement from a newly delivered tick. Otherwise the
+                # gap includes assertions from the preceding turn, which coverage
+                # instrumentation can incorrectly report as product UI starvation.
+                _wait_for_next_tick(qtbot, heartbeat_ticks, len(heartbeat_ticks))
+                turn_started = monotonic()
+                heartbeat_count_before_turn = len(heartbeat_ticks)
+                if turn_index == 0:
+                    text = "Help me process the data."
+                elif turn_index == 200:
+                    evidence_before_reference = (
+                        len(rag_lifecycle.requests),
+                        len(worker.requests),
+                        len(application_command_starts),
+                    )
+                    text = _EARLIER_ACTION_REQUEST
+                else:
+                    text = f"Record a bounded session checkpoint for turn {turn_index}."
+
+                if turn_index == load_turn:
+                    _import_recording(service, external_data_path)
+                    _wait_for_projection(qtbot, service, manager, "data_loaded")
+                elif turn_index == reset_turn:
+                    result = service.execute(ResetSessionCommand(confirmed=True))
+                    assert result.success is True
+                    _wait_for_projection(qtbot, service, manager, "empty")
+
+                if turn_index in resize_at:
+                    main_window.resize(*resize_at[turn_index])
+
+                records_before_turn = manager.chat_controller.get_typed_history()
+                bubble_ids_before_turn = _layout_bubble_ids(panel)
+                latency = _send_ui_turn(manager, terminals, text, qtbot)
+                surviving_ids = {
+                    row.message_id
+                    for row in manager.chat_controller.get_typed_history()
+                }
+                rows_pruned = sum(
+                    row.message_id not in surviving_ids for row in records_before_turn
                 )
-                expected_ids = [
-                    record.message_id
-                    for record in manager.chat_controller.get_typed_history()
+                turn_latencies.append(latency)
+                if rows_pruned:
+                    prune_events.append((turn_index, rows_pruned))
+                    prune_notices.append(panel.notice_label.text())
+                    assert (
+                        manager.chat_controller.get_typed_history()[0].role
+                        is ChatMessageRole.USER
+                    )
+                    _wait_for_transcript(qtbot, manager, turn_index, timeout=5_000)
+                visible_notices.append(panel.notice_label.text())
+                controller_history_sizes.append(len(controller.history))
+                _wait_for_transcript(qtbot, manager, turn_index, timeout=2_000)
+                _assert_turn_transcript_parity(
+                    before_records=records_before_turn,
+                    before_bubble_ids=bubble_ids_before_turn,
+                    after_records=manager.chat_controller.get_typed_history(),
+                    after_bubble_ids=_layout_bubble_ids(panel),
+                    rows_pruned=rows_pruned,
+                    prompt=text,
+                )
+                _wait_for_next_tick(qtbot, heartbeat_ticks, heartbeat_count_before_turn)
+                turn_ticks = heartbeat_ticks[max(0, heartbeat_count_before_turn - 1) :]
+                turn_tick_gaps = [
+                    current - previous for previous, current in pairwise(turn_ticks)
                 ]
-                qtbot.waitUntil(
-                    lambda expected_ids=expected_ids: _layout_bubble_ids(
-                        manager.chat_panel
-                    )
-                    == expected_ids,
-                    timeout=5_000,
-                )
-            visible_notices.append(manager.chat_panel.notice_label.text())
-            controller_history_sizes.append(len(controller.history))
-            expected_turn_ids = [
-                record.message_id
-                for record in manager.chat_controller.get_typed_history()
-            ]
-            try:
-                qtbot.waitUntil(
-                    lambda expected_turn_ids=expected_turn_ids: _layout_bubble_ids(
-                        manager.chat_panel
-                    )
-                    == expected_turn_ids,
-                    timeout=2_000,
-                )
-            except Exception as exc:
-                actual_turn_ids = _layout_bubble_ids(manager.chat_panel)
-                pytest.fail(
-                    "typed transcript did not converge after turn "
-                    f"{turn_index}: expected={len(expected_turn_ids)} "
-                    f"actual={len(actual_turn_ids)} "
-                    f"phase={manager.chat_panel.transcript_view._history_rebuild_phase} "
-                    f"deltas={len(manager.chat_panel.transcript_view._history_rebuild_deltas)}; "
-                    f"{exc}"
-                )
-            _assert_turn_transcript_parity(
-                before_records=records_before_turn,
-                before_bubble_ids=bubble_ids_before_turn,
-                after_records=manager.chat_controller.get_typed_history(),
-                after_bubble_ids=_layout_bubble_ids(manager.chat_panel),
-                rows_pruned=rows_pruned,
-                prompt=text,
-            )
-            qtbot.waitUntil(
-                lambda heartbeat_count_before_turn=heartbeat_count_before_turn: (
-                    len(heartbeat_ticks) > heartbeat_count_before_turn
-                ),
-                timeout=1_000,
-            )
-            turn_ticks = heartbeat_ticks[max(0, heartbeat_count_before_turn - 1) :]
-            turn_tick_gaps = [
-                current - previous for previous, current in pairwise(turn_ticks)
-            ]
-            if turn_tick_gaps:
+                assert turn_tick_gaps
                 turn_heartbeat_gaps.append((turn_index, max(turn_tick_gaps)))
-            turn_ui_settle_latencies.append(monotonic() - turn_started)
-            if rows_pruned:
-                prune_ticks = heartbeat_ticks[max(0, heartbeat_count_before_turn - 1) :]
-                prune_heartbeat_gaps.extend(
-                    current - previous for previous, current in pairwise(prune_ticks)
-                )
+                turn_ui_settle_latencies.append(monotonic() - turn_started)
+                if rows_pruned:
+                    prune_heartbeat_gaps.extend(turn_tick_gaps)
 
-            if turn_index == 0:
-                source_response = manager.chat_controller.get_typed_history()[-1]
-                assert (
-                    source_response.presentation_kind
-                    is ChatMessagePresentationKind.ASSISTANT
-                )
-                assert not hasattr(source_response, "actions")
-                assert not hasattr(manager.chat_panel, "response_actions_widget")
-                assert len(rag_lifecycle.requests) == 1
-                assert len(worker.requests) == 1
-            elif turn_index in {
-                turn_count // 4,
-                (turn_count * 3) // 4,
-            }:
-                model_request = worker.requests[-1]
-                assert _request_latest_user_text(model_request) == text
-                publication_stages[turn_index] = _request_workflow_stage(model_request)
-            elif turn_index == 200:
-                assert (
-                    len(rag_lifecycle.requests),
-                    len(worker.requests),
-                    len(application_command_starts),
-                ) == (
-                    evidence_before_reference[0] + 1,
-                    evidence_before_reference[1] + 1,
-                    evidence_before_reference[2],
-                )
-                historical_response = manager.chat_controller.get_typed_history()[-1]
-                assert (
-                    historical_response.presentation_kind
-                    is ChatMessagePresentationKind.ASSISTANT
-                )
-                assert not hasattr(historical_response, "actions")
-                assert not hasattr(manager.chat_panel, "response_actions_widget")
-                assert controller._tool_attempt_session.execution_count == 0
-                assert not controller.is_processing
+                if turn_index == 0:
+                    _assert_plain_response(manager)
+                    assert len(rag_lifecycle.requests) == 1
+                    assert len(worker.requests) == 1
+                elif turn_index in {load_turn, reset_turn}:
+                    model_request = worker.requests[-1]
+                    assert _request_latest_user_text(model_request) == text
+                    publication_stages[turn_index] = _request_workflow_stage(
+                        model_request
+                    )
+                elif turn_index == 200:
+                    assert (
+                        len(rag_lifecycle.requests),
+                        len(worker.requests),
+                        len(application_command_starts),
+                    ) == (
+                        evidence_before_reference[0] + 1,
+                        evidence_before_reference[1] + 1,
+                        evidence_before_reference[2],
+                    )
+                    _assert_plain_response(manager)
+                    assert controller._tool_attempt_session.execution_count == 0
+                    assert not controller.is_processing
 
-            if turn_index % 8 == 0:
-                qtbot.wait(5)
+                if turn_index % 8 == 0:
+                    qtbot.wait(5)
 
-        qtbot.waitUntil(
-            lambda: manager is not None
-            and manager.chat_panel is not None
-            and len(
-                manager.chat_panel.transcript_view.content_widget.findChildren(
-                    MessageBubble
+            qtbot.waitUntil(
+                lambda: len(
+                    panel.transcript_view.content_widget.findChildren(MessageBubble)
                 )
+                == len(manager.chat_controller.get_typed_history()),
+                timeout=5_000,
             )
-            == len(manager.chat_controller.get_typed_history()),
-            timeout=5_000,
-        )
-        heartbeat_stopped = monotonic()
-        heartbeat.stop()
-        publication = service.get_view_publication()
-        qtbot.waitUntil(
-            lambda: manager is not None
-            and manager.assistant_status_projection is not None
-            and manager.assistant_status_projection.publication_revision
-            == publication.revision,
-            timeout=2_000,
-        )
+            heartbeat_stopped = monotonic()
+        finally:
+            heartbeat.stop()
+        publication = _wait_for_projection(qtbot, service, manager)
 
         first_prune = MAX_CHAT_HISTORY_ROWS - CHAT_HISTORY_LIVE_WINDOW_ROWS
         assert prune_events == [(0, first_prune), (199, first_prune - 2)]
@@ -1067,7 +1026,7 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
         )
         assert len(records) <= MAX_CHAT_HISTORY_ROWS
         assert len(persisted) == len(records)
-        layout_ids = _layout_bubble_ids(manager.chat_panel)
+        layout_ids = _layout_bubble_ids(panel)
         record_ids = [record.message_id for record in records]
         assert layout_ids == record_ids
         assert len(layout_ids) == len(set(layout_ids))
@@ -1096,11 +1055,7 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
             for request in worker.requests
         )
 
-        assert heartbeat_ticks
-        heartbeat_gaps = [
-            current - previous for previous, current in pairwise(heartbeat_ticks)
-        ]
-        assert heartbeat_gaps
+        assert len(heartbeat_ticks) >= 2
         assert prune_heartbeat_gaps
         timing_policy = _long_session_timing_policy(
             platform_name=sys.platform,
@@ -1137,7 +1092,3 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
             enforce_hard_ceiling=timing_policy.enforce_absolute_latency_budget,
         )
         assert not ui_settle_failures, ui_settle_failures
-    finally:
-        heartbeat.stop()
-        if manager is not None:
-            _close_manager(qtbot, manager)

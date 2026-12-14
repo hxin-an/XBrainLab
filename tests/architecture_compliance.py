@@ -25,6 +25,7 @@ REMOTE_RUNTIME_TOKENS = {
     "GEMINI_API_KEY",
     "XBRAINLAB_SHOW_LEGACY_REMOTE_LLM",
 }
+PANELS_AND_DIALOGS = ("XBrainLab.ui.panels", "XBrainLab.ui.dialogs")
 LIVE_PAYLOAD_FIELDS = {"local_payload", "local_result_payload", "include_objects"}
 
 
@@ -76,18 +77,18 @@ def _bypasses_application_port(module: str, name: str) -> bool:
         "XBrainLab.llm.agent.tool_execution_coordinator",
     }:
         return False
-    return _under(
-        module, "XBrainLab.ui.panels", "XBrainLab.ui.dialogs", "XBrainLab.llm"
-    )
+    return _under(module, *PANELS_AND_DIALOGS, "XBrainLab.llm")
 
 
-def _import_violation(module: str, dependency: str) -> str | None:
+def _import_violation(
+    module: str, dependency: str, *, at_startup: bool = False
+) -> str | None:
     if _under(dependency, "tests", "pytest", "unittest.mock"):
         return "product runtime imports test code"
     if _under(dependency, "openai", "google.genai"):
         return "product Assistant requires a local model"
-    if _under(module, "XBrainLab.backend", "XBrainLab.scripting") and _under(
-        dependency, *DESKTOP_DEPENDENCIES
+    if _under(dependency, *DESKTOP_DEPENDENCIES) and (
+        at_startup or _under(module, "XBrainLab.backend", "XBrainLab.scripting")
     ):
         return "headless code imports a desktop or Assistant dependency"
     if _under(dependency, "XBrainLab.backend.facade", "XBrainLab.backend.controller"):
@@ -104,7 +105,8 @@ def _import_violation(module: str, dependency: str) -> str | None:
         f"{APPLICATION}.saliency_coverage",
     ):
         return "clients cannot own label materialization or saliency projection"
-    if _bypasses_application_port(module, dependency.rsplit(".", 1)[-1]):
+    name = dependency.rsplit(".", 1)[-1]
+    if _bypasses_application_port(module, name):
         return "use the injected application port"
     if (
         _under(
@@ -113,7 +115,7 @@ def _import_violation(module: str, dependency: str) -> str | None:
             "XBrainLab.ui.panels.visualization",
         )
         and dependency.startswith("XBrainLab.backend.")
-        and dependency.rsplit(".", 1)[-1]
+        and name
         in {"Trainer", "TrainingPlanHolder", "Dataset", "EvalRecord", "TrainRecord"}
     ):
         return "panels must render detached application publications"
@@ -132,18 +134,23 @@ def _import_violation(module: str, dependency: str) -> str | None:
     return None
 
 
-def _access_violation(module: str, node: ast.AST) -> str | None:
-    """Check direct use of stable APIs. Runtime tests cover returned data and lifecycle."""
-    call = _name(node.func) if isinstance(node, ast.Call) else ""
-    field = node.attr if isinstance(node, ast.Attribute) else ""
-    receiver = _name(node.value) if isinstance(node, ast.Attribute) else ""
+def _attribute_access(node: ast.AST, call: str) -> tuple[str, str]:
+    """Treat study.field and getattr(study, "field") as the same access."""
+    if isinstance(node, ast.Attribute):
+        return _name(node.value), node.attr
     if (
         isinstance(node, ast.Call)
         and call in {"getattr", "setattr", "delattr", "hasattr"}
         and len(node.args) >= 2
     ):
-        field = _literal(node.args[1])
-        receiver = _name(node.args[0])
+        return _name(node.args[0]), _literal(node.args[1])
+    return "", ""
+
+
+def _access_violation(module: str, node: ast.AST) -> str | None:
+    """Check direct use of stable APIs. Runtime tests cover returned data and lifecycle."""
+    call = _name(node.func) if isinstance(node, ast.Call) else ""
+    receiver, field = _attribute_access(node, call)
     if module != RUNTIME:
         if call == "ApplicationService":
             return "construct the shared service through its runtime owner"
@@ -169,15 +176,22 @@ def _access_violation(module: str, node: ast.AST) -> str | None:
             or (isinstance(node, ast.keyword) and node.arg in LIVE_PAYLOAD_FIELDS)
         ):
             return "queries and results must publish detached data"
+    if not _under(
+        module,
+        "XBrainLab.ui",
+        "XBrainLab.llm",
+        "XBrainLab.session",
+        "XBrainLab.scripting",
+    ):
+        return None
+    return _client_access_violation(module, node, receiver, field, call)
+
+
+def _client_access_violation(
+    module: str, node: ast.AST, receiver: str, field: str, call: str
+) -> str | None:
     if (
-        _under(
-            module,
-            "XBrainLab.ui",
-            "XBrainLab.llm",
-            "XBrainLab.session",
-            "XBrainLab.scripting",
-        )
-        and receiver.lstrip("_") == "study"
+        receiver.lstrip("_") == "study"
         and field  # Clients pass the Study handle without dereferencing it.
         and (
             module != "XBrainLab.ui.application_capabilities"
@@ -193,7 +207,7 @@ def _access_violation(module: str, node: ast.AST) -> str | None:
         return "use the Assistant runtime snapshot"
     if _bypasses_application_port(module, field or call):
         return "use the injected application port"
-    if _under(module, "XBrainLab.ui.panels", "XBrainLab.ui.dialogs"):
+    if _under(module, *PANELS_AND_DIALOGS):
         if receiver in {
             "controller",
             "training_controller",
@@ -269,20 +283,20 @@ def _check_file(root: Path, path: Path) -> list[str]:
     for node in ast.walk(tree):
         if not isinstance(node, (ast.stmt, ast.expr, ast.keyword)):
             continue
+        location = f"{relative.as_posix()}:{node.lineno}"
         try:
             dependencies = _imports(node, package)
         except ImportError as exc:
-            violations.append(f"{relative.as_posix()}:{node.lineno} {exc}")
+            violations.append(f"{location} {exc}")
             continue
-        location = f"{relative.as_posix()}:{node.lineno}"
         for dependency in dependencies:
-            reason = _import_violation(module, dependency)
-            if node in startup_nodes and _under(dependency, *DESKTOP_DEPENDENCIES):
-                reason = "headless code imports a desktop or Assistant dependency"
+            reason = _import_violation(
+                module, dependency, at_startup=node in startup_nodes
+            )
             if reason:
                 violations.append(f"{location} {dependency}: {reason}")
         if node not in declarations and (reason := _access_violation(module, node)):
-            violations.append(f"{relative.as_posix()}:{node.lineno} {reason}")
+            violations.append(f"{location} {reason}")
     return violations
 
 
