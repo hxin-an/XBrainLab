@@ -99,43 +99,44 @@ def validate_dpi_gate_manifest(
     if len(captures) != len(REQUIRED_SCALE_FACTORS):
         return False, "Windows DPI scale matrix must be exactly 1.0, 1.25, and 1.5."
     for requested, value in zip(REQUIRED_SCALE_FACTORS, captures, strict=True):
-        if not isinstance(value, Mapping):
-            return False, "Windows DPI capture entry is invalid."
-        try:
-            if dpi_scale(value.get("requested_scale_factor")) != requested:
-                return False, "Windows DPI scales are out of order or missing."
-            observed = dpi_scale(value.get("observed_device_pixel_ratio"))
-        except ValueError:
-            return False, "Windows DPI scale observation must be finite and positive."
-        if value.get("platform_system") != "Windows":
-            return False, "Windows DPI evidence was not captured on Windows."
-        if str(value.get("qt_platform") or "").lower() != "windows":
-            return False, "Windows DPI evidence did not use the native Qt platform."
-        if value.get("evidence_valid") is not True:
-            return (
-                False,
-                f"Windows DPI app-polish evidence failed at scale {requested:g}.",
-            )
-        if value.get("selected_surfaces") != list(DPI_APP_POLISH_SURFACES):
-            return (
-                False,
-                f"Windows DPI surface matrix is incomplete at scale {requested:g}.",
-            )
-        expected_path = f"scale-{dpi_scale_label(requested)}/{APP_POLISH_MANIFEST}"
-        if value.get("evidence_path") != expected_path:
-            return (
-                False,
-                f"Windows DPI evidence path is invalid at scale {requested:g}.",
-            )
-        if abs(observed - requested) > SCALE_TOLERANCE:
-            return False, (
-                f"Windows DPI observed DPR {observed:g} does not match requested "
-                f"scale {requested:g}."
-            )
+        if issue := _scale_capture_error(requested, value):
+            return False, issue
     boundary = str(payload.get("claim_boundary") or "")
     if "not interactive human Windows DPI" not in boundary:
         return False, "Windows DPI claim boundary is missing."
     return True, "Windows 100/125/150% app-polish evidence is complete."
+
+
+def _scale_capture_error(requested: float, value: object) -> str | None:
+    """Check a single scale against its position in the required matrix."""
+    if not isinstance(value, Mapping):
+        return "Windows DPI capture entry is invalid."
+    try:
+        if dpi_scale(value.get("requested_scale_factor")) != requested:
+            return "Windows DPI scales are out of order or missing."
+        observed = dpi_scale(value.get("observed_device_pixel_ratio"))
+    except ValueError:
+        return "Windows DPI scale observation must be finite and positive."
+    if value.get("platform_system") != "Windows":
+        return "Windows DPI evidence was not captured on Windows."
+    if str(value.get("qt_platform") or "").lower() != "windows":
+        return "Windows DPI evidence did not use the native Qt platform."
+    if value.get("evidence_valid") is not True:
+        return f"Windows DPI app-polish evidence failed at scale {requested:g}."
+    if value.get("selected_surfaces") != list(DPI_APP_POLISH_SURFACES):
+        return f"Windows DPI surface matrix is incomplete at scale {requested:g}."
+    if value.get("evidence_path") != _evidence_path(requested):
+        return f"Windows DPI evidence path is invalid at scale {requested:g}."
+    if abs(observed - requested) > SCALE_TOLERANCE:
+        return (
+            f"Windows DPI observed DPR {observed:g} does not match requested "
+            f"scale {requested:g}."
+        )
+    return None
+
+
+def _evidence_path(scale: float) -> str:
+    return f"scale-{dpi_scale_label(scale)}/{APP_POLISH_MANIFEST}"
 
 
 def _capture_scale(
@@ -205,7 +206,7 @@ def read_scale_capture(
         ),
         "platform_system": str(environment_record.get("platform_system") or ""),
         "qt_platform": str(environment_record.get("qt_platform") or ""),
-        "evidence_path": (f"scale-{dpi_scale_label(scale)}/{APP_POLISH_MANIFEST}"),
+        "evidence_path": _evidence_path(scale),
         "evidence_valid": valid,
         "selected_surfaces": scope.get("selected_surfaces")
         if isinstance(scope, Mapping)

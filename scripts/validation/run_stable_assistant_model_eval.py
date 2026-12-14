@@ -1542,6 +1542,42 @@ def _capture_file_identity(path: Path) -> tuple[int, str]:
     return len(content), hashlib.sha256(content).hexdigest()
 
 
+_CaptureRow: TypeAlias = tuple[dict[str, Any], tuple[int, str], tuple[int, str]]
+
+
+def _read_capture_artifacts(
+    directories: tuple[Path, ...],
+) -> dict[int, _CaptureRow] | str:
+    """Read in discovery order for diagnostics and index by verified call number."""
+    metadata_by_sequence: dict[int, _CaptureRow] = {}
+    try:
+        for directory in directories:
+            if directory.is_symlink() or not directory.is_dir():
+                return "capture_artifact_directory_invalid"
+            files = {name: directory / name for name in _CAPTURE_FILE_NAMES}
+            if any(path.is_symlink() or not path.is_file() for path in files.values()):
+                return "capture_artifact_file_invalid"
+            prompt = _capture_file_identity(files["prompt.txt"])
+            raw = _capture_file_identity(files["raw-output.txt"])
+            metadata = json.loads(files["metadata.json"].read_text(encoding="utf-8"))
+            if type(metadata) is not dict:
+                return "capture_metadata_mismatch"
+            sequence = metadata.get("sequence")
+            if (
+                type(sequence) is not int
+                or directory.name != str(sequence)
+                or sequence in metadata_by_sequence
+            ):
+                return "capture_sequence_mismatch"
+            metadata_by_sequence[sequence] = (metadata, prompt, raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return "capture_artifact_read_failed"
+
+    if set(metadata_by_sequence) != set(range(1, len(directories) + 1)):
+        return "capture_sequence_mismatch"
+    return metadata_by_sequence
+
+
 def _capture_integrity_report(
     request: _CaptureAuditRequest,
     generation_trace: tuple[GenerationTraceEntry, ...] | list[GenerationTraceEntry],
@@ -1550,24 +1586,19 @@ def _capture_integrity_report(
     generation_policy: dict[str, Any],
 ) -> dict[str, Any]:
     """Check one opt-in LocalBackend capture session without disclosing its content."""
-    if not request.requested:
-        return {
-            "requested": False,
-            "status": "not_requested",
-            "artifact_count": 0,
-            "session_id_sha256": None,
-            "checks": {},
-            "failure_codes": [],
-        }
-    checks = dict.fromkeys(_CAPTURE_CHECKS, False)
+    checks: dict[str, bool] = (
+        dict.fromkeys(_CAPTURE_CHECKS, False) if request.requested else {}
+    )
     report: dict[str, Any] = {
-        "requested": True,
-        "status": "failed",
+        "requested": request.requested,
+        "status": "failed" if request.requested else "not_requested",
         "artifact_count": 0,
         "session_id_sha256": None,
         "checks": checks,
         "failure_codes": [],
     }
+    if not request.requested:
+        return report
 
     def fail(*codes: str) -> dict[str, Any]:
         report["failure_codes"] = list(codes)
@@ -1600,45 +1631,13 @@ def _capture_integrity_report(
     except OSError:
         return fail("capture_artifact_listing_failed")
 
-    expected_count = len(generation_trace)
     report["artifact_count"] = len(artifact_directories)
-    if len(artifact_directories) != expected_count:
+    if len(artifact_directories) != len(generation_trace):
         return fail("artifact_count_mismatch")
 
-    metadata_by_sequence: dict[
-        int, tuple[dict[str, Any], tuple[int, str], tuple[int, str]]
-    ] = {}
-    try:
-        for directory in artifact_directories:
-            if directory.is_symlink() or not directory.is_dir():
-                return fail("capture_artifact_directory_invalid")
-            files = {name: directory / name for name in _CAPTURE_FILE_NAMES}
-            if any(path.is_symlink() or not path.is_file() for path in files.values()):
-                return fail("capture_artifact_file_invalid")
-            prompt = _capture_file_identity(files["prompt.txt"])
-            raw = _capture_file_identity(files["raw-output.txt"])
-            metadata = json.loads(files["metadata.json"].read_text(encoding="utf-8"))
-            if type(metadata) is not dict:
-                return fail("capture_metadata_mismatch")
-            sequence = metadata.get("sequence")
-            if (
-                type(sequence) is not int
-                or directory.name != str(sequence)
-                or sequence in metadata_by_sequence
-            ):
-                return fail("capture_sequence_mismatch")
-            metadata_by_sequence[sequence] = (metadata, prompt, raw)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return fail("capture_artifact_read_failed")
-
-    expected_sequences = set(range(1, expected_count + 1))
-    if set(metadata_by_sequence) != expected_sequences:
-        return fail("capture_sequence_mismatch")
-    checks.update(
-        artifact_directories=True,
-        regular_files=True,
-        contiguous_sequences=True,
-    )
+    metadata_rows = _read_capture_artifacts(artifact_directories)
+    if isinstance(metadata_rows, str):
+        return fail(metadata_rows)
     expected_model = local_model_spec(model_id)
     expected_options = {
         name: generation_policy[name]
@@ -1649,29 +1648,36 @@ def _capture_integrity_report(
         if expected_model is not None
         else None
     )
-    metadata_rows = metadata_by_sequence.values()
-    checks["completed_metadata"] = all(
-        metadata.get("status") == "completed"
-        for metadata, _prompt, _raw in metadata_rows
+    checks.update(
+        artifact_directories=True,
+        regular_files=True,
+        contiguous_sequences=True,
+        completed_metadata=True,
+        metadata_matches_runtime=expected_model_payload is not None,
+        utf8_byte_hashes=True,
+        trace_raw_identity=True,
     )
-    checks["metadata_matches_runtime"] = bool(expected_model_payload) and all(
-        metadata.get("model") == expected_model_payload
-        and metadata.get("options") == expected_options
-        and metadata.get("session_id") == session.name
-        for metadata, _prompt, _raw in metadata_rows
-    )
-    checks["utf8_byte_hashes"] = all(
-        prompt == (metadata.get("prompt_bytes"), metadata.get("prompt_sha256"))
-        and raw == (metadata.get("raw_output_bytes"), metadata.get("raw_output_sha256"))
-        for metadata, prompt, raw in metadata_rows
-    )
-    checks["trace_raw_identity"] = all(
-        trace.global_call_index == sequence
-        and raw == (trace.raw_output_bytes, trace.raw_output_sha256)
-        and raw == (metadata.get("raw_output_bytes"), metadata.get("raw_output_sha256"))
-        for sequence, trace in enumerate(generation_trace, start=1)
-        for metadata, _prompt, raw in (metadata_by_sequence[sequence],)
-    )
+    for sequence, trace in enumerate(generation_trace, start=1):
+        metadata, prompt, raw = metadata_rows[sequence]
+        raw_matches = raw == (
+            metadata.get("raw_output_bytes"),
+            metadata.get("raw_output_sha256"),
+        )
+        checks["completed_metadata"] &= metadata.get("status") == "completed"
+        checks["metadata_matches_runtime"] &= (
+            metadata.get("model") == expected_model_payload
+            and metadata.get("options") == expected_options
+            and metadata.get("session_id") == session.name
+        )
+        checks["utf8_byte_hashes"] &= raw_matches and prompt == (
+            metadata.get("prompt_bytes"),
+            metadata.get("prompt_sha256"),
+        )
+        checks["trace_raw_identity"] &= (
+            raw_matches
+            and trace.global_call_index == sequence
+            and raw == (trace.raw_output_bytes, trace.raw_output_sha256)
+        )
     failure_codes = [
         code
         for check, code in (

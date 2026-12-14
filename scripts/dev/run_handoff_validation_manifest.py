@@ -8,6 +8,7 @@ import json
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -32,15 +33,19 @@ class HandoffManifestError(RuntimeError):
     """Raised when the checked-in required-gate registry is inconsistent."""
 
 
-def _schedule(profile: str, required: tuple[str, ...]) -> dict[str, list[str]]:
+def _schedule(profile: str) -> tuple[tuple[str, ...], dict[str, list[str]]]:
     """The registry fixes both dossier order and order inside each worker."""
+    try:
+        required_check_ids = registry.handoff_profile_check_ids(profile)
+    except ValueError as error:
+        raise HandoffManifestError(str(error)) from error
     groups: dict[str, list[str]] = {name: [] for name in registry.EXECUTION_LANES}
     selected = []
     for key, gate in registry.HANDOFF_GATE_SPECS.items():
         if gate.profile in (None, profile):
             groups[gate.lane].append(key)
             selected.append(key)
-    if tuple(selected) != required or not required:
+    if tuple(selected) != required_check_ids or not required_check_ids:
         raise HandoffManifestError("Handoff release profile drifted from its registry.")
     if (
         groups["serial"] != selected[: len(groups["serial"])]
@@ -49,7 +54,25 @@ def _schedule(profile: str, required: tuple[str, ...]) -> dict[str, list[str]]:
         raise HandoffManifestError(
             "Handoff requires a serial prefix and one final dashboard."
         )
-    return groups
+    return required_check_ids, groups
+
+
+def _deferred_records(
+    run_lane: Callable[[str], list[dict[str, Any]]],
+    lanes: list[str],
+    required_check_ids: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    """Run prerequisites first, returning all records in dossier order."""
+    deferred = run_lane("prepare")
+    if lanes and all(record["passed"] for record in deferred):
+        with ThreadPoolExecutor(
+            max_workers=len(lanes), thread_name_prefix="handoff-lane"
+        ) as pool:
+            for records in pool.map(run_lane, lanes):
+                deferred.extend(records)
+
+    order = {key: index for index, key in enumerate(required_check_ids)}
+    return sorted(deferred, key=lambda record: order[record["check_id"]])
 
 
 def run_handoff_manifest(
@@ -64,11 +87,7 @@ def run_handoff_manifest(
     release_profile: str = "handoff",
 ) -> dict[str, Any]:
     """Record all required gates in order, then verify the complete dossier."""
-    try:
-        required_check_ids = registry.handoff_profile_check_ids(release_profile)
-    except ValueError as error:
-        raise HandoffManifestError(str(error)) from error
-    groups = _schedule(release_profile, required_check_ids)
+    required_check_ids, groups = _schedule(release_profile)
     root = repo_root.expanduser().resolve()
     output_root = (root / evidence_root.expanduser()).resolve()
     source = collect_source_identity(root, refresh=True)
@@ -132,18 +151,8 @@ def run_handoff_manifest(
     if reason := track_results(run_lane("serial")):
         return result(False, reason)
 
-    deferred = run_lane("prepare")
     lanes = [lane for lane in registry.PARALLEL_LANES if groups[lane]]
-    if lanes and all(record["passed"] for record in deferred):
-        with ThreadPoolExecutor(
-            max_workers=len(lanes), thread_name_prefix="handoff-lane"
-        ) as pool:
-            for records in pool.map(run_lane, lanes):
-                deferred.extend(records)
-
-    # Prepare runs first, but its records occupy their registered section.
-    order = {key: index for index, key in enumerate(required_check_ids)}
-    deferred.sort(key=lambda record: order[record["check_id"]])
+    deferred = _deferred_records(run_lane, lanes, required_check_ids)
     if reason := track_results(deferred):
         return result(False, reason)
     if deferred:

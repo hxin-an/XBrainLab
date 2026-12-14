@@ -95,7 +95,8 @@ def test_checked_in_registry_is_nonempty_exact_and_complete() -> None:
     sections = tuple(int(spec.section) for spec in HANDOFF_GATE_SPECS.values())
     assert sections == tuple(sorted(sections))
     for profile, ids in HANDOFF_RELEASE_PROFILES.items():
-        groups = _schedule(profile, ids)
+        required, groups = _schedule(profile)
+        assert required == ids
         assert groups["serial"] == list(EXPECTED_HANDOFF_CHECK_IDS[:12])
         assert groups["prepare"] == ["fetch-required-ci", "verify-required-ci"]
         assert groups["desktop"] == [

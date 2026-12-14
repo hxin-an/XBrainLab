@@ -198,11 +198,7 @@ def run_native_product_smoke(
             else:
                 shutdown_loop = QEventLoop()
 
-                def _finish_shutdown(snapshot: dict[str, Any]) -> None:
-                    if shutdown_loop.isRunning():
-                        shutdown_loop.quit()
-
-                window.shutdown_completed.connect(_finish_shutdown)
+                window.shutdown_completed.connect(shutdown_loop.quit)
                 shutdown_timer = QTimer()
                 shutdown_timer.setSingleShot(True)
                 shutdown_timer.timeout.connect(shutdown_loop.quit)
@@ -212,10 +208,11 @@ def run_native_product_smoke(
                     shutdown_loop.exec()
                 finally:
                     shutdown_timer.stop()
-                    window.shutdown_completed.disconnect(_finish_shutdown)
+                    window.shutdown_completed.disconnect(shutdown_loop.quit)
                 app.processEvents()
-                snapshot = shutdown_snapshots[-1] if shutdown_snapshots else None
-                if not shutdown_snapshot_is_clean(snapshot):
+                if not shutdown_snapshots or not shutdown_snapshot_is_clean(
+                    shutdown_snapshots[-1]
+                ):
                     raise RuntimeError(  # noqa: TRY301 - preserve primary failure
                         "MainWindow did not publish a clean terminal shutdown snapshot."
                     )
@@ -225,8 +222,6 @@ def run_native_product_smoke(
             detail = f"Native smoke cleanup failed: {cleanup_error}"
             primary_error.add_note(detail)
             print(detail, file=sys.stderr)
-
-    shutdown_snapshot = shutdown_snapshots[-1] if shutdown_snapshots else None
 
     return {
         "schema_version": 1,
@@ -249,7 +244,7 @@ def run_native_product_smoke(
         "initial_generation": initial_publication.generation,
         "final_generation": final_publication.generation,
         "new_session_ok": new_session_result.ok,
-        "shutdown": shutdown_snapshot,
+        "shutdown": shutdown_snapshots[-1],
     }
 
 

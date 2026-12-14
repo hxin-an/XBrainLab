@@ -1760,19 +1760,24 @@ def workflow_expectation_mismatches(
         or observations.get("blocked_reasons") != []
     ):
         mismatches.append("applied workflow lacks an unblocked validation decision")
-    if not same_json(observations["eeg_file_count"], 1):
-        mismatches.append(
-            f"expected one selected EEG file, got {observations['eeg_file_count']}"
-        )
-    if not same_json(observations["raw_file_count"], 1):
-        mismatches.append(
-            f"expected one applied raw file, got {observations['raw_file_count']}"
-        )
+
+    for key, label in (
+        ("eeg_file_count", "selected EEG file"),
+        ("raw_file_count", "applied raw file"),
+    ):
+        count = observations[key]
+        if not same_json(count, 1):
+            mismatches.append(f"expected one {label}, got {count}")
     if observations["applied_interpretation"] is not True:
         mismatches.append("applied interpretation state was not published")
 
     def check(label: str, expected: object, observed: object) -> None:
-        if not same_json(observed, expected):
+        matches = (
+            observed is expected
+            if isinstance(expected, bool)
+            else same_json(observed, expected)
+        )
+        if not matches:
             mismatches.append(f"{label} mismatch: expected {expected}, got {observed}")
 
     check(
@@ -1780,15 +1785,12 @@ def workflow_expectation_mismatches(
         case.expected_label_apply_status,
         observations["label_apply_status"],
     )
-    # Require real boolean state, even when 0 or 1 would compare equal.
-    for label, key, expected in (
-        ("supervised readiness", "supervised_ready", case.expected_supervised_ready),
-        ("BIDS state", "bids", case.expected_bids),
-    ):
-        if observations[key] is not expected:
-            mismatches.append(
-                f"{label} mismatch: expected {expected}, got {observations[key]}"
-            )
+    check(
+        "supervised readiness",
+        case.expected_supervised_ready,
+        observations["supervised_ready"],
+    )
+    check("BIDS state", case.expected_bids, observations["bids"])
     if case.label_contract and not same_json(observations["label_carrier_count"], 1):
         mismatches.append(
             "expected one discovered label carrier, got "
