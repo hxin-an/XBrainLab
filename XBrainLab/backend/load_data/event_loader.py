@@ -404,7 +404,7 @@ def _normalize_timestamp_rows(
         raise ValueError(
             "Stored EEG sample bounds are unavailable for timestamp labels."
         )
-    rows: list[_TimestampRow] = []
+    rows = {}
     for source_index, raw_item in enumerate(label_list, start=1):
         if not isinstance(raw_item, dict):
             raise ValueError(f"Timestamp label row {source_index} is not a row record.")
@@ -424,28 +424,25 @@ def _normalize_timestamp_rows(
             item,
             mapped_label=mapped_label,
         )
-        rows.append(
-            _TimestampRow(
-                source_index=source_index,
-                onset=onset,
-                duration=duration,
-                raw_label=raw_label,
-                description=description,
-                ch_names=_timestamp_channel_names(item, raw_mne),
-                use_as_class=use_as_class,
-            )
+        row = _TimestampRow(
+            source_index=source_index,
+            onset=onset,
+            duration=duration,
+            raw_label=raw_label,
+            description=description,
+            ch_names=_timestamp_channel_names(item, raw_mne),
+            use_as_class=use_as_class,
         )
+        rows.setdefault(row.exact_key(), row)
+    return list(rows.values())
 
-    unique_rows: list[_TimestampRow] = []
-    seen: set[tuple[float, float, str, tuple[str, ...], str, bool]] = set()
-    for row in rows:
-        key = row.exact_key()
-        if key in seen:
-            continue
-        seen.add(key)
-        unique_rows.append(row)
 
-    class_rows = [row for row in unique_rows if row.use_as_class]
+def _events_from_timestamp_rows(
+    raw_mne: Any,
+    rows: list[_TimestampRow],
+) -> tuple[np.ndarray, dict[str, int]]:
+    """Emit the same sample indices checked for bounds and collisions."""
+    class_rows = [row for row in rows if row.use_as_class]
     relative_samples = (
         raw_mne.time_as_index(
             [row.onset for row in class_rows],
@@ -472,7 +469,13 @@ def _normalize_timestamp_rows(
                 "Ambiguous class placement at EEG sample "
                 f"{sample}: timestamp rows {sources} resolve to the same sample.",
             )
-    return unique_rows
+    descriptions = sorted({row.description for row in class_rows})
+    event_id = {description: index for index, description in enumerate(descriptions, 1)}
+    event_rows = [
+        (sample, 0, event_id[sample_rows[0].description])
+        for sample, sample_rows in sorted(class_rows_by_sample.items())
+    ]
+    return np.asarray(event_rows, dtype=int).reshape((-1, 3)), event_id
 
 
 def _attached_relative_annotation_rows(
@@ -583,38 +586,6 @@ def _prepare_external_annotations(
         return applied
     finally:
         _set_attached_annotations(raw_mne, existing)
-
-
-def _events_from_timestamp_rows(
-    raw_mne: Any,
-    rows: list[_TimestampRow],
-) -> tuple[np.ndarray, dict[str, int]]:
-    class_rows = [row for row in rows if row.use_as_class]
-    descriptions = sorted({row.description for row in class_rows})
-    event_id = {description: index for index, description in enumerate(descriptions, 1)}
-    relative_samples = (
-        raw_mne.time_as_index(
-            [row.onset for row in class_rows],
-            use_rounding=True,
-        )
-        if class_rows
-        else ()
-    )
-    event_rows = [
-        [
-            int(raw_mne.first_samp) + int(relative_sample),
-            0,
-            event_id[row.description],
-        ]
-        for row, relative_sample in zip(class_rows, relative_samples, strict=True)
-    ]
-    event_rows.sort(key=lambda row: (row[0], row[2]))
-    events = np.asarray(event_rows, dtype=int).reshape((-1, 3))
-    if len(events) != len(class_rows):
-        raise ValueError(
-            "MNE timestamp class event output did not match every reviewed class row.",
-        )
-    return events, event_id
 
 
 class EventLoader:
@@ -728,12 +699,12 @@ class EventLoader:
                 event_name_map=event_name_map,
                 raw_mne=raw_mne,
             )
+            events, event_id = _events_from_timestamp_rows(raw_mne, timestamp_rows)
             applied_external_annotations = _prepare_external_annotations(
                 raw_mne,
                 timestamp_rows,
                 existing=existing_annotations,
             )
-            events, event_id = _events_from_timestamp_rows(raw_mne, timestamp_rows)
             merged_annotations = _merge_external_annotations(
                 existing=existing_annotations,
                 external=applied_external_annotations,

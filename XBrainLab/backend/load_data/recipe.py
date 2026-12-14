@@ -8,6 +8,8 @@ from dataclasses import field as dc_field
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from XBrainLab.backend.event_semantics import nonblank_class_map
+
 from .applied import AppliedInterpretation, serialize_interpretation
 from .choices import CARRIER_CHOICE_FIELDS, nested_string_mapping, string_mapping
 from .event_values import external_label_decisions
@@ -326,6 +328,16 @@ def _metadata_overrides_from_recipe(
     return overrides
 
 
+def _choice_values(row: dict[str, Any], key: str) -> list[str]:
+    """Preserve order and duplicates until the choice-specific replay step."""
+    return [text for item in row.get(key, []) if (text := str(item).strip())]
+
+
+def _choice_mapping(row: dict[str, Any], key: str) -> dict[Any, Any]:
+    value = row.get(key)
+    return value if isinstance(value, dict) else {}
+
+
 def _label_carrier_choices_from_recipe(
     label_carrier_plan: list[dict[str, Any]],
     *,
@@ -333,50 +345,41 @@ def _label_carrier_choices_from_recipe(
     label_imports: list[dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     choices: dict[str, dict[str, Any]] = {}
+    suggestions: dict[str, str] | None = None
     for carrier in label_carrier_plan:
         path = str(carrier.get("path") or "").strip()
         if not path:
             continue
         carrier_choices: dict[str, Any] = {
-            choice_key: str(carrier.get(recipe_key) or "").strip()
+            choice_key: value
             for choice_key, recipe_key in CARRIER_CHOICE_FIELDS.items()
-            if str(carrier.get(recipe_key) or "").strip()
+            if (value := str(carrier.get(recipe_key) or "").strip())
         }
-        target_files = [
-            str(item).strip()
-            for item in carrier.get("selected_target_files", [])
-            if str(item).strip()
-        ]
+        target_files = _choice_values(carrier, "selected_target_files")
         if target_files:
             carrier_choices["target_files"] = list(dict.fromkeys(target_files))
-        target_event_codes = [
-            str(item).strip()
-            for item in carrier.get("selected_target_event_codes", [])
-            if str(item).strip()
-        ]
+        target_event_codes = _choice_values(carrier, "selected_target_event_codes")
         if target_event_codes:
             carrier_choices["target_event_codes"] = target_event_codes
-        raw_value_decisions = carrier.get("value_decisions")
-        value_decisions = (
-            {
-                str(raw_value): dict(decision)
-                for raw_value, decision in raw_value_decisions.items()
-                if isinstance(decision, dict)
-            }
-            if isinstance(raw_value_decisions, dict)
-            else {}
-        )
+        value_decisions = {
+            str(raw_value): dict(decision)
+            for raw_value, decision in _choice_mapping(
+                carrier, "value_decisions"
+            ).items()
+            if isinstance(decision, dict)
+        }
         if value_decisions:
             carrier_choices["value_decisions"] = value_decisions
         elif legacy_class_map:
+            if suggestions is None:
+                suggestions = nonblank_class_map(legacy_class_map)
             carrier_choices["value_decisions"] = {
-                str(raw_value): {
-                    "suggested_name": str(class_name),
+                raw_value: {
+                    "suggested_name": class_name,
                     "decision_source": "legacy_recipe_class_map_suggestion",
                     "provenance": "legacy_recipe:class_map",
                 }
-                for raw_value, class_name in legacy_class_map.items()
-                if str(raw_value).strip() and str(class_name).strip()
+                for raw_value, class_name in suggestions.items()
             }
         if carrier_choices:
             choices[path] = carrier_choices
@@ -395,70 +398,37 @@ def _merge_label_import_audit_choices(
     for record in label_imports:
         if not isinstance(record, dict):
             continue
-        raw_file_mapping = record.get("file_mapping")
-        file_mapping = (
-            {
-                str(target).strip(): str(carrier).strip()
-                for target, carrier in raw_file_mapping.items()
-                if str(target).strip() and str(carrier).strip()
-            }
-            if isinstance(raw_file_mapping, dict)
-            else {}
+        # Resolve duplicate normalized targets before grouping by carrier.
+        file_mapping = {
+            str(target).strip(): str(carrier).strip()
+            for target, carrier in _choice_mapping(record, "file_mapping").items()
+            if str(target).strip() and str(carrier).strip()
+        }
+        targets_by_carrier: dict[str, list[str]] = {}
+        for target, carrier in file_mapping.items():
+            targets_by_carrier.setdefault(carrier, []).append(target)
+        label_configs = {
+            str(carrier).strip(): config
+            for carrier, config in _choice_mapping(record, "label_configs").items()
+            if str(carrier).strip() and isinstance(config, dict)
+        }
+        carriers = dict.fromkeys(
+            [
+                *_choice_values(record, "label_carriers"),
+                *targets_by_carrier,
+                *label_configs,
+            ]
         )
-        raw_configs = record.get("label_configs")
-        label_configs = (
-            {
-                str(carrier).strip(): config
-                for carrier, config in raw_configs.items()
-                if str(carrier).strip() and isinstance(config, dict)
-            }
-            if isinstance(raw_configs, dict)
-            else {}
-        )
-        carriers = list(
-            dict.fromkeys(
-                [
-                    str(item).strip()
-                    for item in record.get("label_carriers", [])
-                    if str(item).strip()
-                ]
-                + list(file_mapping.values())
-                + list(label_configs)
-            )
-        )
-        selected_events = sorted(
-            {
-                str(item).strip()
-                for item in record.get("selected_event_names", [])
-                if str(item).strip()
-            }
-        )
-        raw_class_map = record.get("class_map")
-        class_map = (
-            {
-                str(raw_value): str(class_name)
-                for raw_value, class_name in raw_class_map.items()
-                if str(raw_value).strip() and str(class_name).strip()
-            }
-            if isinstance(raw_class_map, dict)
-            else {}
-        )
+        selected_events = sorted(set(_choice_values(record, "selected_event_names")))
+        class_map = nonblank_class_map(_choice_mapping(record, "class_map"))
         for carrier in carriers:
             carrier_choices = choices.setdefault(carrier, {})
             config = label_configs.get(carrier, {})
-            for source_key, choice_key in (
-                ("label_field", "label_field"),
-                ("anchor", "anchor"),
-                ("duration_field", "duration_field"),
-            ):
-                value = str(config.get(source_key) or "").strip()
+            for key in ("label_field", "anchor", "duration_field"):
+                value = str(config.get(key) or "").strip()
                 if value:
-                    carrier_choices[choice_key] = value
-            targets = sorted(
-                target
-                for target, mapped_carrier in file_mapping.items()
-                if mapped_carrier == carrier
-            )
+                    carrier_choices[key] = value
+            targets = sorted(targets_by_carrier.get(carrier, []))
             if targets:
                 carrier_choices["target_files"] = targets
                 if len(targets) == 1:
@@ -475,12 +445,7 @@ def _merge_label_import_audit_choices(
                 else:
                     carrier_choices.pop("target_event_codes", None)
             if class_map:
-                reviewed_decisions = carrier_choices.get("value_decisions")
                 carrier_choices["value_decisions"] = {
                     **external_label_decisions(class_map),
-                    **(
-                        reviewed_decisions
-                        if isinstance(reviewed_decisions, dict)
-                        else {}
-                    ),
+                    **_choice_mapping(carrier_choices, "value_decisions"),
                 }

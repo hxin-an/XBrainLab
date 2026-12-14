@@ -425,31 +425,8 @@ def _merge_dependencies(
     return {owner: tuple(dict.fromkeys(paths)) for owner, paths in merged.items()}
 
 
-def _current_identity(path: Path) -> FileObservation:
-    try:
-        entry_stat = path.lstat()
-    except OSError as exc:
-        raise _resource_error(
-            code="interpretation_resource_unavailable",
-            message=f"A selected Data Interpretation file is unavailable: {path}.",
-            path=path,
-            parse_started=False,
-            details={"os_error": str(exc)},
-        ) from exc
-    file_attributes = int(getattr(entry_stat, "st_file_attributes", 0) or 0)
-    if stat.S_ISLNK(entry_stat.st_mode) or (
-        file_attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
-    ):
-        raise _resource_error(
-            code="interpretation_resource_unavailable",
-            message=(
-                "A selected Data Interpretation file was replaced by a symbolic "
-                f"link or reparse point: {path}."
-            ),
-            path=path,
-            parse_started=False,
-        )
-    if not stat.S_ISREG(entry_stat.st_mode):
+def _require_regular_file(path: Path, status: os.stat_result) -> None:
+    if not stat.S_ISREG(status.st_mode):
         raise _resource_error(
             code="interpretation_resource_unavailable",
             message=f"A selected Data Interpretation path is not a file: {path}.",
@@ -457,8 +434,25 @@ def _current_identity(path: Path) -> FileObservation:
             parse_started=False,
         )
 
+
+def _current_identity(path: Path) -> FileObservation:
     descriptor: int | None = None
     try:
+        entry_stat = path.lstat()
+        file_attributes = int(getattr(entry_stat, "st_file_attributes", 0) or 0)
+        if stat.S_ISLNK(entry_stat.st_mode) or (
+            file_attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        ):
+            raise _resource_error(
+                code="interpretation_resource_unavailable",
+                message=(
+                    "A selected Data Interpretation file was replaced by a symbolic "
+                    f"link or reparse point: {path}."
+                ),
+                path=path,
+                parse_started=False,
+            )
+        _require_regular_file(path, entry_stat)
         entry_key = observation_key(path, entry_stat)
         descriptor = os.open(
             path,
@@ -467,15 +461,7 @@ def _current_identity(path: Path) -> FileObservation:
         with os.fdopen(descriptor, "rb") as handle:
             descriptor = None
             file_stat = os.fstat(handle.fileno())
-            if not stat.S_ISREG(file_stat.st_mode):
-                raise _resource_error(
-                    code="interpretation_resource_unavailable",
-                    message=(
-                        f"A selected Data Interpretation path is not a file: {path}."
-                    ),
-                    path=path,
-                    parse_started=False,
-                )
+            _require_regular_file(path, file_stat)
             if file_stat_key(entry_stat) != file_stat_key(file_stat):
                 raise _identity_changed_while_verifying_error(path)
             opened_key = observation_key(path, file_stat, descriptor=handle.fileno())
@@ -506,26 +492,22 @@ def _current_identity(path: Path) -> FileObservation:
     try:
         identity = FileObservation.from_stat(file_stat, probe, opened_key[-1])
     except (AttributeError, TypeError, ValueError, OverflowError) as exc:
-        raise _resource_error(
-            code="interpretation_resource_identity_unavailable",
-            message=(
-                "A selected Data Interpretation file could not be identified "
-                f"safely: {path}."
-            ),
-            path=path,
-            parse_started=False,
-        ) from exc
+        raise _identity_unavailable_error(path) from exc
     if identity.device < 0 or identity.inode <= 0:
-        raise _resource_error(
-            code="interpretation_resource_identity_unavailable",
-            message=(
-                "A selected Data Interpretation file could not be identified "
-                f"safely: {path}."
-            ),
-            path=path,
-            parse_started=False,
-        )
+        raise _identity_unavailable_error(path)
     return identity
+
+
+def _identity_unavailable_error(path: Path) -> PreconditionError:
+    return _resource_error(
+        code="interpretation_resource_identity_unavailable",
+        message=(
+            "A selected Data Interpretation file could not be identified "
+            f"safely: {path}."
+        ),
+        path=path,
+        parse_started=False,
+    )
 
 
 def _identity_changed_while_verifying_error(path: Path) -> PreconditionError:

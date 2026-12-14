@@ -115,6 +115,18 @@ def review_event_values(
     )
 
 
+def resolved_class_name(decision: Mapping[str, Any]) -> str:
+    """Only resolved, retained events explicitly marked as classes have a label."""
+    name = str(decision.get("class_name") or "").strip()
+    if (
+        decision.get("decision") == RESOLVED
+        and decision.get("keep_event") is True
+        and decision.get("use_as_class") is True
+    ):
+        return name
+    return ""
+
+
 def class_map_from_value_decisions(
     decisions: Mapping[Any, Any] | None,
 ) -> dict[str, str]:
@@ -124,13 +136,7 @@ def class_map_from_value_decisions(
         payload = (decisions or {}).get(raw_value)
         if not isinstance(payload, Mapping):
             continue
-        class_name = str(payload.get("class_name") or "").strip()
-        if (
-            payload.get("decision") == RESOLVED
-            and payload.get("keep_event") is True
-            and payload.get("use_as_class") is True
-            and class_name
-        ):
+        if class_name := resolved_class_name(payload):
             result[raw_value] = class_name
     return result
 
@@ -223,13 +229,8 @@ def class_targets_from_event_catalog(
     """Return supervised targets selected from the full kept-event catalog."""
     targets: list[dict[str, Any]] = []
     for row in event_catalog:
-        class_name = str(row.get("class_name") or "").strip()
-        if (
-            row.get("decision") != RESOLVED
-            or row.get("keep_event") is not True
-            or row.get("use_as_class") is not True
-            or not class_name
-        ):
+        class_name = resolved_class_name(row)
+        if not class_name:
             continue
         targets.append(
             {

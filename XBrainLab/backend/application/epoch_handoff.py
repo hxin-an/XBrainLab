@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
-from XBrainLab.backend.event_semantics import sorted_event_codes
+from XBrainLab.backend.event_semantics import (
+    internal_event_aliases,
+    nonblank_class_map,
+    sorted_event_codes,
+)
 from XBrainLab.backend.load_data.applied import AppliedInterpretation
 from XBrainLab.backend.load_data.candidate import InterpretationCandidate
 from XBrainLab.backend.load_data.event_values import (
@@ -88,10 +93,7 @@ def build_epoch_handoff(
             str(key): str(value) for key, value in source.class_map.items()
         }
         run_class_maps = _run_class_maps(carrier_plan)
-    run_class_signatures = {
-        tuple(sorted(mapping.items())) for mapping in run_class_maps.values()
-    }
-    run_dependent_carrier_mapping = len(run_class_signatures) > 1
+    run_dependent_carrier_mapping = _class_maps_differ(run_class_maps.values())
     run_event_mappings = copy_run_event_mappings(source)
     resolved_internal_maps = (
         resolve_run_event_mappings(
@@ -107,10 +109,7 @@ def build_epoch_handoff(
     internal_class_maps = [
         {**global_class_map, **mapping} for mapping in resolved_internal_maps.values()
     ]
-    internal_signatures = {
-        tuple(sorted(mapping.items())) for mapping in internal_class_maps
-    }
-    run_dependent_internal_mapping = len(internal_signatures) > 1
+    run_dependent_internal_mapping = _class_maps_differ(internal_class_maps)
     if internal_class_maps and not run_dependent_internal_mapping:
         global_class_map = internal_class_maps[0]
     run_dependent_mapping = (
@@ -120,11 +119,7 @@ def build_epoch_handoff(
     event_label_aliases = (
         {}
         if run_dependent_internal_mapping
-        else {
-            event_code: str(class_map.get(event_code) or event_code).strip()
-            for event_code in internal_event_codes
-            if str(class_map.get(event_code) or event_code).strip()
-        }
+        else internal_event_aliases(internal_event_codes, class_map)
     )
     has_label_imports = bool(label_imports)
     has_internal_selection = _has_internal_label_selection(
@@ -249,10 +244,9 @@ def _usable_epoch_classes(
             for target in class_targets
         )
     if _has_internal_label_selection(internal_event_selection):
-        internal_aliases = {
-            str(code): str(global_class_map.get(str(code)) or code).strip()
-            for code in internal_event_codes
-        }
+        maps = internal_class_maps or [
+            internal_event_aliases(internal_event_codes, global_class_map)
+        ]
         internal_event_counts = internal_event_selection.get("label_event_counts")
         usable_internal_codes = set(internal_event_codes)
         if isinstance(internal_event_counts, dict):
@@ -266,7 +260,7 @@ def _usable_epoch_classes(
             sorted(
                 {
                     str(label).strip()
-                    for mapping in (internal_class_maps or [internal_aliases])
+                    for mapping in maps
                     for code, label in mapping.items()
                     if code in usable_internal_codes and str(label).strip()
                 },
@@ -378,6 +372,12 @@ def _class_names_from_map(class_map: dict[str, str]) -> list[str]:
     return result
 
 
+def _class_maps_differ(mappings: Iterable[dict[str, str]]) -> bool:
+    remaining = iter(mappings)
+    first = next(remaining, None)
+    return any(mapping != first for mapping in remaining)
+
+
 def _run_class_maps(
     carrier_plan: list[dict[str, Any]],
 ) -> dict[str, dict[str, str]]:
@@ -389,11 +389,7 @@ def _run_class_maps(
         target = str(item.get("selected_target_file") or item.get("path") or "").strip()
         if not target:
             continue
-        result[target] = {
-            str(code): str(label)
-            for code, label in mapping.items()
-            if str(code).strip() and str(label).strip()
-        }
+        result[target] = nonblank_class_map(mapping)
     return result
 
 

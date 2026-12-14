@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
+
+# Prefer specific event counts over generic source totals.
+EVENT_COUNT_KEYS = (
+    "event_count",
+    "total_events",
+    "occurrence_count",
+    "occurrences",
+    "count",
+    "total_count",
+)
 
 _GDF_EVENT_SEMANTICS: dict[str, dict[str, str]] = {
     "1023": {
@@ -43,6 +53,26 @@ def sorted_event_codes(values: Iterable[Any]) -> list[str]:
     """Normalize and deduplicate event names for import and epoch handoff."""
     codes = {str(item).strip() for item in values if str(item).strip()}
     return sorted(codes, key=event_code_sort_key)
+
+
+def nonblank_class_map(mapping: Mapping[Any, Any]) -> dict[str, str]:
+    """Discard blank pairs without changing the spelling of reviewed labels."""
+    return {
+        str(code): str(label)
+        for code, label in mapping.items()
+        if str(code).strip() and str(label).strip()
+    }
+
+
+def internal_event_aliases(
+    codes: Iterable[str], class_map: Mapping[str, str]
+) -> dict[str, str]:
+    """Use the event code itself when no internal class alias is mapped."""
+    return {
+        code: alias
+        for code in codes
+        if (alias := str(class_map.get(code) or code).strip())
+    }
 
 
 def internal_event_code_from_row(row: dict[str, Any]) -> str:

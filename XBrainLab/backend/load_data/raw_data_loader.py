@@ -8,6 +8,7 @@ BioSemi (.bdf), Neuroscan (.cnt), and BrainVision (.vhdr).
 import os
 import re
 import warnings
+from typing import Literal
 
 import mne
 
@@ -208,55 +209,57 @@ def _build_gdf_channel_name_detail(filepath, selected_data, caught_warnings):
     }
 
 
-def load_set_file(filepath):
-    """Load an EEGLAB ``.set`` file and return a Raw wrapper.
-
-    Attempts to load as continuous raw data first, falling back to epochs
-    if the raw loader fails.
-
-    Args:
-        filepath: Path to the ``.set`` file.
-
-    Returns:
-        Raw object wrapping the loaded data, or None on failure.
-
-    Raises:
-        FileCorruptedError: If the file cannot be loaded as raw or epochs.
-
-    """
-    selected_data = None
-
-    # Try loading as Raw first (default assumption for now)
+def _load_raw_or_epochs(
+    filepath: str, file_format: Literal["SET", "FIF"]
+) -> Raw | None:
+    """Try the continuous reader first and preserve the useful failure cause."""
+    fif = file_format == "FIF"
+    prefix = "Failed to load FIF" if fif else "Failed to load"
     try:
-        selected_data = mne.io.read_raw_eeglab(
-            filepath,
-            uint16_codec="latin1",
-            preload=False,
-        )
-    except TypeError:
-        # Fallback to Epochs
+        if fif:
+            selected_data = mne.io.read_raw_fif(filepath, preload=False)
+        else:
+            selected_data = mne.io.read_raw_eeglab(
+                filepath, uint16_codec="latin1", preload=False
+            )
+    except Exception as raw_error:
+        # TypeError signals an epoched source. Other failures retain the
+        # original reader error if the fallback also fails.
+        epoched = isinstance(raw_error, TypeError)
+        if not epoched:
+            logger.debug("%s as Raw; trying epochs: %s", prefix, raw_error)
         try:
-            selected_data = mne.io.read_epochs_eeglab(filepath, uint16_codec="latin1")
-        except Exception as e:
-            logger.warning("Failed to load as Epochs: %s", e)
-            raise FileCorruptedError(filepath, f"Failed to load as Epochs: {e}") from e
-    except Exception as e:
-        logger.debug("Failed to load as Raw; trying epochs: %s", e)
-        # Try Epochs if Raw failed due to other reasons (e.g. ValueError)
-        try:
-            selected_data = mne.io.read_epochs_eeglab(filepath, uint16_codec="latin1")
-        except Exception:
+            if fif:
+                selected_data = mne.read_epochs(filepath, preload=False)
+            else:
+                selected_data = mne.io.read_epochs_eeglab(
+                    filepath, uint16_codec="latin1"
+                )
+        except Exception as epoch_error:
+            if epoched:
+                logger.warning("%s as Epochs: %s", prefix, epoch_error)
+                raise FileCorruptedError(
+                    filepath, f"{prefix} as Epochs: {epoch_error}"
+                ) from epoch_error
+            if fif:
+                logger.error(
+                    "Failed to load FIF file %s: %s", filepath, raw_error, exc_info=True
+                )
             raise FileCorruptedError(
-                filepath,
-                f"Failed to load as Raw or Epochs: {e}",
-            ) from e
+                filepath, f"{prefix} as Raw or Epochs: {raw_error}"
+            ) from raw_error
 
-    if selected_data:
-        # Wrap in XBrainLab Raw object
-        raw_wrapper = Raw(filepath, selected_data)
-        return raw_wrapper
+    return Raw(filepath, selected_data) if selected_data else None
 
-    return None
+
+def load_set_file(filepath):
+    """Load a continuous or epoched EEGLAB recording using the Latin-1 codec."""
+    return _load_raw_or_epochs(filepath, "SET")
+
+
+def load_fif_file(filepath):
+    """Load an MNE-native recording as continuous data or saved epochs."""
+    return _load_raw_or_epochs(filepath, "FIF")
 
 
 def load_gdf_file(filepath):
@@ -321,51 +324,6 @@ def load_gdf_file(filepath):
         logger.error("Failed to load GDF file %s: %s", filepath, e, exc_info=True)
         raise FileCorruptedError(filepath, str(e)) from e
 
-    return None
-
-
-def load_fif_file(filepath):
-    """Load an MNE-Python native ``.fif`` file and return a Raw wrapper.
-
-    Attempts to load as continuous raw data first, falling back to epochs
-    if the raw loader fails.
-
-    Args:
-        filepath: Path to the ``.fif`` file.
-
-    Returns:
-        Raw object wrapping the loaded data, or None on failure.
-
-    Raises:
-        FileCorruptedError: If loading fails as both raw and epochs.
-
-    """
-    selected_data = None
-
-    try:
-        selected_data = mne.io.read_raw_fif(filepath, preload=False)
-    except TypeError:
-        try:
-            selected_data = mne.read_epochs(filepath, preload=False)
-        except Exception as e:
-            logger.warning("Failed to load FIF as Epochs: %s", e)
-            raise FileCorruptedError(
-                filepath,
-                f"Failed to load FIF as Epochs: {e}",
-            ) from e
-    except Exception as e:
-        logger.debug("Failed to load FIF as Raw; trying epochs: %s", e)
-        try:
-            selected_data = mne.read_epochs(filepath, preload=False)
-        except Exception:
-            logger.error("Failed to load FIF file %s: %s", filepath, e, exc_info=True)
-            raise FileCorruptedError(
-                filepath,
-                f"Failed to load FIF as Raw or Epochs: {e}",
-            ) from e
-
-    if selected_data:
-        return Raw(filepath, selected_data)
     return None
 
 

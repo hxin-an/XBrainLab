@@ -15,6 +15,7 @@ from XBrainLab.backend.event_semantics import (
     decimal_event_code,
     event_code_sort_key,
     gdf_event_semantic,
+    nonblank_class_map,
 )
 
 from .metadata import FileMetadataResolution
@@ -606,11 +607,7 @@ def resolve_run_event_mappings(
         if run and run_counts[run] == 1:
             keys.extend([run, f"run-{run}"])
         mapping = next((mappings[key] for key in keys if key in mappings), {})
-        result[path] = {
-            str(code): str(label)
-            for code, label in mapping.items()
-            if str(code).strip() and str(label).strip()
-        }
+        result[path] = nonblank_class_map(mapping)
     return result
 
 

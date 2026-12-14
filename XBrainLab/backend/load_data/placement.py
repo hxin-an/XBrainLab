@@ -6,9 +6,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from XBrainLab.backend.event_semantics import event_code_sort_key
+from XBrainLab.backend.event_semantics import EVENT_COUNT_KEYS, event_code_sort_key
 
 from .choices import carrier_targets, target_event_codes
+from .event_values import resolved_class_name
 from .pairing import reviewed_target_paths
 from .path_identity import bind_file_choices, path_basename, resolved_path_identity
 
@@ -361,12 +362,9 @@ def _mne_excluded_class_names(carrier: dict[str, Any]) -> list[str]:
     for value in decisions.values():
         if not isinstance(value, dict):
             continue
-        class_name = str(value.get("class_name") or "").strip()
+        class_name = resolved_class_name(value)
         if (
-            value.get("decision") == "resolved"
-            and value.get("keep_event") is True
-            and value.get("use_as_class") is True
-            and class_name.casefold().startswith(("bad", "edge"))
+            class_name.casefold().startswith(("bad", "edge"))
             and class_name not in result
         ):
             result.append(class_name)
@@ -645,14 +643,7 @@ def _event_code(row: dict[str, Any]) -> str:
 
 
 def _event_count(row: dict[str, Any]) -> int | None:
-    for key in (
-        "event_count",
-        "total_events",
-        "occurrence_count",
-        "occurrences",
-        "count",
-        "total_count",
-    ):
+    for key in EVENT_COUNT_KEYS:
         value = _positive_int(row.get(key))
         if value is not None:
             return value

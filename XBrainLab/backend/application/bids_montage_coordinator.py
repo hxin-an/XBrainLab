@@ -27,6 +27,7 @@ from .montage_preparation_lifecycle import (
     MontagePreparationWork,
     effective_montage_from_snapshot,
 )
+from .owned_work import wait_for_work_idle
 
 
 class BidsMontagePreparationCoordinator:
@@ -281,14 +282,18 @@ class BidsMontagePreparationCoordinator:
                 raise RuntimeError("Electrode layout preparation is still active.")
             self._lifecycle, other._lifecycle = other._lifecycle, self._lifecycle
 
+    def _discard_pending_locked(self) -> None:
+        """Drop uncommitted work while the active reader finishes independently."""
+        self._pending_work = None
+        self._validation_candidate = None
+        self._retry_candidate = None
+        self._idle.notify_all()
+
     def reset(self) -> MontagePreparationSnapshot:
         """Invalidate outstanding work and clear automatic/manual geometry."""
         with self._idle:
             snapshot = self._lifecycle.reset()
-            self._pending_work = None
-            self._validation_candidate = None
-            self._retry_candidate = None
-            self._idle.notify_all()
+            self._discard_pending_locked()
             return snapshot
 
     def select_manual(
@@ -302,10 +307,7 @@ class BidsMontagePreparationCoordinator:
             snapshot = self._lifecycle.select_manual(
                 override, keep_bids_layout=keep_bids_layout
             )
-            self._pending_work = None
-            self._validation_candidate = None
-            self._retry_candidate = None
-            self._idle.notify_all()
+            self._discard_pending_locked()
             return snapshot
 
     def can_restore_bids(self) -> bool:
@@ -320,10 +322,7 @@ class BidsMontagePreparationCoordinator:
         """Restore retained BIDS geometry without scheduling another sidecar read."""
         with self._idle:
             snapshot = self._lifecycle.restore_bids(selected_channels)
-            self._pending_work = None
-            self._validation_candidate = None
-            self._retry_candidate = None
-            self._idle.notify_all()
+            self._discard_pending_locked()
             return snapshot
 
     def snapshot(self) -> MontagePreparationSnapshot:
@@ -474,20 +473,13 @@ class BidsMontagePreparationCoordinator:
 
     def wait_for_idle(self, timeout: float | None = None) -> bool:
         """Wait only at an explicit test, headless, or shutdown boundary."""
-        deadline = None if timeout is None else monotonic() + max(0.0, timeout)
-        with self._idle:
-            while (
-                self._active_work is not None
-                or self._pending_work is not None
-                or self._worker is not None
-            ):
-                remaining = (
-                    None if deadline is None else max(0.0, deadline - monotonic())
-                )
-                if remaining == 0.0:
-                    return False
-                self._idle.wait(timeout=remaining)
-            return True
+        return wait_for_work_idle(
+            self._idle,
+            lambda: self._active_work is None
+            and self._pending_work is None
+            and self._worker is None,
+            timeout,
+        )
 
     def close(self, timeout: float | None = 2.0) -> bool:
         """Fence and join the owned non-daemon parser worker within a bound."""
@@ -587,19 +579,12 @@ class BidsMontagePreparationCoordinator:
                 work = self._pending_work
                 self._pending_work = None
                 self._active_work = work
-            if work is None:
-                continue
-            if not self._lifecycle.is_current(work):
-                with self._idle:
-                    if self._active_work == work:
-                        self._active_work = None
-                    self._idle.notify_all()
-                continue
-            result = self._run(work)
-            with self._lock:
-                closed = self._closed
-            if not closed and result is not None:
-                self._deliver(work, result)
+            if self._lifecycle.is_current(work):
+                result = self._run(work)
+                with self._lock:
+                    closed = self._closed
+                if not closed and result is not None:
+                    self._deliver(work, result)
             with self._idle:
                 if self._active_work == work:
                     self._active_work = None

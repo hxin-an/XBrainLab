@@ -16,7 +16,9 @@ from XBrainLab.backend.dataset.recording import (
     normalize_source_content_identity,
 )
 from XBrainLab.backend.event_semantics import (
+    internal_event_aliases,
     mark_gdf_rejected_trials,
+    nonblank_class_map,
     sorted_event_codes,
 )
 from XBrainLab.backend.exceptions import (
@@ -285,8 +287,8 @@ class DataInterpretationApplyService:
             return {"status": "skipped", "reason": pairing.blocking_reason()}
         file_mapping = pairing.file_mapping
         try:
-            if recheck_content_identity:
-                self._assert_reviewed_label_content_is_current(candidate)
+            if recheck_content_identity and candidate.content_identity:
+                self.reviewed_content_identity(candidate)
             return self._apply_paired_labels(
                 candidate, applicable, mode, file_mapping, label_resources
             )
@@ -386,12 +388,11 @@ class DataInterpretationApplyService:
         return result
 
     @staticmethod
-    def _assert_reviewed_label_content_is_current(
+    def reviewed_content_identity(
         candidate: InterpretationCandidate,
-    ) -> None:
-        if not candidate.content_identity:
-            return
-        assert_review_content_unchanged(
+    ) -> dict[str, Any]:
+        """Recheck reviewed bytes together with their label and event bindings."""
+        return assert_review_content_unchanged(
             expected=candidate.content_identity,
             label_carrier_plan=candidate.label_carrier_plan,
             selected_eeg_files=candidate.selected_eeg_files,
@@ -571,11 +572,6 @@ class DataInterpretationApplyService:
                     normalized_path_identity(self._data_filepath(data)), {}
                 ),
             )
-            event_label_aliases = {
-                event_code: str(class_map.get(event_code) or event_code).strip()
-                for event_code in selected_events
-                if str(class_map.get(event_code) or event_code).strip()
-            }
             hint = {
                 "source": "Labels inside EEG files",
                 "placement_method": "internal_events",
@@ -586,7 +582,9 @@ class DataInterpretationApplyService:
                 "granularity": "trial_or_event",
                 "class_map": class_map,
                 "event_roles": dict(candidate.event_roles),
-                "event_label_aliases": event_label_aliases,
+                "event_label_aliases": internal_event_aliases(
+                    selected_events, class_map
+                ),
                 "recommended_events": selected_events,
             }
             setter(EPOCH_HINT_KEY, hint)
@@ -918,11 +916,7 @@ class DataInterpretationApplyService:
         if isinstance(plan, dict):
             plan_mapping = plan.get("run_class_map")
             if isinstance(plan_mapping, dict):
-                reviewed_mapping = {
-                    str(key): str(value)
-                    for key, value in plan_mapping.items()
-                    if str(key).strip() and str(value).strip()
-                }
+                reviewed_mapping = nonblank_class_map(plan_mapping)
                 if isinstance(plan.get("bids_event_review"), dict):
                     result = reviewed_mapping
                 else:

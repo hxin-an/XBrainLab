@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import stat
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dc_field
 from pathlib import Path
@@ -193,6 +194,19 @@ class _ScanBudget:
         self._counted_files.add(resolved)
         self.files_collected += 1
         return True
+
+    def admitted_children(
+        self, path: Path, *, scan_root: Path, report_progress: bool = False
+    ) -> Iterator[Path]:
+        """Check each child at use time, keeping early exits and scan limits intact."""
+        for item in self.directory_entries(path):
+            if report_progress:
+                owned_work_checkpoint(
+                    "Discovering source files", completed=self.entries_visited
+                )
+            admitted = _admit_discovered_child(item, scan_root=scan_root, budget=self)
+            if admitted is not None:
+                yield admitted
 
     def directory_entries(self, path: Path) -> list[Path]:
         """Return a sorted, bounded slice of one directory iterator."""
@@ -1054,18 +1068,9 @@ def _candidate_files(
         completed=budget.entries_visited,
     )
     result: list[Path] = []
-    for item in budget.directory_entries(path):
-        owned_work_checkpoint(
-            "Discovering source files",
-            completed=budget.entries_visited,
-        )
-        admitted_item = _admit_discovered_child(
-            item,
-            scan_root=scan_root,
-            budget=budget,
-        )
-        if admitted_item is None:
-            continue
+    for admitted_item in budget.admitted_children(
+        path, scan_root=scan_root, report_progress=True
+    ):
         if admitted_item.is_file():
             if not budget.claim_file(admitted_item):
                 break
@@ -1133,14 +1138,7 @@ def _nearby_label_candidates_for_file(
             seen.add(key)
             candidates.append(path)
 
-    for item in budget.directory_entries(scan_root):
-        admitted_item = _admit_discovered_child(
-            item,
-            scan_root=scan_root,
-            budget=budget,
-        )
-        if admitted_item is None:
-            continue
+    for admitted_item in budget.admitted_children(scan_root, scan_root=scan_root):
         if admitted_item.is_file():
             _append_file(admitted_item)
             continue
@@ -1148,14 +1146,8 @@ def _nearby_label_candidates_for_file(
             continue
         if admitted_item.name.lower() not in {"label", "labels", "event", "events"}:
             continue
-        for child in budget.directory_entries(admitted_item):
-            admitted_child = _admit_discovered_child(
-                child,
-                scan_root=scan_root,
-                budget=budget,
-            )
-            if admitted_child is not None:
-                _append_file(admitted_child)
+        for child in budget.admitted_children(admitted_item, scan_root=scan_root):
+            _append_file(child)
     return candidates
 
 
@@ -1308,13 +1300,8 @@ def _has_bids_subject_structure_on_disk(
     scan_root: Path,
 ) -> bool:
     bids_datatype_dirs = {"eeg", "ieeg", "meg", "beh"}
-    for subject_entry in budget.directory_entries(path):
-        subject_dir = _admit_discovered_child(
-            subject_entry,
-            scan_root=scan_root,
-            budget=budget,
-        )
-        if subject_dir is None or not subject_dir.is_dir():
+    for subject_dir in budget.admitted_children(path, scan_root=scan_root):
+        if not subject_dir.is_dir():
             continue
         if not subject_dir.name.startswith("sub-"):
             continue
@@ -1325,13 +1312,8 @@ def _has_bids_subject_structure_on_disk(
             budget=budget,
         ):
             return True
-        for session_entry in budget.directory_entries(subject_dir):
-            session_dir = _admit_discovered_child(
-                session_entry,
-                scan_root=scan_root,
-                budget=budget,
-            )
-            if session_dir is None or not session_dir.is_dir():
+        for session_dir in budget.admitted_children(subject_dir, scan_root=scan_root):
+            if not session_dir.is_dir():
                 continue
             if _has_admitted_bids_datatype_directory(
                 session_dir,
@@ -1350,19 +1332,10 @@ def _has_admitted_bids_datatype_directory(
     scan_root: Path,
     budget: _ScanBudget,
 ) -> bool:
-    for datatype_entry in budget.directory_entries(parent):
-        datatype_dir = _admit_discovered_child(
-            datatype_entry,
-            scan_root=scan_root,
-            budget=budget,
-        )
-        if (
-            datatype_dir is not None
-            and datatype_dir.is_dir()
-            and datatype_dir.name in bids_datatype_dirs
-        ):
-            return True
-    return False
+    return any(
+        directory.is_dir() and directory.name in bids_datatype_dirs
+        for directory in budget.admitted_children(parent, scan_root=scan_root)
+    )
 
 
 def _has_bids_subject_structure(path: Path, files: list[Path]) -> bool:

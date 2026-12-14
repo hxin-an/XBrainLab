@@ -36,7 +36,6 @@ from XBrainLab.backend.load_data.candidate import (
     selected_eeg_paths,
 )
 from XBrainLab.backend.load_data.content_identity import (
-    assert_review_content_unchanged,
     identity_paths,
 )
 from XBrainLab.backend.load_data.file_observation import observation_key
@@ -691,7 +690,7 @@ class DataInterpretationCommandService:
                 )
             except PreconditionError:
                 # Preserve actionable missing or resized input diagnostics.
-                self._reviewed_content_identity(candidate)
+                DataInterpretationApplyService.reviewed_content_identity(candidate)
                 raise
             prepared_dataset = self.dataset.prepare_replacement_import(
                 candidate.selected_eeg_files
@@ -786,7 +785,9 @@ class DataInterpretationCommandService:
         if not isinstance(prepared, PreparedInterpretationApply):
             raise TypeError("prepared must be a PreparedInterpretationApply")
         owned_work_checkpoint("Verifying prepared import content")
-        observed_identity = self._reviewed_content_identity(prepared.candidate)
+        observed_identity = DataInterpretationApplyService.reviewed_content_identity(
+            prepared.candidate
+        )
         assert_source_content_boundaries_match(observed_identity, prepared.source_files)
         return replace(
             prepared, verified_scope_sha256=observed_identity["scope_sha256"]
@@ -937,20 +938,6 @@ class DataInterpretationCommandService:
                 "review the source again before import."
             )
         return None
-
-    @staticmethod
-    def _reviewed_content_identity(
-        candidate: InterpretationCandidate,
-    ) -> dict[str, Any]:
-        return assert_review_content_unchanged(
-            expected=candidate.content_identity,
-            label_carrier_plan=candidate.label_carrier_plan,
-            selected_eeg_files=candidate.selected_eeg_files,
-            class_map=candidate.class_map,
-            event_roles=candidate.event_roles,
-            run_event_mappings=candidate.run_event_mappings,
-            candidate_id=candidate.candidate_id,
-        )
 
     @staticmethod
     def _admitted_reviewed_label_resources(
@@ -1529,7 +1516,7 @@ class DataInterpretationCommandService:
             return
         # A rewritten payload may fail materialization before the final hash.
         # Report changed bytes before interpreting this as a placement error.
-        self._reviewed_content_identity(candidate)
+        DataInterpretationApplyService.reviewed_content_identity(candidate)
         raise ApplicationError(
             message=(
                 "Failed to apply interpretation without changing the active "
