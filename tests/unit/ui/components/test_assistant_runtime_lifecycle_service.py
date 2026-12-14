@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import EllipsisType
+
 import pytest
 from PyQt6 import sip
 from PyQt6.QtCore import QMetaObject, QObject, Qt, QThread, pyqtSignal, pyqtSlot
@@ -59,7 +61,7 @@ def restart_runtime(monkeypatch, qtbot):
     saves = []
     monkeypatch.setattr(config, "save_to_file", lambda: saves.append(True) or True)
     controllers = []
-    dispatchers = [_SignalledCleanupDispatcher()]
+    dispatchers: list[_Dispatcher] = [_SignalledCleanupDispatcher()]
 
     def create_dispatcher():
         dispatcher = _Dispatcher()
@@ -86,10 +88,12 @@ def restart_runtime(monkeypatch, qtbot):
     dispatchers[0].cleanup_finished.emit(True, "")
 
 
-def _publish_ready(lifecycle, *, activation_id=..., model_id=None):
+def _publish_ready(
+    lifecycle, *, activation_id: int | None | EllipsisType = ..., model_id=None
+):
     if activation_id is ...:
         activation_id = lifecycle.expected_activation_id
-    assert activation_id is not None
+    assert isinstance(activation_id, int)
     lifecycle.accept_runtime_snapshot(
         ready_local_runtime(
             model_id or LLMConfig.default_local_model_id(), activation_id=activation_id
@@ -218,23 +222,24 @@ def test_restart_synchronous_cleanup_does_not_replace_new_dispatcher_twice(
     assert len(finished) == 1 and finished[0][0]
 
 
-def test_restart_ignores_queued_old_controller_snapshot(restart_runtime, qtbot):
-    lifecycle, controllers, dispatchers, _, _, finished, _ = restart_runtime
-    old_controller = controllers[0]
+def _queue_failure(lifecycle, controller, error):
     # Force worker-like queued delivery for this same-thread controller fixture.
     _, callback = lifecycle._controller_lifecycle_connections[0]
-    old_controller.runtime_state_changed.disconnect(callback)
-    old_controller.runtime_state_changed.connect(
-        callback,
-        Qt.ConnectionType.QueuedConnection,
-    )
-    old_controller.runtime_state_changed.emit(
+    signal = controller.runtime_state_changed
+    signal.disconnect(callback)
+    signal.connect(callback, Qt.ConnectionType.QueuedConnection)
+    signal.emit(
         AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.FAILED,
             initialized=False,
-            error="old failure",
+            error=error,
         )
     )
+
+
+def test_restart_ignores_queued_old_controller_snapshot(restart_runtime, qtbot):
+    lifecycle, controllers, dispatchers, _, _, finished, _ = restart_runtime
+    _queue_failure(lifecycle, controllers[0], "old failure")
     assert lifecycle.request_restart().accepted
     dispatchers[0].cleanup_finished.emit(True, "")
     _publish_ready(lifecycle)
@@ -247,15 +252,7 @@ def test_queued_retired_snapshot_never_queries_disconnected_sender(
     restart_runtime, qtbot, monkeypatch
 ):
     lifecycle, controllers, dispatchers, _, _, finished, _ = restart_runtime
-    old = controllers[0]
-    _, callback = lifecycle._controller_lifecycle_connections[0]
-    old.runtime_state_changed.disconnect(callback)
-    old.runtime_state_changed.connect(callback, Qt.ConnectionType.QueuedConnection)
-    old.runtime_state_changed.emit(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.FAILED, initialized=False, error="retired"
-        )
-    )
+    _queue_failure(lifecycle, controllers[0], "retired")
     assert lifecycle.request_restart().accepted
     dispatchers[0].cleanup_finished.emit(True, "")
     _publish_ready(lifecycle)
@@ -338,18 +335,9 @@ def test_queued_snapshot_after_receiver_destruction_is_ignored(qtbot, monkeypatc
         parent=parent,
     )
     assert lifecycle.start_diagnostics()
-    _, callback = lifecycle._controller_lifecycle_connections[0]
-    controller.runtime_state_changed.disconnect(callback)
-    controller.runtime_state_changed.connect(
-        callback, Qt.ConnectionType.QueuedConnection
-    )
     applied = []
     monkeypatch.setattr(lifecycle, "accept_runtime_snapshot", applied.append)
-    controller.runtime_state_changed.emit(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.FAILED, initialized=False, error="late failure"
-        )
-    )
+    _queue_failure(lifecycle, controller, "late failure")
     # Parent destruction invalidates the native receiver even while Python
     # callbacks still retain its wrapper. No real worker is owned by this fixture.
     sip.delete(parent)
@@ -548,11 +536,23 @@ class _ControllerMissingTerminalSignal(QObject):
 
 
 class _Dispatcher(QObject):
-    cleanup_finished = pyqtSignal(bool, str)
-    turn_delivery_acknowledged = pyqtSignal(object)
+    _cleanup_finished = pyqtSignal(bool, str)
+    _turn_delivery_acknowledged = pyqtSignal(object)
 
-    def __init__(self) -> None:
+    @property
+    def cleanup_finished(self):
+        return self._cleanup_finished
+
+    @property
+    def turn_delivery_acknowledged(self):
+        return self._turn_delivery_acknowledged
+
+    def resolve_panel_navigation(self, request: object, *, success: bool) -> bool:
+        raise AssertionError(f"Unexpected panel navigation: {request!r} ({success=})")
+
+    def __init__(self, *, failure: str = "") -> None:
         super().__init__()
+        self.failure = failure
         self.bound_controller: object | None = None
         self.bind_calls = 0
         self.initialized = False
@@ -567,10 +567,14 @@ class _Dispatcher(QObject):
         self.reset_calls = 0
 
     def bind(self, controller: object) -> None:
+        if self.failure == "bind":
+            raise RuntimeError("bind failed")
         self.bind_calls += 1
         self.bound_controller = controller
 
     def initialize(self, launch_spec: AssistantRuntimeLaunchSpec) -> bool:
+        if self.failure == "initialize":
+            raise RuntimeError("initialize failed")
         self.initialized = True
         self.launch_specs.append(launch_spec)
         return True
@@ -582,7 +586,7 @@ class _Dispatcher(QObject):
     def submit(self, request: object) -> bool:
         self.turn_requests.append(request)
         self.submissions.append(str(getattr(request, "text", request)))
-        return True
+        return self.failure != "submit"
 
     def stop(self) -> bool:
         self.stop_calls += 1
@@ -612,54 +616,21 @@ class _Dispatcher(QObject):
         return True
 
 
-class _FailingDispatcher(_Dispatcher):
-    def __init__(self, failure: str) -> None:
-        super().__init__()
-        self.failure = failure
-
-    def bind(self, controller: object) -> None:
-        if self.failure == "bind":
-            raise RuntimeError("bind failed")
-        super().bind(controller)
-
-    def initialize(self, launch_spec: AssistantRuntimeLaunchSpec) -> bool:
-        if self.failure == "initialize":
-            raise RuntimeError("initialize failed")
-        return super().initialize(launch_spec)
-
-
-class _CleanupPendingDispatcher(_FailingDispatcher):
+class _CleanupPendingDispatcher(_Dispatcher):
     def __init__(self, failure: str = "") -> None:
-        super().__init__(failure)
+        super().__init__(failure=failure)
         self.close_attempts = 0
 
     def close(self) -> bool:
         self.close_attempts += 1
+        if self.close_attempts == 1 and self.failure == "close":
+            raise RuntimeError("dispatcher cleanup failed")
         self.closed = self.close_attempts >= 2
         return self.closed
 
 
 class _SignalledCleanupDispatcher(_Dispatcher):
     def close(self) -> bool:
-        return False
-
-
-class _ExceptionThenSuccessDispatcher(_Dispatcher):
-    def __init__(self) -> None:
-        super().__init__()
-        self.close_attempts = 0
-
-    def close(self) -> bool:
-        self.close_attempts += 1
-        if self.close_attempts == 1:
-            raise RuntimeError("dispatcher cleanup failed")
-        self.closed = True
-        return True
-
-
-class _RejectingSubmitDispatcher(_Dispatcher):
-    def submit(self, request: object) -> bool:
-        super().submit(request)
         return False
 
 
@@ -687,26 +658,36 @@ def _activate_ready_model(lifecycle, primary_model):
     )
 
 
-def _ready_config(model_id: str | None = None) -> LLMConfig:
+class _LocalConfig(LLMConfig):
+    """Use normal config resolution with a controlled local cache and packages."""
+
+    def __init__(self, *, cached_model: str, **options):
+        super().__init__(**options)
+        self.local_runtime_notice_acknowledged = True
+        self.cached_model = cached_model
+        self.cache_reads: list[str | None] = []
+
+    def has_local_model_cache(self, model_name: str | None = None) -> bool:
+        self.cache_reads.append(model_name)
+        return (model_name or self.model_name) == self.cached_model
+
+    def missing_local_runtime_packages(self) -> list[str]:
+        return []
+
+
+def _ready_config(model_id: str | None = None) -> _LocalConfig:
     model_id = model_id or LLMConfig.default_local_model_id()
-    config = LLMConfig(model_name=model_id, device="cpu")
-    config.local_runtime_notice_acknowledged = True
-    config.has_local_model_cache = (
-        lambda candidate=None: (  # type: ignore[method-assign]
-            candidate or model_id
-        )
-        == model_id
-    )
-    config.missing_local_runtime_packages = list  # type: ignore[method-assign]
-    return config
+    return _LocalConfig(model_name=model_id, cached_model=model_id, device="cpu")
 
 
-def _lifecycle(controller, dispatcher) -> AssistantRuntimeLifecycle:
+def _lifecycle(
+    controller, dispatcher, *, config_loader=_ready_config
+) -> AssistantRuntimeLifecycle:
     return AssistantRuntimeLifecycle(
         study=object(),
         controller_factory=lambda _study: controller,
         dispatcher=dispatcher,
-        config_loader=_ready_config,
+        config_loader=config_loader,
     )
 
 
@@ -769,12 +750,7 @@ def test_diagnostic_start_binds_tools_without_loading_a_model(qtbot) -> None:
     def reject_config_load() -> LLMConfig:
         raise AssertionError("Diagnostic startup must not load model settings.")
 
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=reject_config_load,
-    )
+    lifecycle = _lifecycle(controller, dispatcher, config_loader=reject_config_load)
 
     assert lifecycle.start_diagnostics() is True
     assert lifecycle.initialized is True
@@ -802,12 +778,7 @@ def test_diagnostic_start_binds_tools_without_loading_a_model(qtbot) -> None:
 
 def test_start_fails_and_cleans_controller_without_terminal_signal() -> None:
     controller = _ControllerMissingTerminalSignal()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=_Dispatcher(),
-        config_loader=_ready_config,
-    )
+    lifecycle = _lifecycle(controller, _Dispatcher())
 
     assert lifecycle.start() is False
 
@@ -1040,7 +1011,7 @@ def test_error_signal_waits_for_terminal_finish_before_releasing_turn(
 
 def test_failed_transport_admission_releases_reserved_turn() -> None:
     controller = _Controller()
-    dispatcher = _RejectingSubmitDispatcher()
+    dispatcher = _Dispatcher(failure="submit")
     lifecycle = _lifecycle(controller, dispatcher)
     assert lifecycle.start() is True
     _publish_ready(lifecycle)
@@ -1212,20 +1183,9 @@ def test_lifecycle_activation_owns_readiness_start_and_model_switch(
 def test_activation_does_not_fallback_to_a_ready_legacy_model() -> None:
     primary_model = LLMConfig.default_local_model_id()
     legacy_model = "microsoft/Phi-4-mini-instruct"
-    readiness_calls: list[str | None] = []
-    config = LLMConfig(model_name=primary_model)
-    config.local_runtime_notice_acknowledged = True
-    config.has_local_model_cache = lambda candidate=None: (  # type: ignore[method-assign]
-        readiness_calls.append(candidate) or candidate == legacy_model
-    )
-    config.missing_local_runtime_packages = list  # type: ignore[method-assign]
+    config = _LocalConfig(model_name=primary_model, cached_model=legacy_model)
     dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: _Controller(),
-        dispatcher=dispatcher,
-        config_loader=lambda: config,
-    )
+    lifecycle = _lifecycle(_Controller(), dispatcher, config_loader=lambda: config)
 
     activation = lifecycle.activate(config)
 
@@ -1237,7 +1197,7 @@ def test_activation_does_not_fallback_to_a_ready_legacy_model() -> None:
     )
     assert primary_model in activation.message
     assert legacy_model not in activation.message
-    assert readiness_calls == [primary_model]
+    assert config.cache_reads == [primary_model]
     assert dispatcher.launch_specs == []
     assert lifecycle.current.model_id == ""
     assert lifecycle.current.requested_model_id == primary_model
@@ -1246,12 +1206,7 @@ def test_activation_does_not_fallback_to_a_ready_legacy_model() -> None:
 
 def test_activation_typed_fails_unknown_ids_without_starting_or_switching() -> None:
     dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: _Controller(),
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
+    lifecycle = _lifecycle(_Controller(), dispatcher)
     unknown_backend = _ready_config()
     unknown_backend.inference_mode = "unknown-runtime"
 
@@ -1288,25 +1243,18 @@ def test_model_switch_resolves_once_and_dispatches_the_exact_spec(
     target_model = TEST_TARGET_MODEL_ID
     dispatcher = _Dispatcher()
     config = _ready_config(primary_model)
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: _Controller(),
-        dispatcher=dispatcher,
-        config_loader=lambda: config,
-    )
+    lifecycle = _lifecycle(_Controller(), dispatcher, config_loader=lambda: config)
     started = lifecycle.activate(config)
     assert started.launch_spec is not None
     _publish_ready(
         lifecycle, model_id=primary_model, activation_id=started.activation_id
     )
-    config.has_local_model_cache = lambda candidate=None: (  # type: ignore[method-assign]
-        candidate == target_model
-    )
-    config.missing_local_runtime_packages = list  # type: ignore[method-assign]
-
+    assert config.cache_reads == [primary_model]
+    config.cached_model = target_model
     config.model_name = target_model
     switched = lifecycle.activate(config)
 
+    assert config.cache_reads == [primary_model, target_model]
     assert switched.status is RuntimeActivationStatus.SWITCHING
     assert switched.launch_spec is dispatcher.models[0]
     assert switched.launch_spec is not None
@@ -1341,11 +1289,8 @@ def test_model_switch_registers_expected_activation_before_dispatch(
     primary_model = TEST_ACTIVE_MODEL_ID
     target_model = TEST_TARGET_MODEL_ID
     dispatcher = _OrderingDispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: _Controller(),
-        dispatcher=dispatcher,
-        config_loader=lambda: _ready_config(target_model),
+    lifecycle = _lifecycle(
+        _Controller(), dispatcher, config_loader=lambda: _ready_config(target_model)
     )
     _activate_ready_model(lifecycle, primary_model)
 
@@ -1527,11 +1472,8 @@ def test_stale_same_model_completion_does_not_finish_new_activation(
 ) -> None:
     primary_model = TEST_ACTIVE_MODEL_ID
     target_model = TEST_TARGET_MODEL_ID
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: _Controller(),
-        dispatcher=_Dispatcher(),
-        config_loader=lambda: _ready_config(target_model),
+    lifecycle = _lifecycle(
+        _Controller(), _Dispatcher(), config_loader=lambda: _ready_config(target_model)
     )
     _activate_ready_model(lifecycle, primary_model)
     first = lifecycle.activate(_ready_config(target_model))
@@ -1596,7 +1538,7 @@ def test_start_rolls_back_factory_failure_and_can_retry(qtbot) -> None:
 def test_start_rolls_back_bind_failure_without_publishing_controller(qtbot) -> None:
     del qtbot
     controller = _Controller()
-    dispatcher = _FailingDispatcher("bind")
+    dispatcher = _Dispatcher(failure="bind")
     created: list[object] = []
     lifecycle = _lifecycle(controller, dispatcher)
     lifecycle.controller_created.connect(created.append)
@@ -1625,7 +1567,7 @@ def test_restart_unbound_cleanup_failure_is_retryable_without_replacement(qtbot)
     lifecycle = AssistantRuntimeLifecycle(
         object(),
         controller_factory=lambda _study: next(controllers),
-        dispatcher=_FailingDispatcher("bind"),
+        dispatcher=_Dispatcher(failure="bind"),
         dispatcher_factory=_Dispatcher,
         config_loader=_ready_config,
     )
@@ -1661,7 +1603,7 @@ def test_start_rolls_back_initialize_failure_and_closes_bound_dispatcher(
 ) -> None:
     del qtbot
     controller = _Controller()
-    dispatcher = _FailingDispatcher("initialize")
+    dispatcher = _Dispatcher(failure="initialize")
     created: list[object] = []
     lifecycle = _lifecycle(controller, dispatcher)
     lifecycle.controller_created.connect(created.append)
@@ -1819,12 +1761,7 @@ def test_deactivation_rejects_active_turn_without_mutating_config(monkeypatch) -
     dispatcher = _Dispatcher()
     config = _ready_config()
     monkeypatch.setattr(config, "save_to_file", lambda filepath=None: True)
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=lambda: config,
-    )
+    lifecycle = _lifecycle(controller, dispatcher, config_loader=lambda: config)
     assert lifecycle.start() is True
     _publish_ready(lifecycle)
     assert lifecycle.submit("still running").accepted is True
@@ -1881,7 +1818,7 @@ def test_interrupted_deactivation_never_persists_disabled(monkeypatch, shutdown)
 
 def test_close_exception_keeps_runtime_retryable_until_cleanup_succeeds() -> None:
     controller = _Controller()
-    dispatcher = _ExceptionThenSuccessDispatcher()
+    dispatcher = _CleanupPendingDispatcher("close")
     lifecycle = _lifecycle(controller, dispatcher)
     assert lifecycle.start() is True
 
@@ -1933,8 +1870,12 @@ def test_agent_manager_keeps_runtime_state_out_of_its_instance(qtbot) -> None:
     from XBrainLab.backend.study import Study
     from XBrainLab.ui.components.agent_manager import AgentManager
 
-    main_window = QMainWindow()
-    main_window.ai_btn = QPushButton(main_window)  # type: ignore[attr-defined]
+    class MainWindow(QMainWindow):
+        def __init__(self):
+            super().__init__()
+            self.ai_btn = QPushButton(self)
+
+    main_window = MainWindow()
     qtbot.addWidget(main_window)
     manager = AgentManager(main_window, Study())
 

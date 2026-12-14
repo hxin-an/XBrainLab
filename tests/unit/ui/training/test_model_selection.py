@@ -1,5 +1,6 @@
+from contextlib import contextmanager
 from threading import Event
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import patch
 
 import pytest
@@ -12,7 +13,10 @@ from PyQt6.QtWidgets import (
     QTableWidget,
 )
 
+from XBrainLab.backend.application import get_application_service
 from XBrainLab.backend.model_base.model_catalog import BraindecodeProviderStatus
+from XBrainLab.backend.study import Study
+from XBrainLab.ui.application_capabilities import ApplicationUiRuntime
 from XBrainLab.ui.dialogs.training import ModelSelectionDialog
 
 HEALTHY_PROVIDER = BraindecodeProviderStatus(
@@ -29,27 +33,70 @@ MISSING_PROVIDER = BraindecodeProviderStatus(
 )
 
 
-def _result_item(dialog: ModelSelectionDialog, model_id: str):
+def _model_items(dialog: ModelSelectionDialog):
     assert dialog.model_results is not None
     for index in range(dialog.model_results.count()):
         item = dialog.model_results.item(index)
+        assert item is not None
+        yield item
+
+
+def _result_item(dialog: ModelSelectionDialog, model_id: str):
+    for item in _model_items(dialog):
         if item.data(Qt.ItemDataRole.UserRole) == model_id:
             return item
     raise AssertionError(f"Model result was not found: {model_id}")
 
 
 def _visible_model_ids(dialog: ModelSelectionDialog) -> list[str]:
-    assert dialog.model_results is not None
     return [
-        str(dialog.model_results.item(index).data(Qt.ItemDataRole.UserRole))
-        for index in range(dialog.model_results.count())
-        if not dialog.model_results.item(index).isHidden()
+        str(item.data(Qt.ItemDataRole.UserRole))
+        for item in _model_items(dialog)
+        if not item.isHidden()
     ]
 
 
 def _current_id(dialog: ModelSelectionDialog) -> str | None:
     item = dialog.model_results.currentItem()
     return item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+
+
+def _accepted_model(dialog: ModelSelectionDialog):
+    dialog.accept()
+    assert dialog.result() == dialog.DialogCode.Accepted
+    holder = dialog.get_result()
+    assert holder is not None
+    return holder
+
+
+@contextmanager
+def _pending_provider(qtbot, status):
+    started, release = Event(), Event()
+
+    def check_provider():
+        started.set()
+        release.wait(timeout=3)
+        return status
+
+    with patch(
+        "XBrainLab.ui.dialogs.training.model_selection_dialog.braindecode_provider_status",
+        check_provider,
+    ):
+        dialog = ModelSelectionDialog(None)
+        qtbot.addWidget(dialog)
+        try:
+            dialog.show()
+            qtbot.waitUntil(started.is_set, timeout=1_000)
+            hint = dialog.findChild(QLabel, "ModelProviderCheckHint")
+            assert hint is not None
+            yield dialog, hint
+        finally:
+            release.set()
+            worker = dialog._provider_worker
+            assert worker is not None
+            worker.join(timeout=1)
+            assert not worker.is_alive()
+        qtbot.waitUntil(lambda: not dialog._provider_check_pending, timeout=2_000)
 
 
 class TestModelSelection:
@@ -76,8 +123,7 @@ class TestModelSelection:
 
         assert dialog.model_results.count() == 1
         assert _current_id(dialog) == "xbrainlab.custommodel"
-        dialog.accept()
-        holder = dialog.get_result()
+        holder = _accepted_model(dialog)
         assert holder.target_model is CustomModel
         assert holder.model_params_map == {"dropout": 0.2, "label": "custom"}
 
@@ -95,10 +141,7 @@ class TestModelSelection:
         assert dialog.provider_banner.isHidden()
         assert dialog.findChild(QTableWidget) is None
 
-        dialog.accept()
-        assert dialog.result() == dialog.DialogCode.Accepted
-        holder = dialog.get_result()
-        assert holder is not None
+        holder = _accepted_model(dialog)
         assert holder.model_params_map == {
             "F1": 8,
             "D": 2,
@@ -106,7 +149,9 @@ class TestModelSelection:
             "drop_prob": 0.25,
         }
 
-    def test_typed_query_port_drives_dataset_context_admission(self, qtbot):
+    def test_typed_query_port_drives_dataset_context_admission(
+        self, qtbot, monkeypatch
+    ):
         signal_context = {
             "n_classes": 4,
             "channels": 22,
@@ -114,8 +159,12 @@ class TestModelSelection:
             "sfreq": 128.0,
             "chs_info": [],
         }
-        query_port = SimpleNamespace(
-            get_training_model_signal_context=lambda: signal_context,
+        study = Study()
+        query_port = ApplicationUiRuntime(study)
+        monkeypatch.setattr(
+            get_application_service(study),
+            "get_training_model_signal_context",
+            lambda: signal_context,
         )
 
         dialog = ModelSelectionDialog(
@@ -184,8 +233,7 @@ class TestModelSelection:
         dialog.model_results.setCurrentItem(recovery)
         assert _current_id(dialog) == "legacy.braindecode.eegnet"
         assert dialog.confirm_btn.isEnabled()
-        dialog.accept()
-        holder = dialog.get_result()
+        holder = _accepted_model(dialog)
         assert holder.model_id == "legacy.braindecode.eegnet"
         assert holder.provider == "legacy-braindecode"
         assert holder.source_revision == "braindecode==1.6.1+xbrainlab-reviewed"
@@ -207,10 +255,7 @@ class TestModelSelection:
         selected = _result_item(dialog, "braindecode.ctnet")
         dialog.model_results.setCurrentItem(selected)
 
-        dialog.accept()
-        assert dialog.result() == dialog.DialogCode.Accepted
-        holder = dialog.get_result()
-        assert holder is not None
+        holder = _accepted_model(dialog)
         assert holder.model_id == "braindecode.ctnet"
         assert holder.provider == "braindecode"
         assert holder.source_revision == "braindecode==1.6.1"
@@ -251,14 +296,8 @@ class TestModelSelection:
         assert dialog.get_result() is None
 
     def test_enter_first_selects_visible_result_when_old_selection_is_hidden(
-        self,
-        qtbot,
+        self, qtbot, dialog
     ):
-        dialog = ModelSelectionDialog(
-            None,
-            provider_status=HEALTHY_PROVIDER,
-        )
-        qtbot.addWidget(dialog)
         dialog.show()
         assert dialog.search_input is not None
 
@@ -272,52 +311,27 @@ class TestModelSelection:
         self,
         qtbot,
     ):
-        started = Event()
-        release = Event()
-
-        def checked_status_after_release():
-            started.set()
-            release.wait(timeout=3)
-            return HEALTHY_PROVIDER
-
-        with patch(
-            "XBrainLab.ui.dialogs.training.model_selection_dialog."
-            "braindecode_provider_status",
-            side_effect=checked_status_after_release,
-        ):
-            dialog = ModelSelectionDialog(None)
-            qtbot.addWidget(dialog)
-            dialog.show()
-            try:
-                qtbot.waitUntil(started.is_set, timeout=1_000)
-                assert dialog.search_input is not None
-                assert dialog.search_input.isEnabled()
-                assert dialog.provider_banner is not None
-                assert dialog.provider_banner.isHidden()
-                assert dialog.model_results is not None
-                initial_geometry = (
-                    dialog.geometry(),
-                    dialog.search_input.geometry(),
-                    dialog.model_results.geometry(),
-                )
-                hint = dialog.findChild(QLabel, "ModelProviderCheckHint")
-                assert hint is not None
-                qtbot.waitUntil(hint.isVisible, timeout=1_000)
-                assert initial_geometry == (
-                    dialog.geometry(),
-                    dialog.search_input.geometry(),
-                    dialog.model_results.geometry(),
-                )
-                dialog.search_input.setText("sccnet")
-                local_sccnet = _result_item(dialog, "xbrainlab.sccnet")
-                dialog.model_results.setCurrentItem(local_sccnet)
-                assert _current_id(dialog) == "xbrainlab.sccnet"
-            finally:
-                release.set()
-            qtbot.waitUntil(
-                lambda: not dialog._provider_check_pending,
-                timeout=2_000,
+        with _pending_provider(qtbot, HEALTHY_PROVIDER) as (dialog, hint):
+            assert dialog.search_input is not None
+            assert dialog.search_input.isEnabled()
+            assert dialog.provider_banner is not None
+            assert dialog.provider_banner.isHidden()
+            assert dialog.model_results is not None
+            initial_geometry = (
+                dialog.geometry(),
+                dialog.search_input.geometry(),
+                dialog.model_results.geometry(),
             )
+            qtbot.waitUntil(hint.isVisible, timeout=1_000)
+            assert initial_geometry == (
+                dialog.geometry(),
+                dialog.search_input.geometry(),
+                dialog.model_results.geometry(),
+            )
+            dialog.search_input.setText("sccnet")
+            local_sccnet = _result_item(dialog, "xbrainlab.sccnet")
+            dialog.model_results.setCurrentItem(local_sccnet)
+            assert _current_id(dialog) == "xbrainlab.sccnet"
 
         assert _current_id(dialog) == "xbrainlab.sccnet"
         assert dialog.search_input.text() == "sccnet"
@@ -330,9 +344,6 @@ class TestModelSelection:
             dialog.search_input.geometry(),
             dialog.model_results.geometry(),
         )
-        assert dialog._provider_worker is not None
-        dialog._provider_worker.join(timeout=1)
-        assert not dialog._provider_worker.is_alive()
 
     def test_fast_provider_does_not_flash_a_checking_banner(self, qtbot):
         with patch(
@@ -356,46 +367,24 @@ class TestModelSelection:
     def test_pending_provider_failure_or_cancel_does_not_leave_checking_hint(
         self, qtbot, cancel
     ):
-        started, release = Event(), Event()
-
-        def unavailable_provider():
-            started.set()
-            release.wait(timeout=3)
-            return MISSING_PROVIDER
-
-        with patch(
-            "XBrainLab.ui.dialogs.training.model_selection_dialog."
-            "braindecode_provider_status",
-            side_effect=unavailable_provider,
-        ):
-            dialog = ModelSelectionDialog(None)
-            qtbot.addWidget(dialog)
-            dialog.show()
-            try:
-                qtbot.waitUntil(started.is_set)
-                hint = dialog.findChild(QLabel, "ModelProviderCheckHint")
-                assert hint is not None
-                if cancel == "after_hint":
-                    qtbot.waitUntil(hint.isVisible)
-                if cancel:
-                    dialog.reject()
-                    qtbot.wait(400)
-                    assert hint.isHidden()
-                else:
-                    qtbot.waitUntil(hint.isVisible)
-            finally:
-                release.set()
-            qtbot.waitUntil(lambda: not dialog._provider_check_pending)
-            assert hint.isHidden()
-            assert not dialog.confirm_btn.isEnabled()
-            assert dialog.get_result() is None
+        with _pending_provider(qtbot, MISSING_PROVIDER) as (dialog, hint):
+            if cancel == "after_hint":
+                qtbot.waitUntil(hint.isVisible)
             if cancel:
-                assert not dialog.isVisible()
+                dialog.reject()
+                qtbot.wait(400)
+                assert hint.isHidden()
             else:
-                assert dialog.provider_banner.isVisible()
-                assert "unavailable" in dialog.provider_banner.text()
-            dialog._provider_worker.join(timeout=1)
-            assert not dialog._provider_worker.is_alive()
+                qtbot.waitUntil(hint.isVisible)
+
+        assert hint.isHidden()
+        assert not dialog.confirm_btn.isEnabled()
+        assert dialog.get_result() is None
+        if cancel:
+            assert not dialog.isVisible()
+        else:
+            assert dialog.provider_banner.isVisible()
+            assert "unavailable" in dialog.provider_banner.text()
 
     def test_parameter_editor_is_absent_and_catalog_defaults_are_bound(self, dialog):
         assert dialog.findChild(QTableWidget) is None
@@ -405,10 +394,7 @@ class TestModelSelection:
         assert dialog.confirm_btn.text() == "Confirm"
         assert "QListWidget#ModelSearchResults" in dialog.styleSheet()
 
-        dialog.accept()
-        assert dialog.result() == dialog.DialogCode.Accepted
-        holder = dialog.get_result()
-        assert holder is not None
+        holder = _accepted_model(dialog)
         assert holder.model_id == "xbrainlab.eegnet"
         assert holder.model_params_map == {
             "f1": 8,
@@ -429,9 +415,9 @@ class TestModelSelection:
         assert dialog.confirm_btn is not None
         assert dialog.confirm_btn.isVisibleTo(dialog)
 
-    def test_model_content_and_confirm_have_only_normal_layout_spacing(self, qtbot):
-        dialog = ModelSelectionDialog(None, provider_status=HEALTHY_PROVIDER)
-        qtbot.addWidget(dialog)
+    def test_model_content_and_confirm_have_only_normal_layout_spacing(
+        self, qtbot, dialog
+    ):
         dialog.show()
         qtbot.wait(20)
 
@@ -439,7 +425,9 @@ class TestModelSelection:
         assert section is not None
         content_bottom = section.mapTo(dialog, QPoint(0, section.height())).y()
         gap = dialog.confirm_btn.geometry().top() - content_bottom
-        assert 0 <= gap <= dialog.layout().spacing() + 2
+        layout = dialog.layout()
+        assert layout is not None
+        assert 0 <= gap <= layout.spacing() + 2
         assert dialog.confirm_btn.isVisibleTo(dialog)
         assert dialog.model_results.height() >= 150
 
