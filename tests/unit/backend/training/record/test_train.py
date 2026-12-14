@@ -182,7 +182,7 @@ def test_validation_captures_one_model_for_all_improving_metrics(train_record):
 
     def capture(_module, state, _prefix, _metadata):
         captures.append(len(captures) + 1)
-        state["version"] = torch.tensor(captures[-1])
+        state["version"] = torch.LongTensor([captures[-1]])[0]
 
     hook = train_record.model.register_state_dict_post_hook(capture)
     try:
@@ -258,7 +258,7 @@ def test_export_writes_only_validation_checkpoints(train_record, key):
     assert "record.npz" in files
 
     checkpoint_name = "best_val_" + key + "_model"
-    expected_state = {"weight": torch.tensor([1.0])}
+    expected_state = {"weight": torch.FloatTensor([1.0])}
     setattr(train_record, checkpoint_name, expected_state)
     train_record.export_checkpoint()
 

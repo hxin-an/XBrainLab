@@ -25,6 +25,7 @@ from XBrainLab.backend.saliency.provenance import (
     SaliencyArtifactContext,
     SaliencyContextError,
 )
+from XBrainLab.backend.training.record.artifact_store import _write_numeric_archive
 from XBrainLab.backend.training.record.eval import EvalRecord
 
 AttributionPayload = np.ndarray | torch.Tensor
@@ -105,7 +106,7 @@ class _SavedArtifact:
         descriptor = cast(dict[str, Any], self.manifest["arrays"])
         arrays_path = self.path.with_name(descriptor["file"])
         with arrays_path.open("wb") as stream:
-            np.savez_compressed(stream, **self.arrays)
+            _write_numeric_archive(stream, self.arrays)
         descriptor["keys"] = sorted(self.arrays)
         descriptor["sha256"] = hashlib.sha256(arrays_path.read_bytes()).hexdigest()
         self.path.write_text(

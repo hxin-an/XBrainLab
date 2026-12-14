@@ -443,9 +443,11 @@ def test_sealed_saliency_detaches_aliases_and_public_array_metadata() -> None:
     store = record.gradient
     store.clear()
     assert record.gradient
-    parameters = record.saliency_method_parameters
-    parameters["Gradient"]["local"] = "change"
-    assert "local" not in record.saliency_method_parameters["Gradient"]
+    gradient = record.saliency_method_parameters["Gradient"]
+    assert isinstance(gradient, dict)
+    original = gradient.copy()
+    gradient["local"] = "change"
+    assert record.saliency_method_parameters["Gradient"] == original
     with pytest.raises(AttributeError):
         record.evaluation_split = "validation"
 

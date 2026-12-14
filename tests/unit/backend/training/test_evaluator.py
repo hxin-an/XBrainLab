@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 import torch
+from torch.utils.data import DataLoader, TensorDataset
 
 from XBrainLab.backend.training.evaluator import Evaluator
 from XBrainLab.backend.training.record.key import RecordKey
@@ -16,19 +17,6 @@ class TestComputeAuc:
             ([0, 0], [[0.9, 0.1], [0.8, 0.2]], None),
             ([0, 1], [[0.9, 0.1, 0.0], [0.2, 0.8, 0.0]], None),
             ([0, 1], [[0.9, 0.1], [0.2, 0.8]], 1.0),
-        ],
-        ids=("empty", "single-class", "missing-model-class", "perfect-binary"),
-    )
-    def test_saved_prediction_auc_preconditions(self, labels, logits, expected):
-        result = Evaluator.compute_auc(np.asarray(labels), torch.tensor(logits))
-        if expected is None:
-            assert result is None
-        else:
-            assert result == pytest.approx(expected)
-
-    @pytest.mark.parametrize(
-        ("labels", "logits", "expected"),
-        [
             (
                 [0, 1, 2, 0, 1, 2],
                 [[3.0, 0.1, 0.1], [0.1, 3.0, 0.1], [0.1, 0.1, 3.0]] * 2,
@@ -40,12 +28,21 @@ class TestComputeAuc:
                 0.625,
             ),
         ],
-        ids=("perfect-multiclass", "imperfect-binary-with-tie"),
+        ids=(
+            "empty",
+            "single-class",
+            "missing-model-class",
+            "perfect-binary",
+            "perfect-multiclass",
+            "imperfect-binary-with-tie",
+        ),
     )
     def test_saved_prediction_auc_rankings(self, labels, logits, expected):
-        assert Evaluator.compute_auc(
-            np.asarray(labels), torch.tensor(logits)
-        ) == pytest.approx(expected)
+        result = Evaluator.compute_auc(np.asarray(labels), torch.FloatTensor(logits))
+        if expected is None:
+            assert result is None
+        else:
+            assert result == pytest.approx(expected)
 
     def test_logits_and_probability_inputs_preserve_their_auc_conventions(self):
         labels = np.array([0, 1])
@@ -54,7 +51,7 @@ class TestComputeAuc:
         # Softmax changes this ranking, so this also protects against double
         # normalization or silently changing the ndarray convention.
         assert Evaluator.compute_auc(labels, logits) == 0.0
-        assert Evaluator.compute_auc(labels, torch.from_numpy(logits)) == 1.0
+        assert Evaluator.compute_auc(labels, torch.DoubleTensor(logits)) == 1.0
 
     def test_imperfect_multiclass_auc_matches_hand_ranked_ovr_scores(self):
         labels = np.array([0, 1, 2])
@@ -63,7 +60,7 @@ class TestComputeAuc:
         # One-vs-rest AUCs are 1, 1/2 and 1: macro AUC = 5/6.
         expected = pytest.approx(5 / 6)
         assert Evaluator.compute_auc(labels, probabilities) == expected
-        assert Evaluator.compute_auc(labels, torch.from_numpy(logits)) == expected
+        assert Evaluator.compute_auc(labels, torch.DoubleTensor(logits)) == expected
 
     @pytest.mark.parametrize(
         ("labels", "scores", "expected"),
@@ -84,11 +81,15 @@ class TestComputeAuc:
             ([0, 0, 0], [[0.9, 0.1], [0.8, 0.2], [0.7, 0.3]], None),
         ],
     )
-    @pytest.mark.parametrize("convert", [np.asarray, torch.tensor])
+    @pytest.mark.parametrize("live", [False, True], ids=["saved", "live"])
     def test_rankings_for_saved_scores_and_live_tensors(
-        self, labels, scores, expected, convert
+        self, labels, scores, expected, live
     ):
-        assert Evaluator.compute_auc(convert(labels), convert(scores)) == expected
+        if live:
+            labels, scores = torch.LongTensor(labels), torch.FloatTensor(scores)
+        else:
+            labels, scores = np.asarray(labels), np.asarray(scores)
+        assert Evaluator.compute_auc(labels, scores) == expected
 
     def test_none_inputs(self):
         assert Evaluator.compute_auc(None, None) is None
@@ -101,7 +102,7 @@ class TestComputeAuc:
             [[0.9, 0.1], [0.2, 0.8], [0.7, 0.3], [0.1, invalid]],
         )
         if as_tensor:
-            y_pred = torch.from_numpy(y_pred)
+            y_pred = torch.DoubleTensor(y_pred)
 
         with pytest.raises(
             ValueError,
@@ -110,18 +111,20 @@ class TestComputeAuc:
             Evaluator.compute_auc(y_true, y_pred)
 
 
+def _loader(inputs, labels, *, batch_size=2):
+    return DataLoader(TensorDataset(inputs, labels), batch_size=batch_size)
+
+
 class TestEvaluateMetrics:
     def test_metrics_and_record_match_ordered_predictions_across_batches(self):
-        logits = torch.tensor(
+        logits = torch.FloatTensor(
             [[4.0, 0.0], [1.0, 3.0], [0.0, 4.0], [2.0, 1.0], [4.0, 1.0]]
         )
-        labels = torch.tensor([0, 1, 1, 0, 1])
-        loader = torch.utils.data.DataLoader(
-            torch.utils.data.TensorDataset(logits.flip(1), labels), batch_size=2
-        )
+        labels = torch.LongTensor([0, 1, 1, 0, 1])
+        loader = _loader(logits.flip(1), labels)
         model = torch.nn.Linear(2, 2, bias=False)
         with torch.no_grad():
-            model.weight.copy_(torch.eye(2).flip(1))
+            model.weight.copy_(torch.FloatTensor([[0, 1], [1, 0]]))
 
         metrics = Evaluator.evaluate_metrics(model, loader, torch.nn.CrossEntropyLoss())
         record = Evaluator.evaluate(model, loader, evaluation_split="test")
@@ -136,35 +139,34 @@ class TestEvaluateMetrics:
         np.testing.assert_array_equal(record.label, labels.numpy())
         np.testing.assert_array_equal(record.output, logits.numpy())
 
-    def test_loss_is_weighted_by_sample_count_for_uneven_batches(self):
-        logits = torch.tensor(
-            [[4.0, 0.0], [3.0, 0.0], [0.0, 4.0]],
-            dtype=torch.float32,
-        )
-        labels = torch.tensor([0, 0, 0], dtype=torch.long)
-        loader = torch.utils.data.DataLoader(
-            torch.utils.data.TensorDataset(logits, labels),
-            batch_size=2,
-            shuffle=False,
-        )
-
+    @pytest.mark.parametrize(
+        "scores, targets, accuracy",
+        [
+            ([[4, 0], [3, 0], [0, 4]], [0, 0, 0], 2 / 3 * 100),
+            # Last sample is misclassified as class 1 instead of 3.
+            (
+                [[10, 0, 0, 0], [0, 10, 0, 0], [0, 0, 10, 0], [0, 10, 0, 0]],
+                [0, 1, 2, 3],
+                75.0,
+            ),
+        ],
+        ids=["uneven-batches", "four-class"],
+    )
+    def test_metrics_are_weighted_by_sample_count(self, scores, targets, accuracy):
+        logits = torch.FloatTensor(scores)
+        labels = torch.LongTensor(targets)
         result = Evaluator.evaluate_metrics(
-            torch.nn.Identity(),
-            loader,
-            torch.nn.CrossEntropyLoss(),
+            torch.nn.Identity(), _loader(logits, labels), torch.nn.CrossEntropyLoss()
         )
-
+        assert result[RecordKey.ACC] == accuracy
+        assert RecordKey.AUC in result
         expected = torch.nn.functional.cross_entropy(logits, labels).item()
         assert result[RecordKey.LOSS] == pytest.approx(expected)
 
     def test_empty_loader(self):
         model = torch.nn.Linear(4, 2)
-        empty_dataset = torch.utils.data.TensorDataset(
-            torch.empty(0, 4), torch.empty(0, dtype=torch.long)
-        )
-        loader = torch.utils.data.DataLoader(empty_dataset, batch_size=1)
-        criterion = torch.nn.CrossEntropyLoss()
-        result = Evaluator.evaluate_metrics(model, loader, criterion)
+        loader = _loader(torch.FloatTensor(0, 4), torch.LongTensor(0), batch_size=1)
+        result = Evaluator.evaluate_metrics(model, loader, torch.nn.CrossEntropyLoss())
         assert result[RecordKey.ACC] == 0
         assert result[RecordKey.AUC] is None
         assert result[RecordKey.LOSS] == 0
@@ -180,15 +182,9 @@ class TestEvaluateMetrics:
 def test_evaluate_rejects_nonfinite_model_outputs(invalid, metrics):
     class NonFiniteModel(torch.nn.Module):
         def forward(self, inputs):
-            return torch.full((len(inputs), 2), invalid)
+            return inputs.new_full((len(inputs), 2), invalid)
 
-    loader = torch.utils.data.DataLoader(
-        torch.utils.data.TensorDataset(
-            torch.ones((4, 3)),
-            torch.tensor([0, 1, 0, 1]),
-        ),
-        batch_size=2,
-    )
+    loader = _loader(torch.FloatTensor(4, 3).fill_(1), torch.LongTensor([0, 1, 0, 1]))
 
     with pytest.raises(
         ValueError,

@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 import torch
 from captum.attr import NoiseTunnel, Saliency
+from torch import Generator
 from torch.utils.data import DataLoader, TensorDataset
 
 from XBrainLab.backend.exceptions import StaleSaliencyUpdateError
@@ -36,13 +37,8 @@ def test_to_holder(shuffle):
 
 
 def test_to_holder_empty():
-    X = np.array([])
-    y = np.array([])
-    indices = np.array([])
-    device = "cpu"
-    bs = 128
-    shuffle = True
-    assert to_holder(X, y, indices, device, bs, shuffle, seed=7) is None
+    empty = np.array([])
+    assert to_holder(empty, empty, empty, "cpu", 128, True, seed=7) is None
 
 
 @pytest.fixture
@@ -106,12 +102,20 @@ def test_eval_model(identity_predictions):
     assert len(set(result.saliency_noise_seeds.values())) == 1
 
 
+@pytest.fixture
+def signed_trials():
+    inputs = torch.FloatTensor(
+        [[1.0, 2.0, -3.0], [-2.0, 3.0, 1.0], [4.0, -1.0, 2.0], [2.0, 1.0, 3.0]]
+    )
+    return inputs, torch.LongTensor([0, 1, 1, 0])
+
+
 @pytest.mark.parametrize(
     "methods", [["Gradient"], ["Gradient * Input"], ["Gradient", "Gradient * Input"]]
 )
-def test_saliency_targets_each_sample_ground_truth_label(methods):
-    inputs = torch.tensor([[1.0, 2.0, -3.0], [-2.0, 3.0, 1.0], [4.0, -1.0, 2.0]])
-    labels = torch.tensor([0, 1, 1])
+def test_saliency_targets_each_sample_ground_truth_label(methods, signed_trials):
+    inputs, labels = signed_trials
+    inputs, labels = inputs[:3], labels[:3]
     model = _SignedLinearModel()
     loader = DataLoader(TensorDataset(inputs, labels), batch_size=2)
     record = attribution.evaluate_with_saliency(model, loader, {"_methods": methods})
@@ -140,7 +144,7 @@ def test_saliency_targets_each_sample_ground_truth_label(methods):
 def test_eegnet_saliency_matches_captum_with_outer_no_grad():
     torch.manual_seed(20260907)
     inputs = torch.randn(5, 4, 128)
-    labels = torch.tensor([0, 1, 2, 0, 1])
+    labels = torch.LongTensor([0, 1, 2, 0, 1])
     model = EEGNet(3, 4, 128, 64.0, f1=2, f2=4, d=1).eval()
     expected = (
         Saliency(model)
@@ -178,8 +182,8 @@ def test_saliency_cancellation_does_not_start_later_batches_or_methods(
     cancel_after_forward,
 ):
     model = _SignedLinearModel()
-    inputs = torch.ones(8, 3)
-    labels = torch.arange(8) % 2
+    inputs = torch.FloatTensor(8, 3).fill_(1)
+    labels = torch.LongTensor([0, 1] * 4)
     loader = DataLoader(TensorDataset(inputs, labels), batch_size=2)
     cancelled = Event()
     forwards = []
@@ -205,12 +209,9 @@ def test_saliency_cancellation_does_not_start_later_batches_or_methods(
     assert len(forwards) == cancel_after_forward
 
 
-def test_saliency_non_cancelled_callback_preserves_all_numeric_outputs():
+def test_saliency_non_cancelled_callback_preserves_all_numeric_outputs(signed_trials):
     model = _SignedLinearModel()
-    inputs = torch.tensor(
-        [[1.0, 2.0, -3.0], [-2.0, 3.0, 1.0], [4.0, -1.0, 2.0], [2.0, 1.0, 3.0]]
-    )
-    labels = torch.tensor([0, 1, 1, 0])
+    inputs, labels = signed_trials
     params = {
         "_methods": [
             "Gradient",
@@ -259,16 +260,16 @@ class _SignedQuadraticModel(torch.nn.Module):
 
 
 def _single_sample_loader(inputs: torch.Tensor) -> DataLoader:
-    generator = torch.Generator().manual_seed(99)
+    generator = Generator().manual_seed(99)
     return DataLoader(
-        TensorDataset(inputs, torch.tensor([0])),
+        TensorDataset(inputs, torch.LongTensor([0])),
         batch_size=1,
         generator=generator,
     )
 
 
 def test_noise_tunnel_saliency_preserves_signed_base_gradient():
-    inputs = torch.tensor([[0.2, -0.3, 0.4]], dtype=torch.float32)
+    inputs = torch.FloatTensor([[0.2, -0.3, 0.4]])
     record = attribution.evaluate_with_saliency(
         _SignedLinearModel(),
         _single_sample_loader(inputs),
@@ -290,7 +291,7 @@ def test_noise_tunnel_saliency_preserves_signed_base_gradient():
 
 
 def test_vargrad_uses_variance_of_signed_gradients():
-    inputs = torch.tensor([[0.0, 0.2, -0.1]], dtype=torch.float32)
+    inputs = torch.FloatTensor([[0.0, 0.2, -0.1]])
     params = {"nt_samples": 64, "stdevs": 0.5}
 
     torch.manual_seed(1234)
@@ -300,25 +301,17 @@ def test_vargrad_uses_variance_of_signed_gradients():
         {"_methods": ["VarGrad"], "VarGrad": params},
     )
 
-    torch.manual_seed(1234)
-    expected_signed = NoiseTunnel(Saliency(_SignedQuadraticModel())).attribute(
-        inputs.clone().requires_grad_(True),
-        target=[0],
-        nt_type="vargrad",
-        abs=False,
-        **params,
-    )
-    torch.manual_seed(1234)
-    absolute_gradient_variance = NoiseTunnel(
-        Saliency(_SignedQuadraticModel())
-    ).attribute(
-        inputs.clone().requires_grad_(True),
-        target=[0],
-        nt_type="vargrad",
-        **params,
-    )
+    def reference(**options):
+        torch.manual_seed(1234)
+        result = NoiseTunnel(Saliency(_SignedQuadraticModel())).attribute(
+            inputs.clone().requires_grad_(True),
+            target=[0],
+            nt_type="vargrad",
+            **params,
+            **options,
+        )
+        assert isinstance(result, torch.Tensor)
+        return result.numpy()
 
-    assert isinstance(expected_signed, torch.Tensor)
-    assert isinstance(absolute_gradient_variance, torch.Tensor)
-    np.testing.assert_allclose(record.vargrad[0], expected_signed.numpy())
-    assert not np.allclose(record.vargrad[0], absolute_gradient_variance.numpy())
+    np.testing.assert_allclose(record.vargrad[0], reference(abs=False))
+    assert not np.allclose(record.vargrad[0], reference())

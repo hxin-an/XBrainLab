@@ -7,6 +7,7 @@ import mne
 import numpy as np
 import pytest
 import torch
+from torch import device
 
 from tests.unit.backend.training.option_inputs import cpu_option_args
 from XBrainLab.backend.dataset.dataset import Dataset
@@ -75,8 +76,8 @@ class TinyClassifier(torch.nn.Module):
         return self.linear(inputs.flatten(start_dim=1))
 
 
-def tiny_cpu_plan(tmp_path: Path, name: str) -> TrainingPlanHolder:
-    """One real optimizer step with a disjoint held-out pair and no validation."""
+def tiny_binary_split(name: str) -> Dataset:
+    """Two independent pairs for training and held-out evaluation."""
     labels = np.array([0, 1, 0, 1])
     dataset = binary_dataset(name, np.eye(2)[labels, None, :], labels)
     dataset.train_mask[:2] = True
@@ -84,6 +85,12 @@ def tiny_cpu_plan(tmp_path: Path, name: str) -> TrainingPlanHolder:
     dataset.remaining_mask[:] = False
     assert set(np.flatnonzero(dataset.train_mask)) == {0, 1}
     assert not dataset.val_mask.any()
+    return dataset
+
+
+def tiny_cpu_plan(tmp_path: Path, name: str) -> TrainingPlanHolder:
+    """One real optimizer step with a disjoint held-out pair and no validation."""
+    dataset = tiny_binary_split(name)
     args = cpu_option_args(str(tmp_path / name), bs=2)
     args.update(optim=torch.optim.SGD, lr=0.1)
     return TrainingPlanHolder(
@@ -98,19 +105,15 @@ class FakeCudaTensor(torch.Tensor):
 
     @staticmethod
     def __new__(cls, value: torch.Tensor) -> "FakeCudaTensor":
-        return torch.Tensor._make_subclass(  # pyright: ignore[reportPrivateUsage]
-            cls,
-            value,
-            value.requires_grad,
-        )
+        return value.as_subclass(cls)
 
     @property
-    def device(self) -> torch.device:
-        return torch.device("cuda")
+    def device(self) -> device:
+        return device("cuda")
 
     def to(self, *args: Any, **kwargs: Any) -> torch.Tensor:
-        device = kwargs.get("device", args[0] if args else None)
-        if device is not None and torch.device(device).type == "cpu":
+        target = kwargs.get("device", args[0] if args else None)
+        if target is not None and device(target).type == "cpu":
             if self.transferred_bytes is not None:
                 self.transferred_bytes.append(self.numel() * self.element_size())
             return self.as_subclass(torch.Tensor)
