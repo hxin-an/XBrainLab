@@ -1,5 +1,6 @@
 """CPU training inputs shared by plan and persisted-record tests."""
 
+from pathlib import Path
 from typing import Any
 
 import mne
@@ -8,6 +9,7 @@ import pytest
 import torch
 
 from tests.unit.backend.training.option_inputs import cpu_option_args
+from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.saliency.provenance import (
@@ -25,6 +27,7 @@ from XBrainLab.backend.splitting.options import (
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import EvalRecord
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 CLASS_NUM = 4
 REPEAT = 5
@@ -34,6 +37,58 @@ BS = 2
 def prediction_record(labels, outputs, *, split="unknown") -> EvalRecord:
     """New predictions with independent, empty stores for all attribution methods."""
     return EvalRecord(labels, outputs, {}, {}, {}, {}, {}, evaluation_split=split)
+
+
+def binary_dataset(name: str, signals: np.ndarray, labels: np.ndarray) -> Dataset:
+    """One recording, one channel and non-overlapping left/right trials."""
+    events = np.column_stack(
+        (np.arange(len(labels)) * signals.shape[-1], np.zeros_like(labels), labels)
+    )
+    epochs = mne.EpochsArray(
+        signals,
+        mne.create_info(["Cz"], sfreq=1, ch_types="eeg"),
+        events=events,
+        event_id={"left": 0, "right": 1},
+        verbose=False,
+    )
+    data = Epochs([Raw(f"{name}.fif", epochs)])
+    dataset = Dataset(data, DataSplittingConfig(TrainingType.FULL, False, [], []))
+    dataset.set_name(name)
+    return dataset
+
+
+class TinyClassifier(torch.nn.Module):
+    def __init__(
+        self,
+        *,
+        n_classes: int,
+        channels: int,
+        samples: int,
+        sfreq: float,
+    ) -> None:
+        super().__init__()
+        assert (n_classes, channels, samples, sfreq) == (2, 1, 2, 1.0)
+        self.linear = torch.nn.Linear(2, 2, bias=False)
+        torch.nn.init.eye_(self.linear.weight)
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        return self.linear(inputs.flatten(start_dim=1))
+
+
+def tiny_cpu_plan(tmp_path: Path, name: str) -> TrainingPlanHolder:
+    """One real optimizer step with a disjoint held-out pair and no validation."""
+    labels = np.array([0, 1, 0, 1])
+    dataset = binary_dataset(name, np.eye(2)[labels, None, :], labels)
+    dataset.train_mask[:2] = True
+    dataset.test_mask[2:] = True
+    dataset.remaining_mask[:] = False
+    assert set(np.flatnonzero(dataset.train_mask)) == {0, 1}
+    assert not dataset.val_mask.any()
+    args = cpu_option_args(str(tmp_path / name), bs=2)
+    args.update(optim=torch.optim.SGD, lr=0.1)
+    return TrainingPlanHolder(
+        ModelHolder(TinyClassifier, {}), dataset, TrainingOption(**args), None
+    )
 
 
 class FakeCudaTensor(torch.Tensor):

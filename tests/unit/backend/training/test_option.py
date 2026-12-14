@@ -35,25 +35,20 @@ def option_args():
 
 
 def test_early_stopping_rejects_last_epoch_and_invalid_boundaries(
-    tmp_path, option_args
+    tmp_path,
 ) -> None:
-    common = dict(
-        option_args,
-        output_dir=str(tmp_path),
-        epoch=2,
-        lr=0.01,
-        early_stopping_enabled=True,
-    )
-    with pytest.raises(ValueError, match="validation evaluation"):
-        TrainingOption(**common)
-    common["evaluation_option"] = TrainingEvaluation.VAL_LOSS
-    common["early_stopping_patience"] = 0
-    with pytest.raises(ValueError, match="patience"):
-        TrainingOption(**common)
-    common["early_stopping_patience"] = 1
-    common["early_stopping_min_delta"] = float("nan")
-    with pytest.raises(ValueError, match="minimum improvement"):
-        TrainingOption(**common)
+    args = cpu_option_args(str(tmp_path), bs=2)
+    args.update(epoch=2, lr=0.01, early_stopping_enabled=True)
+    for mode, patience, delta, reason in (
+        (TrainingEvaluation.LAST_EPOCH, 3, 0.0, "validation evaluation"),
+        (TrainingEvaluation.VAL_LOSS, 0, 0.0, "patience"),
+        (TrainingEvaluation.VAL_LOSS, 1, float("nan"), "minimum improvement"),
+    ):
+        args["evaluation_option"] = mode
+        with pytest.raises(ValueError, match=reason):
+            TrainingOption(
+                **args, early_stopping_patience=patience, early_stopping_min_delta=delta
+            )
 
 
 def test_class_weighting_resolution_uses_only_the_current_training_split() -> None:
@@ -133,21 +128,12 @@ def test_parse_device_name(use_cpu, gpu_idx, expected):
             assert parse_device_name(use_cpu, gpu_idx) == expected
 
 
-class FakeOptim:
-    def __init__(self, **kwargs):
-        self.kwargs = kwargs
-
-
-class FakeModel(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.fc = torch.nn.Linear(4, 4)
-
-
 def test_parse_optim_name():
-    target = FakeOptim
-    params_map = {"a": 1, "b": 2}
-    assert parse_optim_name(target, params_map) == "FakeOptim (a=1, b=2)"
+    class CustomOptimizer(torch.optim.SGD):
+        pass
+
+    params = {"a": 1, "b": 2}
+    assert parse_optim_name(CustomOptimizer, params) == "CustomOptimizer (a=1, b=2)"
 
 
 def test_training_evaluation_exposes_validation_only_selection() -> None:
@@ -241,7 +227,7 @@ def test_option(gpu_args, kwargs, has_error):
 
         assert option.get_optim_name() == "Adam"
 
-        model = FakeModel()
+        model = torch.nn.Linear(4, 4)
         optim_instance = option.get_optim(model)
         assert isinstance(optim_instance, torch.optim.Adam)
         assert optim_instance.param_groups[0]["lr"] == args["lr"]

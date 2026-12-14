@@ -29,14 +29,10 @@ def test_to_holder(shuffle):
     assert dataloader.batch_size == bs
 
     sample_x, sample_y = next(iter(dataloader))
-    assert sample_x.dtype == torch.float32
-    assert sample_y.dtype == torch.int64
-    sequence = torch.arange(bs, dtype=torch.float32).reshape(-1, 1)
-    if shuffle:
-        with pytest.raises(AssertionError):
-            torch.testing.assert_close(sample_x, sequence)
-    else:
-        torch.testing.assert_close(sample_x, sequence)
+    assert sample_x.numpy().dtype == np.float32
+    assert sample_y.numpy().dtype == np.int64
+    assert np.array_equal(sample_x.numpy(), X[:bs]) is (not shuffle)
+    torch.testing.assert_close(sample_x.flatten(), sample_y.float())
 
 
 def test_to_holder_empty():
@@ -58,9 +54,8 @@ def identity_predictions():
     data = np.eye(4)[prediction]
     loader = to_holder(data, labels, np.arange(len(labels)), "cpu", 2, seed=7)
     model = torch.nn.Linear(4, 4)
-    with torch.no_grad():
-        model.weight.copy_(torch.eye(4))
-        model.bias.zero_()
+    torch.nn.init.eye_(model.weight)
+    torch.nn.init.zeros_(model.bias)
     return model, loader, labels, prediction
 
 
@@ -225,18 +220,15 @@ def test_saliency_non_cancelled_callback_preserves_all_numeric_outputs():
             "VarGrad",
         ]
     }
-    records = []
-    for kwargs in ({}, {"should_cancel": lambda: False}):
+
+    def seeded_loader():
         torch.manual_seed(20260923)
-        records.append(
-            attribution.evaluate_with_saliency(
-                model,
-                DataLoader(TensorDataset(inputs, labels), batch_size=2),
-                params,
-                **kwargs,
-            )
-        )
-    before, after = records
+        return DataLoader(TensorDataset(inputs, labels), batch_size=2)
+
+    before = attribution.evaluate_with_saliency(model, seeded_loader(), params)
+    after = attribution.evaluate_with_saliency(
+        model, seeded_loader(), params, should_cancel=lambda: False
+    )
     np.testing.assert_array_equal(before.label, after.label)
     np.testing.assert_array_equal(before.output, after.output)
     for name in (
@@ -326,5 +318,7 @@ def test_vargrad_uses_variance_of_signed_gradients():
         **params,
     )
 
+    assert isinstance(expected_signed, torch.Tensor)
+    assert isinstance(absolute_gradient_variance, torch.Tensor)
     np.testing.assert_allclose(record.vargrad[0], expected_signed.numpy())
     assert not np.allclose(record.vargrad[0], absolute_gradient_variance.numpy())

@@ -1,14 +1,15 @@
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 import XBrainLab.backend.training.trainer as trainer_module
+from tests.unit.backend.training.plan_fixtures import prediction_record, tiny_cpu_plan
 from XBrainLab.backend.training.manager import TrainingManager
-from XBrainLab.backend.training.record import RecordKey, TrainRecord, TrainRecordKey
+from XBrainLab.backend.training.record import RecordKey
 from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingRunIdentity,
@@ -20,32 +21,9 @@ from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
-class FakePlan:
-    def __init__(self, i):
-        self.i = i
-        self._state_tracker = None
-
-    def bind_state_tracker(self, tracker):
-        self._state_tracker = tracker
-
-    def get_name(self):
-        return str(self.i)
-
-
-class FakeTrainingPlanHolder(TrainingPlanHolder):
-    def __init__(self, i):
-        self.i = i
-        self.train_record_list = [FakePlan("test")]
-        self._interrupt = threading.Event()
-        self.error = None
-
-    def get_name(self):
-        return "Fake" + str(self.i)
-
-
 @pytest.fixture
-def training_plan_holders():
-    return [FakeTrainingPlanHolder(i) for i in range(2)]
+def training_plan_holders(tmp_path):
+    return [tiny_cpu_plan(tmp_path, name) for name in ("first", "second")]
 
 
 def test_trainer_interrupt_propagates_and_clears_across_plans(
@@ -114,26 +92,15 @@ def test_typed_outcome_reader_fails_closed_for_invalid_backend() -> None:
     assert malformed.detail
 
 
-def _plan_with_record():
-    record = object.__new__(TrainRecord)
-    record._state_tracker = None
-    record.epoch = 0
-    record.train = {key: [] for key in TrainRecordKey()}
-    record.val = {key: [] for key in RecordKey()}
-    record.eval_record = None
-
-    holder = object.__new__(TrainingPlanHolder)
-    holder.train_record_list = [record]
-    holder._state_tracker = None
-    holder._interrupt = threading.Event()
-    holder.error = None
-    holder.status = "Pending"
-
-    return holder, record
+def _publish_predictions(record):
+    evaluation = prediction_record(np.array([0, 1]), np.eye(2), split="test")
+    record.set_evaluation_records({"test": evaluation}, primary_split="test")
+    assert record.get_eval_record() is evaluation
 
 
-def test_trainer_runtime_generation_tracks_nested_record_mutations():
-    holder, record = _plan_with_record()
+def test_trainer_runtime_generation_tracks_nested_record_mutations(tmp_path):
+    holder = tiny_cpu_plan(tmp_path, "tracked")
+    [record] = holder.get_plans()
     trainer = Trainer([holder])
     initial = trainer.get_state_generation()
 
@@ -141,15 +108,16 @@ def test_trainer_runtime_generation_tracks_nested_record_mutations():
     after_metric = trainer.get_state_generation()
     record.step()
     after_epoch = trainer.get_state_generation()
-    record.set_evaluation_records({"test": cast(Any, object())}, primary_split="test")
+    _publish_predictions(record)
     after_evaluation = trainer.get_state_generation()
 
     assert initial < after_metric < after_epoch < after_evaluation
     assert trainer.get_state_snapshot_token().stable is True
 
 
-def test_nested_record_mutation_exception_restores_stable_token():
-    holder, record = _plan_with_record()
+def test_nested_record_mutation_exception_restores_stable_token(tmp_path):
+    holder = tiny_cpu_plan(tmp_path, "tracked")
+    [record] = holder.get_plans()
     trainer = Trainer([holder])
 
     with pytest.raises(KeyError):
@@ -259,12 +227,14 @@ def test_training_state_tracker_concurrent_overlap_stays_unstable():
 
 
 @pytest.mark.parametrize("add_many", [False, True])
-def test_added_training_plans_bind_epoch_and_eval_mutations_to_tracker(add_many):
-    holder, record = _plan_with_record()
+def test_added_training_plans_bind_epoch_and_eval_mutations_to_tracker(
+    add_many, tmp_path
+):
+    holder = tiny_cpu_plan(tmp_path, "tracked")
+    [record] = holder.get_plans()
     plans = [holder]
     if add_many:
-        first, _ = _plan_with_record()
-        plans.insert(0, first)
+        plans.insert(0, tiny_cpu_plan(tmp_path, "first"))
 
     trainer = Trainer([])
     initial = trainer.get_state_generation()
@@ -274,19 +244,17 @@ def test_added_training_plans_bind_epoch_and_eval_mutations_to_tracker(add_many)
 
     record.step()
     after_epoch = trainer.get_state_generation()
-    record.set_evaluation_records({"test": cast(Any, object())}, primary_split="test")
+    _publish_predictions(record)
     after_evaluation = trainer.get_state_generation()
 
     assert initial < after_add < after_epoch < after_evaluation
     assert trainer.get_state_snapshot_token().stable is True
 
 
-def test_trainer_owns_plan_collection_and_cannot_be_bypassed_by_list_alias():
+def test_trainer_owns_plan_collection_and_cannot_be_bypassed_by_list_alias(tmp_path):
     original: list[TrainingPlanHolder] = []
     trainer = Trainer(original)
-    holder = object.__new__(TrainingPlanHolder)
-    holder.train_record_list = []
-    holder._state_tracker = None
+    holder = tiny_cpu_plan(tmp_path, "independent")
 
     original.append(holder)
 
@@ -510,7 +478,7 @@ def test_trainer_job(training_plan_holders, monkeypatch):
             holder, "train", lambda: progress.append(trainer.get_progress_text())
         )
     trainer.job()
-    assert progress == ["Now training: Fake0", "Now training: Fake1"]
+    assert progress == ["Now training: first", "Now training: second"]
     assert trainer.get_progress_text() == "Pending"
     outcome = trainer.get_terminal_outcome()
     assert outcome.state is TrainingOutcomeState.COMPLETED
@@ -584,10 +552,11 @@ def test_trainer_does_not_infer_failure_from_display_status(training_plan_holder
     assert trainer.get_terminal_outcome().state is TrainingOutcomeState.COMPLETED
 
 
-def test_new_run_preserves_terminal_error_on_prior_history_holder() -> None:
-    failed_holder = FakeTrainingPlanHolder(0)
+def test_new_run_preserves_terminal_error_on_prior_history_holder(
+    training_plan_holders,
+) -> None:
+    failed_holder, next_holder = training_plan_holders
     failed_holder.error = "CUDA out of memory during training."
-    next_holder = FakeTrainingPlanHolder(1)
     trainer = Trainer([failed_holder])
     trainer.current_idx = 1
     trainer.add_training_plan_holders([next_holder])
@@ -688,15 +657,13 @@ def test_stop_retires_cancelled_queue_before_a_new_plan_runs(
     assert trainer.get_terminal_outcome().state is TrainingOutcomeState.COMPLETED
 
 
-def test_each_training_run_has_a_distinct_typed_identity(training_plan_holders):
+def test_each_training_run_has_a_distinct_typed_identity(
+    training_plan_holders, tmp_path
+):
     trainer = Trainer(training_plan_holders)
-    for holder in training_plan_holders:
-        holder.train = MagicMock()
-
     trainer.run(interact=False)
     first = trainer.get_terminal_outcome()
-    added = FakeTrainingPlanHolder(3)
-    added.train = MagicMock()
+    added = tiny_cpu_plan(tmp_path, "added")
     trainer.add_training_plan_holders([added])
     trainer.run(interact=False)
     second = trainer.get_terminal_outcome()
@@ -766,6 +733,7 @@ def test_run_bound_stop_cannot_interrupt_a_different_running_run(
 ):
     with _running_trainer(training_plan_holders) as trainer:
         current = trainer.get_terminal_outcome()
+        assert current.run is not None
         wrong_run = TrainingRunIdentity(
             trainer_id="replaced-trainer" if replacement else current.run.trainer_id,
             run_id=current.run.run_id if replacement else current.run.run_id + 1,

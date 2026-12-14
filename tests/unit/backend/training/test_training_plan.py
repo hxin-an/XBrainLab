@@ -1,6 +1,7 @@
 import datetime
 import time
 import weakref
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
@@ -68,9 +69,28 @@ model_holder = plan_fixtures.model_holder
 training_option = plan_fixtures.training_option
 
 
-def _prepared_saliency_record() -> Mock:
-    """Return a contract-correct evaluator result for orchestration tests."""
-    return Mock(spec=EvalRecord)
+@contextmanager
+def _observe_saliency(before_evaluation):
+    """Observe pre-commit state while computing genuine per-record attributions."""
+    evaluate = attribution.evaluate_with_saliency
+    results: list[EvalRecord] = []
+
+    def observe(*args, **kwargs):
+        before_evaluation(len(results))
+        result = evaluate(*args, **kwargs)
+        results.append(result)
+        return result
+
+    with patch.object(attribution, "evaluate_with_saliency", observe):
+        yield results
+
+
+def _fail_second_evaluation(error):
+    def fail_second(index):
+        if index == 1:
+            raise error
+
+    return _observe_saliency(fail_second)
 
 
 def _bind_selected_evaluation_checkpoint(base_holder, record) -> None:
@@ -1119,8 +1139,9 @@ def test_train_one_repeat_keeps_saliency_out_of_training_thread(
         base_holder.train_one_repeat(record)
     saliency.assert_not_called()
     assert list(record.evaluation_records) == ["training", "validation", "test"]
-    assert record.eval_record is record.evaluation_records["test"]
-    assert record.eval_record.evaluation_split == "test"
+    evaluation = record.get_eval_record()
+    assert evaluation is not None and evaluation is record.evaluation_records["test"]
+    assert evaluation.evaluation_split == "test"
     assert not any(r.has_saliency_data() for r in record.evaluation_records.values())
 
 
@@ -1327,19 +1348,17 @@ def test_post_training_saliency_computes_all_finished_records_off_thread(
     params = _recommended_gradient_params()
     compute_started = Event()
     release_compute = Event()
-    prepared_eval = _prepared_saliency_record()
 
-    def evaluate(*_args, **_kwargs):
+    def block_evaluation(_index):
         compute_started.set()
         assert release_compute.wait(timeout=2.0)
-        return prepared_eval
 
     with (
         patch.object(trainer, "get_terminal_outcome", return_value=outcome),
         patch.object(
             base_holder, "get_eval_pair", wraps=base_holder.get_eval_pair
         ) as get_eval_pair,
-        patch.object(attribution, "evaluate_with_saliency", side_effect=evaluate),
+        _observe_saliency(block_evaluation) as prepared,
     ):
         with post_training_saliency_target(target):
             manager.set_saliency_params(params)
@@ -1351,7 +1370,7 @@ def test_post_training_saliency_computes_all_finished_records_off_thread(
         assert manager.wait_for_saliency_job(timeout=2.0)
 
     assert [args.args[0] for args in get_eval_pair.call_args_list] == records
-    assert all(record.eval_record is prepared_eval for record in records)
+    assert [record.eval_record for record in records] == prepared
     assert manager.saliency_params == params
 
 
@@ -1361,17 +1380,12 @@ def test_post_training_saliency_append_race_discards_prepared_result(base_holder
     target, outcome = _saliency_target(2)
     params = _recommended_gradient_params()
 
-    def race_with_append(*_args, **_kwargs):
+    def race_with_append(_index):
         trainer.add_training_plan_holders([])
-        return _prepared_saliency_record()
 
     with (
         patch.object(trainer, "get_terminal_outcome", return_value=outcome),
-        patch.object(
-            attribution,
-            "evaluate_with_saliency",
-            side_effect=race_with_append,
-        ),
+        _observe_saliency(race_with_append),
     ):
         with post_training_saliency_target(target):
             manager.set_saliency_params(params)
@@ -1412,16 +1426,14 @@ def test_post_training_saliency_publishes_multiple_records_atomically(base_holde
     records, old_eval_records = _mark_finished_records(base_holder, 2)
     manager, trainer, _old_params = _gradient_training_manager(base_holder)
     target, outcome = _saliency_target(2)
-    prepared = [_prepared_saliency_record(), _prepared_saliency_record()]
     observed = []
 
-    def evaluate(*_args, **_kwargs):
+    def observe_records(_index):
         observed.append([record.eval_record for record in records])
-        return prepared[len(observed) - 1]
 
     with (
         patch.object(trainer, "get_terminal_outcome", return_value=outcome),
-        patch.object(attribution, "evaluate_with_saliency", side_effect=evaluate),
+        _observe_saliency(observe_records) as prepared,
     ):
         with post_training_saliency_target(target):
             manager.set_saliency_params(_recommended_gradient_params())
@@ -1473,7 +1485,7 @@ def test_noncooperative_saliency_cancel_is_bounded_and_never_publishes(
     def noncooperative_evaluate(*_args, **_kwargs):
         compute_started.set()
         assert release_compute.wait(timeout=2.0)
-        return _prepared_saliency_record()
+        return prediction_record(np.arange(CLASS_NUM), np.eye(CLASS_NUM), split="test")
 
     with (
         patch.object(trainer, "get_terminal_outcome", return_value=outcome),
@@ -1514,35 +1526,21 @@ def test_noncooperative_saliency_cancel_is_bounded_and_never_publishes(
 def test_saliency_update_atomically_recomputes_multiple_finished_records(
     base_holder,
 ):
-    records = base_holder.get_plans()[:2]
+    records, old_eval_records = _mark_finished_records(base_holder, 2)
     old_params = {"Gradient": {}}
-    old_eval_records = [object(), object()]
-    new_eval_records = [
-        _prepared_saliency_record(),
-        _prepared_saliency_record(),
-    ]
-    for record, old_eval_record in zip(records, old_eval_records, strict=True):
-        record.epoch = base_holder.option.epoch
-        record.eval_record = old_eval_record
-        _bind_selected_evaluation_checkpoint(base_holder, record)
     base_holder.saliency_params = old_params
     trainer = Trainer([base_holder])
     observed_tokens = []
 
-    def evaluate_with_saliency(*args, **kwargs):
+    def observe_before_commit(_index):
         observed_tokens.append(trainer.get_state_snapshot_token())
         assert base_holder.saliency_params is old_params
         assert [record.eval_record for record in records] == old_eval_records
-        return new_eval_records[len(observed_tokens) - 1]
 
     generation_before = trainer.get_state_generation()
     params = {"SmoothGrad": {"nt_samples": 1}}
     with (
-        patch.object(
-            attribution,
-            "evaluate_with_saliency",
-            side_effect=evaluate_with_saliency,
-        ) as evaluate,
+        _observe_saliency(observe_before_commit) as new_eval_records,
         patch(
             "XBrainLab.backend.training.training_plan.fingerprint_saliency_epoch_data",
             wraps=fingerprint_saliency_epoch_data,
@@ -1556,14 +1554,14 @@ def test_saliency_update_atomically_recomputes_multiple_finished_records(
     assert trainer.get_state_generation() == generation_before + 2
     assert base_holder.saliency_params == params
     assert [record.eval_record for record in records] == new_eval_records
-    assert [call.kwargs["evaluation_split"] for call in evaluate.call_args_list] == [
+    assert [record.evaluation_split for record in new_eval_records] == [
         "test",
         "test",
     ]
     for eval_record in new_eval_records:
-        producer_identity = eval_record.bind_saliency_context.call_args.kwargs[
-            "producer_identity"
-        ]
+        assert eval_record.saliency_context is not None
+        producer_identity = eval_record.saliency_context.producer_identity
+        assert producer_identity is not None
         assert producer_identity.dataset_fingerprint
         assert producer_identity.split_fingerprint
         assert producer_identity.run_fingerprint
@@ -1573,22 +1571,12 @@ def test_saliency_update_atomically_recomputes_multiple_finished_records(
 def test_saliency_update_second_record_failure_preserves_previous_state(
     base_holder,
 ):
-    records = base_holder.get_plans()[:2]
+    records, old_eval_records = _mark_finished_records(base_holder, 2)
     old_params = {"Gradient": {}}
-    old_eval_records = [object(), object()]
-    for record, old_eval_record in zip(records, old_eval_records, strict=True):
-        record.epoch = base_holder.option.epoch
-        record.eval_record = old_eval_record
-        _bind_selected_evaluation_checkpoint(base_holder, record)
     base_holder.saliency_params = old_params
-    prepared_first_record = _prepared_saliency_record()
 
     with (
-        patch.object(
-            attribution,
-            "evaluate_with_saliency",
-            side_effect=[prepared_first_record, RuntimeError("second record failed")],
-        ),
+        _fail_second_evaluation(RuntimeError("second record failed")),
         pytest.raises(RuntimeError, match="second record failed"),
     ):
         prepared = base_holder.prepare_saliency_update(
@@ -1615,25 +1603,22 @@ def test_direct_update_never_publishes_only_the_covered_repeat(base_holder):
     assert not base_holder.saliency_params
 
 
-def test_training_manager_saliency_success_commits_all_holders_once(base_holder):
-    second_holder = TrainingPlanHolder(
-        base_holder.model_holder,
-        base_holder.dataset,
-        base_holder.option,
-        {},
+@pytest.fixture
+def finished_holders(base_holder):
+    second = TrainingPlanHolder(
+        base_holder.model_holder, base_holder.dataset, base_holder.option, {}
     )
-    holders = [base_holder, second_holder]
+    holders = [base_holder, second]
+    for holder in holders:
+        _mark_finished_records(holder, 1)
+    return holders
+
+
+def test_training_manager_saliency_success_commits_all_holders_once(finished_holders):
+    holders = finished_holders
     old_params = {"Gradient": {}}
-    old_eval_records = [object(), object()]
-    new_eval_records = [
-        _prepared_saliency_record(),
-        _prepared_saliency_record(),
-    ]
-    for holder, old_eval_record in zip(holders, old_eval_records, strict=True):
-        record = holder.get_plans()[0]
-        record.epoch = holder.option.epoch
-        record.eval_record = old_eval_record
-        _bind_selected_evaluation_checkpoint(holder, record)
+    old_eval_records = [holder.get_plans()[0].eval_record for holder in holders]
+    for holder in holders:
         holder.saliency_params = old_params
 
     trainer = Trainer(holders)
@@ -1643,14 +1628,13 @@ def test_training_manager_saliency_success_commits_all_holders_once(base_holder)
     observed_tokens = []
     commit_tokens = []
 
-    def evaluate_with_saliency(*args, **kwargs):
+    def observe_before_commit(_index):
         observed_tokens.append(trainer.get_state_snapshot_token())
         assert manager.saliency_params is old_params
         assert all(holder.saliency_params is old_params for holder in holders)
         assert [holder.get_plans()[0].eval_record for holder in holders] == (
             old_eval_records
         )
-        return new_eval_records[len(observed_tokens) - 1]
 
     original_publish_manager_params = manager._publish_saliency_params
 
@@ -1666,11 +1650,7 @@ def test_training_manager_saliency_success_commits_all_holders_once(base_holder)
     generation_before = trainer.get_state_generation()
     params = {"SmoothGrad": {"nt_samples": 1}}
     with (
-        patch.object(
-            attribution,
-            "evaluate_with_saliency",
-            side_effect=evaluate_with_saliency,
-        ),
+        _observe_saliency(observe_before_commit) as new_eval_records,
         patch.object(
             manager,
             "_publish_saliency_params",
@@ -1688,31 +1668,16 @@ def test_training_manager_saliency_success_commits_all_holders_once(base_holder)
 
 
 def test_training_manager_saliency_second_holder_failure_preserves_all_state(
-    base_holder,
+    finished_holders,
 ):
-    second_holder = TrainingPlanHolder(
-        base_holder.model_holder,
-        base_holder.dataset,
-        base_holder.option,
-        {},
-    )
-    holders = [base_holder, second_holder]
+    holders = finished_holders
     old_manager_params = {"Gradient": {"source": "manager"}}
     old_holder_params = [
         {"Gradient": {"source": "first"}},
         {"Gradient": {"source": "second"}},
     ]
-    old_eval_records = [object(), object()]
-    for holder, holder_params, old_eval_record in zip(
-        holders,
-        old_holder_params,
-        old_eval_records,
-        strict=True,
-    ):
-        record = holder.get_plans()[0]
-        record.epoch = holder.option.epoch
-        record.eval_record = old_eval_record
-        _bind_selected_evaluation_checkpoint(holder, record)
+    old_eval_records = [holder.get_plans()[0].eval_record for holder in holders]
+    for holder, holder_params in zip(holders, old_holder_params, strict=True):
         holder.saliency_params = holder_params
 
     manager = TrainingManager()
@@ -1721,11 +1686,7 @@ def test_training_manager_saliency_second_holder_failure_preserves_all_state(
     failure = RuntimeError("second holder failed")
 
     with (
-        patch.object(
-            attribution,
-            "evaluate_with_saliency",
-            side_effect=[_prepared_saliency_record(), failure],
-        ),
+        _fail_second_evaluation(failure),
         pytest.raises(type(failure)) as raised,
     ):
         manager.set_saliency_params({"SmoothGrad": {"nt_samples": 1}})

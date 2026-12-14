@@ -4,8 +4,9 @@ from XBrainLab.backend.model_base.model_catalog import get_model_spec
 from XBrainLab.backend.training.model_holder import ModelHolder
 
 
-class FakeModel:
+class FakeModel(torch.nn.Module):
     def __init__(self, **kwargs):
+        super().__init__()
         self.kwargs = kwargs
 
 

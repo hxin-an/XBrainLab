@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from threading import Event, Thread
-from typing import Any
 
 import pytest
 
@@ -15,11 +14,12 @@ from XBrainLab.backend.training.state import (
     TrainingStateToken,
     TrainingTerminalOutcome,
 )
+from XBrainLab.backend.training.trainer import Trainer
 
 
-class _Trainer:
+class _Trainer(Trainer):
     def __init__(self) -> None:
-        self._run = TrainingRunIdentity(trainer_id="trainer-1", run_id=1)
+        super().__init__([])
 
     def get_state_snapshot_token(self) -> TrainingStateToken:
         return TrainingStateToken(generation=1, stable=True)
@@ -27,7 +27,7 @@ class _Trainer:
     def get_terminal_outcome(self) -> TrainingTerminalOutcome:
         return TrainingTerminalOutcome(
             state=TrainingOutcomeState.RUNNING,
-            run=self._run,
+            run=TrainingRunIdentity(trainer_id="trainer-1", run_id=1),
         )
 
 
@@ -36,26 +36,23 @@ class _TrainingStudy:
         self.trace = trace
         self.running = False
         self.trainer = _Trainer()
-        self.loaded_data_list: list[Any] = []
-        self.preprocessed_data_list: list[Any] = []
-        self.epoch_data: Any | None = None
-        self.datasets: list[Any] = [object()]
-        self.model_holder: Any = object()
-        self.training_option: Any = object()
-        self.dataset_generator: Any | None = None
+        self.epoch_data = None
+
+    def clean_datasets(self, force_update: bool = True) -> None:
+        pytest.fail("Training commands must preserve datasets")
 
     def is_training(self) -> bool:
         return self.running
 
-    def generate_plan(self, *, force_update: bool, append: bool) -> None:
+    def generate_plan(self, force_update: bool = False, append: bool = False) -> None:
         assert force_update is True
         self.trace.append(f"generate:{append}")
 
-    def train(self, *, interact: bool) -> None:
+    def train(self, interact: bool = False) -> None:
         self.trace.append(f"train:{interact}")
         self.running = interact
 
-    def stop_training(self) -> bool:
+    def stop_training(self, wait_timeout: float | None = None) -> bool:
         self.trace.append("stop")
         self.running = False
         return True
@@ -121,6 +118,16 @@ def test_async_stop_waits_for_terminal_publication_before_restart() -> None:
     service.shutdown()
 
 
+def _terminal(run_id: int) -> TrainingLifecycleEvent:
+    return TrainingLifecycleEvent(
+        token=TrainingStateToken(generation=7, stable=True),
+        outcome=TrainingTerminalOutcome(
+            state=TrainingOutcomeState.COMPLETED,
+            run=TrainingRunIdentity(trainer_id="trainer-1", run_id=run_id),
+        ),
+    )
+
+
 def test_failed_terminal_callback_blocks_restart_until_typed_delivery_recovers() -> (
     None
 ):
@@ -137,20 +144,8 @@ def test_failed_terminal_callback_blocks_restart_until_typed_delivery_recovers()
     ):
         service.start_training(append=False, interactive=False)
 
-    terminal = TrainingLifecycleEvent(
-        token=TrainingStateToken(generation=7, stable=True),
-        outcome=TrainingTerminalOutcome(
-            state=TrainingOutcomeState.COMPLETED,
-            run=TrainingRunIdentity(trainer_id="trainer-1", run_id=1),
-        ),
-    )
-    stale = TrainingLifecycleEvent(
-        token=terminal.token,
-        outcome=TrainingTerminalOutcome(
-            state=TrainingOutcomeState.COMPLETED,
-            run=TrainingRunIdentity(trainer_id="trainer-1", run_id=2),
-        ),
-    )
+    terminal = _terminal(1)
+    stale = _terminal(2)
     assert service.publish_training_terminal(stale) is True
     assert not service.wait_until_restart_safe(timeout=0)
     assert service.publish_training_terminal(terminal) is True
@@ -161,13 +156,7 @@ def test_failed_terminal_callback_blocks_restart_until_typed_delivery_recovers()
 
 def test_terminal_publication_false_keeps_waiter_pending_until_retry_succeeds() -> None:
     service = TrainingStateService(_TrainingStudy([]))
-    terminal = TrainingLifecycleEvent(
-        token=TrainingStateToken(generation=7, stable=True),
-        outcome=TrainingTerminalOutcome(
-            state=TrainingOutcomeState.COMPLETED,
-            run=TrainingRunIdentity(trainer_id="trainer-1", run_id=1),
-        ),
-    )
+    terminal = _terminal(1)
     acknowledge_terminal = False
 
     def publish_terminal(event: TrainingLifecycleEvent) -> bool:
