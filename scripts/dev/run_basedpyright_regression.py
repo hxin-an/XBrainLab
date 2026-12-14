@@ -205,6 +205,15 @@ def _write_ephemeral_analyzer_config(directory: Path) -> Path:
     return config_path
 
 
+def _diagnostics(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    diagnostics = payload.get("generalDiagnostics")
+    if not isinstance(diagnostics, list) or not all(
+        isinstance(item, dict) for item in diagnostics
+    ):
+        raise BasedpyrightRegressionError("Basedpyright JSON diagnostics are invalid.")
+    return diagnostics
+
+
 def _run_analyzer(executable: str, *, config_path: Path) -> tuple[DiagnosticKey, ...]:
     """Accept a clean result only after a successful, nonempty project scan."""
     completed = _run_command(_analyzer_argv(executable, config_path=config_path))
@@ -219,11 +228,7 @@ def _run_analyzer(executable: str, *, config_path: Path) -> tuple[DiagnosticKey,
         raise BasedpyrightRegressionError(
             "Basedpyright did not confirm a nonempty analysis."
         )
-    diagnostics = payload.get("generalDiagnostics")
-    if not isinstance(diagnostics, list) or not all(
-        isinstance(item, dict) for item in diagnostics
-    ):
-        raise BasedpyrightRegressionError("Basedpyright JSON diagnostics are invalid.")
+    diagnostics = _diagnostics(payload)
     if not diagnostics:
         counts = (
             summary.get(key)
@@ -238,19 +243,16 @@ def _run_analyzer(executable: str, *, config_path: Path) -> tuple[DiagnosticKey,
 
 def validate_dependency_probe(payload: dict[str, Any], *, probe_path: Path) -> None:
     """Require a diagnostic that only exists when Basedpyright resolves PyQt6 types."""
-    diagnostics = payload.get("generalDiagnostics")
-    if not isinstance(diagnostics, list) or not all(
-        isinstance(item, dict) for item in diagnostics
-    ):
-        raise BasedpyrightRegressionError("Basedpyright JSON diagnostics are invalid.")
+    diagnostics = _diagnostics(payload)
     target = probe_path.resolve()
     for diagnostic in diagnostics:
-        if diagnostic.get("severity") != "error":
-            continue
-        if diagnostic.get("rule") != "reportAssignmentType":
-            continue
         path_value = diagnostic.get("file")
-        if isinstance(path_value, str) and Path(path_value).resolve() == target:
+        if (
+            diagnostic.get("severity") == "error"
+            and diagnostic.get("rule") == "reportAssignmentType"
+            and isinstance(path_value, str)
+            and Path(path_value).resolve() == target
+        ):
             return
     raise BasedpyrightRegressionError(
         "Basedpyright did not resolve the pinned PyQt6 types; refusing a false-green "
