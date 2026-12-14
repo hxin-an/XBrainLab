@@ -14,17 +14,7 @@ from scripts.validation.moabb_ui_evidence.contract import (
     require_build_output_path,
     validate_capture_manifest,
 )
-from tests.unit.scripts.moabb_inputs import capture_stages
-
-DATASET_IDS = (
-    "ofner2017-mi-gdf",
-    "physionetmi-edf-run-semantics",
-    "lee2021mobile-erp-brainvision",
-)
-
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+from tests.unit.scripts.moabb_inputs import DATASET_IDS, capture_stages, file_sha256
 
 
 def _write_png(
@@ -37,7 +27,7 @@ def _write_png(
     Image.new("RGB", (96, 64), color).save(path)
     return {
         "path": path.relative_to(relative_to).as_posix(),
-        "sha256": _sha256(path),
+        "sha256": file_sha256(path),
         "size_bytes": path.stat().st_size,
         "dimensions": [96, 64],
         "format": "PNG",
@@ -50,8 +40,8 @@ def _source_file(path: Path, content: bytes) -> dict[str, object]:
     return {
         "path": str(path.resolve()),
         "size_bytes": len(content),
-        "sha256": _sha256(path),
-        "expected_checksum": {"algorithm": "sha256", "value": _sha256(path)},
+        "sha256": file_sha256(path),
+        "expected_checksum": {"algorithm": "sha256", "value": file_sha256(path)},
         "url": "https://example.test/source",
     }
 
@@ -82,7 +72,7 @@ def _dataset_record(root: Path, dataset_id: str) -> dict[str, object]:
             "profile": "smoke",
             "status": "completed",
             "evidence_path": evidence_path.relative_to(root).as_posix(),
-            "evidence_sha256": _sha256(evidence_path),
+            "evidence_sha256": file_sha256(evidence_path),
             "quality_evidence_status": "pending",
         },
         "stages": capture_stages(
@@ -394,7 +384,7 @@ def test_real_finished_journey_keeps_service_open_until_capture(
                 assert stage["route_semantics_match"] is True
                 artifact = stage["screenshot"]
                 path = tmp_path / artifact["path"]
-                assert artifact["sha256"] == _sha256(path)
+                assert artifact["sha256"] == file_sha256(path)
                 assert artifact["sha256"][:12] in path.name
                 with Image.open(path) as image:
                     image.verify()

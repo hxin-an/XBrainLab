@@ -1,11 +1,10 @@
 """Filesystem-level safety and source provenance for the shared manual launcher."""
 
 import json
+import shutil
 import subprocess
 import sys
-from contextlib import nullcontext
 from pathlib import Path
-from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -220,68 +219,107 @@ def test_runtime_paths_isolate_manual_data_and_share_only_models(tmp_path):
     ),
 )
 def test_launch_requires_the_local_model_but_not_optional_rag_embedding(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
+    source,
+    tmp_path_factory,
     has_model: bool,
     embedding_ready: bool,
     expected_error: str | None,
 ) -> None:
-    """Exercise launch preflight through its real checkout guard, not source text."""
-    source_root = Path(manual.__file__).resolve().parents[2]
-    sha = "a" * 40
-    run = tmp_path / "manual-run"
-    cache = tmp_path / "shared-cache"
-    executed: list[str] = []
-    original_run_path = manual.runpy.run_path
-    from PyQt6.QtCore import QSettings
-
-    from XBrainLab.llm.core.config import LLMConfig
+    """Exercise the real checkout guard and isolate process-wide Qt settings."""
+    from tests.unit.llm.rag.support import write_embedding_snapshot
+    from XBrainLab.llm.core import model_catalog
     from XBrainLab.llm.rag.config import RAGConfig
 
-    def run_path(path: str, *, run_name: str | None = None):
-        if path.endswith("active_checkout.py"):
-            return original_run_path(path, run_name=run_name)
-        executed.append(path)
-        return {}
+    cache = tmp_path_factory.mktemp("mc")
+    if has_model:
+        snapshot = model_catalog.model_snapshot_path(
+            str(cache / "models"), model_catalog.PRIMARY_LOCAL_MODEL_ID
+        )
+        assert snapshot is not None
+        snapshot.mkdir(parents=True)
+        (snapshot / "config.json").write_text("{}")
+        (snapshot / "tokenizer_config.json").write_text("{}")
+        (snapshot / "model.safetensors").write_bytes(b"weights")
+    embedding_cache = cache / "rag" / "models"
+    if embedding_ready:
+        write_embedding_snapshot(embedding_cache)
+    assert RAGConfig.embedding_cache_ready(embedding_cache) is embedding_ready
 
-    monkeypatch.setattr(LLMConfig, "has_local_model_cache", lambda self: has_model)
-    monkeypatch.setattr(RAGConfig, "embedding_cache_ready", lambda: embedding_ready)
-    # Observe the launch settings without redirecting Qt for later tests.
-    settings = []
-    monkeypatch.setattr(QSettings, "setDefaultFormat", settings.append)
-    monkeypatch.setattr(QSettings, "setPath", lambda *args: settings.append(args))
-    fake_os = SimpleNamespace(
-        name="nt",
-        environ=dict(manual.os.environ),
-        chdir=lambda _path: None,
+    repo = Path(manual.__file__).resolve().parents[2]
+    for name in (
+        "scripts/__init__.py",
+        "scripts/dev/manual_environment.py",
+        "scripts/validation/active_checkout.py",
+        "XBrainLab/__init__.py",
+        "XBrainLab/platform_paths.py",
+        "XBrainLab/llm/__init__.py",
+        "XBrainLab/llm/core/__init__.py",
+        "XBrainLab/llm/core/config.py",
+        "XBrainLab/llm/core/model_catalog.py",
+        "XBrainLab/llm/rag/__init__.py",
+        "XBrainLab/llm/rag/config.py",
+    ):
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo / name, source / name)
+
+    (source / "run.py").write_text("""
+import os
+from pathlib import Path
+from PyQt6.QtCore import QSettings
+assert os.environ["HF_HUB_OFFLINE"] == os.environ["TRANSFORMERS_OFFLINE"] == "1"
+assert QSettings.defaultFormat() == QSettings.Format.IniFormat
+settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, "probe", "probe")
+assert Path(settings.fileName()).is_relative_to(Path.cwd().parent / "qt-settings")
+Path("launched").write_text(str(Path(__file__).resolve()), encoding="utf-8")
+""")
+    manual.git(source, "add", ".")
+    manual.git(source, "commit", "-qm", "manual launch probe")
+    sha = manual.git(source, "rev-parse", "HEAD")
+    probe = """
+import os, sys
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+from PyQt6.QtCore import QSettings
+from scripts.dev import manual_environment as manual
+from XBrainLab.llm.core import model_catalog
+
+model_catalog.MIN_MODEL_WEIGHT_BYTES = 1
+if os.name != "nt":
+    manual.os = SimpleNamespace(name="nt", environ=os.environ, chdir=os.chdir)
+    manual.manual_lock = lambda source: nullcontext()
+
+def settings_state():
+    settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, "probe", "probe")
+    return QSettings.defaultFormat(), settings.fileName()
+
+initial = settings_state()
+try:
+    manual.launch(Path.cwd(), sys.argv[1], Path(sys.argv[2]))
+except RuntimeError:
+    assert settings_state() == initial
+    raise
+"""
+    result = subprocess.run(  # noqa: S603 - fixed probe inside a temporary checkout
+        [sys.executable, "-B", "-c", probe, sha, str(cache)],
+        cwd=source,
+        text=True,
+        capture_output=True,
+        timeout=60,
+        check=False,
     )
-    monkeypatch.setattr(manual, "os", fake_os)
-    monkeypatch.setattr(manual, "verify_source", lambda *_args: sha)
-    guard = source_root / "scripts/validation/active_checkout.py"
-    monkeypatch.setattr(manual, "verify_environment", lambda *_args: guard)
-    monkeypatch.setattr(manual, "manual_lock", lambda _source: nullcontext())
-    monkeypatch.setattr(manual, "_run_root", lambda *_args: run)
-    monkeypatch.setattr(manual.runpy, "run_path", run_path)
-    monkeypatch.setattr(sys, "argv", list(sys.argv))
-
+    marker = source / "build" / "manual-runs" / sha / "work" / "launched"
     if expected_error is not None:
-        with pytest.raises(RuntimeError, match=expected_error):
-            manual.launch(source_root, sha, cache)
-        assert executed == []
-        assert not settings
+        assert result.returncode != 0
+        assert (
+            result.stderr.strip()
+            .splitlines()[-1]
+            .startswith(f"RuntimeError: {expected_error}")
+        ), result.stderr
+        assert not marker.exists()
     else:
-        manual.launch(source_root, sha, cache)
-        assert settings == [
-            QSettings.Format.IniFormat,
-            (
-                QSettings.Format.IniFormat,
-                QSettings.Scope.UserScope,
-                str(run / "qt-settings"),
-            ),
-        ]
-        assert executed == [str(source_root / "run.py")]
-        assert fake_os.environ["HF_HUB_OFFLINE"] == "1"
-        assert fake_os.environ["TRANSFORMERS_OFFLINE"] == "1"
+        assert result.returncode == 0, result.stderr
+        assert marker.read_text(encoding="utf-8") == str(source.resolve() / "run.py")
 
 
 @pytest.mark.parametrize("same_user", [False, True])

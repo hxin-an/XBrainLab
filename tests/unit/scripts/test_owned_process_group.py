@@ -117,9 +117,8 @@ def test_windows_force_falls_back_to_direct_owned_process_kill(monkeypatch) -> N
     assert process.killed is True
 
 
-@pytest.mark.platform_contract
-@POSIX_ONLY
-def test_posix_force_targets_only_the_owned_session(monkeypatch) -> None:
+@pytest.fixture
+def posix_group_signals(monkeypatch):
     monkeypatch.setattr(owned_process_group, "_platform_name", lambda: "posix")
     calls: list[tuple[int, int]] = []
     monkeypatch.setattr(
@@ -128,6 +127,12 @@ def test_posix_force_targets_only_the_owned_session(monkeypatch) -> None:
         lambda pid, sig: calls.append((pid, sig)),
         raising=False,
     )
+    return calls
+
+
+@pytest.mark.platform_contract
+@POSIX_ONLY
+def test_posix_force_targets_only_the_owned_session(posix_group_signals) -> None:
     process = _FakeProcess()
 
     owned_process_group.signal_owned_group(process, force=True)
@@ -136,25 +141,19 @@ def test_posix_force_targets_only_the_owned_session(monkeypatch) -> None:
         "creationflags": 0,
         "start_new_session": True,
     }
-    assert calls == [(4321, signal.SIGKILL)]
+    assert posix_group_signals == [(4321, signal.SIGKILL)]
 
 
 @pytest.mark.platform_contract
 @POSIX_ONLY
-def test_posix_group_is_still_signalled_after_its_leader_exits(monkeypatch) -> None:
-    monkeypatch.setattr(owned_process_group, "_platform_name", lambda: "posix")
-    calls: list[tuple[int, int]] = []
-    monkeypatch.setattr(
-        owned_process_group.os,
-        "killpg",
-        lambda pid, sig: calls.append((pid, sig)),
-        raising=False,
-    )
+def test_posix_group_is_still_signalled_after_its_leader_exits(
+    posix_group_signals,
+) -> None:
     process = _FakeProcess(running=False)
 
     owned_process_group.signal_owned_group(process, force=True)
 
-    assert calls == [(4321, signal.SIGKILL)]
+    assert posix_group_signals == [(4321, signal.SIGKILL)]
 
 
 @pytest.mark.platform_contract

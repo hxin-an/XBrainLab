@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-import sys
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -313,37 +314,35 @@ def test_strict_matrix_checks_each_requested_report_in_one_workflow_run(
 
     from scripts.validation import report_data_interpretation_format_matrix as formats
 
-    monkeypatch.setattr(
-        validation_matrix, "build_real_workflow_snapshot", run_workflows
-    )
     monkeypatch.setattr(formats, "build_real_workflow_snapshot", run_workflows)
-    monkeypatch.setattr(
-        formats,
-        "build_format_capability_snapshot",
-        lambda: {
-            "summary": {
-                "all_expected_capabilities_match": interpretation_ok,
-                "all_expected_capabilities_observed": True,
-            }
-        },
-    )
-    original = validation_matrix.build_snapshot
+    if combined:
+        # Scan a real fixture. One deliberately impossible expectation must
+        # fail strict validation even when every workflow passed.
+        case = formats.FORMAT_CASES[0]
+        if not interpretation_ok:
+            first, *rest = case.expected_capabilities
+            case = replace(
+                case,
+                expected_capabilities=(replace(first, status="unreachable"), *rest),
+            )
+        monkeypatch.setattr(formats, "FORMAT_CASES", (case,))
     if dataset_ok:
         _write_required_inventory(tmp_path)
     monkeypatch.setattr(
         validation_matrix,
         "build_snapshot",
-        lambda **kwargs: original(tmp_path, **kwargs),
+        partial(validation_matrix.build_snapshot, tmp_path),
     )
     target = tmp_path / "format-matrix.json"
-    argv = ["report", "--strict"]
+    argv = ["--strict"]
     if combined:
         argv.extend(["--format", "json", "--interpretation-json", str(target)])
-    monkeypatch.setattr(sys, "argv", argv)
-    assert validation_matrix.main() == exit_code
+    assert validation_matrix.main(argv) == exit_code
     assert json.loads(capsys.readouterr().out)["strict_validation"]["ok"] is dataset_ok
     assert calls == ["workflows"]
     if combined:
         report = json.loads(target.read_text(encoding="utf-8"))
         assert report["strict_validation"]["ok"] is interpretation_ok
         assert report["real_workflows"] == workflows
+        assert report["summary"]["all_expected_capabilities_observed"]
+        assert report["rows"][0]["matches_expected"] is interpretation_ok

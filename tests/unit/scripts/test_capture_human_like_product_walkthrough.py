@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import os
 import runpy
 import sys
@@ -40,6 +41,7 @@ from scripts.validation.capture_artifacts import (
     collect_source_identity,
     publication_io_path,
 )
+from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.capture_human_like_product_walkthrough import (
     REQUIRED_PHASES,
     SCREENSHOT_NAMES,
@@ -117,6 +119,7 @@ from scripts.validation.human_like_walkthrough.validation import (
     build_chat_geometry_review,
 )
 from scripts.validation.ui_navigation import observe_window_close
+from tests.summary_data import detached_summary_row
 from XBrainLab.backend.application import EvaluationRenderData
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.confirmation import (
@@ -165,8 +168,9 @@ def source_identity_snapshot() -> Mapping[str, Any]:
 
 
 @pytest.mark.parametrize("capture_fails", [False, True])
+@pytest.mark.parametrize("nested", [False, True], ids=["standalone", "walkthrough"])
 def test_assistant_settings_isolation_builds_a_complete_pinned_model_snapshot(
-    monkeypatch, tmp_path_factory, capture_fails
+    monkeypatch, tmp_path_factory, capture_fails, nested
 ) -> None:
     # Leave room for the real repository/revision cache hierarchy on Windows.
     tmp_path = tmp_path_factory.mktemp("as")
@@ -176,9 +180,8 @@ def test_assistant_settings_isolation_builds_a_complete_pinned_model_snapshot(
     host_bytes = host_path.read_bytes()
     legacy_path.write_bytes(b"untouched legacy settings")
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    monkeypatch.setattr(
-        LLMConfig, "_default_settings_path", staticmethod(lambda: str(host_path))
-    )
+    monkeypatch.setenv("XBRAINLAB_CONFIG_DIR", str(host_path.parent))
+    host_cache = os.environ.get("XBRAINLAB_MODEL_CACHE_DIR")
     monkeypatch.setattr(
         LLMConfig, "_legacy_settings_path", staticmethod(lambda: str(legacy_path))
     )
@@ -196,7 +199,15 @@ def test_assistant_settings_isolation_builds_a_complete_pinned_model_snapshot(
         if capture_fails
         else nullcontext()
     )
-    with expected_exit, isolated_assistant_settings() as isolation:
+    # The CLI has an outer temporary config. Check the original host bytes
+    # independently of the Assistant's comparison against that outer directory.
+    outer = isolated_capture_config() if nested else nullcontext()
+    with expected_exit, outer as root, isolated_assistant_settings() as isolation:
+        if nested:
+            assert root is not None and root not in (
+                host_path.parent,
+                isolation.settings_path.parent,
+            )
         config = LLMConfig.load_from_file()
 
         assert config is not None
@@ -212,15 +223,32 @@ def test_assistant_settings_isolation_builds_a_complete_pinned_model_snapshot(
 
     assert host_path.read_bytes() == host_bytes
     assert legacy_path.read_bytes() == b"untouched legacy settings"
+    if root is not None:
+        assert not root.exists()
     assert not isolation.cache_root.exists()
     assert not isolation.settings_path.parent.exists()
     assert LLMConfig._default_settings_path() == str(host_path)
+    assert os.environ.get("XBRAINLAB_MODEL_CACHE_DIR") == host_cache
     assert all(
         LLMConfig.__dict__[name] is binding
         for name, binding in original_bindings.items()
     )
     if not capture_fails:
         assert isolation.evidence["host_config_unchanged"] is True
+
+
+def test_assistant_capture_rejects_a_redirected_settings_path(monkeypatch, tmp_path):
+    host = tmp_path / "host.json"
+    host.write_bytes(b"untouched host preferences")
+    monkeypatch.setattr(
+        LLMConfig, "_default_settings_path", staticmethod(lambda: str(host))
+    )
+    with (
+        pytest.raises(RuntimeError, match="paths are not isolated"),
+        isolated_assistant_settings(),
+    ):
+        pytest.fail("Capture started with the host settings path")
+    assert host.read_bytes() == b"untouched host preferences"
 
 
 def _show_evaluation_readability_panel(qtbot, class_count):
@@ -539,20 +567,7 @@ def test_aggregate_info_readability_gate_rejects_collapsed_key_column(qtbot) -> 
     cast(Any, evaluation_panel).info_panel = info_panel
     layout.addWidget(info_panel)
     qtbot.addWidget(evaluation_panel)
-    data = {
-        "subject": "S01",
-        "session": "session-01",
-        "epochs_length": 120,
-        "is_raw": False,
-        "event": {"labels": ["left", "right"], "count": 120},
-        "n_channels": 64,
-        "sampling_frequency": 250.0,
-        "epoch_duration_samples": 250,
-        "tmin": -0.2,
-        "highpass": 0.5,
-        "lowpass": 40.0,
-    }
-    info_panel.render_summary(summary_values([data]))
+    info_panel.render_summary(summary_values([detached_summary_row()]))
     evaluation_panel.resize(260, 380)
     evaluation_panel.show()
     qtbot.wait(0)
@@ -1619,9 +1634,7 @@ def test_main_window_rejects_missing_navigation_owner(qtbot, tmp_path) -> None:
         _assert_main_navigation_rendered(window, screenshot)
 
 
-def test_workflow_sidebar_guard_requires_visible_painted_action(
-    qtbot, tmp_path
-) -> None:
+def _show_right_panel(qtbot, *controls: QWidget) -> QWidget:
     widget = QWidget()
     qtbot.addWidget(widget)
     widget.resize(420, 260)
@@ -1629,15 +1642,23 @@ def test_workflow_sidebar_guard_requires_visible_painted_action(
     sidebar.setObjectName("RightPanel")
     sidebar.setGeometry(150, 10, 250, 230)
     layout = QVBoxLayout(sidebar)
-    action = QPushButton("Import Data", sidebar)
+    for control in controls:
+        layout.addWidget(control)
+    layout.addStretch()
+    widget.show()
+    qtbot.wait(20)
+    return widget
+
+
+def test_workflow_sidebar_guard_requires_visible_painted_action(
+    qtbot, tmp_path
+) -> None:
+    action = QPushButton("Import Data")
     action.setStyleSheet(
         "background: #3a3a3a; color: #d8d8d8; border: none; "
         "padding-left: 12px; text-align: left;"
     )
-    layout.addWidget(action)
-    layout.addStretch()
-    widget.show()
-    qtbot.wait(20)
+    widget = _show_right_panel(qtbot, action)
 
     complete = tmp_path / "sidebar-complete.png"
     assert widget.grab().save(str(complete))
@@ -1657,18 +1678,9 @@ def test_right_panel_guard_accepts_declared_read_only_information(
     qtbot,
     tmp_path,
 ) -> None:
-    widget = QWidget()
-    qtbot.addWidget(widget)
-    widget.resize(420, 260)
-    sidebar = QWidget(widget)
-    sidebar.setObjectName("RightPanel")
-    sidebar.setGeometry(150, 10, 250, 230)
-    layout = QVBoxLayout(sidebar)
-    layout.addWidget(QLabel("Aggregate Information", sidebar))
-    layout.addWidget(QLabel("Total Files    3", sidebar))
-    layout.addStretch()
-    widget.show()
-    qtbot.wait(20)
+    widget = _show_right_panel(
+        qtbot, QLabel("Aggregate Information"), QLabel("Total Files    3")
+    )
 
     screenshot = tmp_path / "read-only-right-panel.png"
     assert widget.grab().save(str(screenshot))
@@ -1931,6 +1943,9 @@ def test_failed_walkthrough_cli_publishes_diagnostic_and_source_fingerprint(
 ):
     output_dir = tmp_path / "walkthrough-runs" / "current"
     source = {**source_identity_snapshot, "dirty": True}
+    from scripts.validation.capture_artifacts import source_identity_digest
+
+    source["source_digest"] = source_identity_digest(source)
     failed = {
         "status": "failed",
         "failure_reason": "scan contract failed",
@@ -1942,16 +1957,13 @@ def test_failed_walkthrough_cli_publishes_diagnostic_and_source_fingerprint(
     monkeypatch.setattr(
         walkthrough_module, "collect_source_identity", lambda *_, **__: source
     )
-    monkeypatch.setattr(
-        walkthrough_module.sys, "argv", ["walkthrough", "--output-dir", str(output_dir)]
-    )
     with patch.object(
         walkthrough_module,
         "QApplication",
         return_value=qapp,
         platformName=qapp.platformName,
     ):
-        assert walkthrough_module.main() == 1
+        assert walkthrough_module.main(["--output-dir", str(output_dir)]) == 1
     assert not output_dir.exists()
     (report,) = output_dir.parent.glob("*/human-like-walkthrough.md")
     rendered = report.read_text(encoding="utf-8")
@@ -2886,27 +2898,37 @@ def test_walkthrough_resource_finalization_samples_after_qt_cleanup(qapp) -> Non
     def sample(label):
         assert label == "after_close"
         assert completed == ["timer"]
-        assert (
-            send_posted.call_count
-            == process_events.call_count
-            == collect.call_count
-            == 3
-        )
+        assert passes == ["send", "process", "collect"] * 3
         return sampled
 
+    passes = []
+    send_events = qapp.sendPostedEvents
+    process_events = qapp.processEvents
+
+    def send():
+        send_events()
+        passes.append("send")
+
+    def process():
+        process_events()
+        passes.append("process")
+
+    def observe_collection(phase, info):
+        if phase == "stop" and info["generation"] == 2:
+            passes.append("collect")
+
     with (
-        patch.object(
-            qapp, "sendPostedEvents", wraps=qapp.sendPostedEvents
-        ) as send_posted,
-        patch.object(qapp, "processEvents", wraps=qapp.processEvents) as process_events,
-        patch.object(
-            walkthrough_module.gc, "collect", wraps=walkthrough_module.gc.collect
-        ) as collect,
+        patch.object(qapp, "sendPostedEvents", send),
+        patch.object(qapp, "processEvents", process),
         patch.object(walkthrough_module, "resource_snapshot", side_effect=sample),
     ):
-        finalized = finalize_walkthrough_after_close(
-            qapp, payload, frame_readiness={}, started_at=0.0
-        )
+        gc.callbacks.append(observe_collection)
+        try:
+            finalized = finalize_walkthrough_after_close(
+                qapp, payload, frame_readiness={}, started_at=0.0
+            )
+        finally:
+            gc.callbacks.remove(observe_collection)
 
     after_close = finalized["resource_notes"][-1]
     assert after_close["label"] == "after_close"

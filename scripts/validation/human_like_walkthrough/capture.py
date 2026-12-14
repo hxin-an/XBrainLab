@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import tempfile
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -18,6 +17,7 @@ from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtTest import QSignalSpy
 from PyQt6.QtWidgets import QApplication, QWidget
 
+from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_BLOCKED_REQUEST,
     ASSISTANT_CANCEL_CONFIRMATION_REQUEST,
@@ -134,12 +134,14 @@ def isolated_assistant_settings():
     """Keep the real settings dialog away from the user's host configuration."""
     host_settings_path = Path(LLMConfig._default_settings_path())
     host_digest = _file_digest(host_settings_path)
-    with tempfile.TemporaryDirectory(
-        prefix="xbrainlab-assistant-settings-"
-    ) as temp_dir:
-        root = Path(temp_dir)
+    with isolated_capture_config(isolate_models=True) as root:
         settings_path = root / "settings.json"
         cache_root = root / "model-cache"
+        if (
+            Path(LLMConfig._default_settings_path()) != settings_path
+            or Path(LLMConfig(device="cpu").cache_dir) != cache_root
+        ):
+            raise RuntimeError("Assistant capture paths are not isolated.")
         selected_model = LLMConfig.default_local_model_id()
         selected_cache = model_snapshot_path(str(cache_root), selected_model)
         if selected_cache is None:
@@ -153,17 +155,6 @@ def isolated_assistant_settings():
         # cache usage consistent with the installed-model state.
         with (selected_cache / "model.safetensors").open("wb") as model_file:
             model_file.truncate(256 * 1024 * 1024)
-
-        load_from_file = LLMConfig.load_from_file.__func__
-
-        def load_isolated_config(
-            cls,
-            filepath: str | None = None,
-        ) -> LLMConfig | None:
-            config = load_from_file(cls, filepath)
-            if config is not None:
-                config.cache_dir = str(cache_root)
-            return config
 
         isolation = AssistantSettingsIsolation(
             settings_path=settings_path,
@@ -179,22 +170,12 @@ def isolated_assistant_settings():
                 "settings_screenshot": "",
             },
         )
-        with (
-            patch.object(
-                LLMConfig,
-                "_default_settings_path",
-                staticmethod(lambda: str(settings_path)),
-            ),
-            patch.object(
-                LLMConfig,
-                "_legacy_settings_path",
-                staticmethod(lambda: str(root / "legacy-settings.json")),
-            ),
-            patch.object(
-                LLMConfig,
-                "load_from_file",
-                classmethod(load_isolated_config),
-            ),
+        # First-run migration has no environment override. Never load the
+        # checkout's legacy settings while creating the isolated defaults.
+        with patch.object(
+            LLMConfig,
+            "_legacy_settings_path",
+            staticmethod(lambda: str(root / "legacy-settings.json")),
         ):
             yield isolation
         isolation.evidence["host_config_unchanged"] = (

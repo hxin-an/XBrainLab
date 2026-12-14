@@ -305,7 +305,7 @@ WALKTHROUGH_EVENT_ROWS = tuple(
 )
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--output-dir",
@@ -315,7 +315,7 @@ def main() -> int:
             "its synthetic inputs in a sibling walkthrough-recipe-* bundle."
         ),
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     with isolated_capture_config():
         output_dir = Path(args.output_dir)
@@ -324,7 +324,7 @@ def main() -> int:
         staging_dir.mkdir(parents=True, exist_ok=False)
         capture_started_at = datetime.now(UTC)
         source_identity_at_start = collect_source_identity(ROOT, refresh=True)
-        app = QApplication(sys.argv)
+        app = QApplication(sys.argv if argv is None else [sys.argv[0], *argv])
         app.setStyle("Fusion")
         payload = capture_walkthrough(app, staging_dir)
         source_identity_at_completion = collect_source_identity(ROOT, refresh=True)

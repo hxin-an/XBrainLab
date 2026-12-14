@@ -208,23 +208,16 @@ _POETRY_EXEC = ("poetry", "run", "--")
 _PRLIMIT = ("prlimit", "--core=0", "--")
 _MNE = EnvironmentPolicy(required=(("MNE_DONTWRITE_HOME", "true"),))
 _QT = EnvironmentPolicy(required=(("QT_QPA_PLATFORM", "offscreen"),))
-_QT_MNE = EnvironmentPolicy(
-    required=(
-        ("QT_QPA_PLATFORM", "offscreen"),
-        ("MNE_DONTWRITE_HOME", "true"),
-    )
-)
-_QT_XCB_MNE = EnvironmentPolicy(
-    required=(
-        ("QT_QPA_PLATFORM", "xcb"),
-        ("MNE_DONTWRITE_HOME", "true"),
-    )
+_QT_MNE = EnvironmentPolicy(required=(*_QT.required, *_MNE.required))
+_QT_XCB_MNE = EnvironmentPolicy(required=(("QT_QPA_PLATFORM", "xcb"), *_MNE.required))
+_MNE_OFFLINE_VALUES = (
+    *_MNE.required,
+    ("HF_HUB_OFFLINE", "1"),
+    ("TRANSFORMERS_OFFLINE", "1"),
 )
 _LOCAL_RUNTIME_OFFLINE = EnvironmentPolicy(
     required=(
-        ("MNE_DONTWRITE_HOME", "true"),
-        ("HF_HUB_OFFLINE", "1"),
-        ("TRANSFORMERS_OFFLINE", "1"),
+        *_MNE_OFFLINE_VALUES,
         ("XBRAINLAB_MODEL_CACHE_DIR", MODEL_CACHE_DIR_TOKEN),
         ("XBRAINLAB_RAG_CACHE_DIR", RAG_CACHE_DIR_TOKEN),
     ),
@@ -233,24 +226,10 @@ _LOCAL_RUNTIME_OFFLINE = EnvironmentPolicy(
         "XBRAINLAB_RAG_CACHE_DIR",
     ),
 )
-_QT_MNE_OFFLINE = EnvironmentPolicy(
-    required=(
-        ("QT_QPA_PLATFORM", "offscreen"),
-        ("MNE_DONTWRITE_HOME", "true"),
-        ("HF_HUB_OFFLINE", "1"),
-        ("TRANSFORMERS_OFFLINE", "1"),
-    )
-)
+_QT_MNE_OFFLINE = EnvironmentPolicy(required=(*_QT.required, *_MNE_OFFLINE_VALUES))
 _QT_MNE_LOCAL_RUNTIME = EnvironmentPolicy(
-    required=(
-        *_QT_MNE_OFFLINE.required,
-        ("XBRAINLAB_MODEL_CACHE_DIR", MODEL_CACHE_DIR_TOKEN),
-        ("XBRAINLAB_RAG_CACHE_DIR", RAG_CACHE_DIR_TOKEN),
-    ),
-    redacted_path_names=(
-        "XBRAINLAB_MODEL_CACHE_DIR",
-        "XBRAINLAB_RAG_CACHE_DIR",
-    ),
+    required=(*_QT.required, *_LOCAL_RUNTIME_OFFLINE.required),
+    redacted_path_names=_LOCAL_RUNTIME_OFFLINE.redacted_path_names,
 )
 _STRICT_PYTEST = OutcomePolicy.pytest_strict()
 # The complete cross-platform suite contains intentional platform-only skips.

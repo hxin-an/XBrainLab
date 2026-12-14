@@ -995,11 +995,18 @@ def test_main_fails_closed_for_unusable_coverage_data(
     monkeypatch,
     tmp_path,
     failing_command,
+    capsys,
 ) -> None:
     result_path = tmp_path / "all.json"
     dispatched = False
 
     def run_coverage(args, **kwargs):
+        if failing_command == "line-gate" and "json" in args:
+            path = Path(args[args.index("-o") + 1])
+            assert path == tmp_path / "coverage.json"
+            path.write_text(
+                json.dumps(_coverage_summary(covered_lines=1)), encoding="utf-8"
+            )
         return_code = 1 if failing_command in args else 0
         return subprocess.CompletedProcess(args, return_code)
 
@@ -1014,19 +1021,10 @@ def test_main_fails_closed_for_unusable_coverage_data(
         run_tests, "LOCAL_COVERAGE_SUMMARY_PATH", tmp_path / "coverage.json"
     )
 
-    if failing_command == "line-gate":
-        summary_checks = []
-
-        def reject_summary(path):
-            summary_checks.append(path)
-            return 1
-
-        monkeypatch.setattr(run_tests, "verify_coverage_summary", reject_summary)
-
     assert run_tests.main(["all", "--result-json", str(result_path)]) == 1
     assert dispatched is (failing_command != "erase")
     if failing_command == "line-gate":
-        assert summary_checks == [tmp_path / "coverage.json"]
+        assert "Line coverage 1.00% is below" in capsys.readouterr().err
     payload = json.loads(result_path.read_text(encoding="utf-8"))
     assert payload["exit_code"] == 1
 

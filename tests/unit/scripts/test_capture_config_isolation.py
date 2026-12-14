@@ -1,6 +1,7 @@
 """Capture entrypoints must not inherit writable host preferences."""
 
 import importlib
+import json
 import os
 import sys
 from contextlib import nullcontext
@@ -62,23 +63,17 @@ def test_main_isolates_preferences_before_gui_and_restores_host_on_failure(
     )
     assert config.save_to_file(str(host / "settings.json"))
     host_bytes = (host / "settings.json").read_bytes()
-    if module_name in (
-        "capture_ui_baseline",
-        "capture_human_like_product_walkthrough",
-        "capture_ui_reviewer_fixes",
-        "capture_ui_polish_surfaces",
-    ):
-        monkeypatch.setattr(module, "collect_source_identity", lambda *a, **k: {})
-    if module_name == "capture_ui_reviewer_fixes":
-        monkeypatch.setattr(module, "_fixture_evidence", lambda _path: {})
-
     roots = []
     cache_checked = []
 
     if module_name == "moabb_ui_evidence.cli":
-        monkeypatch.setattr(module, "load_validated_plan", lambda *a, **k: {})
+        from scripts.validation.moabb_user_journeys.storage import build_plan
+
+        plan = build_plan(module.load_registry(module.DEFAULT_REGISTRY_PATH))
+        (tmp_path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
 
         def validate_cache(_plan):
+            assert _plan["files"] == plan["files"]
             assert os.environ["XBRAINLAB_CONFIG_DIR"] == str(host)
             cache_checked.append(True)
             return {}
@@ -115,13 +110,16 @@ def test_main_isolates_preferences_before_gui_and_restores_host_on_failure(
         def __init__(self, argv):
             before_gui(argv)
 
-    argv = [module_name, "--output-dir", str(tmp_path / "outputs")]
+    argv = ["--output-dir", str(tmp_path / "outputs")]
+    if module_name == "capture_ui_reviewer_fixes":
+        fixture = tmp_path / "selected.gdf"
+        fixture.write_bytes(b"pre-GUI identity probe")
+        argv.extend(["--fixture", str(fixture)])
     if module_name == "moabb_ui_evidence.cli":
         from PyQt6 import QtWidgets
 
-        monkeypatch.setattr(QtWidgets, "QApplication", BeforeGuiApplication)
+        gui_owner = QtWidgets
         argv = [
-            module_name,
             "--output-dir",
             str(tmp_path / "build" / "outputs"),
             "--run-id",
@@ -130,12 +128,12 @@ def test_main_isolates_preferences_before_gui_and_restores_host_on_failure(
             str(tmp_path / "plan.json"),
         ]
     else:
-        monkeypatch.setattr(module, "QApplication", BeforeGuiApplication)
+        gui_owner = module
+    monkeypatch.setattr(gui_owner, "QApplication", BeforeGuiApplication)
     if module_name == "capture_visualization_render_walkthrough":
         argv.extend(["--training-output-dir", str(tmp_path / "training")])
-    monkeypatch.setattr(sys, "argv", argv)
     with pytest.raises(_BeforeGui):
-        module.main()
+        module.main(argv)
 
     assert os.environ["XBRAINLAB_CONFIG_DIR"] == str(host)
     assert (host / "settings.json").read_bytes() == host_bytes

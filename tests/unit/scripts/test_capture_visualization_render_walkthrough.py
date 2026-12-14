@@ -1165,7 +1165,14 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
         engine_pending=False,
         capture=False,
     ):
-        window = cast(Any, QMainWindow())
+        class DelayedWindow(QMainWindow):
+            def resizeEvent(self, event):
+                super().resizeEvent(event)
+                if plotters:
+                    delay_layout(widget.plotter_widget)
+
+        plotters = []
+        window = cast(Any, DelayedWindow())
         tabs = QTabWidget(window)
         widget = cast(Any, QWidget())
         widget._engine_worker = object() if engine_pending else None
@@ -1179,7 +1186,6 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
         qtbot.addWidget(window)
         window.show()
         qapp.processEvents()
-        plotters = []
         samples = []
         wait_budgets = []
 
@@ -1231,11 +1237,6 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
                 timer.start(layout_delay_ms)
 
         create_plotter()
-        resize = window.resize
-
-        def resize_window(width, height):
-            resize(width, height)
-            delay_layout(widget.plotter_widget)
 
         def switch_tab(index):
             if index == 1:
@@ -1243,7 +1244,6 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
                 delay_layout(create_plotter())
 
         tabs.currentChanged.connect(switch_tab)
-        monkeypatch.setattr(window, "resize", resize_window)
         monkeypatch.setattr(capture_script, "THREE_D_CAPTURE_TIMEOUT_MS", timeout_ms)
         read_binding = capture_script._orientation_binding_evidence
         wait_terminal = capture_script._wait_for_3d_capture_terminal_state

@@ -1,5 +1,6 @@
 """MOABB journey inputs for application and capture tests."""
 
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +9,16 @@ from scripts.validation.moabb_user_journeys.registry import (
     load_registry,
     materialize_dataset,
 )
+
+DATASET_IDS = (
+    "ofner2017-mi-gdf",
+    "physionetmi-edf-run-semantics",
+    "lee2021mobile-erp-brainvision",
+)
+
+
+def file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def first_dataset() -> dict[str, Any]:

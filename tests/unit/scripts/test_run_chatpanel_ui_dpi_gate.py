@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -278,15 +279,14 @@ def test_dpi_manifest_binds_source_environment_roles_and_hashes(
     monkeypatch.setattr(dpi_gate, "_run_scale_capture", fake_capture)
     source_identity = artifact_integrity.collect_source_identity(refresh=True)
     monkeypatch.setattr(dpi_gate.sys, "platform", "linux")
+
+    @cache
+    def pinned_checkout(root):
+        assert root == str(dpi_gate.ROOT.resolve())
+        return source_identity
+
     monkeypatch.setattr(
-        dpi_gate,
-        "collect_source_identity",
-        lambda *_args, **_kwargs: dict(source_identity),
-    )
-    monkeypatch.setattr(
-        artifact_integrity,
-        "collect_source_identity",
-        lambda *_args, **_kwargs: dict(source_identity),
+        artifact_integrity, "_collect_source_identity_cached", pinned_checkout
     )
     output_dir = tmp_path / "dpi"
 

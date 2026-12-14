@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -25,24 +27,14 @@ from scripts.validation.moabb_ui_evidence.contract import (
     build_capture_manifest,
     dataset_revision,
 )
-from tests.unit.scripts.moabb_inputs import capture_stages
-
-DATASET_IDS = (
-    "ofner2017-mi-gdf",
-    "physionetmi-edf-run-semantics",
-    "lee2021mobile-erp-brainvision",
-)
-
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+from tests.unit.scripts.moabb_inputs import DATASET_IDS, capture_stages, file_sha256
 
 
 def _artifact(path: Path, *, kind: str, **metadata: Any) -> dict[str, Any]:
     return {
         "path": str(path.resolve()),
         "size_bytes": path.stat().st_size,
-        "sha256": _sha256(path),
+        "sha256": file_sha256(path),
         "kind": kind,
         **metadata,
     }
@@ -54,7 +46,7 @@ def _screenshot(path: Path, *, root: Path, color: str) -> dict[str, Any]:
     return {
         "path": path.relative_to(root).as_posix(),
         "size_bytes": path.stat().st_size,
-        "sha256": _sha256(path),
+        "sha256": file_sha256(path),
         "dimensions": [96, 64],
         "format": "PNG",
     }
@@ -116,7 +108,7 @@ def _dataset_fixture(
     source_path = tmp_path / "source-data" / f"{dataset_id}.bin"
     source_path.parent.mkdir(parents=True, exist_ok=True)
     source_path.write_bytes((dataset_id * 3).encode("ascii"))
-    source_sha = _sha256(source_path)
+    source_sha = file_sha256(source_path)
     source_url = f"https://example.test/{dataset_id}.bin"
     source_record = {
         "path": str(source_path.resolve()),
@@ -268,7 +260,7 @@ def _dataset_fixture(
             "profile": "showcase",
             "status": "completed",
             "evidence_path": evidence_path.relative_to(capture_root).as_posix(),
-            "evidence_sha256": _sha256(evidence_path),
+            "evidence_sha256": file_sha256(evidence_path),
             "quality_evidence_status": "complete",
         },
         "stages": capture_stages(
@@ -300,7 +292,7 @@ def publication_fixture(tmp_path: Path) -> Iterator[dict[str, Any]]:
     }
     registry_path = tmp_path / "moabb-datasets-v1.json"
     registry_path.write_text(json.dumps(registry), encoding="utf-8")
-    registry_sha = _sha256(registry_path)
+    registry_sha = file_sha256(registry_path)
     source_identity = _source_identity(tmp_path / "repo")
     capture = build_capture_manifest(
         run_id=run_id,
@@ -334,7 +326,7 @@ def _rewrite_capture(fixture: dict[str, Any]) -> None:
     capture_root = fixture["manifest_path"].parent
     execution = capture["datasets"][0]["execution"]
     evidence_path = capture_root / execution["evidence_path"]
-    execution["evidence_sha256"] = _sha256(evidence_path)
+    execution["evidence_sha256"] = file_sha256(evidence_path)
     fixture["manifest_path"].write_text(json.dumps(capture), encoding="utf-8")
 
 
@@ -355,7 +347,7 @@ def test_publication_digest_identifies_the_document_that_passed_review(
     publication_fixture, monkeypatch, key, field, replace_on
 ):
     path = publication_fixture[key]
-    reviewed = _sha256(path)
+    reviewed = file_sha256(path)
     original = Path.open
     reads = 0
 
@@ -485,7 +477,7 @@ def test_incomplete_or_stale_run_fails_without_publishing_assets(
         user_site._check_moabb_source(registry, failures)
         assert any("duplicate" in failure for failure in failures)
         registry_path.write_text(json.dumps(registry), encoding="utf-8")
-        capture["registry"]["sha256"] = _sha256(registry_path)
+        capture["registry"]["sha256"] = file_sha256(registry_path)
         _rewrite_capture(fixture)
     elif mutation == "dirty_source":
         capture["application_source"]["dirty"] = True
@@ -703,25 +695,43 @@ def test_publication_reports_preflight_failure_without_writing(
     assert not list(tmp_path.iterdir())
 
 
+@pytest.fixture
+def isolated_site(tmp_path, monkeypatch):
+    """Let the CLI derive every publication path from one isolated checkout."""
+    for original in (Path(user_site.__file__), user_site.MOABB_SOURCE):
+        copy = tmp_path / original.relative_to(user_site.ROOT)
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(original, copy)
+    spec = importlib.util.spec_from_file_location(
+        "isolated_user_site", tmp_path / "scripts/dev/validate_user_site.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    assert tmp_path / "user_docs" == module.DOCS_DIR
+    return module
+
+
 @pytest.mark.parametrize("failure", ["validation", "replace", "restore", "interrupt"])
 def test_publication_cli_restores_pages_and_keeps_recovery_assets(
-    publication_fixture, monkeypatch, failure, capsys
+    publication_fixture, monkeypatch, failure, capsys, isolated_site
 ):
     fixture = publication_fixture
     docs = fixture["docs_dir"]
     records = docs / "case-studies" / "manifests"
     records.mkdir(parents=True)
-    first = next(iter(user_site.MOABB_CASES.values()))
+    first = next(iter(isolated_site.MOABB_CASES.values()))
     record = records / f"{first['case_id']}.yml"
     record.write_bytes(b"status: original\r\n")
     page = docs / first["page"]
-    monkeypatch.setattr(user_site, "DOCS_DIR", docs)
-    monkeypatch.setattr(user_site, "MANIFEST_DIR", records)
     monkeypatch.setattr(
-        user_site, "publish_capture_manifest", lambda **_: _publish(fixture)
+        isolated_site, "publish_capture_manifest", lambda **_: _publish(fixture)
     )
     checks = iter(([], ["injected post-write validation failure"]))
-    monkeypatch.setattr(user_site, "_run_site_checks", lambda *a, **kw: next(checks))
+    monkeypatch.setattr(
+        isolated_site, "_run_site_checks", lambda *a, **kw: next(checks)
+    )
     replace = os.replace
 
     def inject(src, dst):
@@ -738,9 +748,9 @@ def test_publication_cli_restores_pages_and_keeps_recovery_assets(
     args = ["--publish-run-manifest", str(fixture["manifest_path"])]
     if failure == "interrupt":
         with pytest.raises(KeyboardInterrupt):
-            user_site.main(args)
+            isolated_site.main(args)
     else:
-        assert user_site.main(args) == 1
+        assert isolated_site.main(args) == 1
         expected = {
             "validation": "injected post-write validation failure",
             "replace": "replacement interrupted",
@@ -761,7 +771,7 @@ def test_publication_cli_restores_pages_and_keeps_recovery_assets(
 
 @pytest.mark.parametrize("interrupt", [False, True])
 def test_sync_rejection_restores_registry_pages_and_case_records(
-    tmp_path, monkeypatch, interrupt, capsys
+    tmp_path, monkeypatch, interrupt, capsys, isolated_site
 ):
     docs = tmp_path / "user_docs"
     manifests = docs / "case-studies" / "manifests"
@@ -769,29 +779,41 @@ def test_sync_rejection_restores_registry_pages_and_case_records(
     registry = docs / "assets" / "manifests" / "moabb-datasets-v1.json"
     registry.parent.mkdir(parents=True)
     registry.write_bytes(b"previous registry\r\n")
-    page = docs / next(iter(user_site.MOABB_CASES.values()))["page"]
+    page = docs / next(iter(isolated_site.MOABB_CASES.values()))["page"]
     page.write_bytes(b"previous case page\r\n")
-    monkeypatch.setattr(user_site, "DOCS_DIR", docs)
-    monkeypatch.setattr(user_site, "MANIFEST_DIR", manifests)
-    monkeypatch.setattr(user_site, "MOABB_SITE_COPY", registry)
 
     def reject_rendered_site(source, *, built_dir):
-        assert registry.read_bytes() == user_site.MOABB_SOURCE.read_bytes()
+        assert registry.read_bytes() == isolated_site.MOABB_SOURCE.read_bytes()
         assert page.read_bytes() != b"previous case page\r\n"
         if interrupt:
             raise KeyboardInterrupt
         return ["rendered site failed validation"]
 
-    monkeypatch.setattr(user_site, "_run_site_checks", reject_rendered_site)
+    monkeypatch.setattr(isolated_site, "_run_site_checks", reject_rendered_site)
     if interrupt:
         with pytest.raises(KeyboardInterrupt):
-            user_site.main(["--sync-moabb"])
+            isolated_site.main(["--sync-moabb"])
     else:
-        assert user_site.main(["--sync-moabb"]) == 1
+        assert isolated_site.main(["--sync-moabb"]) == 1
         assert "rendered site failed validation" in capsys.readouterr().out
     assert registry.read_bytes() == b"previous registry\r\n"
     assert page.read_bytes() == b"previous case page\r\n"
     assert {p for p in docs.rglob("*") if p.is_file()} == {registry, page}
+
+
+def _validate_recording(cached, *, size, checksum, sha256):
+    row = {
+        "url": "https://example.com/source",
+        "size_bytes": size,
+        "checksum": checksum,
+    }
+    observed = {
+        **row,
+        "path": str(cached),
+        "sha256": sha256,
+        "expected_checksum": checksum,
+    }
+    _validate_source_files([observed], [row], dataset_id="fixture")
 
 
 def test_website_rejects_source_digests_from_two_different_files(
@@ -802,19 +824,13 @@ def test_website_rejects_source_digests_from_two_different_files(
         "algorithm": "md5",
         "value": hashlib.md5(replacement, usedforsecurity=False).hexdigest(),
     }
-    row = {
-        "url": "https://example.com/source",
-        "size_bytes": len(original),
-        "checksum": checksum,
-    }
-    observed = {
-        **row,
-        "path": str(cached),
-        "sha256": hashlib.sha256(original).hexdigest(),
-        "expected_checksum": checksum,
-    }
     with pytest.raises(EvidencePublicationError, match="source checksum changed"):
-        _validate_source_files([observed], [row], dataset_id="fixture")
+        _validate_recording(
+            cached,
+            size=len(original),
+            checksum=checksum,
+            sha256=hashlib.sha256(original).hexdigest(),
+        )
 
 
 def test_website_checks_size_against_the_bytes_that_were_hashed(
@@ -823,16 +839,7 @@ def test_website_checks_size_against_the_bytes_that_were_hashed(
     cached, original, replacement = recording_replaced_on_read(1, b"other bytes")
     digest = hashlib.sha256(replacement).hexdigest()
     checksum = {"algorithm": "sha256", "value": digest}
-    row = {
-        "url": "https://example.com/source",
-        "size_bytes": len(original),
-        "checksum": checksum,
-    }
-    observed = {
-        **row,
-        "path": str(cached),
-        "sha256": digest,
-        "expected_checksum": checksum,
-    }
     with pytest.raises(EvidencePublicationError, match="source size does not match"):
-        _validate_source_files([observed], [row], dataset_id="fixture")
+        _validate_recording(
+            cached, size=len(original), checksum=checksum, sha256=digest
+        )

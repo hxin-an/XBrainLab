@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from XBrainLab.platform_paths import CONFIG_DIR_ENV
+from XBrainLab.platform_paths import CONFIG_DIR_ENV, MODEL_CACHE_DIR_ENV
 
 
 def configure_offscreen_fonts() -> None:
@@ -24,13 +24,16 @@ def configure_offscreen_fonts() -> None:
 
 
 @contextmanager
-def isolated_capture_config() -> Iterator[Path]:
+def isolated_capture_config(*, isolate_models: bool = False) -> Iterator[Path]:
     """Isolate preferences until the capture and its shutdown complete."""
-    previous = {key: os.environ.get(key) for key in (CONFIG_DIR_ENV, "QT_QPA_FONTDIR")}
     with TemporaryDirectory(prefix="xbrainlab-capture-config-") as directory:
         root = Path(directory)
-        os.environ[CONFIG_DIR_ENV] = str(root)
+        overrides = {CONFIG_DIR_ENV: str(root)}
+        if isolate_models:
+            overrides[MODEL_CACHE_DIR_ENV] = str(root / "model-cache")
+        previous = {key: os.environ.get(key) for key in (*overrides, "QT_QPA_FONTDIR")}
         try:
+            os.environ.update(overrides)
             configure_offscreen_fonts()
             yield root
         finally:

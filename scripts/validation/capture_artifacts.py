@@ -66,6 +66,11 @@ SOURCE_IDENTITY_FRESHNESS_POLICY_FIELDS = (
     "excluded_local_paths",
     "included_file_policy",
 )
+# Bind all required and freshness fields except the digest itself.
+_SOURCE_DIGEST_FIELDS = (
+    frozenset(SOURCE_IDENTITY_REQUIRED_FIELDS)
+    | frozenset(SOURCE_IDENTITY_FRESHNESS_POLICY_FIELDS)
+) - {"source_digest"}
 
 
 def dispose_capture_widget(app: QApplication, widget: QWidget) -> None:
@@ -435,20 +440,7 @@ def _collect_source_identity_cached(repo_root: str) -> dict[str, Any]:
 
 def source_identity_digest(identity: Mapping[str, Any]) -> str:
     """Bind commit/tree and dirty bytes into one stable evidence identifier."""
-    fields = {
-        "version": identity.get("version"),
-        "repo_root": identity.get("repo_root"),
-        "branch": identity.get("branch"),
-        "commit_sha": identity.get("commit_sha"),
-        "head_tree_sha": identity.get("head_tree_sha"),
-        "dirty": identity.get("dirty"),
-        "dirty_digest": identity.get("dirty_digest"),
-        "source_content_digest": identity.get("source_content_digest"),
-        "untracked_source_count": identity.get("untracked_source_count"),
-        "excluded_generated_prefixes": identity.get("excluded_generated_prefixes"),
-        "excluded_local_paths": identity.get("excluded_local_paths"),
-        "included_file_policy": identity.get("included_file_policy"),
-    }
+    fields = {key: identity.get(key) for key in _SOURCE_DIGEST_FIELDS}
     encoded = json.dumps(
         fields,
         sort_keys=True,

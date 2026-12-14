@@ -90,23 +90,28 @@ def test_required_gate_main_preserves_pytest_failure(monkeypatch, tmp_path) -> N
     assert json.loads(result_path.read_text(encoding="utf-8"))["exit_code"] == 3
 
 
+def _record_pass(observer, name, *, collected):
+    observer.pytest_collection_finish(
+        SimpleNamespace(items=[object() for _ in range(collected)])
+    )
+    observer.pytest_runtest_logreport(
+        SimpleNamespace(
+            nodeid=f"tests/test_clean.py::{name}",
+            when="call",
+            skipped=False,
+            failed=False,
+            passed=True,
+            wasxfail=None,
+        )
+    )
+
+
 def test_required_gate_writes_clean_completion_attestation(
     monkeypatch, tmp_path
 ) -> None:
     def fake_main(args, *, plugins):
         _assert_pytest_args(args, "tests/test_clean.py")
-        observer = plugins[0]
-        observer.pytest_collection_finish(SimpleNamespace(items=[object()]))
-        observer.pytest_runtest_logreport(
-            SimpleNamespace(
-                nodeid="tests/test_clean.py::test_clean",
-                when="call",
-                skipped=False,
-                failed=False,
-                passed=True,
-                wasxfail=None,
-            )
-        )
+        _record_pass(plugins[0], "test_clean", collected=1)
         return 0
 
     monkeypatch.setattr(pytest, "main", fake_main)
@@ -159,18 +164,7 @@ def test_required_gate_fails_when_collected_case_has_no_terminal_outcome(
     monkeypatch, tmp_path
 ) -> None:
     def fake_main(_args, *, plugins):
-        observer = plugins[0]
-        observer.pytest_collection_finish(SimpleNamespace(items=[object(), object()]))
-        observer.pytest_runtest_logreport(
-            SimpleNamespace(
-                nodeid="tests/test_clean.py::test_reported",
-                when="call",
-                skipped=False,
-                failed=False,
-                passed=True,
-                wasxfail=None,
-            )
-        )
+        _record_pass(plugins[0], "test_reported", collected=2)
         return 0
 
     monkeypatch.setattr(pytest, "main", fake_main)

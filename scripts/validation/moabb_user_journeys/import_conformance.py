@@ -591,9 +591,7 @@ def _materialize_choices(value: Any, data_root: Path, selected: Path) -> dict[st
     else:
         raise ValueError("choices must be an object")
     selected_paths = result.get("selected_eeg_files")
-    if selected_paths is None:
-        result["selected_eeg_files"] = [str(selected)]
-    else:
+    if selected_paths is not None:
         if not isinstance(selected_paths, list):
             raise ValueError("choices.selected_eeg_files must be a list")
         materialized = [
@@ -603,7 +601,7 @@ def _materialize_choices(value: Any, data_root: Path, selected: Path) -> dict[st
             raise ValueError(
                 "choices.selected_eeg_files must bind the selected_recording exactly"
             )
-        result["selected_eeg_files"] = [str(selected)]
+    result["selected_eeg_files"] = [str(selected)]
     carriers = result.get("label_carrier_choices")
     if carriers is not None:
         if not isinstance(carriers, dict):
@@ -614,27 +612,13 @@ def _materialize_choices(value: Any, data_root: Path, selected: Path) -> dict[st
             )
             for path, choice in carriers.items()
         }
-    excluded = result.get("excluded_label_carriers")
-    if excluded is not None:
-        if not isinstance(excluded, list):
-            raise ValueError("choices.excluded_label_carriers must be a list")
-        result["excluded_label_carriers"] = [
-            str(resolve_data_path(data_root, str(path))) for path in excluded
-        ]
-    sources = result.get("label_sources")
-    if sources is not None:
-        if not isinstance(sources, list):
-            raise ValueError("choices.label_sources must be a list")
-        result["label_sources"] = [
-            str(resolve_data_path(data_root, str(path))) for path in sources
-        ]
-    required = result.get("required_label_carriers")
-    if required is not None:
-        if not isinstance(required, list):
-            raise ValueError("choices.required_label_carriers must be a list")
-        result["required_label_carriers"] = [
-            str(resolve_data_path(data_root, str(path))) for path in required
-        ]
+    for key in ("excluded_label_carriers", "label_sources", "required_label_carriers"):
+        paths = result.get(key)
+        if paths is None:
+            continue
+        if not isinstance(paths, list):
+            raise ValueError(f"choices.{key} must be a list")
+        result[key] = [str(resolve_data_path(data_root, str(path))) for path in paths]
     return result
 
 

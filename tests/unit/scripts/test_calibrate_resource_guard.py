@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
-from unittest.mock import MagicMock
+from types import SimpleNamespace
 
 import pytest
 
@@ -37,11 +37,11 @@ def resource_snapshot(monkeypatch):
     monkeypatch.setattr(
         calibration.ResourceChecker, "get_system_ram_status", _ram_status
     )
+    gpu = _gpu_status(available_bytes=None, reason="cuda_not_available")
     monkeypatch.setattr(
-        calibration.ResourceChecker,
-        "get_gpu_vram_status",
-        lambda _: _gpu_status(available_bytes=None, reason="cuda_not_available"),
+        calibration.ResourceChecker, "get_gpu_vram_status", lambda _: dict(gpu)
     )
+    return gpu
 
 
 @pytest.fixture
@@ -101,20 +101,20 @@ def test_calibration_report_skips_probe_when_cuda_memory_is_unavailable() -> Non
     )
 
 
-def test_calibration_never_runs_model_above_bounded_probe_budget(monkeypatch) -> None:
-    available = 4 * 1024**3
-    monkeypatch.setattr(
-        calibration.ResourceChecker,
-        "get_gpu_vram_status",
-        staticmethod(lambda _index: _gpu_status(available_bytes=available)),
-    )
+def test_calibration_never_runs_model_above_bounded_probe_budget(
+    monkeypatch, resource_snapshot
+) -> None:
+    resource_snapshot.update(_gpu_status(available_bytes=4 * 1024**3))
     over_budget = calibration.MAX_CUDA_PROBE_ESTIMATE_BYTES + 1
     monkeypatch.setattr(
         calibration,
         "estimate_training_resources",
         lambda *a, **kw: {"estimated_gpu_batch_working_set_bytes": over_budget},
     )
-    probe = MagicMock(side_effect=AssertionError("probe must not run"))
+
+    def probe(*args, **kwargs):
+        pytest.fail("probe must not run")
+
     monkeypatch.setattr(calibration, "_calibrate_model_step", probe)
 
     report = calibration.build_calibration_report()
@@ -126,7 +126,6 @@ def test_calibration_never_runs_model_above_bounded_probe_budget(monkeypatch) ->
     assert all(
         item["reason"] == "estimate_exceeds_probe_budget" for item in model_reports
     )
-    probe.assert_not_called()
 
 
 def test_write_calibration_report_creates_reproducible_json_artifact(tmp_path) -> None:
@@ -139,21 +138,30 @@ def test_write_calibration_report_creates_reproducible_json_artifact(tmp_path) -
 
 
 @pytest.fixture
-def measured_report(monkeypatch, request, source_identity):
+def measured_report(monkeypatch, request, source_identity, resource_snapshot):
     """Exercise the real calibration report and estimator without a GPU."""
-    cuda = MagicMock()
-    cuda.is_available.return_value = True
-    cuda.memory_allocated.return_value = cuda.memory_reserved.return_value = 10
-    cuda.max_memory_allocated.return_value = 10 + getattr(request, "param", 0)
-    cuda.max_memory_reserved.return_value = 2**30
-    monkeypatch.setattr(calibration.torch, "cuda", cuda)
-    monkeypatch.setattr(calibration.torch.version, "cuda", "12.0")
-    monkeypatch.setattr(calibration, "_nvidia_driver_version", lambda: "999.0")
-    monkeypatch.setattr(
-        calibration.ResourceChecker,
-        "get_gpu_vram_status",
-        lambda _: _gpu_status(available_bytes=4 * 1024**3),
+    cuda = SimpleNamespace(
+        is_available=lambda: True,
+        empty_cache=lambda: None,
+        reset_peak_memory_stats=lambda _: None,
+        memory_allocated=lambda _: 10,
+        memory_reserved=lambda _: 10,
+        max_memory_allocated=lambda _: 10 + getattr(request, "param", 0),
+        max_memory_reserved=lambda _: 2**30,
     )
+    monkeypatch.setattr(
+        calibration,
+        "torch",
+        SimpleNamespace(
+            cuda=cuda,
+            version=SimpleNamespace(cuda="12.0"),
+            __version__=calibration.torch.__version__,
+            optim=calibration.torch.optim,
+            backends=calibration.torch.backends,
+        ),
+    )
+    monkeypatch.setattr(calibration, "_nvidia_driver_version", lambda: "999.0")
+    resource_snapshot.update(_gpu_status(available_bytes=4 * 1024**3))
     monkeypatch.setattr(calibration, "_run_one_training_step", lambda *_: {"loss": 0.5})
     return calibration.build_calibration_report()
 

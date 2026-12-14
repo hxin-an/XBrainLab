@@ -2457,7 +2457,7 @@ def render_readme(payload: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--output-dir",
@@ -2465,9 +2465,11 @@ def main() -> int:
         default=DEFAULT_OUTPUT_DIR,
         help="Directory for PNG, JSON, and README artifacts.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     with isolated_capture_config():
-        app = QApplication.instance() or QApplication(sys.argv)
+        app = QApplication.instance() or QApplication(
+            sys.argv if argv is None else [sys.argv[0], *argv]
+        )
         if not isinstance(app, QApplication):
             raise RuntimeError("A QApplication is required for ChatPanel capture.")
         payload = capture_walkthrough(app, args.output_dir)

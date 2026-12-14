@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -119,49 +118,76 @@ def test_stress_failure_returns_nonzero(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("owned", [True, False])
-def test_active_render_close_releases_blocked_workers_on_failure(monkeypatch, owned):
-    from XBrainLab.backend.application.owned_work import (
-        OwnedWorkKind,
-        OwnedWorkRegistry,
-    )
+def test_active_render_close_releases_blocked_workers_on_failure(
+    qapp, monkeypatch, owned
+):
+    from PyQt6 import sip
+    from PyQt6.QtCore import QSignalBlocker, QThreadPool
 
-    registry = OwnedWorkRegistry()
-    if owned:
-        operation = registry.begin(OwnedWorkKind.RENDER, cancellable=True)
-        registry.claim_start(operation.operation_id)
+    from scripts.validation.capture_config import isolated_capture_config
+    from XBrainLab.backend.application import get_application_service
+    from XBrainLab.backend.application.owned_work import OwnedWorkKind
+    from XBrainLab.ui.main_window import MainWindow
+    from XBrainLab.ui.panels.visualization.panel import VisualizationPanel
 
-    render = MagicMock()
-    pool = MagicMock()
-    panel = MagicMock()
-    panel.tab_3d.plotter_widget = None
-    panel.native_render_work_idle.return_value = False
-    monkeypatch.setattr(stress, "_capture_2d_resource_refs", lambda _: [])
-    monkeypatch.setattr(stress, "_activate_saliency_tab", lambda *_: None)
-    monkeypatch.setattr(
-        stress,
-        "_pump_until",
-        MagicMock(side_effect=[None, RuntimeError("lost window")]),
-    )
+    class BlockedRender(stress._StressSaliencyFixture):
+        def block_next_render(self, *, started, release):
+            super().block_next_render(started=started, release=release)
+            started.set()
 
-    expected = "lost window" if owned else "Desktop does not own"
-    with pytest.raises(RuntimeError, match=expected):
-        stress._exercise_active_render_close(
-            app=object(),
-            window=object(),
-            visualization_panel=panel,
-            runtime=render,
-            application_service=SimpleNamespace(
-                get_active_owned_operation=registry.first_active
-            ),
-            thread_pool=pool,
-            interactive_3d_status="SKIP",
-        )
+    unrelated = []
 
-    assert render.block_next_render.call_args.kwargs["release"].is_set()
-    if owned:
-        assert pool.start.call_args.args[0]._release.is_set()
-    else:
-        pool.start.assert_not_called()
+    def fail_pump():
+        assert unrelated
+        raise RuntimeError("lost window")
+
+    with isolated_capture_config():
+        service = get_application_service()
+        runtime = BlockedRender(service)
+        window = MainWindow(service.study)
+        panel = VisualizationPanel(parent=window)
+        pool = QThreadPool()
+        operation = None
+        try:
+            if owned:
+                operation = service.owned_work.begin(
+                    OwnedWorkKind.RENDER, cancellable=True
+                )
+                service.owned_work.claim_start(operation.operation_id)
+            # Hold both jobs before scheduling. A failed pump must release both
+            # barriers even though neither job can dispatch its finished signal.
+            expected = "lost window" if owned else "Desktop does not own"
+            with QSignalBlocker(panel.tabs), monkeypatch.context() as faults:
+                faults.setattr(pool, "start", unrelated.append)
+                faults.setattr(qapp, "processEvents", fail_pump)
+                faults.setattr(panel, "native_render_work_idle", lambda: False)
+                panel.tabs.setCurrentIndex(1)
+                with pytest.raises(RuntimeError, match=expected):
+                    stress._exercise_active_render_close(
+                        app=qapp,
+                        window=window,
+                        visualization_panel=panel,
+                        runtime=runtime,
+                        application_service=service,
+                        thread_pool=pool,
+                        interactive_3d_status="SKIP",
+                    )
+            assert panel.tabs.currentIndex() == 0
+            assert not panel.native_render_resources_finalized()
+            assert runtime._barrier is not None
+            assert runtime._barrier[1].is_set()
+            if owned:
+                [work] = unrelated
+                assert work._release.is_set()
+            else:
+                assert not unrelated
+        finally:
+            if operation is not None:
+                service.owned_work.finish_cancelled(operation.operation_id)
+            panel.cleanup()
+            panel.finalize_native_render_resources()
+            sip.delete(window)
+            service.close()
 
 
 @pytest.mark.parametrize("filter_session", [True, False])

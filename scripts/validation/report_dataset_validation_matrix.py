@@ -18,6 +18,9 @@ else:
 ROOT = Path(__file__).resolve().parents[2]
 assert_active_checkout_import(ROOT)
 
+from scripts.validation import (
+    report_data_interpretation_format_matrix as interpretation_matrix,
+)
 from scripts.validation.fetch_public_eeg_fixtures import (
     REPO_PUBLIC_FIXTURE_DIR,
     resolve_public_fixture_dir,
@@ -32,8 +35,6 @@ from scripts.validation.report_data_interpretation_format_matrix import (
     REQUIRED_PUBLIC_SOURCE_FAMILY_COUNT,
     REQUIRED_REVIEWED_LABEL_CASE_IDS,
     REQUIRED_TIER_FORMATS,
-    build_data_interpretation_validation_snapshot,
-    build_real_workflow_snapshot,
 )
 
 CHECKED_IN_GDF_STEMS = ("A01T", "A02T", "A03T")
@@ -449,7 +450,9 @@ def build_snapshot(
 ) -> dict[str, Any]:
     """Return the current machine-readable dataset validation snapshot."""
     if workflow_snapshot is None:
-        workflow_snapshot = build_real_workflow_snapshot(repo_root)
+        workflow_snapshot = interpretation_matrix.build_real_workflow_snapshot(
+            repo_root
+        )
     return {
         "repo_root": str(repo_root),
         "tests_data_dir": str(repo_root / "tests" / "fixtures" / "data"),
@@ -476,7 +479,7 @@ def build_snapshot(
     }
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     """CLI entry point."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--format", choices=("json",), default="json")
@@ -493,13 +496,15 @@ def main() -> int:
         type=Path,
         help="Write the full format matrix from the same real workflow run.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     interpretation_ok = True
     if args.interpretation_json is None:
         snapshot = build_snapshot()
     else:
-        interpretation = build_data_interpretation_validation_snapshot()
+        interpretation = (
+            interpretation_matrix.build_data_interpretation_validation_snapshot()
+        )
         snapshot = build_snapshot(workflow_snapshot=interpretation["real_workflows"])
         args.interpretation_json.write_text(
             json.dumps(interpretation, indent=2, ensure_ascii=False, sort_keys=True)

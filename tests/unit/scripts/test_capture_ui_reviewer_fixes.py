@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -388,6 +389,20 @@ def test_training_setting_geometry_is_observed_at_supported_font_scales(
     )
 
 
+@contextmanager
+def _training_dialog(qapp: QApplication):
+    dialog = capture_script._training_setting_dialog()
+    try:
+        yield dialog
+    finally:
+        _dispose(qapp, dialog)
+
+
+def _evaluation_geometry(dialog):
+    check = capture_script._observe_training_setting_geometry(dialog, font_scale=1.5)
+    return next(row for row in check["rows"] if row["label"] == "Evaluation")
+
+
 @pytest.mark.parametrize("font_scale", capture_script.TRAINING_FONT_SCALES)
 @pytest.mark.parametrize("scrollbar_width", [None, 28])
 def test_training_setting_scrollbar_clearance_survives_wide_native_scrollbar(
@@ -395,8 +410,7 @@ def test_training_setting_scrollbar_clearance_survives_wide_native_scrollbar(
     font_scale: float,
     scrollbar_width: int | None,
 ) -> None:
-    dialog = capture_script._training_setting_dialog()
-    try:
+    with _training_dialog(qapp) as dialog:
         assert dialog.content_scroll is not None
         scroll_bar = dialog.content_scroll.verticalScrollBar()
         assert scroll_bar is not None
@@ -423,8 +437,6 @@ def test_training_setting_scrollbar_clearance_survives_wide_native_scrollbar(
                     dialog,
                     font_scale=font_scale,
                 )
-    finally:
-        _dispose(qapp, dialog)
 
     assert check["scrollbar"]["right_gap_px"] <= 1
     assert all(gap >= 20 for gap in check["scrollbar"]["set_horizontal_gaps_px"])
@@ -435,8 +447,7 @@ def test_training_setting_scrollbar_clearance_survives_wide_native_scrollbar(
 def test_training_setting_bounds_inflated_native_combo_size_hint(
     qapp, monkeypatch
 ) -> None:
-    dialog = capture_script._training_setting_dialog()
-    try:
+    with _training_dialog(qapp) as dialog:
         assert dialog.evaluation_combo is not None
         monkeypatch.setattr(
             dialog.evaluation_combo, "sizeHint", lambda: QSize(1200, 36)
@@ -446,14 +457,8 @@ def test_training_setting_bounds_inflated_native_combo_size_hint(
         dialog.resize(dialog.width() + 32, dialog.height())
         qapp.processEvents()
 
-        check = capture_script._observe_training_setting_geometry(
-            dialog,
-            font_scale=1.5,
-        )
-    finally:
-        _dispose(qapp, dialog)
+        evaluation = _evaluation_geometry(dialog)
 
-    evaluation = next(row for row in check["rows"] if row["label"] == "Evaluation")
     assert evaluation["contained_in_dialog"] is True
     assert evaluation["input_text_clipped"] is False
 
@@ -469,8 +474,7 @@ def test_training_setting_reserves_native_combo_edit_field_chrome(qapp) -> None:
                 rect.setWidth(max(rect.width() - 190, 0))
             return rect
 
-    dialog = capture_script._training_setting_dialog()
-    try:
+    with _training_dialog(qapp) as dialog:
         assert dialog.evaluation_combo is not None
         native_style = NarrowEditFieldStyle()
         native_style.setParent(dialog.evaluation_combo)
@@ -478,20 +482,13 @@ def test_training_setting_reserves_native_combo_edit_field_chrome(qapp) -> None:
         dialog._fit_dialog_to_content()
         _settle(qapp, dialog)
 
-        check = capture_script._observe_training_setting_geometry(
-            dialog,
-            font_scale=1.5,
-        )
-    finally:
-        _dispose(qapp, dialog)
+        evaluation = _evaluation_geometry(dialog)
 
-    evaluation = next(row for row in check["rows"] if row["label"] == "Evaluation")
     assert evaluation["input_text_clipped"] is False
 
 
 def test_training_setting_reserves_stylesheet_combo_chrome(qapp) -> None:
-    dialog = capture_script._training_setting_dialog()
-    try:
+    with _training_dialog(qapp) as dialog:
         assert dialog.evaluation_combo is not None
         capture_script._apply_training_setting_font_scale(dialog, 1.5)
         _settle(qapp, dialog)
@@ -505,14 +502,8 @@ def test_training_setting_reserves_stylesheet_combo_chrome(qapp) -> None:
         assert dialog.evaluation_combo.width() >= (
             widest + dialog._COMBO_HORIZONTAL_CHROME_FALLBACK
         )
-        check = capture_script._observe_training_setting_geometry(
-            dialog,
-            font_scale=1.5,
-        )
-    finally:
-        _dispose(qapp, dialog)
+        evaluation = _evaluation_geometry(dialog)
 
-    evaluation = next(row for row in check["rows"] if row["label"] == "Evaluation")
     assert evaluation["input_text_clipped"] is False
 
 
@@ -529,8 +520,7 @@ def test_training_setting_reserves_stylesheet_combo_chrome(qapp) -> None:
 def test_training_setting_geometry_rejects_damaged_controls(
     qapp, damage, scale, message
 ):
-    dialog = capture_script._training_setting_dialog()
-    try:
+    with _training_dialog(qapp) as dialog:
         if damage in {"set", "footer"}:
             capture_script._apply_training_setting_font_scale(dialog, scale)
         _settle(qapp, dialog)
@@ -560,8 +550,6 @@ def test_training_setting_geometry_rejects_damaged_controls(
             dialog.early_stopping_check.hide()
         with pytest.raises(RuntimeError, match=message):
             capture_script._observe_training_setting_geometry(dialog, font_scale=scale)
-    finally:
-        _dispose(qapp, dialog)
 
 
 @pytest.fixture(scope="module")

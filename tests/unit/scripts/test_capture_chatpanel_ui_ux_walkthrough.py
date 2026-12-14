@@ -243,9 +243,9 @@ def _assert_mutations_fail(report, source_identity):
     navigation = report["main_window_dock_walkthrough"]["response_and_navigation"]
     response = navigation["response_render_content"]
 
-    with pytest.MonkeyPatch.context() as patch:
-        patch.delitem(dock_paint, "assistant_entry")
-        rejected("real dock first-paint")
+    del dock_paint["assistant_entry"]
+    rejected("real dock first-paint")
+    dock_paint["assistant_entry"] = entry
 
     # Forge self-consistent edges while preserving the recorded pass flags.
     for stage, width in (
@@ -254,10 +254,13 @@ def _assert_mutations_fail(report, source_identity):
     ):
         send = dock_paint[stage]["send"]
         left, top, _, height = send["bounds"]
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setitem(send, "bounds", [left, top, width, height])
-            patch.setitem(send["edges"], "right", left + width)
-            rejected("real dock first-paint")
+        dock_paint[stage]["send"] = {
+            **send,
+            "bounds": [left, top, width, height],
+            "edges": {**send["edges"], "right": left + width},
+        }
+        rejected("real dock first-paint")
+        dock_paint[stage]["send"] = send
 
     # Change one observation at a time while leaving the saved pass flags intact.
     dock_failure = "real dock first-paint"

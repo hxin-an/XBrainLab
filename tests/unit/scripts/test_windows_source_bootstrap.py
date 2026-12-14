@@ -186,13 +186,7 @@ def test_poetry_sync_uses_one_explicit_windows_variant() -> None:
         poetry_sync_argv(executable, "cpu,cuda")
 
 
-@pytest.mark.parametrize(("ok", "expected"), [(True, 0), (False, 1)])
-def test_model_adapter_waits_for_lifecycle_terminal(
-    ok: bool,
-    expected: int,
-) -> None:
-    app = _Application()
-    lifecycle = _Lifecycle(ok=ok)
+def _run_download(app: _Application, lifecycle: _Lifecycle):
     progress: list[str] = []
 
     result = run_model_download(
@@ -202,6 +196,17 @@ def test_model_adapter_waits_for_lifecycle_terminal(
         application=app,
         emit=progress.append,
     )
+    return result, progress
+
+
+@pytest.mark.parametrize(("ok", "expected"), [(True, 0), (False, 1)])
+def test_model_adapter_waits_for_lifecycle_terminal(
+    ok: bool,
+    expected: int,
+) -> None:
+    app = _Application()
+    lifecycle = _Lifecycle(ok=ok)
+    result, progress = _run_download(app, lifecycle)
 
     assert result == expected
     assert lifecycle.requests == [(PRIMARY_LOCAL_MODEL_ID, r"C:\cache\models")]
@@ -215,13 +220,7 @@ def test_model_adapter_fails_when_lifecycle_rejects_admission() -> None:
     app = _Application()
     lifecycle = _Lifecycle(admitted=False)
 
-    result = run_model_download(
-        PRIMARY_LOCAL_MODEL_ID,
-        r"C:\cache\models",
-        lifecycle_factory=lambda: lifecycle,
-        application=app,
-        emit=lambda _message: None,
-    )
+    result, _ = _run_download(app, lifecycle)
 
     assert result == 2
     assert app.exec_calls == 0
@@ -230,15 +229,7 @@ def test_model_adapter_fails_when_lifecycle_rejects_admission() -> None:
 def test_model_adapter_runs_event_loop_until_async_terminal() -> None:
     lifecycle = _Lifecycle(synchronous=False)
     app = _Application(on_exec=lifecycle.finish)
-    progress: list[str] = []
-
-    result = run_model_download(
-        PRIMARY_LOCAL_MODEL_ID,
-        r"C:\cache\models",
-        lifecycle_factory=lambda: lifecycle,
-        application=app,
-        emit=progress.append,
-    )
+    result, progress = _run_download(app, lifecycle)
 
     assert result == 0
     assert app.exec_calls == 1
@@ -251,15 +242,7 @@ def test_model_adapter_ctrl_c_requests_owned_cancellation() -> None:
     app = _Application(
         on_exec=lambda: signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
     )
-    progress: list[str] = []
-
-    result = run_model_download(
-        PRIMARY_LOCAL_MODEL_ID,
-        r"C:\cache\models",
-        lifecycle_factory=lambda: lifecycle,
-        application=app,
-        emit=progress.append,
-    )
+    result, progress = _run_download(app, lifecycle)
 
     assert result == 1
     assert lifecycle.cancel_calls == 1
@@ -278,11 +261,12 @@ def test_declining_plan_does_not_start_mutating_setup(
         monkeypatch.setenv(f"XBRAINLAB_{kind}_DIR", str(tmp_path / kind))
     monkeypatch.setattr(windows_setup, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(windows_setup, "_validate_bootstrap_python", lambda: None)
-    monkeypatch.setattr(windows_setup, "_nvidia_smi_output", lambda _root: "")
-    monkeypatch.setattr(windows_setup, "_resolve_poetry", lambda *_args: None)
+    # Exercise both native executable searches with no host tools in scope.
+    monkeypatch.setenv("PATH", str(tmp_path / "no-tools"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
     usage = windows_setup.shutil.disk_usage(tmp_path)._replace(free=32 * 1024**3)
     monkeypatch.setattr(windows_setup.shutil, "disk_usage", lambda _path: usage)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "no")
+    monkeypatch.setattr("sys.stdin", io.StringIO("no\n"))
     monkeypatch.setattr(
         windows_setup,
         "_start_log",
@@ -297,6 +281,8 @@ def test_declining_plan_does_not_start_mutating_setup(
     before = set(tmp_path.iterdir())
     assert windows_setup.main([]) == 10
     output = capsys.readouterr().out
+    assert "Continue with these changes?" in output
+    assert "Setup cancelled" in output
     assert PRIMARY_LOCAL_MODEL_ID in output
     assert windows_setup.RAG_EMBEDDING_SPEC.repo_id in output
     assert set(tmp_path.iterdir()) == before

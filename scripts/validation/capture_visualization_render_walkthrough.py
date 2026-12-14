@@ -221,7 +221,7 @@ def _install_uncaught_exception_capture() -> None:
     sys.excepthook = _record_exception
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--output-dir",
@@ -239,7 +239,7 @@ def main() -> int:
         default=str(TRAINING_OUTPUT_DIR),
         help="Temporary directory for tiny training outputs.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -255,7 +255,7 @@ def main() -> int:
         source_path = write_training_ready_raw_fif(
             Path(source_dir) / "training_ready_raw.fif"
         )
-        app = QApplication(sys.argv)
+        app = QApplication(sys.argv if argv is None else [sys.argv[0], *argv])
         app.setStyle("Fusion")
         payload = run_visualization_render_walkthrough(
             app,

@@ -449,9 +449,23 @@ def test_runner_preserves_retrieval_order_and_verifies_one_capture_after_close(
     monkeypatch.setenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", str(capture_root))
     config = _stable_eval_config(LLMConfig(), device="cpu")
     raw_output = ' {"tool_name":"respond_to_user","parameters":{"message":"I need more information."}}\n'
-    engine = MagicMock()
-    engine.generate_stream.return_value = (raw_output,)
-    checkpoints = []
+    generations = []
+    closed = []
+
+    class Engine:
+        def __init__(self, config):
+            self.config = config
+
+        def load_model(self):
+            pass
+
+        def generate_stream(self, messages, **kwargs):
+            generations.append(messages)
+            yield raw_output
+
+        def close(self):
+            closed.append(len(generations))
+            return finish_capture()
 
     def finish_capture():
         for session in sessions:
@@ -461,15 +475,19 @@ def test_runner_preserves_retrieval_order_and_verifies_one_capture_after_close(
                 model_id=config.model_name,
                 generation_policy=_evaluation_generation_policy(config),
                 raw_output=raw_output,
-                sequence_count=engine.generate_stream.call_count,
+                sequence_count=len(generations),
             )
         return True
 
-    engine.close.side_effect = finish_capture
-    monkeypatch.setattr(evaluator, "LLMEngine", lambda _: engine)
-    monkeypatch.setattr(
-        evaluator, "_write_report", lambda _, payload: checkpoints.append(payload)
-    )
+    monkeypatch.setattr(evaluator, "LLMEngine", Engine)
+    checkpoints = []
+    write_report = evaluator._write_report
+
+    def save_checkpoint(path, payload):
+        write_report(path, payload)
+        checkpoints.append(json.loads(path.read_text(encoding="utf-8")))
+
+    monkeypatch.setattr(evaluator, "_write_report", save_checkpoint)
     cases = load_precision_cases()
     with patch.object(evaluator, "ProcessRAGRetrieverLifecycle") as lifecycle:
         lifecycle.return_value.retrieve.side_effect = _ImmediateProductRAGLifecycle(
@@ -481,7 +499,7 @@ def test_runner_preserves_retrieval_order_and_verifies_one_capture_after_close(
             product_rag=True,
             checkpoint_path=tmp_path / "checkpoint.json",
         )
-    engine.close.assert_called_once_with()
+    assert closed == [len(cases)]
     lifecycle.return_value.close.assert_called_once_with()
     assert report["engine_closed"] is True
     retrievals = report["rag_retrievals"]
@@ -492,7 +510,7 @@ def test_runner_preserves_retrieval_order_and_verifies_one_capture_after_close(
     assert len(checkpoints) == len(cases)
     for i, checkpoint in enumerate(checkpoints, 1):
         assert len(checkpoint["results"]) == len(checkpoint["generation_trace"]) == i
-        assert checkpoint["rag_retrievals"] == retrievals[:i]
+        assert checkpoint["rag_retrievals"] == json.loads(json.dumps(retrievals[:i]))
         assert checkpoint["capture_integrity"]["status"] != "verified"
         assert checkpoint["case_summaries"]["total"]["complete"] is False
     audit = report["capture_integrity"]
@@ -1622,9 +1640,8 @@ def test_model_reports_share_git_identity(
     tmp_path, monkeypatch, isolated_handoff_git_environment, capsys
 ):
     root, head, _ = make_handoff_checkout(tmp_path)
-    monkeypatch.setattr(
-        evaluator.LLMConfig, "load_from_file", staticmethod(lambda: LLMConfig())
-    )
+    monkeypatch.setenv("XBRAINLAB_CONFIG_DIR", str(tmp_path / "user"))
+    assert LLMConfig(device="cpu").save_to_file()
     for script in (evaluator, verify_rag):
         monkeypatch.setattr(script, "ROOT", root)
     monkeypatch.setattr(evaluator, "run_eval", lambda *a, **kw: _completed_report())

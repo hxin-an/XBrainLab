@@ -154,27 +154,25 @@ def test_gate_runs_sentinel_before_accepting_a_project_result(monkeypatch) -> No
     monkeypatch.setattr(
         "scripts.dev.run_basedpyright_regression.shutil.which", lambda _: "basedpyright"
     )
-    monkeypatch.setattr(
-        "scripts.dev.run_basedpyright_regression._resolve_version", lambda _: "1.39.2"
-    )
-    monkeypatch.setattr(
-        "scripts.dev.run_basedpyright_regression._run_analyzer",
-        lambda _, *, config_path: pytest.fail(
-            "The project result must not be accepted before the probe."
-        ),
-    )
+    commands = []
 
-    def fail_probe(_: str, *, config_path: Path) -> None:
-        raise BasedpyrightRegressionError(
-            "Basedpyright did not resolve the pinned PyQt6 types."
+    def run(argv):
+        commands.append(argv)
+        if argv[-1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, "basedpyright 1.39.2", "")
+        probe = Path(argv[-1])
+        assert probe.name == "dependency_probe.py", (
+            "Project scan ran before probe passed"
+        )
+        assert "QObject" in probe.read_text(encoding="utf-8")
+        return subprocess.CompletedProcess(
+            argv, 1, json.dumps({"generalDiagnostics": []}), ""
         )
 
-    monkeypatch.setattr(
-        "scripts.dev.run_basedpyright_regression._run_dependency_probe", fail_probe
-    )
-
+    monkeypatch.setattr("scripts.dev.run_basedpyright_regression._run_command", run)
     with pytest.raises(BasedpyrightRegressionError, match="pinned PyQt6 types"):
         _evaluate()
+    assert len(commands) == 2
 
 
 _CLEAN_SUMMARY = {

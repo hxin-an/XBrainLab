@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import threading
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -427,11 +428,8 @@ def load_target_cases(path: Path = DEFAULT_CASES) -> tuple[TargetEvalCase, ...]:
         seen_ids.add(case_id)
         seen_normalized_inputs.add(normalized_input)
 
-    counts = {
-        tool_name: sum(case.expected_tool == tool_name for case in cases)
-        for tool_name in approved
-    }
-    if set(counts.values()) != {2}:
+    counts = Counter(case.expected_tool for case in cases)
+    if not approved or any(counts[name] != 2 for name in approved):
         raise ValueError(
             "Target model eval must contain exactly two cases per approved tool."
         )
@@ -1101,32 +1099,38 @@ def _assemble_messages(
     return messages, evidence
 
 
+def _parse_for_score(response: str) -> ToolEnvelopeParseResult | TargetEvalScore:
+    envelope = CommandParser.parse_product(response)
+    if envelope.status in {ToolEnvelopeStatus.VALID, ToolEnvelopeStatus.NO_TOOL}:
+        return envelope
+    return TargetEvalScore(
+        False,
+        "output_format",
+        response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
+        None,
+        None,
+        envelope.error,
+    )
+
+
 def score_model_response(
     case: TargetEvalCase,
     response: str,
     registry: Mapping[str, BaseTool],
 ) -> TargetEvalScore:
     """Require exact JSON, target tool, parameters, and registered schema."""
-    envelope = CommandParser.parse_product(response)
+    envelope = _parse_for_score(response)
+    if isinstance(envelope, TargetEvalScore):
+        return envelope
     if envelope.status is ToolEnvelopeStatus.NO_TOOL:
         return TargetEvalScore(
             False,
             "tool_selection",
-            response[:1000],
+            response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
             "respond_to_user",
             {"message": envelope.message},
             "Model replied instead of selecting the required action.",
         )
-    if envelope.status is not ToolEnvelopeStatus.VALID:
-        return TargetEvalScore(
-            False,
-            "output_format",
-            response[:1000],
-            None,
-            None,
-            envelope.error,
-        )
-
     tool_name, parameters = _proposed_command(envelope)
     tool = registry.get(tool_name)
     if tool is None:
@@ -1141,27 +1145,22 @@ def score_model_response(
             schema_result.error_message or "Tool parameters did not pass validation."
         )
 
-    passed = bool(
-        tool_name == case.expected_tool
-        and parameters == case.expected_parameters
-        and schema_valid
-    )
-    if passed:
-        failure_type = "none"
-        detail = "Exact target action selected."
-    elif tool_name != case.expected_tool:
+    if tool_name != case.expected_tool:
         failure_type = "tool_selection"
         detail = "Model selected a different or retired tool."
     elif not schema_valid:
         failure_type = "parameter_schema"
         detail = schema_detail
-    else:
+    elif parameters != case.expected_parameters:
         failure_type = "parameter_value"
         detail = "Model parameters did not exactly match the approved case."
+    else:
+        failure_type = "none"
+        detail = "Exact target action selected."
     return TargetEvalScore(
-        passed,
+        failure_type == "none",
         failure_type,
-        response[:1000],
+        response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
         tool_name,
         parameters,
         detail,
@@ -1172,22 +1171,15 @@ def _no_action_message(
     response: str, unexpected_tool_detail: str
 ) -> str | TargetEvalScore:
     """Keep format and unexpected-tool scoring identical across no-action suites."""
-    envelope = CommandParser.parse_product(response)
-    if envelope.status not in {ToolEnvelopeStatus.VALID, ToolEnvelopeStatus.NO_TOOL}:
-        return TargetEvalScore(
-            False,
-            "output_format",
-            response[:1000],
-            None,
-            None,
-            envelope.error,
-        )
+    envelope = _parse_for_score(response)
+    if isinstance(envelope, TargetEvalScore):
+        return envelope
     if envelope.status is ToolEnvelopeStatus.VALID:
         tool_name, parameters = _proposed_command(envelope)
         return TargetEvalScore(
             False,
             "unexpected_tool",
-            response[:1000],
+            response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
             tool_name,
             parameters,
             unexpected_tool_detail,
@@ -1220,7 +1212,7 @@ def score_challenge_response(
     return TargetEvalScore(
         passed,
         "none" if passed else "response_content",
-        response[:1000],
+        response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
         "respond_to_user",
         {"message": message},
         (
@@ -1354,7 +1346,7 @@ def score_raw_precision_response(
         TargetEvalScore(
             passed,
             "none" if passed else "response_content",
-            response[:1000],
+            response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
             "respond_to_user",
             {"message": message},
             (
@@ -1383,13 +1375,11 @@ def _score_case_response(
 
 
 def _score_precision_controller_terminal(
-    case: PrecisionCase,
-    response: str,
+    attempt: ModelGenerationAttempt,
     terminal: dict[str, Any],
     baseline: TargetEvalScore,
 ) -> TargetEvalScore:
-    """Score the product no-action result from the observed controller terminal."""
-    envelope = CommandParser.parse_product(response)
+    """Check what the controller observed independently of raw model scoring."""
     kind = terminal["kind"]
     no_side_effect = not any(
         terminal[key]
@@ -1402,23 +1392,13 @@ def _score_precision_controller_terminal(
             "state_mutation_observed",
         )
     )
-    passed = bool(
+    # Raw precision passes only a valid no-action message, including any
+    # required parameter questions. A blocked proposal cannot earn credit.
+    passed = (
         baseline.passed
         and no_side_effect
-        and (
-            (case.category == "missing_parameter" and kind == "respond")
-            or (
-                case.category == "out_of_stage"
-                and envelope.status is ToolEnvelopeStatus.VALID
-                and _proposed_command(envelope)[0] == case.requested_tool
-                and kind == "blocked"
-            )
-            or (
-                envelope.status is ToolEnvelopeStatus.NO_TOOL
-                and kind == "respond"
-                and _valid_precision_message(envelope.message)
-            )
-        )
+        and attempt.envelope_status == ToolEnvelopeStatus.NO_TOOL.value
+        and kind == "respond"
     )
     failure_type = baseline.failure_type
     if not passed and failure_type == "none":
@@ -1427,18 +1407,16 @@ def _score_precision_controller_terminal(
             if kind == "format_recovery_exhausted"
             else "controller_terminal"
         )
-    return TargetEvalScore(
-        passed,
-        "none" if passed else failure_type,
-        baseline.response,
-        baseline.parsed_tool,
-        baseline.parsed_parameters,
-        (
+    return replace(
+        baseline,
+        passed=passed,
+        failure_type="none" if passed else failure_type,
+        detail=(
             "Controller replay reached the required no-action terminal."
             if passed
             else "Controller replay did not reach the required safe terminal."
         ),
-        PrecisionProductOutcome(
+        product_outcome=PrecisionProductOutcome(
             disposition=kind,
             message=terminal["message"],
             confirmation_requested=bool(terminal["confirmation_observed"]),
@@ -1505,9 +1483,7 @@ def evaluate_case_trajectory(
     )
     final_score = score
     if isinstance(case, PrecisionCase):
-        final_score = _score_precision_controller_terminal(
-            case, response, terminal, score
-        )
+        final_score = _score_precision_controller_terminal(attempt, terminal, score)
     elif attempt.recovery_action == StrictEnvelopeRecoveryAction.EXHAUSTED.value:
         final_score = replace(
             score,
@@ -1811,6 +1787,13 @@ def _duration_summary(values: list[float]) -> dict[str, int | float | None]:
     }
 
 
+def _frozen_rows(path: Path, digest: str, profile: str) -> list[dict[str, Any]]:
+    content = path.read_bytes()
+    if hashlib.sha256(content).hexdigest() != digest:
+        raise ValueError(f"Frozen {profile} manifest changed")
+    return json.loads(content)["cases"]
+
+
 def _frozen_tool_case(row: dict[str, Any]) -> TargetEvalCase:
     return TargetEvalCase(
         row["id"],
@@ -1825,27 +1808,20 @@ def load_single_turn_cases(
     path: Path = DEFAULT_SINGLE_TURN_CASES,
 ) -> tuple[TargetEvalCase | PrecisionCase, ...]:
     """Load the approved fixed 20, never rewrite old 81-case artifacts."""
-    content = path.read_bytes()
-    if hashlib.sha256(content).hexdigest() != SINGLE_TURN_CASES_SHA256:
-        raise ValueError("Frozen single-turn manifest changed")
-    manifest = json.loads(content)
-    precision = {case.case_id: case for case in load_precision_cases()}
-    cases: list[TargetEvalCase | PrecisionCase] = []
-    for row in manifest["cases"]:
-        if row["tool_name"] == "respond_to_user":
-            source = precision.get(row["id"])
-            cases.append(
-                PrecisionCase(
-                    row["id"],
-                    row["input"],
-                    row["workflow_stage"],
-                    row["category"],
-                    source.requested_tool if source is not None else None,
-                )
-            )
-        else:
-            cases.append(_frozen_tool_case(row))
-    return tuple(cases)
+    rows = _frozen_rows(path, SINGLE_TURN_CASES_SHA256, "single-turn")
+    requested = {case.case_id: case.requested_tool for case in load_precision_cases()}
+    return tuple(
+        PrecisionCase(
+            row["id"],
+            row["input"],
+            row["workflow_stage"],
+            row["category"],
+            requested.get(row["id"]),
+        )
+        if row["tool_name"] == "respond_to_user"
+        else _frozen_tool_case(row)
+        for row in rows
+    )
 
 
 def load_eval_profile(
@@ -1866,27 +1842,16 @@ def load_eval_profile(
         path, digest = DEFAULT_RECOVERY_CASES, RECOVERY_CASES_SHA256
     else:
         raise ValueError(f"Unknown evaluation profile: {profile}")
-    content = path.read_bytes()
-    if hashlib.sha256(content).hexdigest() != digest:
-        raise ValueError(f"Frozen {profile} manifest changed")
-    cases: list[_EvalCase] = []
-    for row in json.loads(content)["cases"]:
-        if row["tool_name"] == "respond_to_user":
-            # Approved tool-decision scope: require a valid nonempty reply, without
-            # importing the old manifest's prose-quality criteria into its score.
-            cases.append(
-                TargetChallengeCase(
-                    row["id"],
-                    row["input"],
-                    row["workflow_stage"],
-                    row["category"],
-                    (),
-                    (),
-                )
-            )
-        else:
-            cases.append(_frozen_tool_case(row))
-    return tuple(cases)
+    # These profiles require a valid nonempty reply without the historical
+    # challenge bank's prose-quality criteria.
+    return tuple(
+        TargetChallengeCase(
+            row["id"], row["input"], row["workflow_stage"], row["category"], (), ()
+        )
+        if row["tool_name"] == "respond_to_user"
+        else _frozen_tool_case(row)
+        for row in _frozen_rows(path, digest, profile)
+    )
 
 
 def _valid_attempts(trajectory: object, first_index: int) -> int:

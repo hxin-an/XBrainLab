@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import UTC, datetime
+from functools import cache
 
 import pytest
 from PIL import Image
@@ -18,6 +19,8 @@ from scripts.validation.data_import_capture_contract import (
     MANIFEST_NAME,
     WIZARD_MANIFEST,
 )
+
+_GENERATED_AT = datetime(2026, 7, 18, 4, 1, tzinfo=UTC)
 
 
 def _source_identity():
@@ -52,11 +55,22 @@ def _payload(tmp_path):
         source_identity=identity,
         source_identity_at_start=identity,
         capture_started_at=datetime(2026, 7, 18, 4, 0, tzinfo=UTC),
-        generated_at=datetime(2026, 7, 18, 4, 1, tzinfo=UTC),
+        generated_at=_GENERATED_AT,
         qt_platform="xcb",
         session_id="test-session",
     )
     return payload, identity, filenames
+
+
+def _validate(tmp_path, payload, identity, filenames, *, now=_GENERATED_AT):
+    return WIZARD_MANIFEST.validate(
+        payload,
+        output_dir=tmp_path,
+        expected_surfaces=filenames,
+        now=now,
+        refresh_source_identity=False,
+        current_source_identity=identity,
+    )
 
 
 def test_data_import_manifest_binds_complete_capture_to_source_and_environment(
@@ -64,14 +78,7 @@ def test_data_import_manifest_binds_complete_capture_to_source_and_environment(
 ) -> None:
     payload, identity, filenames = _payload(tmp_path)
 
-    ok, reason = WIZARD_MANIFEST.validate(
-        payload,
-        output_dir=tmp_path,
-        expected_surfaces=filenames,
-        now=datetime(2026, 7, 18, 4, 1, tzinfo=UTC),
-        refresh_source_identity=False,
-        current_source_identity=identity,
-    )
+    ok, reason = _validate(tmp_path, payload, identity, filenames)
 
     assert ok is True, reason
     assert payload["schema_version"] == SCHEMA_VERSION
@@ -89,19 +96,12 @@ def test_data_import_manifest_binds_complete_capture_to_source_and_environment(
 )
 def test_data_import_rejects_invalid_capture_claims(tmp_path, damage, diagnostic):
     payload, identity, filenames = _payload(tmp_path)
-    now = datetime(2026, 7, 18, 4, 1, tzinfo=UTC)
+    now = _GENERATED_AT
     if damage == "future clock":
         now = now.replace(day=17)
     else:
         payload["capture_scope"]["complete"] = "false"
-    ok, reason = WIZARD_MANIFEST.validate(
-        payload,
-        output_dir=tmp_path,
-        expected_surfaces=filenames,
-        now=now,
-        refresh_source_identity=False,
-        current_source_identity=identity,
-    )
+    ok, reason = _validate(tmp_path, payload, identity, filenames, now=now)
     assert not ok
     assert diagnostic in reason
 
@@ -118,38 +118,17 @@ def test_data_import_manifest_uses_content_freshness_and_rejects_tampered_comple
     same_content["dirty_digest"] = "c" * 64
     same_content["source_digest"] = "d" * 64
 
-    ok, reason = WIZARD_MANIFEST.validate(
-        payload,
-        output_dir=tmp_path,
-        expected_surfaces=filenames,
-        now=datetime(2026, 7, 18, 4, 1, tzinfo=UTC),
-        refresh_source_identity=False,
-        current_source_identity=same_content,
-    )
+    ok, reason = _validate(tmp_path, payload, same_content, filenames)
     assert ok is True, reason
 
     stale_content = deepcopy(identity)
     stale_content["source_content_digest"] = "0" * 64
-    ok, reason = WIZARD_MANIFEST.validate(
-        payload,
-        output_dir=tmp_path,
-        expected_surfaces=filenames,
-        now=datetime(2026, 7, 18, 4, 1, tzinfo=UTC),
-        refresh_source_identity=False,
-        current_source_identity=stale_content,
-    )
+    ok, reason = _validate(tmp_path, payload, stale_content, filenames)
     assert ok is False
     assert "stale (source_content_digest)" in reason.lower()
 
     payload["capture_session"]["source_digest_at_completion"] = "0" * 64
-    ok, reason = WIZARD_MANIFEST.validate(
-        payload,
-        output_dir=tmp_path,
-        expected_surfaces=filenames,
-        now=datetime(2026, 7, 18, 4, 1, tzinfo=UTC),
-        refresh_source_identity=False,
-        current_source_identity=identity,
-    )
+    ok, reason = _validate(tmp_path, payload, identity, filenames)
     assert ok is False
     assert "capture completion" in reason.lower()
 
@@ -179,7 +158,7 @@ def test_data_import_manifest_rejects_source_mutation_during_capture(tmp_path) -
             source_identity=identity,
             source_identity_at_start=changed_at_start,
             capture_started_at=datetime(2026, 7, 18, 4, 0, tzinfo=UTC),
-            generated_at=datetime(2026, 7, 18, 4, 1, tzinfo=UTC),
+            generated_at=_GENERATED_AT,
             qt_platform="xcb",
             session_id="changed-source",
         )
@@ -190,7 +169,9 @@ def wizard_capture(monkeypatch, tmp_path):
     """Substitute Git and Xvfb only, keeping the real manifest and disk operations."""
     identity = _source_identity()
 
-    def current_source(_root, *, refresh):
+    @cache
+    def current_source(_root):
+        assert _root == str(ROOT.resolve())
         return dict(identity)
 
     def capture(specs, staging):
@@ -199,8 +180,9 @@ def wizard_capture(monkeypatch, tmp_path):
             path.parent.mkdir(parents=True, exist_ok=True)
             Image.new("RGB", spec.expected_size, (35, 70, index)).save(path)
 
-    monkeypatch.setattr(capture_script, "collect_source_identity", current_source)
-    monkeypatch.setattr(capture_artifacts, "collect_source_identity", current_source)
+    monkeypatch.setattr(
+        capture_artifacts, "_collect_source_identity_cached", current_source
+    )
     monkeypatch.setattr(capture_script, "_capture_specs_in_process", capture)
 
     def capture_all(staging, source_digest):
@@ -211,7 +193,6 @@ def wizard_capture(monkeypatch, tmp_path):
     monkeypatch.setattr(
         capture_script, "_capture_specs_in_isolated_processes", capture_all
     )
-    monkeypatch.setattr(capture_script.QApplication, "platformName", lambda: "xcb")
     return tmp_path / "canonical", identity
 
 
@@ -281,6 +262,7 @@ def test_only_preserves_earlier_batches_and_publishes_manifest_last(
         return rename(source, target)
 
     monkeypatch.setattr(type(output), "replace", track_manifest)
+    monkeypatch.setattr(capture_script.QApplication, "platformName", lambda: "xcb")
     args = ["--output-dir", str(output)]
     assert capture_script.main([*args, "--only", first, "--only", last]) == 0
     assert published == [{first, last, earlier.name}]
