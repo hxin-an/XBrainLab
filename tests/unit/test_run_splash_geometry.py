@@ -82,18 +82,6 @@ class _SplashStub:
         self.finished_with = window
 
 
-class _WindowLifetimeStub:
-    def __init__(self) -> None:
-        self.attributes: list[tuple[Qt.WidgetAttribute, bool]] = []
-
-    def setAttribute(
-        self,
-        attribute: Qt.WidgetAttribute,
-        enabled: bool,
-    ) -> None:
-        self.attributes.append((attribute, enabled))
-
-
 def _assert_splash_branding(image):
     background = image.pixelColor(20, 20)
     changed_pixels = sum(
@@ -177,12 +165,14 @@ def test_main_window_is_presented_after_splash_finishes(qapp, qtbot, monkeypatch
     assert calls[:2] == ["raise", "activate"]
 
 
-def test_product_entrypoint_configures_native_window_disposal() -> None:
-    window = _WindowLifetimeStub()
-
+def test_product_entrypoint_configures_native_window_disposal(qtbot) -> None:
+    window = QMainWindow()
+    qtbot.addWidget(window)
+    assert not window.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
     _configure_product_window_lifetime(window)
-
-    assert window.attributes == [(Qt.WidgetAttribute.WA_DeleteOnClose, True)]
+    assert window.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    with qtbot.waitSignal(window.destroyed):
+        window.close()
 
 
 def test_startup_smoke_close_delay_is_explicit_and_bounded() -> None:

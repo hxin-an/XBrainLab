@@ -14,10 +14,7 @@ from XBrainLab.backend.application.resource_preflight import (
     ResourceConfirmationChallenge,
     ResourcePreflightView,
 )
-from XBrainLab.backend.application.training_runtime import (
-    TrainingCommandRuntimePort,
-    TrainingRuntimeContext,
-)
+from XBrainLab.backend.application.training_runtime import StudyTrainingRuntime
 from XBrainLab.backend.application.training_service import TrainingCommandService
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import (
@@ -45,11 +42,11 @@ def _required_receipt(
     return receipt
 
 
-class _TrainingProbe:
+class _TrainingProbe(StudyTrainingRuntime):
     trainer_identity = "agent-receipt-training-probe"
 
-    def __init__(self, resource_runtime: TrainingCommandRuntimePort) -> None:
-        self._resource_runtime = resource_runtime
+    def __init__(self, study: Study) -> None:
+        super().__init__(study)
         self.preflight_revision = 1
         self.start_count = 0
         self._terminal_outcome = TrainingTerminalOutcome(
@@ -73,39 +70,6 @@ class _TrainingProbe:
         )
         return self.start_count
 
-    def resource_context(self) -> TrainingRuntimeContext:
-        return self._resource_runtime.resource_context()
-
-    def stop_training(self, *, wait_timeout: float | None = None) -> bool:
-        del wait_timeout
-        run = self._terminal_outcome.run
-        if run is None:
-            return False
-        self._terminal_outcome = TrainingTerminalOutcome(
-            state=TrainingOutcomeState.CANCELLED,
-            run=run,
-        )
-        return True
-
-    def wait_for_training_completion(
-        self,
-        *,
-        expected_trainer_identity: str | None = None,
-        expected_run: TrainingRunIdentity | None = None,
-        timeout: float | None = None,
-    ) -> bool:
-        del timeout
-        run = self._terminal_outcome.run
-        return bool(
-            self._terminal_outcome.is_terminal
-            and run is not None
-            and (expected_run is None or expected_run == run)
-            and (
-                expected_trainer_identity is None
-                or run.trainer_id == expected_trainer_identity
-            )
-        )
-
     def terminal_outcome(self) -> TrainingTerminalOutcome:
         return self._terminal_outcome
 
@@ -119,7 +83,7 @@ def _training_receipt_runtime(
 ]:
     study = Study()
     service = configured_trial_split(study, training_mode="individual")
-    probe = _TrainingProbe(service.training_runtime)
+    probe = _TrainingProbe(study)
     service.training_commands = TrainingCommandService(
         training=probe,
         training_runtime=probe,

@@ -227,9 +227,10 @@ def test_reserved_response_profile_uses_real_chat_path_without_granite(
         encoding="utf-8",
     )
     with _diagnostic_chat(qtbot, str(script_path)) as (window, manager, panel, runtime):
-        assert panel.debug_mode is not None
+        debug = panel.debug_mode
+        assert debug is not None
         qtbot.mouseClick(panel.send_btn, Qt.MouseButton.LeftButton)
-        qtbot.waitUntil(lambda: panel.debug_mode.index == 1, timeout=10_000)
+        qtbot.waitUntil(lambda: debug.index == 1, timeout=10_000)
         response = manager.chat_controller.get_typed_history()[-1]
         assert response.content == "Choose one preprocessing action first."
         assert response.presentation_kind is ChatMessagePresentationKind.ASSISTANT
@@ -237,9 +238,9 @@ def test_reserved_response_profile_uses_real_chat_path_without_granite(
         assert panel.send_btn.isEnabled()
 
         qtbot.mouseClick(panel.send_btn, Qt.MouseButton.LeftButton)
-        qtbot.waitUntil(lambda: panel.debug_mode.index == 2, timeout=10_000)
+        qtbot.waitUntil(lambda: debug.index == 2, timeout=10_000)
         assert window.opened_indices == [0]
-        assert panel.debug_mode.is_complete
+        assert panel.debug_mode is debug and debug.is_complete
         assert runtime.current.backend_mode == "diagnostic"
 
 
@@ -247,16 +248,17 @@ def test_contract_failure_profile_advances_only_on_real_terminals(qtbot):
     """The empty-state profile runs through the real no-model frontend boundary."""
     profile = "scripts/validation/agent_tool_walkthrough/contract-failures.json"
     with _diagnostic_chat(qtbot, profile) as (window, manager, panel, runtime):
-        assert panel.debug_mode is not None
-        total = len(panel.debug_mode.calls)
+        debug = panel.debug_mode
+        assert debug is not None
+        total = len(debug.calls)
         for expected_index in range(1, total + 1):
             assert panel.send_btn.isEnabled()
             qtbot.mouseClick(panel.send_btn, Qt.MouseButton.LeftButton)
             qtbot.waitUntil(
-                lambda value=expected_index: panel.debug_mode.index == value,
+                lambda value=expected_index: debug.index == value,
                 timeout=10_000,
             )
-        assert panel.debug_mode.is_complete
+        assert panel.debug_mode is debug and debug.is_complete
         assert runtime.current.backend_mode == "diagnostic"
         assert window.opened_indices == [0, 1]
         dataset_terminal = next(

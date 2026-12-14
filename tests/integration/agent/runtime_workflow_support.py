@@ -18,7 +18,9 @@ from XBrainLab.llm.agent.runtime_state import (
 from XBrainLab.llm.agent.turn import (
     AssistantGenerationDispatchAcknowledgement,
     AssistantGenerationDispatchPhase,
+    AssistantGenerationRequest,
 )
+from XBrainLab.llm.agent.worker import AgentWorker
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
     AssistantRuntimeLaunchSpec,
@@ -53,6 +55,19 @@ def acknowledge_generation(worker, generation_id):
                 generation_id=generation_id, phase=phase
             )
         )
+
+
+class OfflineWorker(AgentWorker):
+    """Acknowledge dispatch without loading a model. Tests provide the reply."""
+
+    def initialize_agent(self, launch_spec: AssistantRuntimeLaunchSpec) -> None:
+        pass
+
+    def reinitialize_agent(self, launch_spec: AssistantRuntimeLaunchSpec) -> None:
+        pass
+
+    def generate_from_messages(self, request: AssistantGenerationRequest) -> None:
+        acknowledge_generation(self, request.generation_id)
 
 
 def synthetic_montage():

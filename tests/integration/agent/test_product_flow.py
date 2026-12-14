@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -18,7 +18,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tests.integration.agent.runtime_workflow_support import acknowledge_generation
+from tests.integration.agent.runtime_workflow_support import OfflineWorker
 from tests.integration.data_interpretation_support import (
     import_recording_through_interpretation,
 )
@@ -39,40 +39,10 @@ from XBrainLab.llm.agent.turn import (
     AssistantGenerationDispatchPhase,
     AssistantGenerationEvent,
     AssistantGenerationEventPhase,
-    AssistantGenerationRequest,
-    AssistantGenerationStopAcknowledgement,
-    AssistantGenerationStopRequest,
     AssistantTurnCorrelation,
     AssistantTurnRequest,
 )
-from XBrainLab.llm.agent.worker import AgentWorker
 from XBrainLab.ui.chat.controller import ChatController
-
-
-class _NoopWorker(AgentWorker):
-    """Real worker contract with inference suppressed for product-language tests."""
-
-    def initialize_agent(self) -> None:
-        return None
-
-    def generate_from_messages(self, _request: AssistantGenerationRequest) -> None:
-        acknowledge_generation(self, _request.generation_id)
-
-    def reinitialize_agent(self, _mode: str) -> None:
-        return None
-
-    def cancel_generation(self, request: AssistantGenerationStopRequest) -> None:
-        self.generation_stop_finished.emit(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=request.generation_id,
-                stopped=True,
-            )
-        )
-
-    def shutdown(self, wait_ms: int = 0) -> bool:
-        del wait_ms
-        self.shutdown_finished.emit(True)
-        return True
 
 
 @dataclass
@@ -119,42 +89,41 @@ class ProductHarness:
 
 
 @pytest.fixture
-def product_harness(qtbot) -> Iterator[ProductHarness]:
+def product_harness(request, qtbot) -> ProductHarness:
     statuses: list[str] = []
     generation_events: list[AssistantGenerationEvent] = []
-    with patch("XBrainLab.llm.agent.controller.AgentWorker", _NoopWorker):
-        rag_lifecycle = EmptyRagLifecycle()
-        controller = LLMController(Study(), rag_lifecycle=rag_lifecycle)
-        chat = ChatController()
+    controller = LLMController(
+        Study(), worker_factory=OfflineWorker, rag_lifecycle=EmptyRagLifecycle()
+    )
+    request.addfinalizer(lambda: close_controller_and_wait(controller, qtbot))
+    chat = ChatController()
 
-        controller.response_presentation_ready.connect(
-            lambda presentation: chat.add_agent_message(presentation.text)
-        )
-        controller.generation_event.connect(generation_events.append)
-        controller.generation_event.connect(
-            lambda event: chat.set_processing(True)
-            if isinstance(event, AssistantGenerationEvent)
-            and event.phase is AssistantGenerationEventPhase.STARTED
-            else None
-        )
-        controller.processing_finished.connect(lambda: chat.set_processing(False))
-        controller.status_update.connect(statuses.append)
+    controller.response_presentation_ready.connect(
+        lambda presentation: chat.add_agent_message(presentation.text)
+    )
+    controller.generation_event.connect(generation_events.append)
+    controller.generation_event.connect(
+        lambda event: chat.set_processing(True)
+        if isinstance(event, AssistantGenerationEvent)
+        and event.phase is AssistantGenerationEventPhase.STARTED
+        else None
+    )
+    controller.processing_finished.connect(lambda: chat.set_processing(False))
+    controller.status_update.connect(statuses.append)
 
-        yield ProductHarness(
-            controller=controller,
-            chat=chat,
-            statuses=statuses,
-            generation_events=generation_events,
-            wait_for_generation_start=lambda: qtbot.waitUntil(
-                lambda: (
-                    controller._turn_orchestrator.dispatch_phase
-                    is AssistantGenerationDispatchPhase.STARTED
-                ),
-                timeout=2_000,
+    return ProductHarness(
+        controller=controller,
+        chat=chat,
+        statuses=statuses,
+        generation_events=generation_events,
+        wait_for_generation_start=lambda: qtbot.waitUntil(
+            lambda: (
+                controller._turn_orchestrator.dispatch_phase
+                is AssistantGenerationDispatchPhase.STARTED
             ),
-        )
-
-        close_controller_and_wait(controller, qtbot)
+            timeout=2_000,
+        ),
+    )
 
 
 def _tool_json(name: str, parameters: dict) -> str:

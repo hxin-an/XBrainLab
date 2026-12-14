@@ -10,9 +10,9 @@ from collections import deque
 from typing import Any
 
 import pytest
-from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import pyqtSlot
 
-from tests.integration.agent.runtime_workflow_support import acknowledge_generation
+from tests.integration.agent.runtime_workflow_support import OfflineWorker
 from tests.qt_lifecycle import EmptyRagLifecycle, close_controller_and_wait
 from XBrainLab.backend.application import CommandName
 from XBrainLab.backend.study import Study
@@ -22,8 +22,6 @@ from XBrainLab.llm.agent.tool_execution_coordinator import (
 )
 from XBrainLab.llm.agent.turn import (
     AssistantGenerationRequest,
-    AssistantGenerationStopAcknowledgement,
-    AssistantGenerationStopRequest,
     AssistantTurnCorrelation,
     AssistantTurnRequest,
 )
@@ -36,19 +34,7 @@ from XBrainLab.llm.core.generation import GenerationProfile
 _IMPORT_PROPOSAL = '{"tool_name":"import_eeg_data","parameters":{}}'
 
 
-class _ScriptedWorker(QObject):
-    """Qt worker seam that emits complete scripted generations."""
-
-    generation_finished = pyqtSignal(int, list)
-    generation_chunk_received = pyqtSignal(int, str)
-    generation_error = pyqtSignal(int, str)
-    generation_dispatch_acknowledged = pyqtSignal(object)
-    error = pyqtSignal(str)
-    log = pyqtSignal(str)
-    generation_stop_finished = pyqtSignal(object)
-    shutdown_finished = pyqtSignal(bool)
-    runtime_snapshot_changed = pyqtSignal(object)
-
+class _ScriptedWorker(OfflineWorker):
     def __init__(self, outputs: list[str]) -> None:
         super().__init__()
         self._outputs = deque(outputs)
@@ -60,13 +46,9 @@ class _ScriptedWorker(QObject):
         return len(self.messages)
 
     @pyqtSlot(object)
-    def initialize_agent(self, _launch_spec: object) -> None:
-        return None
-
-    @pyqtSlot(object)
     def generate_from_messages(self, request: AssistantGenerationRequest) -> None:
         assert isinstance(request, AssistantGenerationRequest)
-        acknowledge_generation(self, request.generation_id)
+        super().generate_from_messages(request)
         messages = request.to_model_messages()
         self.messages.append([dict(message) for message in messages])
         self.profiles.append(request.generation_profile)
@@ -81,25 +63,6 @@ class _ScriptedWorker(QObject):
             self._outputs.popleft(),
         )
         self.generation_finished.emit(request.generation_id, [])
-
-    @pyqtSlot(object)
-    def reinitialize_agent(self, _launch_spec: object) -> None:
-        return None
-
-    @pyqtSlot(object)
-    def cancel_generation(self, request: AssistantGenerationStopRequest) -> None:
-        self.generation_stop_finished.emit(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=request.generation_id,
-                stopped=True,
-            )
-        )
-
-    @pyqtSlot()
-    def shutdown(self, wait_ms: int = 0) -> bool:
-        del wait_ms
-        self.shutdown_finished.emit(True)
-        return True
 
 
 class _RecordingExecutionCoordinator(ToolExecutionCoordinator):
@@ -133,16 +96,21 @@ class _RecordingExecutionCoordinator(ToolExecutionCoordinator):
         )
 
 
-def _controller_with_script(
-    outputs: list[str],
-) -> tuple[LLMController, _ScriptedWorker, _RecordingExecutionCoordinator]:
-    worker = _ScriptedWorker(outputs)
-    controller = LLMController(
-        Study(), worker_factory=lambda: worker, rag_lifecycle=EmptyRagLifecycle()
-    )
-    coordinator = _RecordingExecutionCoordinator(controller)
-    controller._tool_execution_coordinator = coordinator
-    return controller, worker, coordinator
+@pytest.fixture
+def scripted_controller(request, qtbot):
+    def start(
+        outputs: list[str],
+    ) -> tuple[LLMController, _ScriptedWorker, _RecordingExecutionCoordinator]:
+        worker = _ScriptedWorker(outputs)
+        controller = LLMController(
+            Study(), worker_factory=lambda: worker, rag_lifecycle=EmptyRagLifecycle()
+        )
+        request.addfinalizer(lambda: close_controller_and_wait(controller, qtbot))
+        coordinator = _RecordingExecutionCoordinator(controller)
+        controller._tool_execution_coordinator = coordinator
+        return controller, worker, coordinator
+
+    return start
 
 
 def _submit_user_turn(
@@ -172,12 +140,11 @@ def _submit_user_turn(
 )
 def test_malformed_tool_envelopes_stop_after_one_repair_without_execution(
     qtbot,
+    scripted_controller,
     malformed,
 ):
     valid = _IMPORT_PROPOSAL
-    controller, worker, coordinator = _controller_with_script(
-        [malformed, malformed, valid]
-    )
+    controller, worker, coordinator = scripted_controller([malformed, malformed, valid])
     statuses: list[str] = []
     responses: list[str] = []
     controller.status_update.connect(statuses.append)
@@ -185,35 +152,32 @@ def test_malformed_tool_envelopes_stop_after_one_repair_without_execution(
         lambda presentation: responses.append(presentation.text)
     )
 
-    try:
-        _submit_user_turn(controller, "Import EEG data.")
-        qtbot.waitUntil(lambda: not controller.is_processing, timeout=3_000)
+    _submit_user_turn(controller, "Import EEG data.")
+    qtbot.waitUntil(lambda: not controller.is_processing, timeout=3_000)
 
-        assert worker.generation_count == 2
-        assert worker.profiles == [GenerationProfile.STRUCTURED_DECISION] * 2
-        assert controller._tool_attempt_session.retry_count == 1
-        assert controller._tool_attempt_session.execution_count == 0
-        assert coordinator.commands == []
-        assert statuses.count("Invalid assistant action, retrying...") == 1
-        assert statuses[-1] == "Invalid assistant action"
-        assert responses == [
-            "The assistant could not produce a valid assistant action. Try again "
-            "or describe one workflow step more specifically."
-        ]
-        assert all(
-            "exactly tool_name and parameters" in messages[0]["content"]
-            and "No prose, wrappers or code fences" in messages[0]["content"]
-            for messages in worker.messages[1:]
-        )
-        assert "FORMAT CORRECTION REQUIRED" not in worker.messages[0][0]["content"]
-        assert all(
-            messages[0]["content"].count("FORMAT CORRECTION REQUIRED") == 1
-            and "FORMAT CORRECTION REQUIRED" not in messages[1]["content"]
-            for messages in worker.messages[1:]
-        )
-        assert "one JSON object" in worker.messages[1][0]["content"]
-    finally:
-        close_controller_and_wait(controller, qtbot)
+    assert worker.generation_count == 2
+    assert worker.profiles == [GenerationProfile.STRUCTURED_DECISION] * 2
+    assert controller._tool_attempt_session.retry_count == 1
+    assert controller._tool_attempt_session.execution_count == 0
+    assert coordinator.commands == []
+    assert statuses.count("Invalid assistant action, retrying...") == 1
+    assert statuses[-1] == "Invalid assistant action"
+    assert responses == [
+        "The assistant could not produce a valid assistant action. Try again "
+        "or describe one workflow step more specifically."
+    ]
+    assert all(
+        "exactly tool_name and parameters" in messages[0]["content"]
+        and "No prose, wrappers or code fences" in messages[0]["content"]
+        for messages in worker.messages[1:]
+    )
+    assert "FORMAT CORRECTION REQUIRED" not in worker.messages[0][0]["content"]
+    assert all(
+        messages[0]["content"].count("FORMAT CORRECTION REQUIRED") == 1
+        and "FORMAT CORRECTION REQUIRED" not in messages[1]["content"]
+        for messages in worker.messages[1:]
+    )
+    assert "one JSON object" in worker.messages[1][0]["content"]
 
 
 @pytest.mark.parametrize("after_format_retry", (False, True))
@@ -228,59 +192,54 @@ def test_malformed_tool_envelopes_stop_after_one_repair_without_execution(
     ),
 )
 def test_multiple_objects_never_reach_execution_or_create_pending_request(
-    qtbot, after_format_retry, user_text, second
+    qtbot, scripted_controller, after_format_retry, user_text, second
 ):
     outputs = ['{"tool_name":'] if after_format_retry else []
     outputs.extend([f"{_IMPORT_PROPOSAL}\n{second}", _IMPORT_PROPOSAL])
-    controller, worker, coordinator = _controller_with_script(outputs)
+    controller, worker, coordinator = scripted_controller(outputs)
     responses = []
     controller.response_presentation_ready.connect(responses.append)
 
-    try:
-        _submit_user_turn(controller, user_text)
-        qtbot.waitUntil(
-            lambda: not controller.is_processing or coordinator.commands != [],
-            timeout=3_000,
-        )
+    _submit_user_turn(controller, user_text)
+    qtbot.waitUntil(
+        lambda: not controller.is_processing or coordinator.commands != [],
+        timeout=3_000,
+    )
 
-        assert worker.generation_count == 1 + int(after_format_retry)
-        assert controller._tool_attempt_session.retry_count == 0
-        assert controller._tool_attempt_session.execution_count == 0
-        assert coordinator.commands == []
-        assert not controller.pending_interactions.has_pending
-        assert controller.pending_interactions.workflow_handoff is None
-        assert len(responses) == 1
-        assert "one action at a time" in responses[0].text
-    finally:
-        close_controller_and_wait(controller, qtbot)
+    assert worker.generation_count == 1 + int(after_format_retry)
+    assert controller._tool_attempt_session.retry_count == 0
+    assert controller._tool_attempt_session.execution_count == 0
+    assert coordinator.commands == []
+    assert not controller.pending_interactions.has_pending
+    assert controller.pending_interactions.workflow_handoff is None
+    assert len(responses) == 1
+    assert "one action at a time" in responses[0].text
 
 
 def test_recovered_valid_envelope_reaches_real_execution_coordinator(
     qtbot,
+    scripted_controller,
 ):
     malformed = '```json\n{"tool_name":"import_eeg_data"}\n```'
     valid = _IMPORT_PROPOSAL
-    controller, worker, coordinator = _controller_with_script([malformed, valid])
+    controller, worker, coordinator = scripted_controller([malformed, valid])
 
-    try:
-        _submit_user_turn(controller, "Import EEG data.")
-        qtbot.waitUntil(
-            lambda: controller._tool_attempt_session.execution_count == 1,
-            timeout=3_000,
-        )
+    _submit_user_turn(controller, "Import EEG data.")
+    qtbot.waitUntil(
+        lambda: controller._tool_attempt_session.execution_count == 1,
+        timeout=3_000,
+    )
 
-        assert worker.generation_count == 2
-        assert worker.profiles == [GenerationProfile.STRUCTURED_DECISION] * 2
-        assert worker.messages[1][-1] == worker.messages[0][-1]
-        assert malformed not in str(worker.messages[1])
-        assert controller._tool_attempt_session.execution_count == 1
-        assert coordinator.commands == ["import_eeg_data"]
-        handoff = controller.pending_interactions.workflow_handoff
-        assert handoff is not None
-        assert handoff.command is CommandName.SCAN_SOURCE
-        assert controller.is_processing is True
-    finally:
-        close_controller_and_wait(controller, qtbot)
+    assert worker.generation_count == 2
+    assert worker.profiles == [GenerationProfile.STRUCTURED_DECISION] * 2
+    assert worker.messages[1][-1] == worker.messages[0][-1]
+    assert malformed not in str(worker.messages[1])
+    assert controller._tool_attempt_session.execution_count == 1
+    assert coordinator.commands == ["import_eeg_data"]
+    handoff = controller.pending_interactions.workflow_handoff
+    assert handoff is not None
+    assert handoff.command is CommandName.SCAN_SOURCE
+    assert controller.is_processing is True
 
 
 def _cancel_import_handoff(controller, handoff, qtbot):
@@ -298,6 +257,7 @@ def _cancel_import_handoff(controller, handoff, qtbot):
 @pytest.mark.parametrize("fenced", (False, True))
 def test_parsed_import_handoff_executes_once_despite_recovery_or_duplicate_finish(
     qtbot,
+    scripted_controller,
     malformed_count: int,
     fenced: bool,
 ) -> None:
@@ -306,99 +266,93 @@ def test_parsed_import_handoff_executes_once_despite_recovery_or_duplicate_finis
     valid = _IMPORT_PROPOSAL
     if fenced:
         valid = f"```json\n{valid}\n```"
-    controller, worker, coordinator = _controller_with_script(
+    controller, worker, coordinator = scripted_controller(
         [malformed] * malformed_count + [valid]
     )
     terminals = []
     controller.turn_finished.connect(terminals.append)
 
-    try:
-        _submit_user_turn(controller, "Import EEG data.")
+    _submit_user_turn(controller, "Import EEG data.")
+    qtbot.waitUntil(
+        lambda: controller.pending_interactions.workflow_handoff is not None,
+        timeout=3_000,
+    )
+    handoff = controller.pending_interactions.workflow_handoff
+    assert handoff is not None
+    assert worker.generation_count == malformed_count + 1
+    assert coordinator.commands == ["import_eeg_data"]
+    assert controller._tool_attempt_session.execution_count == 1
+
+    # This is the real worker signal, replayed after its generation already
+    # reached a pending UI handoff. It must not parse or execute again.
+    worker.generation_finished.emit(malformed_count + 1, [])
+    qtbot.wait(20)
+    assert controller.pending_interactions.workflow_handoff is handoff
+    assert coordinator.commands == ["import_eeg_data"]
+    assert controller._tool_attempt_session.execution_count == 1
+    assert len(terminals) == 0
+
+    _cancel_import_handoff(controller, handoff, qtbot)
+    assert len(terminals) == 1
+    assert controller.pending_interactions.workflow_handoff is None
+    assert coordinator.commands == ["import_eeg_data"]
+
+
+def test_same_import_action_in_three_fresh_turns_never_accumulates_a_loop(
+    qtbot,
+    scripted_controller,
+) -> None:
+    """Repeat across user turns is legal; each fresh turn still owns one action."""
+    valid = _IMPORT_PROPOSAL
+    controller, worker, coordinator = scripted_controller([valid, valid, valid])
+    terminals = []
+    controller.turn_finished.connect(terminals.append)
+
+    for generation in range(1, 4):
+        _submit_user_turn(
+            controller,
+            "Import EEG data.",
+            generation=generation,
+        )
         qtbot.waitUntil(
             lambda: controller.pending_interactions.workflow_handoff is not None,
             timeout=3_000,
         )
         handoff = controller.pending_interactions.workflow_handoff
         assert handoff is not None
-        assert worker.generation_count == malformed_count + 1
-        assert coordinator.commands == ["import_eeg_data"]
+        assert coordinator.commands == ["import_eeg_data"] * generation
         assert controller._tool_attempt_session.execution_count == 1
-
-        # This is the real worker signal, replayed after its generation already
-        # reached a pending UI handoff. It must not parse or execute again.
-        worker.generation_finished.emit(malformed_count + 1, [])
-        qtbot.wait(20)
-        assert controller.pending_interactions.workflow_handoff is handoff
-        assert coordinator.commands == ["import_eeg_data"]
-        assert controller._tool_attempt_session.execution_count == 1
-        assert len(terminals) == 0
 
         _cancel_import_handoff(controller, handoff, qtbot)
-        assert len(terminals) == 1
-        assert controller.pending_interactions.workflow_handoff is None
-        assert coordinator.commands == ["import_eeg_data"]
-    finally:
-        close_controller_and_wait(controller, qtbot)
+        assert len(terminals) == generation
 
-
-def test_same_import_action_in_three_fresh_turns_never_accumulates_a_loop(
-    qtbot,
-) -> None:
-    """Repeat across user turns is legal; each fresh turn still owns one action."""
-    valid = _IMPORT_PROPOSAL
-    controller, worker, coordinator = _controller_with_script([valid, valid, valid])
-    terminals = []
-    controller.turn_finished.connect(terminals.append)
-
-    try:
-        for generation in range(1, 4):
-            _submit_user_turn(
-                controller,
-                "Import EEG data.",
-                generation=generation,
-            )
-            qtbot.waitUntil(
-                lambda: controller.pending_interactions.workflow_handoff is not None,
-                timeout=3_000,
-            )
-            handoff = controller.pending_interactions.workflow_handoff
-            assert handoff is not None
-            assert coordinator.commands == ["import_eeg_data"] * generation
-            assert controller._tool_attempt_session.execution_count == 1
-
-            _cancel_import_handoff(controller, handoff, qtbot)
-            assert len(terminals) == generation
-
-        assert worker.generation_count == 3
-        assert coordinator.commands == ["import_eeg_data"] * 3
-    finally:
-        close_controller_and_wait(controller, qtbot)
+    assert worker.generation_count == 3
+    assert coordinator.commands == ["import_eeg_data"] * 3
 
 
 @pytest.mark.parametrize("fenced", (False, True))
-def test_adjacent_objects_never_execute_even_inside_one_fence(qtbot, fenced):
+def test_adjacent_objects_never_execute_even_inside_one_fence(
+    qtbot, scripted_controller, fenced
+):
     action = _IMPORT_PROPOSAL
     multiple = f"{action}\n{action}"
     if fenced:
         multiple = f"```json\n{multiple}\n```"
-    controller, worker, coordinator = _controller_with_script([multiple])
+    controller, worker, coordinator = scripted_controller([multiple])
     responses = []
     controller.response_presentation_ready.connect(responses.append)
-    try:
-        _submit_user_turn(controller, "Import EEG data.")
-        qtbot.waitUntil(lambda: not controller.is_processing, timeout=3_000)
-        assert worker.generation_count == 1
-        assert controller._tool_attempt_session.retry_count == 0
-        assert coordinator.commands == []
-        assert controller.pending_interactions.workflow_handoff is None
-        assert len(responses) == 1
-        assert "one action at a time" in responses[0].text
-    finally:
-        close_controller_and_wait(controller, qtbot)
+    _submit_user_turn(controller, "Import EEG data.")
+    qtbot.waitUntil(lambda: not controller.is_processing, timeout=3_000)
+    assert worker.generation_count == 1
+    assert controller._tool_attempt_session.retry_count == 0
+    assert coordinator.commands == []
+    assert controller.pending_interactions.workflow_handoff is None
+    assert len(responses) == 1
+    assert "one action at a time" in responses[0].text
 
 
-def test_synchronous_handoff_resolution_completes_once(qtbot):
-    controller, worker, coordinator = _controller_with_script([_IMPORT_PROPOSAL])
+def test_synchronous_handoff_resolution_completes_once(qtbot, scripted_controller):
+    controller, worker, coordinator = scripted_controller([_IMPORT_PROPOSAL])
     terminals = []
     completions = []
 
@@ -412,14 +366,11 @@ def test_synchronous_handoff_resolution_completes_once(qtbot):
     controller.workflow_ui_handoff_requested.connect(cancel)
     controller.turn_finished.connect(terminals.append)
     controller.processing_finished.connect(lambda: completions.append(True))
-    try:
-        _submit_user_turn(controller, "Import EEG data.")
-        qtbot.waitUntil(lambda: bool(terminals), timeout=3_000)
+    _submit_user_turn(controller, "Import EEG data.")
+    qtbot.waitUntil(lambda: bool(terminals), timeout=3_000)
 
-        assert worker.generation_count == 1
-        assert coordinator.commands == ["import_eeg_data"]
-        assert not controller.pending_interactions.has_pending
-        assert [terminal.outcome for terminal in terminals] == ["cancelled"]
-        assert completions == [True]
-    finally:
-        close_controller_and_wait(controller, qtbot)
+    assert worker.generation_count == 1
+    assert coordinator.commands == ["import_eeg_data"]
+    assert not controller.pending_interactions.has_pending
+    assert [terminal.outcome for terminal in terminals] == ["cancelled"]
+    assert completions == [True]

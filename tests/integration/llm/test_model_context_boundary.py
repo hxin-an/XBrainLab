@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from unittest.mock import MagicMock, patch
 
 import pytest
-import torch
+from torch import LongTensor
 
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.study import Study
@@ -96,9 +96,7 @@ class _DeterministicContextTokenizer:
     ) -> _TensorBatch:
         assert return_tensors == "pt"
         assert add_special_tokens is False
-        return _TensorBatch(
-            input_ids=torch.tensor([self._token_ids(prompt)], dtype=torch.long)
-        )
+        return _TensorBatch(input_ids=LongTensor([self._token_ids(prompt)]))
 
 
 @pytest.fixture(scope="module")
@@ -349,7 +347,9 @@ def test_assembler_byte_budget_keeps_only_unchanged_whole_examples(monkeypatch):
         for rank in range(2)
     ]
     # Use the actual sanitized records as retrieval would supply them.
-    examples = list(decode_untrusted_context(encode_untrusted_context(examples)))
+    decoded = decode_untrusted_context(encode_untrusted_context(examples))
+    assert decoded is not None
+    examples = list(decoded)
     assembler = ContextAssembler({}, Study())
     history = [{"role": "user", "content": "What is a bandpass?"}]
     required = assembler.get_messages(history)
