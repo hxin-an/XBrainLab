@@ -708,15 +708,15 @@ class VisualizationPanel(BasePanel):
             # the selection before the ledger delivers the coherent retry.
             return
 
+        self._sync_result_choices()
+        self.on_update()
+
+    def _sync_result_choices(self) -> None:
+        """Populate selectors from the accepted publication before rendering."""
         if self._query_block() is not None:
             self._clear_plan_controls()
-            self.on_update()
             return
 
-        previous_plan = self.plan_combo.currentData()
-        previous_plan_text = self.plan_combo.currentText()
-        previous_run = self.run_combo.currentData()
-        previous_run_text = self.run_combo.currentText()
         publication = self._application_view_publication
         previous_choices = self._choices
         self._choices = (
@@ -733,18 +733,20 @@ class VisualizationPanel(BasePanel):
         select_combo_option(
             self.plan_combo,
             self._choices.folds,
-            self._choices.newest_group(previous_choices) or previous_plan,
-            previous_plan_text,
-        )
-        self.on_plan_changed(
+            self._choices.newest_group(previous_choices)
+            or self.plan_combo.currentData(),
             self.plan_combo.currentText(),
-            preferred_run=previous_run,
-            preferred_run_text=previous_run_text,
+        )
+        self._sync_run_choices(
+            self.run_combo.currentData(), self.run_combo.currentText()
         )
 
-    def on_plan_changed(self, text, preferred_run=None, preferred_run_text=""):
-        """Update Run combo when Plan changes."""
-        del text
+    def on_plan_changed(self, _index):
+        """A user-selected plan starts with its default run."""
+        self._sync_run_choices()
+        self.on_update()
+
+    def _sync_run_choices(self, preferred_run=None, preferred_run_text=""):
         plan = self.plan_combo.currentData()
         options = (
             self._choices.runs.get(plan, ())
@@ -755,7 +757,6 @@ class VisualizationPanel(BasePanel):
         if preferred_run != self.run_combo.currentData():
             self._reset_subject_choices()
         self._refresh_selection_actions()
-        self.on_update()
 
     def _reset_subject_choices(self) -> None:
         with QSignalBlocker(self.subject_combo):
@@ -1047,10 +1048,11 @@ class VisualizationPanel(BasePanel):
         coverage: dict[str, SaliencyMethodCoverageSnapshot] | None,
     ) -> bool:
         """Display the query or selected-view block and settle the waiting compute."""
-        if self._query_block() is not None:
+        block = self._query_block()
+        if block is not None:
             self._sync_method_options({})
             message = self._application_query_message()
-            if self._query_block() == "readiness":
+            if block == "readiness":
                 view.show_message(message)
             else:
                 view.show_error(message)
@@ -1087,23 +1089,10 @@ class VisualizationPanel(BasePanel):
         )
         if isinstance(current_widget, BaseSaliencyView):
             current_widget.set_detail_interactions_enabled(display_mode == "single")
-        binding = self._native_render_bindings.get(current_widget)
-        if binding is not None:
-            changed = (binding.request, binding.display_key) != (
-                publication_request,
-                display_key,
-            )
-            # A committed render can no longer be cancelled, but its terminal
-            # signal may still be queued. Keep only the latest selection.
-            if not changed or not self._cancel_native_render_binding(current_widget):
-                if (
-                    changed != binding.refresh_after_commit
-                    and self._native_render_bindings.get(current_widget) is binding
-                ):
-                    self._native_render_bindings[current_widget] = replace(
-                        binding, refresh_after_commit=changed
-                    )
-                return
+        if self._awaiting_native_commit(
+            current_widget, publication_request, display_key
+        ):
+            return
         render_publication = self._saliency_render_cache.get(publication_request)
         if render_publication is None:
             self._request_saliency_render(publication_request)
@@ -1870,6 +1859,28 @@ class VisualizationPanel(BasePanel):
         widget.setProperty("renderStatus", status)
         widget.setProperty("indeterminate", status in {"computing", "running"})
         widget.repaint()
+
+    def _awaiting_native_commit(
+        self,
+        widget: _SaliencyView,
+        request: SaliencyRenderRequest,
+        display_key: tuple[object, ...],
+    ) -> bool:
+        """When a render is past cancellation, remember only the latest selection."""
+        binding = self._native_render_bindings.get(widget)
+        if binding is None:
+            return False
+        changed = binding.request != request or binding.display_key != display_key
+        if changed and self._cancel_native_render_binding(widget):
+            return False
+        if (
+            changed != binding.refresh_after_commit
+            and self._native_render_bindings.get(widget) is binding
+        ):
+            self._native_render_bindings[widget] = replace(
+                binding, refresh_after_commit=changed
+            )
+        return True
 
     def _bind_native_render_terminal(
         self,
@@ -2744,15 +2755,7 @@ class VisualizationPanel(BasePanel):
             )
             if not self._application_summary_dirty:
                 self.update_panel()
-            if on_ready is None:
-                return None
-            if (
-                self._application_summary_dirty
-                or self._query_block() is not None
-                or self.saliency_settings_generation() is None
-            ):
-                return InteractionOutcome.blocked(self._application_query_message())
-            return on_ready()
+            return self._resume_summary_action(on_ready)
 
         def accept_error(error: tuple) -> None:
             if self._active_application_summary_request is not request:
@@ -2773,6 +2776,19 @@ class VisualizationPanel(BasePanel):
             self._active_application_summary_request = None
             self._settle_application_query_failure(publication)
         return started
+
+    def _resume_summary_action(
+        self, on_ready: Callable[[], InteractionOutcome] | None
+    ) -> InteractionOutcome | None:
+        if on_ready is None:
+            return None
+        if (
+            self._application_summary_dirty
+            or self._query_block() is not None
+            or self.saliency_settings_generation() is None
+        ):
+            return InteractionOutcome.blocked(self._application_query_message())
+        return on_ready()
 
     def _settle_application_query_failure(
         self,

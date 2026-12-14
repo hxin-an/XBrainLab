@@ -18,6 +18,7 @@ from tests.unit.ui.visualization.render_view_spy import (
     NativeInteractor,
     RecordingInteractor,
     current_view,
+    displayed_message,
     expect_view_calls,
     method_coverage,
     observe_render_view,
@@ -356,7 +357,7 @@ def test_publication_runtime_composes_through_active_real_map_view(qtbot, monkey
     publication = ApplicationViewStore(
         result.state, TrainingReadBoundary.no_trainer()
     ).read()
-    spy(service.get_view_publication).return_value = publication
+    monkeypatch.setattr(service, "get_view_publication", lambda: publication)
 
     def execute(command, *, expected_publication_generation=None, **_kwargs):
         assert expected_publication_generation in {None, publication.generation}
@@ -405,7 +406,7 @@ def test_publication_runtime_composes_through_active_real_map_view(qtbot, monkey
     assert panel.tab_map.canvas.isVisibleTo(panel.tab_map)
     panel.tab_map.require_complete_saliency_coverage("Gradient")
     operation = panel.tab_map.property("operationId")
-    spy(service.get_view_publication).return_value = replace(publication, stale=True)
+    publication = replace(publication, stale=True)
     assert not panel._refresh_application_publication()
     assert not panel.tab_map.canvas.isVisibleTo(panel.tab_map)
     assert not panel.tab_map.error_label.isHidden()
@@ -523,7 +524,12 @@ def test_panel_shutdown_fences_all_saliency_views(panel):
 def test_panel_cleanup_fences_late_saliency_worker_callbacks(active_render):
     panel, active, signals = active_render
 
-    with expect_view_calls(panel, "begin_render_shutdown"):
+    with (
+        expect_view_calls(panel, "begin_render_shutdown"),
+        patch.object(
+            panel.tab_map, "show_error", wraps=panel.tab_map.show_error
+        ) as error,
+    ):
         panel.cleanup()
         assert panel._native_render_shutdown_requested
         assert not panel.native_render_work_idle()
@@ -540,7 +546,7 @@ def test_panel_cleanup_fences_late_saliency_worker_callbacks(active_render):
             is OwnedWorkPhase.CANCELLED
         )
         panel.tab_map.update_plot.assert_not_called()
-        panel.tab_map.show_error.assert_not_called()
+        error.assert_not_called()
 
 
 def test_deferred_delete_fences_the_active_render_without_a_close_event(qapp):
@@ -633,12 +639,15 @@ def test_saliency_worker_ownership_lasts_until_finished_callback(
 
 def test_saliency_worker_error_for_fresh_task_finishes_owned_operation(active_render):
     panel, active, signals = active_render
-    signals.error.emit(("RuntimeError", "boom"))
+    view = current_view(panel)
+    with patch.object(view, "show_error", wraps=view.show_error) as error:
+        signals.error.emit(("RuntimeError", "boom"))
+    error.assert_called_once()
+    assert displayed_message(view).startswith("Error: ")
 
     failed = panel._query_port.get_owned_operation(active.operation_id)
     assert failed.phase is OwnedWorkPhase.FAILED
     assert failed.message == "boom"
-    spy(current_view(panel).show_error).assert_called_once()
 
 
 def test_saliency_worker_requeues_active_task_after_its_result_was_discarded(
@@ -1636,7 +1645,8 @@ class TestOnUpdate:
             ), None
 
         current_widget = current_view(panel)
-        spy(current_widget.show_message).reset_mock()
+        assert current_widget is panel.tab_map
+        panel.tab_map.error_label.clear()
         spy(current_widget.update_plot).reset_mock()
 
         with patch.object(
@@ -1652,7 +1662,7 @@ class TestOnUpdate:
             )
 
         spy(current_widget.update_plot).assert_not_called()
-        spy(current_widget.show_message).assert_called_with(
+        assert displayed_message(current_widget) == (
             "Visualization results changed. Refresh Visualization and try again."
         )
         assert panel._application_view_publication is None

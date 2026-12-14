@@ -4,7 +4,7 @@ from contextlib import ExitStack, contextmanager
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from PyQt6.QtWidgets import QWidget
+from PyQt6.QtWidgets import QLabel, QWidget
 
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -72,8 +72,7 @@ def publish_panel_state(
     assert panel._accept_application_publication(publication) is True
     panel.last_application_query = result
     panel._application_summary_dirty = False
-    with patch.object(panel, "on_update"):
-        panel.refresh_combos()
+    panel._sync_result_choices()
     return publication
 
 
@@ -110,7 +109,6 @@ def render_publication(request):
 def panel_render_service(render=render_publication):
     """Use application ownership and inject detached data in place of a trained model."""
     service = ApplicationService()
-    service.get_view_publication = MagicMock(return_value=None)
     service.get_saliency_render = MagicMock(side_effect=render)
     service.saliency_render_work._publish = service.get_saliency_render
     return service
@@ -163,8 +161,21 @@ def expect_view_calls(panel, method):
 def observe_render_view(view):
     """Keep the actual Qt view and its signals. Stop only native plot submission."""
     view.update_plot = MagicMock(spec=view.update_plot)
-    view.show_message = MagicMock(spec=view.show_message, wraps=view.show_message)
-    view.show_error = MagicMock(spec=view.show_error, wraps=view.show_error)
+
+
+def displayed_message(view):
+    """Read the visible status from the actual 2D or 3D view."""
+    if isinstance(view, BaseSaliencyView):
+        label = view.error_label
+    else:
+        assert isinstance(view, Saliency3DPlotWidget)
+        assert view.plot_layout.count() == 1
+        item = view.plot_layout.itemAt(0)
+        assert item is not None
+        label = item.widget()
+        assert isinstance(label, QLabel)
+    assert label.isVisibleTo(view)
+    return label.text()
 
 
 def single_channel_publication(

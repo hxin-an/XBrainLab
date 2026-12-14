@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
 from tests.unit.ui.visualization.render_view_spy import (
     NativeInteractor,
     current_view,
+    displayed_message,
     expect_view_calls,
     method_coverage,
     observe_render_view,
@@ -92,7 +93,6 @@ class StudyHost(QWidget):
 
 def _panel_with_saliency(qtbot, status, coverage=None, *, training_is_running=False):
     panel = _observed_panel(qtbot)
-    panel.refresh_combos()
     publish_panel_state(
         panel,
         _method_result(
@@ -102,14 +102,13 @@ def _panel_with_saliency(qtbot, status, coverage=None, *, training_is_running=Fa
         ),
     )
     current_widget = current_view(panel)
-    spy(current_widget.show_message).reset_mock()
     return panel, current_widget
 
 
-def _clear_view_messages(panel):
+def _observe_view_messages(panel):
     widget = current_view(panel)
-    spy(widget.show_message).reset_mock()
-    spy(widget.show_error).reset_mock()
+    widget.show_message = MagicMock(spec=widget.show_message, wraps=widget.show_message)
+    widget.show_error = MagicMock(spec=widget.show_error, wraps=widget.show_error)
     return widget
 
 
@@ -408,6 +407,9 @@ def test_saliency_render_worker_start_failure_terminalizes_and_allows_retry(
     assert task is not None
     runtime = render_service(panel)
     current_widget = current_view(panel)
+    current_widget.show_error = MagicMock(
+        spec=current_widget.show_error, wraps=current_widget.show_error
+    )
     with patch.object(
         panel_module.PythonThreadWorker,
         "start",
@@ -754,15 +756,17 @@ def test_visualization_panel_clears_result_identity_after_publication_rejection(
 
 @pytest.mark.parametrize("failure", ["runtime-gone", "read-error"])
 def test_visualization_panel_invalidates_rendered_views_on_publication_failure(
-    qtbot, failure
+    qtbot, failure, monkeypatch
 ):
     panel = render_panel(qtbot)
     publish_panel_state(panel, _result_with_run_coverages(_motor_imagery_run()))
     if failure == "runtime-gone":
         panel._query_port = None
     else:
-        spy(render_service(panel).get_view_publication).side_effect = RuntimeError(
-            "publication failed"
+        monkeypatch.setattr(
+            render_service(panel),
+            "get_view_publication",
+            MagicMock(side_effect=RuntimeError("publication failed")),
         )
     with expect_view_calls(panel, "invalidate_render_publication"):
         assert not panel._refresh_application_publication()
@@ -924,11 +928,10 @@ def test_visualization_panel_does_not_attribute_other_fold_success_to_missing_ru
     )
     panel.tabs.setCurrentIndex(0)
     current_widget = current_view(panel)
-    spy(current_widget.show_message).reset_mock()
 
     panel.on_update()
 
-    spy(current_widget.show_message).assert_called_with(
+    assert displayed_message(current_widget) == (
         "Gradient saliency has not been computed for this run. "
         "Use Compute Saliency to continue."
     )
@@ -964,11 +967,10 @@ def test_visualization_panel_keeps_invalid_selected_payload_recompute_action(qtb
     )
     panel.tabs.setCurrentIndex(0)
     current_widget = current_view(panel)
-    spy(current_widget.show_message).reset_mock()
 
     panel.on_update()
 
-    spy(current_widget.show_message).assert_called_with(
+    assert displayed_message(current_widget) == (
         "Gradient saliency is missing for: left, right. Recompute saliency for "
         "this run before opening a multi-class view."
     )
@@ -1023,7 +1025,6 @@ def test_visualization_panel_filters_methods_by_selected_run_coverage(
 ):
     panel = _observed_panel(qtbot)
 
-    panel.refresh_combos()
     gradient = method_coverage(left=True, right=False)
     other = (
         [method_coverage("Gradient * Input", left=True, right=True)]
@@ -1078,7 +1079,6 @@ def test_visualization_panel_replaces_computed_methods_in_canonical_order(qtbot)
 def test_visualization_panel_prefers_published_run_coverage(qtbot):
     panel = render_panel(qtbot)
 
-    panel.refresh_combos()
     published_coverage = SaliencyMethodCoverageSnapshot(
         method="Gradient",
         classes=[
@@ -1139,7 +1139,7 @@ def test_unavailable_saliency_status_follows_background_phase(
             panel, widget = _panel_with_saliency(qtbot, status)
             panel.on_update()
             spy(widget.update_plot).assert_not_called()
-            text = spy(widget.show_message).call_args.args[0]
+            text = displayed_message(widget)
             if not button_enabled:
                 assert "background" in text
                 assert "has not been computed" not in text
@@ -1245,7 +1245,7 @@ def test_visualization_panel_partial_coverage_reports_running_not_no_data(qtbot)
     panel.on_update()
 
     spy(current_widget.update_plot).assert_not_called()
-    message = spy(current_widget.show_message).call_args.args[0]
+    message = displayed_message(current_widget)
     assert message == "Gradient saliency is being computed in the background."
     assert "missing" not in message.lower()
 
@@ -1280,7 +1280,7 @@ def test_visualization_panel_partial_multiclass_method_requires_recompute(qtbot)
     panel.on_update()
 
     spy(current_widget.update_plot).assert_not_called()
-    spy(current_widget.show_message).assert_called_with(
+    assert displayed_message(current_widget) == (
         "Gradient saliency is missing for: right. Recompute saliency for this "
         "run before opening a multi-class view."
     )
@@ -1316,7 +1316,9 @@ def test_visualization_panel_empty_publication_clears_run_selection(
         ChangedState(),
     )
     current_widget = current_view(panel)
-    spy(current_widget.show_message).reset_mock()
+    current_widget.show_message = MagicMock(
+        spec=current_widget.show_message, wraps=current_widget.show_message
+    )
     spy(current_widget.update_plot).reset_mock()
 
     panel.update_panel()
@@ -1374,7 +1376,7 @@ def _open_compute_panel(
     qtbot.waitUntil(lambda: panel.last_application_query is not None)
     assert commands == [VisualizeCommand(view="summary")]
     spy(view.update_plot).assert_not_called()
-    spy(view.show_message).assert_called_with(
+    assert displayed_message(view) == (
         f"{expected_method} saliency has not been computed for this run. "
         "Use Compute Saliency to continue."
     )
@@ -1547,7 +1549,8 @@ def test_staged_method_waits_for_publication_through_failed_and_cancelled_retrie
     runtime = render_service(panel)
     coverage = method_coverage("Gradient")
     publish_panel_state(panel, _method_result(coverage))
-    spy(runtime.get_view_publication).return_value = panel._application_view_publication
+    publication = panel._application_view_publication
+    monkeypatch.setattr(runtime, "get_view_publication", lambda: publication)
     panel.on_update()
     qtbot.waitUntil(panel.native_render_work_idle)
     params = _vargrad_settings(7)
@@ -1662,7 +1665,7 @@ def test_staged_saliency_settings_follow_the_reviewed_generation(
 
 def test_stale_saliency_compute_requests_settings_review(qtbot):
     panel = _observed_panel(qtbot)
-    current_widget = _clear_view_messages(panel)
+    current_widget = _observe_view_messages(panel)
     panel._saliency_compute_in_progress = True
     stale_result = CommandResult.failure_result(
         command_name="saliency",
@@ -1683,9 +1686,7 @@ def test_stale_saliency_compute_requests_settings_review(qtbot):
     assert outcome.status is InteractionStatus.BLOCKED
     assert outcome.message == "Review Saliency Settings Again"
     assert panel.saliency_action_title.text() == "Review Saliency Settings Again"
-    spy(current_widget.show_message).assert_called_with(
-        "Review Saliency Settings Again"
-    )
+    assert displayed_message(current_widget) == ("Review Saliency Settings Again")
     spy(current_widget.show_error).assert_not_called()
 
 
@@ -2042,7 +2043,7 @@ def test_visualization_panel_unconfigured_saliency_requires_explicit_action(
 
         submit.assert_called_once()
     assert panel.compute_saliency_btn.text() == "Compute Saliency"
-    spy(current_widget.show_message).assert_called_with("Computing saliency...")
+    assert displayed_message(current_widget) == ("Computing saliency...")
 
 
 def _request_saliency(panel, monkeypatch, *, approve=False, **extra_params):
@@ -2268,6 +2269,9 @@ def test_visualization_panel_saliency_failure_restores_retryable_action(
     main_window = RealMainWindow()
     panel = _observed_panel(qtbot, parent=main_window)
     current_widget = current_view(panel)
+    current_widget.show_error = MagicMock(
+        spec=current_widget.show_error, wraps=current_widget.show_error
+    )
     _publish_run_for_settings(panel)
     outcome = panel.compute_saliency()
     if failure == "malformed_terminal":
@@ -2338,7 +2342,7 @@ def test_position_dependent_view_shows_its_montage_blocker(qtbot, tab, key, mess
     panel.last_application_query = _blocked_view_result({}, key, message)
     panel._application_summary_dirty = False
     widget = current_view(panel)
-    spy(widget.show_message).reset_mock()
+    widget.show_message = MagicMock(spec=widget.show_message, wraps=widget.show_message)
     with patch.object(panel_module, "show_status_message") as status:
         if tab == "tab_topo":
             panel.refresh_combos()
@@ -2362,14 +2366,14 @@ def test_visualization_panel_shows_setup_message_without_training_results(
         available_views=["montage setup"],
         plot_views_available=False,
     )
-    current_widget = _clear_view_messages(panel)
+    current_widget = _observe_view_messages(panel)
 
     panel.update_panel()
     qtbot.waitUntil(lambda: panel.last_application_query is not None)
 
     assert panel.plan_combo.count() == 0
     assert not panel.compute_saliency_btn.isVisibleTo(panel)
-    spy(current_widget.show_message).assert_called_with(
+    assert displayed_message(current_widget) == (
         "Complete training to view saliency plots. "
         "Configure Electrode Layout in Dataset."
     )
@@ -2412,7 +2416,7 @@ def test_visualization_panel_shows_empty_application_query_state(
 ):
     main_window = StudyHost()
     panel = _observed_panel(qtbot, parent=main_window)
-    current_widget = _clear_view_messages(panel)
+    current_widget = _observe_view_messages(panel)
 
     panel.update_panel()
     qtbot.waitUntil(lambda: panel.last_application_query is not None)
@@ -2513,7 +2517,7 @@ def test_visualization_panel_refuses_real_study_query_none_domain_fallback(
         lambda *_args, **_kwargs: False,
     )
     panel = _observed_panel(qtbot, parent=StudyHost())
-    current_widget = _clear_view_messages(panel)
+    current_widget = _observe_view_messages(panel)
     spy(current_widget.update_plot).reset_mock()
 
     assert panel._refresh_application_publication() is True
@@ -2580,7 +2584,7 @@ def test_saliency_render_errors_follow_current_lineage_and_release_busy(qtbot, k
         assert panel._accept_application_publication(
             replace(publication, generation=publication.generation + 1)
         )
-    widget = _clear_view_messages(panel)
+    widget = _observe_view_messages(panel)
     error = (
         RuntimeError("real rendering failure")
         if kind == "current_failure"
@@ -2603,7 +2607,7 @@ def test_saliency_render_errors_follow_current_lineage_and_release_busy(qtbot, k
     elif kind == "current_stale":
         assert not panel._saliency_compute_in_progress
         spy(widget.show_error).assert_not_called()
-        assert "Refresh" in spy(widget.show_message).call_args.args[0]
+        assert "Refresh" in displayed_message(widget)
     else:
         assert not panel._saliency_compute_in_progress
         assert widget.property("renderStatus") == "failed"
@@ -2719,14 +2723,10 @@ def test_subject_missing_class_shows_no_data_without_recompute(
     qtbot.waitUntil(panel.native_render_work_idle)
     view = panel.tabs.currentWidget()
     spy(view.update_plot).reset_mock()
-    spy(view.show_message).reset_mock()
     panel.saliency_combo.setCurrentIndex(panel.saliency_combo.findData(1))
     qtbot.waitUntil(panel.native_render_work_idle)
     spy(view.update_plot).assert_not_called()
-    assert (
-        "No trials for this subject and class"
-        in spy(view.show_message).call_args.args[0]
-    )
+    assert "No trials for this subject and class" in displayed_message(view)
     assert panel.saliency_action_bar.isHidden()
     assert requests[-1].subject_id == 4
 
