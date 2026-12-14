@@ -58,7 +58,7 @@ def source_identity(monkeypatch):
             "status_available": True,
             "commit_sha": "a" * 40,
             "tree_sha": "b" * 40,
-            "source_paths": list(calibration.CALIBRATION_SOURCE_PATHS),
+            "source_paths": list(calibration.contract.CALIBRATION_SOURCE_PATHS),
             "source_digest": "c" * 64,
         },
     )
@@ -80,7 +80,10 @@ def test_calibration_report_uses_resource_checker_and_exposes_thresholds(
         "vram_blocking_ratio": 0.90,
     }
     assert report["cuda_probe"] == {"status": "skipped", "reason": "disabled"}
-    assert report["schema_version"] == calibration.RESOURCE_CALIBRATION_SCHEMA_VERSION
+    assert (
+        report["schema_version"]
+        == calibration.contract.RESOURCE_CALIBRATION_SCHEMA_VERSION
+    )
     assert report["expected_models"] == ["EEGNet", "SCCNet", "ShallowConvNet"]
     assert report["source_identity"]["source_digest"] == "c" * 64
     assert report["command"][-1] == "scripts/validation/calibrate_resource_guard.py"
@@ -97,7 +100,7 @@ def test_calibration_report_skips_probe_when_cuda_memory_is_unavailable() -> Non
     }
     assert (
         "CUDA probe must be measured for strict calibration"
-        in calibration.strict_calibration_failure_reasons(report)
+        in calibration.contract.strict_calibration_failure_reasons(report)
     )
 
 
@@ -128,13 +131,14 @@ def test_calibration_never_runs_model_above_bounded_probe_budget(
     )
 
 
-def test_write_calibration_report_creates_reproducible_json_artifact(tmp_path) -> None:
-    output_path = tmp_path / "nested" / "resource-guard-calibration.json"
-    report = {"schema_version": 1, "cuda_probe": {"status": "measured"}}
-
-    calibration.write_calibration_report(output_path, report)
-
-    assert json.loads(output_path.read_text(encoding="utf-8")) == report
+def test_calibration_cli_publishes_the_same_report_it_prints(
+    tmp_path, capsys, source_identity
+):
+    output = tmp_path / "nested" / "resource-guard-calibration.json"
+    assert calibration.main(["--no-cuda-probe", "--output", str(output)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["cuda_probe"] == {"status": "skipped", "reason": "disabled"}
+    assert json.loads(output.read_text(encoding="utf-8")) == report
 
 
 @pytest.fixture
@@ -169,7 +173,9 @@ def measured_report(monkeypatch, request, source_identity, resource_snapshot):
 def test_strict_calibration_accepts_only_complete_measured_expected_models(
     measured_report,
 ) -> None:
-    assert calibration.strict_calibration_failure_reasons(measured_report) == []
+    assert (
+        calibration.contract.strict_calibration_failure_reasons(measured_report) == []
+    )
     for row in measured_report["cuda_probe"]["models"]:
         assert row["observed_peak_allocated_delta_bytes"] == 0
         assert row["estimate_to_observed_allocated_ratio"] is None
@@ -183,7 +189,7 @@ def test_calibration_reports_underestimates(measured_report):
     assert all(row["estimate_covers_observed_peak"] is False for row in probe["models"])
     assert (
         "not all resource estimates cover their observed peak"
-        in calibration.strict_calibration_failure_reasons(measured_report)
+        in calibration.contract.strict_calibration_failure_reasons(measured_report)
     )
 
 
@@ -195,7 +201,7 @@ def test_strict_calibration_rejects_missing_failed_or_undercovered_model(
     report["cuda_probe"]["models"][0]["status"] = "failed"
     report["cuda_probe"]["models"][1]["estimate_covers_observed_peak"] = False
 
-    failures = calibration.strict_calibration_failure_reasons(report)
+    failures = calibration.contract.strict_calibration_failure_reasons(report)
 
     assert any(
         "missing" in failure and "ShallowConvNet" in failure for failure in failures

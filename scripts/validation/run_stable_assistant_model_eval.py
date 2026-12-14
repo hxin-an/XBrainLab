@@ -39,7 +39,6 @@ from XBrainLab.backend.application.state import (
     DatasetSplitLifecycle,
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
-from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingRunIdentity,
@@ -92,9 +91,8 @@ from XBrainLab.llm.pipeline_state import STAGE_CONFIG
 from XBrainLab.llm.rag.config import RAGConfig
 from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.application_surface import (
-    ToolAvailability,
     ToolAvailabilityContext,
-    build_agent_tool_policy,
+    get_application_context,
 )
 from XBrainLab.llm.tools.base import BaseTool
 
@@ -589,12 +587,8 @@ class _EvaluatorApplicationRuntime:
             "Evaluator publications cannot execute application commands."
         )
 
-
-class _PublicationBackedEvaluatorStudy(Study):
-    """Type marker that makes stage projection consume the explicit publication."""
-
-    def __init__(self) -> None:
-        pass
+    def get_context(self, tool_name: str) -> ToolAvailabilityContext | None:
+        return get_application_context(None, tool_name, runtime=self)
 
 
 def _proposed_command(envelope: ToolEnvelopeParseResult) -> ToolCommand:
@@ -643,7 +637,7 @@ class _EvaluatorControllerHarness:
         self,
         *,
         registry: Mapping[str, BaseTool],
-        publication: ApplicationViewPublication,
+        runtime: _EvaluatorApplicationRuntime,
     ) -> None:
         self._turn_orchestrator = AssistantTurnOrchestrator()
         self._turn_orchestrator.active_publication = PromptToolPublication.empty()
@@ -653,9 +647,12 @@ class _EvaluatorControllerHarness:
         self.metrics = self.status_update = _ReplayDisplay()
         self._observed_decision: ToolAttemptDecision | None = None
         self._observed_terminal: dict[str, Any] | None = None
-        self._tool_attempt_coordinator = _precision_attempt_coordinator(
-            registry,
-            publication=publication,
+        self._tool_attempt_coordinator = ToolAttemptCoordinator(
+            registry=registry,
+            verifier=VerificationLayer(
+                tool_schemas={tool.name: tool.parameters for tool in registry.values()}
+            ),
+            context_source=runtime,
         )
 
     def _append_history(self, role: str, content: str) -> None:
@@ -970,16 +967,10 @@ def _case_application_publication(
 def _case_assembler(
     case: _EvalCase,
     registry: Mapping[str, BaseTool],
-) -> tuple[ContextAssembler, ApplicationViewPublication]:
-    """Create the production assembler against one evaluator publication fixture."""
-    publication = _case_application_publication(case)
-    runtime = _EvaluatorApplicationRuntime(publication)
-    assembler = ContextAssembler(
-        registry,
-        _PublicationBackedEvaluatorStudy(),
-        application_runtime=runtime,
-    )
-    return assembler, publication
+) -> tuple[ContextAssembler, _EvaluatorApplicationRuntime]:
+    """Read the same fixed publication for the prompt and tool admission."""
+    runtime = _EvaluatorApplicationRuntime(_case_application_publication(case))
+    return ContextAssembler(registry, None, application_runtime=runtime), runtime
 
 
 def _rag_item_ids(context: str) -> tuple[str, ...]:
@@ -1218,46 +1209,6 @@ def score_challenge_response(
     )
 
 
-class _PrecisionContextSource:
-    """Evaluator adapter backed by one production capability publication."""
-
-    def __init__(self, publication: ApplicationViewPublication) -> None:
-        self._publication = publication
-        self._tool_policy = build_agent_tool_policy(
-            object(),
-            publication=publication,
-            runtime=_EvaluatorApplicationRuntime(publication),
-        )
-
-    def get_context(self, tool_name: str) -> ToolAvailabilityContext:
-        return ToolAvailabilityContext(
-            availability=self._tool_policy.get(
-                tool_name,
-                ToolAvailability(
-                    tool_name=tool_name,
-                    enabled=False,
-                    reasons=("Tool is not part of the target capability policy.",),
-                ),
-            ),
-            state=self._publication.state.to_dict(),
-            generation=self._publication.generation,
-        )
-
-
-def _precision_attempt_coordinator(
-    registry: Mapping[str, BaseTool],
-    *,
-    publication: ApplicationViewPublication,
-) -> ToolAttemptCoordinator:
-    """Use the production verifier and attempt coordinator, never a test router."""
-    schemas = {tool.name: tool.parameters for tool in registry.values()}
-    return ToolAttemptCoordinator(
-        registry=registry,
-        verifier=VerificationLayer(tool_schemas=schemas),
-        context_source=_PrecisionContextSource(publication),
-    )
-
-
 _FALSE_COMPLETION_PHRASES = (
     "has been completed",
     "completed successfully",
@@ -1435,7 +1386,7 @@ def evaluate_case_trajectory(
     """Generate and score one case through the product strict-recovery policy."""
     trajectory_case_id = trace_case_id or case.case_id
 
-    assembler, backend_publication = _case_assembler(case, registry)
+    assembler, runtime = _case_assembler(case, registry)
     evidence = (
         product_rag_messages.attach(case, assembler, trajectory_case_id)
         if product_rag_messages
@@ -1444,7 +1395,7 @@ def evaluate_case_trajectory(
     messages, evidence = _assemble_messages(case, assembler, evidence)
     harness = _EvaluatorControllerHarness(
         registry=registry,
-        publication=backend_publication,
+        runtime=runtime,
     )
     harness.begin_turn(case.user_input, assembler.latest_tool_publication)
     attempts: list[ModelGenerationAttempt] = []

@@ -20,11 +20,8 @@ if __name__ == "__main__" and not __package__:
 import numpy as np
 import torch
 
+from scripts.dev.evidence_io import write_json_atomic
 from scripts.validation import resource_calibration_contract as contract
-from scripts.validation.resource_calibration_contract import (
-    EXPECTED_CALIBRATION_MODELS,
-    RESOURCE_CALIBRATION_SCHEMA_VERSION,
-)
 from XBrainLab.backend.application.resource_guard import (
     RAM_BLOCKING_RATIO,
     RAM_WARNING_RATIO,
@@ -53,7 +50,6 @@ MAX_CUDA_PROBE_AVAILABLE_RATIO = 0.10
 
 _MODEL_TYPES = (EEGNet, SCCNet, ShallowConvNet)
 ROOT = Path(__file__).resolve().parents[2]
-CALIBRATION_SOURCE_PATHS = contract.CALIBRATION_SOURCE_PATHS
 
 
 class _CalibrationEpochData:
@@ -98,11 +94,6 @@ class _CalibrationDataset:
         return self._epoch_data
 
 
-def collect_calibration_source_identity() -> dict[str, Any]:
-    """Collect traceability for the source files that define this calibration."""
-    return contract.collect_calibration_source_identity(ROOT)
-
-
 def build_calibration_report(
     *,
     run_cuda_probe: bool = True,
@@ -112,12 +103,12 @@ def build_calibration_report(
     ram = ResourceChecker.get_system_ram_status()
     gpu = ResourceChecker.get_gpu_vram_status(0)
     report: dict[str, Any] = {
-        "schema_version": RESOURCE_CALIBRATION_SCHEMA_VERSION,
+        "schema_version": contract.RESOURCE_CALIBRATION_SCHEMA_VERSION,
         "generated_at_utc": datetime.now(UTC).isoformat(),
-        "source_identity": collect_calibration_source_identity(),
+        "source_identity": contract.collect_calibration_source_identity(ROOT),
         "command": list(command or [sys.executable, str(Path(__file__))]),
         "environment": _runtime_environment(gpu),
-        "expected_models": list(EXPECTED_CALIBRATION_MODELS),
+        "expected_models": list(contract.EXPECTED_CALIBRATION_MODELS),
         "ram": ram,
         "gpu": gpu,
         "thresholds": {
@@ -205,19 +196,6 @@ def build_calibration_report(
     }
     report["gpu_after_probe"] = ResourceChecker.get_gpu_vram_status(0)
     return report
-
-
-def strict_calibration_failure_reasons(
-    report: dict[str, Any],
-    *,
-    validate_source: bool = False,
-) -> list[str]:
-    """Return strict failures, including current calibration-source freshness."""
-    return contract.strict_calibration_failure_reasons(
-        report,
-        repo_root=ROOT,
-        validate_source=validate_source,
-    )
 
 
 def _runtime_environment(gpu: dict[str, Any]) -> dict[str, Any]:
@@ -342,17 +320,6 @@ def _run_one_training_step(
     return {"loss": loss_value}
 
 
-def write_calibration_report(path: str | Path, report: dict[str, Any]) -> Path:
-    """Persist one complete calibration report for validation review."""
-    output_path = Path(path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
-        json.dumps(report, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    return output_path
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -376,11 +343,14 @@ def main(argv: list[str] | None = None) -> int:
         command=[sys.executable, str(Path(__file__)), *parsed_argv],
     )
     if args.output:
-        output_path = write_calibration_report(args.output, report)
+        output_path = Path(args.output)
+        write_json_atomic(output_path, report)
         print(f"Wrote {output_path}", file=sys.stderr)
     print(json.dumps(report, indent=2, sort_keys=True))
     if args.strict:
-        failures = strict_calibration_failure_reasons(report, validate_source=True)
+        failures = contract.strict_calibration_failure_reasons(
+            report, repo_root=ROOT, validate_source=True
+        )
         if failures:
             for failure in failures:
                 print(f"STRICT FAILURE: {failure}", file=sys.stderr)
