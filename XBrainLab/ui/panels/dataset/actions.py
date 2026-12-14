@@ -137,6 +137,9 @@ class DatasetActionHandler:
                 stale_title=stale_title,
                 action_description=action_description,
             )
+            # The panel already explained the stale selection and refreshed the table.
+            if rows is None:
+                return None
             if isinstance(rows, list) and all(isinstance(row, int) for row in rows):
                 return rows
         self._reject_stale_table_action(stale_title, action_description)
