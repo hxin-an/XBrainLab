@@ -648,7 +648,8 @@ def _shard_runtime_args(*, gate_name: str, label: str) -> tuple[str, ...]:
     if os.environ.get("XBL_TEST_COVERAGE") == "1":
         args.extend(
             (
-                "--cov=XBrainLab",
+                # A subprocess can run in a temporary checkout with its own XBrainLab.
+                f"--cov={ROOT / 'XBrainLab'}",
                 "--cov-append",
                 "--cov-report=",
                 "--cov-fail-under=0",

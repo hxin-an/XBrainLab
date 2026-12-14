@@ -20,6 +20,8 @@ from scripts.dev.pytest_completion_attestation import (
     write_attestation,
 )
 
+PRODUCT_COVERAGE = f"--cov={Path(__file__).resolve().parents[3] / 'XBrainLab'}"
+
 
 @pytest.fixture(autouse=True)
 def _isolate_ci_shard_evidence_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -236,7 +238,7 @@ def test_assistant_runtime_shard_disables_only_inner_forked_plugin(
             "-p",
             "no:forked",
             f"--junitxml={junit_dir / 'linux-ci-linux-integration-rest-assistant-runtime.xml'}",
-            "--cov=XBrainLab",
+            PRODUCT_COVERAGE,
             "--cov-append",
             "--cov-report=",
             "--cov-fail-under=0",
@@ -246,7 +248,7 @@ def test_assistant_runtime_shard_disables_only_inner_forked_plugin(
             "tests/integration/agent",
             "-q",
             f"--junitxml={junit_dir / 'linux-ci-linux-integration-rest-agent-contracts.xml'}",
-            "--cov=XBrainLab",
+            PRODUCT_COVERAGE,
             "--cov-append",
             "--cov-report=",
             "--cov-fail-under=0",
@@ -386,7 +388,7 @@ def test_all_dispatches_every_test_file_once(covered, monkeypatch, pytest_calls)
         run_tests._dispatch("all", None)
         assert os.environ["XBL_TEST_COVERAGE"] == "1"
         assert [
-            (_selectors(call), "--cov=XBrainLab" in call) for call in pytest_calls
+            (_selectors(call), PRODUCT_COVERAGE in call) for call in pytest_calls
         ] == [
             (paths, command != "linux-integration-agent-timing")
             for command, shards in run_tests.LINUX_CI_GROUPS
@@ -750,7 +752,7 @@ def test_backend_uses_the_isolated_runner_and_requests_coverage(
     run_tests._dispatch("backend", None)
     [args] = pytest_calls
     assert "tests/unit/backend" in args
-    assert "--cov=XBrainLab" in args
+    assert PRODUCT_COVERAGE in args
 
 
 @pytest.mark.parametrize(
@@ -800,6 +802,8 @@ def test_shard_runtime_args_keep_ci_evidence_isolated(
     monkeypatch,
     tmp_path,
 ) -> None:
+    (tmp_path / "XBrainLab").mkdir()
+    monkeypatch.chdir(tmp_path)
     junit_dir = tmp_path / "junit"
     monkeypatch.setenv("XBL_TEST_JUNIT_DIR", str(junit_dir))
     monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
@@ -811,7 +815,7 @@ def test_shard_runtime_args_keep_ci_evidence_isolated(
 
     assert args == (
         f"--junitxml={junit_dir / 'integration-ui.xml'}",
-        "--cov=XBrainLab",
+        PRODUCT_COVERAGE,
         "--cov-append",
         "--cov-report=",
         "--cov-fail-under=0",
