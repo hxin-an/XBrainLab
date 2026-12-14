@@ -56,21 +56,30 @@ class ControlSidebar(PanelSidebar):
         self.three_d_controls_group, three_d_layout = sidebar_group("3D PLOT")
         self.three_d_controls_group.setObjectName("Visualization3DControls")
 
-        self.btn_3d_electrodes = QPushButton("Electrodes")
-        self.btn_3d_electrodes.setObjectName("Visualization3DElectrodesToggle")
-        self.btn_3d_electrodes.setCheckable(True)
-        self.btn_3d_electrodes.setChecked(True)
-        self.btn_3d_electrodes.setStyleSheet(self._three_d_toggle_style())
-        self.btn_3d_electrodes.toggled.connect(self._toggle_3d_electrodes)
-        three_d_layout.addWidget(self.btn_3d_electrodes)
+        def scene_toggle(label, name, on_toggled):
+            button = QPushButton(label)
+            button.setObjectName(name)
+            button.setCheckable(True)
+            button.setChecked(True)
+            button.setStyleSheet(
+                Stylesheets.SIDEBAR_BTN + "\nQPushButton:checked {"
+                f" background-color: {Theme.TABLE_SELECTION};"
+                f" color: {Theme.TEXT_PRIMARY};"
+                f" border: 1px solid {Theme.ACCENT_PRIMARY};"
+                "}"
+            )
+            button.toggled.connect(on_toggled)
+            three_d_layout.addWidget(button)
+            return button
 
-        self.btn_3d_head_surface = QPushButton("Head surface")
-        self.btn_3d_head_surface.setObjectName("Visualization3DHeadSurfaceToggle")
-        self.btn_3d_head_surface.setCheckable(True)
-        self.btn_3d_head_surface.setChecked(True)
-        self.btn_3d_head_surface.setStyleSheet(self._three_d_toggle_style())
-        self.btn_3d_head_surface.toggled.connect(self._toggle_3d_head_surface)
-        three_d_layout.addWidget(self.btn_3d_head_surface)
+        self.btn_3d_electrodes = scene_toggle(
+            "Electrodes", "Visualization3DElectrodesToggle", self._toggle_3d_electrodes
+        )
+        self.btn_3d_head_surface = scene_toggle(
+            "Head surface",
+            "Visualization3DHeadSurfaceToggle",
+            self._toggle_3d_head_surface,
+        )
 
         self.three_d_controls_group.hide()
 
@@ -79,17 +88,6 @@ class ControlSidebar(PanelSidebar):
         layout.addWidget(self.three_d_controls_group)
         layout.addSpacing(Stylesheets.SIDEBAR_GROUP_GAP)
         layout.addStretch()
-
-    @staticmethod
-    def _three_d_toggle_style() -> str:
-        """Return the selected-state styling for 3D scene toggles."""
-        return (
-            Stylesheets.SIDEBAR_BTN + "\nQPushButton:checked {"
-            f" background-color: {Theme.TABLE_SELECTION};"
-            f" color: {Theme.TEXT_PRIMARY};"
-            f" border: 1px solid {Theme.ACCENT_PRIMARY};"
-            "}"
-        )
 
     def refresh_view_controls(self) -> None:
         """Show only the controls that apply to the currently visible view."""
@@ -137,34 +135,26 @@ class ControlSidebar(PanelSidebar):
 
     def set_saliency(self) -> InteractionOutcome:
         """Stage saliency settings without starting computation."""
-        review_context = get_command_review_context(
-            self,
-            CommandName.SALIENCY,
-        )
-        if review_context is None and has_real_application_context(self):
-            message = CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
-            show_warning(self, "Saliency blocked", message)
+
+        def blocked(
+            message: str, title: str = "Saliency blocked"
+        ) -> InteractionOutcome:
+            show_warning(self, title, message)
             return InteractionOutcome.blocked(message)
-        capability = (
-            getattr(review_context, "capability", None)
-            if review_context is not None
-            else get_command_capability(self, CommandName.SALIENCY)
-        )
-        if review_context is not None and capability is None:
-            message = CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
-            show_warning(self, "Saliency blocked", message)
-            return InteractionOutcome.blocked(message)
+
+        review_context = get_command_review_context(self, CommandName.SALIENCY)
+        if review_context is None:
+            if has_real_application_context(self):
+                return blocked(CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE)
+            capability = get_command_capability(self, CommandName.SALIENCY)
+        else:
+            capability = getattr(review_context, "capability", None)
+            if capability is None:
+                return blocked(CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE)
         if capability is not None and not capability.enabled:
-            message = blocked_reason(
-                capability,
-                "Saliency analysis is not ready yet.",
+            return blocked(
+                blocked_reason(capability, "Saliency analysis is not ready yet.")
             )
-            show_warning(
-                self,
-                "Saliency blocked",
-                message,
-            )
-            return InteractionOutcome.blocked(message)
 
         reviewed_generation = (
             review_context.publication_generation
@@ -184,28 +174,24 @@ class ControlSidebar(PanelSidebar):
                 if query_result.recoverable
                 else "Saliency failed"
             )
-            show_warning(
-                self,
-                title,
-                query_result.message,
-            )
-            if bool(getattr(query_result, "recoverable", False)):
-                return InteractionOutcome.blocked(query_result.message)
+            if getattr(query_result, "recoverable", False):
+                return blocked(query_result.message, title)
+            show_warning(self, title, query_result.message)
             return InteractionOutcome.failed(query_result.message)
-        configuration_block_reason = self._saliency_configuration_block_reason(
-            query_result,
+
+        diagnostics = getattr(query_result, "diagnostics", None) or {}
+        summary = (
+            diagnostics if diagnostics.get("payload_type") == "saliency_summary" else {}
         )
-        if configuration_block_reason is not None:
-            show_warning(self, "Saliency blocked", configuration_block_reason)
-            return InteractionOutcome.blocked(configuration_block_reason)
-        if query_result is None and not isinstance(
-            self.panel.pending_saliency_params, dict
-        ):
-            self._show_unavailable_warning("Saliency blocked")
-            return InteractionOutcome.blocked(
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
-            )
-        dialog_params = self._saliency_dialog_params(query_result)
+        if summary.get("configure_available") is False:
+            return blocked(self._saliency_configuration_block_reason(summary))
+
+        dialog_params = self.panel.pending_saliency_params
+        if not isinstance(dialog_params, dict):
+            if query_result is None:
+                return blocked(CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE)
+            defaults = summary.get("params")
+            dialog_params = defaults if isinstance(defaults, dict) else None
 
         if (
             reviewed_generation is not None
@@ -215,12 +201,7 @@ class ControlSidebar(PanelSidebar):
                 "Visualization results or the selected run changed. "
                 "Refresh Visualization, then review Saliency Settings again."
             )
-            show_warning(
-                self,
-                "Review Saliency Settings Again",
-                message,
-            )
-            return InteractionOutcome.blocked(message)
+            return blocked(message, "Review Saliency Settings Again")
 
         win = SaliencySettingDialog(
             self,
@@ -241,45 +222,18 @@ class ControlSidebar(PanelSidebar):
                 "Visualization results or the selected run changed while settings "
                 "were open. Review Saliency Settings again."
             )
-            show_warning(
-                self,
-                "Review Saliency Settings Again",
-                message,
-            )
-            return InteractionOutcome.blocked(message)
+            return blocked(message, "Review Saliency Settings Again")
         self._show_status("Saliency settings ready")
         return InteractionOutcome.accepted(
             "Saliency settings are ready for an explicit compute action."
         )
 
-    def _saliency_dialog_params(self, query_result) -> dict | None:
-        pending = self.panel.pending_saliency_params
-        if isinstance(pending, dict):
-            return pending
-        if query_result is None:
-            return None
-        diagnostics = getattr(query_result, "diagnostics", {}) or {}
-        if diagnostics.get("payload_type") != "saliency_summary":
-            return None
-        params = diagnostics.get("params")
-        return params if isinstance(params, dict) else None
-
     @staticmethod
-    def _saliency_configuration_block_reason(query_result) -> str | None:
-        if query_result is None:
-            return None
-        diagnostics = getattr(query_result, "diagnostics", {}) or {}
-        if diagnostics.get("payload_type") != "saliency_summary":
-            return None
-        if diagnostics.get("configure_available", True) is not False:
-            return None
-        reasons = diagnostics.get("configure_reasons")
+    def _saliency_configuration_block_reason(summary: dict) -> str:
+        reasons = summary.get("configure_reasons")
         if isinstance(reasons, list):
             for reason in reasons:
                 text = str(reason).strip()
                 if text:
                     return text
         return "Select a model and training settings before configuring saliency."
-
-    def _show_unavailable_warning(self, title: str) -> None:
-        show_warning(self, title, CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE)

@@ -4,7 +4,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, QThread
 from PyQt6.QtWidgets import (
@@ -25,11 +25,6 @@ from PyQt6.QtWidgets import (
 from XBrainLab.backend.application import (
     ErrorType,
     SaliencyCommand,
-    SaliencyCrossFoldIdentity,
-    SaliencyPlanIdentity,
-    SaliencyRenderPublication,
-    SaliencyRenderRequest,
-    SaliencyRunIdentity,
     VisualizeCommand,
 )
 from XBrainLab.backend.application.errors import PreconditionError
@@ -39,7 +34,12 @@ from XBrainLab.backend.application.resource_preflight import (
 )
 from XBrainLab.backend.application.results import ChangedState, CommandResult
 from XBrainLab.backend.application.saliency_render import (
+    SaliencyCrossFoldIdentity,
+    SaliencyPlanIdentity,
+    SaliencyRenderPublication,
+    SaliencyRenderRequest,
     SaliencyRenderView,
+    SaliencyRunIdentity,
 )
 from XBrainLab.backend.application.state import (
     SaliencyMethodCoverageSnapshot,
@@ -162,6 +162,13 @@ _VISUALIZATION_LOAD_FAILED_MESSAGE = (
     "Visualization could not be loaded. Refresh Visualization and try again."
 )
 _NO_COMPUTED_METHODS = "No results"
+_RENDER_RESULTS_CHANGED = (
+    "Visualization results changed. Refresh Visualization and try again."
+)
+_ACTIVE_SALIENCY_PHASES = (
+    PostTrainingSaliencyPhase.PENDING,
+    PostTrainingSaliencyPhase.RUNNING,
+)
 
 
 def explanation_provenance_text(
@@ -287,14 +294,8 @@ class VisualizationPanel(BasePanel):
         explicit_status = publication.state.visualization.post_training_saliency
         if (
             accepted
-            and self._saliency_compute_in_progress
-            and self._active_saliency_operation_id is not None
-            and explicit_status.phase
-            in {
-                PostTrainingSaliencyPhase.PENDING,
-                PostTrainingSaliencyPhase.RUNNING,
-            }
-            and self._saliency_status_matches_active_operation(explicit_status)
+            and explicit_status.phase in _ACTIVE_SALIENCY_PHASES
+            and self._owns_saliency_update(explicit_status)
         ):
             # The click receipt and OwnedOperationPresenter already own this
             # visible busy state.  Commit backend progress revisions without
@@ -305,11 +306,9 @@ class VisualizationPanel(BasePanel):
         if signature == self._last_visualization_publication_signature:
             return self._application_render_ledger.record_rendered(publication)
         pending = self._application_render_ledger.pending_publication
-        if pending is not None and pending.revision == publication.revision:
-            # Redelivery must not invalidate the same summary while its result
-            # callback is rendering. The existing ledger still owns the retry.
-            return self._application_render_ledger.queue(publication)
-        self._mark_application_summaries_dirty()
+        # Redelivery during rendering keeps the ledger's existing retry.
+        if pending is None or pending.revision != publication.revision:
+            self._mark_application_summaries_dirty()
         return self._application_render_ledger.queue(publication)
 
     def _render_application_publication(
@@ -449,17 +448,13 @@ class VisualizationPanel(BasePanel):
         self.tab_3d = Saliency3DPlotWidget(self)
         self.tabs.addTab(self.tab_3d, "3D Plot")
         for view in self._saliency_views():
-
-            def admit_render(
-                generation: int,
-                publication_generation: int,
-                owned_view: _SaliencyView = view,
-            ) -> bool:
-                return self._admit_native_render_commit(
-                    owned_view, generation, publication_generation
+            view.set_render_commit_guard(
+                lambda generation, publication_generation, owned_view=view: (
+                    self._admit_native_render_commit(
+                        owned_view, generation, publication_generation
+                    )
                 )
-
-            view.set_render_commit_guard(admit_render)
+            )
             # PyQt's bundled stub omits the optional connection type.
             cast(Any, view.render_terminal).connect(
                 lambda generation, publication_generation, phase, owned_view=view: (
@@ -697,17 +692,23 @@ class VisualizationPanel(BasePanel):
         if show_absolute:
             self.ctrl_layout.addWidget(self.abs_check, row, column + 1)
 
+    def _ensure_summary_ready(self, view: str | None = None) -> bool:
+        """A synchronous read can settle the dirty flag before dispatch returns."""
+        if self._application_summary_dirty or self.last_application_query is None:
+            if view is None:
+                view = self.tabs.tabText(self.tabs.currentIndex())
+            self._refresh_application_query(view=view)
+        return not self._application_summary_dirty
+
     def refresh_combos(self):
         """Refresh plan/run identities from one immutable view publication."""
-        if self._application_summary_dirty or self.last_application_query is None:
-            self._refresh_application_query(view="summary")
-        if self._application_summary_dirty:
+        if not self._ensure_summary_ready("summary"):
             # Keep the current Fold Set while a newer published summary is
             # queued. Rebuilding from an unpaired P1/P2 boundary would reset
             # the selection before the ledger delivers the coherent retry.
             return
 
-        if self._application_query_blocks_display(self.last_application_query):
+        if self._query_block() is not None:
             self._clear_plan_controls()
             self.on_update()
             return
@@ -965,11 +966,7 @@ class VisualizationPanel(BasePanel):
         if current_widget is None:
             return
         self._hide_saliency_action_bar()
-        if self._application_summary_dirty or self.last_application_query is None:
-            self._refresh_application_query(
-                view=self.tabs.tabText(self.tabs.currentIndex())
-            )
-        if self._application_summary_dirty:
+        if not self._ensure_summary_ready():
             return
         if (
             self._saliency_compute_in_progress
@@ -1018,10 +1015,7 @@ class VisualizationPanel(BasePanel):
         selected_coverage = self._sync_method_options(coverage)
         method_name = selected_coverage.method
         current_widget.set_saliency_coverage(selected_coverage)
-        if not selected_coverage.available or (
-            self.tabs.currentIndex() != VISUALIZATION_TAB_3D_PLOT
-            and not selected_coverage.complete
-        ):
+        if not self._can_display_method(selected_coverage, self.tabs.currentIndex()):
             if self._show_post_training_saliency_state(
                 current_widget,
                 method_name,
@@ -1053,10 +1047,10 @@ class VisualizationPanel(BasePanel):
         coverage: dict[str, SaliencyMethodCoverageSnapshot] | None,
     ) -> bool:
         """Display the query or selected-view block and settle the waiting compute."""
-        if self._application_query_blocks_display(self.last_application_query):
+        if self._query_block() is not None:
             self._sync_method_options({})
             message = self._application_query_message()
-            if self._application_query_is_readiness_block(self.last_application_query):
+            if self._query_block() == "readiness":
                 view.show_message(message)
             else:
                 view.show_error(message)
@@ -1125,9 +1119,7 @@ class VisualizationPanel(BasePanel):
             render_publication, publication_request
         ):
             self._application_summary_dirty = True
-            self._clear_application_view_publication(
-                "Visualization results changed. Refresh Visualization and try again."
-            )
+            self._clear_application_view_publication(_RENDER_RESULTS_CHANGED)
             return
         self._saliency_render_cache.clear()
         # A normalized load also prepares raw data. Switching back to raw while
@@ -1151,20 +1143,22 @@ class VisualizationPanel(BasePanel):
             self._set_saliency_render_status(current_widget, "completed")
             self._settle_rendered_compute(render_publication.generation)
             return
-        if current_widget is self.tab_spectro:
-            self.tab_spectro.update_plot(
-                render_publication,
-                absolute,
-                display_normalized=normalize,
-                selected_label_key=selected_label_key,
-                display_mode=display_mode,
+        if current_widget is self.tab_spectro or current_widget in {
+            self.tab_map,
+            self.tab_topo,
+        }:
+            # Only spectrograms apply normalization at display time.
+            options = (
+                {"display_normalized": normalize}
+                if current_widget is self.tab_spectro
+                else {}
             )
-        elif current_widget in {self.tab_map, self.tab_topo}:
             cast(BaseSaliencyView, current_widget).update_plot(
                 render_publication,
                 absolute,
                 selected_label_key=selected_label_key,
                 display_mode=display_mode,
+                **options,
             )
         elif current_widget is self.tab_3d:
             self.tab_3d.update_plot(render_publication, absolute)
@@ -1415,9 +1409,7 @@ class VisualizationPanel(BasePanel):
                 "Saliency render publication identity changed.",
             )
             self._application_summary_dirty = True
-            self._clear_application_view_publication(
-                "Visualization results changed. Refresh Visualization and try again."
-            )
+            self._clear_application_view_publication(_RENDER_RESULTS_CHANGED)
             return
         self._saliency_render_cache = dict(variants)
         # The active result is now accepted into the exact-lineage cache. A
@@ -1445,10 +1437,7 @@ class VisualizationPanel(BasePanel):
             widget = self._current_saliency_view()
             self._set_saliency_render_status(widget, "cancelled")
             if widget is not None:
-                widget.show_message(
-                    "Visualization results changed. "
-                    "Refresh Visualization and try again."
-                )
+                widget.show_message(_RENDER_RESULTS_CHANGED)
         else:
             logger.error("Saliency render publication failed: %s", detail)
             self._finish_render_operation(job.operation_id, "failed", str(detail))
@@ -1474,15 +1463,13 @@ class VisualizationPanel(BasePanel):
         publication: object,
         request: SaliencyRenderRequest,
     ) -> bool:
-        if not isinstance(publication, SaliencyRenderPublication):
-            return False
-        typed_publication = cast(SaliencyRenderPublication, publication)
         return (
-            typed_publication.request == request
-            and typed_publication.generation == request.publication_generation
-            and typed_publication.data.method == request.method
-            and typed_publication.data.normalized == request.normalize
-            and typed_publication.data.selected_subject_id == request.subject_id
+            isinstance(publication, SaliencyRenderPublication)
+            and publication.request == request
+            and publication.generation == request.publication_generation
+            and publication.data.method == request.method
+            and publication.data.normalized == request.normalize
+            and publication.data.selected_subject_id == request.subject_id
         )
 
     def compute_saliency(self) -> InteractionOutcome:
@@ -1711,16 +1698,11 @@ class VisualizationPanel(BasePanel):
 
     def mark_refresh_dirty(self) -> None:
         """Invalidate cached ApplicationService visualization summaries."""
-        self._mark_application_summaries_dirty(invalidate_render_publications=True)
+        self._invalidate_view_render_publications()
+        self._mark_application_summaries_dirty()
 
-    def _mark_application_summaries_dirty(
-        self,
-        *,
-        invalidate_render_publications: bool = False,
-    ) -> None:
+    def _mark_application_summaries_dirty(self) -> None:
         """Invalidate derived summaries without replacing publication truth."""
-        if invalidate_render_publications:
-            self._invalidate_view_render_publications()
         self._application_summary_dirty = True
         self._saliency_compute_attempted.clear()
 
@@ -2012,7 +1994,7 @@ class VisualizationPanel(BasePanel):
 
     def _finish_render_operation(
         self,
-        operation_id: str,
+        operation_id: str | None,
         phase: str,
         message: str = "",
     ) -> bool:
@@ -2327,10 +2309,7 @@ class VisualizationPanel(BasePanel):
     ) -> bool:
         """Explain missing output without contradicting a background job."""
         phase = status.phase
-        active = phase in {
-            PostTrainingSaliencyPhase.PENDING,
-            PostTrainingSaliencyPhase.RUNNING,
-        }
+        active = phase in _ACTIVE_SALIENCY_PHASES
         targeted = method_name in status.methods
         if active:
             queued = phase is PostTrainingSaliencyPhase.PENDING
@@ -2383,21 +2362,27 @@ class VisualizationPanel(BasePanel):
             scope = f"{method_name} output is unavailable for this run."
         return f"{lifecycle_message} {scope} Use Recompute Saliency to try again."
 
+    @staticmethod
+    def _can_display_method(coverage: SaliencyMethodCoverageSnapshot, tab: int) -> bool:
+        """Only 3D can show a single class from an incomplete result."""
+        return coverage.available and (
+            tab == VISUALIZATION_TAB_3D_PLOT or coverage.complete
+        )
+
     def _sync_method_options(
         self,
         coverage: dict[str, SaliencyMethodCoverageSnapshot],
     ) -> SaliencyMethodCoverageSnapshot:
         """Project only computed methods that can reach the active renderer."""
         self._current_saliency_coverage = coverage
-        allow_partial = self.tabs.currentIndex() == VISUALIZATION_TAB_3D_PLOT
+        tab = self.tabs.currentIndex()
         current_method = self.method_combo.currentText()
         renderable_methods = [
             method
             for method in ALL_SALIENCY_METHODS
             if (
                 (method_coverage := coverage.get(method)) is not None
-                and method_coverage.available
-                and (allow_partial or method_coverage.complete)
+                and self._can_display_method(method_coverage, tab)
             )
         ]
         combo = self.method_combo
@@ -2458,41 +2443,34 @@ class VisualizationPanel(BasePanel):
             "Gradient",
         )
 
-    def _application_query_blocks_display(self, result) -> bool:
+    def _query_block(self) -> Literal["readiness", "error"] | None:
+        """An unavailable summary is a prerequisite even on a failed command."""
+        result = self.last_application_query
         if result is None:
-            return False
-        if result.failed:
-            return True
-        diagnostics = getattr(result, "diagnostics", {}) or {}
-        return (
-            diagnostics.get("payload_type") == "visualization_summary"
-            and diagnostics.get("available") is False
-        )
-
-    @staticmethod
-    def _application_query_is_readiness_block(result) -> bool:
-        """Distinguish an expected workflow prerequisite from a product error."""
-        if result is None:
-            return False
-        diagnostics = getattr(result, "diagnostics", {}) or {}
+            return None
+        diagnostics = getattr(result, "diagnostics", None) or {}
         if (
             diagnostics.get("payload_type") == "visualization_summary"
             and diagnostics.get("available") is False
         ):
-            return True
+            return "readiness"
+        if not result.failed:
+            return None
         error_type = getattr(result, "error_type", None)
-        return error_type is ErrorType.PRECONDITION or (
-            getattr(error_type, "value", error_type) == ErrorType.PRECONDITION.value
-        )
+        if getattr(error_type, "value", error_type) == ErrorType.PRECONDITION.value:
+            return "readiness"
+        return "error"
 
     def _visualization_query_payload(self) -> dict | None:
         result = self.last_application_query
         if result is None or result.failed:
             return None
-        diagnostics = getattr(result, "diagnostics", {}) or {}
-        if diagnostics.get("payload_type") != "visualization_summary":
-            return None
-        return dict(diagnostics)
+        diagnostics = getattr(result, "diagnostics", None) or {}
+        return (
+            dict(diagnostics)
+            if diagnostics.get("payload_type") == "visualization_summary"
+            else None
+        )
 
     def _selected_view_blocked_message(self) -> str | None:
         payload = self._visualization_query_payload()
@@ -2534,11 +2512,7 @@ class VisualizationPanel(BasePanel):
             self._invalidate_view_render_publications()
         self._application_view_publication = publication
         explicit_status = publication.state.visualization.post_training_saliency
-        owned_update = (
-            self._saliency_compute_in_progress
-            and self._active_saliency_operation_id is not None
-            and self._saliency_status_matches_active_operation(explicit_status)
-        )
+        owned_update = self._owns_saliency_update(explicit_status)
         if owned_update and explicit_status.phase.terminal:
             if explicit_status.phase is PostTrainingSaliencyPhase.SUCCEEDED:
                 self.compute_saliency_btn.setProperty("operationPhase", "completed")
@@ -2596,6 +2570,13 @@ class VisualizationPanel(BasePanel):
             else:
                 self._require_saliency_settings_review()
         return True
+
+    def _owns_saliency_update(self, status: PostTrainingSaliencyStatus) -> bool:
+        return (
+            self._saliency_compute_in_progress
+            and self._active_saliency_operation_id is not None
+            and self._saliency_status_matches_active_operation(status)
+        )
 
     def _saliency_status_matches_active_operation(
         self,
@@ -2763,17 +2744,15 @@ class VisualizationPanel(BasePanel):
             )
             if not self._application_summary_dirty:
                 self.update_panel()
-            if on_ready is not None:
-                if (
-                    self._application_summary_dirty
-                    or self._application_query_blocks_display(
-                        self.last_application_query
-                    )
-                    or self.saliency_settings_generation() is None
-                ):
-                    return InteractionOutcome.blocked(self._application_query_message())
-                return on_ready()
-            return None
+            if on_ready is None:
+                return None
+            if (
+                self._application_summary_dirty
+                or self._query_block() is not None
+                or self.saliency_settings_generation() is None
+            ):
+                return InteractionOutcome.blocked(self._application_query_message())
+            return on_ready()
 
         def accept_error(error: tuple) -> None:
             if self._active_application_summary_request is not request:
@@ -2856,15 +2835,11 @@ class VisualizationPanel(BasePanel):
 
     def _application_query_message(self) -> str:
         result = self.last_application_query
-        if (
-            result is not None
-            and getattr(result, "failed", False)
-            and not self._application_query_is_readiness_block(result)
-        ):
+        if result is not None and self._query_block() == "error":
             logger.error(
                 "Visualization query failed: %s",
                 getattr(result, "error_message", None)
-                or getattr(result, "message", "")
+                or result.message
                 or "No diagnostic message was provided.",
             )
             return _VISUALIZATION_LOAD_FAILED_MESSAGE

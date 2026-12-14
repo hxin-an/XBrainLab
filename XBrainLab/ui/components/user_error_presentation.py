@@ -101,22 +101,6 @@ class UnexpectedErrorContext(Enum):
         ),
         log_message="Unexpected failure while saving a Data Import recipe",
     )
-    LABEL_IMPORT = _UnexpectedErrorPresentation(
-        title="Label Import Failed",
-        message=(
-            "XBrainLab could not apply the selected labels. "
-            "Review the label files and mapping, then try again."
-        ),
-        log_message="Unexpected failure while importing labels",
-    )
-    LABEL_IMPORT_PREVIEW = _UnexpectedErrorPresentation(
-        title="Label preview failed",
-        message=(
-            "XBrainLab could not inspect the selected label files. "
-            "Review the files and try again."
-        ),
-        log_message="Unexpected failure while previewing label files",
-    )
     PREPROCESS_EXECUTION = _UnexpectedErrorPresentation(
         title="Preprocessing could not be applied",
         message=(
@@ -186,14 +170,6 @@ class UnexpectedErrorContext(Enum):
         ),
         log_message="Unexpected failure while applying montage setup",
     )
-    DATASET_LOADER_APPLY = _UnexpectedErrorPresentation(
-        title="Dataset could not be updated",
-        message=(
-            "XBrainLab could not apply the loaded EEG data because of an unexpected "
-            "problem. Reopen the data source and try again."
-        ),
-        log_message="Unexpected failure while applying loaded EEG data",
-    )
     DATASET_CHANNEL_SELECTION = _UnexpectedErrorPresentation(
         title="Channel selection could not be applied",
         message=(
@@ -201,14 +177,6 @@ class UnexpectedErrorContext(Enum):
             "problem. Reopen channel selection and try again."
         ),
         log_message="Unexpected failure while applying channel selection",
-    )
-    DATASET_SESSION_RESET = _UnexpectedErrorPresentation(
-        title="Session could not be reset",
-        message=(
-            "XBrainLab could not reset the current session because of an unexpected "
-            "problem. Review the workflow state and try again."
-        ),
-        log_message="Unexpected failure while resetting the current session",
     )
 
 

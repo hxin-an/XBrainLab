@@ -301,27 +301,19 @@ class Saliency3DPlotWidget(QWidget):
 
     def show_error(self, msg):
         self._invalidate_async_requests(phase="failed")
-        self._display_error(msg)
-
-    def _display_error(self, msg) -> None:
-        if not self._clear_plot_widgets():
-            return
-        lbl = self._message_label(f"Error: {msg}")
-        lbl.setStyleSheet(
-            f"color: {Theme.ACCENT_ERROR}; font-size: 14px; font-weight: bold;",
-        )
-        self.plot_layout.addWidget(lbl, stretch=1)
+        self._display_message(msg, error=True)
 
     def show_message(self, msg):
         self._invalidate_async_requests(phase="failed")
         self._display_message(msg)
 
-    def _display_message(self, msg) -> None:
+    def _display_message(self, msg, *, error: bool = False) -> None:
         if not self._clear_plot_widgets():
             return
-        lbl = self._message_label(msg)
+        lbl = self._message_label(f"Error: {msg}" if error else msg)
+        color, size = (Theme.ACCENT_ERROR, 14) if error else (Theme.WARNING, 16)
         lbl.setStyleSheet(
-            f"color: {Theme.WARNING}; font-size: 16px; font-weight: bold;",
+            f"color: {color}; font-size: {size}px; font-weight: bold;",
         )
         self.plot_layout.addWidget(lbl, stretch=1)
 
@@ -942,7 +934,12 @@ class Saliency3DPlotWidget(QWidget):
     def _on_worker_finished(self, worker: Worker) -> None:
         if not self._release_worker(worker):
             return
-        self._start_pending_worker()
+        if self._has_active_background_worker():
+            return
+        pending = self._pending_worker_start
+        self._pending_worker_start = None
+        if pending is not None and not self._closed and not self._shutdown_requested:
+            pending()
 
     def _do_3d_plot_if_alive(
         self,
@@ -1214,22 +1211,12 @@ class Saliency3DPlotWidget(QWidget):
         self._worker_result_seen = True
         return self._is_current_request(request_id, publication_generation)
 
-    def _start_pending_worker(self) -> None:
-        if self._has_active_background_worker():
-            return
-        pending = self._pending_worker_start
-        self._pending_worker_start = None
-        if pending is not None and not self._closed and not self._shutdown_requested:
-            pending()
-
     def begin_render_shutdown(self) -> None:
         """Detach callbacks and reject new 3D work without blocking Qt."""
         if self._shutdown_requested:
             return
         self._shutdown_requested = True
-        self._active_scene_key = None
-        self._invalidate_async_requests()
-        self._clear_prepared_engine_cache()
+        self.invalidate_render_publication()
 
     def cancel_render_shutdown(self) -> None:
         """Allow new 3D requests after an application close is cancelled."""

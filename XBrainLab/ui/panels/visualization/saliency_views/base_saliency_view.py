@@ -229,6 +229,9 @@ class _ActiveRenderLease:
     generation: int
     phase: str = "preparing"
 
+    def matches(self, view_identity: int, generation: int) -> bool:
+        return self.view_identity == view_identity and self.generation == generation
+
 
 @dataclass
 class _NativePlotCleanupState:
@@ -334,22 +337,14 @@ class _MatplotlibRenderCoordinator:
 
     def enter_gui_phase(self, view_identity: int, generation: int) -> bool:
         active = self._active
-        if (
-            active is None
-            or active.view_identity != view_identity
-            or active.generation != generation
-        ):
+        if active is None or not active.matches(view_identity, generation):
             return False
         active.phase = "gui"
         return True
 
     def complete(self, view_identity: int, generation: int) -> None:
         active = self._active
-        if (
-            active is None
-            or active.view_identity != view_identity
-            or active.generation != generation
-        ):
+        if active is None or not active.matches(view_identity, generation):
             return
         self._active = None
         self._drain()
@@ -438,55 +433,31 @@ class _RenderOutcome:
         _dispose_figure(figure)
 
 
-def _cancelled_render_outcome(
-    request: _RenderRequest,
-    figure: Figure | None = None,
-) -> _RenderOutcome:
-    return _RenderOutcome(
-        generation=request.generation,
-        context=request.context,
-        publication_generation=request.publication_generation,
-        figure=figure,
-        cancelled=True,
-    )
-
-
 def _execute_render_request(
     request: _RenderRequest,
     cancellation: threading.Event,
 ) -> _RenderOutcome:
-    """Execute one request without constructing a QWidget or QTAgg canvas."""
+    """Return the request identity and any figure, including on late cancellation."""
+    outcome = partial(
+        _RenderOutcome,
+        generation=request.generation,
+        context=request.context,
+        publication_generation=request.publication_generation,
+    )
     if cancellation.is_set():
-        return _cancelled_render_outcome(request)
+        return outcome(cancelled=True)
     try:
         figure = request.render_fn()
     except Exception as exc:
         if cancellation.is_set():
-            return _cancelled_render_outcome(request)
-        return _RenderOutcome(
-            generation=request.generation,
-            context=request.context,
-            publication_generation=request.publication_generation,
-            error=(type(exc), exc, traceback.format_exc()),
-        )
+            return outcome(cancelled=True)
+        return outcome(error=(type(exc), exc, traceback.format_exc()))
     if cancellation.is_set():
-        return _cancelled_render_outcome(request, figure)
-    canvas = getattr(figure, "canvas", None) if figure is not None else None
-    if isinstance(canvas, QWidget):
+        return outcome(figure=figure, cancelled=True)
+    if isinstance(getattr(figure, "canvas", None), QWidget):
         error = RuntimeError("Saliency worker returned a Qt-backed Matplotlib figure.")
-        return _RenderOutcome(
-            generation=request.generation,
-            context=request.context,
-            publication_generation=request.publication_generation,
-            figure=figure,
-            error=(type(error), error, ""),
-        )
-    return _RenderOutcome(
-        generation=request.generation,
-        context=request.context,
-        publication_generation=request.publication_generation,
-        figure=figure,
-    )
+        return outcome(figure=figure, error=(type(error), error, ""))
+    return outcome(figure=figure)
 
 
 @dataclass(frozen=True)
@@ -777,27 +748,20 @@ class BaseSaliencyView(QWidget):
     def show_error(self, message):
         """Display an error message overlaid on the view."""
         self._cancel_pending_render()
-        self._display_error(message)
-
-    def _display_error(self, message):
-        self._set_plot_surface_visible(False)
-        self.error_label.setStyleSheet(
-            f"color: {Theme.ACCENT_ERROR}; font-size: 14px; font-weight: bold;",
-        )
-        self.error_label.setText(f"Error: {message}")
-        self.error_label.show()
+        self._display_message(message, error=True)
 
     def show_message(self, message):
         """Display a neutral placeholder message over the view."""
         self._cancel_pending_render()
         self._display_message(message)
 
-    def _display_message(self, message):
+    def _display_message(self, message, *, error: bool = False):
         self._set_plot_surface_visible(False)
+        color = Theme.ACCENT_ERROR if error else Theme.WARNING
         self.error_label.setStyleSheet(
-            f"color: {Theme.WARNING}; font-size: 14px; font-weight: bold;",
+            f"color: {color}; font-size: 14px; font-weight: bold;",
         )
-        self.error_label.setText(message)
+        self.error_label.setText(f"Error: {message}" if error else message)
         self.error_label.show()
 
     def _set_plot_surface_visible(self, visible: bool) -> None:
@@ -936,7 +900,7 @@ class BaseSaliencyView(QWidget):
         except Exception as exc:
             logger.error("Could not create the saliency Qt canvas: %s", exc)
             _dispose_figure(figure)
-            self._display_error(SALIENCY_RENDER_FAILED_TEXT)
+            self._display_message(SALIENCY_RENDER_FAILED_TEXT, error=True)
             return False
 
         old_figure = self.fig
@@ -963,7 +927,7 @@ class BaseSaliencyView(QWidget):
             self._release_plot(installed_canvas, figure)
             if self._canvas_scroll_area is not None and old_canvas is not None:
                 self._canvas_scroll_area.setWidget(old_canvas)
-            self._display_error(SALIENCY_RENDER_FAILED_TEXT)
+            self._display_message(SALIENCY_RENDER_FAILED_TEXT, error=True)
             return False
 
         self._release_plot(old_canvas, old_figure)
@@ -1089,7 +1053,7 @@ class BaseSaliencyView(QWidget):
                 "Rejected saliency render callable because it captures a QWidget."
             )
             self._cancel_pending_render()
-            self._display_error(SALIENCY_RENDER_FAILED_TEXT)
+            self._display_message(SALIENCY_RENDER_FAILED_TEXT, error=True)
             return
         self._plot_generation += 1
         generation = self._plot_generation
@@ -1136,15 +1100,14 @@ class BaseSaliencyView(QWidget):
             ),
             release_worker=self._render_cleanup_owner.release_start_failure,
         )
-        if not started:
-            if self._is_current_render_request(request):
-                self._display_error(
-                    "Saliency renderer failed to start. "
-                    "Try again or switch to another saliency view.",
-                )
-                self._emit_render_terminal(request.generation, "failed")
-            return False
-        return True
+        if not started and self._is_current_render_request(request):
+            self._display_message(
+                "Saliency renderer failed to start. "
+                "Try again or switch to another saliency view.",
+                error=True,
+            )
+            self._emit_render_terminal(request.generation, "failed")
+        return started
 
     def _is_current_render_request(self, request: _RenderRequest) -> bool:
         return (
@@ -1168,33 +1131,34 @@ class BaseSaliencyView(QWidget):
         ):
             outcome.close_figure()
             return
+        generation = outcome.generation
         if outcome.error is not None:
             outcome.close_figure()
-            self._handle_plot_error(
-                outcome.generation,
+            # Disposing a figure can re-enter Qt and advance the generation.
+            if generation != self._plot_generation:
+                return
+            _, value, formatted_traceback = outcome.error
+            logger.error(
+                "Error rendering %s: %s\n%s",
                 outcome.context,
-                outcome.error,
+                value,
+                formatted_traceback,
             )
-        else:
-            self._handle_plot_result(
-                outcome.generation,
-                outcome.take_figure(),
-            )
-
-    def _handle_plot_result(self, generation: int, figure: Figure | None) -> None:
-        if generation != self._plot_generation:
-            _dispose_figure(figure)
+            self._display_message(SALIENCY_RENDER_FAILED_TEXT, error=True)
+            self._emit_render_terminal(generation, "failed")
             return
+
+        figure = outcome.take_figure()
         if figure is None:
-            self._display_error("No Data Available")
+            self._display_message("No Data Available", error=True)
             self._emit_render_terminal(generation, "failed")
             return
         publication_generation = self._render_publication_generation
         guard = self._render_commit_guard
-        if publication_generation is None and guard is not None:
-            _dispose_figure(figure)
-            return
-        if guard is not None and publication_generation is not None:
+        if guard is not None:
+            if publication_generation is None:
+                _dispose_figure(figure)
+                return
             try:
                 admitted = bool(guard(generation, publication_generation))
             except Exception:
@@ -1206,14 +1170,6 @@ class BaseSaliencyView(QWidget):
                 return
         phase = "completed" if self._replace_figure(figure) else "failed"
         self._emit_render_terminal(generation, phase)
-
-    def _handle_plot_error(self, generation: int, context: str, error: tuple) -> None:
-        if generation != self._plot_generation:
-            return
-        _, value, formatted_traceback = error
-        logger.error("Error rendering %s: %s\n%s", context, value, formatted_traceback)
-        self._display_error(SALIENCY_RENDER_FAILED_TEXT)
-        self._emit_render_terminal(generation, "failed")
 
     def _emit_render_terminal(self, generation: int, phase: str) -> None:
         publication_generation = self._render_publication_generation

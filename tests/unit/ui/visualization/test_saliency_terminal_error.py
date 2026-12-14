@@ -204,7 +204,7 @@ def test_saliency_product_code_has_no_raw_terminal_error_ui_sinks() -> None:
     )
 
     forbidden = (
-        "self._display_error(str(value))",
+        "self._display_message(str(value)",
         "self.show_error(str(e))",
         "self.show_error(str(message))",
         'f"Saliency failed: {result.message}"',
