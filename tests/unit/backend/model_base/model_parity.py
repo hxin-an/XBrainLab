@@ -20,6 +20,7 @@ def assert_offline(module_name, *extra):
     module = importlib.import_module(
         f"XBrainLab.backend.model_base.legacy_braindecode.models.{module_name}"
     )
+    assert module.__file__ is not None
     source = Path(module.__file__).read_text(encoding="utf-8")
     for token in (
         "Hugging Face Hub",
@@ -85,4 +86,4 @@ def assert_finite_backward(
     assert finite_gradients
     if all_parameters:
         assert len(finite_gradients) == len(gradients)
-    assert all(torch.isfinite(gradient).all() for gradient in finite_gradients)
+    assert all(gradient.isfinite().all() for gradient in finite_gradients)

@@ -7,7 +7,7 @@ import weakref
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import MagicMock, create_autospec, patch
+from unittest.mock import DEFAULT, MagicMock, create_autospec, patch
 
 import mne
 import numpy as np
@@ -253,24 +253,18 @@ def test_recovery_command_executes_real_handler_after_initial_snapshot_failure(
         if recovery_command == "reset_session"
         else NewSessionCommand(confirmed=True)
     )
-    real_build = service.state_snapshot.build
-    calls = 0
-
-    def fail_once_then_build(**kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise RuntimeError("snapshot unavailable")
-        return real_build(**kwargs)
-
-    service.state_snapshot.build = MagicMock(side_effect=fail_once_then_build)
-
-    result = service.execute(command)
+    with patch.object(
+        service.state_snapshot,
+        "build",
+        wraps=service.state_snapshot.build,
+        side_effect=[RuntimeError("snapshot unavailable"), DEFAULT],
+    ) as build:
+        result = service.execute(command)
 
     assert result.ok is True
     assert result.command_name == command.name.value
     assert result.state.state_reliable is True
-    assert service.state_snapshot.build.call_count == 2
+    assert build.call_count == 2
     assert result.state.pipeline_stage == "empty"
     assert study.data_manager.loaded_data_list == []
     assert study.data_manager.preprocessed_data_list == []

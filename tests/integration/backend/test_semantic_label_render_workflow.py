@@ -206,7 +206,11 @@ def _publish_final_label_maps(
             method="Gradient",
         )
     )
-    return dict(evaluation.data.class_labels), tuple(visualization.data.class_map)
+    saliency_labels = []
+    for key, label in visualization.data.class_map:
+        assert isinstance(key, int) and not isinstance(key, bool)
+        saliency_labels.append((key, label))
+    return dict(evaluation.data.class_labels), tuple(saliency_labels)
 
 
 def _publish_final_labels(service: ApplicationService) -> tuple[set[str], set[str]]:

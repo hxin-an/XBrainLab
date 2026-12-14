@@ -2,18 +2,21 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from typing import Any, cast
 from unittest.mock import patch
 
 import numpy as np
 import pytest
 
+from tests.unit.backend.application.analysis_data import (
+    saliency_publisher,
+    saved_saliency_holder,
+)
 from tests.unit.backend.training.plan_fixtures import two_class_saliency_record
 from XBrainLab.backend.application.saliency_render import (
     SaliencyPlanIdentity,
     SaliencyRenderData,
-    SaliencyRenderPublisher,
     SaliencyRenderRequest,
+    SaliencyRenderView,
     SaliencyRunIdentity,
 )
 from XBrainLab.backend.dataset.epochs import Epochs
@@ -23,7 +26,6 @@ from XBrainLab.backend.saliency.provenance import (
     SaliencyProducerIdentity,
 )
 from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.backend.visualization.base import Visualizer
 
 
@@ -42,54 +44,36 @@ def _epochs() -> Epochs:
     return epoch
 
 
+def _producer():
+    return SaliencyProducerIdentity.from_components(
+        dataset={"name": "visualizer"},
+        split={"name": "visualizer"},
+        run={"name": "visualizer"},
+        model={"name": "visualizer"},
+    )
+
+
 def _record(epoch_data: Epochs) -> EvalRecord:
     return two_class_saliency_record(
         split="test",
         context=SaliencyArtifactContext.from_epoch_data(
             epoch_data,
             class_count=2,
-            producer_identity=SaliencyProducerIdentity.from_components(
-                dataset={"name": "visualizer"},
-                split={"name": "visualizer"},
-                run={"name": "visualizer"},
-                model={"name": "visualizer"},
-            ),
+            producer_identity=_producer(),
         ),
     )
 
 
 def _publish(
-    record: EvalRecord, epoch_data: Epochs, *, view="channel_time"
+    record: EvalRecord, epoch_data: Epochs, *, view: SaliencyRenderView = "channel_time"
 ) -> SaliencyRenderData:
     """Use the real validation/copy boundary with only the runtime shell substituted."""
-    identity = SaliencyProducerIdentity.from_components(
-        dataset={"name": "visualizer"},
-        split={"name": "visualizer"},
-        run={"name": "visualizer"},
-        model={"name": "visualizer"},
+    dataset = SimpleNamespace(
+        get_epoch_data=lambda: epoch_data,
+        test_mask=np.array([False, False, True, True]),
     )
-    run = SimpleNamespace(get_saliency_eval_record=lambda: record)
-    holder = SimpleNamespace(
-        get_plans=lambda: (run,),
-        get_dataset=lambda: SimpleNamespace(
-            get_epoch_data=lambda: epoch_data,
-            test_mask=np.array([False, False, True, True]),
-        ),
-        build_saliency_producer_identity=lambda *_args, **_kwargs: identity,
-    )
-    boundary = TrainingReadBoundary.no_trainer()
-    publication = SimpleNamespace(generation=1, usable=True, training_boundary=boundary)
-    publisher = SaliencyRenderPublisher(
-        training_runtime=cast(
-            Any,
-            SimpleNamespace(
-                has_trainer=lambda: True,
-                training_plan_holders=lambda: (holder,),
-            ),
-        ),
-        get_publication=lambda: cast(Any, publication),
-        capture_training_boundary=lambda: boundary,
-    )
+    holder = saved_saliency_holder(dataset, record, _producer())
+    publisher = saliency_publisher((holder,), generation=1)
     return publisher.publish(
         SaliencyRenderRequest(
             publication_generation=1,

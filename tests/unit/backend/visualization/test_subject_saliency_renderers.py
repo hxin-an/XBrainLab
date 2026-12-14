@@ -6,7 +6,6 @@ import mne
 import numpy as np
 import pytest
 from matplotlib.backends.backend_agg import FigureCanvasAgg
-from scipy import signal
 
 from XBrainLab.backend.application.saliency_render import SaliencyRenderData
 from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
@@ -70,14 +69,13 @@ def test_subject_spectrogram_renders_available_class_without_foreign_trials():
     image = _assert_visible_selected_class(figure)
     # Linearity gives mean magnitude 2 * the one-trial magnitude, before
     # averaging channels. No attribution from the 100x foreign trial belongs here.
-    _frequencies, _times, transformed = signal.stft(
-        waveform,
-        fs=64.0,
-        nperseg=64,
-        noverlap=32,
-        boundary=None,
-        padded=False,
+    # Three complete one-second windows at 50% overlap, with periodic Hann
+    # weights and spectrum normalization independent of the renderer's STFT.
+    window = np.hanning(65)[:-1]
+    frames = np.stack(
+        [waveform[:, start : start + 64] for start in (0, 32, 64)], axis=-1
     )
+    transformed = np.fft.rfft(frames * window[:, None], axis=1) / window.sum()
     np.testing.assert_allclose(
         image.get_array(),
         2 * np.abs(transformed).mean(axis=0),
@@ -107,6 +105,8 @@ def test_subject_3d_processes_real_mesh_and_scalars_without_foreign_trials():
     engine = Saliency3DEngine()
     assert not engine.model_error
     assert engine.process_data(data, "Selected class") == 5
+    assert engine.saliency is not None
+    assert engine.saliency_cap is not None
     np.testing.assert_allclose(engine.saliency, 2 * waveform)
     assert engine.saliency_cap.n_points > 0
     scalars = engine.update_scalars(17)

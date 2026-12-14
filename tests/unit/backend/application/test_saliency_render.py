@@ -4,12 +4,15 @@ from copy import copy, deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
 
 import numpy as np
 import pytest
 import torch
 
+from tests.unit.backend.application.analysis_data import (
+    saliency_publisher,
+    saved_saliency_holder,
+)
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.saliency_render import (
     SaliencyCrossFoldIdentity,
@@ -23,8 +26,6 @@ from XBrainLab.backend.application.saliency_render import (
     normalized_saliency_render_publication,
     visualization_cross_fold_choices,
 )
-from XBrainLab.backend.application.training_runtime import TrainingRuntimePort
-from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.saliency import attribution
 from XBrainLab.backend.saliency.provenance import (
     SaliencyProducerIdentity,
@@ -218,23 +219,6 @@ def _fold_holders(
     )
 
 
-def _publisher_for_holders(holders, *, montage_provider=None):
-    boundary = TrainingReadBoundary.no_trainer()
-    publication = SimpleNamespace(generation=4, usable=True, training_boundary=boundary)
-    return SaliencyRenderPublisher(
-        training_runtime=cast(
-            TrainingRuntimePort,
-            SimpleNamespace(
-                has_trainer=lambda: True,
-                training_plan_holders=lambda: holders,
-            ),
-        ),
-        get_publication=lambda: cast(ApplicationViewPublication, publication),
-        capture_training_boundary=lambda: boundary,
-        effective_montage_provider=montage_provider,
-    )
-
-
 def _geometry_holder(
     epoch_data: _EpochData, values: tuple[np.ndarray, np.ndarray] | None = None
 ) -> _Holder:
@@ -262,7 +246,7 @@ def _manual_geometry_publisher(
 ) -> tuple[SaliencyRenderPublisher, SaliencyRunIdentity]:
     epoch_data = _EpochDataWithManualGeometry(positions)
     holder = _geometry_holder(epoch_data, values)
-    publisher = _publisher_for_holders((holder,))
+    publisher = saliency_publisher((holder,))
     return publisher, SaliencyRunIdentity(SaliencyPlanIdentity(0), 0)
 
 
@@ -400,7 +384,7 @@ def test_bids_geometry_requires_full_coverage_without_subsetting() -> None:
         supports_topographic=True,
         supports_three_dimensional=False,
     )
-    publisher = _publisher_for_holders((holder,), montage_provider=lambda: montage)
+    publisher = saliency_publisher((holder,), montage_provider=lambda: montage)
     identity = SaliencyRunIdentity(SaliencyPlanIdentity(0), 0)
 
     def render(view):
@@ -481,7 +465,7 @@ def test_cross_fold_choices_reject_distinct_subject_cohorts() -> None:
 def test_cross_fold_render_pools_out_of_fold_epochs_and_normalizes_shared() -> None:
     holders = _fold_holders()
     choice = _only_saliency_choice(holders)
-    publisher = _publisher_for_holders(holders)
+    publisher = saliency_publisher(holders)
     request = SaliencyRenderRequest(
         publication_generation=4,
         run=choice.identity,
@@ -525,7 +509,7 @@ def test_cross_fold_render_validates_each_selected_fold_once() -> None:
     choice = _only_saliency_choice(holders)
     for holder in holders:
         holder._run.record.validation_calls = 0
-    publisher = _publisher_for_holders(holders)
+    publisher = saliency_publisher(holders)
     publisher.publish(
         SaliencyRenderRequest(
             publication_generation=4,
@@ -546,7 +530,7 @@ def test_render_checks_only_selected_targets_at_same_generation(
     monkeypatch, cross_fold, target
 ):
     holders = list(_fold_holders())
-    publisher = _publisher_for_holders(holders)
+    publisher = saliency_publisher(holders)
     choice = _only_saliency_choice(holders)
     identity = choice.identity if cross_fold else choice.identity.members[0]
     index = int(cross_fold)
@@ -598,7 +582,7 @@ def test_cross_fold_uses_admitted_test_sidecar_instead_of_primary(
     if not test_has_saliency:
         run.record.gradient.clear()
     ((_, summary),) = visualization_cross_fold_choices(holders)
-    publisher = _publisher_for_holders(holders)
+    publisher = saliency_publisher(holders)
     request = SaliencyRenderRequest(4, identity, "Gradient")
     if test_has_saliency:
         assert summary is not None
@@ -614,7 +598,7 @@ def test_cross_fold_uses_admitted_test_sidecar_instead_of_primary(
 def test_cross_fold_render_keeps_immutable_shared_storage() -> None:
     holders = _fold_holders()
     choice = _only_saliency_choice(holders)
-    publisher = _publisher_for_holders(holders)
+    publisher = saliency_publisher(holders)
     render = publisher.publish(
         SaliencyRenderRequest(
             publication_generation=4,
@@ -738,6 +722,13 @@ class _SubjectEpochData(_EpochData):
         self.label = np.array([0, 1, 1, 0, 0, 1, 1])
         self.subject = np.array([10, 20, 10, 20, 10, 20, 30])
         self.subject_map = {10: "Alice", 20: "Bob", 30: "Not evaluated"}
+        self.data = np.broadcast_to(
+            np.arange(1.0, 8.0, dtype=np.float32)[:, None, None], (7, 2, 3)
+        ).copy()
+        self.sfreq = 128.0
+
+    def get_model_args(self) -> dict[str, float]:
+        return {"sfreq": self.sfreq, "samples": 3, "channels": 2, "n_classes": 2}
 
     def get_label_list(self):
         return self.label
@@ -749,8 +740,10 @@ class _SubjectEpochData(_EpochData):
         return self.subject_map
 
 
+_SUBJECT_MASK = (True, False, True, True, True, True, False)
+
+
 def _subject_publisher(*, split="test"):
-    epoch = _SubjectEpochData()
     record = _Record(
         (
             np.array([1.0, 30.0, 4.0])[:, None, None],
@@ -760,16 +753,16 @@ def _subject_publisher(*, split="test"):
         labels=(0, 1, 0, 0, 1),
     )
     holder = _Holder(
-        epoch,
+        _SubjectEpochData(),
         SimpleNamespace(is_cross_validation=False),
         _Run(record),
         plan_index=0,
-        test_mask=(True, False, True, True, True, True, False),
+        test_mask=_SUBJECT_MASK,
     )
     if split == "validation":
-        holder.dataset.val_mask = holder.dataset.test_mask.copy()
-        holder.dataset.test_mask = np.zeros(7, dtype=bool)
-    return _publisher_for_holders((holder,)), holder, record
+        holder.dataset.val_mask = holder.dataset.test_mask
+        holder.dataset.test_mask = np.zeros(len(_SUBJECT_MASK), dtype=bool)
+    return saliency_publisher((holder,)), holder, record
 
 
 def _subject_request(subject_id=None, **kwargs):
@@ -865,7 +858,7 @@ def test_subject_cross_fold_pools_only_selected_trials_in_fold_order():
     epoch.get_subject_list = lambda: np.array([10, 20, 10, 10, 20])
     epoch.get_label_list = lambda: np.array([0, 0, 1, 0, 1])
     epoch.get_subject_map = lambda: {10: "Alice", 20: "Bob"}
-    publisher = _publisher_for_holders(holders)
+    publisher = saliency_publisher(holders)
     choice = _only_saliency_choice(holders)
     request = replace(_subject_request(10), run=choice.identity)
     result = publisher.publish(request).data
@@ -918,19 +911,13 @@ def test_real_evaluator_saved_subject_trials_reload_in_exact_order(
     monkeypatch: pytest.MonkeyPatch,
     split: str,
 ):
-    publisher, holder, _record = _subject_publisher(split=split)
-    epoch = holder.dataset.epoch_data
-    epoch.data = np.broadcast_to(
-        np.arange(1.0, 8.0, dtype=np.float32)[:, None, None], (7, 2, 3)
-    ).copy()
-    epoch.sfreq = 128.0
-    epoch.get_model_args = lambda: {
-        "sfreq": 128.0,
-        "samples": 3,
-        "channels": 2,
-        "n_classes": 2,
-    }
-    mask = getattr(holder.dataset, "test_mask" if split == "test" else "val_mask")
+    epoch = _SubjectEpochData()
+    mask = np.array(_SUBJECT_MASK)
+    dataset = SimpleNamespace(
+        get_epoch_data=lambda: epoch,
+        test_mask=mask if split == "test" else np.zeros_like(mask),
+        val_mask=mask if split == "validation" else np.zeros_like(mask),
+    )
     loader = to_holder(epoch.data, epoch.label, np.flatnonzero(mask), "cpu", 2, seed=17)
     assert loader is not None
 
@@ -958,8 +945,8 @@ def test_real_evaluator_saved_subject_trials_reload_in_exact_order(
     record.export(str(tmp_path))
     loaded = EvalRecord.load(str(tmp_path), expected_producer_identity=identity)
     assert loaded is not None
-    holder._run.record = loaded
-    holder.build_saliency_producer_identity = lambda *_args, **_kwargs: identity
+    holder = saved_saliency_holder(dataset, loaded, identity)
+    publisher = saliency_publisher((holder,))
 
     def forbid_compute(*_args, **_kwargs):
         raise AssertionError("Subject display must reuse saved saliency")
@@ -987,7 +974,7 @@ def test_subject_cross_fold_accepts_subject_missing_from_one_admitted_fold():
     epoch.get_subject_list = lambda: np.array([10, 10, 10, 20, 20])
     epoch.get_label_list = lambda: np.array([0, 0, 1, 0, 1])
     epoch.get_subject_map = lambda: {10: "Alice", 20: "Bob"}
-    publisher = _publisher_for_holders(holders)
+    publisher = saliency_publisher(holders)
     choice = _only_saliency_choice(holders)
     result = publisher.publish(replace(_subject_request(10), run=choice.identity)).data
     assert result.subject_choices == ((10, "Alice"), (20, "Bob"))

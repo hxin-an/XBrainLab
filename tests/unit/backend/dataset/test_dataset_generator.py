@@ -21,19 +21,32 @@ from XBrainLab.backend.splitting.options import (
 )
 
 
+def _holdout_datasets(source, training, cv, validation, split_by, folds):
+    test = (
+        DataSplitter(split_by, str(folds), SplitUnit.KFOLD)
+        if cv
+        else DataSplitter(split_by, "1", SplitUnit.NUMBER)
+    )
+    config = DataSplittingConfig(training, cv, [validation], [test])
+    generator = DatasetGenerator(source, config)
+    datasets = generator.generate()
+    assert generator.generate() is datasets
+    return datasets
+
+
+def _held_out_group(dataset, groups):
+    held_out = set(groups[dataset.test_mask])
+    assert len(held_out) == 1
+    assert not held_out & set(groups[dataset.train_mask | dataset.val_mask])
+    return held_out
+
+
 @pytest.mark.parametrize("cv", [False, True])
 def test_individual_session_holdout(epochs, cv):  # noqa: F811
-    test = (
-        DataSplitter(SplitByType.SESSION, 2, SplitUnit.KFOLD)
-        if cv
-        else DataSplitter(SplitByType.SESSION, 1, SplitUnit.NUMBER)
+    validation = DataSplitter(ValSplitByType.TRIAL, "0.25", SplitUnit.RATIO)
+    result = _holdout_datasets(
+        epochs, TrainingType.IND, cv, validation, SplitByType.SESSION, 2
     )
-    validation = DataSplitter(ValSplitByType.TRIAL, 0.25, SplitUnit.RATIO)
-    generator = DatasetGenerator(
-        epochs, DataSplittingConfig(TrainingType.IND, cv, [validation], [test])
-    )
-    result = generator.generate()
-    assert generator.generate() is result
     count = len(session_list) if cv else 1
     assert len(result) == len(subject_list) * count
     if cv:
@@ -50,11 +63,7 @@ def test_individual_session_holdout(epochs, cv):  # noqa: F811
         for index, dataset in enumerate(folds):
             assert dataset.get_name() == f"Subject-{subject + 1}_{index}"
             assert set(epochs.subject[dataset.test_mask]) == {subject}
-            test_sessions = set(epochs.session[dataset.test_mask])
-            assert len(test_sessions) == 1
-            assert not test_sessions & set(
-                epochs.session[dataset.train_mask | dataset.val_mask]
-            )
+            _held_out_group(dataset, epochs.session)
             assert dataset.get_test_len() == block_size
             assert dataset.get_val_len() == block_size // 4
             assert dataset.get_train_len() == block_size - block_size // 4
@@ -62,24 +71,16 @@ def test_individual_session_holdout(epochs, cv):  # noqa: F811
 
 @pytest.mark.parametrize("cv", [False, True])
 def test_full_subject_holdout(epochs, cv):  # noqa: F811
-    test = (
-        DataSplitter(SplitByType.SUBJECT, 3, SplitUnit.KFOLD)
-        if cv
-        else DataSplitter(SplitByType.SUBJECT, 1, SplitUnit.NUMBER)
+    validation = DataSplitter(ValSplitByType.SESSION, "1", SplitUnit.NUMBER)
+    result = _holdout_datasets(
+        epochs, TrainingType.FULL, cv, validation, SplitByType.SUBJECT, 3
     )
-    validation = DataSplitter(ValSplitByType.SESSION, 1, SplitUnit.NUMBER)
-    config = DataSplittingConfig(TrainingType.FULL, cv, [validation], [test])
-    result = DatasetGenerator(epochs, config).generate()
     assert len(result) == (len(subject_list) if cv else 1)
     if cv:
         assert np.all(np.sum([d.test_mask for d in result], axis=0) == 1)
     for i, dataset in enumerate(result):
         assert dataset.get_name() == f"Fold_{i}"
-        test_subjects = set(epochs.subject[dataset.test_mask])
-        assert len(test_subjects) == 1
-        assert not test_subjects & set(
-            epochs.subject[dataset.train_mask | dataset.val_mask]
-        )
+        test_subjects = _held_out_group(dataset, epochs.subject)
         assert dataset.get_test_len() == block_size * len(session_list)
         assert dataset.get_val_len() == block_size * (len(subject_list) - 1)
         assert dataset.get_train_len() == block_size * (len(subject_list) - 1)

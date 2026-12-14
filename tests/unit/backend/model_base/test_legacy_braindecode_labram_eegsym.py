@@ -7,6 +7,7 @@ from .model_parity import (
     assert_finite_backward,
     assert_offline,
     assert_parity,
+    inputs_for,
     resolve_model_class,
 )
 
@@ -21,7 +22,6 @@ def _model_case(
     class_name: str,
     upstream_class: type,
 ) -> tuple[dict[str, object], torch.Tensor]:
-    generator = torch.Generator().manual_seed(419)
     if class_name in {"Labram", "InterpolatedLaBraM"}:
         kwargs: dict[str, object] = {
             "n_times": 200,
@@ -42,7 +42,7 @@ def _model_case(
         else:
             n_chans = 128
             kwargs["n_chans"] = n_chans
-        return kwargs, torch.randn(2, n_chans, 200, generator=generator)
+        return kwargs, inputs_for(419, 2, n_chans, 200)
     if class_name == "EEGSym":
         names = ["C3", "C4", "F3", "F4", "CZ", "FZ"]
         return (
@@ -58,7 +58,7 @@ def _model_case(
                 "left_right_chs": [("C3", "C4"), ("F3", "F4")],
                 "middle_chs": ["CZ", "FZ"],
             },
-            torch.randn(2, 6, 256, generator=generator),
+            inputs_for(419, 2, 6, 256),
         )
     raise AssertionError(f"Unknown model case: {class_name}")
 

@@ -9,6 +9,7 @@ from .model_parity import (
     assert_finite_backward,
     assert_offline,
     assert_parity,
+    inputs_for,
 )
 
 _SIGNAL_JEPA_MODELS = (
@@ -34,8 +35,7 @@ def _channel_info() -> list[dict[str, object]]:
 
 
 def _signal_jepa_case(class_name: str) -> tuple[dict[str, object], torch.Tensor]:
-    generator = torch.Generator().manual_seed(431)
-    inputs = torch.randn(2, 4, 64, generator=generator)
+    inputs = inputs_for(431, 2, 4, 64)
     shared: dict[str, object] = {
         "n_chans": 4,
         "n_times": 64,
@@ -84,7 +84,7 @@ def _luna_case() -> tuple[dict[str, object], torch.Tensor]:
             "drop_prob_chan": 0.0,
             "attn_drop": 0.0,
         },
-        torch.randn(2, 4, 80, generator=torch.Generator().manual_seed(433)),
+        inputs_for(433, 2, 4, 80),
     )
 
 

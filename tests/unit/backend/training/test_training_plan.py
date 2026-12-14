@@ -1230,29 +1230,38 @@ def test_saliency_update_binds_epoch_identity_before_publication(base_holder):
     assert prepared.saliency_context.epoch_sample_count == CLASS_NUM
 
 
-def _saliency_target(finished_runs: int, state=TrainingOutcomeState.COMPLETED):
+@contextmanager
+def _post_training_job(
+    manager, trainer, records, *, state=TrainingOutcomeState.COMPLETED, release=None
+):
+    """Keep the same trainer outcome visible until the worker has finished."""
     run = TrainingRunIdentity(trainer_id="trainer-under-test", run_id=1)
-    target = PostTrainingSaliencyTarget(run=run, finished_runs_after=finished_runs)
-    return target, TrainingTerminalOutcome(state=state, run=run)
-
-
-def _recommended_gradient_params():
-    return {
+    target = PostTrainingSaliencyTarget(run=run, finished_runs_after=len(records))
+    outcome = TrainingTerminalOutcome(state=state, run=run)
+    params = {
         "_profile": "recommended",
         "_methods": ["Gradient", "Gradient * Input"],
     }
+    with patch.object(trainer, "get_terminal_outcome", return_value=outcome):
+        try:
+            with post_training_saliency_target(target):
+                manager.set_saliency_params(params)
+            yield params
+        finally:
+            if release is not None:
+                release.set()
+                assert manager.wait_for_saliency_job(timeout=2.0)
 
 
 def _mark_finished_records(base_holder, count: int, split="test"):
     records = base_holder.get_plans()[:count]
-    eval_records = [
-        prediction_record(np.arange(CLASS_NUM), np.eye(CLASS_NUM), split=split)
-        for _ in records
-    ]
-    for record, eval_record in zip(records, eval_records, strict=True):
+    assert len(records) == count
+    for record in records:
         _finish_validation(base_holder, record)
-        record.eval_record = eval_record
-    return records, eval_records
+        record.eval_record = prediction_record(
+            np.arange(CLASS_NUM), np.eye(CLASS_NUM), split=split
+        )
+    return records, [record.eval_record for record in records]
 
 
 def test_post_training_saliency_computes_all_finished_records_off_thread(
@@ -1260,8 +1269,6 @@ def test_post_training_saliency_computes_all_finished_records_off_thread(
 ):
     records, old_eval_records = _mark_finished_records(base_holder, 2)
     manager, trainer, _old_params = _gradient_training_manager(base_holder)
-    target, outcome = _saliency_target(2)
-    params = _recommended_gradient_params()
     compute_started = Event()
     release_compute = Event()
 
@@ -1270,22 +1277,17 @@ def test_post_training_saliency_computes_all_finished_records_off_thread(
         assert release_compute.wait(timeout=2.0)
 
     with (
-        patch.object(trainer, "get_terminal_outcome", return_value=outcome),
         patch.object(
             base_holder, "get_eval_pair", wraps=base_holder.get_eval_pair
         ) as get_eval_pair,
         _observe_saliency(block_evaluation) as prepared,
+        _post_training_job(
+            manager, trainer, records, release=release_compute
+        ) as params,
     ):
-        try:
-            with post_training_saliency_target(target):
-                manager.set_saliency_params(params)
-
-            assert compute_started.wait(timeout=2.0)
-            assert records[0].eval_record is old_eval_records[0]
-            assert records[1].eval_record is old_eval_records[1]
-        finally:
-            release_compute.set()
-            assert manager.wait_for_saliency_job(timeout=2.0)
+        assert compute_started.wait(timeout=2.0)
+        assert records[0].eval_record is old_eval_records[0]
+        assert records[1].eval_record is old_eval_records[1]
 
     assert [args.args[0] for args in get_eval_pair.call_args_list] == records
     assert [record.eval_record for record in records] == prepared
@@ -1295,18 +1297,14 @@ def test_post_training_saliency_computes_all_finished_records_off_thread(
 def test_post_training_saliency_append_race_discards_prepared_result(base_holder):
     records, old_eval_records = _mark_finished_records(base_holder, 2)
     manager, trainer, old_params = _gradient_training_manager(base_holder)
-    target, outcome = _saliency_target(2)
-    params = _recommended_gradient_params()
 
     def race_with_append(_index):
         trainer.add_training_plan_holders([])
 
     with (
-        patch.object(trainer, "get_terminal_outcome", return_value=outcome),
         _observe_saliency(race_with_append),
+        _post_training_job(manager, trainer, records),
     ):
-        with post_training_saliency_target(target):
-            manager.set_saliency_params(params)
         assert manager.wait_for_saliency_job(timeout=2.0)
 
     assert [record.eval_record for record in records] == old_eval_records
@@ -1323,19 +1321,16 @@ def test_post_training_saliency_append_race_discards_prepared_result(base_holder
     [TrainingOutcomeState.FAILED, TrainingOutcomeState.CANCELLED],
 )
 def test_post_training_saliency_never_schedules_non_completed_run(base_holder, state):
-    _records, old_eval_records = _mark_finished_records(base_holder, 1)
+    records, old_eval_records = _mark_finished_records(base_holder, 1)
     manager, trainer, old_params = _gradient_training_manager(base_holder)
-    target, outcome = _saliency_target(1, state)
 
     with (
-        patch.object(trainer, "get_terminal_outcome", return_value=outcome),
         patch.object(attribution, "evaluate_with_saliency") as evaluate,
-        post_training_saliency_target(target),
+        _post_training_job(manager, trainer, records, state=state),
     ):
-        manager.set_saliency_params(_recommended_gradient_params())
+        assert manager.wait_for_saliency_job(timeout=0.1)
 
     evaluate.assert_not_called()
-    assert manager.wait_for_saliency_job(timeout=0.1)
     assert manager.saliency_params is old_params
     assert base_holder.get_plans()[0].eval_record is old_eval_records[0]
 
@@ -1343,18 +1338,15 @@ def test_post_training_saliency_never_schedules_non_completed_run(base_holder, s
 def test_post_training_saliency_publishes_multiple_records_atomically(base_holder):
     records, old_eval_records = _mark_finished_records(base_holder, 2)
     manager, trainer, _old_params = _gradient_training_manager(base_holder)
-    target, outcome = _saliency_target(2)
     observed = []
 
     def observe_records(_index):
         observed.append([record.eval_record for record in records])
 
     with (
-        patch.object(trainer, "get_terminal_outcome", return_value=outcome),
         _observe_saliency(observe_records) as prepared,
+        _post_training_job(manager, trainer, records),
     ):
-        with post_training_saliency_target(target):
-            manager.set_saliency_params(_recommended_gradient_params())
         assert manager.wait_for_saliency_job(timeout=2.0)
 
     assert observed == [old_eval_records, old_eval_records]
@@ -1364,20 +1356,16 @@ def test_post_training_saliency_publishes_multiple_records_atomically(base_holde
 def test_post_training_saliency_oom_preserves_existing_record_state(base_holder):
     records, old_eval_records = _mark_finished_records(base_holder, 1)
     manager, trainer, old_params = _gradient_training_manager(base_holder)
-    target, outcome = _saliency_target(1)
-    params = _recommended_gradient_params()
 
     with (
-        patch.object(trainer, "get_terminal_outcome", return_value=outcome),
         patch.object(
             attribution,
             "evaluate_with_saliency",
             side_effect=torch.cuda.OutOfMemoryError("private allocation details"),
         ),
         patch("XBrainLab.backend.training.manager.release_cuda_cache") as release_cache,
+        _post_training_job(manager, trainer, records),
     ):
-        with post_training_saliency_target(target):
-            manager.set_saliency_params(params)
         assert manager.wait_for_saliency_job(timeout=2.0)
 
     status = manager.get_post_training_saliency_status()
@@ -1395,8 +1383,6 @@ def test_noncooperative_saliency_cancel_is_bounded_and_never_publishes(
 ):
     records, old_eval_records = _mark_finished_records(base_holder, 1)
     manager, trainer, old_params = _gradient_training_manager(base_holder)
-    target, outcome = _saliency_target(1)
-    params = _recommended_gradient_params()
     compute_started = Event()
     release_compute = Event()
 
@@ -1406,7 +1392,6 @@ def test_noncooperative_saliency_cancel_is_bounded_and_never_publishes(
         return prediction_record(np.arange(CLASS_NUM), np.eye(CLASS_NUM), split="test")
 
     with (
-        patch.object(trainer, "get_terminal_outcome", return_value=outcome),
         patch.object(
             attribution,
             "evaluate_with_saliency",
@@ -1417,27 +1402,22 @@ def test_noncooperative_saliency_cancel_is_bounded_and_never_publishes(
             "_POST_TRAINING_SALIENCY_CANCEL_WAIT_SECONDS",
             0.01,
         ),
+        _post_training_job(manager, trainer, records, release=release_compute),
     ):
-        try:
-            with post_training_saliency_target(target):
-                manager.set_saliency_params(params)
-            assert compute_started.wait(timeout=2.0)
+        assert compute_started.wait(timeout=2.0)
 
-            started = time.monotonic()
-            with pytest.raises(SaliencyCancellationTimeoutError):
-                manager.clean_trainer(force_update=True)
-            assert time.monotonic() - started < 0.5
+        started = time.monotonic()
+        with pytest.raises(SaliencyCancellationTimeoutError):
+            manager.clean_trainer(force_update=True)
+        assert time.monotonic() - started < 0.5
 
-            assert manager.trainer is trainer
-            assert records[0].eval_record is old_eval_records[0]
-            assert manager.saliency_params is old_params
-            assert (
-                manager.get_post_training_saliency_status().phase
-                is PostTrainingSaliencyPhase.CANCELLED
-            )
-        finally:
-            release_compute.set()
-            assert manager.wait_for_saliency_job(timeout=2.0)
+        assert manager.trainer is trainer
+        assert records[0].eval_record is old_eval_records[0]
+        assert manager.saliency_params is old_params
+        assert (
+            manager.get_post_training_saliency_status().phase
+            is PostTrainingSaliencyPhase.CANCELLED
+        )
 
     assert records[0].eval_record is old_eval_records[0]
     assert manager.saliency_params is old_params

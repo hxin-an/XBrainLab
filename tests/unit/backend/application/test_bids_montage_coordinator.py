@@ -632,17 +632,16 @@ def test_close_discards_running_result_without_callback() -> None:
 
 
 def test_worker_exits_after_queue_becomes_idle() -> None:
+    def commit(work, result) -> None:
+        coordinator.promote_result(work, result, refresh_candidate=lambda: None)
+
     coordinator = BidsMontagePreparationCoordinator(
         prepare=lambda recordings, *, generation, **_kwargs: _ready(
             recordings,
             generation=generation,
         ),
         admit=_empty_receipt,
-        commit_publication=lambda work, result: coordinator.promote_result(
-            work,
-            result,
-            refresh_candidate=lambda: None,
-        ),
+        commit_publication=commit,
     )
 
     coordinator.start((_request("/tmp/sub-01_eeg.fif"),))

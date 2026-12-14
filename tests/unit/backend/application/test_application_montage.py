@@ -32,6 +32,7 @@ from XBrainLab.backend.application.bids_montage_preparation import (
 from XBrainLab.backend.application.montage_preparation_lifecycle import (
     ManualMontageOverride,
 )
+from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.trainer import Trainer
 
@@ -405,17 +406,14 @@ def test_restore_bids_accepts_complete_retained_topographic_geometry() -> None:
 
 
 def test_apply_montage_malformed_epoch_keeps_existing_layout_atomic() -> None:
-    class MalformedEpoch:
-        def get_channel_names(self) -> list[str]:
-            return ["C3", "C4"]
-
-        def get_data(self):
-            return np.zeros((2, 10))
-
     study = Study()
-    raw = _raw_mock()
-    study.data_manager.loaded_data_list = [raw]
-    study.data_manager.epoch_data = MalformedEpoch()
+    study.data_manager.loaded_data_list = [
+        _minimal_raw(Path("run.fif"), channel_names=("C3", "C4"))
+    ]
+    epoch = Epochs([])
+    epoch.ch_names = ["C3", "C4"]
+    epoch.data = np.zeros((2, 10))
+    study.data_manager.epoch_data = epoch
     service = ApplicationService(study)
     service.bids_montage_preparation.select_manual(
         ManualMontageOverride(

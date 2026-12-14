@@ -85,7 +85,6 @@ from .errors import (
     map_exception,
 )
 from .evaluation_render import (
-    EvaluationModelSummary,
     EvaluationRenderPublication,
     EvaluationRenderPublisher,
     EvaluationRenderRequest,
@@ -1184,21 +1183,17 @@ class ApplicationService(Observable):
         deadline = None if timeout is None else monotonic() + max(0.0, timeout)
 
         def remaining() -> float | None:
-            if deadline is None:
-                return None
-            return max(0.0, deadline - monotonic())
-
-        if not self.owned_work.wait_for_idle(
-            timeout=remaining(),
-            excluding_operation_id=current_owned_operation_id(),
-        ):
-            return False
-
-        if not self.training_operation_monitor.wait_until_idle(timeout=remaining()):
-            return False
+            return None if deadline is None else max(0.0, deadline - monotonic())
 
         montage = self.bids_montage_preparation
-        if not montage.wait_for_idle(timeout=remaining()):
+        if not (
+            self.owned_work.wait_for_idle(
+                timeout=remaining(),
+                excluding_operation_id=current_owned_operation_id(),
+            )
+            and self.training_operation_monitor.wait_until_idle(timeout=remaining())
+            and montage.wait_for_idle(timeout=remaining())
+        ):
             return False
         if montage.has_pending_promotion:
             if self.shutdown_lifecycle.is_closed:
@@ -1207,12 +1202,11 @@ class ApplicationService(Observable):
             if montage.has_pending_promotion:
                 return False
 
-        if not self.training_resource_preview.wait_for_idle(timeout=remaining()):
-            return False
-
-        if not self.training.wait_for_terminal_notification(
-            training_handoff_generation,
-            timeout=remaining(),
+        if not (
+            self.training_resource_preview.wait_for_idle(timeout=remaining())
+            and self.training.wait_for_terminal_notification(
+                training_handoff_generation, timeout=remaining()
+            )
         ):
             return False
         terminal_reconciled = (
@@ -1914,7 +1908,6 @@ class ApplicationService(Observable):
                         name, before, before_publication, exc, origin="query"
                     )
 
-        summary: EvaluationModelSummary | None = None
         summary_error: Exception | None = None
         try:
             owned_work_checkpoint("Preparing Evaluation model summary")
@@ -1923,6 +1916,7 @@ class ApplicationService(Observable):
         except OwnedOperationCancelledError:
             raise
         except Exception as exc:
+            summary = None
             summary_error = exc
 
         owned_work_checkpoint("Admitting Evaluation model summary publication")
@@ -1930,45 +1924,39 @@ class ApplicationService(Observable):
             rejection = self._shutdown_rejection(command, mutation=True)
             if rejection is not None:
                 return rejection
-            current_publication = self._view_coordinator.committed()
+            publication = self._view_coordinator.committed()
             try:
-                current_boundary = self.state_snapshot.capture_training_read_boundary()
+                boundary = self.state_snapshot.capture_training_read_boundary()
             except Exception as exc:
                 return self._handler_failure_result(
-                    name,
-                    current_publication.state,
-                    current_publication,
-                    exc,
-                    origin="query",
+                    name, publication.state, publication, exc, origin="query"
                 )
-            prepared_result = None
-            if (
-                current_publication.usable
-                and current_boundary.trainer_identity
-                == training_boundary.trainer_identity
-                and current_boundary.stable
-            ):
-                prepared_result = self.analysis.revalidate_prepared_evaluate(
-                    command, preparation
-                )
+            # Reject superseded work before reporting a detached inspection error.
+            target_readable = (
+                publication.usable
+                and boundary.trainer_identity == training_boundary.trainer_identity
+                and boundary.stable
+            )
+            prepared_result = (
+                self.analysis.revalidate_prepared_evaluate(command, preparation)
+                if target_readable
+                else None
+            )
             if prepared_result is None:
                 return self._stale_evaluation_summary_result(
                     before_publication=before_publication,
-                    current_publication=current_publication,
+                    current_publication=publication,
                     before_boundary=training_boundary,
-                    current_boundary=current_boundary,
+                    current_boundary=boundary,
                 )
-            if summary_error is not None or summary is None:
-                if summary_error is None:
-                    summary_error = RuntimeError(
-                        "Evaluation model summary result was unavailable"
-                    )
+            if summary is None:
+                error = (
+                    summary_error
+                    if summary_error is not None
+                    else RuntimeError("Evaluation model summary result was unavailable")
+                )
                 return self._handler_failure_result(
-                    name,
-                    current_publication.state,
-                    current_publication,
-                    summary_error,
-                    origin="query",
+                    name, publication.state, publication, error, origin="query"
                 )
             message, diagnostics = self.analysis.complete_prepared_evaluate(
                 prepared_result,
@@ -1978,20 +1966,18 @@ class ApplicationService(Observable):
             return CommandResult.success_result(
                 command_name=name.value,
                 message=message,
-                state=current_publication.state,
+                state=publication.state,
                 changed_state=ChangedState(),
                 diagnostics={
                     **diagnostics,
-                    **self._training_read_diagnostics(current_boundary),
-                    "evaluation_publication_generation": (
-                        current_publication.generation
-                    ),
-                    "evaluation_publication_revision": (current_publication.revision),
+                    **self._training_read_diagnostics(boundary),
+                    "evaluation_publication_generation": publication.generation,
+                    "evaluation_publication_revision": publication.revision,
                 },
             )
 
-    @staticmethod
     def _stale_evaluation_summary_result(
+        self,
         *,
         before_publication: ApplicationViewPublication,
         current_publication: ApplicationViewPublication,
@@ -2019,12 +2005,7 @@ class ApplicationService(Observable):
                 "training_state_changed": (
                     current_boundary != before_boundary or not current_boundary.stable
                 ),
-                "training_generation_before": before_boundary.token.generation,
-                "training_generation_after": current_boundary.token.generation,
-                "trainer_identity_changed": (
-                    before_boundary.trainer_identity
-                    != current_boundary.trainer_identity
-                ),
+                **self._training_change_diagnostics(before_boundary, current_boundary),
             },
         )
 
@@ -2674,6 +2655,20 @@ class ApplicationService(Observable):
             "training_read_trainer_identity": boundary.trainer_identity,
         }
 
+    @staticmethod
+    def _training_change_diagnostics(
+        before: TrainingReadBoundary, after: TrainingReadBoundary | None
+    ) -> dict[str, Any]:
+        return {
+            "training_generation_before": before.token.generation,
+            "training_generation_after": (
+                after.token.generation if after is not None else None
+            ),
+            "trainer_identity_changed": (
+                after is not None and before.trainer_identity != after.trainer_identity
+            ),
+        }
+
     def _verified_training_read(
         self, expected: TrainingReadBoundary | None = None
     ) -> TrainingReadBoundary:
@@ -2683,23 +2678,29 @@ class ApplicationService(Observable):
             expected is None or (expected.stable and expected == current)
         ):
             return current
-        before = current if expected is None else expected
-        after = None if expected is None else current
+        before, after = (current, None) if expected is None else (expected, current)
         raise PreconditionError(
             "Training state changed while results were being read. Retry after "
             "the current training update finishes.",
             diagnostics={
                 "training_state_changed": True,
                 "retryable": True,
-                "training_generation_before": before.token.generation,
-                "training_generation_after": (
-                    after.token.generation if after is not None else None
-                ),
-                "trainer_identity_changed": bool(
-                    after is not None
-                    and before.trainer_identity != after.trainer_identity
-                ),
+                **self._training_change_diagnostics(before, after),
             },
+        )
+
+    @staticmethod
+    def _is_control_flow_failure(name: CommandName, error: ApplicationError) -> bool:
+        """Only these outcomes may restore a verified, unchanged publication."""
+        schedule = error.diagnostics.get("post_training_saliency_schedule")
+        stale = (
+            name is CommandName.SALIENCY
+            and isinstance(schedule, dict)
+            and schedule.get("disposition") == "stale"
+        )
+        return (
+            error.error_type in {ErrorType.CONFIRMATION_REQUIRED, ErrorType.CANCELLED}
+            or stale
         )
 
     def _handler_failure_result(
@@ -2716,7 +2717,7 @@ class ApplicationService(Observable):
         if origin != "superseded" and app_error.error_type is ErrorType.INTERNAL:
             logger.error("%s command failed unexpectedly", name.value, exc_info=exc)
         public_message = str(app_error)
-        failure_diagnostics = {
+        diagnostics = {
             **app_error.diagnostics,
             "exception_type": safe_exception_type_name(exc),
             "handler_error_type": app_error.error_type.value,
@@ -2724,86 +2725,67 @@ class ApplicationService(Observable):
             "handler_error_recoverable": app_error.recoverable,
         }
 
-        def failed(
-            state: ApplicationStateSnapshot,
-            changed: ChangedState | None = None,
-            **preserved: bool,
-        ) -> CommandResult:
-            if changed is None:
-                changed = ChangedState()
-                failure_diagnostics.update(
-                    **preserved,
-                    state_preserved=True,
-                    publication_generation=before_publication.generation,
-                    publication_revision=before_publication.revision,
-                )
-                # Keep cancellation detail after the bounded public revision.
-                if (
-                    origin == "superseded"
-                    and app_error.error_type is ErrorType.CANCELLED
-                ):
-                    failure_diagnostics["control_flow_outcome"] = True
-            return CommandResult.failure_result(
-                command_name=name.value,
-                message=public_message,
-                state=state,
-                changed_state=changed,
-                error_type=app_error.error_type,
-                recoverable=app_error.recoverable,
-                diagnostics=failure_diagnostics,
-            )
-
+        after = before
+        preserved_reason = None
         if origin == "superseded":
-            return failed(before, detached_prepare_failed_after_concurrent_change=True)
-        if origin == "query" or name is CommandName.QUERY_STATE:
-            return failed(before, read_only_query=True)
-
-        schedule = app_error.diagnostics.get("post_training_saliency_schedule")
-        stale_saliency_control_flow = bool(
-            name is CommandName.SALIENCY
-            and isinstance(schedule, dict)
-            and schedule.get("disposition") == "stale"
-        )
-        if (
-            app_error.error_type is ErrorType.CONFIRMATION_REQUIRED
-            or app_error.error_type is ErrorType.CANCELLED
-            or stale_saliency_control_flow
-        ):
+            preserved_reason = "detached_prepare_failed_after_concurrent_change"
+        elif origin == "query" or name is CommandName.QUERY_STATE:
+            preserved_reason = "read_only_query"
+        elif self._is_control_flow_failure(name, app_error):
             try:
                 after, unchanged = (
                     self._view_coordinator.restore_control_flow_if_unchanged(
-                        before_publication,
+                        before_publication
                     )
                 )
-            except Exception as control_flow_refresh_error:
+            except Exception as refresh_error:
                 return self._post_state_verification_failure_result(
                     name=name,
-                    state=self._state_fallback(control_flow_refresh_error),
-                    diagnostics=failure_diagnostics,
-                    error=control_flow_refresh_error,
+                    state=self._state_fallback(refresh_error),
+                    diagnostics=diagnostics,
+                    error=refresh_error,
                 )
             if unchanged:
-                return failed(after, control_flow_outcome=True)
-        self._last_error = ErrorSnapshot(
-            error_type=app_error.error_type.value,
-            message=public_message,
-            recoverable=app_error.recoverable,
-        )
-        after = self._verified_post_state(name, failure_diagnostics)
-        if isinstance(after, CommandResult):
-            return after
-        changed_state = ChangedState.between(before, after)
-        if app_error.diagnostics.get("state_unknown"):
-            read_errors = list(after.read_errors)
-            if public_message not in read_errors:
-                read_errors.append(public_message)
-            after = replace(
-                after,
-                state_reliable=False,
-                read_errors=read_errors,
+                preserved_reason = "control_flow_outcome"
+
+        if preserved_reason is not None:
+            changed = ChangedState()
+            diagnostics[preserved_reason] = True
+            diagnostics.update(
+                state_preserved=True,
+                publication_generation=before_publication.generation,
+                publication_revision=before_publication.revision,
             )
-            changed_state = replace(changed_state, state_unknown=True)
-        return failed(after, changed_state)
+            # Keep cancellation detail after the bounded public revision.
+            if origin == "superseded" and app_error.error_type is ErrorType.CANCELLED:
+                diagnostics["control_flow_outcome"] = True
+        else:
+            self._last_error = ErrorSnapshot(
+                error_type=app_error.error_type.value,
+                message=public_message,
+                recoverable=app_error.recoverable,
+            )
+            verified = self._verified_post_state(name, diagnostics)
+            if isinstance(verified, CommandResult):
+                return verified
+            after = verified
+            changed = ChangedState.between(before, after)
+            if app_error.diagnostics.get("state_unknown"):
+                read_errors = list(after.read_errors)
+                if public_message not in read_errors:
+                    read_errors.append(public_message)
+                after = replace(after, state_reliable=False, read_errors=read_errors)
+                changed = replace(changed, state_unknown=True)
+
+        return CommandResult.failure_result(
+            command_name=name.value,
+            message=public_message,
+            state=after,
+            changed_state=changed,
+            error_type=app_error.error_type,
+            recoverable=app_error.recoverable,
+            diagnostics=diagnostics,
+        )
 
     def _result_after_mutation(
         self,

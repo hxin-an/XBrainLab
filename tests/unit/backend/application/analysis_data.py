@@ -1,11 +1,76 @@
 """Small or broadcast EEG inputs for analysis and resource admission."""
 
+from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import numpy as np
 
 from tests.split_data import materialized_dataset
+from XBrainLab.backend.application.capabilities import build_capability_policy
+from XBrainLab.backend.application.saliency_render import SaliencyRenderPublisher
+from XBrainLab.backend.application.state import (
+    ApplicationStateSnapshot,
+    DatasetStateSnapshot,
+)
+from XBrainLab.backend.application.training_runtime import TrainingRuntimePort
+from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.training.state import TrainingReadBoundary
+
+
+def render_publication(
+    generation: int = 3,
+    *,
+    boundary: TrainingReadBoundary | None = None,
+    fingerprint: str | None = None,
+    revision: int | None = None,
+) -> ApplicationViewPublication:
+    state = replace(
+        ApplicationStateSnapshot.empty(),
+        dataset=DatasetStateSnapshot(
+            split_specification_fingerprint=fingerprint, split_epoch_revision=revision
+        ),
+    )
+    return ApplicationViewPublication(
+        generation,
+        state,
+        build_capability_policy(state),
+        training_boundary=boundary or TrainingReadBoundary.no_trainer(),
+    )
+
+
+def saliency_publisher(holders, *, generation=4, montage_provider=None):
+    publication = render_publication(generation)
+    runtime = create_autospec(TrainingRuntimePort, instance=True, spec_set=True)
+    runtime.has_trainer.return_value = True
+    runtime.training_plan_holders.return_value = holders
+    return SaliencyRenderPublisher(
+        training_runtime=runtime,
+        get_publication=lambda: publication,
+        capture_training_boundary=lambda: publication.training_boundary,
+        effective_montage_provider=montage_provider,
+    )
+
+
+def saved_saliency_holder(dataset, record, identity):
+    """Bind one loaded evaluation to the independently expected producer."""
+    run = SimpleNamespace(get_saliency_eval_record=lambda: record)
+
+    def producer(selected, *, evaluation_split, sealed_epoch_data_fingerprint):
+        assert selected is run
+        assert evaluation_split == record.evaluation_split
+        assert (
+            sealed_epoch_data_fingerprint
+            == record.saliency_context.epoch_data_fingerprint
+        )
+        return identity
+
+    return SimpleNamespace(
+        get_plans=lambda: (run,),
+        get_dataset=lambda: dataset,
+        build_saliency_producer_identity=producer,
+    )
 
 
 def analysis_dataset(shape=(8, 2, 16), *, test_count=None):

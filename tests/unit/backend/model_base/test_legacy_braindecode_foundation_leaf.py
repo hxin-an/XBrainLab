@@ -8,6 +8,7 @@ from .model_parity import (
     assert_finite_backward,
     assert_offline,
     assert_parity,
+    inputs_for,
 )
 
 _FOUNDATION_LEAF_MODELS = (
@@ -19,7 +20,6 @@ _FOUNDATION_LEAF_MODELS = (
 
 
 def _model_case(class_name: str) -> tuple[dict[str, object], torch.Tensor]:
-    generator = torch.Generator().manual_seed(311)
     if class_name == "CBraMod":
         return (
             {
@@ -33,7 +33,7 @@ def _model_case(class_name: str) -> tuple[dict[str, object], torch.Tensor]:
                 "emb_dim": 32,
                 "drop_prob": 0.0,
             },
-            torch.randn(2, 4, 200, generator=generator),
+            inputs_for(311, 2, 4, 200),
         )
     if class_name == "CodeBrain":
         return (
@@ -61,7 +61,7 @@ def _model_case(class_name: str) -> tuple[dict[str, object], torch.Tensor]:
                 "codebook_size_t": 16,
                 "codebook_size_f": 16,
             },
-            torch.randn(2, 4, 128, generator=generator),
+            inputs_for(311, 2, 4, 128),
         )
     if class_name == "DGCNN":
         chs_info = [
@@ -85,7 +85,7 @@ def _model_case(class_name: str) -> tuple[dict[str, object], torch.Tensor]:
                 "mlp_dims": (16,),
                 "drop_prob": 0.0,
             },
-            torch.randn(2, 4, 16, generator=generator),
+            inputs_for(311, 2, 4, 16),
         )
     if class_name == "EEGDINO":
         return (
@@ -102,7 +102,7 @@ def _model_case(class_name: str) -> tuple[dict[str, object], torch.Tensor]:
                 "global_token_layer": 1,
                 "drop_prob": 0.0,
             },
-            torch.randn(2, 4, 128, generator=generator),
+            inputs_for(311, 2, 4, 128),
         )
     raise AssertionError(f"Unknown model case: {class_name}")
 

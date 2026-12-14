@@ -101,19 +101,8 @@ def _individual_trial_split() -> SaveDatasetSplitCommand:
     )
 
 
-@pytest.fixture
-def service_factory(request):
-    def create():
-        service = ApplicationService()
-        request.addfinalizer(service.close)
-        return service
-
-    return create
-
-
-def test_invalid_import_preserves_existing_real_raw_data(tmp_path, service_factory):
+def test_invalid_import_preserves_existing_real_raw_data(tmp_path, service):
     fif_path = write_synthetic_raw_fif(tmp_path)
-    service = service_factory()
     imported = import_recording_through_interpretation(service, fif_path)
     raw_before = imported.state.raw
     invalid_path = tmp_path / "not-an-eeg-recording.txt"
@@ -134,11 +123,10 @@ def test_invalid_import_preserves_existing_real_raw_data(tmp_path, service_facto
     assert result.state.raw.metadata[0]["file"] == fif_path.name
 
 
-def test_remove_files_removes_the_exact_real_raw_row(tmp_path, service_factory):
+def test_remove_files_removes_the_exact_real_raw_row(tmp_path, service):
     first_path = write_synthetic_raw_fif(tmp_path)
     second_path = tmp_path / "second_synthetic_raw.fif"
     second_path.write_bytes(first_path.read_bytes())
-    service = service_factory()
 
     scan = service.execute(ScanSourceCommand(source_path=str(tmp_path)))
     preview = service.execute(
@@ -172,10 +160,9 @@ def test_remove_files_removes_the_exact_real_raw_row(tmp_path, service_factory):
 
 
 def test_update_metadata_persists_exact_subject_and_session_for_real_raw(
-    tmp_path, service_factory
+    tmp_path, service
 ):
     fif_path = write_synthetic_raw_fif(tmp_path)
-    service = service_factory()
     import_recording_through_interpretation(service, fif_path)
 
     updated = service.execute(
@@ -194,11 +181,8 @@ def test_update_metadata_persists_exact_subject_and_session_for_real_raw(
     ]
 
 
-def test_reset_session_clears_real_raw_data_and_downstream_state(
-    tmp_path, service_factory
-):
+def test_reset_session_clears_real_raw_data_and_downstream_state(tmp_path, service):
     fif_path = write_synthetic_raw_fif(tmp_path)
-    service = service_factory()
     imported = import_recording_through_interpretation(service, fif_path)
     assert imported.state.raw.loaded is True
     assert imported.state.preprocessed.available is True
@@ -214,11 +198,8 @@ def test_reset_session_clears_real_raw_data_and_downstream_state(
     assert reset.state.training.has_model is False
 
 
-def test_apply_smart_parse_persists_exact_metadata_for_real_raw(
-    tmp_path, service_factory
-):
+def test_apply_smart_parse_persists_exact_metadata_for_real_raw(tmp_path, service):
     fif_path = write_synthetic_raw_fif(tmp_path)
-    service = service_factory()
     import_recording_through_interpretation(service, fif_path)
 
     parsed = service.execute(
@@ -351,14 +332,13 @@ def _observe_reader(monkeypatch, module, name):
 def test_public_scan_is_shallow_at_one_byte_and_preview_materializes_after_admission(
     tmp_path,
     monkeypatch,
-    service_factory,
+    service,
 ):
     bids_root, _eeg_path, events_path, _participants, _channels = (
         _write_resource_preflight_bids_fixture(tmp_path)
     )
     external_mat = tmp_path / "external-labels.mat"
     savemat(external_mat, {"classlabel": np.array([1, 2])})
-    service = service_factory()
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 1)
     read_tsv = _observe_reader(
         monkeypatch, data_interpretation_metadata, "_read_tsv_rows"
@@ -412,14 +392,13 @@ def test_bids_description_payload_is_parsed_only_after_resource_admission(
     tmp_path,
     monkeypatch,
     workflow,
-    service_factory,
+    service,
 ):
     default_parsed_content_cache().clear()
     bids_root, _eeg_path, _events_path, _participants, _channels = (
         _write_resource_preflight_bids_fixture(tmp_path)
     )
     description = (bids_root / "dataset_description.json").resolve()
-    service = service_factory()
     ordering = []
     real_json_loads = data_interpretation_metadata.json.loads
     real_preflight = service_module.check_import_resource_preflight
@@ -483,7 +462,7 @@ def test_application_service_resource_block_precedes_real_label_loader_and_mutat
     tmp_path,
     monkeypatch,
     suffix,
-    service_factory,
+    service,
 ):
     eeg_path = write_synthetic_raw_fif(tmp_path)
     label_path = tmp_path / f"synthetic_raw{suffix}"
@@ -494,7 +473,6 @@ def test_application_service_resource_block_precedes_real_label_loader_and_mutat
             "onset,classlabel\n0.5,left\n1.5,right\n",
             encoding="utf-8",
         )
-    service = service_factory()
     monkeypatch.setattr(
         resource_guard,
         "available_ram_bytes",
@@ -564,7 +542,7 @@ def test_application_service_bids_scan_metadata_is_admitted_in_source_order(
     monkeypatch,
     command_kind,
     large_metadata_kind,
-    service_factory,
+    service,
 ):
     bids_root, eeg_path, events_path, participants, channels = (
         _write_resource_preflight_bids_fixture(tmp_path)
@@ -572,7 +550,6 @@ def test_application_service_bids_scan_metadata_is_admitted_in_source_order(
     large_path = participants if large_metadata_kind == "participants" else channels
     with large_path.open("ab") as handle:
         handle.truncate(2_000_000)
-    service = service_factory()
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 100_000_000)
     read_paths = []
     real_read_tsv = data_interpretation_metadata._read_tsv_rows
@@ -616,8 +593,7 @@ def test_application_service_bids_scan_metadata_is_admitted_in_source_order(
     assert result.state.interpretation.has_scan_result is False
 
 
-def test_application_service_load_epoch_saved_split_workflow(tmp_path, service_factory):
-    service = service_factory()
+def test_application_service_load_epoch_saved_split_workflow(tmp_path, service):
     fif_path = write_synthetic_raw_fif(tmp_path)
 
     load_result = _apply_synthetic_internal_event_interpretation(service, fif_path)
@@ -724,9 +700,8 @@ def test_application_service_load_epoch_saved_split_workflow(tmp_path, service_f
 
 def test_reviewed_multiclass_epoch_unlocks_deferred_dataset_split(
     tmp_path,
-    service_factory,
+    service,
 ) -> None:
-    service = service_factory()
     fif_path = write_synthetic_raw_fif(tmp_path)
 
     apply_result = _apply_synthetic_internal_event_interpretation(service, fif_path)
@@ -786,9 +761,8 @@ def test_reviewed_multiclass_epoch_unlocks_deferred_dataset_split(
 
 def test_montage_preserves_real_epoch_channels_and_locks_replacement_afterward(
     tmp_path,
-    service_factory,
+    service,
 ):
-    service = service_factory()
     fif_path = write_synthetic_raw_fif(tmp_path)
 
     _apply_synthetic_internal_event_interpretation(service, fif_path)
@@ -858,9 +832,8 @@ def test_montage_preserves_real_epoch_channels_and_locks_replacement_afterward(
 
 def test_application_service_accepts_dialog_split_specification_and_updates_readiness(
     tmp_path,
-    service_factory,
+    service,
 ):
-    service = service_factory()
     fif_path = write_synthetic_raw_fif(tmp_path)
 
     _apply_synthetic_internal_event_interpretation(service, fif_path)
@@ -901,10 +874,7 @@ def test_application_service_accepts_dialog_split_specification_and_updates_read
     assert service.get_capabilities().get(CommandName.TRAIN).available is True
 
 
-def test_dataset_replacement_rejects_invalid_split_then_can_commit(
-    tmp_path, service_factory
-):
-    service = service_factory()
+def test_dataset_replacement_rejects_invalid_split_then_can_commit(tmp_path, service):
     fif_path = write_synthetic_raw_fif(tmp_path)
 
     _apply_synthetic_internal_event_interpretation(service, fif_path)
@@ -972,9 +942,8 @@ def test_dataset_replacement_rejects_invalid_split_then_can_commit(
 def test_dataset_replacement_fences_plan_generation_across_real_publication(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
-    service_factory,
+    service,
 ) -> None:
-    service = service_factory()
     fif_path = write_synthetic_raw_fif(tmp_path)
 
     _apply_synthetic_internal_event_interpretation(service, fif_path)
@@ -1444,8 +1413,7 @@ def test_bids_montage_publication_stales_only_the_old_generation(tmp_path, monke
         service.close()
 
 
-def test_reload_recipe_blocks_missing_saved_eeg_file(tmp_path, service_factory):
-    service = service_factory()
+def test_reload_recipe_blocks_missing_saved_eeg_file(tmp_path, service):
     fif_path = write_synthetic_raw_fif(tmp_path)
     recipe_path = tmp_path / "missing-file-recipe.json"
     missing_path = tmp_path / "missing_raw.fif"
@@ -1468,8 +1436,7 @@ def test_reload_recipe_blocks_missing_saved_eeg_file(tmp_path, service_factory):
     assert reload_result.state.interpretation.validation_decision == "blocked"
 
 
-def test_reload_recipe_blocks_missing_saved_label_carrier(tmp_path, service_factory):
-    service = service_factory()
+def test_reload_recipe_blocks_missing_saved_label_carrier(tmp_path, service):
     fif_path = write_synthetic_raw_fif(tmp_path)
     recipe_path = tmp_path / "missing-label-carrier-recipe.json"
     missing_events = tmp_path / "missing_events.tsv"
@@ -1509,8 +1476,7 @@ def _validate_recipe_remap(service, scan, choices, reload_result):
     return preview_result, validation_result
 
 
-def test_reload_recipe_accepts_explicit_label_carrier_remap(tmp_path, service_factory):
-    service = service_factory()
+def test_reload_recipe_accepts_explicit_label_carrier_remap(tmp_path, service):
     fif_path = write_synthetic_raw_fif(tmp_path)
     old_events = tmp_path / "old_events.tsv"
     new_events = tmp_path / "renamed_events.tsv"
@@ -1603,8 +1569,7 @@ def test_reload_recipe_accepts_explicit_label_carrier_remap(tmp_path, service_fa
     ) == sorted(expected_events)
 
 
-def test_reload_recipe_accepts_explicit_eeg_file_remap(tmp_path, service_factory):
-    service = service_factory()
+def test_reload_recipe_accepts_explicit_eeg_file_remap(tmp_path, service):
     fif_path = write_synthetic_raw_fif(tmp_path)
     old_fif = tmp_path / "old_raw.fif"
     recipe_path = tmp_path / "remap-eeg-file-recipe.json"
@@ -1639,9 +1604,8 @@ def test_reload_recipe_accepts_explicit_eeg_file_remap(tmp_path, service_factory
 
 
 def test_application_service_failed_command_sets_and_clears_last_error(
-    tmp_path, service_factory
+    tmp_path, service
 ):
-    service = service_factory()
     fif_path = write_synthetic_raw_fif(tmp_path)
 
     load_result = _apply_synthetic_internal_event_interpretation(service, fif_path)

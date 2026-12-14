@@ -3,7 +3,7 @@
 # ruff: noqa: S311
 
 import random
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -31,42 +31,34 @@ def test_set_seed(cpu_rng_state):
     assert seed.set_seed(seed_target) == seed_target
 
 
-def test_set_seed_replays_actual_python_numpy_and_torch_cpu_draws(
-    cpu_rng_state,
-) -> None:
+def _cpu_draws():
+    return random.random(), np.random.random(3), torch.rand(3)
+
+
+def _assert_next_draws(expected):
+    python_value, numpy_values, torch_values = _cpu_draws()
+    assert python_value == expected[0]
+    np.testing.assert_array_equal(numpy_values, expected[1])
+    assert torch_values.equal(expected[2])
+
+
+def test_set_seed_replays_actual_python_numpy_and_torch_cpu_draws(cpu_rng_state):
     seed.set_seed(42)
-    first_python = random.random()
-    first_numpy = np.random.random(3)
-    first_torch = torch.rand(3)
-
+    expected = _cpu_draws()
     seed.set_seed(42)
-    assert random.random() == first_python
-    assert np.array_equal(np.random.random(3), first_numpy)
-    assert torch.equal(torch.rand(3), first_torch)
+    _assert_next_draws(expected)
 
 
-def test_set_seed_configures_cuda_determinism(cpu_rng_state) -> None:
+@pytest.mark.parametrize("deterministic", [True, False])
+def test_set_seed_configures_cuda_determinism(cpu_rng_state, deterministic):
     with patch("XBrainLab.backend.utils.seed.torch") as mock_torch:
         mock_torch.cuda.is_available.return_value = True
-        mock_torch.backends.cudnn = MagicMock()
-
-        assert seed.set_seed(42, deterministic=True) == 42
+        assert seed.set_seed(42, deterministic=deterministic) == 42
 
     mock_torch.cuda.manual_seed.assert_called_once_with(42)
     mock_torch.cuda.manual_seed_all.assert_called_once_with(42)
-    assert mock_torch.backends.cudnn.benchmark is False
-    assert mock_torch.backends.cudnn.deterministic is True
-
-
-def test_set_seed_leaves_cuda_nondeterministic_when_requested(cpu_rng_state) -> None:
-    with patch("XBrainLab.backend.utils.seed.torch") as mock_torch:
-        mock_torch.cuda.is_available.return_value = True
-        mock_torch.backends.cudnn = MagicMock()
-
-        assert seed.set_seed(42, deterministic=False) == 42
-
-    assert mock_torch.backends.cudnn.benchmark is True
-    assert mock_torch.backends.cudnn.deterministic is False
+    assert mock_torch.backends.cudnn.benchmark is (not deterministic)
+    assert mock_torch.backends.cudnn.deterministic is deterministic
 
 
 def test_get_random_state():
@@ -87,18 +79,10 @@ def test_set_random_state_replays_advanced_python_numpy_and_torch_cpu_draws(
     cpu_rng_state,
 ) -> None:
     state = seed.get_random_state()
-    expected_python = random.random()
-    expected_numpy = np.random.random(3)
-    expected_torch = torch.rand(3)
-
-    random.random()
-    np.random.random(3)
-    torch.rand(3)
-
+    expected = _cpu_draws()
+    _cpu_draws()
     seed.set_random_state(state)
-    assert random.random() == expected_python
-    assert np.array_equal(np.random.random(3), expected_numpy)
-    assert torch.equal(torch.rand(3), expected_torch)
+    _assert_next_draws(expected)
 
 
 def test_set_random_state_rejects_malformed_state_without_cpu_mutation(
@@ -110,13 +94,9 @@ def test_set_random_state_rejects_malformed_state_without_cpu_mutation(
     with pytest.raises(ValueError, match="must include"):
         seed.set_random_state(("not a random state",))
 
-    actual_python = random.random()
-    actual_numpy = np.random.random(3)
-    actual_torch = torch.rand(3)
+    actual = _cpu_draws()
     seed.set_random_state(state)
-    assert random.random() == actual_python
-    assert np.array_equal(np.random.random(3), actual_numpy)
-    assert torch.equal(torch.rand(3), actual_torch)
+    _assert_next_draws(actual)
 
 
 def test_set_random_state_rejects_cuda_state_without_cpu_mutation(
@@ -126,22 +106,18 @@ def test_set_random_state_rejects_cuda_state_without_cpu_mutation(
     requested_state = seed.get_random_state()
     seed.set_seed(456)
     current_state = seed.get_random_state()
-    cuda_state = (*requested_state[:3], [torch.tensor([1, 2, 3], dtype=torch.uint8)])
+    cuda_state = (*requested_state[:3], [torch.ByteTensor([1, 2, 3])])
 
     with pytest.raises(RuntimeError, match="without CUDA"):
         seed.set_random_state(cuda_state)
 
-    actual_python = random.random()
-    actual_numpy = np.random.random(3)
-    actual_torch = torch.rand(3)
+    actual = _cpu_draws()
     seed.set_random_state(current_state)
-    assert random.random() == actual_python
-    assert np.array_equal(np.random.random(3), actual_numpy)
-    assert torch.equal(torch.rand(3), actual_torch)
+    _assert_next_draws(actual)
 
 
 def test_random_state_round_trips_cuda_generators_when_available(cpu_rng_state):
-    cuda_state = [torch.tensor([1, 2, 3], dtype=torch.uint8)]
+    cuda_state = [torch.ByteTensor([1, 2, 3])]
 
     with (
         patch("torch.cuda.is_available", return_value=True),

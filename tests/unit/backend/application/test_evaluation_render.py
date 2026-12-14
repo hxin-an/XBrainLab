@@ -1,14 +1,16 @@
 from __future__ import annotations
 
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from itertools import cycle
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
 
+from tests.unit.backend.application.analysis_data import render_publication
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.evaluation_render import (
     EvaluationCrossFoldIdentity,
@@ -169,6 +171,9 @@ class _Runtime:
     def is_training(self) -> bool:
         return False
 
+    def progress_text(self) -> str:
+        raise AssertionError("evaluation rendering must not read training progress")
+
     def current_training_plan_index(self) -> int | None:
         return None
 
@@ -204,19 +209,14 @@ def _publisher(
     split_epoch_revision: int | None = 11,
 ) -> EvaluationRenderPublisher:
     boundary_values = iter(boundaries or [_boundary(), _boundary()])
-    publication = SimpleNamespace(
-        generation=publication_generation,
-        usable=True,
-        training_boundary=_boundary(),
-        state=SimpleNamespace(
-            dataset=SimpleNamespace(
-                split_specification_fingerprint=split_specification_fingerprint,
-                split_epoch_revision=split_epoch_revision,
-            )
-        ),
+    publication = render_publication(
+        publication_generation,
+        boundary=_boundary(),
+        fingerprint=split_specification_fingerprint,
+        revision=split_epoch_revision,
     )
     return EvaluationRenderPublisher(
-        training_runtime=runtime,  # type: ignore[arg-type]
+        training_runtime=runtime,
         get_publication=lambda: publication,
         capture_training_boundary=lambda: next(boundary_values),
     )
@@ -293,16 +293,8 @@ def test_selected_run_read_survives_unselected_training_update() -> None:
         [_Run(np.array([1]), np.array([[0.1, 0.9]]), finished=False)]
     )
     runtime = _Runtime([selected_plan, unselected_plan])
-    publication = SimpleNamespace(
-        generation=3,
-        usable=True,
-        training_boundary=_boundary(7),
-        state=SimpleNamespace(
-            dataset=SimpleNamespace(
-                split_specification_fingerprint="split-specification-sha256",
-                split_epoch_revision=11,
-            )
-        ),
+    publication = render_publication(
+        boundary=_boundary(7), fingerprint="split-specification-sha256", revision=11
     )
     boundaries = iter(
         (
@@ -314,23 +306,25 @@ def test_selected_run_read_survives_unselected_training_update() -> None:
         )
     )
     publisher = EvaluationRenderPublisher(
-        training_runtime=runtime,  # type: ignore[arg-type]
+        training_runtime=runtime,
         get_publication=lambda: publication,
         capture_training_boundary=lambda: next(boundaries),
     )
     original = publisher._copy_render_data
 
     def copy_while_other_fold_progresses(*args, **kwargs):
+        nonlocal publication
         value = original(*args, **kwargs)
-        publication.generation = 4
+        publication = replace(publication, generation=4)
         unselected_plan._runs[0].finished = True
         return value
 
-    publisher._copy_render_data = copy_while_other_fold_progresses  # type: ignore[method-assign]
-
-    result = publisher.publish(
-        _request(EvaluationRunIdentity(EvaluationPlanIdentity(0), 0))
-    )
+    with patch.object(
+        publisher, "_copy_render_data", side_effect=copy_while_other_fold_progresses
+    ):
+        result = publisher.publish(
+            _request(EvaluationRunIdentity(EvaluationPlanIdentity(0), 0))
+        )
 
     assert result.data.labels.tolist() == [0, 1]
 
@@ -348,44 +342,35 @@ def test_queued_request_with_replaced_origin_fails_before_copy(
     revision: int,
 ) -> None:
     runtime = _completed_runtime()
-    publication = SimpleNamespace(
-        generation=3,
-        usable=True,
-        training_boundary=TrainingReadBoundary(
+    publication = render_publication(
+        boundary=TrainingReadBoundary(
             trainer_identity=trainer_identity,
             token=TrainingStateToken(generation=8, stable=True),
         ),
-        state=SimpleNamespace(
-            dataset=SimpleNamespace(
-                split_specification_fingerprint=fingerprint,
-                split_epoch_revision=revision,
-            )
-        ),
+        fingerprint=fingerprint,
+        revision=revision,
     )
     publisher = EvaluationRenderPublisher(
-        training_runtime=runtime,  # type: ignore[arg-type]
+        training_runtime=runtime,
         get_publication=lambda: publication,
         capture_training_boundary=lambda: publication.training_boundary,
     )
-    copied = False
-
-    def copy_must_not_run(*args: Any, **kwargs: Any) -> Any:
-        nonlocal copied
-        copied = True
-        raise AssertionError("stale origin reached evaluation copy")
-
-    publisher._copy_render_data = copy_must_not_run  # type: ignore[method-assign]
-
-    with pytest.raises(PreconditionError) as exc_info:
+    with (
+        patch.object(
+            publisher,
+            "_copy_render_data",
+            side_effect=AssertionError("stale origin reached evaluation copy"),
+        ) as copy_data,
+        pytest.raises(PreconditionError) as exc_info,
+    ):
         publisher.publish(_request(EvaluationPlanIdentity(0)))
 
-    assert copied is False
+    copy_data.assert_not_called()
     assert exc_info.value.diagnostics["evaluation_render_stale"] is True
 
 
 def test_selected_target_replacement_during_copy_discards_result() -> None:
-    original_run = _Run(np.array([0]), np.array([[1.0, 0.0]]))
-    runtime = _Runtime([_Plan([original_run])])
+    runtime = _completed_runtime()
     publisher = _publisher(runtime)
     original_copy = publisher._copy_render_data
 
@@ -394,17 +379,22 @@ def test_selected_target_replacement_during_copy_discards_result() -> None:
         runtime.plans[0] = _Plan([_Run(np.array([1]), np.array([[0.0, 1.0]]))])
         return value
 
-    publisher._copy_render_data = copy_then_replace_selected_target  # type: ignore[method-assign]
-
-    with pytest.raises(PreconditionError) as exc_info:
+    with (
+        patch.object(
+            publisher,
+            "_copy_render_data",
+            side_effect=copy_then_replace_selected_target,
+        ),
+        pytest.raises(PreconditionError) as exc_info,
+    ):
         publisher.publish(_request(EvaluationPlanIdentity(0)))
 
     assert exc_info.value.diagnostics["evaluation_render_stale"] is True
 
 
 def test_selected_target_aba_during_copy_uses_captured_result() -> None:
-    original_plan = _Plan([_Run(np.array([0]), np.array([[1.0, 0.0]]))])
-    runtime = _Runtime([original_plan])
+    runtime = _completed_runtime()
+    original_plan = runtime.plans[0]
     publisher = _publisher(runtime)
     original_copy = publisher._copy_render_data
 
@@ -416,9 +406,12 @@ def test_selected_target_aba_during_copy_uses_captured_result() -> None:
         finally:
             runtime.plans[0] = original_plan
 
-    publisher._copy_render_data = copy_while_target_is_temporarily_replaced  # type: ignore[method-assign]
-
-    result = publisher.publish(_request(EvaluationPlanIdentity(0)))
+    with patch.object(
+        publisher,
+        "_copy_render_data",
+        side_effect=copy_while_target_is_temporarily_replaced,
+    ):
+        result = publisher.publish(_request(EvaluationPlanIdentity(0)))
 
     assert result.data.labels.tolist() == [0]
 

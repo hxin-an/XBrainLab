@@ -4,12 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from tests.integration.data_interpretation_support import interval_choices, preview_bids
 from tests.interpretation_choices import event_value_choice, mixed_bids_recording
 from XBrainLab.backend.application import (
-    ApplicationService,
     ApplyInterpretationCommand,
     CreateEpochCommand,
     PreprocessCommand,
@@ -20,16 +17,6 @@ from XBrainLab.backend.application import (
 )
 
 CHANNELS = "name\tstatus\nC3\tgood\nC4\tbad\n"
-
-
-@pytest.fixture
-def service_factory(request):
-    def create():
-        service = ApplicationService()
-        request.addfinalizer(service.close)
-        return service
-
-    return create
 
 
 def _mixed_event_decisions():
@@ -143,10 +130,9 @@ def test_save_reload_apply_epoch_preserves_event_value_truth(
 
 def test_confirmed_apply_cannot_override_unresolved_bids_values(
     tmp_path: Path,
-    service_factory,
+    service,
 ) -> None:
     bids_root, eeg, events = mixed_bids_recording(tmp_path, channels=CHANNELS)
-    service = service_factory()
     preview_bids(
         service,
         bids_root,
@@ -173,14 +159,13 @@ def test_confirmed_apply_cannot_override_unresolved_bids_values(
 
 
 def test_channels_name_mismatch_fails_apply_and_rolls_back(
-    tmp_path: Path, service_factory
+    tmp_path: Path, service
 ) -> None:
     bids_root, eeg, events = mixed_bids_recording(tmp_path, channels=CHANNELS)
     events.with_name("sub-01_task-mi_channels.tsv").write_text(
         "name\tstatus\nC3\tgood\nPO10\tbad\n",
         encoding="utf-8",
     )
-    service = service_factory()
     preview_bids(
         service,
         bids_root,

@@ -687,24 +687,29 @@ def test_logger_does_not_materialize_untrusted_record_objects() -> None:
         assert "[UNSUPPORTED_VALUE]" in str(record.msg)
 
 
-def test_single_oversized_record_cannot_exceed_handler_file_bound(temp_log_dir):
-    log_file = os.path.join(temp_log_dir, "oversized-record.log")
-    handler = _small_log_handler(log_file)
-    handler.setFormatter(logging.Formatter("%(message)s"))
-    logger = logging.getLogger(f"OversizedRecordLogger_{uuid.uuid4()}")
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
+def _write_bounded_log(directory, *messages, formatter=None):
+    path = Path(directory) / "bounded.log"
+    handler = _small_log_handler(path)
+    handler.setFormatter(formatter or logging.Formatter("%(message)s"))
+    logger = logging.Logger("BoundedLogger", logging.INFO)
     logger.addHandler(handler)
+    try:
+        for message in messages:
+            logger.info(message)
+        handler.flush()
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
 
-    logger.info("x" * 1000)
-    handler.flush()
+    assert path.stat().st_size <= 80
+    backup = path.with_suffix(".log.1")
+    if backup.exists():
+        assert backup.stat().st_size <= 80
+    return backup
 
-    assert Path(log_file).stat().st_size <= 80
-    backup = Path(f"{log_file}.1")
-    assert not backup.exists() or backup.stat().st_size <= 80
 
-    handler.close()
-    logger.removeHandler(handler)
+def test_single_oversized_record_cannot_exceed_handler_file_bound(temp_log_dir):
+    _write_bounded_log(temp_log_dir, "x" * 1000)
 
 
 @pytest.mark.parametrize(
@@ -719,45 +724,12 @@ def test_bounded_handler_honors_utf8_limit_with_real_formatter(
     formatter,
     message,
 ):
-    log_file = os.path.join(temp_log_dir, f"utf8-{uuid.uuid4()}.log")
-    handler = _small_log_handler(log_file)
-    handler.setFormatter(formatter)
-    logger = logging.getLogger(f"Utf8BoundedLogger_{uuid.uuid4()}")
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-    logger.addHandler(handler)
-
-    logger.info(message)
-    handler.flush()
-
-    assert Path(log_file).stat().st_size <= 80
-    backup = Path(f"{log_file}.1")
-    assert not backup.exists() or backup.stat().st_size <= 80
-
-    handler.close()
-    logger.removeHandler(handler)
+    _write_bounded_log(temp_log_dir, message, formatter=formatter)
 
 
 def test_bounded_handler_uses_encoded_size_across_multiple_records(temp_log_dir):
-    log_file = os.path.join(temp_log_dir, "multi-record-utf8.log")
-    handler = _small_log_handler(log_file)
-    handler.setFormatter(logging.Formatter("%(message)s"))
-    logger = logging.getLogger(f"MultiRecordUtf8Logger_{uuid.uuid4()}")
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-    logger.addHandler(handler)
-
-    logger.info("a" * 68)
-    logger.info("🧠" * 3)
-    handler.flush()
-
-    assert Path(log_file).stat().st_size <= 80
-    backup = Path(f"{log_file}.1")
+    backup = _write_bounded_log(temp_log_dir, "a" * 68, "🧠" * 3)
     assert backup.exists()
-    assert backup.stat().st_size <= 80
-
-    handler.close()
-    logger.removeHandler(handler)
 
 
 def test_setup_logger_replaces_a_handler_with_the_wrong_disclosure(temp_log_dir):

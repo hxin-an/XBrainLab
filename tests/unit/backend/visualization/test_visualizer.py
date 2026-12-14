@@ -295,18 +295,9 @@ def test_saliency_spectrogram_positions_bins_at_scipy_stft_time_centers(
     raw_saliency = np.zeros((2, len(ch_names), sample_count))
     raw_saliency[:, :, 64] = 1.0
     gradient = {0: raw_saliency}
-    segment_samples = 128
-    overlap_samples = 64
-    _, stft_centers, _ = signal.stft(
-        raw_saliency,
-        fs=epochs.sfreq,
-        axis=-1,
-        nperseg=segment_samples,
-        noverlap=overlap_samples,
-        boundary=None,
-        padded=False,
-    )
-    expected_centers = epochs.tmin + stft_centers
+    # Only windows starting at samples 0 and 64 fit. The unpadded
+    # window beginning at 128 would overrun the 193-sample input.
+    expected_centers = epochs.tmin + np.array([64, 128]) / epochs.sfreq
 
     visualizer = SaliencySpectrogramMapViz(_class_data(epochs, gradient))
     fig = visualizer.get_plt("Gradient")

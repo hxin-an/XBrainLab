@@ -170,6 +170,7 @@ def pending_bids_reload(tmp_path, monkeypatch):
     with scripts.analysis() as (session, service):
         montage = service.bids_montage_preparation
         commit = montage._commit_publication
+        assert commit is not None
         release = Event()
 
         def delayed_commit(work, snapshot):

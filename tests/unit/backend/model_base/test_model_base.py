@@ -23,7 +23,7 @@ def test_model_returns_one_score_per_class(
     model = model_class(n_classes, channel, samples, sfreq)
     scores = model(torch.randn(1, channel, samples))
     assert scores.shape == (1, n_classes)
-    assert torch.isfinite(scores).all()
+    assert scores.isfinite().all()
 
 
 @pytest.mark.parametrize("model_class_str", MODEL_CLASSES)

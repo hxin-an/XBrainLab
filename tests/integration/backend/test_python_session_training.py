@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from scripts.validation.training_evidence_fixture import training_record_manifests
 from tests.integration import script_study as scripts
 from XBrainLab import Session
 from XBrainLab.backend.application.errors import ApplicationError
@@ -24,7 +25,7 @@ def test_python_training_metrics_and_saliency_match_persisted_eegnet_run(
     with closing(Session()) as session:
         scripts.ready_for_training(session, tmp_path)
         scripts.train_eegnet(session, output, seed=42, optimizer="Adam")
-        records = list(output.rglob("record"))
+        records = training_record_manifests(output)
         assert len(records) == 1
         saved = EvalRecord.load(str(records[0].parent))
         assert saved is not None
@@ -84,7 +85,7 @@ def test_python_analysis_requires_trained_data_and_uses_gui_numbers(tmp_path):
                 learning_rate=0.001,
                 output_dir=tmp_path,
             )
-        assert not list(tmp_path.rglob("record"))
+        assert not training_record_manifests(tmp_path)
 
 
 def test_resource_preflight_prevents_script_training(tmp_path, monkeypatch):
@@ -106,4 +107,4 @@ def test_resource_preflight_prevents_script_training(tmp_path, monkeypatch):
         assert (
             caught.value.diagnostics["resource_preflight"]["risk_level"] == "blocking"
         )
-        assert not list(tmp_path.rglob("record"))
+        assert not training_record_manifests(tmp_path)
