@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
+from tests.integration.agent.runtime_workflow_support import acknowledge_generation
 from tests.qt_lifecycle import EmptyRagLifecycle, close_controller_and_wait
 from XBrainLab.backend.application import CommandName
 from XBrainLab.backend.study import Study
@@ -20,8 +21,6 @@ from XBrainLab.llm.agent.tool_execution_coordinator import (
     ToolExecutionCoordinator,
 )
 from XBrainLab.llm.agent.turn import (
-    AssistantGenerationDispatchAcknowledgement,
-    AssistantGenerationDispatchPhase,
     AssistantGenerationRequest,
     AssistantGenerationStopAcknowledgement,
     AssistantGenerationStopRequest,
@@ -67,18 +66,7 @@ class _ScriptedWorker(QObject):
     @pyqtSlot(object)
     def generate_from_messages(self, request: AssistantGenerationRequest) -> None:
         assert isinstance(request, AssistantGenerationRequest)
-        self.generation_dispatch_acknowledged.emit(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=request.generation_id,
-                phase=AssistantGenerationDispatchPhase.ACCEPTED,
-            )
-        )
-        self.generation_dispatch_acknowledged.emit(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=request.generation_id,
-                phase=AssistantGenerationDispatchPhase.STARTED,
-            )
-        )
+        acknowledge_generation(self, request.generation_id)
         messages = request.to_model_messages()
         self.messages.append([dict(message) for message in messages])
         self.profiles.append(request.generation_profile)

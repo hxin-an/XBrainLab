@@ -33,3 +33,19 @@ def create_hf_cache(
         encoding="utf-8",
     )
     (snapshot_dir / "model-00001-of-00001.safetensors").write_bytes(weight)
+
+
+def isolated_settings_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path]:
+    from XBrainLab.llm.core.config import LLMConfig
+
+    user_path = tmp_path / "user" / "settings.json"
+    legacy_path = tmp_path / "repo" / "settings.json"
+    monkeypatch.setattr(
+        LLMConfig, "_default_settings_path", staticmethod(lambda: str(user_path))
+    )
+    monkeypatch.setattr(
+        LLMConfig, "_legacy_settings_path", staticmethod(lambda: str(legacy_path))
+    )
+    return user_path, legacy_path

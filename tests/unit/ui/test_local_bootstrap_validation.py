@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 from PyQt6.QtTest import QSignalSpy
 
-from tests.model_cache import create_hf_cache
+from tests.model_cache import create_hf_cache, isolated_settings_paths
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import AssistantRuntimeLaunchResolver
 
@@ -73,21 +73,12 @@ class TestLocalBootstrapValidation:
     ):
         retired_repo = "microsoft/Phi-4-mini-instruct"
         product_repo = LLMConfig.default_local_model_id()
-        user_settings_path = tmp_path / "user" / "settings.json"
-        legacy_settings_path = tmp_path / "repo" / "settings.json"
+        user_settings_path, legacy_settings_path = isolated_settings_paths(
+            tmp_path, monkeypatch
+        )
         legacy_settings_path.parent.mkdir()
         _write_settings(legacy_settings_path, retired_repo)
         original_legacy_settings = legacy_settings_path.read_bytes()
-        monkeypatch.setattr(
-            LLMConfig,
-            "_default_settings_path",
-            staticmethod(lambda: str(user_settings_path)),
-        )
-        monkeypatch.setattr(
-            LLMConfig,
-            "_legacy_settings_path",
-            staticmethod(lambda: str(legacy_settings_path)),
-        )
         dialog = _inspect(qtbot)
         persisted = json.loads(user_settings_path.read_text(encoding="utf-8"))
         assert persisted["local"]["model_name"] == product_repo

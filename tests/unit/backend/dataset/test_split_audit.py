@@ -6,12 +6,14 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import cast
 
-import mne
 import numpy as np
 import pytest
 
 import XBrainLab.backend.dataset.epochs as epochs_module
-from tests.unit.backend.recording_fixtures import recording_epochs
+from tests.unit.backend.recording_fixtures import (
+    recording_epochs,
+    unverified_epochs_array,
+)
 from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.dataset.recording import Raw
@@ -340,20 +342,8 @@ def test_trial_wise_audit_blocks_when_epoch_window_provenance_is_missing():
 
 
 def test_trial_wise_audit_blocks_unverified_epoch_array_coordinates():
-    info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
-    events = np.column_stack(
-        (
-            np.asarray([100, 150, 400, 450, 700, 750]),
-            np.zeros(6, dtype=int),
-            np.asarray([1, 2, 1, 2, 1, 2]),
-        ),
-    )
-    mne_epochs = mne.EpochsArray(
-        np.zeros((6, 1, 100)),
-        info,
-        events=events,
-        event_id={"class-1": 1, "class-2": 2},
-        verbose=False,
+    mne_epochs = unverified_epochs_array(
+        [100, 150, 400, 450, 700, 750], {"class-1": 1, "class-2": 2}
     )
     dataset = _split_epoch_data(
         Epochs([Raw("recordings/legacy-array.fif", mne_epochs)]),

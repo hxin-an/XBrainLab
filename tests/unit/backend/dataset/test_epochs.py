@@ -235,20 +235,8 @@ def test_epochs_preserve_multi_file_source_window_provenance():
 def test_epochs_array_fif_reload_does_not_upgrade_unknown_coordinates(
     tmp_path,
 ) -> None:
-    info = mne.create_info(ch_names=["Cz"], sfreq=100.0, ch_types="eeg")
-    events = np.column_stack(
-        (
-            np.asarray([100, 250, 400, 550, 700, 850]),
-            np.zeros(6, dtype=int),
-            np.asarray([1, 2, 1, 2, 1, 2]),
-        ),
-    )
-    source_epochs = mne.EpochsArray(
-        np.zeros((6, 1, 100)),
-        info,
-        events=events,
-        event_id={"left": 1, "right": 2},
-        verbose=False,
+    source_epochs = recording_fixtures.unverified_epochs_array(
+        [100, 250, 400, 550, 700, 850], {"left": 1, "right": 2}
     )
     before = Epochs(
         [Raw(str(tmp_path / "source-array-epo.fif"), source_epochs)],

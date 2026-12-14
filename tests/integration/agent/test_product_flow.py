@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests.integration.agent.runtime_workflow_support import acknowledge_generation
 from tests.integration.data_interpretation_support import (
     import_recording_through_interpretation,
 )
@@ -35,7 +36,6 @@ from XBrainLab.llm.agent.response_presentation import (
     AssistantPanelTarget,
 )
 from XBrainLab.llm.agent.turn import (
-    AssistantGenerationDispatchAcknowledgement,
     AssistantGenerationDispatchPhase,
     AssistantGenerationEvent,
     AssistantGenerationEventPhase,
@@ -56,18 +56,7 @@ class _NoopWorker(AgentWorker):
         return None
 
     def generate_from_messages(self, _request: AssistantGenerationRequest) -> None:
-        self.generation_dispatch_acknowledged.emit(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=_request.generation_id,
-                phase=AssistantGenerationDispatchPhase.ACCEPTED,
-            )
-        )
-        self.generation_dispatch_acknowledged.emit(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=_request.generation_id,
-                phase=AssistantGenerationDispatchPhase.STARTED,
-            )
-        )
+        acknowledge_generation(self, _request.generation_id)
 
     def reinitialize_agent(self, _mode: str) -> None:
         return None

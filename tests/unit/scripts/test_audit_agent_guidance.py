@@ -119,34 +119,36 @@ def test_workflow_detects_missing_linked_skill(tmp_path: Path) -> None:
     )
 
 
+def _audit_dispatch(tmp_path: Path, content: str) -> list[str]:
+    config = tmp_path / ".codex" / "config.toml"
+    config.parent.mkdir()
+    config.write_text(content, encoding="utf-8")
+    return audit_guidance(tmp_path)
+
+
 @pytest.mark.parametrize(
     "agents", ["", "[agents]\n", "[agents]\nmax_concurrent_threads_per_session = 3\n"]
 )
 def test_dispatch_allows_session_reasoning_and_parent_worker_inheritance(
     tmp_path, agents
 ):
-    config = tmp_path / ".codex" / "config.toml"
-    config.parent.mkdir()
-    config.write_text(
+    errors = _audit_dispatch(
+        tmp_path,
         'model = "gpt-6-astra"\n' + agents,
-        encoding="utf-8",
     )
 
-    assert not any("config.toml" in error for error in audit_guidance(tmp_path))
+    assert not any("config.toml" in error for error in errors)
 
 
 def test_dispatch_rejects_repo_defaults_that_override_session_or_parent(tmp_path):
-    config = tmp_path / ".codex" / "config.toml"
-    config.parent.mkdir()
-    config.write_text(
+    errors = _audit_dispatch(
+        tmp_path,
         'model = "gpt-6-astra"\nmodel_reasoning_effort = "medium"\n'
         "[agents]\n"
         'default_subagent_model = "gpt-6-astra"\n'
         'default_subagent_reasoning_effort = "medium"\n',
-        encoding="utf-8",
     )
 
-    errors = audit_guidance(tmp_path)
     for key in (
         "model_reasoning_effort",
         "default_subagent_model",
@@ -156,9 +158,8 @@ def test_dispatch_rejects_repo_defaults_that_override_session_or_parent(tmp_path
 
 
 def test_public_audit_rejects_invalid_model_dispatch_settings(tmp_path: Path) -> None:
-    config = tmp_path / ".codex" / "config.toml"
-    config.parent.mkdir()
-    config.write_text(
+    errors = _audit_dispatch(
+        tmp_path,
         """\
 model = "gpt-5.6-sol"
 model_reasoning_effort = "medium"
@@ -168,10 +169,7 @@ service_tier = "fast"
 default_subagent_model = "gpt-5.6-terra"
 default_subagent_reasoning_effort = "medium"
 """,
-        encoding="utf-8",
     )
-
-    errors = audit_guidance(tmp_path)
 
     assert ".codex/config.toml must set model='gpt-6-astra'" in errors
     assert (
@@ -181,17 +179,13 @@ default_subagent_reasoning_effort = "medium"
 
 
 def test_public_audit_rejects_malformed_agents_table(tmp_path: Path) -> None:
-    config = tmp_path / ".codex" / "config.toml"
-    config.parent.mkdir()
-    config.write_text(
+    errors = _audit_dispatch(
+        tmp_path,
         """\
 model = "gpt-6-astra"
 agents = 3
 """,
-        encoding="utf-8",
     )
-
-    errors = audit_guidance(tmp_path)
 
     assert ".codex/config.toml agents must be a table when present" in errors
 

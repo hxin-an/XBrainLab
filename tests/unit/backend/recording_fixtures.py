@@ -138,3 +138,12 @@ def reviewed_rest_epoch(
     )
     source.set_event(np.asarray([[100, 0, 1]]), {"rest": 1})
     return TimeEpoch([source]).data_preprocess(None, None, tmin, 0.99)[0]
+
+
+def unverified_epochs_array(samples, event_id):
+    """Six synthetic windows with event indices but no verified raw timeline."""
+    info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
+    events = np.column_stack((samples, np.zeros(6, dtype=int), [1, 2, 1, 2, 1, 2]))
+    return mne.EpochsArray(
+        np.zeros((6, 1, 100)), info, events=events, event_id=event_id, verbose=False
+    )

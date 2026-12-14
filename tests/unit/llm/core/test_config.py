@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import XBrainLab.llm.core.config as config_module
+from tests.model_cache import isolated_settings_paths
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.model_catalog import model_snapshot_path
 
@@ -385,15 +386,7 @@ class TestPerUserSettingsBoundary:
 
     @pytest.fixture
     def settings_paths(self, tmp_path, monkeypatch):
-        user_path = tmp_path / "user" / "settings.json"
-        legacy_path = tmp_path / "repo" / "settings.json"
-        monkeypatch.setattr(
-            LLMConfig, "_default_settings_path", staticmethod(lambda: str(user_path))
-        )
-        monkeypatch.setattr(
-            LLMConfig, "_legacy_settings_path", staticmethod(lambda: str(legacy_path))
-        )
-        return user_path, legacy_path
+        return isolated_settings_paths(tmp_path, monkeypatch)
 
     def test_first_run_writes_defaults_only_to_per_user_path(self, settings_paths):
         user_path, missing_legacy_path = settings_paths
