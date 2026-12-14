@@ -28,7 +28,7 @@ from tests.unit.backend.application.application_test_support import (
     _valid_training_option,
 )
 from tests.unit.backend.resource_fixtures import stub_system_ram
-from tests.unit.backend.training.plan_fixtures import prediction_record
+from tests.unit.backend.training.plan_fixtures import prediction_record, tiny_cpu_plan
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyMontageCommand,
@@ -58,6 +58,7 @@ from XBrainLab.backend.application.state import (
     EvaluationStateSnapshot,
     TrainingStateSnapshot,
 )
+from XBrainLab.backend.model_base.EEGNet import EEGNet
 from XBrainLab.backend.saliency import attribution
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.manager import (
@@ -99,30 +100,27 @@ SALIENCY_OOM_MESSAGE = (
 
 def _configure_eegnet(service):
     service.study.training_manager.apply_configuration(
-        model_holder=ModelHolder(
-            type("EEGNet", (), {}),
-            {},
-        ),
+        model_holder=ModelHolder(EEGNet, {}),
         training_option=_valid_training_option(),
     )
 
 
-def test_evaluate_command_returns_typed_service_backed_summary():
-    service = ApplicationService(Study())
-    run = MagicMock()
-    run.is_finished.return_value = True
-    run.get_name.return_value = "Repeat-0"
-    eval_record = SimpleNamespace(evaluation_split="test")
-    run.get_eval_record.return_value = eval_record
-    run.get_available_evaluation_splits.return_value = ["test"]
-    run.get_evaluation_record_for_split.side_effect = (
-        lambda split: eval_record if split == "test" else None
+def _evaluated_plan(tmp_path, name):
+    plan = tiny_cpu_plan(tmp_path, name)
+    [run] = plan.get_plans()
+    run.epoch = plan.option.epoch
+    run.eval_record = prediction_record(
+        np.array([0, 1]), np.array([[0.8, 0.2], [0.1, 0.9]]), split="test"
     )
-    run.class_weighting = _off_class_weighting()
-    plan = MagicMock(spec=TrainingPlanHolder)
-    plan.get_name.return_value = "Plan A"
-    plan.get_plans.return_value = [run]
-    service.study.training_manager.trainer = Trainer([plan])
+    assert run.is_finished()
+    return plan
+
+
+def test_evaluate_command_returns_typed_service_backed_summary(tmp_path):
+    service = ApplicationService()
+    service.study.training_manager.trainer = Trainer(
+        [_evaluated_plan(tmp_path, "Plan A")]
+    )
 
     result = service.execute(EvaluateCommand())
 
@@ -186,7 +184,7 @@ def test_model_summary_preserves_cpu_model_and_releases_it(
     assert "Total params: 70" in result.text
     assert model.training and not model[0].training
     assert next(model.parameters()).device.type == "cpu"
-    assert torch.equal(torch.get_rng_state(), rng)
+    assert torch.get_rng_state().equal(rng)
     del model
     gc.collect()
     assert model_ref() is None
@@ -337,7 +335,7 @@ def test_model_summary_model_construction_does_not_hold_command_lock(
 
 
 @pytest.mark.parametrize("query", ["evaluate", "visualize", "training_history"])
-def test_query_rejects_training_generation_change_during_read(query):
+def test_query_rejects_training_generation_change_during_read(query, tmp_path):
     service = ApplicationService(Study())
     trainer = Trainer([])
     service.study.training_manager.trainer = trainer
@@ -352,12 +350,7 @@ def test_query_rejects_training_generation_change_during_read(query):
         command = QueryStateCommand(query="training_history")
     else:
         if query == "evaluate":
-            run = MagicMock(class_weighting=_off_class_weighting())
-            run.is_finished.return_value = True
-            plan = MagicMock(spec=TrainingPlanHolder)
-            plan.get_name.return_value = "Plan A"
-            plan.get_plans.return_value = [run]
-            trainer.add_training_plan_holders([plan])
+            trainer.add_training_plan_holders([_evaluated_plan(tmp_path, "Plan A")])
             command = EvaluateCommand()
             handler = service.analysis.handle_evaluate
         else:
@@ -376,18 +369,14 @@ def test_query_rejects_training_generation_change_during_read(query):
     assert result.diagnostics["training_state_changed"] is True
 
 
-def test_evaluation_catalog_keeps_the_generation_read_under_command_lock() -> None:
+def test_evaluation_catalog_keeps_the_generation_read_under_command_lock(
+    tmp_path,
+) -> None:
     """A later mutation must not relabel an older Evaluation catalog."""
-    service = ApplicationService(Study())
-    run = MagicMock()
-    run.is_finished.return_value = True
-    run.get_name.return_value = "Repeat-0"
-    run.eval_record.evaluation_split = "test"
-    run.class_weighting = _off_class_weighting()
-    plan = MagicMock(spec=TrainingPlanHolder)
-    plan.get_name.return_value = "Old plan"
-    plan.get_plans.return_value = [run]
-    service.study.training_manager.trainer = Trainer([plan])
+    service = ApplicationService()
+    service.study.training_manager.trainer = Trainer(
+        [_evaluated_plan(tmp_path, "Old plan")]
+    )
 
     command_lock_released = Event()
     allow_evaluate_to_return = Event()
@@ -431,10 +420,12 @@ def test_evaluation_catalog_keeps_the_generation_read_under_command_lock() -> No
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         future = executor.submit(service.execute, EvaluateCommand())
-        assert command_lock_released.wait(timeout=5)
-        clear_result = service.execute(ClearTrainingHistoryCommand(confirmed=True))
-        after_generation = service.get_view_publication().generation
-        allow_evaluate_to_return.set()
+        try:
+            assert command_lock_released.wait(timeout=5)
+            clear_result = service.execute(ClearTrainingHistoryCommand(confirmed=True))
+            after_generation = service.get_view_publication().generation
+        finally:
+            allow_evaluate_to_return.set()
         evaluate_result = future.result(timeout=5)
 
     assert clear_result.ok is True

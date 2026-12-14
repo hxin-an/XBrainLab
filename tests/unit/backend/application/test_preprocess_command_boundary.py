@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Event, Thread
 from typing import Any, cast
@@ -90,7 +90,7 @@ def test_invalid_frequency_preserves_signal_and_history(command):
     service = ApplicationService(study)
     try:
         original = study.preprocessed_data_list[0]
-        samples = original.get_mne().get_data().copy()
+        samples = np.copy(original.get_mne().get_data())
         result = service.execute(command)
         assert result.error_type is ErrorType.PRECONDITION
         assert study.preprocessed_data_list[0] is original
@@ -798,64 +798,53 @@ def _select_reviewed_channel(service, boundary):
     )
 
 
-def test_channel_selection_allows_reviewed_montage_settle_before_admission() -> None:
-    study = _two_channel_study()
-    service = ApplicationService(study)
-    reviewed_boundary = _reviewed_boundary(settle_montage_after_capture(service))
-    loaded_publications = 0
-    original_set_loaded_data_list = study.set_loaded_data_list
+@pytest.fixture
+def channel_service():
+    with closing(ApplicationService(_two_channel_study())) as service:
+        yield service
 
-    def set_loaded_data_list_once(rows, force_update=False) -> None:
-        nonlocal loaded_publications
-        loaded_publications += 1
-        original_set_loaded_data_list(rows, force_update=force_update)
 
-    study.set_loaded_data_list = set_loaded_data_list_once
-
-    result = _select_reviewed_channel(service, reviewed_boundary)
-
+def test_channel_selection_allows_reviewed_montage_settle_before_admission(
+    channel_service,
+) -> None:
+    study = channel_service.study
+    reviewed_boundary = _reviewed_boundary(
+        settle_montage_after_capture(channel_service)
+    )
+    with patch.object(
+        study, "set_loaded_data_list", wraps=study.set_loaded_data_list
+    ) as publish:
+        result = _select_reviewed_channel(channel_service, reviewed_boundary)
     assert result.ok
-    assert loaded_publications == 1
+    publish.assert_called_once()
     assert study.loaded_data_list[0].get_mne().ch_names == ["C3"]
     assert study.preprocessed_data_list[0] is study.loaded_data_list[0]
-    assert study.data_manager.backup_loaded_data_list is not None
-    assert study.data_manager.backup_loaded_data_list[0].get_mne().ch_names == [
-        "C3",
-        "C4",
-    ]
+    backup = study.data_manager.backup_loaded_data_list
+    assert backup is not None
+    assert backup[0].get_mne().ch_names == ["C3", "C4"]
 
 
-def test_channel_selection_reviewed_boundary_rejects_material_state_change() -> None:
-    study = _two_channel_study()
-    service = ApplicationService(study)
-    reviewed = service.get_view_publication()
-    reviewed_boundary = _reviewed_boundary(reviewed)
-    changed = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
-    assert changed.ok
+@pytest.mark.parametrize("changed", ["metadata", "unusable"])
+def test_channel_selection_reviewed_boundary_rejects_stale_review(
+    channel_service, changed
+) -> None:
+    study = channel_service.study
+    reviewed_boundary = _reviewed_boundary(channel_service.get_view_publication())
+    if changed == "metadata":
+        updated = channel_service.execute(UpdateMetadataCommand(index=0, subject="S99"))
+        assert updated.ok
+    else:
+        channel_service._view_coordinator.mark_stale("publication unavailable")
 
-    result = _select_reviewed_channel(service, reviewed_boundary)
-
-    assert result.failed
-    assert result.error_type is ErrorType.PRECONDITION
-    assert result.diagnostics["stale_publication"] is True
-    assert study.loaded_data_list[0].get_subject_name() == "S99"
-    assert study.loaded_data_list[0].get_mne().ch_names == ["C3", "C4"]
-    assert study.data_manager.backup_loaded_data_list is None
-    assert study.is_locked() is False
-
-
-def test_channel_selection_reviewed_boundary_rejects_unusable_publication() -> None:
-    study = _two_channel_study()
-    service = ApplicationService(study)
-    reviewed = service.get_view_publication()
-    reviewed_boundary = _reviewed_boundary(reviewed)
-    service._view_coordinator.mark_stale("publication unavailable")
-
-    result = _select_reviewed_channel(service, reviewed_boundary)
+    result = _select_reviewed_channel(channel_service, reviewed_boundary)
 
     assert result.failed
     assert result.error_type is ErrorType.PRECONDITION
-    assert result.diagnostics["publication_usable"] is False
+    if changed == "metadata":
+        assert result.diagnostics["stale_publication"] is True
+        assert study.loaded_data_list[0].get_subject_name() == "S99"
+    else:
+        assert result.diagnostics["publication_usable"] is False
     assert study.loaded_data_list[0].get_mne().ch_names == ["C3", "C4"]
     assert study.data_manager.backup_loaded_data_list is None
     assert study.is_locked() is False

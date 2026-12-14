@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from typing import Any
-from unittest.mock import Mock
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 
-from tests.split_data import materialized_dataset
+from tests.split_data import materialized_dataset, split_epochs
 from tests.unit.backend.application.split_inputs import split_rule
 from XBrainLab.backend.application.commands import (
     ClearDatasetsCommand,
@@ -21,6 +19,8 @@ from XBrainLab.backend.application.dataset_generation_service import (
 from XBrainLab.backend.application.errors import ApplicationError
 from XBrainLab.backend.application.results import ErrorType
 from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
+from XBrainLab.backend.splitting.audit import SplitAuditIssue, SplitAuditResult
 from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import (
@@ -66,31 +66,36 @@ def _dataset(split="train train val test", *, verified=True):
     return dataset
 
 
-def _service(*datasets):
+@pytest.fixture
+def study():
     study = Study()
-    study.get_datasets_generator = Mock(
-        return_value=SimpleNamespace(generate=Mock(return_value=list(datasets)))
+    study.data_manager.epoch_data = split_epochs(stride=100, samples=100)
+    return study
+
+
+@pytest.fixture
+def service(study):
+    return DatasetGenerationCommandService(
+        study=study, training=study, has_trainer=study.training_manager.has_trainer
     )
-    training = Mock(spec_set=["clean_datasets"])
-    service = DatasetGenerationCommandService(
-        study=study, training=training, has_trainer=study.training_manager.has_trainer
-    )
-    return service, study, training
 
 
 def _install_previous_split(study):
-    dataset, generator, trainer = object(), object(), Trainer([])
-    study.data_manager.datasets = [dataset]
+    dataset = materialized_dataset(study.epoch_data)
+    generator = study.get_datasets_generator(dataset.config)
+    generator.datasets = [dataset]
+    trainer = Trainer([])
+    study.data_manager.datasets = generator.datasets
     study.data_manager.dataset_generator = generator
     study.training_manager.trainer = trainer
     return dataset, generator, trainer
 
 
 def _save_and_prepare(
-    service: DatasetGenerationCommandService,
-    command: SaveDatasetSplitCommand,
-) -> tuple[tuple[str, dict[str, Any]], dict[str, Any]]:
+    service: DatasetGenerationCommandService, command: SaveDatasetSplitCommand
+):
     saved = service.handle_save_dataset_split(command)
+    assert isinstance(saved, tuple)
     candidate = service.prepare_saved_split_candidate()
     prepared = service.commit_prepared_split(candidate)
     return saved, prepared
@@ -98,12 +103,15 @@ def _save_and_prepare(
 
 @pytest.mark.parametrize("result", [None, ()])
 def test_train_rejects_non_list_generation_even_with_stored_datasets(
-    monkeypatch, result
+    service, study, monkeypatch, result
 ):
-    service, study, _ = _service()
     previous = study.datasets
-    generator = SimpleNamespace(generate=lambda: result, datasets=[object()])
-    monkeypatch.setattr(study, "get_datasets_generator", lambda config: generator)
+
+    def malformed_generation(generator):
+        generator.datasets = [materialized_dataset(generator.epoch_data)]
+        return result
+
+    monkeypatch.setattr(DatasetGenerator, "generate", malformed_generation)
     service.handle_save_dataset_split(SaveDatasetSplitCommand())
     with pytest.raises(ApplicationError, match="invalid prepared result"):
         service.prepare_saved_split_candidate()
@@ -111,8 +119,12 @@ def test_train_rejects_non_list_generation_even_with_stored_datasets(
     assert study.dataset_generator is None
 
 
-def test_dataset_generation_service_builds_config_audits_and_summarizes() -> None:
-    service, study, _training = _service(_dataset())
+def test_dataset_generation_service_builds_config_audits_and_summarizes(
+    service, study
+) -> None:
+    epoch = _dataset().get_epoch_data()
+    epoch.subject[:] = 1
+    study.data_manager.epoch_data = epoch
 
     (message, saved), payload = _save_and_prepare(
         service,
@@ -126,8 +138,8 @@ def test_dataset_generation_service_builds_config_audits_and_summarizes() -> Non
 
     assert message == "Data splitting specification saved."
     assert saved["materialized"] is False
-    config = study.get_datasets_generator.call_args.args[0]
-    assert config is not None
+    assert study.dataset_generator is not None
+    config = study.dataset_generator.config
     assert config.train_type == TrainingType.FULL
     assert payload["dataset_count"] == 1
     assert payload["protocol"] == "trial-wise"
@@ -145,25 +157,25 @@ def test_dataset_generation_service_builds_config_audits_and_summarizes() -> Non
     ],
 )
 def test_dataset_generation_service_maps_command_training_modes_without_facade(
+    service,
+    study,
     training_mode: str,
     expected_train_type: TrainingType,
 ) -> None:
-    service, study, _training = _service(_dataset())
-
     (_message, _saved), payload = _save_and_prepare(
         service,
         SaveDatasetSplitCommand(training_mode=training_mode),
     )
 
-    config = study.get_datasets_generator.call_args.args[0]
-    assert config is not None
+    assert study.dataset_generator is not None
+    config = study.dataset_generator.config
     assert config.train_type == expected_train_type
     assert payload["split_audit"]["ok"] is True
 
 
-def test_dataset_generation_service_rejects_empty_split_payload_at_admission() -> None:
-    service, _study, _training = _service()
-
+def test_dataset_generation_service_rejects_empty_split_payload_at_admission(
+    service,
+) -> None:
     with pytest.raises(
         ValueError,
         match="requires exactly one supported test rule",
@@ -180,8 +192,12 @@ def test_dataset_generation_service_rejects_empty_split_payload_at_admission() -
         )
 
 
-def test_dataset_generation_service_rolls_back_unknown_trial_provenance() -> None:
-    service, study, _training = _service(_dataset(verified=False))
+def test_dataset_generation_service_rolls_back_unknown_trial_provenance(
+    service, study, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        DatasetGenerator, "generate", lambda self: [_dataset(verified=False)]
+    )
 
     service.handle_save_dataset_split(SaveDatasetSplitCommand(split_strategy="trial"))
     with pytest.raises(ApplicationError) as exc_info:
@@ -202,9 +218,9 @@ def test_dataset_generation_service_rolls_back_unknown_trial_provenance() -> Non
     assert study.trainer is None
 
 
-def test_dataset_generation_service_accepts_trial_kfold_split_payload() -> None:
-    service, study, _training = _service(_dataset())
-
+def test_dataset_generation_service_accepts_trial_kfold_split_payload(
+    service, study
+) -> None:
     (_message, _saved), payload = _save_and_prepare(
         service,
         SaveDatasetSplitCommand(
@@ -217,8 +233,9 @@ def test_dataset_generation_service_accepts_trial_kfold_split_payload() -> None:
         ),
     )
 
-    config = study.get_datasets_generator.call_args.args[0]
-    assert config is not None
+    assert study.dataset_generator is not None
+    config = study.dataset_generator.config
+    assert len(study.datasets) == 5
     assert config.is_cross_validation is True
     assert config.test_splitter_list[0].split_type == SplitByType.TRIAL
     assert config.test_splitter_list[0].split_unit == SplitUnit.KFOLD
@@ -227,8 +244,16 @@ def test_dataset_generation_service_accepts_trial_kfold_split_payload() -> None:
     assert payload["split_audit"]["ok"] is True
 
 
-def test_dataset_generation_service_rolls_back_failed_split_audit() -> None:
-    service, study, training = _service(_dataset("train test unused"))
+@pytest.fixture
+def failed_audit(monkeypatch):
+    monkeypatch.setattr(
+        DatasetGenerator, "generate", lambda self: [_dataset("train test unused")]
+    )
+
+
+def test_dataset_generation_service_rolls_back_failed_split_audit(
+    service, study, failed_audit
+) -> None:
     previous_dataset, previous_generator, previous_trainer = _install_previous_split(
         study
     )
@@ -240,7 +265,10 @@ def test_dataset_generation_service_rolls_back_failed_split_audit() -> None:
     assert study.data_manager.datasets == [previous_dataset]
     assert study.data_manager.dataset_generator is previous_generator
     assert study.training_manager.trainer is previous_trainer
-    with pytest.raises(ApplicationError) as exc_info:
+    with (
+        patch.object(study, "clean_datasets", wraps=study.clean_datasets) as clean,
+        pytest.raises(ApplicationError) as exc_info,
+    ):
         service.prepare_saved_split_candidate()
 
     error = exc_info.value
@@ -257,15 +285,15 @@ def test_dataset_generation_service_rolls_back_failed_split_audit() -> None:
         study.training_manager.get_post_training_saliency_status().generation
         == previous_saliency_generation
     )
-    training.clean_datasets.assert_not_called()
+    clean.assert_not_called()
 
 
 def test_failed_split_audit_snapshot_diagnostics_are_bounded(
+    service,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service, _study, _training = _service(_dataset("train val test"))
     issues = [
-        SimpleNamespace(
+        SplitAuditIssue(
             dataset_name=f"dataset-{index}",
             severity="error",
             message="train and test splits overlap",
@@ -274,11 +302,10 @@ def test_failed_split_audit_snapshot_diagnostics_are_bounded(
         )
         for index in range(30)
     ]
-    audit = SimpleNamespace(
+    audit = SplitAuditResult(
         ok=False,
         dataset_count=1,
         issues=issues,
-        to_dict=lambda: {"ok": False, "dataset_count": 1, "issues": []},
     )
     monkeypatch.setattr(
         "XBrainLab.backend.splitting.audit.audit_dataset_splits",
@@ -296,18 +323,17 @@ def test_failed_split_audit_snapshot_diagnostics_are_bounded(
     assert all(len(issue["details"]["samples"]) == 10 for issue in snapshot["issues"])
 
 
-def test_split_preparation_cannot_restore_superseded_epochs() -> None:
-    service, study, _training = _service()
-    old_epochs = object()
-    new_epochs = object()
-    study.data_manager.epoch_data = old_epochs
-    replacement = _dataset()
+def test_split_preparation_cannot_restore_superseded_epochs(
+    service, study, monkeypatch
+) -> None:
+    new_epochs = split_epochs(stride=512)
+    generate = DatasetGenerator.generate
 
-    def generate():
+    def supersede(generator):
         study.data_manager.epoch_data = new_epochs
-        return [replacement]
+        return generate(generator)
 
-    study.get_datasets_generator.return_value.generate.side_effect = generate
+    monkeypatch.setattr(DatasetGenerator, "generate", supersede)
     service.handle_save_dataset_split(SaveDatasetSplitCommand(split_strategy="trial"))
 
     candidate = service.prepare_saved_split_candidate()
@@ -317,8 +343,9 @@ def test_split_preparation_cannot_restore_superseded_epochs() -> None:
     assert not study.data_manager.datasets
 
 
-def test_failed_deferred_audit_preserves_concrete_saliency_terminal_state() -> None:
-    service, study, _training = _service(_dataset("train test unused"))
+def test_failed_deferred_audit_preserves_concrete_saliency_terminal_state(
+    service, study, failed_audit
+) -> None:
     manager = study.training_manager
     previous_dataset, previous_generator, trainer = _install_previous_split(study)
     trainer.run(interact=False)
@@ -354,41 +381,45 @@ def test_failed_deferred_audit_preserves_concrete_saliency_terminal_state() -> N
     assert trainer.get_terminal_outcome() == completed
 
 
-def test_dataset_generation_service_stale_commit_preserves_newer_trainer() -> None:
-    service, study, training = _service()
+def test_dataset_generation_service_stale_commit_preserves_newer_trainer(
+    service, study, monkeypatch
+) -> None:
     previous_dataset, previous_generator, _ = _install_previous_split(study)
     replacement_trainer = Trainer([])
-    replacement_dataset = _dataset()
+    generate = DatasetGenerator.generate
 
-    def generate():
+    def supersede(generator):
         study.training_manager.trainer = replacement_trainer
-        return [replacement_dataset]
+        return generate(generator)
 
-    study.get_datasets_generator.return_value.generate.side_effect = generate
-    service.handle_save_dataset_split(SaveDatasetSplitCommand())
-    candidate = service.prepare_saved_split_candidate()
-    with pytest.raises(ApplicationError) as exc_info:
-        service.commit_prepared_split(candidate)
+    monkeypatch.setattr(DatasetGenerator, "generate", supersede)
+    with patch.object(study, "clean_datasets", wraps=study.clean_datasets) as clean:
+        service.handle_save_dataset_split(SaveDatasetSplitCommand())
+        candidate = service.prepare_saved_split_candidate()
+        with pytest.raises(ApplicationError) as exc_info:
+            service.commit_prepared_split(candidate)
 
     assert exc_info.value.diagnostics["state_preserved"] is True
     assert study.data_manager.datasets == [previous_dataset]
     assert study.data_manager.dataset_generator is previous_generator
     assert study.training_manager.trainer is replacement_trainer
-    training.clean_datasets.assert_not_called()
+    clean.assert_not_called()
 
 
 def test_dataset_generation_service_mapped_stale_commit_does_not_restore_old_state(
+    service,
+    study,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    replacement_dataset = _dataset()
-    service, study, _training = _service(replacement_dataset)
     _install_previous_split(study)
     replacement_trainer = Trainer([])
 
     service.handle_save_dataset_split(SaveDatasetSplitCommand())
     candidate = service.prepare_saved_split_candidate()
     manager = study.training_manager
-    newer_dataset, newer_generator = object(), object()
+    newer_dataset = materialized_dataset(study.epoch_data)
+    newer_generator = study.get_datasets_generator(newer_dataset.config)
+    newer_generator.datasets = [newer_dataset]
     commit = manager.commit_pipeline_replacement
 
     def supersede_before_commit(expected, *, publish):
@@ -409,13 +440,19 @@ def test_dataset_generation_service_mapped_stale_commit_does_not_restore_old_sta
     assert study.data_manager.dataset_generator is newer_generator
 
 
-def test_dataset_generation_service_save_never_requires_replacement_mode() -> None:
-    service, study, _training = _service()
+def test_dataset_generation_service_save_never_requires_replacement_mode(
+    service, study
+) -> None:
     previous_dataset, previous_generator, previous_trainer = _install_previous_split(
         study
     )
 
-    message, diagnostics = service.handle_save_dataset_split(SaveDatasetSplitCommand())
+    with patch.object(
+        study, "get_datasets_generator", wraps=study.get_datasets_generator
+    ) as create:
+        result = service.handle_save_dataset_split(SaveDatasetSplitCommand())
+    assert isinstance(result, tuple)
+    message, diagnostics = result
 
     assert message == "Data splitting specification saved."
     assert diagnostics["existing_dataset_count"] == 1
@@ -423,21 +460,22 @@ def test_dataset_generation_service_save_never_requires_replacement_mode() -> No
     assert study.data_manager.datasets == [previous_dataset]
     assert study.data_manager.dataset_generator is previous_generator
     assert study.training_manager.trainer is previous_trainer
-    study.get_datasets_generator.assert_not_called()
+    create.assert_not_called()
 
 
-def test_dataset_generation_service_commits_confirmed_replacement_once() -> None:
-    replacement_dataset = _dataset()
-    service, study, _training = _service(replacement_dataset)
-    _, previous_generator, _ = _install_previous_split(study)
-
-    (_message, saved), payload = _save_and_prepare(
-        service,
-        SaveDatasetSplitCommand(),
-    )
-
-    assert study.data_manager.datasets == [replacement_dataset]
-    assert study.data_manager.dataset_generator is not previous_generator
+def test_dataset_generation_service_commits_confirmed_replacement_once(
+    service, study
+) -> None:
+    previous, previous_generator, _ = _install_previous_split(study)
+    result = service.handle_save_dataset_split(SaveDatasetSplitCommand())
+    assert isinstance(result, tuple)
+    _, saved = result
+    candidate = service.prepare_saved_split_candidate()
+    [replacement] = candidate.datasets
+    assert replacement is not previous
+    payload = service.commit_prepared_split(candidate)
+    assert study.datasets == [replacement]
+    assert study.dataset_generator is not previous_generator
     assert study.training_manager.trainer is None
     assert saved["existing_dataset_count"] == 1
     assert saved["existing_trainer_preserved"] is True
@@ -446,18 +484,22 @@ def test_dataset_generation_service_commits_confirmed_replacement_once() -> None
     assert payload["split_audit"]["ok"] is True
 
 
-def test_dataset_generation_service_clears_dataset_state() -> None:
-    service, study, training = _service()
-    study.data_manager.datasets = [object(), object()]
+def test_dataset_generation_service_clears_dataset_state(service, study) -> None:
+    study.data_manager.datasets = [
+        materialized_dataset(study.epoch_data) for _ in range(2)
+    ]
     study.training_manager.trainer = Trainer([])
 
-    message, payload = service.handle_clear_datasets(
-        ClearDatasetsCommand(confirmed=True)
-    )
+    with patch.object(study, "clean_datasets", wraps=study.clean_datasets) as clean:
+        result = service.handle_clear_datasets(ClearDatasetsCommand(confirmed=True))
 
+    assert isinstance(result, tuple)
+    message, payload = result
+    assert study.datasets == []
+    assert study.trainer is None
     assert message == "Datasets and dependent training plans cleared."
     assert payload == {
         "dataset_count_before": 2,
         "trainer_cleared": True,
     }
-    training.clean_datasets.assert_called_once_with(force_update=True)
+    clean.assert_called_once_with(force_update=True)

@@ -229,6 +229,8 @@ def test_parallel_content_hash_workers_inherit_only_the_owned_operation_and_canc
     assert cancelled.phase is OwnedWorkPhase.CANCELLED
     assert cancelled.stage == _HASH_STAGE
     assert cancelled.completed is not None
+    assert cancelled.total is not None
+    assert cancelled.total == hashing.total
     assert 0 < cancelled.completed < cancelled.total
 
 
@@ -310,8 +312,10 @@ def test_content_hash_leaves_complete_byte_progress_before_finalization_and_seal
     release_finalization = Event()
     real_checkpoint = data_interpretation_content_identity.owned_work_checkpoint
 
-    def blocking_checkpoint(stage: str, **kwargs: object) -> None:
-        real_checkpoint(stage, **kwargs)
+    def blocking_checkpoint(
+        stage: str, *, completed: int | None = None, total: int | None = None
+    ) -> None:
+        real_checkpoint(stage, completed=completed, total=total)
         if stage == _VERIFY_STAGE:
             verification_started.set()
             assert release_verification.wait(timeout=THREAD_WATCHDOG_SECONDS)
@@ -412,6 +416,7 @@ def test_apply_hash_close_fence_is_immediate_preserves_state_and_allows_retry(
     cancelled = service.get_owned_operation(operation.operation_id)
     assert cancelled.phase is OwnedWorkPhase.CANCELLED
     assert cancelled.stage == _HASH_STAGE
+    assert cancelled.total == hashing.total
     assert 0 < cancelled.completed < cancelled.total
 
     assert service.release_shutdown_fence() is True

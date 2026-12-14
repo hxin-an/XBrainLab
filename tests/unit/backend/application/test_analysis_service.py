@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import Mock
 
 import numpy as np
@@ -84,10 +84,14 @@ class _EvalRecord:
     evaluation_split: str
     label: np.ndarray | None = None
     output: np.ndarray | None = None
+    saliency_method_parameters: dict[str, object] | None = None
 
 
 class _Run:
-    def __init__(self, finished: bool, *, evaluation_split: str = "test") -> None:
+    def __init__(
+        self, finished: bool, *, evaluation_split: str = "test", dataset=None
+    ) -> None:
+        self.dataset = dataset
         self._finished = finished
         self.eval_record = _EvalRecord(evaluation_split) if finished else None
         self.evaluation_records = (
@@ -112,7 +116,9 @@ class _Run:
 
 
 class _Plan:
-    def __init__(self, name: str, runs: list[_Run]) -> None:
+    def __init__(self, name: str, runs: list[_Run], *, training_round_id=None) -> None:
+        self.training_round_id = training_round_id
+        self.dataset = runs[0].dataset if runs else None
         self._name = name
         self._runs = runs
 
@@ -309,7 +315,7 @@ def _service(
 
 def _expect_payload(result: HandlerResult) -> tuple[str, dict[str, Any]]:
     assert isinstance(result, tuple)
-    return cast(tuple[str, dict[str, Any]], result)
+    return result
 
 
 def test_analysis_service_summarizes_finished_evaluation_runs() -> None:
@@ -381,16 +387,12 @@ def _fold_datasets():
 def _fold_plans(datasets, round_id=None):
     plans = []
     for index, dataset in enumerate(datasets):
-        run = _Run(finished=True)
-        run.dataset = dataset
+        run = _Run(finished=True, dataset=dataset)
         record = run.eval_record
+        assert record is not None
         record.label = np.asarray([index])
         record.output = np.asarray([[0.8, 0.2] if index == 0 else [0.1, 0.9]])
-        plan = _Plan("Fold", [run])
-        plan.dataset = dataset
-        if round_id is not None:
-            plan.training_round_id = round_id
-        plans.append(plan)
+        plans.append(_Plan("Fold", [run], training_round_id=round_id))
     return plans
 
 
@@ -683,7 +685,7 @@ def test_saliency_preflight_uses_requested_settings_over_artifact_defaults(
     coverage = []
     for index, samples in enumerate(prior_samples):
         run = _Run(finished=True)
-        previous = (
+        previous: dict[str, object] = (
             {}
             if samples is None
             else {
@@ -694,7 +696,8 @@ def test_saliency_preflight_uses_requested_settings_over_artifact_defaults(
                 }
             }
         )
-        run.eval_record = SimpleNamespace(saliency_method_parameters=previous)
+        assert run.eval_record is not None
+        run.eval_record.saliency_method_parameters = previous
         runs.append(run)
         coverage.append(
             SaliencyRunCoverageSnapshot(

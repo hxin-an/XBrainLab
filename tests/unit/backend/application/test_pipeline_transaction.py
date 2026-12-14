@@ -61,7 +61,7 @@ def test_training_startup_rollback_restores_previously_completed_run() -> None:
     transaction.restore_training_startup_snapshot(snapshot)
 
     assert study.trainer is trainer
-    assert study.trainer.get_terminal_outcome() == completed
+    assert trainer.get_terminal_outcome() == completed
 
 
 def test_dataset_publication_restore_rejects_stale_epoch_before_any_mutation() -> None:

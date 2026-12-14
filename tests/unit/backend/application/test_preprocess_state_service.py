@@ -103,7 +103,10 @@ def test_standard_pipeline_uses_one_detached_copy_and_one_publication(method):
                 "Re-reference (Average)",
                 "z score normalization requested (deferred to per-epoch application)",
             ]
-            assert row.get_runtime_detail("normalization")["status"] == "pending"
+            normalization = row.get_runtime_detail("normalization")
+            assert (
+                isinstance(normalization, dict) and normalization["status"] == "pending"
+            )
             assert row.get_sfreq() == 100
             np.testing.assert_array_equal(row.get_event_list()[0][:, 0], [100, 300])
     finally:
@@ -193,10 +196,9 @@ def test_prepared_channel_selection_only_publishes_on_commit():
         publish.assert_called_once_with(list(prepared.selected_data), force_update=True)
     assert study.is_locked()
     assert study.loaded_data_list[0].get_mne().ch_names == ["C4"]
-    assert study.data_manager.backup_loaded_data_list[0].get_mne().ch_names == [
-        "C3",
-        "C4",
-    ]
+    backup = study.data_manager.backup_loaded_data_list
+    assert backup is not None
+    assert backup[0].get_mne().ch_names == ["C3", "C4"]
 
 
 @pytest.mark.parametrize(

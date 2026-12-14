@@ -185,17 +185,11 @@ def test_epoch_context_rejects_handoff_hint_semantic_mismatch(
     handoff,
     expected_code,
 ):
-    data = _Data(
-        np.array([[0, 0, 1]]),
-        {"left": 1},
-        {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "duration_field": "duration",
-            "duration_stats": {"numeric_count": 1, "min": 0.5, "max": 0.5},
-            "class_map": {"left": "left"},
-        },
+    data = _single_interval(
+        "BIDS events.tsv",
+        {"numeric_count": 1, "min": 0.5, "max": 0.5},
         sfreq=250.0,
+        class_map={"left": "left"},
     )
 
     availability = validated_epoch_context_availability(
@@ -234,24 +228,12 @@ def test_epoch_context_rejects_ready_handoff_with_blockers():
 
 
 def test_epoch_context_rejects_multi_run_with_partial_bids_semantics():
-    complete = _Data(
-        np.array([[0, 0, 1]]),
-        {"left": 1},
-        {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "time_field": "onset",
-            "duration_field": "duration",
-            "duration_stats": {
-                "row_count": 1,
-                "numeric_count": 1,
-                "min": 0.5,
-                "max": 0.5,
-            },
-            "placement_event_count": 1,
-            "unknown_duration_count": 0,
-        },
+    complete = _single_interval(
+        "BIDS events.tsv",
+        {"row_count": 1, "numeric_count": 1, "min": 0.5, "max": 0.5},
         sfreq=250.0,
+        placement_event_count=1,
+        unknown_duration_count=0,
     )
     missing_duration_semantics = _Data(
         np.array([[250, 0, 1]]),
@@ -299,19 +281,12 @@ def _bids_interval_availability(data):
     ],
 )
 def test_epoch_context_rejects_inconsistent_bids_duration_evidence(duration_stats):
-    data = _Data(
-        np.array([[0, 0, 1]]),
-        {"left": 1},
-        {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "time_field": "onset",
-            "duration_field": "duration",
-            "duration_stats": duration_stats,
-            "placement_event_count": 1,
-            "unknown_duration_count": 0,
-        },
+    data = _single_interval(
+        "BIDS events.tsv",
+        duration_stats,
         sfreq=250.0,
+        placement_event_count=1,
+        unknown_duration_count=0,
     )
 
     availability = _bids_interval_availability(data)
@@ -321,17 +296,11 @@ def test_epoch_context_rejects_inconsistent_bids_duration_evidence(duration_stat
 
 
 def test_non_bids_interval_without_positive_duration_is_unavailable():
-    data = _Data(
-        np.array([[0, 0, 1]]),
-        {"left": 1},
-        {
-            "source": "Loaded label file",
-            "placement_method": "interval",
-            "duration_field": "duration",
-            "duration_stats": {"numeric_count": 0, "min": None, "max": None},
-            "class_map": {"left": "left"},
-        },
+    data = _single_interval(
+        "Loaded label file",
+        {"numeric_count": 0, "min": None, "max": None},
         sfreq=250.0,
+        class_map={"left": "left"},
     )
 
     context = build_epoching_context(
@@ -349,19 +318,13 @@ def test_non_bids_interval_without_positive_duration_is_unavailable():
 
 
 def test_bids_event_locked_explanation_uses_reviewed_anchor_not_fixed_cause():
-    data = _Data(
-        np.array([[0, 0, 1]]),
-        {"left": 1},
-        {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "duration_field": "duration",
-            "duration_stats": {"numeric_count": 0, "min": None, "max": None},
-            "placement_event_count": 1,
-            "unknown_duration_count": 1,
-            "class_map": {"left": "left"},
-        },
+    data = _single_interval(
+        "BIDS events.tsv",
+        {"numeric_count": 0, "min": None, "max": None},
         sfreq=250.0,
+        placement_event_count=1,
+        unknown_duration_count=1,
+        class_map={"left": "left"},
     )
 
     availability = _bids_interval_availability(data)
@@ -428,7 +391,8 @@ def test_bids_reviewed_unknown_duration_uses_event_locked_policy():
     context = _build_ready_context([data])
 
     assert context["window_mode"] is EpochWindowMode.EVENT_LOCKED
-    assert "unknown" in context["window_evidence"].casefold()
+    evidence = context["window_evidence"]
+    assert isinstance(evidence, str) and "unknown" in evidence.casefold()
 
 
 def test_bids_missing_duration_evidence_is_unavailable():
@@ -477,20 +441,18 @@ def test_epoching_context_uses_interval_duration_for_default_window():
     assert context["window_mode"] is EpochWindowMode.DURATION
 
 
-def _two_event_bids_context(duration_stats, **counts):
+def _two_event_bids_context(duration_stats, *, sfreq=None, **evidence):
     data = _Data(
         np.array([[0, 0, 1], [250, 0, 2]], dtype=np.int32),
         {"left": 1, "right": 2},
         {
             "source": "BIDS events.tsv",
             "placement_method": "interval",
-            "label_field": "trial_type",
-            "time_field": "onset",
-            "duration_field": "duration",
             "duration_stats": duration_stats,
-            **counts,
             "class_map": {"left": "left", "right": "right"},
+            **evidence,
         },
+        sfreq=sfreq,
     )
     return _build_ready_context([data])
 
@@ -498,6 +460,7 @@ def _two_event_bids_context(duration_stats, **counts):
 def test_bids_epoching_context_missing_duration_uses_event_locked_default():
     context = _two_event_bids_context(
         {"numeric_count": 0, "min": None, "max": None},
+        label_field="trial_type",
         placement_event_count=2,
         unknown_duration_count=2,
     )
@@ -506,19 +469,24 @@ def test_bids_epoching_context_missing_duration_uses_event_locked_default():
     assert context["suggested_t_max"] == 1.0
     assert context["suggested_baseline"] == (-0.2, 0.0)
     assert context["window_mode"] == "event_locked"
-    assert "durations are unknown" in context["window_evidence"]
+    evidence = context["window_evidence"]
+    assert isinstance(evidence, str) and "durations are unknown" in evidence
 
 
 def test_bids_epoching_context_flags_long_or_uneven_durations():
-    context = _two_event_bids_context({"numeric_count": 3, "min": 0.25, "max": 12.0})
+    context = _two_event_bids_context(
+        {"numeric_count": 3, "min": 0.25, "max": 12.0}, label_field="trial_type"
+    )
 
     assert context["suggested_t_min"] == 0.0
     assert context["suggested_t_max"] == 12.0
     assert context["window_mode"] == "duration"
-    assert "review the EEG epoch window" in context["window_warning"]
+    warning = context["window_warning"]
+    assert isinstance(warning, str) and "review the EEG epoch window" in warning
     requirement = context["confirmation_requirement"]
+    assert isinstance(requirement, dict)
     assert requirement["code"] == "bids_duration_review"
-    assert requirement["message"] in context["window_warning"]
+    assert requirement["message"] in warning
     assert requirement["scope"] == {
         "t_min": 0.0,
         "t_max": 12.0,
@@ -537,21 +505,7 @@ def test_bids_epoching_context_flags_long_or_uneven_durations():
 def test_bids_long_and_uneven_duration_policies_each_require_confirmation(
     duration_stats,
 ):
-    data = _Data(
-        np.array([[0, 0, 1], [250, 0, 2]], dtype=np.int32),
-        {"left": 1, "right": 2},
-        {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "duration_field": "duration",
-            "duration_stats": duration_stats,
-            "class_map": {"left": "left", "right": "right"},
-        },
-        sfreq=100.0,
-    )
-
-    context = _build_ready_context([data])
-
+    context = _two_event_bids_context(duration_stats, sfreq=100.0)
     assert context["confirmation_requirement"] is not None
 
 
@@ -566,33 +520,26 @@ def test_ordinary_epoch_context_does_not_issue_confirmation_requirement():
 
 
 def test_bids_multi_run_epoch_hint_uses_all_runs_independent_of_file_order():
-    run_one = _Data(
-        np.array([[0, 0, 1]], dtype=np.int32),
-        {"Left hand": 1},
-        {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "label_field": "trial_type",
-            "time_field": "onset",
-            "duration_field": "duration",
-            "duration_stats": {"numeric_count": 1, "min": 0.5, "max": 0.5},
-            "class_map": {"left": "Left hand"},
-        },
-    )
-    run_two = _Data(
-        np.array([[0, 0, 2]], dtype=np.int32),
-        {"Right hand": 2},
-        {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "label_field": "trial_type",
-            "time_field": "onset",
-            "duration_field": "duration",
-            "duration_stats": {"numeric_count": 1, "min": 3.0, "max": 3.0},
-            "class_map": {"right": "Right hand"},
-        },
-    )
+    def run(label, code, duration):
+        name = f"{label.title()} hand"
+        return _Data(
+            np.array([[0, 0, code]], dtype=np.int32),
+            {name: code},
+            {
+                "source": "BIDS events.tsv",
+                "placement_method": "interval",
+                "label_field": "trial_type",
+                "duration_stats": {
+                    "numeric_count": 1,
+                    "min": duration,
+                    "max": duration,
+                },
+                "class_map": {label: name},
+            },
+        )
 
+    run_one = run("left", 1, 0.5)
+    run_two = run("right", 2, 3.0)
     forward = _build_ready_context([run_one, run_two])
     reversed_order = _build_ready_context([run_two, run_one])
 
@@ -600,8 +547,10 @@ def test_bids_multi_run_epoch_hint_uses_all_runs_independent_of_file_order():
     assert forward["recommended_events"] == ["Left hand", "Right hand"]
     assert forward["suggested_t_min"] == 0.0
     assert forward["suggested_t_max"] == 3.0
-    assert "all 2 selected runs" in forward["window_evidence"]
-    assert "longest observed duration" in forward["window_warning"]
+    evidence = forward["window_evidence"]
+    warning = forward["window_warning"]
+    assert isinstance(evidence, str) and "all 2 selected runs" in evidence
+    assert isinstance(warning, str) and "longest observed duration" in warning
 
 
 @pytest.mark.parametrize(
@@ -616,23 +565,23 @@ def test_bids_multi_run_epoch_hint_uses_all_runs_independent_of_file_order():
 def test_mixed_rates_require_resampling_regardless_of_bids_duration(
     duration_stats, unknown_count
 ):
-    hint = {
-        "source": "BIDS events.tsv",
-        "placement_method": "interval",
-        "duration_field": "duration",
-        "duration_stats": duration_stats,
-    }
-    if duration_stats.get("min") != 0.5:
-        hint.update(placement_event_count=1, unknown_duration_count=unknown_count)
     context = _build_ready_context(
         [
-            _Data(np.array([[0, 0, 1]], dtype=np.int32), {"left": 1}, hint, sfreq=rate)
+            _single_interval(
+                "BIDS events.tsv",
+                duration_stats,
+                sfreq=rate,
+                placement_event_count=1,
+                unknown_duration_count=unknown_count,
+            )
             for rate in (100.0, 256.0)
         ]
     )
     assert context["requires_common_sampling_frequency"] is True
-    assert "Resample them to one shared rate" in context["window_warning"]
+    warning = context["window_warning"]
+    assert isinstance(warning, str) and "Resample them to one shared rate" in warning
     availability = context["context_availability"]
+    assert isinstance(availability, dict)
     assert availability["available"] is False
     assert availability["code"] == "sampling_frequency_mismatch"
     assert "different sampling frequencies (100 Hz, 256 Hz)" in availability["reason"]

@@ -407,7 +407,8 @@ def test_snapshot_uses_latest_review_state_before_previous_applied_truth() -> No
     gc.collect()
     assert previous() is None
     assert state.resolve_candidate(old_candidate.candidate_id) == old_candidate
-    assert state.import_replay_source().candidate == old_candidate
+    replay = state.import_replay_source()
+    assert replay is not None and replay.candidate == old_candidate
     snapshot = state.snapshot()
 
     assert snapshot.has_applied_interpretation is True
@@ -594,7 +595,7 @@ def test_post_load_recipe_anchor_comes_from_the_recording_that_received_labels(
         events.append(
             {"event_code": own_code, "event_count": 3, "file_counts": {second: 3}}
         )
-    evidence = {"candidate_label_events": events}
+    evidence: dict[str, object] = {"candidate_label_events": events}
     if aggregate_only:
         del events[0]["file_counts"]
     else:
@@ -877,7 +878,8 @@ def test_partial_label_import_count_cannot_update_recipe_truth() -> None:
 
     assert record is None
     assert state.snapshot().label_import_count == 0
-    assert state.checkpoint_session_state().recipe.label_imports == []
+    recipe = state.checkpoint_session_state().recipe
+    assert recipe is not None and recipe.label_imports == []
 
 
 def _apply_embedded_events(state, classes, codes):

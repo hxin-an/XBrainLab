@@ -198,9 +198,10 @@ def test_session_clear_releases_real_channel_selection_backup(
     assert backup is not None
     assert backup[0].get_mne().ch_names == ["C3", "C4"]
     backup_ref = weakref.ref(backup[0])
-    samples_ref = weakref.ref(backup[0].get_mne()._data)
-    assert samples_ref().nbytes == 8000
-    del backup
+    samples = backup[0].get_mne()._data
+    assert samples is not None and samples.nbytes == 8000
+    samples_ref = weakref.ref(samples)
+    del backup, samples
 
     result = service.execute(command_type(confirmed=True))
     gc.collect()

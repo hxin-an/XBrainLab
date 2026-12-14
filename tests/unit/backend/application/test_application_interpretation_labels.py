@@ -1056,6 +1056,7 @@ def test_apply_interpretation_records_internal_event_epoch_hint(
 
     assert apply_result.ok is True
     epoch_hint = raw.get_runtime_detail("data_interpretation_epoch_hint")
+    assert isinstance(epoch_hint, dict)
     assert epoch_hint["source"] == "Labels inside EEG files"
     assert epoch_hint["placement_method"] == "internal_events"
     assert epoch_hint["class_map"] == {"769": "Left hand", "770": "Right hand"}
