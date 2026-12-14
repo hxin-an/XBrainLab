@@ -33,8 +33,8 @@ from XBrainLab.ui.dialogs.training.training_setting_dialog import TrainingSettin
 
 def _show_dialog(qtbot, dialog: QDialog) -> None:
     qtbot.addWidget(dialog)
-    dialog.show()
-    qtbot.waitExposed(dialog)
+    with qtbot.waitExposed(dialog):
+        dialog.show()
 
 
 def _click_ok(qtbot, dialog: QDialog) -> None:
@@ -494,7 +494,9 @@ def test_epoching_live_and_accept_share_event_and_window_validation(
     assert dialog.tmax_spin is not None
     assert dialog.create_button is not None
     if case == "events":
-        dialog.event_list.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
+        event = dialog.event_list.item(0, 0)
+        assert event is not None
+        event.setCheckState(Qt.CheckState.Unchecked)
     elif case == "order":
         dialog.tmin_spin.setValue(0.5)
         dialog.tmax_spin.setValue(0.5)

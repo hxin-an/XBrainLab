@@ -158,26 +158,14 @@ def test_app(qtbot):
         MainWindow: The fully initialised and visible main window
         instance.  The window is automatically closed during teardown.
     """
-    # Import locally to avoid circular imports or early init issues
     from XBrainLab.backend.study import Study
     from XBrainLab.ui.main_window import MainWindow
 
-    # 1. Create Study (Backend)
-    study = Study()
-
-    # 2. Create Window (UI)
-    window = MainWindow(study)
-
-    # 3. Register widget with qtbot
+    window = MainWindow(Study())
     qtbot.addWidget(window)
-
-    # 4. Wait for exposure
-    window.show()
-    qtbot.waitExposed(window)
-
+    with qtbot.waitExposed(window):
+        window.show()
     yield window
-
-    # 5. Cleanup
     window.close()
 
 

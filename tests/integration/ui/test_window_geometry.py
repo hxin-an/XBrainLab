@@ -277,8 +277,8 @@ def test_close_event_discards_unusable_window_geometry(qtbot):
 
 def test_main_window_can_resize_maximize_and_restore(qtbot):
     window = _make_lightweight_window(qtbot)
-    window.show()
-    qtbot.waitExposed(window)
+    with qtbot.waitExposed(window):
+        window.show()
     qtbot.wait(20)
     assert window.isMaximized()
 
@@ -330,8 +330,8 @@ def test_show_event_schedules_immediate_and_delayed_geometry_recovery(qtbot):
 
 def test_delayed_recovery_recenters_late_top_edge_geometry(qtbot):
     window = _make_lightweight_window(qtbot)
-    window.show()
-    qtbot.waitExposed(window)
+    with qtbot.waitExposed(window):
+        window.show()
     qtbot.wait(20)
     window.showNormal()
     qtbot.wait(50)

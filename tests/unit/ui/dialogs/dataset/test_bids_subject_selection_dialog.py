@@ -228,8 +228,8 @@ def test_summary_and_display_cells_are_read_only(qtbot) -> None:
 @pytest.mark.parametrize("count", [1, 2, 5, 40])
 def test_initial_height_fits_subject_rows_and_keeps_footer_visible(qtbot, count):
     dialog = _dialog(qtbot, *[_subject(str(i), eeg_file_count=1) for i in range(count)])
-    dialog.show()
-    qtbot.waitExposed(dialog)
+    with qtbot.waitExposed(dialog):
+        dialog.show()
     table = dialog.subject_table
     scrollbar = table.verticalScrollBar()
     viewport = table.viewport()

@@ -128,8 +128,8 @@ def test_training_panel_recovers_after_async_cuda_oom(
     host = cast(Any, MainWindow(study))
     qtbot.addWidget(host)
     host.resize(1220, 820)
-    host.show()
-    qtbot.waitExposed(host)
+    with qtbot.waitExposed(host):
+        host.show()
     ready_panels = []
     host.switch_page(2, on_ready=ready_panels.append)
     qtbot.waitUntil(lambda: len(ready_panels) == 1, timeout=5_000)

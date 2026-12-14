@@ -49,19 +49,21 @@ def test_compact_spectrogram_viewport_preserves_rows_and_one_live_canvas(qtbot) 
     view = SaliencySpectrogramWidget()
     qtbot.addWidget(view)
     view.resize(500, 300)
-    view.show()
-    qtbot.waitExposed(view)
+    with qtbot.waitExposed(view):
+        view.show()
 
     assert view._replace_figure(_four_class_spectrogram()) is True
     qtbot.waitUntil(
         lambda: view._canvas_scroll_area is not None
-        and view._canvas_scroll_area.verticalScrollBar().maximum() > 0,
+        and (scroll := view._canvas_scroll_area.verticalScrollBar()) is not None
+        and scroll.maximum() > 0,
     )
     assert view.canvas is not None
     assert view.canvas.minimumHeight() == 480
     initial_generation = view._plot_generation
     view.canvas.draw()
     renderer = view.canvas.get_renderer()
+    assert view.fig is not None
     bounds = [axis.get_tightbbox(renderer) for axis in view.fig.axes[:4]]
     assert all(bound is not None for bound in bounds)
     top_row = [bound for bound in bounds[:2] if bound is not None]
@@ -233,8 +235,8 @@ def test_qtagg_subplot_uses_available_area_at_native_dpi_after_resize(qtbot):
     view = BaseSaliencyView()
     qtbot.addWidget(view)
     view.resize(800, 550)
-    view.show()
-    qtbot.waitExposed(view)
+    with qtbot.waitExposed(view):
+        view.show()
     figure = Figure(figsize=(8, 5), dpi=100)
     axis = _attribution_axis(figure)
     assert view._replace_figure(figure)
@@ -242,6 +244,7 @@ def test_qtagg_subplot_uses_available_area_at_native_dpi_after_resize(qtbot):
         view.resize(width, 550)
         qtbot.wait(30)
         canvas = view.canvas
+        assert canvas is not None
         canvas.draw()
         renderer = canvas.get_renderer()
         assert canvas.device_pixel_ratio == pytest.approx(canvas.devicePixelRatioF())
@@ -254,7 +257,10 @@ def test_qtagg_subplot_uses_available_area_at_native_dpi_after_resize(qtbot):
 def test_agg_subplot_preserves_plot_area_at_scaled_pixel_ratio(pixel_ratio):
     figure = Figure(figsize=(8, 5), dpi=100)
     canvas = FigureCanvasAgg(figure)
-    canvas._set_device_pixel_ratio(pixel_ratio)
+    set_ratio = getattr(canvas, "_set_device_pixel_ratio", None)
+    assert callable(set_ratio)
+    set_ratio(pixel_ratio)
+    assert canvas.device_pixel_ratio == pixel_ratio
     axis = _attribution_axis(figure)
     for width_inches in (8.0, 5.6, 8.0):
         figure.set_size_inches(width_inches, 5.5, forward=False)

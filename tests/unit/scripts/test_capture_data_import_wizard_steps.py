@@ -362,8 +362,8 @@ def test_capture_step_navigation_resets_hidden_horizontal_scroll(qtbot, tmp_path
     dialog = capture_script.fixtures.review_import_dialog()
     qtbot.addWidget(dialog)
     dialog.resize(QSize(*capture_script.DEFAULT_SIZE))
-    dialog.show()
-    qtbot.waitExposed(dialog)
+    with qtbot.waitExposed(dialog):
+        dialog.show()
 
     horizontal = dialog.scroll_area.horizontalScrollBar()
     assert horizontal is not None

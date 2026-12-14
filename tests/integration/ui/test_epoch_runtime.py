@@ -48,8 +48,8 @@ def test_real_gdf_epoching_does_not_block_on_success_modal(qtbot, monkeypatch):
     study = Study()
     window = MainWindow(study)
     qtbot.addWidget(window)
-    window.show()
-    qtbot.waitExposed(window)
+    with qtbot.waitExposed(window):
+        window.show()
     service = get_application_service(study)
 
     paths = [
@@ -171,8 +171,8 @@ def test_epoch_ram_block_is_shown_without_copy_or_materialization(
     assert loaded_state.diagnostics["state"]["raw"]["count"] == 1
     window = MainWindow(study)
     qtbot.addWidget(window)
-    window.show()
-    qtbot.waitExposed(window)
+    with qtbot.waitExposed(window):
+        window.show()
     preprocess_panel = _switch_and_wait_for_panel(window, 1, qtbot)
 
     stub_system_ram(monkeypatch, available=1000, total=2000)

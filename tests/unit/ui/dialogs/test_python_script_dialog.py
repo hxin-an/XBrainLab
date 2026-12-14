@@ -30,7 +30,8 @@ def _preview(qtbot, source, blocker: str | None = ""):
 
     dialog = PythonScriptDialog(source, blocker)
     qtbot.addWidget(dialog)
-    dialog.show()
+    with qtbot.waitExposed(dialog):
+        dialog.show()
     return dialog
 
 
@@ -224,7 +225,6 @@ def test_sources_align_with_preview_and_open_shares_footer(
 ):
     dialog = _preview(qtbot, "value = 1\n")
     dialog.resize(435, 400)
-    qtbot.waitExposed(dialog)
     assert not dialog.source_tabs.isVisible()
     assert dialog.study_heading.isVisible()
     assert dialog.study_heading.geometry().left() == dialog.preview.geometry().left()
@@ -404,7 +404,6 @@ def test_study_file_folds_preserve_edits_execution_export_and_error_line(
     labels = next(
         b for b in editor.findChildren(QToolButton) if "label" in b.accessibleName()
     )
-    qtbot.waitExposed(dialog)
     assert labels.isVisible() and not labels.text()
     assert "3 files" in labels.toolTip()
     header = QTextCursor(document.findBlockByNumber(2))

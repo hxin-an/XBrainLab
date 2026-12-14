@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import ClassVar
-from unittest.mock import MagicMock, patch
+from unittest.mock import Mock, patch
 
 import pytest
 from PyQt6 import sip
@@ -127,22 +127,49 @@ def _bind_hidden_assistant_dock(main_window: MainWindow) -> QDockWidget:
     return dock
 
 
-def _set_normal_shell_geometry(
-    main_window: MainWindow, width: int, height: int
-) -> None:
-    """Override the startup maximized fallback with an explicit normal window."""
-    main_window.setWindowState(Qt.WindowState.WindowNoState)
-    main_window.setGeometry(QRect(120, 120, width, height))
-
-
 @contextmanager
-def _screen_bounds(main_window, available):
-    geometry = main_window.window_geometry
+def _normal_shell(window, qtbot, *, constrained=False):
+    """Make shell expansion independent of the actual desktop work area."""
+    dock = _bind_hidden_assistant_dock(window)
+    window.setWindowState(Qt.WindowState.WindowNoState)
+    width, height = (760, 620) if constrained else (860, 700)
+    window.setGeometry(120, 120, width, height)
+    baseline = window.geometry()
+    available = QRect(0, 0, 760, 620) if constrained else QRect(0, 0, 1920, 1080)
+    geometry = window.window_geometry
     with (
         patch.object(geometry, "available_screen_geometry", return_value=available),
         patch.object(geometry, "full_screen_geometry", return_value=available),
     ):
-        yield
+        window.show()
+        qtbot.waitUntil(window.isVisible, timeout=1000)
+        yield dock, baseline
+
+
+def _set_dock_visible(qtbot, window, dock, visible):
+    dock.setVisible(visible)
+    qtbot.waitUntil(dock.isVisible if visible else dock.isHidden, timeout=1000)
+    # Dock sizing and shell expansion are queued separately, after visibility.
+    heartbeat = threading.Event()
+    QTimer.singleShot(0, heartbeat.set)
+    qtbot.waitUntil(
+        lambda: heartbeat.is_set()
+        and not window._assistant_dock_resize_pending
+        and not window._assistant_dock_expand_pending,
+        timeout=1000,
+    )
+
+
+def _assert_responsive_split(window, dock):
+    assert (
+        window.ASSISTANT_DOCK_MINIMUM_WIDTH
+        <= dock.width()
+        <= window.ASSISTANT_DOCK_STANDARD_WIDTH
+    )
+    central = window.centralWidget()
+    assert central is not None
+    # Qt's dock separator/chrome consumes four client pixels on the test platform.
+    assert central.width() >= window.ASSISTANT_DOCK_CENTRAL_MINIMUM_WIDTH - 4
 
 
 def test_assistant_dock_expands_normal_shell_without_shrinking_workflow(
@@ -150,22 +177,11 @@ def test_assistant_dock_expands_normal_shell_without_shrinking_workflow(
     qtbot,
 ):
     """A roomy normal window must preserve its pre-open workflow width."""
-    dock = _bind_hidden_assistant_dock(main_window)
-    central = main_window.centralWidget()
-    assert central is not None
-    # The test platform may expose only a small virtual screen; the presentation
-    # policy's geometry owner supplies the available workspace for this case.
-    available = QRect(0, 0, 1_920, 1_080)
-    _set_normal_shell_geometry(main_window, 860, 700)
-
-    with _screen_bounds(main_window, available):
-        main_window.show()
-        qtbot.waitUntil(main_window.isVisible, timeout=1_000)
+    with _normal_shell(main_window, qtbot) as (dock, _):
+        central = main_window.centralWidget()
+        assert central is not None
         workflow_width_before = central.width()
-
-        dock.show()
-        qtbot.waitUntil(dock.isVisible, timeout=1_000)
-        qtbot.wait(50)
+        _set_dock_visible(qtbot, main_window, dock, True)
 
     # A two-pixel tolerance covers Qt dock chrome/frame rounding only.
     assert abs(central.width() - workflow_width_before) <= 2
@@ -173,20 +189,9 @@ def test_assistant_dock_expands_normal_shell_without_shrinking_workflow(
 
 def test_assistant_dock_hide_restores_normal_geometry(main_window, qtbot):
     """Closing a temporarily expanded normal shell restores its baseline."""
-    dock = _bind_hidden_assistant_dock(main_window)
-    _set_normal_shell_geometry(main_window, 860, 700)
-    baseline = main_window.geometry()
-
-    available = QRect(0, 0, 1_920, 1_080)
-    with _screen_bounds(main_window, available):
-        main_window.show()
-        qtbot.waitUntil(main_window.isVisible, timeout=1_000)
-        dock.show()
-        qtbot.waitUntil(dock.isVisible, timeout=1_000)
-        qtbot.wait(50)
-        dock.hide()
-        qtbot.waitUntil(dock.isHidden, timeout=1_000)
-        qtbot.wait(50)
+    with _normal_shell(main_window, qtbot) as (dock, baseline):
+        _set_dock_visible(qtbot, main_window, dock, True)
+        _set_dock_visible(qtbot, main_window, dock, False)
 
     assert main_window.geometry() == baseline
 
@@ -196,23 +201,11 @@ def test_assistant_dock_repeated_toggle_does_not_accumulate_normal_width(
     qtbot,
 ):
     """Every open uses the same baseline instead of compounding shell growth."""
-    dock = _bind_hidden_assistant_dock(main_window)
-    _set_normal_shell_geometry(main_window, 860, 700)
-    baseline_width = main_window.width()
-
-    available = QRect(0, 0, 1_920, 1_080)
-    with _screen_bounds(main_window, available):
-        main_window.show()
-        qtbot.waitUntil(main_window.isVisible, timeout=1_000)
+    with _normal_shell(main_window, qtbot) as (dock, baseline):
         for _ in range(3):
-            dock.show()
-            qtbot.waitUntil(dock.isVisible, timeout=1_000)
-            qtbot.wait(30)
-            dock.hide()
-            qtbot.waitUntil(dock.isHidden, timeout=1_000)
-            qtbot.wait(30)
-
-    assert main_window.width() == baseline_width
+            _set_dock_visible(qtbot, main_window, dock, True)
+            _set_dock_visible(qtbot, main_window, dock, False)
+            assert main_window.width() == baseline.width()
 
 
 def test_assistant_dock_uses_responsive_bounds_when_screen_space_is_insufficient(
@@ -220,46 +213,26 @@ def test_assistant_dock_uses_responsive_bounds_when_screen_space_is_insufficient
     qtbot,
 ):
     """A constrained or maximized shell must keep the existing responsive split."""
-    dock = _bind_hidden_assistant_dock(main_window)
-    central = main_window.centralWidget()
-    assert central is not None
-    _set_normal_shell_geometry(main_window, 760, 620)
-    baseline = main_window.geometry()
-
-    available = QRect(0, 0, 760, 620)
-    with _screen_bounds(main_window, available):
-        main_window.show()
-        qtbot.waitUntil(main_window.isVisible, timeout=1_000)
-        dock.show()
-        qtbot.waitUntil(dock.isVisible, timeout=1_000)
-        qtbot.wait(50)
+    with _normal_shell(main_window, qtbot, constrained=True) as (dock, baseline):
+        _set_dock_visible(qtbot, main_window, dock, True)
 
     assert main_window.geometry() == baseline
-    assert dock.width() >= main_window.ASSISTANT_DOCK_MINIMUM_WIDTH
-    assert dock.width() <= main_window.ASSISTANT_DOCK_STANDARD_WIDTH
-    # Qt's dock separator/chrome consumes four client pixels on the test platform.
-    assert central.width() >= main_window.ASSISTANT_DOCK_CENTRAL_MINIMUM_WIDTH - 4
+    _assert_responsive_split(main_window, dock)
 
 
 def test_assistant_dock_does_not_expand_a_maximized_shell(main_window, qtbot):
     """Maximized windows retain the responsive dock split instead of growing."""
     dock = _bind_hidden_assistant_dock(main_window)
-    central = main_window.centralWidget()
-    assert central is not None
     main_window.showMaximized()
     qtbot.waitUntil(main_window.isMaximized, timeout=1_000)
+    # The native window manager may resize after Qt reports the maximized flag.
     qtbot.wait(300)
     maximized_width = main_window.width()
 
-    dock.show()
-    qtbot.waitUntil(dock.isVisible, timeout=1_000)
-    qtbot.wait(50)
-
+    _set_dock_visible(qtbot, main_window, dock, True)
     assert main_window.isMaximized()
     assert main_window.width() == maximized_width
-    assert dock.width() >= main_window.ASSISTANT_DOCK_MINIMUM_WIDTH
-    assert dock.width() <= main_window.ASSISTANT_DOCK_STANDARD_WIDTH
-    assert central.width() >= main_window.ASSISTANT_DOCK_CENTRAL_MINIMUM_WIDTH - 4
+    _assert_responsive_split(main_window, dock)
 
 
 def test_hiding_assistant_after_maximizing_preserves_collapsed_normal_geometry(
@@ -267,13 +240,7 @@ def test_hiding_assistant_after_maximizing_preserves_collapsed_normal_geometry(
     qtbot,
 ):
     """A maximize/hide cycle stays maximized and restores the pre-open normal size."""
-    dock = _bind_hidden_assistant_dock(main_window)
-    _set_normal_shell_geometry(main_window, 860, 700)
-    baseline = main_window.geometry()
-    available = QRect(0, 0, 1_920, 1_080)
-
-    with _screen_bounds(main_window, available):
-        main_window.show()
+    with _normal_shell(main_window, qtbot) as (dock, baseline):
         dock.show()
         qtbot.waitUntil(lambda: main_window.width() > baseline.width(), timeout=1_000)
         main_window.showMaximized()
@@ -492,7 +459,9 @@ def test_training_status_restores_after_message_and_marks_failed_split(
     qtbot.waitUntil(lambda: main_window.statusBar().currentMessage() == expected)
     main_window.stack.setCurrentIndex(0)
     main_window.statusBar().showMessage("Opening another page", 60)
-    qtbot.wait(100)
+    qtbot.waitUntil(
+        lambda: main_window.statusBar().currentMessage() != "Opening another page"
+    )
     assert "Training settings" not in main_window.statusBar().currentMessage()
 
 
@@ -577,8 +546,24 @@ def test_close_shutdown_requests_nonblocking_training_stop(main_window):
     timer.assert_called_once()
 
 
-def test_close_waits_when_training_thread_does_not_stop(main_window):
-    main_window.agent_manager = MagicMock()
+@pytest.fixture
+def close_assistant(main_window):
+    close = Mock(return_value=True)
+    main_window.agent_manager = SimpleNamespace(
+        close=close, assistant_runtime=None, assistant_owned_subprocess_count=lambda: 0
+    )
+    return close
+
+
+@pytest.fixture
+def assistant_dock(main_window):
+    dock = QDockWidget("Assistant", main_window)
+    dock.setWidget(QWidget())
+    main_window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+    return dock
+
+
+def test_close_waits_when_training_thread_does_not_stop(main_window, close_assistant):
     event = QCloseEvent()
 
     with (
@@ -588,7 +573,7 @@ def test_close_waits_when_training_thread_does_not_stop(main_window):
         main_window.closeEvent(event)
 
     assert event.isAccepted() is False
-    main_window.agent_manager.close.assert_not_called()
+    close_assistant.assert_not_called()
     retry.assert_not_called()
     assert "Training is still stopping" in main_window.statusBar().currentMessage()
 
@@ -761,7 +746,7 @@ def test_close_verifies_and_releases_owners_in_order(
         main_window.show()
         qtbot.waitUntil(main_window.isVisible, timeout=1_000)
 
-    def step(name, result=True):
+    def step(name, result: bool | int = True):
         def record(*_args):
             steps.append(name)
             return result
@@ -914,7 +899,7 @@ def test_unrelated_global_qthreadpool_work_does_not_block_app_owned_close(
     work = _UnrelatedWork()
     visualization_panel = SimpleNamespace(
         native_render_work_idle=lambda: True,
-        finalize_native_render_resources=MagicMock(return_value=True),
+        finalize_native_render_resources=Mock(return_value=True),
     )
     main_window.visualization_panel = visualization_panel
     event = QCloseEvent()
@@ -1057,18 +1042,14 @@ def test_force_close_does_not_pause_publications_before_application_work_is_idle
 def test_cancelled_close_resumes_pending_panel_request(lazy_window, stage, qtbot):
     window = lazy_window
     ready = []
-    pool = QThreadPool()
 
     def panel(**kwargs):
         return QWidget(kwargs["parent"])
 
     index = 2 if stage == "gui" else 1
     with (
-        patch(
-            "XBrainLab.ui.main_window._require_global_thread_pool", return_value=pool
-        ),
+        _capture_worker_starts() as start,
         patch("XBrainLab.ui.main_window._load_panel_class", return_value=panel),
-        patch.object(pool, "start") as start,
     ):
         if stage == "queued":
             window.switch_page(0)
@@ -1095,11 +1076,10 @@ def test_cancelled_close_resumes_pending_panel_request(lazy_window, stage, qtbot
         assert window._panel_preparation is None
 
 
-def test_close_disables_all_ui_before_training_check(main_window):
-    main_window.agent_manager = MagicMock()
-    dock = QDockWidget("Assistant", main_window)
-    dock.setWidget(QWidget())
-    main_window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+def test_close_disables_all_ui_before_training_check(
+    main_window, close_assistant, assistant_dock
+):
+    dock = assistant_dock
     enabled_at_stop = []
 
     def stop_training():
@@ -1114,7 +1094,7 @@ def test_close_disables_all_ui_before_training_check(main_window):
 
     assert not event.isAccepted()
     assert enabled_at_stop == [(False, False)]
-    main_window.agent_manager.close.assert_not_called()
+    close_assistant.assert_not_called()
     assert not main_window.centralWidget().isEnabled()
     assert not dock.isEnabled()
 
@@ -1175,8 +1155,6 @@ def test_runtime_wrapper_panel_blocks_desktop_revision_until_ledger_commits(
     main_window._application_publication_renderer = SimpleNamespace(
         service=service,
     )
-    main_window.info_service = MagicMock()
-    main_window.info_service.render_publication.return_value = True
 
     try:
         assert panel._publication_port is not service
@@ -1273,44 +1251,26 @@ def test_materialized_panel_without_revision_ledger_blocks_desktop_revision(
     assert main_window._panel_rendered_application_revision(4, 8) is False
 
 
-def test_close_allows_failed_stop_when_training_liveness_is_reliable(main_window):
-    result = SimpleNamespace(
-        failed=True,
-        message="No active trainer.",
-        state=SimpleNamespace(
-            training_liveness_reliable=True,
-            active_training=SimpleNamespace(is_running=False),
-        ),
+@pytest.mark.parametrize(
+    ("training_reliable", "state_reliable", "message", "allows_close"),
+    [
+        (True, True, "No active trainer.", True),
+        (False, True, "Training state unavailable.", False),
+        (True, False, "No active trainer.", True),
+    ],
+    ids=["no-active-trainer", "unreliable-liveness", "unrelated-snapshot-error"],
+)
+def test_failed_stop_depends_only_on_training_liveness(
+    training_reliable, state_reliable, message, allows_close
+):
+    state = replace(
+        ApplicationStateSnapshot.empty(),
+        training_liveness_reliable=training_reliable,
+        state_reliable=state_reliable,
+        active_training=ActiveTrainingSnapshot(is_running=False),
     )
-
-    assert main_window._training_stop_result_allows_close(result) is True
-
-
-def test_close_blocks_when_training_liveness_is_unreliable(main_window):
-    result = SimpleNamespace(
-        failed=True,
-        message="Training state unavailable.",
-        state=SimpleNamespace(
-            training_liveness_reliable=False,
-            active_training=SimpleNamespace(is_running=False),
-        ),
-    )
-
-    assert main_window._training_stop_result_allows_close(result) is False
-
-
-def test_close_ignores_unrelated_snapshot_errors_for_training_liveness(main_window):
-    result = SimpleNamespace(
-        failed=True,
-        message="No active trainer.",
-        state=SimpleNamespace(
-            state_reliable=False,
-            training_liveness_reliable=True,
-            active_training=SimpleNamespace(is_running=False),
-        ),
-    )
-
-    assert main_window._training_stop_result_allows_close(result) is True
+    result = SimpleNamespace(failed=True, message=message, state=state)
+    assert MainWindow._training_stop_result_allows_close(result) is allows_close
 
 
 def test_training_close_ready_is_not_reused_outside_active_close_attempt(main_window):
@@ -1330,25 +1290,18 @@ def test_training_close_ready_is_not_reused_outside_active_close_attempt(main_wi
     assert main_window._training_close_ready is False
 
 
-def test_failed_close_check_restores_window_interaction(main_window):
-    main_window.agent_manager = MagicMock()
-    main_window.agent_manager.close.return_value = True
-    callbacks = {}
+def test_failed_close_check_restores_window_interaction(
+    main_window, close_assistant, assistant_dock
+):
     main_window._shutdown_fence_active = True
-    dock = QDockWidget("Assistant", main_window)
-    dock.setWidget(QWidget())
-    main_window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
-
-    def fake_async(_context, _command, *, on_result, on_error, **_kwargs):
-        callbacks["error"] = on_error
-        return True
+    dock = assistant_dock
 
     get_application_service(main_window.study)
     with (
         patch(
             "XBrainLab.ui.main_window.execute_application_command_async",
-            side_effect=fake_async,
-        ),
+            return_value=True,
+        ) as dispatch,
         patch(
             "XBrainLab.ui.main_window.release_application_shutdown_fence",
             return_value=True,
@@ -1357,16 +1310,19 @@ def test_failed_close_check_restores_window_interaction(main_window):
         event = QCloseEvent()
         main_window.closeEvent(event)
         assert event.isAccepted() is False
+        dispatch.assert_called_once()
         assert main_window.centralWidget().isEnabled() is False
         assert dock.isEnabled() is False
 
-        callbacks["error"]((RuntimeError, RuntimeError("state failed"), ""))
+        dispatch.call_args.kwargs["on_error"](
+            (RuntimeError, RuntimeError("state failed"), "")
+        )
 
     assert main_window._closing_in_progress is False
     assert main_window._shutdown_fence_active is False
     assert main_window.centralWidget().isEnabled() is True
     assert dock.isEnabled() is True
-    main_window.agent_manager.close.assert_not_called()
+    close_assistant.assert_not_called()
 
 
 @pytest.mark.parametrize("released", [True, False])
@@ -1412,10 +1368,10 @@ def test_shutdown_fence_release_retries_before_restoring_interaction(
     )
 
 
-def test_force_shutdown_bypasses_failed_state_verification(main_window):
+def test_force_shutdown_bypasses_failed_state_verification(
+    main_window, close_assistant
+):
     main_window._force_shutdown_requested = True
-    main_window.agent_manager = MagicMock()
-    main_window.agent_manager.assistant_owned_subprocess_count.return_value = 0
     event = QCloseEvent()
 
     with patch.object(main_window, "_stop_training_for_close") as stop:
@@ -1423,33 +1379,27 @@ def test_force_shutdown_bypasses_failed_state_verification(main_window):
 
     assert event.isAccepted() is True
     stop.assert_not_called()
-    main_window.agent_manager.close.assert_called_once_with()
+    close_assistant.assert_called_once_with()
 
 
-def test_close_stop_ack_does_not_rebuild_unavailable_mutable_state(main_window):
+def test_close_stop_ack_does_not_rebuild_unavailable_mutable_state(
+    main_window, assistant_dock
+):
     window = main_window
     study = window.study
-    dock = QDockWidget("Assistant", window)
-    dock.setWidget(QWidget())
-    window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
-    callbacks = {}
-
-    def fake_async(_context, _command, *, on_result, on_error, **_kwargs):
-        callbacks["result"] = on_result
-        callbacks["error"] = on_error
-        return True
+    dock = assistant_dock
 
     service = get_application_service(study)
     with patch(
         "XBrainLab.ui.main_window.execute_application_command_async",
-        side_effect=fake_async,
-    ):
+        return_value=True,
+    ) as dispatch:
         event = QCloseEvent()
         window.closeEvent(event)
 
     assert event.isAccepted() is False
     assert service.shutdown_lifecycle.is_shutdown_fenced is True
-    service.state_snapshot.build = MagicMock(
+    service.state_snapshot.build = Mock(
         side_effect=RuntimeError("state backend unavailable"),
     )
     started_at = time.monotonic()
@@ -1462,7 +1412,8 @@ def test_close_stop_ack_does_not_rebuild_unavailable_mutable_state(main_window):
     assert result.diagnostics["state_publication_deferred"] is True
     service.state_snapshot.build.assert_not_called()
 
-    callbacks["result"](result)
+    dispatch.assert_called_once()
+    dispatch.call_args.kwargs["on_result"](result)
 
     assert service.shutdown_lifecycle.is_shutdown_fenced is True
     assert window._closing_in_progress is True
@@ -1476,11 +1427,6 @@ def test_close_stop_ack_does_not_rebuild_unavailable_mutable_state(main_window):
 
 
 def test_close_does_not_wait_for_application_command_lock(main_window, qtbot):
-    import threading
-    import time
-
-    from PyQt6.QtCore import QTimer
-
     window = main_window
     study = window.study
     service = get_application_service(study)
@@ -1494,29 +1440,32 @@ def test_close_does_not_wait_for_application_command_lock(main_window, qtbot):
 
     lock_holder = threading.Thread(target=hold_command_lock)
     lock_holder.start()
-    assert lock_acquired.wait(timeout=1.0)
+    try:
+        assert lock_acquired.wait(timeout=1.0)
 
-    with patch.object(window, "_schedule_close_retry") as retry:
-        event = QCloseEvent()
-        started_at = time.monotonic()
-        window.closeEvent(event)
-        elapsed = time.monotonic() - started_at
+        with patch.object(window, "_schedule_close_retry") as retry:
+            event = QCloseEvent()
+            started_at = time.monotonic()
+            window.closeEvent(event)
+            elapsed = time.monotonic() - started_at
 
-        assert elapsed < 0.1
-        assert event.isAccepted() is False
-        assert window._shutdown_fence_active is True
-        assert window._training_close_check_in_flight is True
+            assert elapsed < 0.1
+            assert event.isAccepted() is False
+            assert window._shutdown_fence_active is True
+            assert window._training_close_check_in_flight is True
 
-        heartbeat: list[bool] = []
-        QTimer.singleShot(0, lambda: heartbeat.append(True))
-        qtbot.waitUntil(lambda: bool(heartbeat), timeout=1000)
+            heartbeat: list[bool] = []
+            QTimer.singleShot(0, lambda: heartbeat.append(True))
+            qtbot.waitUntil(lambda: bool(heartbeat), timeout=1000)
 
+            release_lock.set()
+            qtbot.waitUntil(lambda: window._training_close_ready, timeout=1000)
+            retry.assert_called_once()
+
+    finally:
         release_lock.set()
-        qtbot.waitUntil(lambda: window._training_close_ready, timeout=1000)
-        retry.assert_called_once()
-
-    lock_holder.join(timeout=1.0)
-    assert not lock_holder.is_alive()
+        lock_holder.join(timeout=1.0)
+        assert not lock_holder.is_alive()
     window._closing_in_progress = True
     window._shutdown_fence_active = True
     window._training_close_ready = True
@@ -1568,10 +1517,10 @@ def test_close_before_runtime_initialization_does_not_construct_service(
     assert application_command_registry().active_count(window) == 0
 
 
-def test_close_waits_when_assistant_thread_ownership_is_not_released(main_window):
-    main_window.agent_manager = MagicMock()
-    main_window.agent_manager.close.return_value = False
-    main_window.agent_manager.assistant_runtime = None
+def test_close_waits_when_assistant_thread_ownership_is_not_released(
+    main_window, close_assistant
+):
+    close_assistant.return_value = False
     event = QCloseEvent()
 
     with (
@@ -1731,41 +1680,31 @@ def test_startup_prewarm_keeps_the_dataset_panel_created_before_first_show(
     assert window._loaded_panel_indices == {0}
 
 
-def test_startup_prewarm_start_failure_releases_worker_for_retry(
-    make_main_window,
-):
+@contextmanager
+def _capture_worker_starts():
+    """Keep the real worker and its signals without launching background imports."""
+    pool = QThreadPool()
+    with (
+        patch(
+            "XBrainLab.ui.main_window._require_global_thread_pool", return_value=pool
+        ),
+        patch.object(pool, "start") as start,
+    ):
+        yield start
+
+
+def test_startup_prewarm_start_failure_releases_worker_for_retry(main_window):
     """A thread-pool setup fault must not permanently disable prewarming."""
+    with _capture_worker_starts() as start:
+        start.side_effect = RuntimeError("injected prewarm start failure")
+        main_window._start_startup_prewarm()
+        assert main_window._startup_prewarm_worker is None
+        start.assert_called_once()
 
-    class _FailingPool:
-        def start(self, _worker):
-            raise RuntimeError("injected prewarm start failure")
-
-    class _AcceptingPool:
-        def __init__(self):
-            self.workers = []
-
-        def start(self, worker):
-            self.workers.append(worker)
-
-    window = _window_without_background_startup(make_main_window)
-
-    with patch(
-        "XBrainLab.ui.main_window.QThreadPool.globalInstance",
-        return_value=_FailingPool(),
-    ):
-        window._start_startup_prewarm()
-
-    assert window._startup_prewarm_worker is None
-
-    accepting_pool = _AcceptingPool()
-    with patch(
-        "XBrainLab.ui.main_window.QThreadPool.globalInstance",
-        return_value=accepting_pool,
-    ):
-        window._start_startup_prewarm()
-
-    assert window._startup_prewarm_worker is not None
-    assert accepting_pool.workers == [window._startup_prewarm_worker]
+        start.reset_mock(side_effect=True)
+        main_window._start_startup_prewarm()
+        assert main_window._startup_prewarm_worker is not None
+        start.assert_called_once_with(main_window._startup_prewarm_worker)
 
 
 def test_startup_prewarm_does_not_start_during_shutdown(main_window):
@@ -1787,38 +1726,20 @@ def test_panel_prepare_start_failure_is_visible_and_retryable(lazy_window):
     """A failed worker start must release the panel slot for the next click."""
     window = lazy_window
 
-    class _FailingPool:
-        def start(self, _worker):
-            raise RuntimeError("injected panel start failure")
-
-    class _AcceptingPool:
-        def __init__(self):
-            self.workers = []
-
-        def start(self, worker):
-            self.workers.append(worker)
-
-    with patch(
-        "XBrainLab.ui.main_window.QThreadPool.globalInstance",
-        return_value=_FailingPool(),
-    ):
+    with _capture_worker_starts() as start:
+        start.side_effect = RuntimeError("injected panel start failure")
         window._request_panel_prepare(1)
+        start.assert_called_once()
+        assert window._panel_preparation is None
+        status_bar = window.statusBar()
+        assert status_bar is not None
+        assert "Could not open Preprocess" in status_bar.currentMessage()
 
-    assert window._panel_preparation is None
-    status_bar = window.statusBar()
-    assert status_bar is not None
-    assert "Could not open Preprocess" in status_bar.currentMessage()
-
-    accepting_pool = _AcceptingPool()
-    with patch(
-        "XBrainLab.ui.main_window.QThreadPool.globalInstance",
-        return_value=accepting_pool,
-    ):
+        start.reset_mock(side_effect=True)
         window._request_panel_prepare(1)
-
-    preparation = window._panel_preparation
-    assert preparation is not None and preparation.index == 1
-    assert accepting_pool.workers == [preparation.worker]
+        preparation = window._panel_preparation
+        assert preparation is not None and preparation.index == 1
+        start.assert_called_once_with(preparation.worker)
     preparation.handle_finished()
 
 
@@ -1842,13 +1763,6 @@ def test_prepared_panel_materialization_failure_rolls_back_and_can_retry(
         wrong_type = QObject(parent)
         wrong_type_objects.append(wrong_type)
         return wrong_type
-
-    class _AcceptingPool:
-        def __init__(self):
-            self.workers = []
-
-        def start(self, worker):
-            self.workers.append(worker)
 
     class _RetryPanel(QWidget):
         def __init__(self, *_args, **_kwargs):
@@ -1877,16 +1791,12 @@ def test_prepared_panel_materialization_failure_rolls_back_and_can_retry(
     if wrong_type_objects:
         assert sip.isdeleted(wrong_type_objects[0])
 
-    accepting_pool = _AcceptingPool()
-    with patch(
-        "XBrainLab.ui.main_window.QThreadPool.globalInstance",
-        return_value=accepting_pool,
-    ):
+    with _capture_worker_starts() as start:
         assert window.switch_page(1) is False
 
     retry_delivery = window._panel_preparation
     assert retry_delivery is not None and retry_delivery.index == 1
-    assert accepting_pool.workers == [retry_delivery.worker]
+    start.assert_called_once_with(retry_delivery.worker)
     retry_delivery.handle_result(_RetryPanel)
     retry_delivery.handle_finished()
     qtbot.waitUntil(lambda: 1 in window._loaded_panel_indices, timeout=1_000)

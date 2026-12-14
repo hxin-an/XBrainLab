@@ -250,8 +250,8 @@ def test_visualization_controls_remain_readable_through_live_resize(
     height = min(600, screen.height() - 80)
     width_limit = 1500 if embedded else screen.width() - 80
     panel.resize(min(1500, width_limit), height)
-    panel.show()
-    qtbot.waitExposed(panel)
+    with qtbot.waitExposed(panel):
+        panel.show()
     # Exercise layout delivery, not manual mode selection or a forced refresh.
     for requested_width in (1500, 1180, 1080, 1000, 900, 800, 760, 900, 1180, 1500):
         # Native Windows bounds top-level windows to the monitor at high DPI.
@@ -321,8 +321,8 @@ def test_sidebar_3d_actions_fit_the_fixed_width_sidebar(qtbot) -> None:
     panel = _plain_panel(qtbot)
     _open_3d_scene(qtbot, panel)
     panel.resize(640, 600)
-    panel.show()
-    qtbot.waitExposed(panel)
+    with qtbot.waitExposed(panel):
+        panel.show()
 
     for button in (
         panel.sidebar.btn_reset_view,
@@ -848,8 +848,8 @@ def test_switching_views_preserves_visible_control_rows(qtbot, width):
     panel = _plain_panel(qtbot)
     panel.abs_check.setChecked(True)
     panel.resize(width, 720)
-    panel.show()
-    qtbot.waitExposed(panel)
+    with qtbot.waitExposed(panel):
+        panel.show()
     qtbot.wait(50)  # The responsive grid is applied on queued layout events.
     selectors = [
         panel.plan_combo,
@@ -2609,8 +2609,8 @@ def test_saliency_render_errors_follow_current_lineage_and_release_busy(qtbot, k
 def test_subject_selector_is_reachable_and_dark_at_all_widths(qtbot, width):
     panel = _plain_panel(qtbot)
     panel.resize(width, 800)
-    panel.show()
-    qtbot.waitExposed(panel)
+    with qtbot.waitExposed(panel):
+        panel.show()
     assert panel.subject_combo.currentText() == "All subjects"
     assert panel.subject_combo.currentData() is None
     assert not panel.subject_combo.isEnabled()

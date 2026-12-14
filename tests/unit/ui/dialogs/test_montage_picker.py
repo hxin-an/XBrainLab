@@ -372,8 +372,8 @@ class TestPickMontageInit:
         assert bids_dialog.mapping_page is not None
         assert bids_dialog.mapping_page.isHidden() is True
         assert bids_dialog.minimumHeight() == 150
-        bids_dialog.show()
-        qtbot.waitExposed(bids_dialog)
+        with qtbot.waitExposed(bids_dialog):
+            bids_dialog.show()
         assert 540 <= bids_dialog.width() <= 560
         bids_dialog.show_mapping_page()
         assert bids_dialog.summary_page.isHidden() is True
@@ -408,8 +408,8 @@ class TestPickMontageInit:
         monkeypatch.setattr(PickMontageDialog, "setMinimumWidth", record_minimum_width)
         monkeypatch.setattr(PickMontageDialog, "setMaximumWidth", record_maximum_width)
         bids_dialog = _bids_dialog(qtbot, channel_names)
-        bids_dialog.show()
-        qtbot.waitExposed(bids_dialog)
+        with qtbot.waitExposed(bids_dialog):
+            bids_dialog.show()
 
         changes.clear()
         bids_dialog.show_mapping_page()
@@ -438,8 +438,8 @@ class TestPickMontageInit:
             PickMontageDialog, "setMinimumHeight", record_minimum_height
         )
         bids_dialog = _bids_dialog(qtbot, channel_names)
-        bids_dialog.show()
-        qtbot.waitExposed(bids_dialog)
+        with qtbot.waitExposed(bids_dialog):
+            bids_dialog.show()
 
         requests.clear()
         bids_dialog.show_mapping_page()
@@ -472,8 +472,8 @@ class TestPickMontageInit:
         assert "font-weight: 600" in heading.styleSheet()
         assert "font-size: 12px" in facts.styleSheet()
         assert "color:" in facts.styleSheet()
-        bids_dialog.show()
-        qtbot.waitExposed(bids_dialog)
+        with qtbot.waitExposed(bids_dialog):
+            bids_dialog.show()
         facts_bottom = facts.mapTo(bids_dialog, facts.rect().bottomLeft()).y() + 1
         change = bids_dialog.btn_change_layout
         close = bids_dialog.btn_close
@@ -511,8 +511,8 @@ class TestPickMontageInit:
         assert "manual override" not in summary_copy
         assert "not configured" not in summary_copy
         assert "none" not in summary_copy
-        bids_dialog.show()
-        qtbot.waitExposed(bids_dialog)
+        with qtbot.waitExposed(bids_dialog):
+            bids_dialog.show()
         assert bids_dialog.height() >= 150
         assert bids_dialog.minimumHeight() == 150
         floor_surplus = max(
@@ -526,8 +526,8 @@ class TestPickMontageInit:
         self, standard_catalog, qtbot, channel_names, unavailable_layout
     ):
         bids_dialog = _bids_dialog(qtbot, channel_names, unavailable_layout)
-        bids_dialog.show()
-        qtbot.waitExposed(bids_dialog)
+        with qtbot.waitExposed(bids_dialog):
+            bids_dialog.show()
 
         _assert_shown_summary_geometry(
             bids_dialog, wrapped_reason=unavailable_layout["preparation_reason"]
@@ -568,8 +568,8 @@ class TestPickMontageInit:
         self, standard_catalog, qtbot, channel_names, unavailable_layout
     ):
         bids_dialog = _pending_bids_dialog(qtbot, channel_names)
-        bids_dialog.show()
-        qtbot.waitExposed(bids_dialog)
+        with qtbot.waitExposed(bids_dialog):
+            bids_dialog.show()
 
         title = _summary_label(bids_dialog, "Title")
         _assert_shown_summary_geometry(bids_dialog)
@@ -646,8 +646,8 @@ class TestPickMontageInit:
         assert restore.parent() is buttons
         assert restore in buttons.buttons()
         assert buttons.buttonRole(restore) == QDialogButtonBox.ButtonRole.ActionRole
-        restore_dialog.show()
-        qtbot.waitExposed(restore_dialog)
+        with qtbot.waitExposed(restore_dialog):
+            restore_dialog.show()
         assert restore_dialog.height() >= 150
         assert 14 <= _change_bottom_margin(restore_dialog) <= 16
         restore_dialog.show_mapping_page()
@@ -759,8 +759,8 @@ class TestPickMontageInit:
                 channel_names=["F3", "F4", "C3", "C4", "P3"],
             )
         qtbot.addWidget(dlg)
-        dlg.show()
-        qtbot.waitExposed(dlg)
+        with qtbot.waitExposed(dlg):
+            dlg.show()
 
         assert dlg.table is not None
         assert dlg.table.height() <= 240

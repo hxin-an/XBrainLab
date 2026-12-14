@@ -5,11 +5,12 @@ import inspect
 import threading
 import time
 import weakref
+from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from matplotlib.backend_bases import MouseButton, MouseEvent
 from matplotlib.figure import Figure
 from PyQt6 import sip
 from PyQt6.QtCore import QThread, QTimer
@@ -30,17 +31,70 @@ from XBrainLab.ui.panels.visualization.saliency_views.topomap_view import (
 from XBrainLab.ui.styles.theme import Theme
 
 
-def test_saliency_render_returns_before_background_work_finishes(qtbot):
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
-    started = threading.Event()
-    release = threading.Event()
-    rendered = Figure()
+@pytest.fixture
+def make_view(qtbot):
+    """Own views through deferred deletion, including tests that delete them early."""
+    views = []
 
-    def render() -> Figure:
-        started.set()
-        assert release.wait(timeout=3.0)
-        return rendered
+    def create(view_type=BaseSaliencyView):
+        widget = view_type()
+        views.append(widget)
+        return widget
+
+    try:
+        yield create
+    finally:
+        for widget in views:
+            if not sip.isdeleted(widget):
+                widget.close()
+                widget.deleteLater()
+        # The GUI cleanup owner outlives a view while a worker still owns a lease.
+        qtbot.waitUntil(
+            lambda: all(
+                sip.isdeleted(widget)
+                and sip.isdeleted(widget._render_cleanup_owner)
+                and widget.native_render_work_idle()
+                and widget.native_render_resources_finalized()
+                for widget in views
+            ),
+            timeout=3000,
+        )
+
+
+@pytest.fixture
+def view(make_view):
+    return make_view()
+
+
+@pytest.fixture
+def blocked_render(make_view):
+    """Release all render barriers before the view fixture drains queued signals."""
+    releases = []
+
+    def block(build=Figure):
+        started, release = threading.Event(), threading.Event()
+        releases.append(release)
+
+        def render():
+            figure = build()
+            started.set()
+            assert release.wait(timeout=3.0)
+            return figure
+
+        return render, started, release
+
+    try:
+        yield block
+    finally:
+        for release in releases:
+            release.set()
+
+
+def test_saliency_render_returns_before_background_work_finishes(
+    blocked_render, qtbot, view
+):
+    rendered = Figure()
+    render, started, release = blocked_render(lambda: rendered)
 
     started_at = time.perf_counter()
     view._render_figure_async(render, error_context="test")
@@ -56,17 +110,11 @@ def test_saliency_render_returns_before_background_work_finishes(qtbot):
     assert view.error_label.isHidden()
 
 
-def test_unowned_worker_signals_cannot_finish_or_replace_live_render(qtbot):
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
-    started = threading.Event()
-    release = threading.Event()
+def test_unowned_worker_signals_cannot_finish_or_replace_live_render(
+    blocked_render, qtbot, view
+):
     rendered = Figure()
-
-    def render():
-        started.set()
-        assert release.wait(timeout=3.0)
-        return rendered
+    render, started, release = blocked_render(lambda: rendered)
 
     view._render_figure_async(render, error_context="owned")
     owner = view._render_cleanup_owner
@@ -90,18 +138,16 @@ def test_unowned_worker_signals_cannot_finish_or_replace_live_render(qtbot):
     assert view.fig is rendered
 
 
-def test_saliency_render_result_is_published_on_widget_thread(qtbot):
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
+def test_saliency_render_result_is_published_on_widget_thread(qtbot, view):
     rendered = Figure()
     publish_threads: list[QThread] = []
     original = view._replace_figure
 
-    def record_publish(figure: Figure) -> None:
+    def record_publish(figure: Figure) -> bool:
         current_thread = QThread.currentThread()
         assert current_thread is not None
         publish_threads.append(current_thread)
-        original(figure)
+        return original(figure)
 
     with patch.object(view, "_replace_figure", side_effect=record_publish):
         view._render_figure_async(lambda: rendered, error_context="test")
@@ -110,9 +156,7 @@ def test_saliency_render_result_is_published_on_widget_thread(qtbot):
     assert publish_threads == [view.thread()]
 
 
-def test_detail_canvas_zoom_pan_and_reset_follow_replacement_canvas(qtbot):
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
+def test_detail_canvas_zoom_pan_and_reset_follow_replacement_canvas(view):
     first = Figure()
     first_axis = first.add_subplot(111)
     first_axis.imshow([[0.0, 1.0], [2.0, 3.0]])
@@ -120,31 +164,22 @@ def test_detail_canvas_zoom_pan_and_reset_follow_replacement_canvas(qtbot):
     initial_xlim = first_axis.get_xlim()
     initial_ylim = first_axis.get_ylim()
 
-    view._on_canvas_scroll(
-        SimpleNamespace(
-            inaxes=first_axis,
-            xdata=0.5,
-            ydata=0.5,
-            step=1,
-        )
-    )
-    assert first_axis.get_xlim() != initial_xlim
+    canvas = view.canvas
+    assert canvas is not None
+    x, y = first_axis.transData.transform((0.5, 0.5))
+    view._on_canvas_scroll(MouseEvent("scroll_event", canvas, x, y, step=1))
+    zoomed = first_axis.get_xlim()
+    assert zoomed != initial_xlim
     view._on_canvas_press(
-        SimpleNamespace(
-            button=1,
-            inaxes=first_axis,
-            xdata=0.5,
-            ydata=0.5,
-        )
+        MouseEvent("button_press_event", canvas, x, y, button=MouseButton.LEFT)
     )
-    view._on_canvas_motion(
-        SimpleNamespace(
-            inaxes=first_axis,
-            xdata=0.7,
-            ydata=0.8,
-        )
+    x, y = first_axis.transData.transform((0.7, 0.8))
+    view._on_canvas_motion(MouseEvent("motion_notify_event", canvas, x, y))
+    assert first_axis.get_xlim() != zoomed
+    view._on_canvas_release(
+        MouseEvent("button_release_event", canvas, x, y, button=MouseButton.LEFT)
     )
-    view._on_canvas_release(SimpleNamespace())
+    assert view._pan_state is None
     view.reset_view()
     assert first_axis.get_xlim() == pytest.approx(initial_xlim)
     assert first_axis.get_ylim() == pytest.approx(initial_ylim)
@@ -159,29 +194,18 @@ def test_detail_canvas_zoom_pan_and_reset_follow_replacement_canvas(qtbot):
     assert view._pan_state is None
 
 
-def test_cross_view_worker_waits_until_gui_install_is_terminal(qtbot):
+def test_cross_view_worker_waits_until_gui_install_is_terminal(
+    blocked_render, qtbot, make_view
+):
     """A second view must not render while the first result is installed."""
-    first_view = BaseSaliencyView()
-    second_view = BaseSaliencyView()
-    qtbot.addWidget(first_view)
-    qtbot.addWidget(second_view)
-    first_started = threading.Event()
-    release_first = threading.Event()
-    second_started = threading.Event()
-    release_second = threading.Event()
+    first_view = make_view()
+    second_view = make_view()
     install_observations: list[bool] = []
-    first_figure = Figure()
-    second_figure = Figure()
-
-    def render_first() -> Figure:
-        first_started.set()
-        assert release_first.wait(timeout=3.0)
-        return first_figure
-
-    def render_second() -> Figure:
-        second_started.set()
-        assert release_second.wait(timeout=3.0)
-        return second_figure
+    first_figure, second_figure = Figure(), Figure()
+    render_first, first_started, release_first = blocked_render(lambda: first_figure)
+    render_second, second_started, release_second = blocked_render(
+        lambda: second_figure
+    )
 
     original_install = first_view._replace_figure
 
@@ -204,19 +228,12 @@ def test_cross_view_worker_waits_until_gui_install_is_terminal(qtbot):
     qtbot.waitUntil(lambda: second_view.fig is second_figure, timeout=3000)
 
 
-def test_gui_resizes_coalesce_behind_another_views_worker(qtbot):
-    first_view = BaseSaliencyView()
-    second_view = BaseSaliencyView()
-    qtbot.addWidget(first_view)
-    qtbot.addWidget(second_view)
-    render_started = threading.Event()
-    release_render = threading.Event()
-
-    def render() -> Figure:
-        render_started.set()
-        assert release_render.wait(timeout=3.0)
-        return Figure()
-
+def test_gui_resizes_coalesce_behind_another_views_worker(
+    blocked_render, qtbot, make_view
+):
+    first_view = make_view()
+    second_view = make_view()
+    render, render_started, release_render = blocked_render()
     first_view._render_figure_async(render, error_context="first")
     assert render_started.wait(timeout=1.0)
 
@@ -233,21 +250,12 @@ def test_gui_resizes_coalesce_behind_another_views_worker(qtbot):
         qtbot.waitUntil(lambda: fit.call_count == 1, timeout=3000)
 
 
-def test_stale_saliency_render_is_closed_instead_of_installed(qtbot):
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
-    first_started = threading.Event()
-    release_first = threading.Event()
-    first: Figure | None = Figure()
+def test_stale_saliency_render_is_closed_instead_of_installed(
+    blocked_render, qtbot, view
+):
+    first = Figure()
     second = Figure()
-
-    def render_first() -> Figure:
-        first_started.set()
-        assert release_first.wait(timeout=3.0)
-        assert first is not None
-        return first
-
-    assert first is not None
+    render_first, first_started, release_first = blocked_render(lambda: first)
     first.add_subplot(111)
     first_ref = weakref.ref(first)
     view._render_figure_async(render_first, error_context="first")
@@ -267,11 +275,9 @@ def test_stale_saliency_render_is_closed_instead_of_installed(qtbot):
     assert view._render_cleanup_owner.active_worker is None
 
 
-def test_saliency_render_coalesces_queued_requests_to_latest(qtbot):
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
-    first_started = threading.Event()
-    release_first = threading.Event()
+def test_saliency_render_coalesces_queued_requests_to_latest(
+    blocked_render, qtbot, view
+):
     started: list[str] = []
     first = Figure()
     second = Figure()
@@ -279,8 +285,6 @@ def test_saliency_render_coalesces_queued_requests_to_latest(qtbot):
 
     def render_first() -> Figure:
         started.append("first")
-        first_started.set()
-        assert release_first.wait(timeout=3.0)
         return first
 
     def render_second() -> Figure:
@@ -291,7 +295,8 @@ def test_saliency_render_coalesces_queued_requests_to_latest(qtbot):
         started.append("latest")
         return latest
 
-    view._render_figure_async(render_first, error_context="first")
+    delayed, first_started, release_first = blocked_render(render_first)
+    view._render_figure_async(delayed, error_context="first")
     assert first_started.wait(timeout=1.0)
 
     view._render_figure_async(render_second, error_context="second")
@@ -300,43 +305,38 @@ def test_saliency_render_coalesces_queued_requests_to_latest(qtbot):
     assert started == ["first"]
 
     release_first.set()
-    qtbot.waitUntil(lambda: view.fig is latest, timeout=3000)
+    qtbot.waitUntil(
+        lambda: view.fig is latest and view.native_render_work_idle(), timeout=3000
+    )
 
     assert started == ["first", "latest"]
     assert view._render_cleanup_owner.active_worker is None
 
 
 @pytest.fixture
-def delayed_figure():
-    figure_created = threading.Event()
-    release_render = threading.Event()
+def delayed_figure(blocked_render):
     rendered_figure_ref: list[weakref.ReferenceType[Figure]] = []
     published: list[Figure] = []
 
-    def render() -> Figure:
+    def build():
         figure = Figure()
         figure.add_subplot(111)
         rendered_figure_ref.append(weakref.ref(figure))
-        figure_created.set()
-        assert release_render.wait(timeout=3.0)
         return figure
+
+    render, created, release = blocked_render(build)
 
     def start(view, context):
         view._render_figure_async(render, error_context=context)
-        assert figure_created.wait(timeout=1.0)
+        assert created.wait(timeout=1.0)
 
-    try:
-        yield start, release_render, rendered_figure_ref, published
-    finally:
-        release_render.set()
+    return start, release, rendered_figure_ref, published
 
 
 def test_close_does_not_wait_for_render_and_late_figure_is_closed(
-    qtbot, delayed_figure
+    qtbot, view, delayed_figure
 ):
     render, release_render, rendered_figure_ref, published = delayed_figure
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
     pending_started = threading.Event()
     with patch.object(view, "_replace_figure", side_effect=published.append):
         render(view, "close")
@@ -369,9 +369,8 @@ def test_close_does_not_wait_for_render_and_late_figure_is_closed(
     assert not pending_started.is_set()
 
 
-def test_qt_teardown_drops_late_result_and_releases_figure(qtbot, delayed_figure):
+def test_qt_teardown_drops_late_result_and_releases_figure(qtbot, view, delayed_figure):
     render, release_render, rendered_figure_ref, published = delayed_figure
-    view = BaseSaliencyView()
     with patch.object(
         BaseSaliencyView,
         "_replace_figure",
@@ -409,17 +408,9 @@ def test_qt_teardown_drops_late_result_and_releases_figure(qtbot, delayed_figure
     assert view._render_cleanup_owner.active_worker is None
 
 
-def test_long_worker_render_keeps_gui_heartbeat_responsive(qtbot):
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
-    started = threading.Event()
-    release = threading.Event()
+def test_long_worker_render_keeps_gui_heartbeat_responsive(blocked_render, qtbot, view):
+    render, started, release = blocked_render()
     heartbeat_count = 0
-
-    def render() -> Figure:
-        started.set()
-        assert release.wait(timeout=3.0)
-        return Figure()
 
     timer = QTimer(view)
 
@@ -442,9 +433,7 @@ def test_long_worker_render_keeps_gui_heartbeat_responsive(qtbot):
     )
 
 
-def test_replacing_qtagg_canvas_deletes_widget_and_breaks_figure_cycle(qtbot):
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
+def test_replacing_qtagg_canvas_deletes_widget_and_breaks_figure_cycle(qtbot, view):
     old_canvas = view.canvas
     old_figure = view.fig
     assert old_canvas is not None
@@ -458,7 +447,7 @@ def test_replacing_qtagg_canvas_deletes_widget_and_breaks_figure_cycle(qtbot):
     assert view.fig is replacement
     assert old_figure.canvas is None
     assert old_canvas.figure is None
-    qtbot.waitUntil(lambda: sip.isdeleted(old_canvas), timeout=1000)
+    qtbot.waitUntil(partial(sip.isdeleted, old_canvas), timeout=1000)
     old_canvas = None
     old_figure = None
     gc.collect()
@@ -466,8 +455,7 @@ def test_replacing_qtagg_canvas_deletes_widget_and_breaks_figure_cycle(qtbot):
     assert old_figure_ref() is None
 
 
-def test_view_delete_deletes_current_canvas_and_releases_current_figure(qtbot):
-    view = BaseSaliencyView()
+def test_view_delete_deletes_current_canvas_and_releases_current_figure(qtbot, view):
     canvas = view.canvas
     figure = view.fig
     assert canvas is not None
@@ -477,7 +465,7 @@ def test_view_delete_deletes_current_canvas_and_releases_current_figure(qtbot):
 
     view.deleteLater()
     qtbot.waitUntil(lambda: sip.isdeleted(view), timeout=1000)
-    qtbot.waitUntil(lambda: sip.isdeleted(canvas), timeout=1000)
+    qtbot.waitUntil(partial(sip.isdeleted, canvas), timeout=1000)
     assert figure.canvas is None
     assert canvas.figure is None
 
@@ -488,8 +476,7 @@ def test_view_delete_deletes_current_canvas_and_releases_current_figure(qtbot):
     assert figure_ref() is None
 
 
-def test_native_resource_finalizer_is_idempotent_across_child_close_paths(qtbot):
-    view = BaseSaliencyView()
+def test_native_resource_finalizer_is_idempotent_across_child_close_paths(qtbot, view):
     canvas = view.canvas
     figure = view.fig
     assert canvas is not None
@@ -519,26 +506,21 @@ def test_native_resource_finalizer_is_idempotent_across_child_close_paths(qtbot)
 
 
 def test_deferred_delete_queues_live_canvas_cleanup_independent_of_deleted_view(
+    blocked_render,
     qtbot,
+    make_view,
     monkeypatch,
 ):
-    active_view = BaseSaliencyView()
-    qtbot.addWidget(active_view)
-    deleted_view = BaseSaliencyView()
+    active_view = make_view()
+    deleted_view = make_view()
     canvas = deleted_view.canvas
     figure = deleted_view.fig
     assert canvas is not None
     assert figure is not None
 
-    active_started = threading.Event()
-    release_active = threading.Event()
+    hold_coordinator, active_started, release_active = blocked_render()
     cleanup_threads: list[QThread] = []
     original_dispose = base_saliency_view._dispose_figure
-
-    def hold_coordinator() -> Figure:
-        active_started.set()
-        assert release_active.wait(timeout=3.0)
-        return Figure()
 
     def track_deleted_figure_cleanup(candidate: Figure | None) -> None:
         if candidate is figure:
@@ -578,15 +560,13 @@ def test_deferred_delete_queues_live_canvas_cleanup_independent_of_deleted_view(
     assert deleted_view._native_plot_cleanup_owner is None
     assert figure.canvas is None
     assert canvas.figure is None
-    qtbot.waitUntil(lambda: sip.isdeleted(canvas), timeout=1000)
+    qtbot.waitUntil(partial(sip.isdeleted, canvas), timeout=1000)
 
 
 def test_replace_figure_failure_releases_candidate_and_shows_recovery(
-    qtbot,
+    view,
     monkeypatch,
 ):
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
     original_figure = view.fig
     original_canvas = view.canvas
     candidate = Figure()
@@ -611,10 +591,9 @@ def test_replace_figure_failure_releases_candidate_and_shows_recovery(
 
 def test_replace_figure_install_failure_deletes_candidate_canvas_and_figure(
     qtbot,
+    view,
     monkeypatch,
 ):
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
     original_figure = view.fig
     original_canvas = view.canvas
     candidate = Figure()
@@ -652,12 +631,11 @@ def test_replace_figure_install_failure_deletes_candidate_canvas_and_figure(
 @pytest.mark.parametrize("failure_stage", ["constructor", "pool_start"])
 def test_saliency_render_start_failure_is_actionable_released_and_retryable(
     qtbot,
+    view,
     monkeypatch,
     failure_stage,
 ):
     """A setup failure must not strand the 2D view in its loading state."""
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
 
     with monkeypatch.context() as failure:
         if failure_stage == "constructor":
@@ -692,7 +670,9 @@ def test_saliency_render_start_failure_is_actionable_released_and_retryable(
     rendered = Figure()
     view._render_figure_async(lambda: rendered, error_context="retry")
 
-    qtbot.waitUntil(lambda: view.fig is rendered, timeout=1_000)
+    qtbot.waitUntil(
+        lambda: view.fig is rendered and view.native_render_work_idle(), timeout=1_000
+    )
     assert view._render_cleanup_owner.active_worker is None
     assert view.error_label.isHidden()
 
@@ -712,9 +692,7 @@ def test_all_saliency_views_avoid_timing_based_render_workarounds():
         assert "processEvents" not in source, source_path.name
 
 
-def test_runtime_guard_rejects_render_callable_that_captures_qwidget(qtbot):
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
+def test_runtime_guard_rejects_render_callable_that_captures_qwidget(qtbot, view):
     captured_widget = QWidget()
     qtbot.addWidget(captured_widget)
     called = threading.Event()
@@ -731,9 +709,7 @@ def test_runtime_guard_rejects_render_callable_that_captures_qwidget(qtbot):
     assert "Saliency could not be rendered" in view.error_label.text()
 
 
-def test_runtime_guard_rejects_callable_object_with_qwidget_attribute(qtbot):
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
+def test_runtime_guard_rejects_callable_object_with_qwidget_attribute(qtbot, view):
     captured_widget = QWidget()
     qtbot.addWidget(captured_widget)
     called = threading.Event()
@@ -759,10 +735,8 @@ def test_runtime_guard_rejects_callable_object_with_qwidget_attribute(qtbot):
 
 @pytest.mark.parametrize("deleted_wrapper", [False, True])
 def test_runtime_guard_rejects_slotted_callable_with_qwidget_attribute(
-    qtbot, deleted_wrapper
+    qtbot, view, deleted_wrapper
 ):
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
     captured_widget = QWidget()
     qtbot.addWidget(captured_widget)
     called = threading.Event()
@@ -795,9 +769,7 @@ def test_runtime_guard_rejects_slotted_callable_with_qwidget_attribute(
     assert "Saliency could not be rendered" in view.error_label.text()
 
 
-def test_replaced_figure_is_fitted_to_current_qt_layout_synchronously(qtbot):
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
+def test_replaced_figure_is_fitted_to_current_qt_layout_synchronously(view):
     view.resize(220, 220)
     figure = Figure(figsize=(2, 2), dpi=100)
     axis = figure.add_subplot(111)
@@ -813,9 +785,7 @@ def test_replaced_figure_is_fitted_to_current_qt_layout_synchronously(qtbot):
     assert bounds.x0 >= 3.0
 
 
-def test_replaced_figure_becomes_visible_after_loading_state(qtbot):
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
+def test_replaced_figure_becomes_visible_after_loading_state(qtbot, view):
     view.show()
     view._display_message("Rendering saliency...")
 
@@ -831,10 +801,8 @@ def test_replaced_figure_becomes_visible_after_loading_state(qtbot):
     assert view.error_label.isHidden()
 
 
-def test_pre_result_message_uses_warning_color_but_errors_remain_error_colored(qtbot):
+def test_pre_result_message_uses_warning_color_but_errors_remain_error_colored(view):
     """Readiness guidance is visually distinct without weakening error affordance."""
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
 
     view.show_message("Gradient saliency has not been computed for this fold.")
 
@@ -849,9 +817,8 @@ def test_pre_result_message_uses_warning_color_but_errors_remain_error_colored(q
     "view_type",
     (SaliencyMapWidget, SaliencySpectrogramWidget, SaliencyTopographicMapWidget),
 )
-def test_initial_2d_saliency_canvas_prompt_uses_warning_color(qtbot, view_type):
-    view = view_type()
-    qtbot.addWidget(view)
+def test_initial_2d_saliency_canvas_prompt_uses_warning_color(make_view, view_type):
+    view = make_view(view_type)
 
     assert view.fig is not None
     prompt = view.fig.axes[0].texts[0]
@@ -859,13 +826,14 @@ def test_initial_2d_saliency_canvas_prompt_uses_warning_color(qtbot, view_type):
     assert prompt.get_color() == Theme.WARNING
 
 
-def test_scrollable_map_placeholder_hides_plot_surface_and_centers_message(qtbot):
+def test_scrollable_map_placeholder_hides_plot_surface_and_centers_message(
+    qtbot, make_view
+):
     """An empty Saliency Map must not reserve its hidden scroll canvas height."""
-    view = SaliencyMapWidget()
-    qtbot.addWidget(view)
+    view = make_view(SaliencyMapWidget)
     view.resize(640, 360)
-    view.show()
-    qtbot.waitExposed(view)
+    with qtbot.waitExposed(view):
+        view.show()
 
     view.show_message("Gradient saliency has not been computed for this fold.")
     qtbot.wait(0)
@@ -879,10 +847,12 @@ def test_scrollable_map_placeholder_hides_plot_surface_and_centers_message(qtbot
     )
 
 
-def test_deferred_redraw_releases_canvas_destroyed_during_draw(qtbot, capsys):
-    view = SaliencyMapWidget()
-    qtbot.addWidget(view)
+def test_deferred_redraw_releases_canvas_destroyed_during_draw(
+    qtbot, make_view, capsys
+):
+    view = make_view(SaliencyMapWidget)
     canvas = view.canvas
+    assert canvas is not None
     # A draw callback may release the native widget before QtAgg repaints it.
     canvas.mpl_connect("draw_event", lambda _event: sip.delete(canvas))
     canvas.draw_idle()
