@@ -125,6 +125,20 @@ def test_complete_exact_source_capture_is_bounded_and_valid(tmp_path: Path) -> N
     assert validate_capture_manifest(manifest, output_dir=tmp_path) == (True, "")
 
 
+@pytest.mark.parametrize("stage", ["evaluation", "saliency"])
+def test_missing_product_trace_cannot_qualify_a_screenshot(tmp_path, stage):
+    from scripts.validation.moabb_ui_evidence.capture import _trace_commands
+
+    manifest = _manifest(_records(tmp_path))
+    record = manifest["datasets"][0]["stages"][stage]
+    record["application_service_commands"] = _trace_commands(
+        {"command_trace": [{"stage": "scan", "command": "scan_source"}]}, stages={stage}
+    )
+    ok, reason = validate_capture_manifest(manifest, output_dir=tmp_path)
+    assert not ok
+    assert f"{stage} command trace is incomplete" in reason
+
+
 def test_capture_metadata_must_describe_the_same_bytes_as_the_digest(
     tmp_path, monkeypatch
 ):
@@ -444,3 +458,26 @@ def test_finished_journey_setup_exception_closes_real_service(
             assert service.is_closed
     finally:
         real_close()
+
+
+@pytest.mark.parametrize(
+    ("decision", "expected"),
+    [("needs_confirmation", 0), ("safe", 0), ("blocked", 1), ("unknown", 1), (None, 1)],
+)
+def test_partial_review_reports_the_real_verdict_without_requiring_training(
+    tmp_path, decision, expected
+):
+    records = _records(tmp_path)
+    for row in records:
+        row["execution"]["status"] = "not_run"
+        row["stages"]["import_review"]["decision"] = "safe"
+        for name in ("evaluation", "saliency"):
+            row["stages"][name] = {"status": "unverified", "reason": "Not requested"}
+    records[1]["stages"]["import_review"]["decision"] = decision
+    manifest = _manifest(records)
+    assert manifest["status"] == "partial"
+    assert cli.capture_exit_code(manifest, mode="import-review") == expected
+    assert cli.capture_exit_code(manifest, mode="complete") == 0
+    assert manifest["datasets"][1]["stages"]["import_review"]["decision"] == decision
+    manifest["failures"].append({"stage": "cleanup"})
+    assert cli.capture_exit_code(manifest, mode="import-review") == 1

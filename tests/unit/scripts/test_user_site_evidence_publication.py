@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from PIL import Image
 
 from scripts.dev import validate_user_site as user_site
@@ -423,21 +424,23 @@ def test_valid_exact_run_publishes_content_addressed_bounded_evidence(
     assert len(published["manifest_sha256"]) == 64
     first = published["datasets"][DATASET_IDS[0]]
     assert first["identity"]["app_revision"] == "a" * 40
-    assert first["metrics"][0]["values"] == {
+    assert first["observations"]["metrics"][0]["values"] == {
         "accuracy": 0.75,
         "balanced_accuracy": 0.74,
         "macro_f1": 0.73,
         "roc_auc_ovr": 0.81,
     }
-    assert "internal_loss" not in json.dumps(first["metrics"])
-    assert any("Windows acceptance" in item for item in first["limitations"])
+    assert "internal_loss" not in json.dumps(first["observations"]["metrics"])
+    assert any(
+        "Windows acceptance" in item for item in first["observations"]["limitations"]
+    )
     references = first["identity"]["evidence_files"]
     assert max(len(str(fixture["docs_dir"] / item)) for item in references) > 260
     assert all(published["manifest_sha256"] in item for item in references)
     assert all(
         publication_io_path(fixture["docs_dir"] / item).is_file() for item in references
     )
-    assert {item["kind"] for item in first["published_artifacts"]} >= {
+    assert {item["kind"] for item in first["publication"]["published_artifacts"]} >= {
         "bounded_metrics",
         "training_curves",
         "import_review_screenshot",
@@ -540,19 +543,18 @@ def test_generated_case_renders_bounded_metrics_screenshots_and_limits(
     source = json.loads(user_site.MOABB_SOURCE.read_text(encoding="utf-8"))
     dataset = next(item for item in source["datasets"] if item["id"] == DATASET_IDS[0])
     published = _publish(publication_fixture)["datasets"][dataset["id"]]
-    published["limitations"].append("No <external> Windows acceptance.")
+    published["observations"]["limitations"].append("No <external> Windows acceptance.")
     screenshot = next(
         item["reference"]
-        for item in published["published_artifacts"]
+        for item in published["publication"]["published_artifacts"]
         if item["kind"] == "saliency_screenshot"
     )
 
     record = user_site._new_moabb_record(
         source,
         dataset,
-        existing=None,
         source_digest=hashlib.sha256(user_site.MOABB_SOURCE.read_bytes()).hexdigest(),
-        published=published,
+        evidence=published,
     )
     page = user_site._render_moabb_page(source, dataset, record)
 
@@ -610,9 +612,8 @@ def test_normal_site_validation_rehashes_published_receipts(
     record = user_site._new_moabb_record(
         source,
         dataset,
-        existing=None,
         source_digest=published["registry_sha256"],
-        published=result,
+        evidence=result,
     )
     record["case_id"] = case_id
     monkeypatch.setattr(user_site, "ROOT", tmp_path)
@@ -711,6 +712,44 @@ def isolated_site(tmp_path, monkeypatch):
     spec.loader.exec_module(module)
     assert tmp_path / "user_docs" == module.DOCS_DIR
     return module
+
+
+def test_republication_rejects_yaml_damaged_after_preflight(
+    publication_fixture, isolated_site, monkeypatch
+):
+    source = isolated_site.JsonDocument.read(isolated_site.MOABB_SOURCE)
+    docs = isolated_site.DOCS_DIR
+    first = next(iter(isolated_site.MOABB_CASES.values()))
+    record = isolated_site.MANIFEST_DIR / f"{first['case_id']}.yml"
+    page = docs / first["page"]
+    previous = docs / "assets" / "evidence" / "previous.png"
+    record.parent.mkdir(parents=True)
+    previous.parent.mkdir(parents=True)
+    record.write_bytes(b"status: original\n")
+    page.write_bytes(b"previous case page")
+    previous.write_bytes(b"previous evidence")
+
+    def publish(**kwargs):
+        result = _publish(publication_fixture)
+        assert result["_created_asset_paths"]
+        record.write_bytes(b"stages: [")
+        return result
+
+    monkeypatch.setattr(isolated_site, "publish_capture_manifest", publish)
+    with (
+        pytest.raises(yaml.YAMLError),
+        isolated_site._write_moabb_cases(source, publication_fixture["manifest_path"]),
+    ):
+        pytest.fail("Damaged evidence was overwritten")
+
+    assert record.read_bytes() == b"stages: ["
+    assert page.read_bytes() == b"previous case page"
+    assert previous.read_bytes() == b"previous evidence"
+    assert {path for path in docs.rglob("*") if path.is_file()} == {
+        record,
+        page,
+        previous,
+    }
 
 
 @pytest.mark.parametrize("failure", ["validation", "replace", "restore", "interrupt"])

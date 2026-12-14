@@ -12,12 +12,7 @@ from scripts.dev.evidence_io import JsonDocument
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_REGISTRY_PATH = (
-    REPO_ROOT
-    / "scripts"
-    / "validation"
-    / "moabb_user_journeys"
-    / "data"
-    / "moabb-datasets-v1.json"
+    Path(__file__).resolve().parent / "data" / "moabb-datasets-v1.json"
 )
 SUPPORTED_CHECKSUMS = frozenset({"md5", "sha256"})
 ALLOWED_SOURCE_HOSTS = frozenset(
@@ -162,21 +157,6 @@ def _validate_files(files: Any, prefix: str, errors: list[str]) -> tuple[set[str
             total_bytes += size
         _validate_checksum(item.get("checksum"), file_prefix, errors)
     return file_paths, total_bytes
-
-
-def select_datasets(
-    registry: dict[str, Any], dataset_ids: list[str] | None = None
-) -> list[dict[str, Any]]:
-    """Return registry datasets in registry order."""
-    datasets = list(registry["datasets"])
-    if not dataset_ids:
-        return datasets
-    requested = set(dataset_ids)
-    known = {str(dataset["id"]) for dataset in datasets}
-    unknown = sorted(requested.difference(known))
-    if unknown:
-        raise ValueError(f"Unknown dataset id(s): {', '.join(unknown)}")
-    return [dataset for dataset in datasets if dataset["id"] in requested]
 
 
 def materialize_dataset(dataset: dict[str, Any], *, data_root: Path) -> dict[str, Any]:

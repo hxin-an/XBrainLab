@@ -18,8 +18,8 @@ from scripts.validation.moabb_user_journeys.evidence import (
 )
 from scripts.validation.moabb_user_journeys.product import (
     _verify_persisted_training_seeds,
-    review_dataset,
     run_dataset_journey,
+    run_import_review,
 )
 from tests.unit.scripts.moabb_inputs import first_dataset, synthetic_training_dataset
 from XBrainLab.backend.application import ApplicationService
@@ -176,20 +176,31 @@ def test_fixed_quality_floor_is_not_derived_from_held_out_baselines() -> None:
 
 
 def test_review_uses_read_only_application_service_import_commands(service, dataset):
-    with patch.object(service, "execute", wraps=service.execute) as commands:
-        report = review_dataset(
-            dataset, confirm_resource_plan=False, service_factory=lambda: service
-        )
-    assert report["status"] == "validated"
-    assert [call.args[0].name.value for call in commands.call_args_list] == [
+    review = run_import_review(lambda stage, command: service.execute(command), dataset)
+    assert all(result.ok for result in review)
+    assert [result.command_name for result in review] == [
         "scan_source",
         "preview_interpretation",
         "validate_interpretation",
     ]
-    assert service.is_closed
+    assert review[-1].diagnostics["validation_decision"]["decision"] in (
+        "safe",
+        "needs_confirmation",
+    )
+    assert service.get_state().raw.count == 0
 
 
-def _review_with_decision(service, dataset, decision):
+@pytest.mark.parametrize(
+    "decision",
+    [
+        {"decision": "blocked", "blocked_reasons": ["invalid sample"]},
+        None,
+        {"decision": "unknown"},
+    ],
+)
+def test_journey_rejects_unapproved_review_before_apply(
+    service, dataset, journey_root, decision
+) -> None:
     execute = service.execute
 
     def override(command):
@@ -199,29 +210,16 @@ def _review_with_decision(service, dataset, decision):
         return result
 
     with patch.object(service, "execute", override):
-        return review_dataset(
-            dataset, confirm_resource_plan=False, service_factory=lambda: service
-        )
-
-
-@pytest.mark.parametrize(
-    ("decision", "expected_status"),
-    [
-        ({"decision": "needs_confirmation"}, "validated"),
-        ({"decision": "blocked", "blocked_reasons": ["invalid sample"]}, "failed"),
-        (None, "failed"),
-        ({"decision": "unknown"}, "failed"),
-    ],
-)
-def test_review_reports_product_decision_even_when_command_succeeded(
-    service, dataset, decision, expected_status
-) -> None:
-    report = _review_with_decision(service, dataset, decision)
-    assert report["status"] == expected_status
-    assert report["validation_decision"] == decision
-    assert [failure["stage"] for failure in report["failures"]] == (
-        ["validate"] if expected_status == "failed" else []
-    )
+        report = _journey(dataset, service, journey_root, "showcase")
+    assert report["import"]["validation_decision"] == decision
+    assert [failure["stage"] for failure in report["failures"]] == ["validate"]
+    assert report["quality_evidence_status"] == "failed"
+    assert [event["stage"] for event in report["command_trace"]] == [
+        "scan",
+        "preview",
+        "validate",
+    ]
+    assert service.get_state().raw.count == 0
 
 
 def _journey(dataset, service, root, profile):
@@ -422,39 +420,14 @@ def test_journey_saliency_timeout_fails_closed_and_closes_service(
     ]
 
 
-@pytest.mark.parametrize("close_raises", [False, True])
-def test_review_cleanup_failure_is_reported_without_losing_validation(
-    service, dataset, close_raises
+def test_capture_keeps_scan_failure_and_cleanup_timeout(
+    qapp, journey_root, service, dataset, monkeypatch
 ):
-    with patch.object(
-        service,
-        "close",
-        side_effect=OSError("cleanup failed") if close_raises else None,
-    ) as close:
-        report = _review_with_decision(service, dataset, {"decision": "safe"})
-    close.assert_called_once_with()
-    assert report["status"] == "failed"
-    assert report["validation_decision"] == {"decision": "safe"}
-    assert report["failures"][0]["stage"] == "cleanup"
-    assert report["failures"][0]["type"] == (
-        "OSError" if close_raises else "TimeoutError"
-    )
-
-
-def test_real_review_failure_closes_service_despite_persistent_background_timeout(
-    tmp_path, service, monkeypatch
-):
-    dataset = first_dataset()
-    dataset["import"]["source_path"] = str(tmp_path / "missing.fif")
+    dataset["import"]["source_path"] = str(journey_root / "missing.fif")
     monkeypatch.setattr(service, "wait_for_background_tasks", lambda **_: False)
-    report = review_dataset(
-        dataset, confirm_resource_plan=False, service_factory=lambda: service
-    )
-    assert report["status"] == "failed"
-    assert report["failures"][0]["stage"] == "scan"
-    assert report["failures"][1]["stage"] == "cleanup"
+    report = _failed_capture(qapp, service, dataset, journey_root, "smoke")
+    assert [failure["stage"] for failure in report["failures"]] == ["scan", "cleanup"]
     assert report["failures"][1]["type"] == "TimeoutError"
-    assert service.is_closed
 
 
 def test_real_journey_computes_configured_saliency_after_training(
@@ -553,3 +526,35 @@ def test_short_valid_record_cannot_hide_wrong_seed_in_deep_plan(tmp_path: Path):
         assert _verify_persisted_training_seeds(
             root, expected_seeds=[1729], ignored_record_paths={older}
         ) == [1729]
+
+
+@pytest.mark.parametrize("close_error", [False, True])
+def test_import_capture_keeps_scan_error_and_both_cleanup_failures(
+    qapp, service, dataset, journey_root, monkeypatch, close_error
+):
+    from scripts.validation.moabb_ui_evidence import capture
+    from XBrainLab.backend import application
+
+    dataset["import"]["source_path"] = str(journey_root / "missing.fif")
+    monkeypatch.setattr(application, "get_application_service", lambda: service)
+    monkeypatch.setattr(service, "wait_for_background_tasks", lambda *, timeout: False)
+    failures = []
+    with (
+        patch.object(
+            service, "close", side_effect=OSError("close") if close_error else None
+        ) as close,
+        pytest.raises(RuntimeError, match="scan"),
+    ):
+        capture._capture_import_review(
+            qapp,
+            dataset,
+            dataset_dir=journey_root,
+            output_root=journey_root,
+            confirm_resource_plan=False,
+            cleanup_failures=failures,
+        )
+    close.assert_called_once_with()
+    assert [(item["stage"], item["type"]) for item in failures] == [
+        ("cleanup", "TimeoutError"),
+        ("cleanup", "OSError" if close_error else "TimeoutError"),
+    ]

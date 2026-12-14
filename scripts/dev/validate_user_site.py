@@ -33,9 +33,9 @@ from scripts.dev.user_site_evidence.publication import (
     RUN_ID,
     EvidencePublicationError,
     artifact_name,
+    bounded_stages,
     publish_capture_manifest,
     registry_datasets,
-    stage_evidence,
 )
 from scripts.validation.capture_artifacts import publication_io_path
 
@@ -941,51 +941,32 @@ def _generator_identity(
 def _new_moabb_record(
     source: dict[str, Any],
     dataset: dict[str, Any],
-    existing: dict[str, Any] | None,
+    evidence: dict[str, Any] | None,
     *,
     source_digest: str,
-    published: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Use the same bounded observations for a new capture and a verified sync."""
     metadata = MOABB_CASES[dataset["id"]]
     release = source["moabb_release"]
-    observation_fields = ("metrics", "limitations", "saliency_methods")
-    if published is not None:
-        publication_status = str(published["publication_status"])
-        identity = dict(published["identity"])
-        publication = dict(published["publication"])
-        observations = {field: list(published[field]) for field in observation_fields}
-        evidence = published["stage_evidence"]
-    elif (
-        existing
-        and existing.get("publication_status") == "bounded"
+    bounded = (
+        evidence is not None
+        and evidence.get("publication_status") == "bounded"
         and all(
-            isinstance(existing.get(field), dict)
+            isinstance(evidence.get(field), dict)
             for field in ("publication", "observations", "stages", "identity")
         )
-    ):
-        publication_status = "bounded"
-        identity = dict(existing["identity"])
-        publication = dict(existing["publication"])
-        observations = {
-            field: list(existing["observations"].get(field, []))
-            for field in observation_fields
-        }
-        evidence = {
-            key: existing["stages"].get(key, {}).get("evidence_files", [])
-            for _, key in CASE_STAGES
-        }
-    else:
-        publication_status = "unverified"
-        identity = {**dict.fromkeys(IDENTITY_FIELDS), "evidence_files": []}
-        publication = observations = None
-        evidence = dict.fromkeys((key for _, key in CASE_STAGES), ())
-    record = {
+    )
+    if not bounded:
+        evidence = None
+    record: dict[str, Any] = {
         "schema_version": 1,
         "case_id": metadata["case_id"],
         "page": metadata["page"],
-        "publication_status": publication_status,
+        "publication_status": "bounded" if evidence else "unverified",
         "generated_from": _generator_identity(source, dataset["id"], source_digest),
-        "identity": identity,
+        "identity": evidence["identity"]
+        if evidence
+        else {**dict.fromkeys(IDENTITY_FIELDS), "evidence_files": []},
         "route": {
             "source": dataset["identity"]["title"],
             "source_version": (
@@ -995,15 +976,19 @@ def _new_moabb_record(
             "scope": _selection_scope(dataset),
             "followable_through": "planned execution guide; recorded checkpoints pending",
         },
-        "stages": {
-            key: {"status": publication_status, "evidence_files": list(evidence[key])}
+        "stages": evidence["stages"]
+        if evidence
+        else {
+            key: {"status": "unverified", "evidence_files": []}
             for _, key in CASE_STAGES
         },
     }
-    if publication is not None:
-        record["publication"] = publication
-    if observations is not None:
-        record["observations"] = observations
+    if evidence:
+        record["publication"] = evidence["publication"]
+        record["observations"] = {
+            key: list(evidence["observations"].get(key, []))
+            for key in ("metrics", "limitations", "saliency_methods")
+        }
     return record
 
 
@@ -1152,10 +1137,7 @@ def _verified_summary(
         raise ValueError("incomplete published artifacts")
     if sorted(identity["evidence_files"]) != sorted(files):
         raise ValueError("evidence inventory disagrees")
-    if stages != {
-        key: {"status": "bounded", "evidence_files": refs}
-        for key, refs in stage_evidence(receipts, summary_ref).items()
-    }:
+    if stages != bounded_stages(receipts, summary_ref):
         raise ValueError("published stages disagree")
     return summary
 
@@ -1437,25 +1419,25 @@ def _render_moabb_cases(
         outputs.append((MOABB_SITE_COPY, document.content.decode("utf-8")))
     for dataset_id, metadata in MOABB_CASES.items():
         record_path = MANIFEST_DIR / f"{metadata['case_id']}.yml"
-        existing = None
-        if record_path.is_file():
-            loaded = yaml.safe_load(record_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        if (
-            published is None
-            and existing
+        # The record may have changed while new capture assets were published.
+        existing = (
+            yaml.safe_load(record_path.read_text(encoding="utf-8"))
+            if record_path.is_file()
+            else None
+        )
+        evidence = None
+        if published is not None:
+            evidence = published[dataset_id]
+        elif (
+            isinstance(existing, dict)
             and existing.get("publication_status") == "bounded"
         ):
             _validate_existing_moabb_record(
                 existing, record_path, dataset_id, source_digest
             )
+            evidence = existing
         record = _new_moabb_record(
-            source,
-            datasets[dataset_id],
-            existing,
-            source_digest=source_digest,
-            published=published[dataset_id] if published is not None else None,
+            source, datasets[dataset_id], evidence, source_digest=source_digest
         )
         outputs.append(
             (

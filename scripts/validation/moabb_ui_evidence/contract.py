@@ -11,8 +11,6 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
-
 from scripts.dev.evidence_io import write_json_atomic
 from scripts.validation.moabb_user_journeys.registry import REPO_ROOT
 from scripts.validation.moabb_user_journeys.storage import file_sha256
@@ -405,6 +403,8 @@ def _screenshot_error(
     *,
     root: Path,
 ) -> str | None:
+    from PIL import Image
+
     relative = Path(str(value.get("path") or ""))
     if not relative.parts or relative.is_absolute() or ".." in relative.parts:
         return "screenshot path is not canonical."

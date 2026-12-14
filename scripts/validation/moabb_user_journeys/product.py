@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -22,7 +22,10 @@ from .evidence import (
 )
 
 if TYPE_CHECKING:
-    from XBrainLab.backend.application import ApplicationService
+    from XBrainLab.backend.application import ApplicationService, Command, CommandResult
+
+
+APPROVED_IMPORT_DECISIONS = ("safe", "needs_confirmation")
 
 
 class ProductCommandError(RuntimeError):
@@ -34,71 +37,24 @@ class ProductCommandError(RuntimeError):
         super().__init__(f"{stage}: {result.message}")
 
 
-def _review_import(execute: Callable[[str, Any], Any], dataset: dict[str, Any]) -> Any:
+def run_import_review(
+    execute: Callable[[str, Command], CommandResult], dataset: Mapping[str, Any]
+) -> tuple[CommandResult, CommandResult, CommandResult]:
+    """Use the same read-only commands for Qt review and training admission."""
     from XBrainLab.backend import application as app
 
-    execute(
+    source = dataset["import"]
+    scan = execute(
         "scan",
         app.ScanSourceCommand(
-            source_path=dataset["import"]["source_path"],
-            source_hint=dataset["import"]["source_hint"],
+            source_path=source["source_path"], source_hint=source["source_hint"]
         ),
     )
-    execute(
-        "preview",
-        app.PreviewInterpretationCommand(
-            choices=dataset["import"]["choices"],
-        ),
+    preview = execute(
+        "preview", app.PreviewInterpretationCommand(choices=source["choices"])
     )
     validation = execute("validate", app.ValidateInterpretationCommand())
-    return validation.diagnostics.get("validation_decision")
-
-
-def review_dataset(
-    dataset: dict[str, Any],
-    *,
-    confirm_resource_plan: bool,
-    service_factory: Callable[[], Any] | None = None,
-) -> dict[str, Any]:
-    """Run scan/preview/validate without applying or mutating downstream state."""
-    from XBrainLab.backend import application as app
-
-    factory = service_factory or app.ApplicationService
-    trace: list[dict[str, Any]] = []
-    service = factory()
-    execute = partial(
-        _execute, service, trace=trace, confirm_resource_plan=confirm_resource_plan
-    )
-    started = time.perf_counter()
-    report: dict[str, Any] = {
-        "dataset_id": dataset["id"],
-        "status": "failed",
-        "validation_decision": None,
-        "command_trace": trace,
-        "failures": [],
-    }
-    try:
-        decision = _review_import(execute, dataset)
-        report["validation_decision"] = decision
-        verdict = decision.get("decision") if isinstance(decision, dict) else None
-        if verdict not in ("safe", "needs_confirmation"):
-            report["failures"].append(
-                {
-                    "stage": "validate",
-                    "type": "validation_decision",
-                    "message": f"Dataset import did not pass review (decision={verdict!r}).",
-                    "recoverable": True,
-                }
-            )
-    except ProductCommandError as exc:
-        report["failures"].append(_failure_from_result(exc.stage, exc.result))
-    except Exception as exc:
-        report["failures"].append(_failure_from_exception("review", exc))
-    finally:
-        _finish_review(service, report["failures"])
-        report["duration_seconds"] = time.perf_counter() - started
-    report["status"] = "failed" if report["failures"] else "validated"
-    return report
+    return scan, preview, validation
 
 
 def run_dataset_journey(
@@ -127,14 +83,30 @@ def run_dataset_journey(
     total_started = time.perf_counter()
     current_stage = "initialize"
     execute = partial(
-        _execute, service, trace=trace, confirm_resource_plan=confirm_resource_plan
+        execute_product_command,
+        service,
+        trace=trace,
+        confirm_resource_plan=confirm_resource_plan,
     )
     try:
         _set_reproducible_seed(int(evidence["seed"]))
 
         current_stage = "import"
         stage_started = time.perf_counter()
-        evidence["import"]["validation_decision"] = _review_import(execute, dataset)
+        _, _, validation = run_import_review(execute, dataset)
+        decision = validation.diagnostics.get("validation_decision")
+        evidence["import"]["validation_decision"] = decision
+        verdict = decision.get("decision") if isinstance(decision, dict) else None
+        if verdict not in APPROVED_IMPORT_DECISIONS:
+            evidence["failures"].append(
+                {
+                    "stage": "validate",
+                    "type": "validation_decision",
+                    "message": f"Dataset import did not pass review (decision={verdict!r}).",
+                    "recoverable": True,
+                }
+            )
+            return evidence
         applied = execute("apply", app.ApplyInterpretationCommand(confirmed=True))
         evidence["import"]["applied"] = True
         evidence["import"]["applied_state"] = _state_section(applied, "interpretation")
@@ -218,7 +190,7 @@ def run_dataset_journey(
         )
         trained = execute("train", app.TrainCommand(confirmed=True, interactive=False))
         model["terminal_training_state"] = _state_section(trained, "training")
-        _wait_for_background_tasks(service, timeout=1800.0)
+        wait_for_background_tasks(service, timeout=1800.0)
         persisted_repeat_seeds = _verify_persisted_training_seeds(
             training_output,
             expected_seeds=expected_repeat_seeds,
@@ -239,7 +211,7 @@ def run_dataset_journey(
             "compute_saliency",
             app.SaliencyCommand(params=dict(evidence["saliency"]["params"])),
         )
-        _wait_for_background_tasks(service, timeout=1800.0)
+        wait_for_background_tasks(service, timeout=1800.0)
         saliency_status = (
             service.get_view_publication().state.visualization.post_training_saliency
         )
@@ -292,14 +264,17 @@ def run_dataset_journey(
     except Exception as exc:
         evidence["failures"].append(_failure_from_exception(current_stage, exc))
     finally:
-        _settle_service(service, evidence["failures"])
+        try:
+            wait_for_background_tasks(service, timeout=30.0)
+        except Exception as exc:
+            evidence["failures"].append(_failure_from_exception("cleanup", exc))
         evidence["timings"]["total"] = time.perf_counter() - total_started
         if evidence["failures"] and execution_profile == "showcase":
             evidence["quality_evidence_status"] = "failed"
     return evidence
 
 
-def _execute(
+def execute_product_command(
     service: Any,
     stage: str,
     command: Any,
@@ -672,31 +647,6 @@ def _persist_saliency_artifacts(
     }
 
 
-def _wait_for_background_tasks(service: ApplicationService, *, timeout: float) -> None:
+def wait_for_background_tasks(service: ApplicationService, *, timeout: float) -> None:
     if service.wait_for_background_tasks(timeout=timeout) is False:
         raise TimeoutError("ApplicationService background work did not become idle")
-
-
-def _settle_service(
-    service: ApplicationService, failures: list[dict[str, Any]]
-) -> None:
-    """Record the final idle check before returning control to the service owner."""
-    try:
-        _wait_for_background_tasks(service, timeout=30.0)
-    except Exception as exc:
-        failures.append(_failure_from_exception("cleanup", exc))
-
-
-def _finish_review(service: ApplicationService, failures: list[dict[str, Any]]) -> None:
-    """A standalone review owns shutdown even if the idle check fails."""
-    try:
-        _settle_service(service, failures)
-    finally:
-        try:
-            service.close()
-            if service.is_closed is False:
-                raise TimeoutError(  # noqa: TRY301 - preserve earlier failures
-                    "ApplicationService close did not complete"
-                )
-        except Exception as exc:
-            failures.append(_failure_from_exception("cleanup", exc))

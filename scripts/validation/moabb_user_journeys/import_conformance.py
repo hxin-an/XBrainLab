@@ -6,9 +6,9 @@ import csv
 import hashlib
 import json
 import platform
-import re
 import sys
 from collections import Counter
+from contextlib import closing
 from copy import deepcopy
 from importlib.metadata import version
 from pathlib import Path
@@ -20,6 +20,8 @@ import numpy as np
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
+    Command,
+    CommandResult,
     PreviewInterpretationCommand,
     ReloadInterpretationRecipeCommand,
     SaveInterpretationRecipeCommand,
@@ -29,9 +31,7 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.epoch_context import EPOCH_HINT_KEY
 
 from .import_catalog import resolve_data_path
-from .storage import file_sha256
-
-_CASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+from .storage import RUN_ID_PATTERN, file_sha256
 
 
 def run_import_case(
@@ -70,12 +70,22 @@ def run_import_case(
         output_dir.mkdir(parents=True, exist_ok=False)
         recipe_path = output_dir / "import-recipe.json"
 
-        initial = _apply_route(
-            root, choices, recipe_path, expected, reference_raw, subjects
+        commands: dict[str, list[str]] = {"initial": [], "replay": []}
+        scan = ScanSourceCommand(
+            str(root), source_hint="bids", selected_bids_subjects=subjects
+        )
+        observed, initial = _apply_route(
+            recipe_path,
+            expected,
+            reference_raw,
+            commands["initial"],
+            source=(scan, choices),
         )
         after_initial = _input_snapshot(case, data_root, root, selected)
         _require_unchanged(before, after_initial, "initial import")
-        replay = _replay_route(recipe_path, expected, reference_raw)
+        _, replay = _apply_route(
+            recipe_path, expected, reference_raw, commands["replay"]
+        )
         after = _input_snapshot(case, data_root, root, selected)
         _require_unchanged(before, after, "recipe replay")
         result.update(
@@ -84,12 +94,9 @@ def run_import_case(
                 "input_files_before": before,
                 "input_files_after": after,
                 "reference": _reference_summary(reference_raw, reference),
-                "commands": {
-                    "initial": ["scan", "preview", "validate", "apply"],
-                    "replay": ["reload", "validate", "apply"],
-                },
-                "observed": initial["observed"],
-                "initial": initial["proof"],
+                "commands": commands,
+                "observed": observed,
+                "initial": initial,
                 "replay": replay,
                 "recipe": {
                     "path": str(recipe_path),
@@ -111,54 +118,40 @@ def run_import_case(
 
 
 def _apply_route(
-    root: Path,
-    choices: dict[str, Any],
     recipe_path: Path,
     expected: dict[str, Any],
     reference_raw: Any,
-    selected_bids_subjects: list[str] | None,
-) -> dict[str, Any]:
-    service = ApplicationService()
-    try:
-        _execute(
-            service,
-            ScanSourceCommand(
-                str(root),
-                source_hint="bids",
-                selected_bids_subjects=selected_bids_subjects,
-            ),
-            "scan",
-        )
-        _execute(service, PreviewInterpretationCommand(choices=choices), "preview")
-        _execute(service, ValidateInterpretationCommand(), "validate")
-        applied = _execute(service, ApplyInterpretationCommand(confirmed=True), "apply")
-        observed, proof = _assert_loaded(
+    trace: list[str],
+    *,
+    source: tuple[ScanSourceCommand, dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Apply from source or a saved recipe, always on a fresh service."""
+    with closing(ApplicationService()) as service:
+
+        def execute(stage: str, command: Command) -> CommandResult:
+            result = service.execute(command)
+            if not result.ok:
+                if source is None and stage in {"validate", "apply"}:
+                    stage += "_replay"
+                raise _StageFailureError(stage, result.message)
+            if stage != "save_recipe":
+                trace.append(stage)
+            return result
+
+        if source is None:
+            execute("reload", ReloadInterpretationRecipeCommand(str(recipe_path)))
+        else:
+            scan, choices = source
+            execute("scan", scan)
+            execute("preview", PreviewInterpretationCommand(choices=choices))
+        execute("validate", ValidateInterpretationCommand())
+        applied = execute("apply", ApplyInterpretationCommand(confirmed=True))
+        proof = _assert_loaded(
             service, expected, reference_raw, applied.state.interpretation
         )
-        _execute(
-            service, SaveInterpretationRecipeCommand(str(recipe_path)), "save_recipe"
-        )
-        return {"observed": observed, "proof": proof}
-    finally:
-        service.close()
-
-
-def _replay_route(
-    recipe_path: Path, expected: dict[str, Any], reference_raw: Any
-) -> dict[str, Any]:
-    service = ApplicationService()
-    try:
-        _execute(service, ReloadInterpretationRecipeCommand(str(recipe_path)), "reload")
-        _execute(service, ValidateInterpretationCommand(), "validate_replay")
-        applied = _execute(
-            service, ApplyInterpretationCommand(confirmed=True), "apply_replay"
-        )
-        _observed, proof = _assert_loaded(
-            service, expected, reference_raw, applied.state.interpretation
-        )
+        if source is not None:
+            execute("save_recipe", SaveInterpretationRecipeCommand(str(recipe_path)))
         return proof
-    finally:
-        service.close()
 
 
 def _assert_loaded(
@@ -166,7 +159,8 @@ def _assert_loaded(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if len(service.study.loaded_data_list) != 1:
         raise RuntimeError("application did not load exactly one selected recording")
-    loaded = service.study.loaded_data_list[0].get_mne()
+    recording = service.study.loaded_data_list[0]
+    loaded = recording.get_mne()
     if loaded.ch_names != expected["channel_names"]:
         raise RuntimeError("loaded channel names differ from catalog expectation")
     if loaded.get_channel_types() != expected["channel_types"]:
@@ -176,12 +170,12 @@ def _assert_loaded(
     if int(loaded.n_times) != expected["n_times"]:
         raise RuntimeError("loaded sample count differs from catalog expectation")
     if expected["events"]:
-        events, event_id = service.study.loaded_data_list[0].get_event_list()
+        events, event_id = recording.get_event_list()
         inverse = {int(code): name for name, code in event_id.items()}
         if interpretation.epoch_handoff["label_source"] == "internal_events":
             # Internal import preserves raw markers. Epoch consumes the aliases
             # published for this recording, not renamed Raw annotations.
-            hint = service.study.loaded_data_list[0].get_runtime_detail(EPOCH_HINT_KEY)
+            hint = recording.get_runtime_detail(EPOCH_HINT_KEY)
             aliases = (
                 hint.get("event_label_aliases") if isinstance(hint, dict) else None
             )
@@ -261,13 +255,6 @@ def _annotation_counter(
     )
 
 
-def _execute(service: Any, command: Any, stage: str) -> Any:
-    result = service.execute(command)
-    if not result.ok:
-        raise _StageFailureError(stage, result.message)
-    return result
-
-
 class _StageFailureError(RuntimeError):
     def __init__(self, stage: str, message: str) -> None:
         self.stage = stage
@@ -345,10 +332,10 @@ def _expected(case: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _selected_subjects(case: dict[str, Any]) -> list[str] | None:
+def _selected_subjects(case: dict[str, Any]) -> list[str]:
     value = case.get("selected_bids_subjects")
     if value is None:
-        return None
+        return []
     if (
         not isinstance(value, list)
         or not value
@@ -497,8 +484,9 @@ def _required_bids_resources(root: Path, selected: Path) -> set[Path]:
     participants = root / "participants.tsv"
     if participants.exists():
         required.add(_contained_file(participants, root))
-    if _channels_tsv_path(selected).exists():
-        required.add(_channels_tsv_path(selected))
+    channels = _channels_tsv_path(selected)
+    if channels.exists():
+        required.add(channels)
     stem = selected.name.removesuffix("_eeg" + selected.suffix)
     for suffix in ("_events.tsv", "_events.json", "_eeg.json"):
         candidate = selected.with_name(stem + suffix)
@@ -665,5 +653,5 @@ def _required_text(value: dict[str, Any], key: str) -> str:
 
 
 def _validate_case_id(case_id: str) -> None:
-    if not _CASE_ID.fullmatch(case_id):
+    if not RUN_ID_PATTERN.fullmatch(case_id):
         raise ValueError("case id is unsafe")

@@ -103,7 +103,6 @@ def publish_capture_manifest(
     verified = _validate_capture(
         capture,
         capture_path=capture_path,
-        manifest_sha=manifest_sha,
         registry=registry,
         case_map=case_map,
     )
@@ -149,7 +148,6 @@ def _validate_capture(
     capture: dict[str, Any],
     *,
     capture_path: Path,
-    manifest_sha: str,
     registry: JsonDocument,
     case_map: Mapping[str, Mapping[str, str]],
 ) -> dict[str, Any]:
@@ -186,8 +184,6 @@ def _validate_capture(
             "capture is not eligible for bounded publication"
         )
     _validate_timestamps(capture)
-    if not HEX_SHA256.fullmatch(manifest_sha):
-        raise EvidencePublicationError("capture manifest digest is invalid")
 
     recorded_registry = _mapping(capture.get("registry"))
     if recorded_registry.get("sha256") != registry.sha256:
@@ -211,7 +207,6 @@ def _validate_capture(
             row,
             registry_by_id[dataset_id],
             capture_root=capture_path.parent,
-            manifest_sha=manifest_sha,
             capture=capture,
         )
     return verified
@@ -222,7 +217,6 @@ def _validate_dataset(
     registry_dataset: Mapping[str, Any],
     *,
     capture_root: Path,
-    manifest_sha: str,
     capture: Mapping[str, Any],
 ) -> dict[str, Any]:
     dataset_id = str(capture_dataset.get("dataset_id") or "")
@@ -301,7 +295,6 @@ def _validate_dataset(
         "limitations": limitations,
         "curves": curves,
         "screenshots": screenshots,
-        "manifest_sha256": manifest_sha,
         "saliency_methods": list(_mapping(evidence.get("saliency")).get("methods", [])),
     }
 
@@ -342,9 +335,6 @@ def _validate_source_identity(identity: Mapping[str, Any]) -> None:
         ) from exc
     if expected_digest != identity.get("source_digest"):
         raise EvidencePublicationError("application source digest is inconsistent")
-    capture_digest = str(identity.get("source_digest") or "")
-    if not HEX_SHA256.fullmatch(capture_digest):
-        raise EvidencePublicationError("application source digest is invalid")
 
 
 def _validate_source_files(
@@ -458,18 +448,13 @@ def _validate_trace(value: object, *, dataset_id: str) -> None:
             raise EvidencePublicationError(
                 f"{dataset_id}: unsuccessful command trace stage {stage or 'unknown'}"
             )
-    cursor = 0
+    remaining = iter(successful)
     for required in REQUIRED_TRACE:
-        found = False
-        while cursor < len(successful):
-            stage = successful[cursor]
-            cursor += 1
-            if (required == "preprocess:*" and stage.startswith("preprocess:")) or (
-                stage == required
-            ):
-                found = True
-                break
-        if not found:
+        if not any(
+            stage == required
+            or (required == "preprocess:*" and stage.startswith("preprocess:"))
+            for stage in remaining
+        ):
             raise EvidencePublicationError(
                 f"{dataset_id}: successful {required} stage is missing"
             )
@@ -747,16 +732,19 @@ ARTIFACT_STAGES = {
 }
 
 
-def stage_evidence(
+def bounded_stages(
     receipts: Sequence[Mapping[str, Any]], summary: str
-) -> dict[str, list[str]]:
+) -> dict[str, dict[str, Any]]:
     """Keep the summary first, then the matching artifacts in receipt order."""
     stages = {key: [summary] for _, key in CASE_STAGES}
     for item in receipts:
         if item["kind"] != "bounded_metrics":
             for key in ARTIFACT_STAGES[item["kind"]]:
                 stages[key].append(item["reference"])
-    return stages
+    return {
+        key: {"status": PUBLICATION_STATUS, "evidence_files": refs}
+        for key, refs in stages.items()
+    }
 
 
 def _publication_plans(
@@ -820,11 +808,12 @@ def _publication_plans(
                 "execution_sha256": evidence["execution_sha256"],
                 "published_artifacts": receipts,
             },
-            "published_artifacts": receipts,
-            "metrics": evidence["metrics"],
-            "limitations": evidence["limitations"],
-            "saliency_methods": evidence["saliency_methods"],
-            "stage_evidence": stage_evidence(receipts, summary_ref),
+            "observations": {
+                "metrics": evidence["metrics"],
+                "limitations": evidence["limitations"],
+                "saliency_methods": evidence["saliency_methods"],
+            },
+            "stages": bounded_stages(receipts, summary_ref),
         }
     total = sum(plan.size_bytes for plan in plans)
     if total > MAX_PUBLISHED_TOTAL_BYTES:

@@ -7,6 +7,7 @@ import re
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,12 @@ from scripts.validation.capture_artifacts import (
     inspect_screenshot_artifact,
 )
 from scripts.validation.moabb_user_journeys.evidence import artifact_record
-from scripts.validation.moabb_user_journeys.product import run_dataset_journey
+from scripts.validation.moabb_user_journeys.product import (
+    execute_product_command,
+    run_dataset_journey,
+    run_import_review,
+    wait_for_background_tasks,
+)
 from scripts.validation.moabb_user_journeys.registry import (
     REPO_ROOT,
     materialize_dataset,
@@ -52,7 +58,7 @@ def capture_all_datasets(
     registry: dict[str, Any],
     registry_path: Path,
     plan: dict[str, Any],
-    cache: dict[str, Any],
+    cache: dict[str, list[dict[str, Any]]],
     output_dir: Path,
     run_id: str,
     profile: str,
@@ -64,17 +70,25 @@ def capture_all_datasets(
         raise ValueError("mode must be complete or import-review")
     source_at_start = collect_source_identity(REPO_ROOT, refresh=True)
     failures: list[dict[str, Any]] = []
-    source_by_dataset = _source_artifacts_by_dataset(plan, cache)
     data_root = Path(plan["data_root"])
+    datasets = [
+        materialize_dataset(item, data_root=data_root) for item in registry["datasets"]
+    ]
+    expected = {
+        dataset["id"]: [item["cache_path"] for item in dataset["files"]]
+        for dataset in datasets
+    }
+    verified = {key: [item["path"] for item in files] for key, files in cache.items()}
+    if verified != expected:
+        raise ValueError("Validated cache no longer matches dataset inventory.")
+
     records: list[dict[str, Any]] = []
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    for registry_dataset in registry["datasets"]:
-        dataset = materialize_dataset(registry_dataset, data_root=data_root)
+    for registry_dataset, dataset in zip(registry["datasets"], datasets, strict=True):
         dataset_id = str(dataset["id"])
         dataset_dir = output_dir / dataset_id
         dataset_dir.mkdir(parents=True, exist_ok=True)
-        source_artifacts = source_by_dataset.get(dataset_id, [])
+        source_artifacts = cache[dataset_id]
         record = _empty_dataset_record(
             registry_dataset,
             source_artifacts=source_artifacts,
@@ -82,25 +96,25 @@ def capture_all_datasets(
             profile=profile,
         )
 
+        cleanup_failures: list[dict[str, Any]] = []
         try:
             record["stages"]["import_review"] = _capture_import_review(
                 app,
                 dataset,
                 dataset_dir=dataset_dir,
                 output_root=output_dir,
+                confirm_resource_plan=confirm_resource_plan,
+                cleanup_failures=cleanup_failures,
             )
         except Exception as exc:
             failure = _failure(dataset_id, "import_review", exc)
             failures.append(failure)
             record["limitations"].append(failure["message"])
 
+        failures.extend(cleanup_failures)
+        record["limitations"].extend(item["message"] for item in cleanup_failures)
         if mode == "import-review":
-            record["execution"] = {
-                "profile": profile,
-                "status": "not_run",
-                "evidence_sha256": "",
-                "quality_evidence_status": "pending",
-            }
+            record["execution"]["status"] = "not_run"
             records.append(record)
             continue
 
@@ -198,40 +212,23 @@ def _capture_import_review(
     *,
     dataset_dir: Path,
     output_root: Path,
+    confirm_resource_plan: bool,
+    cleanup_failures: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    from XBrainLab.backend.application import (
-        PreviewInterpretationCommand,
-        ScanSourceCommand,
-        ValidateInterpretationCommand,
-        get_application_service,
-    )
-    from XBrainLab.backend.study import Study
-    from XBrainLab.ui.dialogs.dataset import (
-        DataInterpretationPreviewDialog,
-    )
+    from XBrainLab.backend.application import get_application_service
+    from XBrainLab.ui.dialogs.dataset import DataInterpretationPreviewDialog
 
-    study = Study()
-    service = get_application_service(study)
+    service = get_application_service()
+    trace: list[dict[str, Any]] = []
+    execute = partial(
+        execute_product_command,
+        service,
+        trace=trace,
+        confirm_resource_plan=confirm_resource_plan,
+    )
     dialog = None
-    commands: list[str] = []
     try:
-        scan = _execute_required(
-            service,
-            ScanSourceCommand(
-                source_path=str(dataset["import"]["source_path"]),
-                source_hint=str(dataset["import"]["source_hint"]),
-            ),
-        )
-        commands.append(str(scan.command_name))
-        preview = _execute_required(
-            service,
-            PreviewInterpretationCommand(
-                choices=dict(dataset["import"]["choices"]),
-            ),
-        )
-        commands.append(str(preview.command_name))
-        validation = _execute_required(service, ValidateInterpretationCommand())
-        commands.append(str(validation.command_name))
+        scan, preview, validation = run_import_review(execute, dataset)
         scan_result = _required_diagnostic(scan, "scan_result")
         preview_result = _required_diagnostic(preview, "preview")
         validation_decision = _required_diagnostic(validation, "validation_decision")
@@ -256,7 +253,7 @@ def _capture_import_review(
         _capture_widget(dialog, screenshot_path, app=app)
         return {
             "status": "observed",
-            "application_service_commands": commands,
+            "application_service_commands": [item["command"] for item in trace],
             "decision": str(validation_decision.get("decision") or ""),
             "selected_eeg_files": list(preview_result.get("selected_eeg_files") or []),
             "visible_text": visible_text,
@@ -266,11 +263,28 @@ def _capture_import_review(
             ),
         }
     finally:
-        if dialog is not None:
-            dialog.close()
-            dialog.deleteLater()
-            _process_events(app, 100)
-        service.close()
+        try:
+            if dialog is not None:
+                dialog.close()
+                dialog.deleteLater()
+                _process_events(app, 100)
+        finally:
+            dataset_id = str(dataset["id"])
+            try:
+                wait_for_background_tasks(service, timeout=30.0)
+            except Exception as exc:
+                cleanup_failures.append(_failure(dataset_id, "cleanup", exc))
+            finally:
+                try:
+                    _close_service(service)
+                except Exception as exc:
+                    cleanup_failures.append(_failure(dataset_id, "cleanup", exc))
+
+
+def _close_service(service: Any) -> None:
+    service.close()
+    if service.is_closed is False:
+        raise TimeoutError("ApplicationService close did not complete.")
 
 
 def _capture_finished_journey(
@@ -345,11 +359,7 @@ def _capture_finished_journey(
         record_execution(evidence)
     finally:
         try:
-            service.close()
-            if service.is_closed is False:
-                raise TimeoutError(  # noqa: TRY301 - retain cleanup evidence below
-                    "ApplicationService close did not complete."
-                )
+            _close_service(service)
         except Exception as exc:
             failure = _failure(str(dataset.get("id") or ""), "cleanup", exc)
             record["limitations"].append(failure["message"])
@@ -460,7 +470,6 @@ def _capture_evaluation_panel(
         "application_service_commands": _trace_commands(
             evidence,
             stages={"evaluate", "training_history"},
-            required_fallback="evaluate",
         ),
         "split": str(render_data.evaluation_split),
         "sample_count": len(render_data.labels),
@@ -524,7 +533,6 @@ def _capture_saliency_panel(
         "application_service_commands": _trace_commands(
             evidence,
             stages={"configure_saliency", "saliency_query"},
-            required_fallback="saliency",
         ),
         "method": str(panel.method_combo.currentText()),
         "source_split": _first_saliency_source_split(evidence),
@@ -537,37 +545,6 @@ def _capture_saliency_panel(
         },
         "screenshot": screenshot,
     }
-
-
-def _source_artifacts_by_dataset(
-    plan: Mapping[str, Any],
-    cache: Mapping[str, Any],
-) -> dict[str, list[dict[str, Any]]]:
-    plan_files = {
-        str(Path(item["cache_path"]).resolve()): item
-        for item in plan.get("files", [])
-        if isinstance(item, Mapping)
-    }
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for artifact in cache.get("files", []):
-        if not isinstance(artifact, Mapping):
-            continue
-        path = str(Path(str(artifact["path"])).resolve())
-        planned = plan_files.get(path)
-        if planned is None:
-            raise ValueError(f"Validated cache file is absent from plan: {path}")
-        dataset_id = str(planned["dataset_id"])
-        grouped.setdefault(dataset_id, []).append(dict(artifact))
-    return grouped
-
-
-def _execute_required(service: Any, command: Any) -> Any:
-    result = service.execute(command)
-    if not result.ok:
-        raise RuntimeError(
-            str(result.error_message or result.message or "Product command failed.")
-        )
-    return result
 
 
 def _required_diagnostic(result: Any, name: str) -> dict[str, Any]:
@@ -678,14 +655,15 @@ def _trace_commands(
     evidence: Mapping[str, Any],
     *,
     stages: set[str],
-    required_fallback: str,
 ) -> list[str]:
-    commands = [
-        str(item.get("command") or "")
+    """Report only executed commands. Missing traces must fail manifest validation."""
+    return [
+        str(item["command"])
         for item in evidence.get("command_trace", [])
-        if isinstance(item, Mapping) and str(item.get("stage") or "") in stages
+        if isinstance(item, Mapping)
+        and str(item.get("stage") or "") in stages
+        and item.get("command")
     ]
-    return [command for command in commands if command] or [required_fallback]
 
 
 def _first_saliency_source_split(evidence: Mapping[str, Any]) -> str:

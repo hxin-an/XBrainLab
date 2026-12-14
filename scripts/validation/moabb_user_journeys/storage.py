@@ -17,7 +17,6 @@ from .registry import (
     REPO_ROOT,
     expected_download_bytes,
     materialize_dataset,
-    select_datasets,
 )
 
 RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -32,13 +31,9 @@ def default_plan_path(registry: dict[str, Any]) -> Path:
     return REPO_ROOT / registry["resource_policy"]["evidence_root"] / "plan.json"
 
 
-def build_plan(
-    registry: JsonDocument,
-    *,
-    dataset_ids: list[str] | None = None,
-) -> dict[str, Any]:
+def build_plan(registry: JsonDocument) -> dict[str, Any]:
     """Build a deterministic resource plan without network or EEG reads."""
-    datasets = select_datasets(registry.payload, dataset_ids)
+    datasets = registry.payload["datasets"]
     policy = registry.payload["resource_policy"]
     data_root = (REPO_ROOT / policy["data_root"]).resolve()
     expected_bytes = expected_download_bytes(datasets)
@@ -80,31 +75,26 @@ def build_plan(
         "serial_downloads": True,
         "files": files,
     }
-    plan = {
+    return {
         **core,
         "plan_id": _canonical_sha256(core),
         "created_at": utc_now(),
         "free_bytes_at_plan": free_bytes,
         "validated": True,
     }
-    return plan
 
 
 def load_validated_plan(
     path: Path | None,
     *,
     registry: JsonDocument,
-    dataset_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Require the exact plan, resolving the registry default for either CLI."""
+    """Require a resource plan for the entire capture inventory."""
     path = (path or default_plan_path(registry.payload)).resolve()
     if not path.exists():
         raise FileNotFoundError(f"Validated plan is missing: {path}")
     plan = json.loads(path.read_text(encoding="utf-8"))
-    expected = build_plan(
-        registry,
-        dataset_ids=dataset_ids,
-    )
+    expected = build_plan(registry)
     if not isinstance(plan, dict):
         raise ValueError("Validated plan must be a JSON object")
     # Disk space and time are observations. Compare the remaining JSON exactly,
@@ -124,16 +114,13 @@ def load_validated_plan(
     return plan
 
 
-def validate_plan_cache(plan: dict[str, Any]) -> dict[str, Any]:
-    """Validate all selected files and return immutable evidence fields."""
-    files = [validate_cached_file(item) for item in plan["files"]]
-    return {
-        "schema_version": "1.0.0",
-        "plan_id": plan["plan_id"],
-        "registry_sha256": plan["registry_sha256"],
-        "validated_at": utc_now(),
-        "files": files,
-    }
+def validate_plan_cache(plan: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Bind each verified artifact to its planned dataset, including shared files."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in plan["files"]:
+        artifact = validate_cached_file(item)
+        grouped.setdefault(item["dataset_id"], []).append(artifact)
+    return grouped
 
 
 def validate_cached_file(item: dict[str, Any]) -> dict[str, Any]:
