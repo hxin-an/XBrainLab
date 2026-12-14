@@ -575,9 +575,7 @@ class MainWindow(QMainWindow):
         if isinstance(placeholder, _LazyPanelPlaceholder):
             placeholder.show_preparing()
 
-        status_bar = self.statusBar()
-        if status_bar is not None:
-            status_bar.showMessage(f"Opening {_PANEL_SPECS[index].label}...")
+        self._show_window_status(f"Opening {_PANEL_SPECS[index].label}...")
         self._request_panel_prepare(index)
         return False
 
@@ -646,10 +644,14 @@ class MainWindow(QMainWindow):
         controller.finished.connect(self._release_python_script_dialog)
         controller.open()
 
+    def _show_window_status(self, message: str, timeout_ms: int = 0) -> None:
+        """Display a shell message without taking ownership of operation progress."""
+        bar = self.statusBar()
+        if bar is not None:
+            bar.showMessage(message, timeout_ms)
+
     def _show_python_script_result(self, message: str) -> None:
-        status_bar = self.statusBar()
-        if status_bar is not None:
-            status_bar.showMessage(message, 5000)
+        self._show_window_status(message, 5000)
 
     def _release_python_script_dialog(self) -> None:
         self._python_script_run = None
@@ -705,9 +707,7 @@ class MainWindow(QMainWindow):
         if has_real_application_context(self):
             self._restore_application_publication_status()
         elif self.agent_manager is None:
-            status_bar = self.statusBar()
-            if status_bar is not None:
-                status_bar.showMessage(workflow_stage_hint("empty"))
+            self._show_window_status(workflow_stage_hint("empty"))
 
     def _request_panel_prepare(self, index: int) -> None:
         """Start at most one background class import for a hidden panel."""
@@ -782,12 +782,10 @@ class MainWindow(QMainWindow):
         placeholder = self.stack.widget(index)
         if isinstance(placeholder, _LazyPanelPlaceholder):
             placeholder.show_prepare_failure()
-        status_bar = self.statusBar()
-        if status_bar is not None:
-            status_bar.showMessage(
-                f"Could not open {_PANEL_SPECS[index].label} · Select it to retry",
-                6000,
-            )
+        self._show_window_status(
+            f"Could not open {_PANEL_SPECS[index].label} · Select it to retry",
+            6000,
+        )
         self._notify_panel_callbacks(index, self._panel_callbacks.pop(index, []), None)
 
     def _restore_panel_placeholder(self, index: int) -> _LazyPanelPlaceholder:
@@ -1109,12 +1107,10 @@ class MainWindow(QMainWindow):
                 "AI assistant initialization requires the desktop publication owner."
             )
             self.ai_btn.setChecked(False)
-            status_bar = self.statusBar()
-            if status_bar is not None:
-                status_bar.showMessage(
-                    "AI Assistant could not connect to the application. Try again.",
-                    6000,
-                )
+            self._show_window_status(
+                "AI Assistant could not connect to the application. Try again.",
+                6000,
+            )
             return
 
         agent_manager_class = _load_agent_manager_class()
@@ -1132,12 +1128,10 @@ class MainWindow(QMainWindow):
             with contextlib.suppress(Exception):
                 failed_manager.close()
             self.ai_btn.setChecked(False)
-            status_bar = self.statusBar()
-            if status_bar is not None:
-                status_bar.showMessage(
-                    "AI Assistant could not open. Try again.",
-                    6000,
-                )
+            self._show_window_status(
+                "AI Assistant could not open. Try again.",
+                6000,
+            )
             return
 
         # Connect Status Updates
@@ -1332,9 +1326,7 @@ class MainWindow(QMainWindow):
 
     def _on_agent_status_message(self, msg: str):
         """Update status bar safely."""
-        sb = self.statusBar()
-        if sb:
-            sb.showMessage(msg, 6000)
+        self._show_window_status(msg, 6000)
 
     def toggle_ai_dock(self):
         """Toggle the AI assistant dock widget visibility."""
@@ -1520,12 +1512,7 @@ class MainWindow(QMainWindow):
         super().keyPressEvent(event)
 
     def closeEvent(self, event):  # noqa: N802
-        """Handle application close by cleaning up the agent manager.
-
-        Args:
-            event: The QCloseEvent triggered on window close.
-
-        """
+        """Fence new work, drain owners and persist geometry after runtime close."""
         if sip.isdeleted(self):
             event.accept()
             return
@@ -1534,21 +1521,17 @@ class MainWindow(QMainWindow):
             self._begin_close_attempt()
         if not forced and not self._ensure_shutdown_fence_for_close():
             event.ignore()
-            status_bar = self.statusBar()
-            if status_bar is not None:
-                status_bar.showMessage(
-                    "Preparing a safe shutdown. XBrainLab will close when it is safe.",
-                    3000,
-                )
+            self._show_window_status(
+                "Preparing a safe shutdown. XBrainLab will close when it is safe.",
+                3000,
+            )
             return
         if not forced and not self._stop_training_for_close():
             event.ignore()
-            status_bar = self.statusBar()
-            if status_bar is not None:
-                status_bar.showMessage(
-                    "Training is still stopping. XBrainLab will close when it is safe.",
-                    3000,
-                )
+            self._show_window_status(
+                "Training is still stopping. XBrainLab will close when it is safe.",
+                3000,
+            )
             return
         if not self._close_assistant_for_shutdown():
             self._handle_assistant_shutdown_failure(event)
@@ -1556,12 +1539,10 @@ class MainWindow(QMainWindow):
         if not self._capture_pre_close_background_snapshot():
             event.ignore()
             self._schedule_close_retry()
-            status_bar = self.statusBar()
-            if status_bar is not None:
-                status_bar.showMessage(
-                    "Finishing background interface work before closing...",
-                    3000,
-                )
+            self._show_window_status(
+                "Finishing background interface work before closing...",
+                3000,
+            )
             return
         self._begin_desktop_render_shutdown()
         if not (
@@ -1894,11 +1875,9 @@ class MainWindow(QMainWindow):
         if not ok:
             detail = str(message or "Assistant cleanup did not finish.")
             logger.error("Assistant teardown completed with errors: %s", detail)
-            status_bar = self.statusBar()
-            if status_bar is not None:
-                status_bar.showMessage(
-                    "Assistant shutdown needs another cleanup attempt.",
-                )
+            self._show_window_status(
+                "Assistant shutdown needs another cleanup attempt.",
+            )
             self._schedule_close_retry()
             return
         self._assistant_shutdown_attempts = 0
@@ -1917,32 +1896,24 @@ class MainWindow(QMainWindow):
                     "Assistant teardown is pending; waiting for terminal cleanup."
                 )
                 self._assistant_shutdown_pending_logged = True
-            status_bar = self.statusBar()
-            if status_bar is not None:
-                status_bar.showMessage(
-                    "Assistant is still stopping. "
-                    "XBrainLab will close when it is safe.",
-                )
-            self._connect_assistant_cleanup_signal()
-            self._schedule_close_retry()
-            return
-
-        if not self._assistant_shutdown_slow_logged:
-            logger.warning(
-                "Assistant teardown exceeded the %sms shutdown watchdog; "
-                "continuing safe cleanup.",
-                ASSISTANT_SHUTDOWN_MAX_WAIT_MS,
+            self._show_window_status(
+                "Assistant is still stopping. XBrainLab will close when it is safe.",
             )
-            self._assistant_shutdown_slow_logged = True
-        status_bar = self.statusBar()
-        if status_bar is not None:
-            status_bar.showMessage(
+        else:
+            if not self._assistant_shutdown_slow_logged:
+                logger.warning(
+                    "Assistant teardown exceeded the %sms shutdown watchdog; "
+                    "continuing safe cleanup.",
+                    ASSISTANT_SHUTDOWN_MAX_WAIT_MS,
+                )
+                self._assistant_shutdown_slow_logged = True
+            self._show_window_status(
                 "XBrainLab is in shutdown-only recovery while model and "
                 "assistant resources are still owned.",
             )
-        self._assistant_shutdown_attempts = ASSISTANT_SHUTDOWN_MAX_ATTEMPTS
-        self._shutdown_only_mode = True
-        self._set_close_interaction_enabled(False)
+            self._assistant_shutdown_attempts = ASSISTANT_SHUTDOWN_MAX_ATTEMPTS
+            self._shutdown_only_mode = True
+            self._set_close_interaction_enabled(False)
         self._connect_assistant_cleanup_signal()
         self._schedule_close_retry()
 
@@ -1974,21 +1945,17 @@ class MainWindow(QMainWindow):
                 "Shutdown fence could not be released after %s attempts.",
                 self._shutdown_release_attempts,
             )
-            status_bar = self.statusBar()
-            if status_bar is not None:
-                status_bar.showMessage(
-                    "XBrainLab could not resume normal operation safely. "
-                    "Choose Retry or Close in the recovery dialog.",
-                )
+            self._show_window_status(
+                "XBrainLab could not resume normal operation safely. "
+                "Choose Retry or Close in the recovery dialog.",
+            )
             self._enter_shutdown_only_mode()
             return
         self._shutdown_release_attempts += 1
         self._shutdown_release_retry_pending = True
-        status_bar = self.statusBar()
-        if status_bar is not None:
-            status_bar.showMessage(
-                "Restoring XBrainLab after the cancelled close attempt...",
-            )
+        self._show_window_status(
+            "Restoring XBrainLab after the cancelled close attempt...",
+        )
         QTimer.singleShot(
             SHUTDOWN_FENCE_RELEASE_RETRY_MS,
             self._retry_shutdown_fence_release,
@@ -2152,12 +2119,10 @@ class MainWindow(QMainWindow):
         def _stop_failed(message: object) -> None:
             logger.warning("Close-time training stop failed: %s", message)
             self._cancel_close_attempt()
-            status_bar = self.statusBar()
-            if status_bar is not None:
-                status_bar.showMessage(
-                    "Training status could not be verified. Close again to retry.",
-                    5000,
-                )
+            self._show_window_status(
+                "Training status could not be verified. Close again to retry.",
+                5000,
+            )
 
         started = execute_application_command_async(
             self,

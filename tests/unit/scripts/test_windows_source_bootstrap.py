@@ -226,28 +226,37 @@ def test_model_adapter_fails_when_lifecycle_rejects_admission() -> None:
     assert app.exec_calls == 0
 
 
-def test_model_adapter_runs_event_loop_until_async_terminal() -> None:
-    lifecycle = _Lifecycle(synchronous=False)
-    app = _Application(on_exec=lifecycle.finish)
-    result, progress = _run_download(app, lifecycle)
+@pytest.mark.parametrize(
+    ("outcome", "expected", "messages"),
+    [
+        ("success", 0, ["25% Downloading", "done"]),
+        ("failure", 1, ["25% Downloading", "failed"]),
+        ("cancel", 1, ["Cancelling model download...", "cancelled"]),
+        ("no-terminal", 3, ["Model download stopped without a terminal result."]),
+    ],
+)
+def test_model_adapter_observes_async_terminal_and_restores_sigint(
+    outcome, expected, messages
+):
+    lifecycle = _Lifecycle(synchronous=False, ok=outcome != "failure")
+    previous = signal.getsignal(signal.SIGINT)
 
-    assert result == 0
+    def on_exec():
+        if outcome == "cancel":
+            handler = signal.getsignal(signal.SIGINT)
+            assert callable(handler)
+            handler(signal.SIGINT, None)
+        elif outcome != "no-terminal":
+            lifecycle.finish()
+
+    app = _Application(on_exec=on_exec)
+    result, progress = _run_download(app, lifecycle)
+    assert signal.getsignal(signal.SIGINT) == previous
+    assert result == expected
     assert app.exec_calls == 1
-    assert app.quit_calls == 1
-    assert progress == ["25% Downloading", "done"]
-
-
-def test_model_adapter_ctrl_c_requests_owned_cancellation() -> None:
-    lifecycle = _Lifecycle(synchronous=False)
-    app = _Application(
-        on_exec=lambda: signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
-    )
-    result, progress = _run_download(app, lifecycle)
-
-    assert result == 1
-    assert lifecycle.cancel_calls == 1
-    assert app.quit_calls == 1
-    assert progress == ["Cancelling model download...", "cancelled"]
+    assert app.quit_calls == int(outcome != "no-terminal")
+    assert lifecycle.cancel_calls == int(outcome == "cancel")
+    assert progress == messages
 
 
 def test_declining_plan_does_not_start_mutating_setup(
@@ -269,23 +278,19 @@ def test_declining_plan_does_not_start_mutating_setup(
     monkeypatch.setattr("sys.stdin", io.StringIO("no\n"))
     monkeypatch.setattr(
         windows_setup,
-        "_start_log",
-        lambda _path: pytest.fail("decline must not create a setup log"),
-    )
-    monkeypatch.setattr(
-        windows_setup,
         "_setup_environment",
         lambda **_kwargs: pytest.fail("decline must not start setup"),
     )
 
-    before = set(tmp_path.iterdir())
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     assert windows_setup.main([]) == 10
     output = capsys.readouterr().out
     assert "Continue with these changes?" in output
     assert "Setup cancelled" in output
     assert PRIMARY_LOCAL_MODEL_ID in output
     assert windows_setup.RAG_EMBEDDING_SPEC.repo_id in output
-    assert set(tmp_path.iterdir()) == before
+    assert set(tmp_path.rglob("*")) == before.keys()
+    assert all(path.read_bytes() == content for path, content in before.items())
 
 
 def test_invalid_environment_is_preserved_by_rename(tmp_path: Path) -> None:
@@ -302,6 +307,34 @@ def test_invalid_environment_is_preserved_by_rename(tmp_path: Path) -> None:
     assert not environment.exists()
     assert len(backups) == 1
     assert (backups[0] / "owned.txt").read_text(encoding="utf-8") == "keep"
+
+
+class _InstallerResponse(io.BytesIO):
+    def __init__(self, payload: bytes, url: str, timeout: int):
+        super().__init__(payload)
+        self.url = url
+        self.timeout = timeout
+        self.read_sizes: list[int] = []
+
+    def geturl(self):
+        return self.url
+
+    def read(self, size: int = -1) -> bytes:
+        self.read_sizes.append(size)
+        return super().read(size)
+
+
+def _serve_installer(monkeypatch, payload, final_url):
+    responses: list[_InstallerResponse] = []
+
+    def urlopen(request, timeout):
+        assert request.full_url == POETRY_INSTALLER_URL
+        response = _InstallerResponse(payload, final_url, timeout)
+        responses.append(response)
+        return response
+
+    monkeypatch.setattr(windows_setup.urllib.request, "urlopen", urlopen)
+    return responses
 
 
 @pytest.mark.parametrize(
@@ -336,33 +369,7 @@ def test_poetry_installer_rejection_never_writes_or_executes(
     error: str,
     expected_read_sizes: list[int],
 ) -> None:
-    class FakeInstallerResponse(io.BytesIO):
-        def __init__(self, body: bytes, url: str) -> None:
-            super().__init__(body)
-            self.url = url
-            self.read_sizes: list[int] = []
-
-        def geturl(self) -> str:
-            return self.url
-
-        def read(self, size: int = -1) -> bytes:
-            self.read_sizes.append(size)
-            return super().read(size)
-
-    responses: list[FakeInstallerResponse] = []
-    calls: list[tuple[object, int]] = []
-
-    def fake_urlopen(request: object, timeout: int) -> FakeInstallerResponse:
-        calls.append((request, timeout))
-        response = FakeInstallerResponse(payload, final_url)
-        responses.append(response)
-        return response
-
-    monkeypatch.setattr(
-        windows_setup.urllib.request,
-        "urlopen",
-        fake_urlopen,
-    )
+    responses = _serve_installer(monkeypatch, payload, final_url)
     monkeypatch.setattr(
         windows_setup,
         "_run",
@@ -381,8 +388,8 @@ def test_poetry_installer_rejection_never_writes_or_executes(
             tmp_path,
         )
 
-    assert len(calls) == 2
-    assert [timeout for _request, timeout in calls] == [60, 60]
+    assert [response.timeout for response in responses] == [60, 60]
+    assert all(response.closed for response in responses)
     assert [response.read_sizes for response in responses] == [
         expected_read_sizes,
         expected_read_sizes,
@@ -396,24 +403,17 @@ def test_verified_poetry_installer_fixture_writes_exact_bytes(
     fixture = b"verified installer fixture\n"
     fixture_digest = "c78518d18e57979ae32c87d35c08ee20eb388d98b488c568162e57734dcfab79"  # pragma: allowlist secret - SHA256 of public test bytes
 
-    class FakeInstallerResponse(io.BytesIO):
-        def geturl(self) -> str:
-            return "https://example.invalid/install-poetry.py"
-
-    response = FakeInstallerResponse(fixture)
-    timeouts: list[int] = []
-
-    def fake_urlopen(_request: object, timeout: int) -> FakeInstallerResponse:
-        timeouts.append(timeout)
-        return response
-
-    monkeypatch.setattr(windows_setup.urllib.request, "urlopen", fake_urlopen)
+    responses = _serve_installer(
+        monkeypatch, fixture, "https://example.invalid/install-poetry.py"
+    )
     monkeypatch.setattr(windows_setup, "POETRY_INSTALLER_SHA256", fixture_digest)
     destination = tmp_path / "install-poetry.py"
 
     windows_setup._download_poetry_installer(destination)
 
-    assert timeouts == [60]
+    [response] = responses
+    assert response.timeout == 60 and response.closed
+    assert response.read_sizes == [MAXIMUM_INSTALLER_BYTES + 1]
     assert destination.read_bytes() == fixture
 
 

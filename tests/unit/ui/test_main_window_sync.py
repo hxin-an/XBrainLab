@@ -737,6 +737,11 @@ def test_close_verifies_and_releases_owners_in_order(
             steps.append("training")
             return super()._stop_training_for_close()
 
+        def _arm_close_retry(self, delay_ms):
+            # Observe the real scheduling path without leaving a timer in teardown.
+            assert self._close_retry_pending and delay_ms >= 0
+            steps.append("retry")
+
         def _delegate_close_event_if_alive(self, event):
             steps.append("qt-close")
             return super()._delegate_close_event_if_alive(event)
@@ -784,11 +789,18 @@ def test_close_verifies_and_releases_owners_in_order(
         "_application_publication_renderer",
         SimpleNamespace(cleanup=step("renderer")),
     )
-    monkeypatch.setattr(main_window, "_schedule_close_retry", step("retry"))
-    monkeypatch.setattr(
-        "XBrainLab.ui.main_window.close_application_runtime",
-        step("application", runtime_closed),
-    )
+    from XBrainLab.ui.application_capabilities import ApplicationUiRuntime
+
+    close_runtime = ApplicationUiRuntime.close
+
+    def close(runtime):
+        if runtime.study is main_window.study:
+            steps.append("application")
+            if not runtime_closed:
+                return False
+        return close_runtime(runtime)
+
+    monkeypatch.setattr(ApplicationUiRuntime, "close", close)
     monkeypatch.setattr(
         main_window.window_geometry,
         "persist_before_close",

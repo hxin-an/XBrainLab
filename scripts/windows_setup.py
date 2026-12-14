@@ -183,13 +183,14 @@ def run_model_download(
         raise ValueError("An application is required with an injected lifecycle.")
 
     lifecycle = lifecycle_factory()
-    terminal: list[bool] = []
+    terminal: bool | None = None
 
     def on_progress(percent: int, message: str) -> None:
         emit(f"{percent}% {message}")
 
     def on_terminal(ok: bool, message: str) -> None:
-        terminal.append(bool(ok))
+        nonlocal terminal
+        terminal = bool(ok)
         emit(message)
         application.quit()
 
@@ -198,8 +199,8 @@ def run_model_download(
     if not lifecycle.ensure_download(model_id, cache_dir):
         emit("Model download could not start because the lifecycle is busy.")
         return 2
-    if terminal:
-        return 0 if terminal[-1] else 1
+    if terminal is not None:
+        return 0 if terminal else 1
 
     previous_handler: Any = None
     can_handle_signal = hasattr(signal, "SIGINT")
@@ -216,10 +217,10 @@ def run_model_download(
     finally:
         if can_handle_signal:
             signal.signal(signal.SIGINT, previous_handler)
-    if not terminal:
+    if terminal is None:
         emit("Model download stopped without a terminal result.")
         return 3
-    return 0 if terminal[-1] else 1
+    return 0 if terminal else 1
 
 
 def _run(
@@ -942,21 +943,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "Fix the reported issue, then run setup-windows.cmd again.", file=sys.stderr
         )
         return 1
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(
-            f"\nSetup error: {type(exc).__name__}: {exc}",
-            file=sys.stderr,
-        )
-        print(
-            "The existing downloads were kept; run setup-windows.cmd again.",
-            file=sys.stderr,
-        )
-        return 1
     except Exception as exc:
-        print(
-            f"\nUnexpected setup error: {type(exc).__name__}: {exc}",
-            file=sys.stderr,
-        )
+        expected = isinstance(exc, (OSError, subprocess.SubprocessError))
+        title = "Setup error" if expected else "Unexpected setup error"
+        print(f"\n{title}: {type(exc).__name__}: {exc}", file=sys.stderr)
         print(
             "The existing downloads were kept; run setup-windows.cmd again.",
             file=sys.stderr,
