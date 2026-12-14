@@ -468,7 +468,7 @@ def _held_out_evaluations(
     from sklearn.metrics import (
         accuracy_score,
         balanced_accuracy_score,
-        f1_score,
+        precision_recall_fscore_support,
         roc_auc_score,
     )
 
@@ -546,14 +546,15 @@ def _held_out_evaluations(
                     "balanced_accuracy": float(
                         balanced_accuracy_score(labels, predicted)
                     ),
+                    # Keep absent classes in the macro mean with a silent zero.
                     "macro_f1": float(
-                        f1_score(
+                        precision_recall_fscore_support(
                             labels,
                             predicted,
                             labels=np.arange(class_count),
                             average="macro",
-                            zero_division=0,
-                        )
+                            warn_for=(),
+                        )[2]
                     ),
                     "roc_auc_ovr": auc,
                 },
@@ -591,6 +592,7 @@ def _persist_saliency_artifacts(
     import numpy as np
 
     from XBrainLab.backend import application as app
+    from XBrainLab.backend.training.record.artifact_store import _write_numeric_archive
 
     publication = service.get_view_publication()
     coverage = publication.state.visualization.saliency_coverage
@@ -638,7 +640,7 @@ def _persist_saliency_artifacts(
             temporary = path.with_name(f"{path.name}.part")
             try:
                 with temporary.open("wb") as handle:
-                    np.savez_compressed(handle, **arrays)
+                    _write_numeric_archive(handle, arrays)
                 temporary.replace(path)
             finally:
                 temporary.unlink(missing_ok=True)

@@ -275,6 +275,7 @@ def _stage_error(
             return "UNVERIFIED placeholders can never qualify the user site."
         return f"{dataset_id}: {name} status is invalid."
 
+    commands = None
     screenshot = _mapping(stage.get("screenshot"))
     if status == "unverified":
         if stage.get("placeholder"):
@@ -292,10 +293,10 @@ def _stage_error(
     if screenshot or status != "unverified":
         if issue := _screenshot_error(screenshot, root=root):
             return f"{dataset_id}: {name} {issue}"
-    if status == "unverified":
+    if commands is None:
         if not str(stage.get("reason") or ""):
             return f"{dataset_id}: unverified stage has no limitation."
-    elif issue := _product_facts_error(name, stage):
+    elif issue := _product_facts_error(name, stage, commands):
         return f"{dataset_id}: {issue}"
     return None
 
@@ -330,8 +331,8 @@ def _execution_error(
 def _product_facts_error(
     stage_name: str,
     stage: Mapping[str, Any],
+    commands: Sequence[str],
 ) -> str | None:
-    commands = {str(item) for item in stage.get("application_service_commands", [])}
     if stage_name == "import_review":
         expected = {
             "scan_source",

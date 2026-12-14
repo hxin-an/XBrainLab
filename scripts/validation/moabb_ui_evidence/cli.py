@@ -85,6 +85,8 @@ def main(argv: list[str] | None = None) -> int:
 
         configure_qt_platform_for_runtime()
         app = QApplication.instance() or QApplication(sys.argv[:1])
+        if not isinstance(app, QApplication):
+            raise RuntimeError("MOABB widget capture requires a QApplication.")
         app.setStyle("Fusion")
         from .capture import capture_all_datasets
 

@@ -32,9 +32,12 @@ def validate_catalog(catalog: dict[str, Any]) -> None:
     entries = catalog.get("entries")
     if not isinstance(entries, list) or len(entries) != 147:
         raise ValueError("Import catalog must account for all 147 exports")
-    ids = [row.get("id") for row in entries if isinstance(row, dict)]
-    if len(ids) != 147 or not all(isinstance(value, str) for value in ids):
-        raise ValueError("Import catalog requires named entries")
+    ids: list[str] = []
+    for row in entries:
+        export_id = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(export_id, str):
+            raise ValueError("Import catalog requires named entries")
+        ids.append(export_id)
     digest = hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()
     if digest != EXPORT_IDS_SHA256:
         raise ValueError("Import catalog export membership changed")
@@ -63,23 +66,22 @@ def validate_catalog(catalog: dict[str, Any]) -> None:
         != INITIAL_NONREQUIRED_SHA256
     ):
         raise ValueError("Initial baseline membership changed")
-    lost = (
-        set(ids)
-        - set(baseline)
-        - {row["id"] for row in entries if row["status"] == "required"}
-    )
-    if lost:
-        raise ValueError(f"Import baseline regression: {', '.join(sorted(lost))}")
+    _require_retained(set(ids) - set(baseline), catalog)
 
 
 def require_no_regressions(previous: dict[str, Any], current: dict[str, Any]) -> None:
     """Compare release catalogs before admitting a new candidate baseline."""
     validate_catalog(previous)
     validate_catalog(current)
-    required = {row["id"] for row in previous["entries"] if row["status"] == "required"}
-    lost = required - {
-        row["id"] for row in current["entries"] if row["status"] == "required"
-    }
+    _require_retained(_required_ids(previous), current)
+
+
+def _required_ids(catalog: dict[str, Any]) -> set[str]:
+    return {row["id"] for row in catalog["entries"] if row["status"] == "required"}
+
+
+def _require_retained(required: set[str], catalog: dict[str, Any]) -> None:
+    lost = required - _required_ids(catalog)
     if lost:
         raise ValueError(f"Import baseline regression: {', '.join(sorted(lost))}")
 
