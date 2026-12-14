@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -10,6 +9,10 @@ from enum import Enum
 from typing import Any
 from uuid import uuid4
 
+from XBrainLab.backend.application.serialization import (
+    canonical_fingerprint_value,
+    fingerprint_value,
+)
 from XBrainLab.backend.training.state import TrainingRunIdentity
 
 _INTERNAL_CONFIRMATION_PARAMS = frozenset(
@@ -214,7 +217,7 @@ class AgentConfirmationRequest:
         request = uuid4().hex if request_id is None else str(request_id).strip()
         return cls(
             command_name=command,
-            params_fingerprint=_fingerprint_params(params),
+            params_fingerprint=fingerprint_value(params),
             action_label=" ".join(str(action_label or "").split()),
             description=" ".join(str(description or "").split()),
             risk=typed_risk,
@@ -283,16 +286,6 @@ class AgentConfirmationResolution:
         )
 
 
-def _fingerprint_params(params: Mapping[str, Any]) -> str:
-    payload = json.dumps(
-        _canonical_value(params),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
-
-
 def _parameter_rows(params: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
     rows: list[tuple[str, str]] = []
     for raw_key, value in sorted(params.items(), key=lambda item: str(item[0])):
@@ -305,29 +298,10 @@ def _parameter_rows(params: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
 
 
 def _display_value(value: Any) -> str:
-    normalized = _canonical_value(value)
+    normalized = canonical_fingerprint_value(value)
     if isinstance(normalized, str):
         return normalized
     return json.dumps(normalized, ensure_ascii=True, sort_keys=True)
-
-
-def _canonical_value(value: Any) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, Mapping):
-        return {
-            str(key): _canonical_value(item)
-            for key, item in sorted(value.items(), key=lambda item: str(item[0]))
-        }
-    if isinstance(value, (list, tuple)):
-        return [_canonical_value(item) for item in value]
-    if isinstance(value, (set, frozenset)):
-        normalized = [_canonical_value(item) for item in value]
-        return sorted(normalized, key=lambda item: json.dumps(item, sort_keys=True))
-    enum_value = getattr(value, "value", None)
-    if isinstance(enum_value, (str, int, float, bool)):
-        return enum_value
-    return repr(value)
 
 
 def _require_text(value: object, label: str) -> str:

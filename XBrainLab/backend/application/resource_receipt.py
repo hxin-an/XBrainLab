@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import secrets
 import time
 from collections.abc import Callable, Mapping
@@ -12,6 +10,7 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any
 
 from .resource_preflight import ResourceConfirmationChallenge
+from .serialization import canonical_fingerprint_value, fingerprint_value
 
 if TYPE_CHECKING:
     from .resource_guard import ResourcePreflightResult
@@ -203,13 +202,7 @@ def fingerprint_resource_preflight(value: Any) -> str:
 
 def fingerprint_resource_scope(value: Any) -> str:
     """Return a deterministic SHA-256 fingerprint for caller-owned scope data."""
-    payload = json.dumps(
-        _canonical_value(value),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    return fingerprint_value(value)
 
 
 def _stable_preflight_value(value: Any) -> Any:
@@ -221,29 +214,7 @@ def _stable_preflight_value(value: Any) -> Any:
         }
     if isinstance(value, (list, tuple)):
         return [_stable_preflight_value(item) for item in value]
-    return _canonical_value(value)
-
-
-def _canonical_value(value: Any) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, Mapping):
-        return {
-            str(key): _canonical_value(item)
-            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
-        }
-    if isinstance(value, (list, tuple)):
-        return [_canonical_value(item) for item in value]
-    if isinstance(value, (set, frozenset)):
-        normalized = [_canonical_value(item) for item in value]
-        return sorted(
-            normalized,
-            key=lambda item: json.dumps(item, sort_keys=True, default=str),
-        )
-    enum_value = getattr(value, "value", None)
-    if isinstance(enum_value, (str, int, float, bool)):
-        return enum_value
-    return repr(value)
+    return canonical_fingerprint_value(value)
 
 
 def _text(value: Any) -> str:
