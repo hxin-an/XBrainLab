@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -46,16 +48,11 @@ class LoadLabelsStepMixin(WizardStepHost):
             layout.addWidget(
                 self._source_row(
                     name,
-                    compact_detail if dense_rows else full_detail,
-                    remove_button_text="Remove file",
-                    remove_tooltip="Remove this label file from the import.",
-                    detail_tooltip=full_detail,
+                    full_detail,
+                    compact_detail,
                     compact=dense_rows,
-                    remove_callback=(
-                        lambda _checked=False, item=carrier_path: (
-                            self._remove_label_carrier(item)
-                        )
-                    )
+                    remove_tooltip="Remove this label file from the import.",
+                    remove_callback=partial(self._remove_label_carrier, carrier_path)
                     if carrier_path
                     else None,
                 )
@@ -68,16 +65,11 @@ class LoadLabelsStepMixin(WizardStepHost):
             layout.addWidget(
                 self._source_row(
                     title,
-                    (f"Loaded · {folder_name}" if folder_name else "Loaded")
-                    if dense_rows
-                    else full_detail,
-                    remove_button_text="Remove file",
-                    remove_tooltip="Remove this loaded label file from the import.",
-                    detail_tooltip=full_detail,
+                    full_detail,
+                    f"Loaded · {folder_name}" if folder_name else "Loaded",
                     compact=dense_rows,
-                    remove_callback=lambda _checked=False, item=source: (
-                        self._remove_label_source(item)
-                    ),
+                    remove_tooltip="Remove this loaded label file from the import.",
+                    remove_callback=partial(self._remove_label_source, source),
                 )
             )
 
@@ -129,23 +121,21 @@ class LoadLabelsStepMixin(WizardStepHost):
         remove_btn = QPushButton("Remove all from this folder")
         remove_btn.setObjectName("DataImportTertiaryButton")
         remove_btn.setToolTip("Remove this folder and all label files it contributed.")
-        remove_btn.clicked.connect(
-            lambda _checked=False, item=source: self._remove_label_source(item)
-        )
+        remove_btn.clicked.connect(partial(self._remove_label_source, source))
         layout.addWidget(remove_btn)
         return row
 
+    @staticmethod
     def _source_row(
-        self,
         title: str,
-        detail: str,
+        full_detail: str,
+        compact_detail: str,
         *,
-        remove_button_text: str = "Remove",
-        remove_tooltip: str = "Remove this loaded label source from the import.",
-        detail_tooltip: str | None = None,
-        compact: bool = False,
-        remove_callback: Any | None = None,
+        compact: bool,
+        remove_tooltip: str,
+        remove_callback: Callable[[], None] | None,
     ) -> QFrame:
+        detail = compact_detail if compact else full_detail
         row = QFrame()
         row.setObjectName("DataImportSourceRow")
         row.setProperty("dense", compact)
@@ -164,7 +154,7 @@ class LoadLabelsStepMixin(WizardStepHost):
         )
         detail_label.setObjectName("DataImportSourceDetail")
         detail_label.setWordWrap(not compact)
-        detail_label.setToolTip(detail_tooltip or detail)
+        detail_label.setToolTip(full_detail or detail)
         detail_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
@@ -184,7 +174,7 @@ class LoadLabelsStepMixin(WizardStepHost):
                 text_layout.addWidget(detail_label)
             layout.addLayout(text_layout, stretch=1)
         if remove_callback is not None:
-            remove_btn = QPushButton(remove_button_text)
+            remove_btn = QPushButton("Remove file")
             remove_btn.setObjectName("DataImportTertiaryButton")
             remove_btn.setToolTip(remove_tooltip)
             remove_btn.clicked.connect(remove_callback)

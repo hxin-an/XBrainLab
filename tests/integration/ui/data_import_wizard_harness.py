@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from pytestqt.exceptions import TimeoutError as QtBotTimeoutError
+from pytestqt.qtbot import QtBot
 
 from tests.integration.data_interpretation_support import execute_ok
 from tests.integration.ui.modal_helpers import visible_modal_dialog
@@ -125,16 +126,20 @@ def build_dataset_panel(qtbot: Any) -> tuple[DatasetHost, DatasetPanel, Any]:
     return host, panel, runtime
 
 
+def left_click(widget: QWidget) -> None:
+    QtBot.mouseClick(widget, Qt.MouseButton.LeftButton)
+
+
 def select_combo_data(combo: QComboBox, value: str) -> None:
     index = combo.findData(value)
     if index < 0:
         raise AssertionError(f"{combo.objectName()} does not offer {value!r}.")
     combo.setFocus()
-    QTest.mouseClick(combo, Qt.MouseButton.LeftButton)
-    QTest.keyClick(combo, Qt.Key.Key_Home)
+    left_click(combo)
+    QtBot.keyClick(combo, Qt.Key.Key_Home)
     for _ in range(index):
-        QTest.keyClick(combo, Qt.Key.Key_Down)
-    QTest.keyClick(combo, Qt.Key.Key_Return)
+        QtBot.keyClick(combo, Qt.Key.Key_Down)
+    QtBot.keyClick(combo, Qt.Key.Key_Return)
     combo.hidePopup()
     QApplication.processEvents()
     if combo.currentData() != value:
@@ -144,9 +149,9 @@ def select_combo_data(combo: QComboBox, value: str) -> None:
 
 
 def replace_line_edit_text(editor: QLineEdit, value: str) -> None:
-    QTest.mouseClick(editor, Qt.MouseButton.LeftButton)
-    QTest.keyClick(editor, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
-    QTest.keyClicks(editor, value)
+    left_click(editor)
+    QtBot.keyClick(editor, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+    QtBot.keyClicks(editor, value)
 
 
 def decision_value_text(label: QLabel) -> str:
@@ -210,7 +215,7 @@ def complete_bbci_internal_event_choices(
         )
         if button is None:
             raise AssertionError(f"Missing {action!r} control for GDF {code}.")
-        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        left_click(button)
         QApplication.processEvents()
 
     for code in ("768", "781", "785"):
@@ -234,12 +239,16 @@ def complete_bbci_internal_event_choices(
             raise AssertionError(f"BBCI class selector does not offer {class_name!r}.")
         selector.showPopup()
         view = selector.view()
-        if not QTest.qWaitForWindowExposed(view.window(), 1_000):
+        model = selector.model()
+        assert view is not None and model is not None
+        popup = view.window()
+        assert popup is not None
+        if not QTest.qWaitForWindowExposed(popup, 1_000):
             raise AssertionError("BBCI class dropdown did not become visible.")
-        model_index = selector.model().index(index, 0)
+        model_index = model.index(index, 0)
         view.scrollTo(model_index)
         QApplication.processEvents()
-        QTest.mouseClick(
+        QtBot.mouseClick(
             view.viewport(),
             Qt.MouseButton.LeftButton,
             pos=view.visualRect(model_index).center(),
@@ -256,12 +265,12 @@ def choose_eeg_source(modal: EegSourceChooserDialog, source: str) -> None:
     picker = (
         modal.choose_folder_button if source == "folder" else modal.choose_files_button
     )
-    QTest.mouseClick(picker, Qt.MouseButton.LeftButton)
+    left_click(picker)
     button = modal.button_box.button(QDialogButtonBox.StandardButton.Ok)
     assert button is not None and button.isEnabled(), (
         "Import Data lost the selected EEG source"
     )
-    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    left_click(button)
 
 
 def continue_bids_subjects(modal: BidsSubjectSelectionDialog, trace: list[str]) -> None:
@@ -272,7 +281,7 @@ def continue_bids_subjects(modal: BidsSubjectSelectionDialog, trace: list[str]) 
         "BIDS subject selection cannot continue"
     )
     trace.append("select BIDS subjects: " + ", ".join(selected))
-    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    left_click(button)
 
 
 def confirm_dataset_resources(modal: QMessageBox, trace: list[str]) -> None:
@@ -282,7 +291,7 @@ def confirm_dataset_resources(modal: QMessageBox, trace: list[str]) -> None:
             f"Unexpected message box: {modal.windowTitle()}: {modal.text()}"
         )
     trace.append("confirm resource check")
-    QTest.mouseClick(yes, Qt.MouseButton.LeftButton)
+    left_click(yes)
 
 
 @dataclass
@@ -336,7 +345,7 @@ class SuggestedLabelWizardDriver:
                     )
                     return
                 self.phase += 1
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
+                left_click(modal.next_button)
                 return
             if modal.step_stack.currentIndex() != 4:
                 return
@@ -350,7 +359,7 @@ class SuggestedLabelWizardDriver:
                 )
                 return
             self.phase = 5
-            QTest.mouseClick(modal.apply_button, Qt.MouseButton.LeftButton)
+            left_click(modal.apply_button)
         except Exception as exc:
             self._fail(f"{type(exc).__name__}: {exc}", modal)
 

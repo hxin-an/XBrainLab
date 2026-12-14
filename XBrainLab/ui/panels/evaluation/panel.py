@@ -456,26 +456,19 @@ class EvaluationPanel(BasePanel):
                     "Evaluation background query returned an invalid result: %s",
                     type(result).__name__,
                 )
-                self._active_model_summary_request = None
-                self._show_async_query_failure()
-                return
-            if result.failed:
+            elif result.failed:
                 logger.error(
                     "Evaluation background query failed: %s",
                     getattr(result, "error_message", None)
                     or getattr(result, "message", "")
                     or "No diagnostic message was provided.",
                 )
-                self._active_model_summary_request = None
-                self._show_async_query_failure()
+            elif self._accept_model_summary(result, summary_identity):
+                self._invalidate_model_summary_request()
+                if callable(on_ready):
+                    on_ready()
                 return
-            if not self._accept_model_summary(result, summary_identity):
-                self._active_model_summary_request = None
-                self._show_async_query_failure()
-                return
-            self._active_model_summary_request = None
-            if callable(on_ready):
-                on_ready()
+            self._fail_model_summary_request()
 
         def _handle_error(error: tuple) -> None:
             if self._active_model_summary_request is not request:
@@ -484,8 +477,7 @@ class EvaluationPanel(BasePanel):
                 "Evaluation background query raised: %s\n%s",
                 *worker_error_details(error),
             )
-            self._active_model_summary_request = None
-            self._show_async_query_failure()
+            self._fail_model_summary_request()
 
         started = execute_application_command_async(
             self,
@@ -497,15 +489,16 @@ class EvaluationPanel(BasePanel):
             runtime=self._action_port,
         )
         if not started and self._active_model_summary_request is request:
-            self._active_model_summary_request = None
+            self._invalidate_model_summary_request()
         return started
 
     def _invalidate_model_summary_request(self) -> None:
         """Make every already-dispatched model-summary callback stale."""
         self._active_model_summary_request = None
 
-    def _show_async_query_failure(self) -> None:
+    def _fail_model_summary_request(self) -> None:
         """Publish a stable terminal state without exposing backend diagnostics."""
+        self._invalidate_model_summary_request()
         self.summary_text.setText(MODEL_SUMMARY_LOAD_FAILED_TEXT)
 
     def _accept_application_summary(self, result: CommandResult) -> bool:
@@ -669,7 +662,7 @@ class EvaluationPanel(BasePanel):
             return
         render_data = render.data
         if render_data.evaluation_split != split:
-            self._show_evaluation_render_unavailable(
+            self._show_render_placeholder(
                 "The selected split changed while Evaluation was updating."
             )
             return
@@ -698,9 +691,11 @@ class EvaluationPanel(BasePanel):
         if cached is not None and cached.request.same_target(request):
             return cached
         if self._request_evaluation_render(request):
-            self._show_evaluation_render_loading()
+            self._show_render_placeholder(
+                "Preparing the Evaluation result...", loading=True
+            )
         else:
-            self._show_evaluation_render_unavailable(
+            self._show_render_placeholder(
                 "The Evaluation result could not start in the background. "
                 "Refresh Evaluation and try again."
             )
@@ -798,7 +793,7 @@ class EvaluationPanel(BasePanel):
             self._evaluation_render = result
             self.update_views()
         else:
-            self._show_evaluation_render_unavailable(EVALUATION_LOAD_FAILED_TEXT)
+            self._show_render_placeholder(EVALUATION_LOAD_FAILED_TEXT)
 
     def _on_evaluation_render_error(
         self, job: _EvaluationRenderJob, error: tuple
@@ -820,18 +815,18 @@ class EvaluationPanel(BasePanel):
                 diagnostics.get("evaluation_final_unavailable") is True
                 or diagnostics.get("evaluation_split_unavailable") is True
             ):
-                self._show_evaluation_render_unavailable(str(value))
+                self._show_render_placeholder(str(value))
                 return
             if (
                 diagnostics.get("evaluation_render_stale") is True
                 and diagnostics.get("retryable") is True
             ):
                 self.mark_refresh_dirty()
-                self._show_evaluation_render_unavailable(str(value))
+                self._show_render_placeholder(str(value))
                 return
         logger.error("Evaluation render publication failed: %s", value)
         self.mark_refresh_dirty()
-        self._show_evaluation_render_unavailable(EVALUATION_LOAD_FAILED_TEXT)
+        self._show_render_placeholder(EVALUATION_LOAD_FAILED_TEXT)
 
     def _on_evaluation_render_finished(self, job: _EvaluationRenderJob) -> None:
         if job is not self._render_job:
@@ -878,21 +873,13 @@ class EvaluationPanel(BasePanel):
         except PreconditionError:
             return None
 
-    def _show_evaluation_render_unavailable(self, message: str) -> None:
-        """Show one stable, user-facing reason for inadmissible final metrics."""
+    def _show_render_placeholder(self, message: str, *, loading: bool = False) -> None:
+        """Remove prior results and keep summary tabs available while loading."""
         self._evaluation_render = None
         self._clear_metric_views()
         self.no_data_label.setText(message)
         self.plot_stack.setCurrentIndex(1)
-        self.bottom_tabs.setVisible(False)
-
-    def _show_evaluation_render_loading(self) -> None:
-        """Replace prior metrics while one All Folds publication is prepared."""
-        self._evaluation_render = None
-        self._clear_metric_views()
-        self.no_data_label.setText("Preparing the Evaluation result...")
-        self.plot_stack.setCurrentIndex(1)
-        self.bottom_tabs.setVisible(True)
+        self.bottom_tabs.setVisible(loading)
 
     def _on_percentage_toggled(self, _checked: bool) -> None:
         """Redraw only the matrix; summary metrics remain raw values."""
@@ -1136,57 +1123,34 @@ class EvaluationPanel(BasePanel):
         self.no_data_label.setStyleSheet(f"color: {Theme.TEXT_MUTED}; font-size: 11pt;")
         self.plot_stack.addWidget(self.no_data_label)
 
-        # Model Selection
-        self.model_combo = ElidingComboBox()
-        self.model_combo.setMinimumWidth(110)
-        self.model_combo.setMaximumWidth(240)
-        self.model_combo.setMinimumContentsLength(20)
-        self.model_combo.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon,
-        )
-        self.model_combo.setSizePolicy(
-            QSizePolicy.Policy.Preferred,
-            QSizePolicy.Policy.Fixed,
-        )
-        self.model_combo.setStyleSheet(
-            f"{Stylesheets.COMBO_BOX}\nQComboBox {{ min-width: 100px; }}"
-        )
-        model_view = self.model_combo.view()
-        if model_view is not None:
-            model_view.setTextElideMode(Qt.TextElideMode.ElideRight)
+        def selector(
+            minimum: int,
+            maximum: int,
+            *,
+            content_length: int | None = None,
+            css_minimum: int = 100,
+        ) -> ElidingComboBox:
+            combo = ElidingComboBox()
+            combo.setMinimumWidth(minimum)
+            combo.setMaximumWidth(maximum)
+            if content_length is not None:
+                combo.setMinimumContentsLength(content_length)
+                combo.setSizeAdjustPolicy(
+                    QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+                )
+            combo.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            combo.setStyleSheet(
+                f"{Stylesheets.COMBO_BOX}\nQComboBox {{ min-width: {css_minimum}px; }}"
+            )
+            if content_length is not None and (view := combo.view()) is not None:
+                view.setTextElideMode(Qt.TextElideMode.ElideRight)
+            return combo
+
+        self.model_combo = selector(110, 240, content_length=20)
         self.model_combo.currentIndexChanged.connect(self.on_model_changed)
-
-        # Run Selection
-        self.run_combo = ElidingComboBox()
-        self.run_combo.setMinimumWidth(140)
-        self.run_combo.setMaximumWidth(240)
-        self.run_combo.setMinimumContentsLength(18)
-        self.run_combo.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon,
-        )
-        self.run_combo.setSizePolicy(
-            QSizePolicy.Policy.Preferred,
-            QSizePolicy.Policy.Fixed,
-        )
-        self.run_combo.setStyleSheet(
-            f"{Stylesheets.COMBO_BOX}\nQComboBox {{ min-width: 100px; }}"
-        )
-        run_view = self.run_combo.view()
-        if run_view is not None:
-            run_view.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.run_combo = selector(140, 240, content_length=18)
         self.run_combo.currentIndexChanged.connect(self._on_run_changed)
-
-        # Prediction split selection
-        self.split_combo = ElidingComboBox()
-        self.split_combo.setMinimumWidth(80)
-        self.split_combo.setMaximumWidth(130)
-        self.split_combo.setSizePolicy(
-            QSizePolicy.Policy.Preferred,
-            QSizePolicy.Policy.Fixed,
-        )
-        self.split_combo.setStyleSheet(
-            f"{Stylesheets.COMBO_BOX}\nQComboBox {{ min-width: 70px; }}"
-        )
+        self.split_combo = selector(80, 130, css_minimum=70)
         self.split_combo.currentIndexChanged.connect(self.update_views)
 
         for combo in (self.model_combo, self.run_combo, self.split_combo):
@@ -1347,8 +1311,7 @@ class EvaluationPanel(BasePanel):
             self.contentsRect().height() < COMPACT_HEIGHT_BREAKPOINT
             and self._charts_are_tabbed
         )
-        compact_margins = self._charts_are_tabbed or compact_height
-        if compact_margins:
+        if self._charts_are_tabbed:
             self.left_layout.setContentsMargins(12, 12, 12, 12)
             self.left_layout.setSpacing(0 if compact_height else 12)
             self.plots_layout.setContentsMargins(6, 20, 6, 10)
@@ -1356,46 +1319,34 @@ class EvaluationPanel(BasePanel):
             self.left_layout.setContentsMargins(20, 20, 20, 20)
             self.left_layout.setSpacing(20)
             self.plots_layout.setContentsMargins(10, 20, 10, 10)
-        if compact_height:
-            self._move_details_into_chart_tabs()
+        self._set_details_in_chart_tabs(compact_height)
+
+    def _set_details_in_chart_tabs(self, compact: bool) -> None:
+        """Move both detail pages together, preserving Qt's tab-change order."""
+        if compact == self._details_in_chart_tabs:
+            return
+        source, target = self.bottom_tabs, self.chart_tabs
+        if not compact:
+            source, target = target, source
+        for page in (self.metrics_tab, self.summary_tab):
+            index = source.indexOf(page)
+            if index >= 0:
+                source.removeTab(index)
+        if self.chart_tabs.count() >= 2:
+            self.chart_tabs.setTabText(0, "Matrix" if compact else "Confusion Matrix")
+            self.chart_tabs.setTabText(1, "Class" if compact else "Per-Class Metrics")
+        tab_bar = self.chart_tabs.tabBar()
+        if tab_bar is not None:
+            tab_bar.setStyleSheet(
+                "QTabBar::tab { padding: 4px 3px; min-width: 0; }" if compact else ""
+            )
+        target.addTab(self.metrics_tab, "Metrics" if compact else "Metrics Summary")
+        target.addTab(self.summary_tab, "Model" if compact else "Model Summary")
+        if compact:
+            self.bottom_tabs.hide()
         else:
-            self._restore_detail_tabs()
-
-    def _move_details_into_chart_tabs(self) -> None:
-        if self._details_in_chart_tabs:
-            return
-        for page in (self.metrics_tab, self.summary_tab):
-            index = self.bottom_tabs.indexOf(page)
-            if index >= 0:
-                self.bottom_tabs.removeTab(index)
-        if self.chart_tabs.count() >= 2:
-            self.chart_tabs.setTabText(0, "Matrix")
-            self.chart_tabs.setTabText(1, "Class")
-        tab_bar = self.chart_tabs.tabBar()
-        if tab_bar is not None:
-            tab_bar.setStyleSheet("QTabBar::tab { padding: 4px 3px; min-width: 0; }")
-        self.chart_tabs.addTab(self.metrics_tab, "Metrics")
-        self.chart_tabs.addTab(self.summary_tab, "Model")
-        self.bottom_tabs.hide()
-        self._details_in_chart_tabs = True
-
-    def _restore_detail_tabs(self) -> None:
-        if not self._details_in_chart_tabs:
-            return
-        for page in (self.metrics_tab, self.summary_tab):
-            index = self.chart_tabs.indexOf(page)
-            if index >= 0:
-                self.chart_tabs.removeTab(index)
-        if self.chart_tabs.count() >= 2:
-            self.chart_tabs.setTabText(0, "Confusion Matrix")
-            self.chart_tabs.setTabText(1, "Per-Class Metrics")
-        tab_bar = self.chart_tabs.tabBar()
-        if tab_bar is not None:
-            tab_bar.setStyleSheet("")
-        self.bottom_tabs.addTab(self.metrics_tab, "Metrics Summary")
-        self.bottom_tabs.addTab(self.summary_tab, "Model Summary")
-        self.bottom_tabs.setVisible(self.plot_stack.currentIndex() == 0)
-        self._details_in_chart_tabs = False
+            self.bottom_tabs.setVisible(self.plot_stack.currentIndex() == 0)
+        self._details_in_chart_tabs = compact
 
     def _update_chart_layout(self) -> None:
         if not hasattr(self, "chart_tabs"):
@@ -1421,7 +1372,7 @@ class EvaluationPanel(BasePanel):
             self.charts_layout.addWidget(self.chart_tabs, stretch=1)
             self.chart_tabs.show()
         else:
-            self._restore_detail_tabs()
+            self._set_details_in_chart_tabs(False)
             self.charts_layout.removeWidget(self.chart_tabs)
             while self.chart_tabs.count():
                 self.chart_tabs.removeTab(0)

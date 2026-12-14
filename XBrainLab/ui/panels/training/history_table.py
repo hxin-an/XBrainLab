@@ -133,27 +133,7 @@ class TrainingHistoryTable(QTableWidget):
             for i in range(self.columnCount()):
                 header.setSectionResizeMode(i, QHeaderView.ResizeMode.Interactive)
 
-        header_metrics = (
-            header.fontMetrics() if header is not None else self.fontMetrics()
-        )
-        content_widths: list[int] = []
-        minimum_widths: list[int] = []
-        for column, preferred_width in enumerate(self.BASE_COLUMN_WIDTHS):
-            header_item = self.horizontalHeaderItem(column)
-            header_text = (
-                header_item.text() if header_item is not None else header_labels[column]
-            )
-            readable_width = (
-                header_metrics.horizontalAdvance(header_text) + self.HEADER_PADDING
-            )
-            minimum_widths.append(readable_width)
-            width = max(preferred_width, readable_width)
-            content_widths.append(width)
-            self.setColumnWidth(column, width)
-
-        self._content_column_widths = content_widths
-        self._minimum_column_widths = minimum_widths
-        self._minimum_content_width = sum(minimum_widths)
+        self._measure_columns(initial_labels=header_labels)
 
         if header:
             header.setStretchLastSection(False)
@@ -346,56 +326,45 @@ class TrainingHistoryTable(QTableWidget):
 
         self.setProperty("terminalTrainingDevices", terminal_devices)
 
-        self._fit_key_columns_to_content()
+        self._measure_columns()
+        self._fit_columns_to_viewport()
         self._sync_content_height()
 
-    def _fit_key_columns_to_content(self) -> None:
-        """Keep identity text readable, then use spare width without scrolling."""
-        content_widths: list[int] = list(self.BASE_COLUMN_WIDTHS)
-        minimum_widths: list[int] = [0] * self.columnCount()
+    def _measure_columns(self, *, initial_labels: list[str] | None = None) -> None:
+        """Seed widths from headers, then include visible text on history refresh."""
         header = self.horizontalHeader()
-        header_metrics = (
-            header.fontMetrics() if header is not None else self.fontMetrics()
-        )
+        metrics = self.fontMetrics()
+        header_metrics = header.fontMetrics() if header is not None else metrics
+        minimum_widths: list[int] = []
+        content_widths: list[int] = list(self.BASE_COLUMN_WIDTHS)
         for column in range(self.columnCount()):
             item = self.horizontalHeaderItem(column)
-            header_text = item.text() if item is not None else ""
-            minimum_widths[column] = (
-                header_metrics.horizontalAdvance(header_text) + self.HEADER_PADDING
-            )
-        for column in range(self.columnCount()):
-            required_width = minimum_widths[column]
-            for row in range(self.rowCount()):
-                item = self.item(row, column)
-                if item is None:
-                    continue
-                required_width = max(
-                    required_width,
-                    self.fontMetrics().horizontalAdvance(item.text())
-                    + self.KEY_COLUMN_PADDING,
-                )
-            if column < len(self.KEY_COLUMN_MAX_CHARACTERS):
-                # Cap unusually long identity values by a font-relative character
-                # budget. A fixed pixel cap clips ordinary names under Windows DPI
-                # and font metrics even though horizontal scrolling is available.
-                max_width = (
-                    self.fontMetrics().averageCharWidth()
-                    * self.KEY_COLUMN_MAX_CHARACTERS[column]
-                    + self.KEY_COLUMN_PADDING
-                )
-                required_width = min(
-                    required_width,
-                    max_width,
-                )
-            minimum_widths[column] = required_width
-            content_widths[column] = max(
-                content_widths[column],
-                required_width,
-            )
+            fallback = initial_labels[column] if initial_labels is not None else ""
+            text = item.text() if item is not None else fallback
+            required = header_metrics.horizontalAdvance(text) + self.HEADER_PADDING
+            if initial_labels is None:
+                for row in range(self.rowCount()):
+                    cell = self.item(row, column)
+                    if cell is not None:
+                        required = max(
+                            required,
+                            metrics.horizontalAdvance(cell.text())
+                            + self.KEY_COLUMN_PADDING,
+                        )
+                if column < len(self.KEY_COLUMN_MAX_CHARACTERS):
+                    # A fixed pixel cap clips ordinary names under Windows DPI.
+                    cap = (
+                        metrics.averageCharWidth()
+                        * self.KEY_COLUMN_MAX_CHARACTERS[column]
+                    )
+                    required = min(required, cap + self.KEY_COLUMN_PADDING)
+            minimum_widths.append(required)
+            content_widths[column] = max(content_widths[column], required)
+            if initial_labels is not None:
+                self.setColumnWidth(column, content_widths[column])
         self._content_column_widths = content_widths
         self._minimum_column_widths = minimum_widths
         self._minimum_content_width = sum(minimum_widths)
-        self._fit_columns_to_viewport()
 
     @staticmethod
     def _shrink_widths_to_fit(

@@ -1,10 +1,11 @@
 import threading
+from collections.abc import Callable
 from dataclasses import replace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
-from PyQt6.QtCore import QPoint, QRect, Qt, QTimer
+from PyQt6.QtCore import QPoint, QRect, QSignalBlocker, Qt, QTimer
 from PyQt6.QtGui import QColor, QPalette
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -39,6 +40,7 @@ from XBrainLab.backend.application.view_publication import ApplicationViewStore
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import TrainingReadBoundary, TrainingStateToken
 from XBrainLab.ui.application_capabilities import ApplicationUiRuntime
+from XBrainLab.ui.core.worker import PythonThreadWorker
 from XBrainLab.ui.panels.evaluation.confusion_matrix import ConfusionMatrixWidget
 from XBrainLab.ui.panels.evaluation.metrics_bar_chart import MetricsBarChartWidget
 from XBrainLab.ui.panels.evaluation.metrics_table import MetricsTableWidget
@@ -98,47 +100,29 @@ def _assert_controls_are_contained_and_disjoint(panel: EvaluationPanel) -> None:
         assert all(not rect.intersects(other) for other in rects[index + 1 :])
 
 
-def test_evaluation_panel_layout(qtbot):
-    """Test the layout of the redesigned EvaluationPanel."""
+def _show_evaluation(qtbot, width, height, *, settle_ms):
     panel = EvaluationPanel()
     qtbot.addWidget(panel)
-    panel.resize(1000, 720)
+    panel.resize(width, height)
     panel.show()
-    qtbot.wait(50)
+    qtbot.wait(settle_ms)
+    return panel
 
-    # Check Splitter (Should be None now)
-    splitter = panel.findChild(QSplitter)
-    assert splitter is None
 
-    # Check Groups existence
+def test_evaluation_panel_layout(qtbot):
+    """Test the layout of the redesigned EvaluationPanel."""
+    panel = _show_evaluation(qtbot, 1000, 720, settle_ms=50)
+
+    assert panel.findChild(QSplitter) is None
     groups = panel.findChildren(QGroupBox)
-    assert len(groups) >= 2  # Matrix + Metrics (and possibly others inside sidebar)
-
-    # Check Matrix Widget
-    matrix_widget = panel.findChild(ConfusionMatrixWidget)
-    assert matrix_widget is not None
-
-    # Check Bar Chart Widget
-    bar_chart = panel.findChild(MetricsBarChartWidget)
-    assert bar_chart is not None
-
-    # Check Metrics Table
-    metrics_table = panel.findChild(MetricsTableWidget)
-    assert metrics_table is not None
-
-    # Check Actions Group (Should be Removed)
-    action_group = next((g for g in groups if g.title() == "ACTIONS"), None)
-    assert action_group is None
-
-    # Check Toolbar Controls
-    model_combo = panel.model_combo
-    run_combo = panel.run_combo
-    chk_percentage = panel.chk_percentage
-
-    assert isinstance(model_combo, QComboBox)
-    assert isinstance(run_combo, QComboBox)
-    assert isinstance(chk_percentage, QCheckBox)
-
+    assert len(groups) >= 2
+    assert all(group.title() != "ACTIONS" for group in groups)
+    assert panel.findChild(ConfusionMatrixWidget) is panel.matrix_widget
+    assert panel.findChild(MetricsBarChartWidget) is panel.bar_chart
+    assert panel.findChild(MetricsTableWidget) is panel.metrics_table
+    assert isinstance(panel.model_combo, QComboBox)
+    assert isinstance(panel.run_combo, QComboBox)
+    assert isinstance(panel.chk_percentage, QCheckBox)
     assert hasattr(panel, "evaluation_controls_bar")
     plots_group = next(group for group in groups if group.title() == "EVALUATION PLOTS")
     plots_layout = plots_group.layout()
@@ -164,8 +148,28 @@ def test_evaluation_tabs_do_not_draw_platform_base_line(qtbot):
     panel = EvaluationPanel(parent=None)
     qtbot.addWidget(panel)
 
-    assert panel.chart_tabs.tabBar().drawBase() is False
-    assert panel.bottom_tabs.tabBar().drawBase() is False
+    for tabs in (panel.chart_tabs, panel.bottom_tabs):
+        bar = tabs.tabBar()
+        assert bar is not None and not bar.drawBase()
+
+
+def _metric_text(table: MetricsTableWidget, row: int, column: int):
+    item = table.item(row, column)
+    assert item is not None, f"Missing metric at ({row}, {column})"
+    return item.text()
+
+
+def _metric_cells(table: MetricsTableWidget):
+    return [
+        _metric_text(table, row, column)
+        for row in range(table.rowCount())
+        for column in range(table.columnCount())
+    ]
+
+
+def _matrix_cells(matrix: ConfusionMatrixWidget):
+    assert matrix.fig is not None
+    return [text.get_text() for text in matrix.fig.axes[0].texts]
 
 
 def test_evaluation_metric_views_use_dataset_class_names(qtbot):
@@ -183,8 +187,8 @@ def test_evaluation_metric_views_use_dataset_class_names(qtbot):
         "Left hand",
         "Right hand",
     ]
-    assert table.item(0, 0).text() == "Left hand"
-    assert table.item(1, 0).text() == "Right hand"
+    assert _metric_text(table, 0, 0) == "Left hand"
+    assert _metric_text(table, 1, 0) == "Right hand"
 
 
 def test_confusion_matrix_keeps_long_labels_readable_at_minimum_canvas(qtbot):
@@ -281,6 +285,19 @@ def test_evaluation_controls_are_compact_toolbar(qtbot):
     assert split_pos.x() < percentage_pos.x()
 
 
+def _set_toolbar_labels(panel: EvaluationPanel, model: str, run: str, split: str):
+    with (
+        QSignalBlocker(panel.model_combo),
+        QSignalBlocker(panel.run_combo),
+        QSignalBlocker(panel.split_combo),
+    ):
+        panel.model_combo.addItem(model, EvaluationPlanIdentity(0))
+        panel.run_combo.addItem(
+            run, EvaluationRunIdentity(EvaluationPlanIdentity(0), 0)
+        )
+        panel.split_combo.addItem(split, split.lower())
+
+
 @pytest.mark.parametrize("width", [520, 440])
 def test_evaluation_controls_reflow_and_preserve_long_selection_tooltips(qtbot, width):
     panel = EvaluationPanel(parent=None)
@@ -292,15 +309,7 @@ def test_evaluation_controls_reflow_and_preserve_long_selection_tooltips(qtbot, 
     long_run = (
         "Run 1 (Finished, best validation accuracy across all validation sessions)"
     )
-    panel.model_combo.blockSignals(True)
-    panel.run_combo.blockSignals(True)
-    panel.split_combo.blockSignals(True)
-    panel.model_combo.addItem(long_model, object())
-    panel.run_combo.addItem(long_run, object())
-    panel.split_combo.addItem("Validation", "validation")
-    panel.model_combo.blockSignals(False)
-    panel.run_combo.blockSignals(False)
-    panel.split_combo.blockSignals(False)
+    _set_toolbar_labels(panel, long_model, long_run, "Validation")
 
     panel.show()
     panel.setFixedWidth(width)
@@ -324,16 +333,10 @@ def test_evaluation_controls_reflow_and_preserve_long_selection_tooltips(qtbot, 
 def test_evaluation_controls_wrap_before_assistant_dock_clips_common_values(qtbot):
     panel = EvaluationPanel(parent=None)
     qtbot.addWidget(panel)
-    panel.model_combo.blockSignals(True)
-    panel.run_combo.blockSignals(True)
-    panel.split_combo.blockSignals(True)
     model_label = "Fold 2 (EEGNet with constrained assistant dock width)"
-    panel.model_combo.addItem(model_label, object())
-    panel.run_combo.addItem("Run 2 — long descriptive result label", "run-2")
-    panel.split_combo.addItem("Test", "test")
-    panel.model_combo.blockSignals(False)
-    panel.run_combo.blockSignals(False)
-    panel.split_combo.blockSignals(False)
+    _set_toolbar_labels(
+        panel, model_label, "Run 2 — long descriptive result label", "Test"
+    )
 
     panel.setFixedWidth(640)
     panel.resize(640, 620)
@@ -356,11 +359,7 @@ def test_evaluation_controls_wrap_before_assistant_dock_clips_common_values(qtbo
 
 
 def test_evaluation_charts_use_tabs_when_assistant_reduces_content_width(qtbot):
-    panel = EvaluationPanel(parent=None)
-    qtbot.addWidget(panel)
-    panel.resize(760, 700)
-    panel.show()
-    qtbot.wait(50)
+    panel = _show_evaluation(qtbot, 760, 700, settle_ms=50)
 
     chart_tabs = panel.findChild(QTabWidget, "EvaluationChartTabs")
 
@@ -381,12 +380,7 @@ def test_evaluation_charts_use_tabs_when_assistant_reduces_content_width(qtbot):
 def test_evaluation_keeps_data_summary_in_fixed_right_sidebar_across_widths(
     qtbot,
 ):
-    panel = EvaluationPanel(parent=None)
-    qtbot.addWidget(panel)
-
-    panel.resize(760, 700)
-    panel.show()
-    qtbot.wait(50)
+    panel = _show_evaluation(qtbot, 760, 700, settle_ms=50)
 
     assert panel.info_panel.parentWidget() is panel.right_panel
     assert panel.right_layout.indexOf(panel.info_panel) == 0
@@ -408,12 +402,7 @@ def test_evaluation_keeps_data_summary_in_fixed_right_sidebar_across_widths(
 
 def test_evaluation_compact_summary_moves_into_results_tabs(qtbot):
     """Extremely narrow content keeps both the plot and summary readable."""
-    panel = EvaluationPanel(parent=None)
-    qtbot.addWidget(panel)
-
-    panel.resize(440, 520)
-    panel.show()
-    qtbot.wait(80)
+    panel = _show_evaluation(qtbot, 440, 520, settle_ms=80)
 
     assert panel.right_panel.isHidden()
     assert panel.chart_tabs.indexOf(panel.info_panel) >= 0
@@ -431,11 +420,7 @@ def test_evaluation_compact_summary_moves_into_results_tabs(qtbot):
 
 
 def test_evaluation_preserves_readable_plot_height_at_product_minimum(qtbot):
-    panel = EvaluationPanel(parent=None)
-    qtbot.addWidget(panel)
-    panel.resize(440, 470)
-    panel.show()
-    qtbot.wait(80)
+    panel = _show_evaluation(qtbot, 440, 470, settle_ms=80)
 
     assert panel.chart_tabs.isVisible()
     assert panel.bottom_tabs.isVisible() is False
@@ -514,34 +499,24 @@ def test_metrics_table_has_no_initial_selection_after_refresh(qtbot):
 def test_metrics_table_fits_small_result_without_empty_viewport(qtbot):
     table = MetricsTableWidget()
     qtbot.addWidget(table)
+    values = _per_class_metrics()[0]
     table.update_data(
-        {
-            index: {
-                "precision": 0.8,
-                "recall": 0.9,
-                "f1-score": 0.85,
-                "support": 10,
-            }
-            for index in range(4)
-        }
-        | {
-            "macro_avg": {
-                "precision": 0.8,
-                "recall": 0.9,
-                "f1-score": 0.85,
-                "support": 40,
-            }
-        }
+        {index: values.copy() for index in range(4)}
+        | {"macro_avg": dict(values, support=40)}
     )
     table.show()
     qtbot.wait(1)
 
-    last_row = table.visualItemRect(table.item(table.rowCount() - 1, 0))
-    unused_height = table.viewport().height() - last_row.bottom()
+    viewport = table.viewport()
+    scrollbar = table.verticalScrollBar()
+    last = table.item(table.rowCount() - 1, 0)
+    assert viewport is not None and scrollbar is not None and last is not None
+    last_row = table.visualItemRect(last)
+    unused_height = viewport.height() - last_row.bottom()
 
     assert last_row.isValid()
-    assert table.viewport().rect().contains(last_row)
-    assert not table.verticalScrollBar().isVisible()
+    assert viewport.rect().contains(last_row)
+    assert not scrollbar.isVisible()
     assert unused_height <= 4
 
 
@@ -695,11 +670,24 @@ class _EvaluationRenderFixture:
     """Supply detached numeric results and allow a test to block worker computation."""
 
     def __init__(self, **_ports):
-        self.render = _detached_render
+        self.commands: list[EvaluateCommand] = []
+        self.requests: list[EvaluationRenderRequest] = []
+        self.thread_ids: list[int] = []
+        self.render: Callable[
+            [EvaluationRenderRequest], EvaluationRenderPublication
+        ] = _detached_render
         self.publication = _application_publication()
 
     def publish(self, request):
+        self.requests.append(request)
+        self.thread_ids.append(threading.get_ident())
         return self.render(request)
+
+
+def _render_source(runtime) -> _EvaluationRenderFixture:
+    source = runtime.evaluation_render
+    assert isinstance(source, _EvaluationRenderFixture)
+    return source
 
 
 def _application_publication(
@@ -754,10 +742,10 @@ def _install_evaluation_read_side(monkeypatch, execute=None, *, host=None, **cat
             _EvaluationRenderFixture,
         )
         service = get_application_service(study)
-    source = service.evaluation_render
-    assert isinstance(source, _EvaluationRenderFixture)
+    source = _render_source(service)
 
     def query(command, **kwargs):
+        source.commands.append(command)
         if execute is not None:
             return execute(None, command, **kwargs)
         return _serialized_evaluation_result(
@@ -771,7 +759,7 @@ def _install_evaluation_read_side(monkeypatch, execute=None, *, host=None, **cat
 
 def _publish_revision(runtime, generation, **changes):
     publication = _application_publication(generation=generation, **changes)
-    runtime.evaluation_render.publication = publication
+    _render_source(runtime).publication = publication
     runtime.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, publication)
 
 
@@ -800,31 +788,15 @@ def _summary_identity(plan_index, run_index):
     )
 
 
-def _record_evaluation_queries(monkeypatch):
-    calls = []
-
-    def fake_execute(_panel, command, **_kwargs):
-        calls.append(command)
-        return _serialized_evaluation_result()
-
-    runtime = _install_evaluation_read_side(monkeypatch, fake_execute)
-    return runtime, calls
-
-
 def test_evaluation_panel_logic_uses_detached_identity_bound_render(
     qtbot,
     monkeypatch,
 ):
     """The panel stores identities and renders only detached publication data."""
-    runtime, calls = _record_evaluation_queries(monkeypatch)
+    runtime = _install_evaluation_read_side(monkeypatch)
+    calls = _render_source(runtime).commands
     main_thread_id = threading.get_ident()
-    render_thread_ids: list[int] = []
-
-    def capture_render_thread(request):
-        render_thread_ids.append(threading.get_ident())
-        return _detached_render(request)
-
-    runtime.evaluation_render.render = capture_render_thread
+    render_thread_ids = _render_source(runtime).thread_ids
     panel = _open_evaluation(qtbot, runtime)
     qtbot.waitUntil(lambda: panel.metrics_table.rowCount() == 3, timeout=1_000)
 
@@ -835,7 +807,7 @@ def test_evaluation_panel_logic_uses_detached_identity_bound_render(
     assert panel.run_combo.itemText(0) == "Run 1"
     assert isinstance(panel.run_combo.itemData(0), EvaluationRunIdentity)
     assert panel.metrics_table.rowCount() == 3
-    assert panel.metrics_table.item(0, 0).text() == "Left hand"
+    assert _metric_text(panel.metrics_table, 0, 0) == "Left hand"
     assert render_thread_ids
     assert all(thread_id != main_thread_id for thread_id in render_thread_ids)
     assert panel.split_combo.currentData() == "test"
@@ -849,10 +821,12 @@ def test_evaluation_panel_logic_uses_detached_identity_bound_render(
     assert calls[0] == EvaluateCommand()
     assert calls[1:] == [EvaluateCommand(summary_identity=_summary_identity(0, 0))]
 
-    panel.bar_chart.update_plot = MagicMock()
-    panel.run_combo.setCurrentIndex(1)
+    chart = panel.bar_chart
+    with patch.object(chart, "update_plot", wraps=chart.update_plot) as redraw:
+        panel.run_combo.setCurrentIndex(1)
     assert panel.metrics_table.rowCount() == 0
-    panel.bar_chart.update_plot.assert_called_with({})
+    redraw.assert_called_with({})
+    assert [text.get_text() for text in chart.ax.texts] == ["No Data Available"]
 
     panel.model_combo.setCurrentIndex(1)
     assert panel.model_combo.currentData() == EvaluationPlanIdentity(plan_index=1)
@@ -860,18 +834,26 @@ def test_evaluation_panel_logic_uses_detached_identity_bound_render(
 
 
 def _record_selection_requests(qtbot, monkeypatch, *, second_run_finished=False):
-    requests = []
     runtime = _install_evaluation_read_side(
         monkeypatch, second_run_finished=second_run_finished
     )
+    return _open_evaluation(qtbot, runtime), _render_source(runtime).requests
 
-    def capture_render(request):
-        requests.append(request)
-        return _detached_render(request)
 
-    runtime.evaluation_render.render = capture_render
-    panel = _open_evaluation(qtbot, runtime)
-    return panel, requests
+def _wait_for_cross_fold(
+    qtbot, panel: EvaluationPanel, requests: list[EvaluationRenderRequest], *, run=None
+):
+    def matches(request: EvaluationRenderRequest):
+        selection = request.selection
+        return isinstance(selection, EvaluationCrossFoldIdentity) and (
+            run is None or selection.run_index == run
+        )
+
+    qtbot.waitUntil(lambda: bool(requests) and matches(requests[-1]))
+    qtbot.waitUntil(
+        lambda: panel._evaluation_render is not None
+        and matches(panel._evaluation_render.request)
+    )
 
 
 def test_evaluation_panel_exposes_explicit_cross_fold_summary(
@@ -880,17 +862,7 @@ def test_evaluation_panel_exposes_explicit_cross_fold_summary(
 ):
     panel, requests = _record_selection_requests(qtbot, monkeypatch)
     panel.model_combo.setCurrentIndex(2)
-    qtbot.waitUntil(
-        lambda: bool(requests)
-        and isinstance(requests[-1].selection, EvaluationCrossFoldIdentity),
-    )
-    qtbot.waitUntil(
-        lambda: panel._evaluation_render is not None
-        and isinstance(
-            panel._evaluation_render.request.selection,
-            EvaluationCrossFoldIdentity,
-        ),
-    )
+    _wait_for_cross_fold(qtbot, panel, requests)
 
     assert panel.model_combo.currentText() == "All Folds"
     assert panel.run_combo.count() == 1
@@ -907,24 +879,19 @@ def test_same_trainer_append_preserves_selected_cross_fold_round(
     qtbot,
     monkeypatch,
 ) -> None:
-    catalog = {"fold_set_count": 1, "ready_fold_set_count": 1}
-    runtime = _install_evaluation_read_side(
-        monkeypatch,
-        lambda *_args, **_kwargs: _serialized_evaluation_result(
-            generation=runtime.get_view_publication().generation, **catalog
-        ),
-    )
-    assert isinstance(runtime.evaluation_render, _EvaluationRenderFixture)
-    runtime.evaluation_render.publication = _application_publication(
-        trainer_identity="trainer-1"
-    )
-    requests: list[EvaluationRenderRequest] = []
+    fold_set_count = ready_sets = 1
 
-    def capture_render(request: EvaluationRenderRequest):
-        requests.append(request)
-        return _detached_render(request)
+    def query(*_args, **_kwargs):
+        return _serialized_evaluation_result(
+            generation=source.publication.generation,
+            fold_set_count=fold_set_count,
+            ready_fold_set_count=ready_sets,
+        )
 
-    runtime.evaluation_render.render = capture_render
+    runtime = _install_evaluation_read_side(monkeypatch, query)
+    source = _render_source(runtime)
+    source.publication = _application_publication(trainer_identity="trainer-1")
+    requests = source.requests
     panel = _open_evaluation(qtbot, runtime)
     panel.model_combo.setCurrentIndex(panel.model_combo.findText("All Folds"))
     qtbot.waitUntil(
@@ -934,9 +901,8 @@ def test_same_trainer_append_preserves_selected_cross_fold_round(
     first_round_identity = panel.run_combo.currentData()
     assert isinstance(first_round_identity, EvaluationCrossFoldIdentity)
 
-    catalog["fold_set_count"] = 2
+    fold_set_count = 2
     for generation, ready_sets in [(5, 1), (6, 2)]:
-        catalog["ready_fold_set_count"] = ready_sets
         _publish_revision(runtime, generation, trainer_identity="trainer-1")
         qtbot.waitUntil(
             lambda target=generation: panel._application_generation == target
@@ -988,7 +954,7 @@ def test_all_folds_preparation_keeps_gui_responsive_and_drops_stale_result(
             events.append("prepared")
         return _detached_render(request)
 
-    runtime.evaluation_render.render = delayed_cross_fold_render
+    _render_source(runtime).render = delayed_cross_fold_render
     panel = _open_evaluation(qtbot, runtime)
 
     rendered_summaries = []
@@ -1039,7 +1005,7 @@ def _block_cross_fold_render(monkeypatch):
             release.wait(timeout=1.0)
         return _detached_render(request)
 
-    runtime.evaluation_render.render = blocking_render
+    _render_source(runtime).render = blocking_render
     return runtime, started, release
 
 
@@ -1055,7 +1021,7 @@ def _show_blocked_fold(qtbot, monkeypatch, *, host=None, visible=True):
     panel.model_combo.setCurrentIndex(panel.model_combo.findText("All Folds"))
     qtbot.waitUntil(started.is_set, timeout=1_000)
     operation_id = panel.evaluation_background_work_snapshot()["operation_id"]
-    assert operation_id
+    assert isinstance(operation_id, str) and operation_id
     return panel, runtime, release, operation_id
 
 
@@ -1078,7 +1044,7 @@ def test_all_folds_internal_cancel_releases_owned_worker_and_retry_publishes_new
     qtbot.waitUntil(panel.evaluation_background_work_idle, timeout=1_000)
 
     assert runtime.owned_work.active_snapshots() == ()
-    runtime.evaluation_render.render = _detached_render
+    _render_source(runtime).render = _detached_render
     panel.update_views()
     qtbot.waitUntil(
         lambda: panel._evaluation_render is not None
@@ -1087,13 +1053,14 @@ def test_all_folds_internal_cancel_releases_owned_worker_and_retry_publishes_new
     )
 
     render = panel._evaluation_render
+    assert render is not None
     assert render.generation == 4
     assert render.training_boundary.token.generation == 9
     assert render.split_specification_fingerprint == "split-specification-sha256"
     assert render.split_epoch_revision == 12
     np.testing.assert_equal(render.data.outputs, [[0.9, 0.1], [0.2, 0.8]])
-    assert panel.metrics_table.item(0, 0).text() == "Left hand"
-    assert panel.metrics_table.item(0, 4).text() == "20"
+    assert _metric_text(panel.metrics_table, 0, 0) == "Left hand"
+    assert _metric_text(panel.metrics_table, 0, 4) == "20"
     assert runtime.owned_work.active_snapshots() == ()
 
 
@@ -1105,6 +1072,7 @@ def test_all_folds_internal_operation_does_not_claim_product_status_surface(
     panel, runtime, release, _ = _show_blocked_fold(qtbot, monkeypatch, host=host)
 
     status_bar = host.statusBar()
+    assert status_bar is not None
     assert status_bar.property("operationId") is None
 
     release.set()
@@ -1143,7 +1111,7 @@ def test_cancelled_desktop_close_retries_real_evaluation_panel_render(
     assert panel.evaluation_background_work_idle() is False
 
     panel.cancel_evaluation_render_shutdown()
-    assert panel._render_job.pending is not None
+    assert panel._render_job is not None and panel._render_job.pending is not None
     release.set()
     qtbot.waitUntil(
         lambda: panel._evaluation_render is not None
@@ -1172,12 +1140,12 @@ def test_all_folds_worker_requeues_active_request_after_discarded_result(
     current = different_request
     monkeypatch.setattr(panel, "_current_evaluation_render_request", lambda: current)
     panel._on_evaluation_render_ready(job, _detached_render(request))
-    assert panel._render_job.result_seen is True
+    assert panel._render_job is job and job.result_seen is True
     assert panel._evaluation_render is None
 
     panel._request_evaluation_render(request)
 
-    assert panel._render_job.pending == request
+    assert panel._render_job is job and job.pending == request
 
     current = request
     submissions = []
@@ -1193,7 +1161,9 @@ def test_previous_evaluation_worker_cannot_publish_or_release_replacement(
     panel, request, old = _active_evaluation_render(qtbot, monkeypatch)
     monkeypatch.setattr(panel, "_current_evaluation_render_request", lambda: request)
     panel._render_job = current = replace(
-        old, worker=object(), operation_id="replacement"
+        old,
+        worker=PythonThreadWorker(_detached_render, request, name="replacement"),
+        operation_id="replacement",
     )
     panel._on_evaluation_render_ready(old, _detached_render(request))
     panel._on_evaluation_render_error(old, (RuntimeError, RuntimeError("stale"), ""))
@@ -1216,7 +1186,8 @@ def _active_evaluation_render(qtbot, monkeypatch, *, selection=None):
         split_specification_fingerprint="split-specification-sha256",
         split_epoch_revision=12,
     )
-    panel._render_job = _EvaluationRenderJob(object(), request, "active-render")
+    worker = PythonThreadWorker(_detached_render, request, name="active-render")
+    panel._render_job = _EvaluationRenderJob(worker, request, "active-render")
     return panel, request, panel._render_job
 
 
@@ -1263,19 +1234,7 @@ def test_cross_fold_run_selector_keeps_repeats_separate(qtbot, monkeypatch) -> N
     ] == ["Run 1", "Run 2"]
 
     panel.run_combo.setCurrentIndex(1)
-    qtbot.waitUntil(
-        lambda: bool(requests)
-        and isinstance(requests[-1].selection, EvaluationCrossFoldIdentity)
-        and requests[-1].selection.run_index == 1,
-    )
-    qtbot.waitUntil(
-        lambda: panel._evaluation_render is not None
-        and isinstance(
-            panel._evaluation_render.request.selection,
-            EvaluationCrossFoldIdentity,
-        )
-        and panel._evaluation_render.request.selection.run_index == 1,
-    )
+    _wait_for_cross_fold(qtbot, panel, requests, run=1)
 
     selection = requests[-1].selection
     assert isinstance(selection, EvaluationCrossFoldIdentity)
@@ -1303,7 +1262,8 @@ def test_evaluation_split_selector_requests_and_renders_the_exact_split(
         and panel._evaluation_render.data.evaluation_split == "training",
         timeout=1_000,
     )
-    assert panel.metrics_table.item(0, 4).text() == "30"
+    assert _metric_text(panel.metrics_table, 0, 4) == "30"
+    assert panel._evaluation_render is not None
     assert panel._evaluation_render.data.evaluation_split == "training"
 
 
@@ -1333,6 +1293,7 @@ def test_aggregate_offers_only_splits_saved_for_every_finished_run(
         panel.split_combo.itemData(index) for index in range(panel.split_combo.count())
     ] == ["test"]
     assert panel.split_combo.currentData() == "test"
+    assert panel._evaluation_render is not None
     assert panel._evaluation_render.data.evaluation_split == "test"
 
 
@@ -1378,8 +1339,7 @@ def test_evaluation_selectors_hide_incomplete_runs_and_folds(qtbot, monkeypatch)
     assert panel.run_combo.count() == 0
 
 
-def _rendered_evaluation_panel(qtbot, monkeypatch):
-    runtime = _install_evaluation_read_side(monkeypatch)
+def _rendered_evaluation_panel(qtbot, runtime):
     panel = _open_evaluation(qtbot, runtime)
     qtbot.waitUntil(
         lambda: panel._evaluation_render is not None
@@ -1390,29 +1350,38 @@ def _rendered_evaluation_panel(qtbot, monkeypatch):
 
 
 def test_invalid_evaluation_selection_clears_cached_split_render(qtbot, monkeypatch):
-    panel = _rendered_evaluation_panel(qtbot, monkeypatch)
+    panel = _rendered_evaluation_panel(
+        qtbot, _install_evaluation_read_side(monkeypatch)
+    )
     panel.run_combo.setCurrentIndex(1)
 
     assert panel._evaluation_render is None
-    panel.matrix_widget.update_plot = MagicMock()
-    panel.chk_percentage.setChecked(True)
-    panel.matrix_widget.update_plot.assert_not_called()
+    matrix = panel.matrix_widget
+    with patch.object(matrix, "update_plot", wraps=matrix.update_plot) as redraw:
+        panel.chk_percentage.setChecked(True)
+    redraw.assert_not_called()
 
 
 def test_show_percentages_redraws_only_the_confusion_matrix(qtbot, monkeypatch):
-    panel = _rendered_evaluation_panel(qtbot, monkeypatch)
+    panel = _rendered_evaluation_panel(
+        qtbot, _install_evaluation_read_side(monkeypatch)
+    )
     matrix = panel.matrix_widget
     with (
         patch.object(matrix, "update_plot", wraps=matrix.update_plot) as redraw,
-        patch.object(panel.metrics_table, "update_data") as metrics,
-        patch.object(panel.bar_chart, "update_plot") as bars,
+        patch.object(
+            panel.metrics_table, "update_data", wraps=panel.metrics_table.update_data
+        ) as metrics,
+        patch.object(
+            panel.bar_chart, "update_plot", wraps=panel.bar_chart.update_plot
+        ) as bars,
     ):
         panel.chk_percentage.setChecked(True)
 
     redraw.assert_called_once()
     metrics.assert_not_called()
     bars.assert_not_called()
-    assert [t.get_text() for t in matrix.fig.axes[0].texts] == [
+    assert _matrix_cells(matrix) == [
         "100.0%",
         "0.0%",
         "0.0%",
@@ -1427,33 +1396,17 @@ def test_noop_publication_keeps_visible_matrix_percentage_toggle_working(
     delivery,
 ):
     runtime = _install_evaluation_read_side(monkeypatch)
-    requests = []
-
-    def render(request):
-        requests.append(request)
-        return _detached_render(request)
-
-    runtime.evaluation_render.render = render
-    panel = _open_evaluation(qtbot, runtime)
-    qtbot.waitUntil(
-        lambda: panel._evaluation_render is not None
-        and panel.evaluation_background_work_idle(),
-        timeout=1_000,
-    )
-    metrics = [
-        panel.metrics_table.item(row, column).text()
-        for row in range(panel.metrics_table.rowCount())
-        for column in range(panel.metrics_table.columnCount())
-    ]
-    request_count = len(requests)
+    source = _render_source(runtime)
+    panel = _rendered_evaluation_panel(qtbot, runtime)
+    metrics = _metric_cells(panel.metrics_table)
+    request_count = len(source.requests)
     old_publication = runtime.get_view_publication()
-    assert isinstance(runtime.evaluation_render, _EvaluationRenderFixture)
     current = replace(
         old_publication,
         generation=old_publication.generation + 1,
         revision=old_publication.revision + 1,
     )
-    runtime.evaluation_render.publication = current
+    source.publication = current
     if delivery == "notification":
         runtime.notify(
             APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
@@ -1472,24 +1425,15 @@ def test_noop_publication_keeps_visible_matrix_percentage_toggle_working(
     ):
         panel.chk_percentage.setChecked(checked)
         assert panel.plot_stack.currentIndex() == 0
-        assert [
-            text.get_text() for text in panel.matrix_widget.fig.axes[0].texts
-        ] == expected_cells
-        assert [
-            panel.metrics_table.item(row, column).text()
-            for row in range(panel.metrics_table.rowCount())
-            for column in range(panel.metrics_table.columnCount())
-        ] == metrics
-    assert len(requests) == request_count
+        assert _matrix_cells(panel.matrix_widget) == expected_cells
+        assert _metric_cells(panel.metrics_table) == metrics
+    assert len(source.requests) == request_count
 
 
 def test_evaluation_panel_blocks_non_held_out_render_without_retrying(
     qtbot,
     monkeypatch,
 ):
-    def fake_execute(_panel, _command, **_kwargs):
-        return _serialized_evaluation_result()
-
     def unavailable_render(*_args, **_kwargs):
         raise PreconditionError(
             "Training-split metrics are diagnostics, not final evaluation.",
@@ -1499,8 +1443,8 @@ def test_evaluation_panel_blocks_non_held_out_render_without_retrying(
             },
         )
 
-    runtime = _install_evaluation_read_side(monkeypatch, fake_execute)
-    runtime.evaluation_render.render = unavailable_render
+    runtime = _install_evaluation_read_side(monkeypatch)
+    _render_source(runtime).render = unavailable_render
     panel = _open_evaluation(qtbot, runtime)
 
     assert panel.plot_stack.currentIndex() == 1
@@ -1512,6 +1456,8 @@ def test_evaluation_panel_blocks_non_held_out_render_without_retrying(
     assert panel.no_data_label.text() == (
         "Training-split metrics are diagnostics, not final evaluation."
     )
+    qtbot.waitUntil(panel.evaluation_background_work_idle, timeout=1_000)
+    assert len(_render_source(runtime).requests) == 1
     assert panel.bottom_tabs.isVisible() is False
     assert panel.split_combo.currentData() == "test"
 
@@ -1545,19 +1491,8 @@ def test_evaluation_panel_reuses_application_query_until_marked_dirty(
 
     def fake_execute(_panel, command, **_kwargs):
         calls.append(command)
-        return CommandResult.success_result(
-            command_name="evaluate",
-            message="No completed training runs are available for evaluation yet.",
-            state={},
-            changed_state=ChangedState(),
-            diagnostics={
-                "payload_type": "evaluation_summary",
-                "available": False,
-                "plans": [],
-                "evaluation_publication_generation": _kwargs[
-                    "expected_publication_generation"
-                ],
-            },
+        return _serialized_evaluation_result(
+            available=False, generation=_kwargs["expected_publication_generation"]
         )
 
     monkeypatch.setattr(
@@ -1764,7 +1699,8 @@ def test_evaluation_panel_does_not_sync_load_model_summary_when_worker_unavailab
 ):
     """Model Summary must not block the UI by falling back to sync service calls."""
 
-    runtime, calls = _record_evaluation_queries(monkeypatch)
+    runtime = _install_evaluation_read_side(monkeypatch)
+    calls = _render_source(runtime).commands
     monkeypatch.setattr(
         "XBrainLab.ui.panels.evaluation.panel.execute_application_command_async",
         lambda *_args, **_kwargs: False,
@@ -1776,6 +1712,13 @@ def test_evaluation_panel_does_not_sync_load_model_summary_when_worker_unavailab
     assert len(calls) == 1
     assert calls[0] == EvaluateCommand()
     assert "could not start in the background" in panel.summary_text.toPlainText()
+
+
+def _assert_empty_catalog(panel: EvaluationPanel):
+    assert panel.model_combo.count() == 0
+    assert panel.model_combo.isEnabled() is False
+    assert panel.model_combo.toolTip() == "No evaluation results available yet."
+    assert panel.run_combo.count() == 0
 
 
 def test_evaluation_panel_query_none_fails_closed(
@@ -1790,10 +1733,7 @@ def test_evaluation_panel_query_none_fails_closed(
     )
     panel = _open_evaluation(qtbot, parent=StudyHost())
 
-    assert panel.model_combo.count() == 0
-    assert panel.model_combo.isEnabled() is False
-    assert panel.model_combo.toolTip() == "No evaluation results available yet."
-    assert panel.run_combo.count() == 0
+    _assert_empty_catalog(panel)
 
 
 def test_evaluation_panel_rejects_non_identity_combo_state(
@@ -1804,11 +1744,17 @@ def test_evaluation_panel_rejects_non_identity_combo_state(
 
     panel = EvaluationPanel(parent=StudyHost())
     qtbot.addWidget(panel)
-    request_render = MagicMock(
-        side_effect=AssertionError("invalid selection must not request a render"),
-    )
-    monkeypatch.setattr(panel, "_request_evaluation_render", request_render)
-    stale_plan = MagicMock(spec=["get_name", "get_plans"])
+    submissions = []
+    monkeypatch.setattr(panel, "_request_evaluation_render", submissions.append)
+
+    class StalePlan:
+        def get_name(self):
+            pytest.fail("Foreign plan name was read")
+
+        def get_plans(self):
+            pytest.fail("Foreign plan contents were read")
+
+    stale_plan = StalePlan()
     panel.model_combo.clear()
     panel.model_combo.addItem("Fold 1: Stale Plan", stale_plan)
     panel.run_combo.clear()
@@ -1817,7 +1763,7 @@ def test_evaluation_panel_rejects_non_identity_combo_state(
     panel.metrics_table.setRowCount(1)
     panel.update_views()
 
-    request_render.assert_not_called()
+    assert submissions == []
     assert panel.metrics_table.rowCount() == 0
     assert panel.summary_text.toPlainText() == ""
 
@@ -1845,7 +1791,7 @@ def test_evaluation_panel_clears_metrics_when_detached_average_is_unavailable(
             )
         return _detached_render(request)
 
-    runtime.evaluation_render.render = render
+    _render_source(runtime).render = render
 
     panel = _open_evaluation(qtbot, parent=host)
     qtbot.waitUntil(
@@ -1881,10 +1827,7 @@ def test_evaluation_panel_clears_stale_plans_on_new_application_revision(
     _publish_revision(runtime, 5)
     qtbot.waitUntil(lambda: panel._last_application_revision == 5)
 
-    assert panel.model_combo.count() == 0
-    assert panel.model_combo.isEnabled() is False
-    assert panel.model_combo.toolTip() == "No evaluation results available yet."
-    assert panel.run_combo.count() == 0
+    _assert_empty_catalog(panel)
 
 
 @pytest.mark.parametrize(

@@ -12,14 +12,11 @@ import mne
 import numpy as np
 import pytest
 from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (
     QCheckBox,
-    QComboBox,
     QDialog,
     QFileDialog,
     QLabel,
-    QLineEdit,
     QMessageBox,
     QPushButton,
     QWidget,
@@ -30,8 +27,10 @@ from tests.integration.ui.data_import_wizard_harness import (
     SuggestedLabelWizardDriver,
     build_dataset_panel,
     choose_eeg_source,
+    complete_event_values,
     confirm_dataset_resources,
     install_file_chooser,
+    left_click,
     select_combo_data,
     wait_for_import_publication,
 )
@@ -51,6 +50,7 @@ from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
 from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
     EegSourceChooserDialog,
 )
+from XBrainLab.ui.panels.dataset.panel import DatasetPanel
 
 FIXTURE_ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "data"
 GDF_PATH = FIXTURE_ROOT / "A01T.gdf"
@@ -115,10 +115,21 @@ def test_import_busy_tracks_new_publication_without_disabling_cancel(
     assert sidebar.import_cancel_btn.isEnabled()
 
 
+def _assert_label_count(panel: DatasetPanel) -> None:
+    labels = panel.table.item(0, 6)
+    assert labels is not None and labels.text() == "Labels (288)"
+
+
 def _source_cues(source: mne.io.BaseRaw) -> np.ndarray:
     """Read the source independently of the product's reviewed label plan."""
     events, event_ids = mne.events_from_annotations(source, verbose=False)
-    selected_ids = {event_ids[code] for code in EXPECTED_TARGET_EVENT_CODES}
+    assert isinstance(event_ids, dict)
+    assert event_ids.keys() >= EXPECTED_TARGET_EVENT_CODES
+    selected_ids = {
+        value
+        for code, value in event_ids.items()
+        if code in EXPECTED_TARGET_EVENT_CODES
+    }
     cues = events[np.isin(events[:, 2], list(selected_ids))]
     assert len(cues) == 288
     return cues
@@ -251,7 +262,7 @@ def _complete_visible_external_label_controls(
         expected = event_code in EXPECTED_TARGET_EVENT_CODES
         if check.isChecked() != expected:
             dialog.scroll_area.ensureWidgetVisible(check)
-            QTest.mouseClick(check, Qt.MouseButton.LeftButton)
+            left_click(check)
 
     editor = dialog.event_value_editor
     if editor is None or not editor.isVisibleTo(dialog):
@@ -266,41 +277,16 @@ def _complete_visible_external_label_controls(
             "preview_carriers="
             f"{dialog.preview.get('label_carrier_preview')!r}."
         )
-    values = [
-        label.text()
-        for label in editor.findChildren(QLabel)
-        if label.objectName() == "DataImportValueDecisionValue"
-    ]
-    role_selectors = editor.findChildren(QComboBox, "EventValueRoleSelector")
-    use_selectors = editor.findChildren(QComboBox, "EventValueUseSelector")
-    class_editors = editor.findChildren(QLineEdit, "EventValueClassNameEditor")
-    if values != list(EXPECTED_CLASS_MAP):
-        raise AssertionError(f"Unexpected external label values: {values!r}.")
-    if not (
-        len(role_selectors) == len(use_selectors) == len(class_editors) == len(values)
-    ):
-        raise AssertionError("Event-value controls do not match the visible values.")
-
-    for raw_value, role_selector, use_selector, class_editor in zip(
-        values,
-        role_selectors,
-        use_selectors,
-        class_editors,
-        strict=True,
-    ):
-        dialog.scroll_area.ensureWidgetVisible(role_selector)
-        select_combo_data(role_selector, "stimulus")
-        select_combo_data(use_selector, "class")
-        QTest.mouseClick(class_editor, Qt.MouseButton.LeftButton)
-        QTest.keyClick(
-            class_editor,
-            Qt.Key.Key_A,
-            Qt.KeyboardModifier.ControlModifier,
-        )
-        QTest.keyClicks(class_editor, EXPECTED_CLASS_MAP[raw_value])
-
-    if not editor.is_complete():
-        raise AssertionError("Visible event-value decisions remain incomplete.")
+    labels = editor.findChildren(QLabel, "DataImportValueDecisionValue")
+    assert [label.text() for label in labels] == list(EXPECTED_CLASS_MAP)
+    complete_event_values(
+        dialog,
+        {
+            code: ("stimulus", "class", name)
+            for code, name in EXPECTED_CLASS_MAP.items()
+        },
+        ordered=True,
+    )
 
 
 def _select_external_label_file(
@@ -314,7 +300,7 @@ def _select_external_label_file(
             return
         driver.trace.append(modal.next_button.text())
         driver.phase = 1
-        QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
+        left_click(modal.next_button)
         return
 
     if driver.phase == 1 and modal is driver.dialogs[0]:
@@ -324,28 +310,23 @@ def _select_external_label_file(
             driver.fail("Load label file is not visible.", modal)
             return
         if restore_labels:
-            QTest.mouseClick(
-                _visible_button(modal, "Remove file"), Qt.MouseButton.LeftButton
-            )
+            left_click(_visible_button(modal, "Remove file"))
         driver.trace.append("Load label file")
-        QTest.mouseClick(
-            modal.add_label_file_btn,
-            Qt.MouseButton.LeftButton,
-        )
+        left_click(modal.add_label_file_btn)
         button = modal.skip_labels_btn if restore_labels else modal.next_button
         driver.trace.append(button.text())
         driver.phase = 20 if restore_labels else 2
-        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        left_click(button)
         return
 
     if driver.phase == 20 and len(driver.dialogs) == 2:
         assert modal.step_stack.currentIndex() == 2
         _complete_metadata(modal)
-        QTest.mouseClick(modal.back_button, Qt.MouseButton.LeftButton)
+        left_click(modal.back_button)
         assert modal.skip_labels_btn.text() == "Use labels"
         driver.trace.append("Use labels")
         driver.phase = 21
-        QTest.mouseClick(modal.skip_labels_btn, Qt.MouseButton.LeftButton)
+        left_click(modal.skip_labels_btn)
         return
 
     if driver.phase == 21:
@@ -354,7 +335,7 @@ def _select_external_label_file(
         assert _visible_label_source_titles(modal) == [LABEL_PATH.name]
         driver.trace.append(modal.next_button.text())
         driver.phase = 2
-        QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
+        left_click(modal.next_button)
         return
 
 
@@ -383,7 +364,7 @@ def _start_wizard_driver(*, save_recipe: bool, restore_labels: bool) -> _WizardD
             driver.trace.append("complete Review Metadata controls")
             driver.trace.append(modal.next_button.text())
             driver.phase = 3
-            QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
+            left_click(modal.next_button)
             return
 
         if driver.phase == 3 and len(driver.dialogs) >= 2:
@@ -394,7 +375,7 @@ def _start_wizard_driver(*, save_recipe: bool, restore_labels: bool) -> _WizardD
             driver.trace.append("complete Match Labels controls")
             driver.trace.append(modal.next_button.text())
             driver.phase = 4
-            QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
+            left_click(modal.next_button)
             return
 
         if driver.phase == 4:
@@ -402,10 +383,7 @@ def _start_wizard_driver(*, save_recipe: bool, restore_labels: bool) -> _WizardD
                 return
             if save_recipe and not modal.save_recipe_check.isChecked():
                 driver.trace.append("Save recipe")
-                QTest.mouseClick(
-                    modal.save_recipe_check,
-                    Qt.MouseButton.LeftButton,
-                )
+                left_click(modal.save_recipe_check)
             if modal.save_recipe_check.isChecked() is not save_recipe:
                 driver.fail(
                     "Save recipe selection does not match the requested path.",
@@ -414,7 +392,7 @@ def _start_wizard_driver(*, save_recipe: bool, restore_labels: bool) -> _WizardD
                 return
             driver.trace.append(modal.apply_button.text())
             driver.phase = 5
-            QTest.mouseClick(modal.apply_button, Qt.MouseButton.LeftButton)
+            left_click(modal.apply_button)
 
     driver.start(advance)
     return driver
@@ -472,13 +450,11 @@ def _edit_rescanned_label(
             assert modal.scan_result.get("label_carriers") == [str(label)]
             driver.trace.append("remove label")
             driver.phase = 22
-            QTest.mouseClick(
-                _visible_button(modal, "Remove file"), Qt.MouseButton.LeftButton
-            )
+            left_click(_visible_button(modal, "Remove file"))
         else:
             assert not titles, "Removed label file survived the outer rescan"
             driver.trace.append("re-add label")
-            QTest.mouseClick(modal.add_label_file_btn, Qt.MouseButton.LeftButton)
+            left_click(modal.add_label_file_btn)
             driver.phase = 32
         return
     if removing and label.name in titles:
@@ -486,7 +462,7 @@ def _edit_rescanned_label(
     if not removing and titles != [label.name]:
         return
     driver.phase = 3 if removing else 4
-    QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
+    left_click(modal.next_button)
 
 
 def _verify_restored_label(
@@ -506,7 +482,7 @@ def _verify_restored_label(
     else:
         _complete_visible_external_label_controls(modal)
     driver.phase += 1
-    QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
+    left_click(modal.next_button)
 
 
 def _start_label_source_lifecycle_driver(expected_label_path: Path) -> _WizardDriver:
@@ -519,19 +495,16 @@ def _start_label_source_lifecycle_driver(expected_label_path: Path) -> _WizardDr
                 return
             driver.trace.append("open Load Labels")
             driver.phase = 1
-            QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
+            left_click(modal.next_button)
             return
 
         if driver.phase == 1 and modal is driver.dialogs[0]:
             if modal.step_stack.currentIndex() != 1:
                 return
             driver.trace.append("add label")
-            QTest.mouseClick(
-                modal.add_label_file_btn,
-                Qt.MouseButton.LeftButton,
-            )
+            left_click(modal.add_label_file_btn)
             driver.phase = 2
-            QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
+            left_click(modal.next_button)
             return
 
         if driver.phase in (2, 3, 4):
@@ -546,7 +519,7 @@ def _start_label_source_lifecycle_driver(expected_label_path: Path) -> _WizardDr
             }[driver.phase]
             driver.trace.append(trace)
             driver.phase = step
-            QTest.mouseClick(modal.back_button, Qt.MouseButton.LeftButton)
+            left_click(modal.back_button)
         elif driver.phase in (21, 22, 31, 32):
             _edit_rescanned_label(driver, modal, expected_label_path)
         elif driver.phase in (41, 42, 43):
@@ -554,7 +527,7 @@ def _start_label_source_lifecycle_driver(expected_label_path: Path) -> _WizardDr
         elif driver.phase == 44 and driver.ready_to_import(modal, 5):
             driver.trace.append("confirm import")
             driver.phase = 5
-            QTest.mouseClick(modal.apply_button, Qt.MouseButton.LeftButton)
+            left_click(modal.apply_button)
 
     driver.start(advance)
     return driver
@@ -641,7 +614,7 @@ def test_dataset_action_handler_imports_real_gdf_with_external_mat_labels(
     try:
         assert panel.sidebar.import_btn.isVisibleTo(panel)
         assert panel.sidebar.import_btn.isEnabled()
-        QTest.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
+        left_click(panel.sidebar.import_btn)
         wait_for_import_publication(qtbot, driver, runtime, panel, timeout=60000)
     finally:
         driver.timer.stop()
@@ -667,9 +640,10 @@ def test_dataset_action_handler_imports_real_gdf_with_external_mat_labels(
     assert driver.trace == expected_trace
 
     assert panel.data_surface.currentWidget() is panel.table
-    assert panel.table.item(0, 0).text() == selected_gdf.name
-    assert panel.table.item(0, 6).text() == "Labels (288)"
-    assert panel.table.item(0, 0).data(Qt.ItemDataRole.UserRole) is None
+    file_item = panel.table.item(0, 0)
+    assert file_item is not None and file_item.text() == selected_gdf.name
+    assert file_item.data(Qt.ItemDataRole.UserRole) is None
+    _assert_label_count(panel)
     assert len(host.study.loaded_data_list) == 1
     raw = host.study.loaded_data_list[0]
     events, label_map = raw.get_event_list()
@@ -740,7 +714,7 @@ def test_multi_gdf_auto_detected_labels_import_without_blocked_dialog(
     driver = SuggestedLabelWizardDriver(visible_modal_dialog)
     driver.start()
     try:
-        QTest.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
+        left_click(panel.sidebar.import_btn)
         wait_for_import_publication(
             qtbot, driver, runtime, panel, timeout=60000, expected_rows=3
         )
@@ -793,7 +767,7 @@ def test_outer_async_review_remove_then_readd_keeps_one_real_label_source(
     driver = _start_label_source_lifecycle_driver(external_label)
 
     try:
-        QTest.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
+        left_click(panel.sidebar.import_btn)
         qtbot.waitUntil(
             lambda: bool(driver.errors)
             or any(
@@ -848,4 +822,4 @@ def test_outer_async_review_remove_then_readd_keeps_one_real_label_source(
     assert len(interpretation.label_carrier_plan) == 1
     assert interpretation.label_carrier_plan[0]["path"] == str(external_label)
     qtbot.waitUntil(lambda: panel.table.rowCount() == 1, timeout=5_000)
-    assert panel.table.item(0, 6).text() == "Labels (288)"
+    _assert_label_count(panel)

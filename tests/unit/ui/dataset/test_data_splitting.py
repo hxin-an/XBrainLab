@@ -6,12 +6,9 @@ from unittest.mock import patch
 
 import pytest
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QAbstractItemView, QDialog, QLabel
+from PyQt6.QtWidgets import QAbstractItemView, QDialog, QLabel, QTreeWidget
 
-from tests.unit.ui.data_split_test_support import (
-    dialog_context_kwargs,
-    successful_preview,
-)
+from tests.unit.ui.data_split_test_support import dialog_context_kwargs
 from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitChoice,
     DatasetSplitContext,
@@ -74,7 +71,7 @@ def _window(qtbot) -> DataSplittingPreviewDialog:
         None,
         "Test Window",
         config=_split_config(),
-        **dialog_context_kwargs(preview_provider=successful_preview),
+        **dialog_context_kwargs(),
     )
     qtbot.addWidget(window)
     if window.preview_worker is not None:
@@ -83,12 +80,22 @@ def _window(qtbot) -> DataSplittingPreviewDialog:
     return window
 
 
+def _only_preview_row(tree: QTreeWidget) -> list[str]:
+    assert tree.topLevelItemCount() == 1
+    item = tree.topLevelItem(0)
+    assert item is not None
+    return [item.text(column) for column in range(4)]
+
+
 def test_data_splitting_window_init_uses_detached_context(qtbot) -> None:
     window = _window(qtbot)
 
     assert window.windowTitle() == "Test Window"
+    assert window.tree is not None
     assert window.tree.columnCount() == 4
-    assert [window.tree.headerItem().text(i) for i in range(4)] == [
+    header = window.tree.headerItem()
+    assert header is not None
+    assert [header.text(i) for i in range(4)] == [
         "Split",
         "Train",
         "Validation",
@@ -106,9 +113,8 @@ def test_data_splitting_window_preview_renders_typed_rows(qtbot) -> None:
     window = _window(qtbot)
 
     assert window._preview_status == "succeeded"
-    assert window.tree.topLevelItemCount() == 1
-    item = window.tree.topLevelItem(0)
-    assert [item.text(column) for column in range(4)] == [
+    assert window.tree is not None
+    assert _only_preview_row(window.tree) == [
         "Fold 1",
         "80",
         "10",
@@ -137,7 +143,7 @@ def test_step_two_shows_trials_and_classes_but_keeps_atomic_counts_internal(
         None,
         "Test Window",
         config=_split_config(),
-        **dialog_context_kwargs(context=context, preview_provider=successful_preview),
+        **dialog_context_kwargs(context=context),
     )
     qtbot.addWidget(window)
     labels = [label.text() for label in window.findChildren(QLabel)]
@@ -301,6 +307,7 @@ def test_kfold_default_uses_smallest_subject_scope(qtbot, training_type, strateg
 
 def test_data_splitting_window_update_table_replaces_calculating_row(qtbot) -> None:
     window = _window(qtbot)
+    assert window.tree is not None
     window.tree.clear()
     window._set_preview_state(
         window._preview_generation_id,
@@ -317,9 +324,7 @@ def test_data_splitting_window_update_table_replaces_calculating_row(qtbot) -> N
 
     window.update_table()
 
-    assert window.tree.topLevelItemCount() == 1
-    item = window.tree.topLevelItem(0)
-    assert [item.text(column) for column in range(4)] == [
+    assert _only_preview_row(window.tree) == [
         "Dataset1",
         "100",
         "20",
@@ -403,6 +408,7 @@ def test_old_preview_generation_cannot_overwrite_current_rows_or_receipt(qtbot) 
     assert window._preview_rows == ()
     assert window._preview_receipt is None
     window.update_table()
-    assert window.tree.topLevelItem(0).text(0) == "Updating preview"
+    assert window.tree is not None
+    assert _only_preview_row(window.tree)[0] == "Updating preview"
     if window.preview_debounce_timer is not None:
         window.preview_debounce_timer.stop()
