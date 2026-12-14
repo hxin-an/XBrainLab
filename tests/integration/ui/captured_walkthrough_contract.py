@@ -293,7 +293,7 @@ def test_observed_assistant_phases_reject_mutated_evidence(
     captured_run, review, phase, field, invalid
 ):
     phases = deepcopy(captured_run["phases"])
-    baseline = review(phases)
+    baseline = review(reviews._AssistantPhases(phases))
     assert baseline["passed"], baseline["findings"]
     notes = next(row["notes"] for row in phases if row["phase"] == f"assistant_{phase}")
     *parents, leaf = field.split(".")
@@ -301,7 +301,7 @@ def test_observed_assistant_phases_reject_mutated_evidence(
         notes = notes[key]
     assert notes[leaf] != invalid
     notes[leaf] = invalid
-    result = review(phases)
+    result = review(reviews._AssistantPhases(phases))
     assert not result["passed"] and result["findings"]
 
 

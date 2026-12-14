@@ -22,10 +22,10 @@ from scripts.validation.capture_human_like_product_walkthrough import (
     walkthrough_recipe_source,
 )
 from scripts.validation.human_like_walkthrough.data_interpretation import (
+    _select_trial_type_role,
     apply_review_choices,
     pairing_rows,
     review_summary_rows,
-    source_event_field_matches,
     table_state,
     tree_rows,
     write_synthetic_raw_fif,
@@ -119,12 +119,10 @@ def test_apply_review_choices_only_changes_visible_matching_controls(
         qtbot, [_RUN_1, _RUN_2], preview, decision="needs_confirmation"
     )
     tree = dialog.event_tree
-    (role_item,) = (
-        item
-        for index in range(tree.topLevelItemCount())
-        if (item := tree.topLevelItem(index)) is not None
-        and source_event_field_matches(item, "trial_type")
-    )
+    assert tree.topLevelItemCount() == 1
+    role_item = tree.topLevelItem(0)
+    assert role_item is not None
+    assert role_item.toolTip(0) == "Source event field: trial_type"
     assert role_item.text(0) == "Trial type"
     role_selector = dialog.event_tree.itemWidget(role_item, 2)
     assert isinstance(role_selector, QComboBox)
@@ -159,6 +157,23 @@ def test_apply_review_choices_only_changes_visible_matching_controls(
         dialog.event_tree
     )
     assert dialog.get_result()["choices"].get("event_roles", {}) == {}
+
+
+def test_trial_type_role_uses_source_identity_over_display_text(qtbot):
+    dialog = _review_dialog(
+        qtbot,
+        [_RUN_2],
+        {"event_roles": {"trial_type": "ignored", "response": "ignored"}},
+    )
+    tree = dialog.event_tree
+    source, other = tree.topLevelItem(0), tree.topLevelItem(1)
+    assert source is not None and other is not None
+    other.setText(0, "trial_type")
+    _select_trial_type_role(tree)
+    assert tree_rows(tree) == [
+        ["Trial type", "event use", "Class cue"],
+        ["trial_type", "event use", "Ignored"],
+    ]
 
 
 _CLASS_NAMES = {"left": "Left hand", "right": "Right hand"}

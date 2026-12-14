@@ -34,13 +34,6 @@ class _AssistantPhases:
                 self.by_name.setdefault(name, []).append(phase)
 
 
-_Phases = list[_Row] | _AssistantPhases
-
-
-def _index(phases: _Phases) -> _AssistantPhases:
-    return phases if isinstance(phases, _AssistantPhases) else _AssistantPhases(phases)
-
-
 def build_assistant_contract_reviews(phases: list[_Row]) -> dict[str, _Row]:
     """Build every assistant-specific review from one phase collection."""
     index = _AssistantPhases(phases)
@@ -103,9 +96,9 @@ def _phase_review(findings: list[str], count: int) -> _Row:
     return {"passed": not findings, "checked_phases": count, "findings": findings}
 
 
-def build_assistant_processing_contract_review(phases: _Phases) -> _Row:
+def build_assistant_processing_contract_review(phases: _AssistantPhases) -> _Row:
     """Validate processing controls, readable status, and idle restoration."""
-    grouped = _index(phases).by_name
+    grouped = phases.by_name
     matches = grouped.get("assistant_processing_state", [])
     findings: list[str] = []
     if len(matches) != 1:
@@ -229,7 +222,7 @@ def _active_request(
         yield "assistant processing turn activity text overflows its bounds"
 
 
-def build_assistant_runtime_contract_review(phases: _Phases) -> _Row:
+def build_assistant_runtime_contract_review(phases: _AssistantPhases) -> _Row:
     """Validate setup, loading, recovery, ready, and failed runtime semantics."""
     findings: list[str] = []
     observed: dict[str, _Row] = {}
@@ -240,7 +233,7 @@ def build_assistant_runtime_contract_review(phases: _Phases) -> _Row:
         "ready": "assistant_runtime_ready",
         "failed": "assistant_runtime_failed",
     }
-    grouped = _index(phases).by_name
+    grouped = phases.by_name
     for runtime_phase, phase_name in expected.items():
         matches = grouped.get(phase_name, [])
         if len(matches) != 1:
@@ -388,10 +381,10 @@ def _runtime_action_matches(
     return len(prefix) >= 4 and semantic.startswith(prefix)
 
 
-def build_assistant_signal_path_review(phases: _Phases) -> _Row:
+def build_assistant_signal_path_review(phases: _AssistantPhases) -> _Row:
     """Reject evidence that bypassed AgentManager or Qt signals."""
     findings: list[str] = []
-    rows = _index(phases).ordered
+    rows = phases.ordered
     for phase_name, notes in rows:
         path = _record(notes, "assistant_signal_path")
         if (
@@ -409,7 +402,7 @@ def build_assistant_signal_path_review(phases: _Phases) -> _Row:
     return _phase_review(findings, len(rows))
 
 
-def build_assistant_notice_contract_review(phases: _Phases) -> _Row:
+def build_assistant_notice_contract_review(phases: _AssistantPhases) -> _Row:
     """Require runtime failure notice ownership and clear terminal UI states."""
     findings: list[str] = []
     checked = 0
@@ -421,7 +414,7 @@ def build_assistant_notice_contract_review(phases: _Phases) -> _Row:
         "assistant_successful_tool_result",
         "assistant_sanitized_error",
     }
-    for phase_name, notes in _index(phases).ordered:
+    for phase_name, notes in phases.ordered:
         notice = notes.get("assistant_notice", {})
         if not isinstance(notice, dict):
             findings.append(f"{phase_name} is missing assistant notice evidence")
@@ -460,10 +453,10 @@ def _dock_action_fits(action: dict[str, Any], label: str | None) -> bool:
     )
 
 
-def build_assistant_dock_contract_review(phases: _Phases) -> _Row:
+def build_assistant_dock_contract_review(phases: _AssistantPhases) -> _Row:
     """Require every assistant phase to show a complete, non-overflowing dock."""
     findings: list[str] = []
-    rows = _index(phases).ordered
+    rows = phases.ordered
     for phase_name, notes in rows:
         dock = _record(notes, "assistant_dock")
         findings.extend(_dock_bounds(phase_name, dock))
@@ -553,7 +546,7 @@ def _dock_runtime(phase_name: str, dock: _Row, notes: _Row) -> Iterator[str]:
             yield f"{phase_name} retry action does not fit its dock"
 
 
-def build_assistant_full_window_contract_review(phases: _Phases) -> _Row:
+def build_assistant_full_window_contract_review(phases: _AssistantPhases) -> _Row:
     """Require full-product-window evidence for every critical assistant state."""
     expected_status = {
         "assistant_runtime_idle": "unavailable",
@@ -566,7 +559,7 @@ def build_assistant_full_window_contract_review(phases: _Phases) -> _Row:
     }
     findings: list[str] = []
     checked = 0
-    grouped = _index(phases).by_name
+    grouped = phases.by_name
     for (
         phase_name,
         screenshot_key,
@@ -669,9 +662,9 @@ def window_geometry_failures(phase_name: str, state: _Row) -> Iterator[str]:
     yield from report("overlapping_widgets", "overlapping full-window widgets")
 
 
-def build_assistant_error_contract_review(phases: _Phases) -> _Row:
+def build_assistant_error_contract_review(phases: _AssistantPhases) -> _Row:
     """Require a raw-error injection whose visible result is sanitized."""
-    matches = _index(phases).by_name.get("assistant_sanitized_error", [])
+    matches = phases.by_name.get("assistant_sanitized_error", [])
     findings: list[str] = []
     if len(matches) != 1:
         findings.append("assistant error contract requires one sanitized-error phase")
@@ -686,9 +679,9 @@ def build_assistant_error_contract_review(phases: _Phases) -> _Row:
     return _phase_review(findings, 1)
 
 
-def build_assistant_claim_contract_review(phases: _Phases) -> _Row:
+def build_assistant_claim_contract_review(phases: _AssistantPhases) -> _Row:
     """Compare visible assistant success claims with the recorded backend state."""
-    matches = _index(phases).by_name.get("assistant_successful_tool_result", [])
+    matches = phases.by_name.get("assistant_successful_tool_result", [])
     findings: list[str] = []
     if len(matches) != 1:
         findings.append("assistant claim contract requires one state-result phase")
@@ -741,11 +734,11 @@ def build_assistant_claim_contract_review(phases: _Phases) -> _Row:
     return _phase_review(findings, 1)
 
 
-def build_assistant_interaction_contract_review(phases: _Phases) -> _Row:
+def build_assistant_interaction_contract_review(phases: _AssistantPhases) -> _Row:
     """Require isolated confirmation and typed main-window handoff evidence."""
     findings: list[str] = []
     checked = 0
-    grouped = _index(phases).by_name
+    grouped = phases.by_name
     confirmation = "production_confirmation_card"
     navigation = "correlated_panel_navigation"
     for phase_name, request_kind, decision, execution_count in (
@@ -883,9 +876,9 @@ def _terminal_result(
         yield "Evaluation handoff lacks main-window guidance"
 
 
-def build_assistant_settings_recovery_review(phases: _Phases) -> _Row:
+def build_assistant_settings_recovery_review(phases: _AssistantPhases) -> _Row:
     """Require a real settings save between failed and ready runtime states."""
-    ready = _index(phases).by_name.get("assistant_runtime_ready", [])
+    ready = phases.by_name.get("assistant_runtime_ready", [])
     findings: list[str] = []
     if len(ready) != 1:
         findings.append("assistant settings recovery requires one ready phase")
@@ -919,9 +912,9 @@ def build_assistant_settings_recovery_review(phases: _Phases) -> _Row:
     return _phase_review(findings, 1)
 
 
-def build_assistant_stage_copy_review(phases: _Phases) -> _Row:
+def build_assistant_stage_copy_review(phases: _AssistantPhases) -> _Row:
     """Require the stable onboarding copy approved for an empty transcript."""
-    rows = _index(phases).by_name.get("assistant_empty_state", [])
+    rows = phases.by_name.get("assistant_empty_state", [])
     heading = "Get started with XBrainLab"
     intro = "Choose a prompt or ask your own question."
     findings = [

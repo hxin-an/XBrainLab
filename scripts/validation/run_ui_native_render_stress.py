@@ -12,6 +12,8 @@ import threading
 import time
 import traceback
 import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -797,38 +799,39 @@ def _exercise_saliency_lifecycle(
     timer.timeout.connect(heartbeat)
     timer.start(1)
 
+    @contextmanager
+    def expect_plot_release(view: BaseSaliencyView, missing: str) -> Iterator[None]:
+        """Keep the wrappers until Qt deletes the canvas, then check Python release."""
+        canvas, figure = view.canvas, view.fig
+        if canvas is None or figure is None:
+            raise RuntimeError(missing)
+        canvas_ref, figure_ref = weakref.ref(canvas), weakref.ref(figure)
+        yield
+        _pump_until(app, lambda target=canvas: sip.isdeleted(target))
+        metrics["saliency_canvases_deleted"] += 1
+        del canvas, figure
+        _pump_until(
+            app,
+            lambda: canvas_ref() is None and figure_ref() is None,
+            collect_garbage=True,
+        )
+        metrics["saliency_figures_released"] += 1
+
     for cycle in range(cycles):
         view = BaseSaliencyView()
         view.resize(320, 240)
         view.show()
         _pump_events(app, 4)
 
-        initial_canvas = view.canvas
-        initial_figure = view.fig
-        if initial_canvas is None or initial_figure is None:
-            raise RuntimeError("Saliency view did not create its initial Qt canvas.")
-        initial_canvas_ref = weakref.ref(initial_canvas)
-        initial_figure_ref = weakref.ref(initial_figure)
-
-        replacement = Figure(figsize=(3, 2), dpi=80)
-        replacement.add_subplot(111).plot([0, 1], [cycle, cycle + 1])
-        if not view._replace_figure(replacement):
-            raise RuntimeError("Saliency replacement figure could not be installed.")
-        _pump_until(
-            app,
-            lambda canvas=initial_canvas: sip.isdeleted(canvas),
-        )
-        metrics["saliency_canvases_deleted"] += 1
-        initial_canvas = None
-        initial_figure = None
-        _pump_until(
-            app,
-            lambda canvas_ref=initial_canvas_ref, figure_ref=initial_figure_ref: (
-                canvas_ref() is None and figure_ref() is None
-            ),
-            collect_garbage=True,
-        )
-        metrics["saliency_figures_released"] += 1
+        with expect_plot_release(
+            view, "Saliency view did not create its initial Qt canvas."
+        ):
+            replacement = Figure(figsize=(3, 2), dpi=80)
+            replacement.add_subplot(111).plot([0, 1], [cycle, cycle + 1])
+            if not view._replace_figure(replacement):
+                raise RuntimeError(
+                    "Saliency replacement figure could not be installed."
+                )
 
         rendered_figure_refs: list[weakref.ReferenceType[Figure]] = []
         render_started = threading.Event()
@@ -852,41 +855,19 @@ def _exercise_saliency_lifecycle(
                 raise RuntimeError("Stress render release timed out.")
             return figure
 
-        installed_canvas = view.canvas
-        installed_figure = view.fig
-        if installed_canvas is None or installed_figure is None:
-            raise RuntimeError("Replacement Qt canvas was not retained.")
-        installed_canvas_ref = weakref.ref(installed_canvas)
-        installed_figure_ref = weakref.ref(installed_figure)
-
-        view._render_figure_async(render, error_context="native stress")
-        _pump_until(app, render_started.is_set)
-        owner = view._render_cleanup_owner
-        if owner.active_worker_count != 1:
-            raise RuntimeError("Cleanup owner did not retain the active worker.")
-        worker = owner.active_worker
-        if worker is None:
-            raise RuntimeError("Owned saliency worker disappeared during capture.")
-        worker_ref = weakref.ref(worker)
-        signals_ref = weakref.ref(worker.signals)
-        worker = None
-
-        _pump_until(
-            app,
-            lambda canvas=installed_canvas: sip.isdeleted(canvas),
-        )
-        metrics["saliency_canvases_deleted"] += 1
-        installed_canvas = None
-        installed_figure = None
-        replacement = None
-        _pump_until(
-            app,
-            lambda canvas_ref=installed_canvas_ref, figure_ref=installed_figure_ref: (
-                canvas_ref() is None and figure_ref() is None
-            ),
-            collect_garbage=True,
-        )
-        metrics["saliency_figures_released"] += 1
+        with expect_plot_release(view, "Replacement Qt canvas was not retained."):
+            del replacement
+            view._render_figure_async(render, error_context="native stress")
+            _pump_until(app, render_started.is_set)
+            owner = view._render_cleanup_owner
+            if owner.active_worker_count != 1:
+                raise RuntimeError("Cleanup owner did not retain the active worker.")
+            worker = owner.active_worker
+            if worker is None:
+                raise RuntimeError("Owned saliency worker disappeared during capture.")
+            worker_ref = weakref.ref(worker)
+            signals_ref = weakref.ref(worker.signals)
+            worker = None
 
         heartbeat_before_wait = heartbeat_ticks
         _pump_events(app, 12)

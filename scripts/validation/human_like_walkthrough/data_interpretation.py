@@ -15,7 +15,6 @@ from PyQt6.QtWidgets import (
     QLabel,
     QTableWidget,
     QTreeWidget,
-    QTreeWidgetItem,
     QWidget,
 )
 
@@ -236,13 +235,17 @@ def pairing_rows_state(dialog: DataInterpretationPreviewDialog) -> dict[str, Any
     }
 
 
-def set_tree_cell(tree: QTreeWidget, item: Any, column: int, text: str) -> None:
-    """Set a tree cell through its widget when the column has an editor."""
-    widget = tree.itemWidget(item, column)
-    if isinstance(widget, QComboBox):
-        widget.setCurrentText(text)
-    else:
-        item.setText(column, text)
+def _select_trial_type_role(tree: QTreeWidget) -> None:
+    """Use the source field, even when the visible event label is humanized."""
+    for index in range(tree.topLevelItemCount()):
+        item = tree.topLevelItem(index)
+        if item is None or item.toolTip(0) != "Source event field: trial_type":
+            continue
+        selector = tree.itemWidget(item, 2)
+        if isinstance(selector, QComboBox):
+            selector.setCurrentText("Class cue")
+        else:
+            item.setText(2, "Class cue")
 
 
 def apply_review_choices(dialog: DataInterpretationPreviewDialog) -> None:
@@ -299,26 +302,9 @@ def apply_review_choices(dialog: DataInterpretationPreviewDialog) -> None:
                 class_name=class_names[raw_value],
             )
 
-    for index in range(dialog.event_tree.topLevelItemCount()):
-        event_item = dialog.event_tree.topLevelItem(index)
-        if (
-            event_item is not None
-            and dialog.event_tree.isVisibleTo(dialog)
-            and source_event_field_matches(
-                event_item,
-                "trial_type",
-            )
-        ):
-            set_tree_cell(dialog.event_tree, event_item, 2, "Class cue")
-
+    if dialog.event_tree.isVisibleTo(dialog):
+        _select_trial_type_role(dialog.event_tree)
     dialog._refresh_pairing_status()
-
-
-def source_event_field_matches(item: QTreeWidgetItem, source_field: str) -> bool:
-    """Match a source event field after the UI has humanized its visible label."""
-    tooltip_match = item.toolTip(0) == f"Source event field: {source_field}"
-    legacy_visible_match = item.text(0) == source_field
-    return tooltip_match or legacy_visible_match
 
 
 def show_dialog_step(dialog: DataInterpretationPreviewDialog, step_title: str) -> None:

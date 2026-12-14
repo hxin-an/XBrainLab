@@ -112,6 +112,7 @@ from scripts.validation.human_like_walkthrough.resources import (
     resource_snapshot,
 )
 from scripts.validation.human_like_walkthrough.validation import (
+    _AssistantPhases,
     build_assistant_claim_contract_review,
     build_assistant_contract_reviews,
     build_assistant_runtime_contract_review,
@@ -680,10 +681,13 @@ def test_assistant_claim_review_compares_claims_with_recorded_backend_state():
     phase = _claim_phase(
         state, ok=response.command_ok, text=response.text, claims=list(response.claims)
     )
-    assert build_assistant_claim_contract_review([phase])["passed"] is True
+    assert (
+        build_assistant_claim_contract_review(_AssistantPhases([phase]))["passed"]
+        is True
+    )
 
     phase["workflow_state"]["evaluation"]["available"] = False
-    review = build_assistant_claim_contract_review([phase])
+    review = build_assistant_claim_contract_review(_AssistantPhases([phase]))
 
     assert review["passed"] is False
     assert "evaluation_available" in "; ".join(review["findings"])
@@ -696,7 +700,7 @@ def test_assistant_claim_review_rejects_failed_command_with_success_copy():
         text="Training is complete. Evaluation is ready.",
         claims=["training_complete"],
     )
-    review = build_assistant_claim_contract_review([phase])
+    review = build_assistant_claim_contract_review(_AssistantPhases([phase]))
 
     assert review["passed"] is False
     findings = "; ".join(review["findings"]).lower()
@@ -731,9 +735,12 @@ def test_settings_recovery_requires_real_save_and_runtime_sequence(
         "phase": "assistant_runtime_ready",
         "notes": {"assistant_settings_recovery": recovery},
     }
-    assert build_assistant_settings_recovery_review([phase])["passed"] is True
+    assert (
+        build_assistant_settings_recovery_review(_AssistantPhases([phase]))["passed"]
+        is True
+    )
     recovery[field] = damage
-    review = build_assistant_settings_recovery_review([phase])
+    review = build_assistant_settings_recovery_review(_AssistantPhases([phase]))
     assert review["passed"] is False
     assert expected in "; ".join(review["findings"])
 
@@ -980,7 +987,7 @@ def test_runtime_semantics_traverse_agent_manager_qt_signals(qtbot):
         controller.publish_runtime("ready", activation_id=0)
         record("assistant_runtime_ready")
 
-        review = build_assistant_runtime_contract_review(phases)
+        review = build_assistant_runtime_contract_review(_AssistantPhases(phases))
 
         assert review["passed"] is True, review["findings"]
         assert recovery["inline_state_title"] == "Retrying local assistant"
@@ -2313,7 +2320,7 @@ def test_assistant_stage_copy_review_requires_stable_onboarding(retired):
             "evaluation": {"finished_runs": 1, "metrics_available": True},
         },
     }
-    review = build_assistant_stage_copy_review([phase])
+    review = build_assistant_stage_copy_review(_AssistantPhases([phase]))
     if retired:
         assert review["passed"] is False
         assert review["findings"][0]["expected_heading"] == heading
