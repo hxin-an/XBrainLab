@@ -50,15 +50,46 @@ from XBrainLab.ui.chat.presentation import (
     present_assistant_activity,
 )
 
+EXPECTED_PROMPTS = [
+    "What should I do next?",
+    "Explain my current workflow",
+    "What can you help me with?",
+]
+
+
+def _assert_home_copy(panel):
+    assert panel.empty_state_title.text() == "Get started with XBrainLab"
+    intro = "Choose a prompt or ask your own question."
+    assert panel.empty_state_intro.text() == intro
+    assert panel.empty_state_widget.accessibleDescription() == intro
+
+
+def _bounds(parent: QWidget, widget: QWidget) -> QRect:
+    return QRect(widget.mapTo(parent, QPoint()), widget.size())
+
 
 def _assert_inside_panel_on_all_sides(panel: QWidget, widget: QWidget) -> None:
-    top_left = widget.mapTo(panel, QPoint(0, 0))
-    bottom_right = widget.mapTo(panel, widget.rect().bottomRight())
+    assert panel.rect().contains(_bounds(panel, widget))
 
-    assert top_left.x() >= 0
-    assert top_left.y() >= 0
-    assert bottom_right.x() < panel.width()
-    assert bottom_right.y() < panel.height()
+
+def _wait_for_layout(qtbot, panel):
+    """Let Qt process layout requests and any follow-up transcript timers."""
+    view = panel.transcript_view
+    timers = [
+        child
+        for child in view.children()
+        if isinstance(child, QTimer) and child.isSingleShot()
+    ]
+    # Leave a full event-loop turn for a paint or resize to queue more work.
+    was_idle = False
+
+    def settled():
+        nonlocal was_idle
+        idle = not any(timer.isActive() for timer in timers)
+        previously_idle, was_idle = was_idle, idle
+        return previously_idle and idle
+
+    qtbot.waitUntil(settled, timeout=2_000)
 
 
 @pytest.fixture
@@ -85,7 +116,7 @@ def chat_controller(chat_panel):
 def _show_panel(qtbot, panel, width, height):
     panel.resize(width, height)
     panel.show()
-    qtbot.wait(20)
+    _wait_for_layout(qtbot, panel)
 
 
 def _wait_for_rows(qtbot, panel, expected):
@@ -102,6 +133,12 @@ def _assert_rows(view, expected):
     assert [
         (b.property("chatMessageId"), b.get_text()) for b in view.message_bubbles()
     ] == [(row.message_id, row.content) for row in expected]
+
+
+def _prune(controller, retained):
+    controller.history_replaced.emit(
+        ChatHistoryReplacement(kind=ChatHistoryReplacementKind.PRUNE, records=retained)
+    )
 
 
 def _history(count, prefix="Snapshot message"):
@@ -192,7 +229,7 @@ class TestChatPanelInit:
         panel.resize(460, 680)
         panel.set_runtime_state("loading")
         panel.show()
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, panel)
 
         viewport = panel.transcript_view.viewport()
         assert viewport is not None
@@ -205,7 +242,7 @@ class TestChatPanelInit:
         assert center_distance(panel.runtime_state_widget) <= 80
 
         panel.set_runtime_state("ready")
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, panel)
 
         assert panel.runtime_state_widget.isHidden()
         assert panel.empty_state_widget.isVisibleTo(panel)
@@ -222,7 +259,7 @@ class TestChatPanelInit:
         chat_panel.set_turn_activity(
             ChatTurnPresentation.application_command("Open the Dataset panel")
         )
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, chat_panel)
 
         assert chat_panel.empty_state_widget.isHidden()
         assert chat_panel.turn_activity_widget.isVisibleTo(chat_panel)
@@ -234,7 +271,7 @@ class TestChatPanelInit:
         _assert_inside_panel_on_all_sides(chat_panel, chat_panel.control_panel)
 
         chat_panel.set_turn_activity(ChatTurnPresentation.idle())
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, chat_panel)
 
         assert chat_panel.turn_activity_widget.isHidden()
         assert chat_panel.empty_state_widget.isVisibleTo(chat_panel)
@@ -252,7 +289,7 @@ class TestChatPanelInit:
         panel.resize(760, 680)
         panel.set_runtime_state("loading")
         panel.show()
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, panel)
 
         assert "background-color: transparent" in RUNTIME_STATE_STYLE
         assert "border: none" in RUNTIME_STATE_STYLE
@@ -261,7 +298,7 @@ class TestChatPanelInit:
         assert panel.runtime_state_widget.width() <= 540
 
         panel.set_runtime_state("ready")
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, panel)
 
         assert panel.empty_state_widget.width() <= 560
 
@@ -270,9 +307,7 @@ class TestChatPanelInit:
         chat_panel,
         qtbot,
     ) -> None:
-        chat_panel.resize(460, 680)
-        chat_panel.show()
-        qtbot.wait(10)
+        _show_panel(qtbot, chat_panel, 460, 680)
 
         prompts = [
             button
@@ -283,11 +318,7 @@ class TestChatPanelInit:
         assert chat_panel.empty_state_title.text() == "Get started with XBrainLab"
         assert chat_panel.composer_host.parentWidget() is chat_panel.control_panel
         assert len(prompts) == 3
-        assert [button.text() for button in prompts] == [
-            "What should I do next?",
-            "Explain my current workflow",
-            "What can you help me with?",
-        ]
+        assert [button.text() for button in prompts] == EXPECTED_PROMPTS
         assert {button.chevron_label.text() for button in prompts} == {
             "\N{SINGLE RIGHT-POINTING ANGLE QUOTATION MARK}"
         }
@@ -319,7 +350,7 @@ class TestChatPanelInit:
         ):
             for _ in range(5):
                 chat_panel.transcript_view.refresh_layout()
-            qtbot.wait(10)
+            _wait_for_layout(qtbot, chat_panel)
 
         assert [layout.itemAt(i).widget() for i in range(layout.count())] == buttons
         assert [button.geometry().getRect() for button in buttons] == before
@@ -343,27 +374,17 @@ class TestChatPanelInit:
             button.isVisible() and button.accessibleName() == button.text()
             for button in chat_panel.suggestion_prompt_buttons
         )
-        assert chat_panel.empty_state_title.text() == "Get started with XBrainLab"
-        assert chat_panel.empty_state_intro.text() == (
-            "Choose a prompt or ask your own question."
-        )
-        assert [button.text() for button in chat_panel.suggestion_prompt_buttons] == [
-            "What should I do next?",
-            "Explain my current workflow",
-            "What can you help me with?",
-        ]
-        assert chat_panel.empty_state_widget.accessibleDescription() == (
-            "Choose a prompt or ask your own question."
-        )
+        _assert_home_copy(chat_panel)
+        assert [
+            button.text() for button in chat_panel.suggestion_prompt_buttons
+        ] == EXPECTED_PROMPTS
 
     def test_two_line_composer_is_primary_control_and_empty_send_is_disabled(
         self,
         chat_panel,
         qtbot,
     ) -> None:
-        chat_panel.resize(460, 680)
-        chat_panel.show()
-        qtbot.wait(10)
+        _show_panel(qtbot, chat_panel, 460, 680)
 
         assert 52 <= chat_panel.input_field.height() <= 58
         assert chat_panel.input_field.placeholderText() == "Ask about EEG..."
@@ -372,11 +393,11 @@ class TestChatPanelInit:
         assert chat_panel.send_btn.isEnabled() is False
 
         chat_panel.input_field.setText("Explain the current settings")
-        qtbot.wait(10)
+        _wait_for_layout(qtbot, chat_panel)
         assert chat_panel.send_btn.isEnabled()
 
         chat_panel.input_field.clear()
-        qtbot.wait(10)
+        _wait_for_layout(qtbot, chat_panel)
         assert chat_panel.send_btn.isEnabled() is False
 
     def test_manual_scroll_position_is_preserved_when_assistant_message_arrives(
@@ -391,18 +412,18 @@ class TestChatPanelInit:
             chat_controller.add_agent_message(
                 f"Message {index}: " + "long workflow explanation " * 4
             )
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, chat_panel)
 
         scroll_bar = chat_panel.transcript_view.verticalScrollBar()
         assert scroll_bar is not None
         assert scroll_bar.maximum() > 0
         scroll_bar.setValue(0)
-        qtbot.wait(10)
+        _wait_for_layout(qtbot, chat_panel)
 
         chat_controller.add_agent_message(
             "A new result arrived while the user was reading earlier messages."
         )
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, chat_panel)
 
         assert scroll_bar.value() <= 2
 
@@ -474,7 +495,7 @@ class TestChatPanelInit:
         chat_panel.resize(320, 680)
         chat_panel.show_confirmation_request(request)
         chat_panel.show()
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, chat_panel)
 
         card = chat_panel.confirmation_card_widget
         # Constrain the row to one real button, independent of platform fonts.
@@ -488,7 +509,7 @@ class TestChatPanelInit:
             + single_action_width,
             chat_panel.height(),
         )
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, chat_panel)
         assert card.button_layout.direction() == QBoxLayout.Direction.TopToBottom
         for button in (card.secondary_button, card.primary_button):
             text_width = button.fontMetrics().horizontalAdvance(button.text()) + 24
@@ -507,7 +528,7 @@ class TestChatPanelInit:
         chat_panel.resize(420, 680)
         chat_panel.show_confirmation_request(request)
         chat_panel.show()
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, chat_panel)
 
         card = chat_panel.confirmation_card_widget
         for button in (card.secondary_button, card.primary_button):
@@ -562,7 +583,7 @@ class TestChatPanelInit:
         chat_panel.resize(320, 680)
         chat_panel.show_confirmation_request(request)
         chat_panel.show()
-        qtbot.wait(30)
+        _wait_for_layout(qtbot, chat_panel)
 
         card = chat_panel.confirmation_card_widget
         scrollbar = card.proposal_scroll.verticalScrollBar()
@@ -600,14 +621,10 @@ class TestChatPanelInit:
 
         transcript_scrollbar = chat_panel.transcript_view.verticalScrollBar()
         transcript_scrollbar.setValue(transcript_scrollbar.maximum())
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, chat_panel)
         viewport = chat_panel.transcript_view.viewport()
         for button in (card.secondary_button, card.primary_button):
-            origin = button.mapTo(viewport, QPoint(0, 0))
-            assert origin.x() >= 0
-            assert origin.y() >= 0
-            assert origin.x() + button.width() <= viewport.width()
-            assert origin.y() + button.height() <= viewport.height()
+            _assert_inside_panel_on_all_sides(viewport, button)
 
         card.secondary_button.click()
         assert len(decisions) == 1
@@ -768,17 +785,16 @@ class TestChatPanelInit:
 
     def test_first_user_record_hides_home_until_new_conversation(
         self,
+        chat_controller,
         chat_panel,
         qtbot,
     ) -> None:
-        controller = ChatController()
-        chat_panel.connect_controller(controller)
         qtbot.waitUntil(
             lambda: chat_panel.transcript_view._history_rebuild_active is False,
             timeout=3_000,
         )
 
-        controller.add_user_message("Hello")
+        chat_controller.add_user_message("Hello")
 
         assert len(chat_panel.transcript_view.message_bubbles()) == 1
         assert chat_panel.empty_state_widget.isHidden()
@@ -792,7 +808,7 @@ class TestChatPanelInit:
 
         assert chat_panel.empty_state_widget.isHidden()
 
-        controller.clear_conversation()
+        chat_controller.clear_conversation()
         qtbot.waitUntil(
             lambda: chat_panel.empty_state_widget.isVisibleTo(chat_panel),
             timeout=3_000,
@@ -870,9 +886,7 @@ class TestChatPanelInit:
         qtbot,
     ):
         panel.set_runtime_state("failed")
-        panel.resize(320, 650)
-        panel.show()
-        qtbot.wait(10)
+        _show_panel(qtbot, panel, 320, 650)
 
         for control in (
             panel.retry_runtime_btn,
@@ -919,7 +933,7 @@ class TestChatPanelInit:
             ChatTurnPresentation.application_command("Waiting for a reviewed decision")
         )
         chat_panel.show()
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, chat_panel)
 
         enlarged = QFont(chat_panel.font())
         enlarged.setPointSize(max(enlarged.pointSize() + 8, 20))
@@ -929,7 +943,7 @@ class TestChatPanelInit:
         chat_panel.turn_activity_step.setStyleSheet("")
         chat_panel.turn_activity_step.setFont(enlarged)
         chat_panel.transcript_view.refresh_layout()
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, chat_panel)
 
         for control in (chat_panel.retry_runtime_btn, chat_panel.setup_btn):
             required_width = (
@@ -977,7 +991,7 @@ class TestChatPanelInit:
             else "",
         )
         panel.show()
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, panel)
         if height == 760:
             panel.transcript_view.refresh_layout()
         retry, settings = controls
@@ -1034,7 +1048,7 @@ class TestChatPanelInit:
         assert chat_panel.input_field.isEnabled() is False
 
         controller.add_agent_message("The workflow check is complete.")
-        qtbot.wait(10)
+        _wait_for_rows(qtbot, chat_panel, controller.get_typed_history())
         bubbles = chat_panel.transcript_view.message_bubbles()
         assert [bubble.get_text() for bubble in bubbles].count(
             "The workflow check is complete."
@@ -1185,17 +1199,13 @@ class TestChatPanelInit:
         controller = _seed_history(chat_panel, qtbot, 48)
 
         retained = controller.get_typed_history()[12:]
-        replacement = ChatHistoryReplacement(
-            kind=ChatHistoryReplacementKind.PRUNE,
-            records=retained,
-        )
         monkeypatch.setattr(
             controller,
             "get_typed_history",
             lambda: pytest.fail("history rebuild polled controller truth"),
         )
 
-        controller.history_replaced.emit(replacement)
+        _prune(controller, retained)
         _wait_for_rows(qtbot, chat_panel, retained)
 
     @pytest.mark.parametrize("during_reflow", [False, True])
@@ -1209,11 +1219,7 @@ class TestChatPanelInit:
         _wait_for_rows(qtbot, chat_panel, controller.get_typed_history())
 
         retained = controller.get_typed_history()[8:]
-        controller.history_replaced.emit(
-            ChatHistoryReplacement(
-                kind=ChatHistoryReplacementKind.PRUNE, records=retained
-            )
-        )
+        _prune(controller, retained)
         if during_reflow:
             _advance_to_history_reflow(chat_panel.transcript_view)
         first = controller.add_agent_message("Current step completed.")
@@ -1228,12 +1234,7 @@ class TestChatPanelInit:
         controller = _seed_history(chat_panel, qtbot, 96)
 
         retained = controller.get_typed_history()[-24:]
-        controller.history_replaced.emit(
-            ChatHistoryReplacement(
-                kind=ChatHistoryReplacementKind.PRUNE,
-                records=retained,
-            )
-        )
+        _prune(controller, retained)
 
         # The signal handler must only capture replacement work. Removing the
         # old transcript belongs to bounded event-loop chunks.
@@ -1303,43 +1304,43 @@ class TestChatPanelInit:
             controller.add_agent_message(
                 f"Detailed retained transcript message {index}. " * 3
             )
+        view = chat_panel.transcript_view
         chat_panel.resize(420, 520)
         chat_panel.show()
         chat_panel.connect_controller(controller)
         qtbot.waitUntil(
-            lambda: len(chat_panel.transcript_view.message_bubbles()) == 80
-            and chat_panel.transcript_view._history_rebuild_active is False,
+            lambda: len(view.message_bubbles()) == 80
+            and view._history_rebuild_active is False,
             timeout=4_000,
         )
-        qtbot.wait(30)
+        _wait_for_layout(qtbot, chat_panel)
 
-        viewport = chat_panel.transcript_view.viewport()
-        scroll_bar = chat_panel.transcript_view.verticalScrollBar()
-        target = chat_panel.transcript_view.message_bubbles()[35]
+        viewport = view.viewport()
+        scroll_bar = view.verticalScrollBar()
+        target = view.message_bubbles()[35]
         target_top = target.mapTo(viewport, QPoint(0, 0)).y()
         scroll_bar.setValue(scroll_bar.value() + target_top - 24)
-        qtbot.wait(30)
+        _wait_for_layout(qtbot, chat_panel)
         if with_confirmation:
             chat_panel.show_confirmation_request(
                 saliency_request(
                     "Compute saliency", "Review before computing saliency.", {}
                 )
             )
-            qtbot.wait(30)
+            _wait_for_layout(qtbot, chat_panel)
             scroll_bar.setValue(scroll_bar.maximum() - 80)
-            qtbot.wait(30)
+            _wait_for_layout(qtbot, chat_panel)
             card = chat_panel.confirmation_card_widget
             card_top = card.mapTo(viewport, QPoint(0, 0)).y()
             assert card.isVisible()
             assert card_top < viewport.height()
             assert card_top + card.height() > 0
-        anchor = chat_panel.transcript_view._capture_reader_anchor()
+        anchor = view._capture_reader_anchor()
         assert anchor is not None
         anchor_id, expected_y = anchor
-        assert chat_panel.transcript_view.following_tail is False
+        assert view.following_tail is False
 
-        history = controller.get_typed_history()
-        retained = history[10:]
+        retained = controller.get_typed_history()[10:]
         assert anchor_id in {record.message_id for record in retained}
         observed_at_clear = []
         clear = chat_panel.confirmation_card_widget.clear
@@ -1347,33 +1348,26 @@ class TestChatPanelInit:
         def observe_clear() -> None:
             observed_at_clear.append(
                 (
-                    chat_panel.transcript_view._history_rebuild_active,
-                    chat_panel.transcript_view._reader_anchor,
+                    view._history_rebuild_active,
+                    view._reader_anchor,
                 )
             )
             clear()
 
         monkeypatch.setattr(chat_panel.confirmation_card_widget, "clear", observe_clear)
-        controller.history_replaced.emit(
-            ChatHistoryReplacement(
-                kind=ChatHistoryReplacementKind.PRUNE,
-                records=retained,
-            )
-        )
+        _prune(controller, retained)
         qtbot.waitUntil(
-            lambda: chat_panel.transcript_view._history_rebuild_active is False,
+            lambda: view._history_rebuild_active is False,
             timeout=4_000,
         )
-        qtbot.wait(80)
+        _wait_for_layout(qtbot, chat_panel)
 
-        anchored_bubble = chat_panel.transcript_view._message_bubbles_by_id[anchor_id]
+        anchored_bubble = view._message_bubbles_by_id[anchor_id]
         actual_y = anchored_bubble.mapTo(viewport, QPoint(0, 0)).y()
         if with_confirmation:
             # Removing a visible tail card can shorten the scroll range past the
             # old reading position. Preserve the anchor up to that real bound.
-            content_y = anchored_bubble.mapTo(
-                chat_panel.transcript_view.content_widget, QPoint(0, 0)
-            ).y()
+            content_y = anchored_bubble.mapTo(view.content_widget, QPoint(0, 0)).y()
             expected_scroll = max(
                 scroll_bar.minimum(),
                 min(content_y - expected_y, scroll_bar.maximum()),
@@ -1383,7 +1377,7 @@ class TestChatPanelInit:
         else:
             assert abs(actual_y - expected_y) <= 4
             assert scroll_bar.value() < scroll_bar.maximum()
-        assert chat_panel.transcript_view.following_tail is False
+        assert view.following_tail is False
         assert observed_at_clear == [(True, anchor)]
         assert chat_panel.confirmation_card_widget.isHidden()
 
@@ -1410,13 +1404,7 @@ class TestChatPanelInit:
         chat_panel.show()
         qtbot.waitUntil(lambda: viewport.isVisible() and viewport.width() == 450)
 
-        assert [
-            (bubble.property("chatMessageId"), bubble.get_text())
-            for bubble in view.message_bubbles()
-        ] == [
-            (record.message_id, record.content)
-            for record in chat_controller.get_typed_history()
-        ]
+        _assert_rows(view, chat_controller.get_typed_history())
 
     @pytest.mark.parametrize(
         ("kind", "expected_kind", "expected_label", "message"),
@@ -1505,7 +1493,7 @@ class TestChatPanelInit:
         chat_panel.resize(width, 650)
         chat_panel.set_runtime_state("ready")
         chat_panel.show()
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, chat_panel)
 
         assert chat_panel.empty_state_title.wordWrap() is True
         title_rect = chat_panel.empty_state_title.fontMetrics().boundingRect(
@@ -1522,17 +1510,13 @@ class TestChatPanelInit:
                     label.text(),
                 )
                 assert text_rect.height() <= label.contentsRect().height() + 2
-            button_bottom = button.mapTo(
-                chat_panel.suggestion_prompt_widget,
-                button.rect().bottomRight(),
-            ).y()
-            assert button_bottom < chat_panel.suggestion_prompt_widget.height()
+            prompts = chat_panel.suggestion_prompt_widget
+            assert _bounds(prompts, button).bottom() < prompts.height()
 
-        prompt_bottom = chat_panel.suggestion_prompt_widget.mapTo(
-            chat_panel.empty_state_widget,
-            chat_panel.suggestion_prompt_widget.rect().bottomRight(),
-        ).y()
-        assert prompt_bottom < chat_panel.empty_state_widget.height()
+        home = chat_panel.empty_state_widget
+        assert (
+            _bounds(home, chat_panel.suggestion_prompt_widget).bottom() < home.height()
+        )
 
     @pytest.mark.parametrize("height", [650, 760, 900])
     def test_fixed_homepage_keeps_hero_and_cards_in_approved_vertical_rhythm(
@@ -1544,39 +1528,19 @@ class TestChatPanelInit:
         chat_panel.resize(420, height)
         chat_panel.set_runtime_state("ready")
         chat_panel.show()
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, chat_panel)
 
         viewport = chat_panel.transcript_view.viewport()
         assert viewport is not None
-        title_bottom = chat_panel.empty_state_title.mapTo(
-            viewport,
-            chat_panel.empty_state_title.rect().bottomLeft(),
-        ).y()
-        first_card_top = (
-            chat_panel.suggestion_prompt_buttons[0]
-            .mapTo(
-                viewport,
-                QPoint(0, 0),
-            )
-            .y()
-        )
-        last_card_bottom = (
-            chat_panel.suggestion_prompt_buttons[-1]
-            .mapTo(
-                viewport,
-                chat_panel.suggestion_prompt_buttons[-1].rect().bottomLeft(),
-            )
-            .y()
-        )
-        title_top = chat_panel.empty_state_title.mapTo(
-            viewport,
-            QPoint(0, 0),
-        ).y()
-        bottom_space = viewport.height() - last_card_bottom
+        title = _bounds(viewport, chat_panel.empty_state_title)
+        cards = chat_panel.suggestion_prompt_buttons
+        first_card = _bounds(viewport, cards[0])
+        last_card = _bounds(viewport, cards[-1])
+        bottom_space = viewport.height() - last_card.bottom()
 
-        assert 131 <= first_card_top - title_bottom <= 151
-        assert title_top > bottom_space
-        assert last_card_bottom < viewport.height()
+        assert 131 <= first_card.top() - title.bottom() <= 151
+        assert title.top() > bottom_space
+        assert last_card.bottom() < viewport.height()
         assert chat_panel.transcript_view.verticalScrollBar().maximum() == 0
 
     def test_narrow_empty_state_starts_at_the_title_instead_of_the_tail(
@@ -1587,7 +1551,7 @@ class TestChatPanelInit:
         chat_panel.resize(320, 650)
         chat_panel.set_runtime_state("ready")
         chat_panel.show()
-        qtbot.wait(30)
+        _wait_for_layout(qtbot, chat_panel)
 
         scrollbar = chat_panel.transcript_view.verticalScrollBar()
         assert scrollbar.value() <= 2
@@ -1650,11 +1614,7 @@ class TestChatPanelInit:
         assert 52 <= chat_panel.input_field.height() <= 58
         assert chat_panel.input_widget.height() <= 72
         assert chat_panel.input_field.viewport().width() >= 172
-        send_top_left = chat_panel.send_btn.mapTo(
-            chat_panel.input_widget,
-            QPoint(0, 0),
-        )
-        send_rect = QRect(send_top_left, chat_panel.send_btn.size())
+        send_rect = _bounds(chat_panel.input_widget, chat_panel.send_btn)
         assert not chat_panel.input_field.geometry().intersects(send_rect)
         assert send_rect.left() > chat_panel.input_field.geometry().right()
         assert abs(send_rect.bottom() - chat_panel.input_field.geometry().bottom()) <= 2
@@ -1668,14 +1628,8 @@ class TestChatPanelInit:
         _show_panel(qtbot, chat_panel, 420, 680)
 
         for button in chat_panel.suggestion_prompt_buttons:
-            title_rect = QRect(
-                button.title_label.mapTo(button, QPoint()),
-                button.title_label.size(),
-            )
-            subtitle_rect = QRect(
-                button.subtitle_label.mapTo(button, QPoint()),
-                button.subtitle_label.size(),
-            )
+            title_rect = _bounds(button, button.title_label)
+            subtitle_rect = _bounds(button, button.subtitle_label)
             assert button.rect().contains(title_rect)
             assert button.rect().contains(subtitle_rect)
             assert not title_rect.intersects(subtitle_rect)
@@ -1692,13 +1646,13 @@ class TestChatPanelInit:
             chat_controller.add_agent_message(
                 f"Restored message {index}: " + "workflow context " * 5
             )
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, chat_panel)
 
         chat_panel.set_runtime_state(
             "failed",
             "The selected local model could not start.",
         )
-        qtbot.wait(30)
+        _wait_for_layout(qtbot, chat_panel)
 
         viewport = chat_panel.transcript_view.viewport()
         assert viewport is not None
@@ -1733,19 +1687,19 @@ class TestChatPanelInit:
             chat_controller.add_agent_message(
                 f"Message {index}: " + "workflow detail " * 10
             )
-        qtbot.wait(30)
+        _wait_for_layout(qtbot, chat_panel)
         scroll_bar = chat_panel.transcript_view.verticalScrollBar()
         latest = latest_visible_bubble(chat_panel.transcript_view)
         assert latest is not None
         scroll_bar.setValue(scroll_bar.maximum())
 
         latest.set_text(latest.get_text() + "\n\n" + ("streamed detail " * 40))
-        qtbot.wait(40)
+        _wait_for_layout(qtbot, chat_panel)
         assert scroll_bar.value() >= scroll_bar.maximum() - 2
 
         scroll_bar.setValue(0)
         latest.set_text(latest.get_text() + "\n\n" + ("more detail " * 40))
-        qtbot.wait(40)
+        _wait_for_layout(qtbot, chat_panel)
         assert scroll_bar.value() <= 2
 
     def test_progress_status_is_compact_and_visible_while_processing(
@@ -1787,7 +1741,7 @@ class TestChatPanelInit:
         )
 
         chat_panel.set_turn_activity(presentation)
-        qtbot.wait(10)
+        _wait_for_layout(qtbot, chat_panel)
 
         assert chat_panel.turn_activity_widget.isVisible()
         assert chat_panel.turn_activity_title.text() == "Working on your request"
@@ -2257,18 +2211,12 @@ class TestChatPanelCallbacks:
         last_bubble = bubbles[-1]
         viewport = chat_panel.transcript_view.viewport()
         assert viewport is not None
-        viewport_bottom_y = last_bubble.mapTo(
-            viewport,
-            QPoint(0, last_bubble.height()),
-        ).y()
-        assert viewport_bottom_y <= viewport.height() - 8
+        viewport_bottom = _bounds(viewport, last_bubble).bottom() + 1
+        assert viewport_bottom <= viewport.height() - 8
 
-        panel_bottom_y = last_bubble.mapTo(
-            chat_panel,
-            QPoint(0, last_bubble.height()),
-        ).y()
-        composer_top_y = chat_panel.control_panel.mapTo(chat_panel, QPoint(0, 0)).y()
-        assert panel_bottom_y <= composer_top_y - 8
+        panel_bottom = _bounds(chat_panel, last_bubble).bottom() + 1
+        composer_top = _bounds(chat_panel, chat_panel.control_panel).top()
+        assert panel_bottom <= composer_top - 8
 
     def test_resize_preserves_the_first_visible_message_for_a_reader(
         self,
@@ -2276,31 +2224,29 @@ class TestChatPanelCallbacks:
         chat_panel,
         qtbot,
     ) -> None:
+        view = chat_panel.transcript_view
         chat_panel.resize(760, 650)
         chat_panel.show()
         for index in range(24):
             chat_controller.add_agent_message(
                 f"Message {index}: " + "workflow explanation " * 6
             )
-        qtbot.wait(30)
+        _wait_for_layout(qtbot, chat_panel)
 
-        bubbles = chat_panel.transcript_view.content_widget.findChildren(MessageBubble)
+        bubbles = view.content_widget.findChildren(MessageBubble)
         anchor = bubbles[8]
-        scroll_bar = chat_panel.transcript_view.verticalScrollBar()
-        viewport = chat_panel.transcript_view.viewport()
+        scroll_bar = view.verticalScrollBar()
+        viewport = view.viewport()
         assert scroll_bar is not None
         assert viewport is not None
         scroll_bar.setValue(
             max(
                 scroll_bar.minimum(),
-                anchor.mapTo(
-                    chat_panel.transcript_view.content_widget, QPoint(0, 0)
-                ).y()
-                - 36,
+                anchor.mapTo(view.content_widget, QPoint(0, 0)).y() - 36,
             )
         )
-        qtbot.wait(10)
-        captured_anchor = chat_panel.transcript_view._capture_reader_anchor()
+        _wait_for_layout(qtbot, chat_panel)
+        captured_anchor = view._capture_reader_anchor()
         assert captured_anchor is not None
         anchor_id, anchor_y = captured_anchor
         anchor = next(
@@ -2313,17 +2259,16 @@ class TestChatPanelCallbacks:
 
         for width in (420, 320, 760):
             chat_panel.resize(width, 650)
-            qtbot.wait(40)
+            _wait_for_layout(qtbot, chat_panel)
             assert abs(anchor.mapTo(viewport, QPoint(0, 0)).y() - anchor_y) <= 4
 
     def test_history_restore_updates_existing_bubble_and_preserves_code_scroll(
         self,
+        chat_controller,
         chat_panel,
         qtbot,
     ) -> None:
-        controller = ChatController()
-        chat_panel.connect_controller(controller)
-        record = controller.add_agent_message(
+        record = chat_controller.add_agent_message(
             "Result:\n\n```python\nvalue = '" + ("x" * 180) + "'",
         )
         _show_panel(qtbot, chat_panel, 320, 650)
@@ -2337,14 +2282,14 @@ class TestChatPanelCallbacks:
         assert old_scroll > 0
 
         updated = replace(record, content=record.content + "\nprint(value)")
-        assert controller.restore_history([updated.to_history_dict()]) == 1
+        assert chat_controller.restore_history([updated.to_history_dict()]) == 1
         qtbot.waitUntil(lambda: not chat_panel.transcript_view._history_rebuild_active)
 
         assert latest_visible_bubble(chat_panel.transcript_view) is bubble
         assert bubble.get_text() == updated.content
         assert code.horizontalScrollBar() is scrollbar
         assert scrollbar.value() == old_scroll
-        assert controller.get_typed_history() == (updated,)
+        assert chat_controller.get_typed_history() == (updated,)
 
     def test_messages_added_while_hidden_reflow_to_actual_narrow_viewport(
         self,
@@ -2362,7 +2307,7 @@ class TestChatPanelCallbacks:
         )
 
         chat_panel.show()
-        qtbot.wait(30)
+        _wait_for_layout(qtbot, chat_panel)
 
         viewport = chat_panel.transcript_view.viewport()
         bubbles = chat_panel.transcript_view.content_widget.findChildren(MessageBubble)
@@ -2370,13 +2315,9 @@ class TestChatPanelCallbacks:
         assert len(bubbles) == 2
         for bubble in bubbles:
             assert bubble.bubble_frame is not None
-            top_left = bubble.bubble_frame.mapTo(viewport, QPoint(0, 0))
-            bottom_right = bubble.bubble_frame.mapTo(
-                viewport,
-                bubble.bubble_frame.rect().bottomRight(),
-            )
-            assert top_left.x() >= 0
-            assert bottom_right.x() < viewport.width()
+            frame = _bounds(viewport, bubble.bubble_frame)
+            assert frame.left() >= 0
+            assert frame.right() < viewport.width()
             assert bubble.bubble_frame.width() <= int(viewport.width() * 0.84) + 1
         assert chat_panel.input_field.isVisibleTo(chat_panel)
         assert chat_panel.send_btn.isVisibleTo(chat_panel)
@@ -2394,14 +2335,14 @@ class TestChatPanelCallbacks:
             + "subject_session_recording_" * 16
             + "']\n```"
         )
-        qtbot.wait(30)
+        _wait_for_layout(qtbot, chat_panel)
         bubble = latest_visible_bubble(chat_panel.transcript_view)
         assert bubble is not None
         assert len(bubble.code_blocks) == 1
         wide_code_width = bubble.code_blocks[0].width()
 
         chat_panel.resize(320, 650)
-        qtbot.wait(40)
+        _wait_for_layout(qtbot, chat_panel)
 
         viewport = chat_panel.transcript_view.viewport()
         assert viewport is not None
@@ -2427,14 +2368,14 @@ class TestChatPanelCallbacks:
         )
         assert chat_panel.input_field.isEnabled() is True
 
-    def test_controller_clear_discards_stale_reader_anchor(self, chat_panel) -> None:
-        controller = ChatController()
-        chat_panel.connect_controller(controller)
+    def test_controller_clear_discards_stale_reader_anchor(
+        self, chat_panel, chat_controller
+    ) -> None:
         chat_panel.transcript_view._reader_anchor = ("stale-message", -24)
         chat_panel.transcript_view._reader_anchor_restore_attempts = 2
         chat_panel.transcript_view._reader_anchor_timer.start(100)
 
-        controller.clear_conversation()
+        chat_controller.clear_conversation()
 
         assert chat_panel.transcript_view._reader_anchor is None
         assert chat_panel.transcript_view._reader_anchor_restore_attempts == 0
@@ -2442,14 +2383,8 @@ class TestChatPanelCallbacks:
 
     def test_product_ui_structure_is_visible(self, chat_panel):
         chat_panel.show()
-        assert chat_panel.empty_state_title.text() == "Get started with XBrainLab"
-        assert chat_panel.empty_state_intro.text() == (
-            "Choose a prompt or ask your own question."
-        )
+        _assert_home_copy(chat_panel)
         assert chat_panel.empty_state_widget.isHidden() is False
-        assert chat_panel.empty_state_widget.accessibleDescription() == (
-            "Choose a prompt or ask your own question."
-        )
         assert chat_panel.input_field.isHidden() is False
         assert chat_panel.send_btn.text() == "Send"
         assert chat_panel.send_btn.accessibleName() == "Send request"
@@ -2495,7 +2430,7 @@ class TestChatPanelCallbacks:
         panel.resize(320, 650)
         panel.set_runtime_state("loading")
         panel.show()
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, panel)
 
         pixel = panel.grab().toImage().pixelColor(QPoint(8, 320)).name().lower()
         from XBrainLab.ui.styles.theme import Theme
@@ -2507,14 +2442,22 @@ class TestChatPanelCallbacks:
         chat_panel,
     ):
         chat_panel.show()
-        original_copy = (
-            chat_panel.empty_state_title.text(),
-            chat_panel.empty_state_intro.text(),
-            tuple(
-                (button.text(), button.subtitle(), button.property("assistantPrompt"))
-                for button in chat_panel.suggestion_prompt_buttons
-            ),
-        )
+
+        def home_copy():
+            return (
+                chat_panel.empty_state_title.text(),
+                chat_panel.empty_state_intro.text(),
+                tuple(
+                    (
+                        button.text(),
+                        button.subtitle(),
+                        button.property("assistantPrompt"),
+                    )
+                    for button in chat_panel.suggestion_prompt_buttons
+                ),
+            )
+
+        original_copy = home_copy()
         chat_panel.set_product_status(
             stage="empty",
             model_status="Setup needed",
@@ -2522,14 +2465,7 @@ class TestChatPanelCallbacks:
             blocked_reason="Generate datasets before training.",
         )
 
-        assert (
-            chat_panel.empty_state_title.text(),
-            chat_panel.empty_state_intro.text(),
-            tuple(
-                (button.text(), button.subtitle(), button.property("assistantPrompt"))
-                for button in chat_panel.suggestion_prompt_buttons
-            ),
-        ) == original_copy
+        assert home_copy() == original_copy
         assert "Setup needed" in chat_panel.empty_state_widget.toolTip()
         assert "Generate datasets before training." in (
             chat_panel.empty_state_widget.toolTip()
@@ -2546,15 +2482,7 @@ class TestChatPanelCallbacks:
         chat_panel.show_notice("Send a request before using Retry.")
         assert chat_panel.notice_label.isHidden() is False
         assert "Retry" in chat_panel.notice_label.text()
-        transcript_widgets = [
-            item.widget()
-            for index in range(chat_panel.transcript_view.content_layout.count())
-            if (item := chat_panel.transcript_view.content_layout.itemAt(index))
-            is not None
-        ]
-        assert not any(
-            isinstance(widget, MessageBubble) for widget in transcript_widgets
-        )
+        assert not chat_panel.transcript_view.message_bubbles()
 
     def test_runtime_notice_clear_preserves_newer_general_notice(self, chat_panel):
         chat_panel.show_runtime_notice("Assistant unavailable")
@@ -2582,15 +2510,14 @@ class TestChatPanelCallbacks:
     @pytest.mark.parametrize("height", [520, 650])
     def test_long_clarification_keeps_fixed_controls_inside_narrow_panel(
         self,
+        chat_controller,
         qtbot,
         chat_panel,
         height,
     ):
-        controller = ChatController()
-        chat_panel.connect_controller(controller)
         chat_panel.resize(320, height)
         chat_panel.show()
-        controller.add_agent_message(
+        chat_controller.add_agent_message(
             (
                 "The selected EEG source needs one decision before import can continue. "
                 "Review "
@@ -2608,7 +2535,7 @@ class TestChatPanelCallbacks:
             ),
             presentation_kind=ChatMessagePresentationKind.CLARIFICATION,
         )
-        qtbot.wait(30)
+        _wait_for_layout(qtbot, chat_panel)
 
         chat_panel.transcript_view.refresh_layout()
         qtbot.wait(0)
@@ -2621,16 +2548,9 @@ class TestChatPanelCallbacks:
         ):
             assert control.isVisibleTo(chat_panel)
             _assert_inside_panel_on_all_sides(chat_panel, control)
-        composer_top = chat_panel.input_widget.mapTo(
-            chat_panel,
-            QPoint(0, 0),
-        ).y()
         assert (
-            composer_top
-            >= chat_panel.control_panel.mapTo(
-                chat_panel,
-                QPoint(0, 0),
-            ).y()
+            _bounds(chat_panel, chat_panel.input_widget).top()
+            >= _bounds(chat_panel, chat_panel.control_panel).top()
         )
         assert chat_panel.transcript_view.geometry().bottom() < (
             chat_panel.control_panel.geometry().top()
@@ -2641,9 +2561,7 @@ class TestChatPanelCallbacks:
         qtbot,
         chat_panel,
     ):
-        chat_panel.resize(420, 780)
-        chat_panel.show()
-        qtbot.wait(10)
+        _show_panel(qtbot, chat_panel, 420, 780)
 
         assert chat_panel.control_panel.height() <= 230
 
@@ -2659,7 +2577,7 @@ class TestChatPanelCallbacks:
         chat_controller.add_agent_message(
             "I can help interpret EEG data and prepare a training-ready dataset."
         )
-        qtbot.wait(20)
+        _wait_for_layout(qtbot, chat_panel)
 
         bubbles = chat_panel.transcript_view.message_bubbles()
         assert len(bubbles) == 2
@@ -2699,15 +2617,9 @@ class TestChatPanelCallbacks:
         chat_panel.resize(width, 720)
         chat_panel.show()
         chat_controller.add_user_message("hello")
-        qtbot.wait(10)
+        _wait_for_layout(qtbot, chat_panel)
 
-        bubble = next(
-            chat_panel.transcript_view.content_layout.itemAt(i).widget()
-            for i in range(chat_panel.transcript_view.content_layout.count())
-            if hasattr(
-                chat_panel.transcript_view.content_layout.itemAt(i).widget(), "get_text"
-            )
-        )
+        (bubble,) = chat_panel.transcript_view.message_bubbles()
         assert bubble.get_text() == "hello"
         assert bubble.content_view.text_views[0].toPlainText() == "hello"
         natural_text_width = bubble.content_view.natural_content_width()
