@@ -15,6 +15,12 @@ from PyQt6.QtWidgets import (
 from XBrainLab.ui.dialogs.dataset.smart_parser_dialog import SmartParserDialog
 
 
+def _preview_text(dialog: SmartParserDialog, column: int) -> str:
+    item = dialog.table.item(0, column)
+    assert item is not None
+    return item.text()
+
+
 @pytest.fixture
 def dialog(qtbot):
     filenames = ["Sub01_Ses01.gdf", "Sub02_Ses01.gdf"]
@@ -27,7 +33,6 @@ def dialog(qtbot):
     dlg.split_sub_idx.setValue(1)
     dlg.split_sess_idx.setValue(2)
 
-    # Force update
     dlg.update_preview()
 
     return dlg
@@ -42,12 +47,8 @@ def test_smart_parser_init(dialog):
     assert dialog.radio_fixed.text() == "Fixed Position"
     assert dialog.radio_folder.text() == "Folder Names"
 
-    # Check default parsing (Split by '_', sub=1, sess=2)
-    # Sub01_Ses01.gdf -> Sub01, Ses01
-    item_sub = dialog.table.item(0, 1)
-    item_sess = dialog.table.item(0, 2)
-    assert item_sub.text() == "Sub01"
-    assert item_sess.text() == "Ses01"
+    assert _preview_text(dialog, 1) == "Sub01"
+    assert _preview_text(dialog, 2) == "Ses01"
     assert dialog.table.columnCount() == 5
 
 
@@ -57,7 +58,7 @@ def test_smart_parser_preview_exposes_complete_filename_in_tooltip(qtbot):
     qtbot.addWidget(dialog)
 
     file_item = dialog.table.item(0, 0)
-
+    assert file_item is not None
     assert file_item.text() == "sub-01_ses-01_task-motor-imagery_run-01_eeg.gdf"
     assert file_item.toolTip() == filepath
 
@@ -93,8 +94,8 @@ def _method_radios(dialog):
     return [
         dialog.radio_split,
         dialog.radio_regex,
-        dialog.radio_fixed,
         dialog.radio_folder,
+        dialog.radio_fixed,
     ]
 
 
@@ -137,7 +138,9 @@ def test_smart_parser_method_labels_do_not_overlap_with_large_ui_font(
             timeout=1_000,
         )
 
-        row_height = parser.table.verticalHeader().defaultSectionSize()
+        header = parser.table.verticalHeader()
+        assert header is not None
+        row_height = header.defaultSectionSize()
         assert row_height >= parser.table.fontMetrics().height() + 10
     finally:
         qapp.setFont(original_font)
@@ -170,29 +173,35 @@ def test_smart_parser_settings_stack_fits_the_active_mode(dialog):
     assert folder_height < regex_height
 
 
+def _assert_grid_alignment(page, grid: QGridLayout):
+    for row in range(grid.rowCount()):
+        label_item = grid.itemAtPosition(row, 0)
+        field_item = grid.itemAtPosition(row, 1)
+        if label_item is None or field_item is None:
+            continue
+        label, field = label_item.widget(), field_item.widget()
+        if not isinstance(label, QLabel) or field is None:
+            continue
+        assert label_item.alignment() & Qt.AlignmentFlag.AlignVCenter
+        assert label.height() >= field.sizeHint().height()
+        label_center = label.mapTo(page, QPoint(0, label.height() // 2)).y()
+        field_center = field.mapTo(page, QPoint(0, field.height() // 2)).y()
+        assert abs(label_center - field_center) <= 1
+
+
 def test_smart_parser_forms_clear_the_mode_row_and_panel_edges(dialog, qapp):
     dialog.show()
     qapp.processEvents()
     method_panel = dialog.findChild(QFrame, "SmartParserMethodPanel")
     assert method_panel is not None
 
-    for radio in (
-        dialog.radio_split,
-        dialog.radio_regex,
-        dialog.radio_folder,
-        dialog.radio_fixed,
-    ):
+    radios = _method_radios(dialog)
+    for radio in radios:
         radio.setChecked(True)
         qapp.processEvents()
         stack_top = dialog.settings_stack.mapTo(method_panel, QPoint(0, 0)).y()
         mode_bottom = max(
-            mode.mapTo(method_panel, QPoint(0, mode.height())).y()
-            for mode in (
-                dialog.radio_split,
-                dialog.radio_regex,
-                dialog.radio_folder,
-                dialog.radio_fixed,
-            )
+            mode.mapTo(method_panel, QPoint(0, mode.height())).y() for mode in radios
         )
         assert stack_top - mode_bottom >= 20
 
@@ -207,28 +216,7 @@ def test_smart_parser_forms_clear_the_mode_row_and_panel_edges(dialog, qapp):
 
         page_layout = page.layout()
         if isinstance(page_layout, QGridLayout):
-            for row in range(page_layout.rowCount()):
-                label_item = page_layout.itemAtPosition(row, 0)
-                field_item = page_layout.itemAtPosition(row, 1)
-                if (
-                    label_item is not None
-                    and field_item is not None
-                    and isinstance(label_item.widget(), QLabel)
-                    and field_item.widget() is not None
-                ):
-                    assert label_item.alignment() & Qt.AlignmentFlag.AlignVCenter
-                    label = label_item.widget()
-                    field = field_item.widget()
-                    assert label.height() >= field.sizeHint().height()
-                    label_center = label.mapTo(
-                        page,
-                        QPoint(0, label.height() // 2),
-                    ).y()
-                    field_center = field.mapTo(
-                        page,
-                        QPoint(0, field.height() // 2),
-                    ).y()
-                    assert abs(label_center - field_center) <= 1
+            _assert_grid_alignment(page, page_layout)
 
 
 def test_smart_parser_preview_height_fits_rows_without_large_empty_viewport(
@@ -329,37 +317,19 @@ def test_smart_parser_centers_on_parent(qtbot):
     assert abs(parent_center.y() - parser_center.y()) <= 2
 
 
-def test_smart_parser_change_mode(dialog, qtbot):
-    """Test switching modes updates the stack and preview."""
-    # Switch to Regex
+def test_smart_parser_change_mode(dialog):
     dialog.radio_regex.setChecked(True)
     assert dialog.settings_stack.currentIndex() == 1
-
-    # Set regex pattern
     dialog.regex_input.setText(r"(Sub\d+)_(Ses\d+)")
-    # Trigger update manually if needed, but textChanged should handle it
-
-    # Check preview
-    item_sub = dialog.table.item(0, 1)
-    assert item_sub.text() == "Sub01"
+    assert _preview_text(dialog, 1) == "Sub01"
 
 
-def test_smart_parser_split_settings(dialog, qtbot):
-    """Test changing split settings."""
-    # Change separator to Hyphen (index 1)
-    dialog.split_sep_combo.setCurrentIndex(1)
-
-    # Filenames don't have hyphen, so split returns [filename]
-    # Index 1 (Subject) -> filename
-    item_sub = dialog.table.item(0, 1)
-    assert item_sub.text() == "Sub01_Ses01"
-
-    # Change indices
-    dialog.split_sep_combo.setCurrentIndex(0)  # Back to underscore
-    dialog.split_sub_idx.setValue(2)  # Subject is now 2nd part (Ses01)
-
-    item_sub = dialog.table.item(0, 1)
-    assert item_sub.text() == "Ses01"
+def test_smart_parser_split_settings(dialog):
+    dialog.split_sep_combo.setCurrentIndex(1)  # No hyphen in these filenames.
+    assert _preview_text(dialog, 1) == "Sub01_Ses01"
+    dialog.split_sep_combo.setCurrentIndex(0)
+    dialog.split_sub_idx.setValue(2)
+    assert _preview_text(dialog, 1) == "Ses01"
 
 
 def test_smart_parser_results(dialog):
@@ -376,25 +346,17 @@ def test_smart_parser_bids_entities_include_task_and_run(qtbot):
     qtbot.addWidget(dialog)
 
     dialog.update_preview()
-    results = dialog.get_result()
-
-    assert dialog.table.item(0, 1).text() == "01"
-    assert dialog.table.item(0, 2).text() == "-"
-    assert dialog.table.item(0, 3).text() == "mi"
-    assert dialog.table.item(0, 4).text() == "02"
-    assert results["/data/sub-01_task-mi_run-02_raw.fif"] == (
-        "01",
-        "-",
-        "mi",
-        "02",
-    )
+    expected = ("01", "-", "mi", "02")
+    assert tuple(_preview_text(dialog, i) for i in range(1, 5)) == expected
+    assert dialog.get_result()["/data/sub-01_task-mi_run-02_raw.fif"] == expected
 
 
-def test_smart_parser_save_load_settings(dialog):
+def test_smart_parser_save_load_settings(dialog, qtbot):
     """Test settings persistence."""
     dialog.split_sub_idx.setValue(5)
     dialog.save_settings()
 
     # Create new dialog, should load 5
     new_dlg = SmartParserDialog([])
+    qtbot.addWidget(new_dlg)
     assert new_dlg.split_sub_idx.value() == 5

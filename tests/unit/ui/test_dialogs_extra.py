@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from unittest.mock import patch
+from dataclasses import dataclass
 
 import pytest
 from PyQt6.QtCore import QPoint, Qt
@@ -17,59 +16,88 @@ from XBrainLab.backend.application.epoch_context import (
     EPOCH_HINT_KEY,
     build_epoching_context,
 )
+from XBrainLab.ui.components.modal_presentation import AlertSeverity
+from XBrainLab.ui.dialogs.dataset import ChannelSelectionDialog
 from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
-
-# ============ ChannelSelectionDialog ============
 
 
 class TestChannelSelectionDialog:
-    @pytest.fixture
-    def dlg(self, qtbot):
-        from XBrainLab.ui.dialogs.dataset.channel_selection_dialog import (
-            ChannelSelectionDialog,
-        )
-
-        channels = [
-            "C3",
-            "C4",
-            "Cz",
-            "Fz",
-            "Pz",
-            "O1",
-            "O2",
-        ]
-        d = ChannelSelectionDialog(None, channels)
-        qtbot.addWidget(d)
-        return d
-
-    def test_accept_none_selected(self, dlg):
+    def test_accept_none_selected(self, qtbot, modal_alerts):
+        dlg = ChannelSelectionDialog(None, ["C3", "C4", "Cz", "Fz", "Pz", "O1", "O2"])
+        qtbot.addWidget(dlg)
         dlg.show()
         dlg.set_all_checked(False)
-        with patch(
-            "XBrainLab.ui.dialogs.dataset.channel_selection_dialog.show_warning"
-        ) as warning:
-            dlg.accept()
-
+        dlg.accept()
         assert dlg.isVisible()
-        warning.assert_called_once_with(
-            dlg,
-            "Warning",
-            "Please select at least one channel.",
-        )
+        assert modal_alerts == [
+            (
+                dlg,
+                AlertSeverity.WARNING,
+                "Warning",
+                "Please select at least one channel.",
+            )
+        ]
 
 
-def _uncounted_events(events, hint=None):
-    """A recording with an event catalog but no sample counts yet."""
-    return SimpleNamespace(
-        get_event_list=lambda: (None, events),
-        get_runtime_detail=lambda key: hint if key == EPOCH_HINT_KEY else None,
+@dataclass
+class _UncountedEvents:
+    """Event names are known before sample counts are available."""
+
+    events: dict[str, int]
+    hint: dict | None = None
+
+    def get_event_list(self):
+        return None, self.events
+
+    def get_runtime_detail(self, key):
+        return self.hint if key == EPOCH_HINT_KEY else None
+
+
+def _event_rows(dialog: EpochingDialog):
+    table = dialog.event_list
+    assert table is not None
+    for row in range(table.rowCount()):
+        check, name = table.item(row, 0), table.item(row, 1)
+        assert check is not None and name is not None
+        yield check, name.text()
+
+
+def _checked_events(dialog):
+    return [
+        name
+        for check, name in _event_rows(dialog)
+        if check.checkState() == Qt.CheckState.Checked
+    ]
+
+
+def _handoff(names, source, mode, *, blockers=()):
+    handoff = {
+        "ready": not blockers,
+        "supervised_ready": not blockers,
+        "label_source": source,
+        "placement_modes": [mode],
+        "default_epoch_events": list(names),
+        "selected_event_names": list(names),
+    }
+    if blockers:
+        handoff["supervised_blockers"] = list(blockers)
+    return handoff
+
+
+def _epoch_dialog(qtbot, data, handoff=None, **kwargs):
+    dialog = EpochingDialog(
+        None,
+        epoch_context=build_epoching_context([data], epoch_handoff=handoff),
+        **kwargs,
     )
+    qtbot.addWidget(dialog)
+    return dialog
 
 
 class TestEpochingDialog:
     @pytest.fixture
     def dlg(self, qtbot):
-        data = _uncounted_events(
+        data = _UncountedEvents(
             {"left": 1, "right": 2},
             {
                 "source": "Labels inside EEG files",
@@ -77,22 +105,11 @@ class TestEpochingDialog:
                 "class_map": {"left": "left", "right": "right"},
             },
         )
-        d = EpochingDialog(
-            None,
-            epoch_context=build_epoching_context(
-                [data],
-                epoch_handoff={
-                    "ready": True,
-                    "supervised_ready": True,
-                    "label_source": "internal_events",
-                    "placement_modes": ["internal_events"],
-                    "default_epoch_events": ["left", "right"],
-                    "selected_event_names": ["left", "right"],
-                },
-            ),
+        return _epoch_dialog(
+            qtbot,
+            data,
+            _handoff(["left", "right"], "internal_events", "internal_events"),
         )
-        qtbot.addWidget(d)
-        return d
 
     def test_title_and_subtitle_stay_together_when_dialog_grows(self, dlg, qtbot):
         dlg.show()
@@ -123,22 +140,11 @@ class TestEpochingDialog:
         dlg.show()
         qtbot.wait(0)
 
-        assert dlg.baseline_title_label is not None
         assert dlg.baseline_check.x() > dlg.baseline_title_label.x()
         assert dlg.baseline_title_label.isEnabled()
         assert dlg.baseline_check.accessibleName() == "Baseline correction"
 
     def test_disabled_baseline_retains_values_without_blocking_create(self, dlg):
-        assert dlg.baseline_check is not None
-        assert dlg.baseline_content is not None
-        assert dlg.baseline_help_label is not None
-        assert dlg.baseline_min_label is not None
-        assert dlg.baseline_max_label is not None
-        assert dlg.baseline_error_label is not None
-        assert dlg.b_min_spin is not None
-        assert dlg.b_max_spin is not None
-        assert dlg.create_button is not None
-
         dlg.baseline_check.setChecked(True)
         dlg.b_min_spin.setValue(0.5)
         dlg.b_max_spin.setValue(0.2)
@@ -174,12 +180,6 @@ class TestEpochingDialog:
         assert not dlg.create_button.isEnabled()
 
     def test_disabled_baseline_submits_none_through_create_button(self, dlg, qtbot):
-        assert dlg.baseline_check is not None
-        assert dlg.baseline_help_label is not None
-        assert dlg.b_min_spin is not None
-        assert dlg.b_max_spin is not None
-        assert dlg.create_button is not None
-
         dlg.show()
         dlg.baseline_check.setChecked(True)
         dlg.b_min_spin.setValue(0.5)
@@ -201,21 +201,10 @@ class TestEpochingDialog:
 
     def test_baseline_surface_matches_section_and_never_paints_black(self, dlg, qtbot):
         assert dlg.baseline_group is not None
-        assert dlg.baseline_content is not None
-        assert dlg.baseline_check is not None
-        assert dlg.baseline_help_label is not None
-        assert dlg.baseline_min_label is not None
-        assert dlg.baseline_max_label is not None
-        assert dlg.b_min_spin is not None
-        assert dlg.b_max_spin is not None
         assert "QWidget#EpochBaselineContent:disabled" in dlg.styleSheet()
 
         dlg.show()
-        expected_surfaces = {
-            True: (30, 30, 30),
-            False: (30, 30, 30),
-        }
-        for enabled, expected_rgb in expected_surfaces.items():
+        for enabled in (True, False):
             dlg.baseline_check.setChecked(enabled)
             dlg.repaint()
             qtbot.wait(0)
@@ -231,7 +220,7 @@ class TestEpochingDialog:
             assert (
                 max(
                     abs(actual - expected)
-                    for actual, expected in zip(color, expected_rgb, strict=True)
+                    for actual, expected in zip(color, (30, 30, 30), strict=True)
                 )
                 <= 5
             )
@@ -311,7 +300,7 @@ class TestEpochingDialog:
 
     @staticmethod
     def _bids_epoch_dialog(qtbot, events, *, blockers=()):
-        data = _uncounted_events(
+        data = _UncountedEvents(
             events,
             {
                 "source": "BIDS events.tsv",
@@ -325,22 +314,10 @@ class TestEpochingDialog:
                 "class_map": {"left": "Left hand", "right": "Right hand"},
             },
         )
-        handoff = {
-            "ready": not blockers,
-            "supervised_ready": not blockers,
-            "default_epoch_events": ["Left hand", "Right hand"],
-            "selected_event_names": ["Left hand", "Right hand"],
-            "label_source": "bids_events",
-            "placement_modes": ["interval"],
-        }
-        if blockers:
-            handoff["supervised_blockers"] = list(blockers)
-        dialog = EpochingDialog(
-            None,
-            epoch_context=build_epoching_context([data], epoch_handoff=handoff),
+        handoff = _handoff(
+            ["Left hand", "Right hand"], "bids_events", "interval", blockers=blockers
         )
-        qtbot.addWidget(dialog)
-        return dialog
+        return _epoch_dialog(qtbot, data, handoff)
 
     def test_import_handoff_preselects_epoch_targets(self, qtbot):
         dialog = self._bids_epoch_dialog(
@@ -349,13 +326,7 @@ class TestEpochingDialog:
 
         assert dialog.event_list is not None
         assert dialog.handoff_label is None
-        checked = [
-            dialog.event_list.item(row, 1).text()
-            for row in range(dialog.event_list.rowCount())
-            if dialog.event_list.item(row, 0).checkState() == Qt.CheckState.Checked
-        ]
-
-        assert checked == ["Left hand", "Right hand"]
+        assert _checked_events(dialog) == ["Left hand", "Right hand"]
         assert not dialog.event_list.selectedItems()
         assert any(
             "BIDS events from import" in label.text()
@@ -365,7 +336,7 @@ class TestEpochingDialog:
     def test_epoch_event_table_exposes_applied_nonclass_event_catalog(self, qtbot):
         """The visible epoch surface must retain Apply's non-class semantics."""
 
-        data = _uncounted_events(
+        data = _UncountedEvents(
             {"left": 1, "right": 2},
             {
                 "source": "BIDS events.tsv",
@@ -374,45 +345,23 @@ class TestEpochingDialog:
                 "time_field": "onset",
             },
         )
-        handoff = {
-            "ready": True,
-            "supervised_ready": True,
-            "default_epoch_events": ["left", "right"],
-            "selected_event_names": ["left", "right"],
-            "label_source": "bids_events",
-            "placement_modes": ["interval"],
-            "event_catalog": [
-                {
-                    "raw_value": "left",
-                    "role": "stimulus",
-                    "keep_event": True,
-                    "use_as_class": True,
-                    "class_name": "left",
-                    "target_file": "sub-01_task-mi_events.tsv",
-                },
-                {
-                    "raw_value": "right",
-                    "role": "stimulus",
-                    "keep_event": True,
-                    "use_as_class": True,
-                    "class_name": "right",
-                    "target_file": "sub-01_task-mi_events.tsv",
-                },
-                {
-                    "raw_value": "boundary",
-                    "role": "boundary",
-                    "keep_event": True,
-                    "use_as_class": False,
-                    "class_name": "",
-                    "target_file": "sub-01_task-mi_events.tsv",
-                },
-            ],
-        }
-        dialog = EpochingDialog(
-            None,
-            epoch_context=build_epoching_context([data], epoch_handoff=handoff),
-        )
-        qtbot.addWidget(dialog)
+        handoff = _handoff(["left", "right"], "bids_events", "interval")
+        handoff["event_catalog"] = [
+            {
+                "raw_value": name,
+                "role": role,
+                "keep_event": True,
+                "use_as_class": use,
+                "class_name": label,
+                "target_file": "sub-01_task-mi_events.tsv",
+            }
+            for name, role, use, label in [
+                ("left", "stimulus", True, "left"),
+                ("right", "stimulus", True, "right"),
+                ("boundary", "boundary", False, ""),
+            ]
+        ]
+        dialog = _epoch_dialog(qtbot, data, handoff)
 
         assert dialog.event_list is not None
         assert dialog.event_list.property("appliedEventCatalog") == [
@@ -443,31 +392,24 @@ class TestEpochingDialog:
         ]
 
     def test_assistant_handoff_prefills_explicit_event_and_window(self, qtbot):
-        data = _uncounted_events({"768": 1, "769": 2, "770": 3})
-        dialog = EpochingDialog(
-            None,
-            epoch_context=build_epoching_context([data]),
+        data = _UncountedEvents({"768": 1, "769": 2, "770": 3})
+        dialog = _epoch_dialog(
+            qtbot,
+            data,
             assistant_suggestions={
                 "target_event": "769",
                 "t_min": "-0.2",
                 "t_max": "0.8",
             },
         )
-        qtbot.addWidget(dialog)
-
-        checked = [
-            dialog.event_list.item(row, 1).text()
-            for row in range(dialog.event_list.rowCount())
-            if dialog.event_list.item(row, 0).checkState() == Qt.CheckState.Checked
-        ]
-        assert checked == ["769"]
+        assert _checked_events(dialog) == ["769"]
         count_item = dialog.event_list.item(0, 3)
         assert count_item is not None and count_item.text() == "-"
         assert dialog.tmin_spin.value() == pytest.approx(-0.2)
         assert dialog.tmax_spin.value() == pytest.approx(0.8)
 
     def test_bids_epoch_dialog_surfaces_duration_policy(self, qtbot):
-        data = _uncounted_events(
+        data = _UncountedEvents(
             {"left": 1, "right": 2},
             {
                 "source": "BIDS events.tsv",
@@ -482,21 +424,9 @@ class TestEpochingDialog:
             },
         )
 
-        dialog = EpochingDialog(
-            None,
-            epoch_context=build_epoching_context(
-                [data],
-                epoch_handoff={
-                    "ready": True,
-                    "supervised_ready": True,
-                    "label_source": "bids_events",
-                    "placement_modes": ["interval"],
-                    "default_epoch_events": ["left", "right"],
-                    "selected_event_names": ["left", "right"],
-                },
-            ),
+        dialog = _epoch_dialog(
+            qtbot, data, _handoff(["left", "right"], "bids_events", "interval")
         )
-        qtbot.addWidget(dialog)
         dialog.show()
         qtbot.wait(0)
 
@@ -514,43 +444,33 @@ class TestEpochingDialog:
         assert dialog.tmax_spin.value() == 12.0
         assert not dialog.baseline_check.isChecked()
 
-    def test_import_handoff_uses_checked_events_not_stale_selection(self, qtbot):
+    def test_import_handoff_uses_checked_events_not_stale_selection(
+        self, qtbot, modal_alerts
+    ):
         dialog = self._bids_epoch_dialog(qtbot, {"Left hand": 1, "Right hand": 2})
 
-        assert dialog.event_list is not None
-        for row in range(dialog.event_list.rowCount()):
-            dialog.event_list.item(row, 0).setCheckState(Qt.CheckState.Unchecked)
+        for check, _ in _event_rows(dialog):
+            check.setCheckState(Qt.CheckState.Unchecked)
 
-        with patch(
-            "XBrainLab.ui.dialogs.preprocess.epoching_dialog.show_warning"
-        ) as warning:
-            dialog.accept()
-
-        warning.assert_called_once()
+        dialog.accept()
+        (alert,) = modal_alerts
+        assert alert[:2] == (dialog, AlertSeverity.WARNING)
         assert dialog.get_result() is None
 
-    def test_rejects_baseline_outside_epoch_window(self, qtbot):
-        data = _uncounted_events({"Left hand": 1})
-        dialog = EpochingDialog(
-            None,
-            epoch_context=build_epoching_context([data]),
-        )
-        qtbot.addWidget(dialog)
-
-        assert dialog.event_list is not None
-        dialog.event_list.item(0, 0).setCheckState(Qt.CheckState.Checked)
+    def test_rejects_baseline_outside_epoch_window(self, qtbot, modal_alerts):
+        data = _UncountedEvents({"Left hand": 1})
+        dialog = _epoch_dialog(qtbot, data)
+        ((check, _),) = _event_rows(dialog)
+        check.setCheckState(Qt.CheckState.Checked)
         dialog.tmin_spin.setValue(0.0)
         dialog.tmax_spin.setValue(1.0)
         dialog.baseline_check.setChecked(True)
         dialog.b_min_spin.setValue(-0.2)
         dialog.b_max_spin.setValue(0.0)
 
-        with patch(
-            "XBrainLab.ui.dialogs.preprocess.epoching_dialog.show_warning"
-        ) as warning:
-            dialog.accept()
-
-        warning.assert_called_once()
+        dialog.accept()
+        (alert,) = modal_alerts
+        assert alert[:2] == (dialog, AlertSeverity.WARNING)
         assert dialog.get_result() is None
 
     def test_import_handoff_blockers_override_epoch_defaults(self, qtbot):

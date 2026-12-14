@@ -12,11 +12,18 @@ from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog
 from tests.integration import script_study as scripts
 from XBrainLab import Session
 from XBrainLab.ui.main_window import MainWindow
+from XBrainLab.ui.panels.preprocess.panel import PreprocessPanel
 
 EEG = (
     Path(__file__).resolve().parents[3]
     / "tests/fixtures/data/multiformat/A01T-mini-real_raw.fif"
 )
+
+
+@pytest.fixture
+def session():
+    with closing(Session()) as active:
+        yield active
 
 
 def _window(qtbot, session):
@@ -58,17 +65,22 @@ def _run_script(qtbot, window, editor):
     assert window._python_script_run is None, editor.open_error.text()
 
 
-def test_edited_script_replaces_visible_signal_and_preserves_a_failed_draft(qtbot):
-    session = Session()
+def test_edited_script_replaces_visible_signal_and_preserves_a_failed_draft(
+    qtbot, session
+):
     session.import_data(EEG, choices={"skip_labels": True}, confirmed=True)
     session.filter(1, 40)
     window = _window(qtbot, session)
     window.nav_btns[1].click()
-    qtbot.waitUntil(lambda: hasattr(window.preprocess_panel, "sidebar"))
-    panel = window.preprocess_panel
+    qtbot.waitUntil(lambda: isinstance(window.stack.currentWidget(), PreprocessPanel))
+    panel = window.stack.currentWidget()
+    assert isinstance(panel, PreprocessPanel)
+    assert getattr(window, "preprocess_panel", None) is panel
+    assert panel.sidebar is not None
     history = panel.history_widget.history_list
 
     original = session.study.preprocessed_data_list[0].get_mne().get_data()
+    assert isinstance(original, np.ndarray)
     editor = _open_editor(qtbot, window)
     source = editor.preview.toPlainText()
     assert "high_freq=40" in source
@@ -78,9 +90,18 @@ def test_edited_script_replaces_visible_signal_and_preserves_a_failed_draft(qtbo
     recording = session.study.preprocessed_data_list[0]
     steps = recording.get_preprocess_history()
     assert len(steps) == 1 and "30" in steps[0]
-    qtbot.waitUntil(lambda: history.count() == 1 and history.item(0).text() == steps[0])
-    assert window.preprocess_panel is panel and window.study is session.study
+
+    def assert_history():
+        assert history.count() == 1
+        item = history.item(0)
+        assert item is not None and item.text() == steps[0]
+
+    qtbot.waitUntil(assert_history)
+    assert window.stack.currentWidget() is panel
+    assert getattr(window, "preprocess_panel", None) is panel
+    assert window.study is session.study
     updated = recording.get_mne().get_data()
+    assert isinstance(updated, np.ndarray)
     assert np.max(np.abs(original - updated)) > 1e-8
     times, displayed = panel.preview_widget.time_current_curve.getData()
     channel = panel.preview_widget.chan_combo.currentText()
@@ -119,9 +140,8 @@ def test_edited_script_replaces_visible_signal_and_preserves_a_failed_draft(qtbo
     "close_window", [False, True], ids=["edit-study", "close-desktop"]
 )
 def test_stale_or_closing_destination_rejects_background_script(
-    qtbot, tmp_path, close_window
+    qtbot, tmp_path, close_window, session
 ):
-    session = Session()
     session.import_data(EEG, choices={"skip_labels": True}, confirmed=True)
     window = _window(qtbot, session)
     editor = _open_editor(qtbot, window)
@@ -169,7 +189,7 @@ def test_stale_or_closing_destination_rejects_background_script(
 
 
 def test_opened_bids_script_applies_external_event_classes_to_empty_window(
-    qtbot, tmp_path, monkeypatch
+    qtbot, tmp_path, monkeypatch, session
 ):
     from tests.integration.data_interpretation_support import (
         flash_class_event_samples,
@@ -190,7 +210,6 @@ def test_opened_bids_script_applies_external_event_classes_to_empty_window(
         "if __name__ == '__main__':\n    raise AssertionError('opened another window')\n",
         encoding="utf-8",
     )
-    session = Session()
     window = _window(qtbot, session)
     editor = _open_editor(qtbot, window)
 
@@ -207,13 +226,12 @@ def test_opened_bids_script_applies_external_event_classes_to_empty_window(
 
 @pytest.mark.usefixtures("allow_real_modals")
 def test_cancelling_downstream_replacement_does_not_start_the_script(
-    qtbot, tmp_path, monkeypatch
+    qtbot, tmp_path, monkeypatch, session
 ):
     from XBrainLab.ui.components.modal_presentation import ModalAlertDialog
 
     eeg = tmp_path / "motor-raw.fif"
     scripts.write_eeg(eeg)
-    session = Session()
     session.import_data(eeg, choices={"skip_labels": True}, confirmed=True)
     service = scripts.backend(session)
     source = scripts.export(service)
@@ -255,7 +273,7 @@ def test_cancelling_downstream_replacement_does_not_start_the_script(
 
 @pytest.mark.parametrize("during_read", ["open", "change_recipe", "close"])
 def test_slow_recipe_preview_keeps_desktop_responsive(
-    qtbot, tmp_path, monkeypatch, during_read
+    qtbot, tmp_path, monkeypatch, during_read, session
 ):
     recipe = tmp_path / "review.json"
     scripts.save_recipe(EEG, recipe)
@@ -270,42 +288,45 @@ def test_slow_recipe_preview_keeps_desktop_responsive(
             observations.append(heartbeat.wait(timeout=2))
         return open_file(path, *args, **kwargs)
 
-    with closing(Session()) as session:
-        session.load_recipe(recipe, confirmed=True)
-        window = _window(qtbot, session)
-        monkeypatch.setattr(Path, "open", wait_for_desktop)
-        timer = QTimer(window)
+    session.load_recipe(recipe, confirmed=True)
+    window = _window(qtbot, session)
+    monkeypatch.setattr(Path, "open", wait_for_desktop)
+    timer = QTimer(window)
 
-        def interact():
-            if not started.is_set():
-                return
-            timer.stop()
-            owner = window._python_script_run
-            window.script_btn.click()
-            assert window._python_script_run is owner
-            if during_read == "change_recipe":
-                recipe.write_text("{}", encoding="utf-8")
-            elif during_read == "close":
-                window.close()
-            heartbeat.set()
+    def interact():
+        if not started.is_set():
+            return
+        timer.stop()
+        owner = window._python_script_run
+        window.script_btn.click()
+        assert window._python_script_run is owner
+        if during_read == "change_recipe":
+            recipe.write_text("{}", encoding="utf-8")
+        elif during_read == "close":
+            window.close()
+        heartbeat.set()
 
-        timer.timeout.connect(interact)
-        timer.start(10)
+    timer.timeout.connect(interact)
+    timer.start(10)
+    try:
         window.script_btn.click()
         qtbot.waitUntil(lambda: bool(observations), timeout=5000)
-        assert observations == [True]
-        if during_read == "close":
-            qtbot.waitUntil(lambda: not window.isVisible())
-            assert window._python_script_run is None
-            return
-        dialog = _wait_for_editor(qtbot, window)
-        if during_read == "change_recipe":
-            assert "recipe" in dialog.status_label.text().lower()
-            assert not dialog.export_button.isEnabled()
-        else:
-            assert "session.load_recipe(" in dialog.preview.toPlainText()
-        dialog.close()
-        window.close()
+    finally:
+        timer.stop()
+        heartbeat.set()
+    assert observations == [True]
+    if during_read == "close":
+        qtbot.waitUntil(lambda: not window.isVisible())
+        assert window._python_script_run is None
+        return
+    dialog = _wait_for_editor(qtbot, window)
+    if during_read == "change_recipe":
+        assert "recipe" in dialog.status_label.text().lower()
+        assert not dialog.export_button.isEnabled()
+    else:
+        assert "session.load_recipe(" in dialog.preview.toPlainText()
+    dialog.close()
+    window.close()
 
 
 def test_empty_preview_does_not_replace_a_newly_loaded_study(qtbot, monkeypatch):

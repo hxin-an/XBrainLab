@@ -39,7 +39,7 @@ def test_channel_selection_dialog(qtbot):
     assert dialog.list_widget.count() == len(channels)
     for row, channel in enumerate(channels):
         item = dialog.list_widget.item(row)
-        assert item.text() == channel
+        assert item is not None and item.text() == channel
         item.setCheckState(Qt.CheckState.Checked)
     dialog.accept()
     assert dialog.selected_channels == channels
@@ -61,10 +61,11 @@ def test_smart_parser_dialog(qtbot):
 
     assert dialog.table.rowCount() == 2
 
-    item_sub = dialog.table.item(0, 1)  # Subject
-    item_ses = dialog.table.item(0, 2)  # Session
-    assert item_sub.text() == "01"
-    assert item_ses.text() == "01"
+    for row, subject in enumerate(("01", "02")):
+        item_sub = dialog.table.item(row, 1)
+        item_ses = dialog.table.item(row, 2)
+        assert item_sub is not None and item_sub.text() == subject
+        assert item_ses is not None and item_ses.text() == "01"
 
 
 @pytest.fixture
@@ -100,14 +101,18 @@ def test_epoching_dialog_init(qtbot, recording):
     qtbot.addWidget(dialog)
 
     assert dialog.event_list.rowCount() > 0
-    assert dialog.event_list.horizontalHeaderItem(0).text() == "Use"
-    assert dialog.event_list.item(0, 1).text() == "Event1"
+    header = dialog.event_list.horizontalHeaderItem(0)
+    event = dialog.event_list.item(0, 1)
+    use = dialog.event_list.item(0, 0)
+    assert header is not None and header.text() == "Use"
+    assert event is not None and event.text() == "Event1"
+    assert use is not None
 
     assert isinstance(dialog.duration_label, QLabel)
     assert isinstance(dialog.warning_label, QLabel)
     assert callable(dialog.update_duration_info)
 
-    dialog.event_list.item(0, 0).setCheckState(Qt.CheckState.Checked)
+    use.setCheckState(Qt.CheckState.Checked)
 
     dialog.accept()
 
@@ -169,6 +174,13 @@ def test_filtering_dialog_accepts_typed_cutoffs_and_custom_notch(qtbot):
     assert dialog.get_result() == (1.0, 40.0, 60.0)
 
 
+@pytest.fixture
+def filter_dialog(qtbot):
+    dialog = FilteringDialog(None, sampling_rate_hz=250.0)
+    qtbot.addWidget(dialog)
+    return dialog
+
+
 def test_filtering_dialog_uses_section_toggles_and_inline_validation(qtbot):
     dialog = FilteringDialog(None, sampling_rate_hz=100.0)
     qtbot.addWidget(dialog)
@@ -188,14 +200,14 @@ def test_filtering_dialog_uses_section_toggles_and_inline_validation(qtbot):
     assert not dialog.validation_label.isVisibleTo(dialog)
 
 
-def test_filtering_switches_show_checked_state_and_preserve_validation(qtbot):
-    dialog = FilteringDialog(None, sampling_rate_hz=250.0)
-    qtbot.addWidget(dialog)
-    dialog.show()
-    qtbot.waitUntil(lambda: dialog.bandpass_check.isVisible())
+def test_filtering_switches_show_checked_state_and_preserve_validation(
+    qtbot, filter_dialog
+):
+    filter_dialog.show()
+    qtbot.waitUntil(lambda: filter_dialog.bandpass_check.isVisible())
 
-    bandpass = dialog.bandpass_check
-    notch = dialog.notch_check
+    bandpass = filter_dialog.bandpass_check
+    notch = filter_dialog.notch_check
     assert bandpass.isChecked()
     assert not notch.isChecked()
     assert abs(bandpass.width() - notch.width()) <= 1
@@ -205,33 +217,31 @@ def test_filtering_switches_show_checked_state_and_preserve_validation(qtbot):
     assert not button_contains_color(notch, Theme.BLUE_PRIMARY)
 
     bandpass.click()
-    qtbot.waitUntil(lambda: not dialog.ok_button.isEnabled())
+    qtbot.waitUntil(lambda: not filter_dialog.ok_button.isEnabled())
     assert not bandpass.isChecked()
-    assert not dialog.l_freq_spin.isEnabled()
-    assert not dialog.h_freq_spin.isEnabled()
+    assert not filter_dialog.l_freq_spin.isEnabled()
+    assert not filter_dialog.h_freq_spin.isEnabled()
     assert not button_contains_color(bandpass, Theme.BLUE_PRIMARY)
-    assert dialog.validation_label.text() == "Enable at least one filter."
+    assert filter_dialog.validation_label.text() == "Enable at least one filter."
 
     notch.click()
-    qtbot.waitUntil(lambda: dialog.ok_button.isEnabled())
+    qtbot.waitUntil(lambda: filter_dialog.ok_button.isEnabled())
     assert notch.isChecked()
-    assert dialog.notch_mode_combo.isEnabled()
+    assert filter_dialog.notch_mode_combo.isEnabled()
     assert button_contains_color(notch, Theme.BLUE_PRIMARY)
 
 
-def test_filtering_dialog_preserves_values_when_sections_are_disabled(qtbot):
-    dialog = FilteringDialog(None, sampling_rate_hz=250.0)
-    qtbot.addWidget(dialog)
-    dialog.l_freq_spin.setValue(2.5)
-    dialog.h_freq_spin.setValue(45.0)
-    dialog.bandpass_check.setChecked(False)
+def test_filtering_dialog_preserves_values_when_sections_are_disabled(filter_dialog):
+    filter_dialog.l_freq_spin.setValue(2.5)
+    filter_dialog.h_freq_spin.setValue(45.0)
+    filter_dialog.bandpass_check.setChecked(False)
 
-    assert not dialog.l_freq_spin.isEnabled()
-    assert not dialog.h_freq_spin.isEnabled()
+    assert not filter_dialog.l_freq_spin.isEnabled()
+    assert not filter_dialog.h_freq_spin.isEnabled()
 
-    dialog.bandpass_check.setChecked(True)
-    assert dialog.l_freq_spin.value() == 2.5
-    assert dialog.h_freq_spin.value() == 45.0
+    filter_dialog.bandpass_check.setChecked(True)
+    assert filter_dialog.l_freq_spin.value() == 2.5
+    assert filter_dialog.h_freq_spin.value() == 45.0
 
 
 def test_filtering_dialog_validates_and_preserves_notch_mode(qtbot):
@@ -258,14 +268,14 @@ def test_rereference_dialog_returns_selected_mode(qtbot, custom):
     qtbot.addWidget(dialog)
 
     assert dialog.average_radio.isChecked()
-    assert [dialog.chan_list.item(index).text() for index in range(3)] == [
-        "C3",
-        "C4",
-        "Cz",
-    ]
+    for row, name in enumerate(("C3", "C4", "Cz")):
+        item = dialog.chan_list.item(row)
+        assert item is not None and item.text() == name
     if custom:
         dialog.selected_channels_radio.setChecked(True)
-        dialog.chan_list.item(0).setSelected(True)
+        first = dialog.chan_list.item(0)
+        assert first is not None
+        first.setSelected(True)
     dialog.accept()
     assert dialog.get_result() == (["C3"] if custom else "average")
 
@@ -283,13 +293,17 @@ def test_rereference_dialog_explains_mutually_exclusive_reference_modes(qtbot):
     dialog.selected_channels_radio.setChecked(True)
     assert dialog.chan_list.isEnabled()
     assert not dialog.ok_button.isEnabled()
-    dialog.chan_list.item(0).setSelected(True)
+    first = dialog.chan_list.item(0)
+    assert first is not None
+    first.setSelected(True)
     assert dialog.ok_button.isEnabled()
 
     buttons = dialog.findChild(QDialogButtonBox)
     assert buttons is not None
-    assert all(not button.autoDefault() for button in buttons.buttons())
-    assert all(not button.isDefault() for button in buttons.buttons())
+    for button in buttons.buttons():
+        assert isinstance(button, QPushButton)
+        assert not button.autoDefault()
+        assert not button.isDefault()
 
 
 def test_normalize_dialog_init(qtbot):
@@ -318,20 +332,20 @@ def test_preprocess_setting_dialogs_fit_their_visible_content(qtbot):
 
     for dialog in dialogs:
         qtbot.addWidget(dialog)
-        dialog.layout().activate()
+        layout = dialog.layout()
+        assert layout is not None
+        layout.activate()
         assert dialog.height() <= dialog.sizeHint().height() + 2
 
 
-def test_filtering_validation_resize_keeps_dialog_center_stable(qtbot):
-    dialog = FilteringDialog(None, sampling_rate_hz=250.0)
-    qtbot.addWidget(dialog)
-    dialog.show()
+def test_filtering_validation_resize_keeps_dialog_center_stable(qtbot, filter_dialog):
+    filter_dialog.show()
     qtbot.wait(0)
-    original_center = dialog.geometry().center()
+    original_center = filter_dialog.geometry().center()
 
-    dialog.h_freq_spin.setValue(0.0)
+    filter_dialog.h_freq_spin.setValue(0.0)
     qtbot.wait(0)
 
-    updated_center = dialog.geometry().center()
+    updated_center = filter_dialog.geometry().center()
     assert abs(updated_center.x() - original_center.x()) <= 1
     assert abs(updated_center.y() - original_center.y()) <= 1

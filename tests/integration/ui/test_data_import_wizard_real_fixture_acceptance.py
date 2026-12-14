@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -36,6 +37,7 @@ from scripts.validation.fetch_public_eeg_fixtures import (
 from tests.integration.data_interpretation_support import (
     MNE_BIDS_EEG,
     MNE_BIDS_EVENTS,
+    execute_ok,
 )
 from tests.integration.data_interpretation_support import (
     MNE_BIDS_ROOT as PUBLIC_BIDS_ROOT,
@@ -332,10 +334,16 @@ def _use_internal_classes(
         )
         modal.scroll_area.ensureWidgetVisible(button)
         QTEST.mouseClick(button, Qt.MouseButton.LeftButton)
+    _edit_class_names(modal, names)
+
+
+def _edit_class_names(modal, names, *, previous=None):
     table = modal.findChild(QFrame, "DataImportInternalLabelsTable")
     assert table is not None
     selectors = [item for item in table.findChildren(QComboBox) if item.isEditable()]
     assert len(selectors) == len(names)
+    if previous is not None:
+        assert [c.currentText() for c in selectors] == previous
     for selector, name in zip(selectors, names, strict=True):
         editor = selector.lineEdit()
         assert editor is not None
@@ -531,19 +539,11 @@ def _drive_review(
         and driver.fresh_review_count == 1
         and not driver.revised_physionet_review
     ):
+        assert driver.runtime is not None
         assert driver.runtime.get_view_publication().state.raw.count == 0
         QTEST.mouseClick(modal.back_button, Qt.MouseButton.LeftButton)
         assert modal.step_stack.currentIndex() == 3
-        table = modal.findChild(QFrame, "DataImportInternalLabelsTable")
-        assert table is not None
-        selectors = [c for c in table.findChildren(QComboBox) if c.isEditable()]
-        assert [c.currentText() for c in selectors] == ["A", "B"]
-        for selector, name in zip(selectors, ("B", "A"), strict=True):
-            editor = selector.lineEdit()
-            assert editor is not None
-            modal.scroll_area.ensureWidgetVisible(editor)
-            replace_line_edit_text(editor, name)
-            QTEST.keyClick(editor, Qt.Key.Key_Tab)
+        _edit_class_names(modal, ("B", "A"), previous=["A", "B"])
         driver.revised_physionet_review = True
         driver.trace.append("revise reviewed internal classes to B/A")
         QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
@@ -635,7 +635,7 @@ def _non_interpretation_state(
     return serialized
 
 
-def _block_first_apply_raw_load(service: Any) -> tuple[Event, Event, Event]:
+def _block_first_apply_raw_load(service, monkeypatch):
     """Pause the first detached Raw prepare at the real loader boundary.
 
     Cancellation wins while the production factory call is active.  Releasing
@@ -649,22 +649,20 @@ def _block_first_apply_raw_load(service: Any) -> tuple[Event, Event, Event]:
     original_reader = service.dataset._read_recording
     should_block = True
 
-    class _BlockingRawFactory:
-        @staticmethod
-        def load(path: str):
-            nonlocal should_block
-            if should_block:
-                should_block = False
-                load_started.set()
-                if not release_load.wait(timeout=20.0):
-                    raise TimeoutError("Timed out waiting to release BIDS Raw load.")
-                try:
-                    return original_reader(path)
-                finally:
-                    real_load_finished.set()
-            return original_reader(path)
+    def load(path: str):
+        nonlocal should_block
+        if should_block:
+            should_block = False
+            load_started.set()
+            if not release_load.wait(timeout=20.0):
+                raise TimeoutError("Timed out waiting to release BIDS Raw load.")
+            try:
+                return original_reader(path)
+            finally:
+                real_load_finished.set()
+        return original_reader(path)
 
-    service.dataset._read_recording = _BlockingRawFactory.load
+    monkeypatch.setattr(service.dataset, "_read_recording", load)
     return load_started, release_load, real_load_finished
 
 
@@ -729,12 +727,14 @@ def test_physionet_internal_classes_from_wizard_survive_epoch_and_recipe(
     source_onsets = source.annotations.onset.copy()
     source_descriptions = source.annotations.description.copy()
     source_events, source_ids = mne.events_from_annotations(source, verbose=False)
-    selected = np.isin(source_events[:, 2], [source_ids["T1"], source_ids["T2"]])
+    assert isinstance(source_ids, dict)
+    t1, t2 = source_ids.get("T1"), source_ids.get("T2")
+    assert t1 is not None and t2 is not None and t1 != t2
+    selected = np.isin(source_events[:, 2], [t1, t2])
     expected_events = source_events[selected]
     names = ("B", "A") if revise_multiple else ("A", "B")
     expected_classes = [
-        names[0] if event[2] == source_ids["T1"] else names[1]
-        for event in expected_events
+        names[0] if event[2] == t1 else names[1] for event in expected_events
     ]
     assert len(expected_events) == 15
     selected_files = [PHYSIONET_MOTOR_EDF]
@@ -784,6 +784,19 @@ def test_physionet_internal_classes_from_wizard_survive_epoch_and_recipe(
         assert path.read_bytes() == original_bytes
 
 
+def _review_inputs(service, source, choices):
+    scan = execute_ok(
+        service, ScanSourceCommand(source_path=str(source), source_hint="file")
+    )
+    preview = execute_ok(service, PreviewInterpretationCommand(choices=choices))
+    validation = execute_ok(service, ValidateInterpretationCommand())
+    return (
+        scan.diagnostics["scan_result"],
+        preview.diagnostics["preview"],
+        validation.diagnostics["validation_decision"],
+    )
+
+
 def test_physionet_r04_staged_review_restores_t1_t2_choices(qtbot: Any) -> None:
     """The real PhysicalMI-shaped preview must rehydrate a cancelled T1/T2 draft."""
     _require_manifest_group("physionet-edf-motor")
@@ -791,22 +804,11 @@ def test_physionet_r04_staged_review_restores_t1_t2_choices(qtbot: Any) -> None:
     class_map = {"T1": "left fist", "T2": "right fist"}
     staged_choices = embedded_run_choices(PHYSIONET_MOTOR_EDF.name, class_map)
     try:
-        scan_result = service.execute(
-            ScanSourceCommand(
-                source_path=str(PHYSIONET_MOTOR_EDF),
-                source_hint="file",
-            )
-        )
-        preview_result = service.execute(PreviewInterpretationCommand(choices={}))
-        validation_result = service.execute(ValidateInterpretationCommand())
-        assert scan_result.ok, scan_result.message
-        assert preview_result.ok, preview_result.message
-        assert validation_result.ok, validation_result.message
-
+        scan, preview, decision = _review_inputs(service, PHYSIONET_MOTOR_EDF, {})
         dialog = DataInterpretationPreviewDialog(
-            scan_result=scan_result.diagnostics["scan_result"],
-            preview=preview_result.diagnostics["preview"],
-            validation_decision=validation_result.diagnostics["validation_decision"],
+            scan_result=scan,
+            preview=preview,
+            validation_decision=decision,
             initial_step="Review and Import",
             choices=staged_choices,
         )
@@ -830,12 +832,16 @@ def test_physionet_r04_staged_review_restores_t1_t2_choices(qtbot: Any) -> None:
         table = dialog.event_group.findChild(QFrame, "DataImportInternalLabelsTable")
         assert table is not None and table.isVisibleTo(dialog)
         grid = table.layout()
-        assert {
-            grid.itemAtPosition(row, 0).widget().text(): grid.itemAtPosition(row, 3)
-            .widget()
-            .currentText()
-            for row in range(1, grid.rowCount())
-        } == {"T1": "Left fist", "T2": "Right fist"}
+        assert isinstance(grid, QGridLayout)
+        visible_classes = {}
+        for row in range(1, grid.rowCount()):
+            event_item = grid.itemAtPosition(row, 0)
+            name_item = grid.itemAtPosition(row, 3)
+            assert event_item is not None and name_item is not None
+            event, selector = event_item.widget(), name_item.widget()
+            assert isinstance(event, QLabel) and isinstance(selector, QComboBox)
+            visible_classes[event.text()] = selector.currentText()
+        assert visible_classes == {"T1": "Left fist", "T2": "Right fist"}
         restored = dialog.get_result()["choices"]
         assert restored["class_map"] == class_map
         assert restored["internal_event_selection"] == {
@@ -904,10 +910,6 @@ def test_bbci_empty_internal_class_name_cannot_confirm_or_mutate(qtbot: Any) -> 
     _require_manifest_group("bbci-gdf")
     service = ApplicationService()
     try:
-        scan_result = service.execute(
-            ScanSourceCommand(source_path=str(BBCI_GDF), source_hint="file")
-        )
-        assert scan_result.ok, scan_result.message
         incomplete_choices = {
             "metadata_overrides": {BBCI_GDF.name: {"subject": "subject-01"}},
             "label_carrier": "embedded_events",
@@ -926,19 +928,13 @@ def test_bbci_empty_internal_class_name_cannot_confirm_or_mutate(qtbot: Any) -> 
             },
             "class_map": {"770": "right"},
         }
-        preview = service.execute(
-            PreviewInterpretationCommand(choices=incomplete_choices)
-        )
-        validation = service.execute(ValidateInterpretationCommand())
-        assert preview.ok, preview.message
-        assert validation.ok, validation.message
-        decision = validation.diagnostics["validation_decision"]
+        scan, preview, decision = _review_inputs(service, BBCI_GDF, incomplete_choices)
         assert decision["decision"] == "needs_confirmation"
         assert not service.get_view_publication().state.interpretation.has_applied_interpretation
 
         dialog = DataInterpretationPreviewDialog(
-            scan_result=scan_result.diagnostics["scan_result"],
-            preview=preview.diagnostics["preview"],
+            scan_result=scan,
+            preview=preview,
             validation_decision=decision,
             initial_step="Match Labels",
             choices=incomplete_choices,
@@ -987,16 +983,10 @@ def test_public_recording_wizard_applies_only_eeg_without_labels(
     """Folder context files must remain outside the applied recording."""
     _require_manifest_group(group)
     folder = eeg is not None
-    calls = []
-
-    def choose(_parent, title, _directory, *args, **kwargs):
-        calls.append(title)
-        return str(source) if folder else ([str(source)], "")
-
-    monkeypatch.setattr(
-        QFileDialog,
-        "getExistingDirectory" if folder else "getOpenFileNames",
-        staticmethod(choose),
+    calls = (
+        _choose_folders(monkeypatch, source)
+        if folder
+        else install_file_chooser(monkeypatch, source)
     )
     _host, panel, runtime = build_dataset_panel(qtbot)
     assert runtime.get_view_publication().state.raw.count == 0
@@ -1050,24 +1040,22 @@ def test_public_recording_wizard_applies_only_eeg_without_labels(
     assert _table_text(panel, 0, 6) == summary
 
 
+def _choose_folders(monkeypatch, first: Path, *retries: Path):
+    """Reopen the same folder unless a retry selects a different source."""
+    choices = iter((first, *retries))
+    calls = []
+
+    def choose(_parent, title, _directory, **_kwargs):
+        calls.append(title)
+        return str(next(choices) if retries else first)
+
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", staticmethod(choose))
+    return calls
+
+
 def _import_openneuro(qtbot, monkeypatch, field: Literal["value", "trial_type"]):
     _require_manifest_group("openneuro-ds003061-p300")
-    chooser_calls: list[str] = []
-
-    def _choose_bids_folder(
-        _parent: QWidget,
-        title: str,
-        _directory: str,
-        **_kwargs: Any,
-    ) -> str:
-        chooser_calls.append(title)
-        return str(OPENNEURO_P300_ROOT)
-
-    monkeypatch.setattr(
-        QFileDialog,
-        "getExistingDirectory",
-        staticmethod(_choose_bids_folder),
-    )
+    chooser_calls = _choose_folders(monkeypatch, OPENNEURO_P300_ROOT)
     _host, panel, runtime = build_dataset_panel(qtbot)
 
     driver = _WizardDriver(source_picker="folder", openneuro_field=field)
@@ -1166,11 +1154,7 @@ def test_visible_bids_wizard_can_explicitly_import_without_labels(
     if not events_present:
         for events_path in source.rglob("*_events.tsv"):
             events_path.unlink()
-    monkeypatch.setattr(
-        QFileDialog,
-        "getExistingDirectory",
-        staticmethod(lambda _parent, _title, _directory, **_kwargs: str(source)),
-    )
+    _choose_folders(monkeypatch, source)
     host, panel, runtime = build_dataset_panel(qtbot)
     driver = _WizardDriver(skip_labels=True, source_picker="folder", runtime=runtime)
     _import_and_wait(qtbot, driver, runtime, panel)
@@ -1191,7 +1175,10 @@ def test_visible_bids_wizard_can_explicitly_import_without_labels(
     assert panel.table.rowCount() == 1
     service = get_application_service(host.study)
     working_raw = host.study.preprocessed_data_list[0].get_mne()
-    before = working_raw.get_data().copy()
+    assert isinstance(working_raw, mne.io.BaseRaw)
+    samples = working_raw.get_data()
+    assert isinstance(samples, np.ndarray)
+    before = samples.copy()
     result = service.execute(CreateEpochCommand(t_min=0.0, t_max=0.25))
     assert not result.ok
     assert host.study.preprocessed_data_list[0].get_mne() is working_raw
@@ -1218,11 +1205,7 @@ def test_visible_bids_wizard_reviews_embedded_labels_with_or_without_sidecar(
     source_bytes = {
         path: path.read_bytes() for path in source.rglob("*") if path.is_file()
     }
-    monkeypatch.setattr(
-        QFileDialog,
-        "getExistingDirectory",
-        staticmethod(lambda *args, **kwargs: str(source)),
-    )
+    _choose_folders(monkeypatch, source)
     host, panel, runtime = build_dataset_panel(qtbot)
     driver = _WizardDriver(
         source_picker="folder", resolve_bids_internal_events=True, runtime=runtime
@@ -1275,24 +1258,30 @@ def _event_class_controls(editor: QWidget) -> dict[str, tuple[str, str, str]]:
 
 def _choose_public_bids(monkeypatch):
     _require_manifest_group("mne-bids-tiny-eeg")
-    monkeypatch.setattr(
-        QFileDialog,
-        "getExistingDirectory",
-        staticmethod(lambda *_args, **_kwargs: str(PUBLIC_BIDS_ROOT)),
+    _choose_folders(monkeypatch, PUBLIC_BIDS_ROOT)
+
+
+def _wait_for_cancel(qtbot, service, operation_id):
+    qtbot.waitUntil(
+        lambda: service.get_owned_operation(operation_id).phase
+        is OwnedWorkPhase.CANCELLED,
+        timeout=20_000,
     )
 
 
 def test_visible_bids_apply_cancel_reopens_identical_review_and_retries(
     qtbot: Any,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     """The real BIDS Apply Cancel preserves and reopens its exact review."""
     _choose_public_bids(monkeypatch)
     host, panel, runtime = build_dataset_panel(qtbot)
     service = get_application_service(host.study)
     load_started, release_load, real_load_finished = _block_first_apply_raw_load(
-        service
+        service, monkeypatch
     )
+    request.addfinalizer(release_load.set)
     driver = _WizardDriver(
         resolve_bids_values=True,
         source_picker="folder",
@@ -1322,6 +1311,7 @@ def test_visible_bids_apply_cancel_reopens_identical_review_and_retries(
     submitted = _observe_real_apply(monkeypatch, service)
     reopened_classes = []
     retry_timer = QTimer()
+    request.addfinalizer(retry_timer.stop)
 
     def _accept_reopened_review() -> None:
         modal = visible_modal_dialog()
@@ -1348,11 +1338,7 @@ def test_visible_bids_apply_cancel_reopens_identical_review_and_retries(
     assert time.monotonic() - cancel_started_at <= 0.1
     release_load.set()
     qtbot.waitUntil(real_load_finished.is_set, timeout=20_000)
-    qtbot.waitUntil(
-        lambda: service.get_owned_operation(cancelled_operation_id).phase
-        is OwnedWorkPhase.CANCELLED,
-        timeout=20_000,
-    )
+    _wait_for_cancel(qtbot, service, cancelled_operation_id)
     qtbot.waitUntil(
         lambda: bool(reopened_identities),
         timeout=20_000,
@@ -1396,42 +1382,39 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
 ) -> None:
     """Cancel before or after Preview publication, then confirm a fresh review."""
     _choose_public_bids(monkeypatch)
-    real_builder = data_interpretation_service.build_interpretation_candidate
     revalidation_started = Event()
     release_revalidation = Event()
     request.addfinalizer(release_revalidation.set)
-    builder_calls = 0
 
-    def _blocking_second_candidate(*args: Any, **kwargs: Any):
-        nonlocal builder_calls
-        builder_calls += 1
-        if cancelled_phase == "preview" and builder_calls == 2:
-            revalidation_started.set()
-            if not release_revalidation.wait(timeout=20.0):
-                raise TimeoutError("Timed out waiting to release BIDS revalidation.")
-        return real_builder(*args, **kwargs)
+    def block_call(original, occurrence):
+        calls = 0
 
-    monkeypatch.setattr(
-        data_interpretation_service,
-        "build_interpretation_candidate",
-        _blocking_second_candidate,
-    )
-    command_service = data_interpretation_service.DataInterpretationCommandService
-    real_validation = command_service._prepare_validate_interpretation
-    validation_calls = 0
+        def run(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == occurrence:
+                revalidation_started.set()
+                if not release_revalidation.wait(timeout=20.0):
+                    raise TimeoutError(
+                        "Timed out waiting to release BIDS revalidation."
+                    )
+            return original(*args, **kwargs)
 
-    def _blocking_first_validation(owner: Any, command: Any):
-        nonlocal validation_calls
-        validation_calls += 1
-        if cancelled_phase == "validation" and validation_calls == 1:
-            revalidation_started.set()
-            if not release_revalidation.wait(timeout=20.0):
-                raise TimeoutError("Timed out waiting to release BIDS validation.")
-        return real_validation(owner, command)
+        return run
 
-    monkeypatch.setattr(
-        command_service, "_prepare_validate_interpretation", _blocking_first_validation
-    )
+    if cancelled_phase == "preview":
+        monkeypatch.setattr(
+            data_interpretation_service,
+            "build_interpretation_candidate",
+            block_call(data_interpretation_service.build_interpretation_candidate, 2),
+        )
+    else:
+        command_service = data_interpretation_service.DataInterpretationCommandService
+        monkeypatch.setattr(
+            command_service,
+            "_prepare_validate_interpretation",
+            block_call(command_service._prepare_validate_interpretation, 1),
+        )
     host, panel, runtime = build_dataset_panel(qtbot)
     service = get_application_service(host.study)
     driver = _WizardDriver(
@@ -1464,6 +1447,7 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
     submitted = _observe_real_apply(monkeypatch, get_application_service(host.study))
     fresh_reviews = []
     reopen_timer = QTimer()
+    request.addfinalizer(reopen_timer.stop)
 
     def _inspect_and_confirm_reopened_review() -> None:
         modal = visible_modal_dialog()
@@ -1508,11 +1492,7 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
     reopen_timer.start(10)
     QTEST.mouseClick(loading.cancel_button, Qt.MouseButton.LeftButton)
     release_revalidation.set()
-    qtbot.waitUntil(
-        lambda: service.get_owned_operation(cancelled_operation_id).phase
-        is OwnedWorkPhase.CANCELLED,
-        timeout=20_000,
-    )
+    _wait_for_cancel(qtbot, service, cancelled_operation_id)
     qtbot.waitUntil(
         lambda: bool(reopened_snapshots),
         timeout=20_000,
@@ -1544,12 +1524,14 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
 def test_visible_bids_subject_review_has_one_cancel_surface_and_retries(
     qtbot: Any,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Post-subject loading must expose one cancel and discard late metadata."""
     _choose_public_bids(monkeypatch)
     original_bids_summary = data_interpretation_scan._bids_summary
     metadata_read_started = Event()
     release_metadata_read = Event()
+    request.addfinalizer(release_metadata_read.set)
     real_metadata_read_finished = Event()
     block_materialized_summary = True
 
@@ -1578,9 +1560,9 @@ def test_visible_bids_subject_review_has_one_cancel_surface_and_retries(
     driver.run_until_blocked(qtbot, panel, metadata_read_started)
     loading = visible_modal_dialog()
     assert isinstance(loading, DataInterpretationLoadingDialog)
-    operation_id = (
-        panel.action_handler._data_interpretation._loading_session.operation_id
-    )
+    session = panel.action_handler._data_interpretation._loading_session
+    assert session is not None
+    operation_id = session.operation_id
     assert isinstance(operation_id, str) and operation_id
     assert loading.cancel_button.text() == "Cancel Import"
     assert loading.cancel_button.isEnabled()
@@ -1592,11 +1574,7 @@ def test_visible_bids_subject_review_has_one_cancel_surface_and_retries(
     assert not loading.isVisible()
     release_metadata_read.set()
     qtbot.waitUntil(real_metadata_read_finished.is_set, timeout=20_000)
-    qtbot.waitUntil(
-        lambda: service.get_owned_operation(operation_id).phase
-        is OwnedWorkPhase.CANCELLED,
-        timeout=20_000,
-    )
+    _wait_for_cancel(qtbot, service, operation_id)
     qtbot.waitUntil(
         lambda: application_command_registry().active_count(panel) == 0,
         timeout=20_000,
@@ -1633,23 +1611,7 @@ def test_bids_missing_events_preserves_data_state_then_valid_root_recovers(
     broken_events = broken_bids_root / MNE_BIDS_EVENTS.relative_to(PUBLIC_BIDS_ROOT)
     broken_events.unlink()
 
-    chooser_paths = iter((str(broken_bids_root), str(PUBLIC_BIDS_ROOT)))
-    chooser_calls: list[str] = []
-
-    def _choose_bids_folder(
-        _parent: QWidget,
-        title: str,
-        _directory: str,
-        **_kwargs: Any,
-    ) -> str:
-        chooser_calls.append(title)
-        return next(chooser_paths)
-
-    monkeypatch.setattr(
-        QFileDialog,
-        "getExistingDirectory",
-        staticmethod(_choose_bids_folder),
-    )
+    chooser_calls = _choose_folders(monkeypatch, broken_bids_root, PUBLIC_BIDS_ROOT)
     _host, panel, runtime = build_dataset_panel(qtbot)
     before = runtime.get_view_publication().state
     before_non_interpretation_state = _non_interpretation_state(before)
