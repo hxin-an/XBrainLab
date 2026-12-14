@@ -100,13 +100,13 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 目前為 **checkpoint**。第 0–9 階段的具體修正與跨檔保留理由已核對，表內為各階段的代表性反例。
 第 10 階段仍須核對整合版本的實際結果與縮減差額。此表沒有宣告全案交付。
 
-覆核版本 b782f61f272adf636acb27f7a4bd95a759eae70e
+覆核版本 dc7c27f37aa769fa7e8a7edc28553887853cc765
 
 | 階段 | 施工內容 | 未決數 | 方案與證據 | 測試與觀察 | 作者 | 非作者覆核 |
 | --- | --- | --- | --- | --- | --- | --- |
 | 0 | Harness、Skills、Workflow | 0 | scripts/dev/audit_agent_guidance.py:391 明確納入未追蹤檔，固定指引換行及校正驗證入口 | tests/unit/scripts/test_audit_agent_guidance.py:296 隱藏未追蹤檔仍須拒絕結案 | root | 通過 tests_design |
 | 1 | 架構及模組介面 | 0 | docs/architecture/README.md:22 分開 Study、服務、結果發布與 UI 進度 | tests/unit/test_architecture_compliance.py:102 保留禁止應用層直接取 controller 的規則 | root | 通過 desktop22 |
-| 2 | 腳本、CI、安裝 | 0 | scripts/dev/handoff_gate_spec.py:275 驗證與執行共用選取範圍 | tests/unit/scripts/test_handoff_evidence_recorder.py:807 拒收無關通過結果 | root | 通過 gates22 |
+| 2 | 腳本、CI、安裝 | 0 | scripts/dev/handoff_gate_spec.py:260 驗證與執行共用選取範圍 | tests/unit/scripts/test_handoff_evidence_recorder.py:807 拒收無關通過結果 | root | 通過 gates22 |
 | 3 | Study、Command、Query、發布 | 0 | XBrainLab/backend/application/view_publication.py:535 合併重試，保留不穩定時的拒絕 | tests/unit/backend/application/test_application_publication.py:276 狀態與能力同世代 | root | 通過 domain22 |
 | 4 | Import、BIDS、Metadata、Labels、Recipe | 0 | XBrainLab/backend/load_data/bids.py:46 一次綁定事件檔，保留重名核對 | tests/unit/backend/load_data/test_atomic_label_import.py:263 交換失敗還原事件與來源 | core_design | 通過 root |
 | 5 | Preprocess、Epoch、Dataset、Split | 0 | XBrainLab/backend/application/dataset_generation_service.py:798 重用切分前核對候選與預覽內容 | tests/unit/backend/application/test_deferred_dataset_split.py:693 同摘要不同列須拒絕 | root | 通過 domain22 |
@@ -161,18 +161,18 @@ python -m scripts.validation.run_public_cross_source_training_smoke --strict --f
 
 ## 尚未達成的目標
 
-核對上列版本，Python 共 467,681 行，產品 186,261、測試 234,370、腳本 47,050。
-相對 a5e88b57 共減 53,307 行（10.23%），分別減 14,146、31,106、8,055。
-20% 仍差 50,891 行。29,335 行固定上游模型計入產品分母。以下結構計數排除該上游，C901 含 noqa。
+核對上列版本，Python 共 466,723 行，產品 185,957、測試 233,741、腳本 47,025。
+相對 a5e88b57 共減 54,265 行（10.42%），分別減 14,450、31,735、8,080。
+20% 仍差 49,933 行。29,335 行固定上游模型計入產品分母。以下結構計數排除該上游，C901 含 noqa。
 
 | 項目 | a5e88b57 | fd62e8f6 | 本批 |
 | --- | ---: | ---: | ---: |
-| 超過千行的檔案 | 129 | 108 | 105 |
-| C901 大於 15 的函式 | 71 | 22 | 21 |
-| 超過 60 行的函式 | 1,194 | 858 | 829 |
-| 直接含四次以上替換呼叫的測試或輔助函式 | 321 | 144 | 9 |
-| 展開共用準備後含四次以上替換的測試 | 1,006 | 688 | 432 |
-| 疑似替換呼叫，含 setattr 和同名的 patch.* | 4,584 | 3,366 | 2,769 |
+| 超過千行的檔案 | 129 | 108 | 104 |
+| C901 大於 15 的函式 | 71 | 22 | 0 |
+| 超過 60 行的函式 | 1,194 | 858 | 820 |
+| 直接含四次以上替換呼叫的測試或輔助函式 | 321 | 144 | 8 |
+| 展開共用準備後含四次以上替換的測試 | 1,006 | 688 | 411 |
+| 疑似替換呼叫，含 setattr 和同名的 patch.* | 4,584 | 3,366 | 2,753 |
 
 展開計數沿可解析的直接呼叫、類別方法及明列的 fixture 參數，每個定義只計一次。
 共同的視窗初始化、磁碟與模型隔離、繪圖提交觀察會被多個測試觸及。
@@ -181,7 +181,7 @@ python -m scripts.validation.run_public_cross_source_training_smoke --strict --f
 
 以 tokenize 忽略空白、註解與文件字串，按檔名排序，取連續十個有 token 的來源行。
 扣除首次出現及重疊行後，同 token 的產品 11 行、測試 76 行、腳本 0 行，均為匯入片段。
-若另忽略識別字、字串及數字，分別為 7,561、11,363 與 2,427 行，含不同設定、用語與預期值。
+若另忽略識別字、字串及數字，分別為 7,525、11,147 與 2,405 行，含不同設定、用語與預期值。
 即使都能消去也不到差額一半，且無法與其他推估相加。這個檢查無法辨認所有語意重複。
 例如兩種 SHA 序列化對集合成員排序時的例外處理有別，直接共用將改變無效輸入行為。
 
@@ -189,7 +189,7 @@ python -m scripts.validation.run_public_cross_source_training_smoke --strict --f
 即使驗證通過，行數目標仍應獨立標示。若無可證實的等價替代，不可用刪除測試、
 驗收工具、調整格式或移出上游來填補差額。未經使用者同意不得變更門檻或合併。
 
-## 原生驗證與測試重構
+## a0e502b28 前的原生驗證與測試重構
 
 - 匯入、訓練、分割、電極、評估、視覺化等 18 個改動檔案，按相同檔名核對，原先 514 個
   補充型別診斷剩 3 個，均為 PyQt6 的 QTest.qWaitForWindowExposed 靜態方法被標為實例方法。
@@ -199,3 +199,26 @@ python -m scripts.validation.run_public_cross_source_training_smoke --strict --f
   對話框，已先重現，再由同次擷取的計時器管理。以真實 Study 訓練替代假服務。
 - montage29 與 split29 交叉核對 UI 互動、訓練、資料身分、驗證腳本及釋放順序。
   先前 40877e57e 的 24 項成功與 134 組資料結果只適用該版。整合驗證與行數差額仍獨立追蹤。
+
+## 同一職責的替代實作
+
+a0e502b28 的 697 個測試與腳本檔仍有 1,169 則額外型別診斷，含 UI 物件取得、
+過度寬泛的測試參數及測試替身。共用測試準備長度較起點增加，僅合併字面相同的片段無法解決。
+核對服務內部的重複狀態轉交、匯入和訓練測試資料建立，以及工具如何表達固定檢查。
+先寫出共用實作須保留的輸入、失敗及輸出差異，再移除多餘的分支、轉接和重複設定。
+直接對照既有驗證的收集、診斷與實際行為，保留有效負例和獨立預期。不增加新的共用控制器，
+不改動 UI、命令、資料及現有驗證要求。整體交付仍依階段 10 核對，行數差額保持明示。
+
+- 合併資源檢查、事件證據與標籤預覽。比對 80,640 組狀態、6,480 組事件選擇，
+  另核對 41 個驗證項目和兩份各 39 步的設定，保留命令與順序。
+- 訓練和歸因改以真實紀錄驗證失敗還原。UI 改驗證真實服務的單次讀取與取消，
+  首次比對兩次讀取的副本身分失敗，改記錄實際交給 UI 的物件。四檔重跑 196 項通過。
+  montage29、split29、tool29 交叉檢查改動。產品 386 檔正式型別檢查無診斷。
+  額外檢查測試及腳本還有 638 則，測試共用準備由 30,479 行增至 30,981 行。
+- 分開驗證單一 DPI 與完整矩陣，單次讀取模型輸出並保留失敗順序。架構檢查比對 458 檔，
+  排程與格式核對分別比對 1,564 與 24,420 組。更新排程測試的舊呼叫及訓練對話框的等待。
+  長對話測試在 UI 準備完成後才建立控制器，避免前置失敗留下背景執行緒。
+  三人交叉覆核，Windows 四組分別通過 188、20、34、60 項。
+- 十行相似片段與測試輔助函式扣重後聯集 51,388 行。即使全數重寫，要單靠這部分達標也只能
+  留 1,455 行，包含必須保留的裝置、真實檔案與跨平台隔離。這不能證明其他路徑無重寫空間。
+  仍待同版 CI、資料與原生證據，獨立核對剩餘替代空間。
