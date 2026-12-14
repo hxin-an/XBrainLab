@@ -695,9 +695,13 @@ def payload(rendered_report):
 
 
 @pytest.fixture
-def interactive_payload(payload, orientation_capture_with_delayed_layout):
-    def with_frame():
-        result, *_ = orientation_capture_with_delayed_layout(
+def render_group(payload, orientation_capture_with_delayed_layout):
+    """Only capture a live 3D frame when the test edits an interactive report."""
+
+    def select(group):
+        if group != "interactive_renders":
+            return payload[group]
+        result, _, _ = orientation_capture_with_delayed_layout(
             layout_delay_ms=10, capture=True
         )
         payload["three_d_runtime"] = _three_d_runtime_contract(
@@ -705,9 +709,9 @@ def interactive_payload(payload, orientation_capture_with_delayed_layout):
         )
         payload["blocked_renders"] = []
         payload["interactive_renders"] = [result]
-        return payload
+        return payload[group]
 
-    return with_frame
+    return select
 
 
 def test_rendered_tabs_and_commands(payload):
@@ -1021,17 +1025,11 @@ def test_validate_visualization_payload_rejects_invalid_tab_evidence(
     assert expected_reason in reason
 
 
-def _render_group(payload, interactive_payload, group):
-    if group == "interactive_renders":
-        payload = interactive_payload()
-    return payload[group]
-
-
 @pytest.mark.parametrize("group", ["renders", "interactive_renders", "blocked_renders"])
 def test_saved_screenshot_rejects_erased_render_with_valid_digest(
-    payload, tmp_path, group, interactive_payload
+    payload, tmp_path, group, render_group
 ):
-    render = _render_group(payload, interactive_payload, group)[0]
+    render = render_group(group)[0]
     path = Path(render["screenshot"])
     rect = render["screenshot_region"]["pixel_rect"]
     box = (rect["x"], rect["y"], rect["x"] + rect["width"], rect["y"] + rect["height"])
@@ -1055,9 +1053,9 @@ def test_saved_screenshot_rejects_erased_render_with_valid_digest(
     ],
 )
 def test_saved_3d_rejects_painted_crop_outside_widget(
-    payload, interactive_payload, group, geometry
+    payload, render_group, group, geometry
 ):
-    render = _render_group(payload, interactive_payload, group)[0]
+    render = render_group(group)[0]
     # Leave the PNG and its correctly measured painted crop intact.
     render[geometry] = {
         "ok": True,
@@ -1072,10 +1070,8 @@ def test_saved_3d_rejects_painted_crop_outside_widget(
 
 
 @pytest.mark.parametrize("group", ["renders", "interactive_renders", "blocked_renders"])
-def test_failed_render_cannot_be_hidden_by_a_later_copy(
-    payload, interactive_payload, group
-):
-    records = _render_group(payload, interactive_payload, group)
+def test_failed_render_cannot_be_hidden_by_a_later_copy(payload, render_group, group):
+    records = render_group(group)
     records.insert(0, {**records[0], "ok": False})
     assert "duplicate" in _rejection(payload).lower()
 
@@ -1101,10 +1097,10 @@ def test_validate_visualization_payload_requires_3d_blocked_reason(payload):
     assert "3D Plot" in _rejection(payload)
 
 
-def test_interactive_frame_requires_orientation_binding_evidence(interactive_payload):
-    payload = interactive_payload()
+def test_interactive_frame_requires_orientation_binding_evidence(payload, render_group):
+    (frame,) = render_group("interactive_renders")
     assert validate_visualization_render_payload(payload) == (True, "")
-    del payload["interactive_renders"][0]["orientation_bindings"]
+    del frame["orientation_bindings"]
     assert "orientation" in _rejection(payload).lower()
 
 
@@ -1191,8 +1187,6 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
         qtbot.addWidget(window, before_close_func=stop_layout)
         window.show()
         qapp.processEvents()
-        samples = []
-        wait_budgets = []
 
         def create_plotter():
             plotter = _Plotter(widget, rendered=True)
@@ -1230,21 +1224,6 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
 
         tabs.currentChanged.connect(switch_tab)
         monkeypatch.setattr(capture_script, "THREE_D_CAPTURE_TIMEOUT_MS", timeout_ms)
-        read_binding = capture_script._orientation_binding_evidence
-        wait_terminal = capture_script._wait_for_3d_capture_terminal_state
-
-        def capture_binding(current_widget):
-            samples.append((window.width(), current_widget.plotter_widget))
-            return read_binding(current_widget)
-
-        def wait(*args, **kwargs):
-            wait_budgets.append(kwargs.get("timeout_ms"))
-            return wait_terminal(*args, **kwargs)
-
-        monkeypatch.setattr(
-            capture_script, "_orientation_binding_evidence", capture_binding
-        )
-        monkeypatch.setattr(capture_script, "_wait_for_3d_capture_terminal_state", wait)
         window.visualization_panel = SimpleNamespace(tabs=tabs)
         if capture:
             frames = []
@@ -1275,7 +1254,7 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
                 window,
                 tab_index=1,
             )
-        return evidence, samples, plotters, wait_budgets, window
+        return evidence, plotters, window
 
     return run
 
@@ -1283,18 +1262,24 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
 def test_orientation_capture_waits_for_delayed_layout_and_replacement_plotter(
     orientation_capture_with_delayed_layout,
 ) -> None:
-    evidence, samples, plotters, _budgets, window = (
-        orientation_capture_with_delayed_layout(
-            layout_delay_ms=420,
-            capture=True,
+    samples = []
+    read_binding = capture_script._orientation_binding_evidence
+
+    def capture_binding(widget):
+        owner = widget.window()
+        samples.append((owner, owner.width(), widget.plotter_widget))
+        return read_binding(widget)
+
+    with patch.object(capture_script, "_orientation_binding_evidence", capture_binding):
+        evidence, plotters, window = orientation_capture_with_delayed_layout(
+            layout_delay_ms=420, capture=True
         )
-    )
     evidence = evidence["orientation_bindings"]
     assert all(
         evidence[stage]["ok"] for stage in capture_script._ORIENTATION_BINDING_STAGES
     )
     assert len(plotters) == 2
-    assert samples[-1] == (1040, plotters[-1])
+    assert samples[-1] == (window, 1040, plotters[-1])
     assert evidence["after_tab_return"]["renderer_size"][0] > 100
     assert window.width() == 1200
 
@@ -1304,13 +1289,17 @@ def test_orientation_capture_never_ready_fails_with_one_shared_deadline(
     orientation_capture_with_delayed_layout,
     engine_pending,
 ) -> None:
-    evidence, _samples, _plotters, budgets, window = (
-        orientation_capture_with_delayed_layout(
+    with patch.object(
+        capture_script,
+        "_wait_for_3d_capture_terminal_state",
+        wraps=_wait_for_3d_capture_terminal_state,
+    ) as wait:
+        evidence, _, window = orientation_capture_with_delayed_layout(
             layout_delay_ms=10 if engine_pending else None,
             timeout_ms=100,
             engine_pending=engine_pending,
         )
-    )
+    budgets = [call.kwargs["timeout_ms"] for call in wait.call_args_list]
     assert evidence["after_resize"]["terminal_settled"] is False
     assert evidence["after_tab_return"]["terminal_settled"] is False
     assert evidence["after_resize"]["ok"] is False
@@ -1324,11 +1313,8 @@ def test_orientation_capture_never_ready_fails_with_one_shared_deadline(
 def test_orientation_capture_ready_layout_does_not_accept_invalid_overlay(
     orientation_capture_with_delayed_layout,
 ) -> None:
-    evidence, _samples, _plotters, _budgets, _window = (
-        orientation_capture_with_delayed_layout(
-            layout_delay_ms=10,
-            invalid_overlay=True,
-        )
+    evidence, _, _ = orientation_capture_with_delayed_layout(
+        layout_delay_ms=10, invalid_overlay=True
     )
     assert evidence["after_tab_return"]["terminal_settled"] is True
     assert evidence["after_tab_return"]["ok"] is False
@@ -1359,9 +1345,9 @@ def test_orientation_capture_ready_layout_does_not_accept_invalid_overlay(
         ),
     ],
 )
-def test_rejects_incomplete_xcb_frame(interactive_payload, field, damage, expected):
-    payload = interactive_payload()
-    payload["interactive_renders"][0][field] = damage
+def test_rejects_incomplete_xcb_frame(payload, render_group, field, damage, expected):
+    (frame,) = render_group("interactive_renders")
+    frame[field] = damage
     reason = _rejection(payload)
     assert "3D Plot" in reason
     assert expected in reason.lower()
