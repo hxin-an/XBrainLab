@@ -28,7 +28,6 @@ class OwnedWorkKind(str, Enum):
     SALIENCY = "saliency"
     RENDER = "render"
     TRAINING_RESOURCE_PREVIEW = "training_resource_preview"
-    SUBPROCESS = "subprocess"
     COMMAND = "command"
 
 
