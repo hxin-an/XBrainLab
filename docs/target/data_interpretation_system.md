@@ -1,13 +1,7 @@
 # Data Interpretation 目標系統
 
-最後更新：`2026-05-12`
-
-這份文件定義 XBrainLab 資料匯入、label / event 解讀、BIDS、recipe、UI / agent
-行為的終局目標設計。
-
-它描述的是目標態，不代表目前程式碼已完成。研究材料與現實案例來源請看
-`docs/research/bci_eeg_import_label_design_source.md`；目前實際架構與 source 對照請看
-`docs/architecture/data_pipeline.md`。
+本頁定義資料解讀的目標。現行行為見[資料流程](../architecture/data_pipeline.md)，
+最初整理的[格式與事件案例](https://github.com/hxin-an/XBrainLab/blob/f20ed706129a3cbd956d88c559e446aa82add399/docs/research/bci_eeg_import_label_design_source.md)保留在 Git。
 
 ## 核心目標
 
@@ -584,10 +578,3 @@ agent tool-call benchmark 應測它是否能正確操作這條流程，而不是
 - Recipe reload：保存後可重新 preview、validate、apply。
 - Agent benchmark：agent 走 scan / preview / validate / confirm / apply，不走直套 label。
 - UI walkthrough：使用者能看懂資料如何被解讀、哪些資訊需確認、哪些資訊 blocked。
-
-## 和其他文件的關係
-
-- `docs/research/bci_eeg_import_label_design_source.md`：整理現實案例與資料來源，是本文的依據。
-- `docs/target/requirements.md`：定義 XBrainLab 產品需求；本文細化資料入口的終局目標。
-- `docs/target/architecture.md`：定義理想系統架構與 command surface；本文定義資料解讀這條能力面的目標心智模型。
-- `docs/architecture/data_pipeline.md`：描述目前實際 data pipeline；若和本文衝突，代表目前實作尚未達到目標。

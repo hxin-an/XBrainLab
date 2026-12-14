@@ -46,5 +46,5 @@ XBrainLab 是本機 EEG 桌面產品。GUI、Assistant 與開發 scripts 共用
 `ApplicationService / Command API` command spine。目前交付的是 source／GUI 基線，不是已簽章
 安裝程式，也不構成科學認證。
 
-歷史實作細節仍可透過 Git history 與 [records 索引](records/README.md)查閱，但不參與目前的
-active dispatch。
+版本變更請查[發行紀錄](https://github.com/hxin-an/XBrainLab/releases)與
+[已合併的 PR](https://github.com/hxin-an/XBrainLab/pulls?q=is%3Apr+is%3Amerged)。
