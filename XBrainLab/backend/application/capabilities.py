@@ -8,7 +8,6 @@ from typing import Any
 from XBrainLab.backend.model_requirements import minimum_samples_for_model
 from XBrainLab.backend.supervised_readiness import (
     MINIMUM_SUPERVISED_CLASS_COUNT,
-    has_minimum_usable_classes,
     insufficient_usable_classes_message,
 )
 
@@ -17,7 +16,7 @@ from .epoch_handoff_blockers import (
     EpochHandoffBlockerCode,
     decode_epoch_handoff_blocker_codes,
 )
-from .state import ApplicationStateSnapshot
+from .state import ApplicationStateSnapshot, EpochStateSnapshot
 
 RECOVERY_COMMAND_NAMES = frozenset(
     {
@@ -115,8 +114,8 @@ def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy
     def add(
         command_name: CommandName,
         reasons: list[str],
+        *,
         long_running: bool = False,
-        can_auto_execute: bool = True,
         destructive: bool = False,
         requires_confirmation: bool = False,
         decision_boundary: str | None = None,
@@ -131,7 +130,8 @@ def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy
             reasons=reasons,
             long_running=long_running,
             destructive=destructive,
-            can_auto_execute=can_auto_execute,
+            can_auto_execute=not requires_confirmation
+            and command_name is not CommandName.STOP_TRAINING,
             requires_confirmation=requires_confirmation,
             decision_boundary=decision_boundary,
             continue_allowed_after_success=continue_allowed_after_success,
@@ -148,7 +148,6 @@ def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy
             reasons,
             destructive=True,
             requires_confirmation=confirm,
-            can_auto_execute=not confirm,
             decision_boundary=boundary if confirm else None,
         )
 
@@ -176,7 +175,6 @@ def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy
     add(
         CommandName.APPLY_INTERPRETATION,
         _interpretation_apply_blockers(state, raw_edit_reasons),
-        can_auto_execute=not apply_needs_confirmation,
         requires_confirmation=apply_needs_confirmation,
         decision_boundary="semantic_apply"
         if apply_needs_confirmation
@@ -238,7 +236,6 @@ def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy
         CommandName.TRAIN,
         _training_blockers(state, label_blockers),
         long_running=True,
-        can_auto_execute=False,
         requires_confirmation=True,
         decision_boundary="long_running",
         continue_allowed_after_success=False,
@@ -257,13 +254,9 @@ def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy
         )
     add(CommandName.DISCARD_TRAINING_PREPARATION, discard_preparation_reasons)
 
-    stop_reasons = []
-    if not active_training.is_running:
-        stop_reasons.append("No training run is active.")
     add(
         CommandName.STOP_TRAINING,
-        stop_reasons,
-        can_auto_execute=False,
+        [] if active_training.is_running else ["No training run is active."],
         continue_allowed_after_success=False,
         retry_limit=0,
         stop_after_success=True,
@@ -274,11 +267,10 @@ def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy
         clear_history_reasons.append("Stop training before clearing history.")
     if not active_training.has_trainer or state.evaluation.total_plans == 0:
         clear_history_reasons.append("No training history is available to clear.")
-    clear_history_confirmation = not clear_history_reasons
     destructive(
         CommandName.CLEAR_TRAINING_HISTORY,
         clear_history_reasons,
-        clear_history_confirmation,
+        not clear_history_reasons,
         "destructive_training_history_cleanup",
     )
 
@@ -497,7 +489,7 @@ def _raw_edit_blockers(state: ApplicationStateSnapshot) -> list[str]:
     active_dataset = state.active_dataset
     active_training = state.active_training
     reasons = []
-    if _has_preprocess_operations(state):
+    if state.preprocessed.operations:
         reasons.append(
             "Reset preprocessing before changing raw files, labels, or metadata."
         )
@@ -517,10 +509,6 @@ def _raw_edit_blockers(state: ApplicationStateSnapshot) -> list[str]:
             "raw files, labels, or metadata."
         )
     return reasons
-
-
-def _has_preprocess_operations(state: ApplicationStateSnapshot) -> bool:
-    return bool(state.preprocessed.operations)
 
 
 def _dataset_split_blockers(state: ApplicationStateSnapshot) -> list[str]:
@@ -608,54 +596,40 @@ def _model_epoch_blockers(state: ApplicationStateSnapshot) -> list[str]:
 
 def _supervised_label_blockers(state: ApplicationStateSnapshot) -> list[str]:
     handoff = state.interpretation.epoch_handoff
-    normalized_blockers: list[str] = []
-    blocker_codes: tuple[EpochHandoffBlockerCode, ...] | None = None
-    if state.interpretation.has_applied_interpretation and handoff:
-        if bool(handoff.get("supervised_ready")):
-            return []
-        blockers = handoff.get("supervised_blockers")
-        normalized_blockers = (
-            [str(item).strip() for item in blockers if str(item).strip()]
-            if isinstance(blockers, list)
+    if not state.interpretation.has_applied_interpretation or not handoff:
+        return (
+            _epoch_label_blockers(state.epoch)
+            if _has_usable_epoch_payload(state)
             else []
         )
-        blocker_codes = decode_epoch_handoff_blocker_codes(
-            handoff.get("supervised_blocker_codes"),
-            expected_count=len(normalized_blockers),
+    if handoff.get("supervised_ready"):
+        return []
+
+    blockers = handoff.get("supervised_blockers")
+    reasons = (
+        [str(item).strip() for item in blockers if str(item).strip()]
+        if isinstance(blockers, list)
+        else []
+    )
+    codes = decode_epoch_handoff_blocker_codes(
+        handoff.get("supervised_blocker_codes"), expected_count=len(reasons)
+    )
+    # Only typed missing defaults can be resolved by an explicit epoch selection.
+    if reasons and not (
+        codes and _MISSING_IMPORT_DEFAULT_BLOCKER_CODES.issuperset(codes)
+    ):
+        return reasons
+    if reasons:
+        return (
+            _epoch_label_blockers(state.epoch)
+            if _has_usable_epoch_payload(state)
+            else reasons
         )
-        if normalized_blockers and not _only_missing_import_defaults(blocker_codes):
-            return normalized_blockers
 
-    epoch_blockers = _epoch_supervised_class_blockers(state)
-    if epoch_blockers:
-        return epoch_blockers
-    if not state.interpretation.has_applied_interpretation or not handoff:
-        return []
-    if _has_authoritative_supervised_epoch_contract(
-        state
-    ) and _only_missing_import_defaults(blocker_codes):
-        # An explicit epoch selection replaces absent import defaults. Unknown
-        # or unresolved import blockers remain fail-closed below.
-        return []
-    if normalized_blockers:
-        return normalized_blockers
-    return ["No class labels are available for supervised workflows."]
-
-
-def _epoch_supervised_class_blockers(
-    state: ApplicationStateSnapshot,
-) -> list[str]:
-    if not _has_usable_epoch_payload(state):
-        return []
-    event_ids = state.epoch.event_ids
-    if not isinstance(event_ids, dict):
-        return ["EEG epoch class-label mapping is incomplete or invalid."]
-    labels = [str(label).strip() for label in event_ids if str(label).strip()]
-    if not has_minimum_usable_classes(labels):
-        return [insufficient_usable_classes_message(labels)]
-    if not _has_authoritative_supervised_epoch_contract(state):
-        return ["EEG epoch class-label mapping is incomplete or invalid."]
-    return []
+    # A handoff with no explanation is not evidence of missing defaults.
+    if _has_usable_epoch_payload(state):
+        reasons = _epoch_label_blockers(state.epoch)
+    return reasons or ["No class labels are available for supervised workflows."]
 
 
 def _has_usable_epoch_payload(state: ApplicationStateSnapshot) -> bool:
@@ -670,49 +644,25 @@ def _has_usable_epoch_payload(state: ApplicationStateSnapshot) -> bool:
     )
 
 
-def _has_authoritative_supervised_epoch_contract(
-    state: ApplicationStateSnapshot,
-) -> bool:
-    epoch = state.epoch
-    if not _has_usable_epoch_payload(state):
-        return False
+def _epoch_label_blockers(epoch: EpochStateSnapshot) -> list[str]:
+    """Check a materialized epoch once, reporting insufficient classes first."""
+    invalid = ["EEG epoch class-label mapping is incomplete or invalid."]
+    if not isinstance(epoch.event_ids, dict):
+        return invalid
+    labels = {str(label).strip() for label in epoch.event_ids}
+    if len(labels - {""}) < MINIMUM_SUPERVISED_CLASS_COUNT:
+        return [insufficient_usable_classes_message(labels)]
 
-    event_ids = epoch.event_ids
-    if not isinstance(event_ids, dict):
-        return False
-
-    labels: list[str] = []
-    identifiers: list[int] = []
-    for raw_label, raw_identifier in event_ids.items():
-        label = str(raw_label).strip()
-        if (
-            not label
-            or not isinstance(raw_identifier, int)
-            or isinstance(raw_identifier, bool)
-        ):
-            return False
-        labels.append(label)
-        identifiers.append(raw_identifier)
-
-    if (
-        len(set(labels)) < MINIMUM_SUPERVISED_CLASS_COUNT
-        or len(set(identifiers)) < MINIMUM_SUPERVISED_CLASS_COUNT
+    identifiers = epoch.event_ids.values()
+    if "" in labels or any(
+        isinstance(value, bool) or not isinstance(value, int) for value in identifiers
     ):
-        return False
-
-    event_names = [str(name).strip() for name in epoch.event_names]
-    return (
-        all(event_names)
-        and len(event_names) == len(set(event_names))
-        and set(event_names) == set(labels)
-    )
-
-
-def _only_missing_import_defaults(
-    blocker_codes: tuple[EpochHandoffBlockerCode, ...] | None,
-) -> bool:
-    if not blocker_codes:
-        return False
-    return all(
-        blocker in _MISSING_IMPORT_DEFAULT_BLOCKER_CODES for blocker in blocker_codes
-    )
+        return invalid
+    names = [str(name).strip() for name in epoch.event_names]
+    if (
+        len(set(identifiers)) < MINIMUM_SUPERVISED_CLASS_COUNT
+        or len(names) != len(labels)
+        or set(names) != labels
+    ):
+        return invalid
+    return []

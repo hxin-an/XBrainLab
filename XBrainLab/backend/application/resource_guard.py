@@ -148,6 +148,18 @@ class ResourceCheckResult:
         }
 
 
+def _valid_count(value: object, *, minimum: int = 1) -> bool:
+    # A boolean cannot identify a publication or specify a resource quantity.
+    return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+
+
+def _validate_generations(request_generation: int, publication_generation: int) -> None:
+    if not _valid_count(request_generation, minimum=0):
+        raise ValueError("request_generation must be a non-negative integer.")
+    if not _valid_count(publication_generation, minimum=0):
+        raise ValueError("publication_generation must be a non-negative integer.")
+
+
 @dataclass(frozen=True, slots=True)
 class TrainingResourceRefinement:
     """Typed provenance for one estimator-adjusted draft field."""
@@ -163,7 +175,7 @@ class TrainingResourceRefinement:
             raise ValueError("Only batch_size resource refinement is supported.")
         for field_name in ("requested_value", "refined_value"):
             value = getattr(self, field_name)
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            if not _valid_count(value):
                 raise ValueError(f"{field_name} must be a positive integer.")
         if self.refined_value >= self.requested_value:
             raise ValueError("A resource refinement must reduce the requested value.")
@@ -208,7 +220,7 @@ class TrainingResourcePreviewReceipt:
         ):
             value = getattr(self, field_name)
             minimum = 0 if field_name.endswith("generation") else 1
-            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            if not _valid_count(value, minimum=minimum):
                 raise ValueError(f"{field_name} is invalid.")
 
 
@@ -225,15 +237,8 @@ class TrainingResourcePreviewRequest:
     optimizer: str
 
     def __post_init__(self) -> None:
-        for field_name in ("request_generation", "publication_generation"):
-            value = getattr(self, field_name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{field_name} must be a non-negative integer.")
-        if (
-            isinstance(self.batch_size, bool)
-            or not isinstance(self.batch_size, int)
-            or self.batch_size <= 0
-        ):
+        _validate_generations(self.request_generation, self.publication_generation)
+        if not _valid_count(self.batch_size):
             raise ValueError("batch_size must be a positive integer.")
         device = str(self.device).strip().lower()
         if device not in {"auto", "cpu", "cuda", "gpu"} and not device.startswith(
@@ -296,17 +301,14 @@ class TrainingResourcePreviewContext:
         if (
             not isinstance(self.input_shape, tuple)
             or len(self.input_shape) != 2
-            or any(
-                isinstance(value, bool) or not isinstance(value, int) or value <= 0
-                for value in self.input_shape
-            )
+            or any(not _valid_count(value) for value in self.input_shape)
         ):
             raise ValueError(
                 "input_shape must contain positive channel and sample counts."
             )
         for field_name in ("sample_count", "class_count"):
             value = getattr(self, field_name)
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            if not _valid_count(value):
                 raise ValueError(f"{field_name} must be a positive integer.")
         if (
             isinstance(self.sampling_frequency, bool)
@@ -337,10 +339,7 @@ class TrainingResourcePreviewResult:
     model_parameter_estimate_source: str = "unavailable"
 
     def __post_init__(self) -> None:
-        for field_name in ("request_generation", "publication_generation"):
-            value = getattr(self, field_name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{field_name} must be a non-negative integer.")
+        _validate_generations(self.request_generation, self.publication_generation)
         for field_name in (
             "requested_batch_size",
             "suggested_batch_size",
@@ -348,12 +347,10 @@ class TrainingResourcePreviewResult:
         ):
             value = getattr(self, field_name)
             minimum = 0 if field_name == "estimated_vram_bytes" else 1
-            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            if not _valid_count(value, minimum=minimum):
                 raise ValueError(f"{field_name} is invalid.")
-        if self.available_vram_bytes is not None and (
-            isinstance(self.available_vram_bytes, bool)
-            or not isinstance(self.available_vram_bytes, int)
-            or self.available_vram_bytes < 0
+        if self.available_vram_bytes is not None and not _valid_count(
+            self.available_vram_bytes, minimum=0
         ):
             raise ValueError("available_vram_bytes is invalid.")
         if self.suggested_batch_size > self.requested_batch_size:
@@ -435,13 +432,17 @@ class ResourcePreflightResult:
         if self.unknowns:
             return ResourceRiskLevel.UNKNOWN
 
-        diagnostic_levels = _resource_risk_levels(self.diagnostics)
+        values = {
+            self.diagnostics.get(key)
+            for key in ("risk_level", "dataset_ram_risk_level", "vram_risk_level")
+        }
+        diagnostic_levels = {str(value) for value in values}
         for risk_level in (
             ResourceRiskLevel.BLOCKING,
             ResourceRiskLevel.WARNING,
             ResourceRiskLevel.UNKNOWN,
         ):
-            if risk_level in diagnostic_levels:
+            if risk_level.value in diagnostic_levels:
                 return risk_level
         return ResourceRiskLevel.SAFE
 
@@ -769,7 +770,7 @@ class ResourceChecker:
         try:
             torch_module = _torch_module()
         except Exception as exc:
-            return _unknown_gpu_vram_status(
+            return _gpu_status(
                 gpu_idx,
                 reason="torch_unavailable",
                 query_error_type=type(exc).__name__,
@@ -777,33 +778,33 @@ class ResourceChecker:
         try:
             cuda_available = bool(torch_module.cuda.is_available())
         except Exception as exc:
-            return _unknown_gpu_vram_status(
+            return _gpu_status(
                 gpu_idx,
                 reason="cuda_availability_query_failed",
                 query_error_type=type(exc).__name__,
             )
         if not cuda_available:
-            return _unknown_gpu_vram_status(
+            return _gpu_status(
                 gpu_idx,
                 reason="cuda_not_available",
             )
         try:
             device_index = 0 if gpu_idx is None else int(gpu_idx)
         except (TypeError, ValueError):
-            return _unknown_gpu_vram_status(
+            return _gpu_status(
                 gpu_idx,
                 reason="invalid_gpu_index",
             )
         try:
             device_count = int(torch_module.cuda.device_count())
         except Exception as exc:
-            return _unknown_gpu_vram_status(
+            return _gpu_status(
                 device_index,
                 reason="gpu_device_query_failed",
                 query_error_type=type(exc).__name__,
             )
         if device_index < 0 or device_index >= device_count:
-            return _unknown_gpu_vram_status(
+            return _gpu_status(
                 device_index,
                 reason="invalid_gpu_index",
                 device_count=device_count,
@@ -814,44 +815,20 @@ class ResourceChecker:
             available = int(available)
             total = int(total)
         except Exception as exc:
-            return _unknown_gpu_vram_status(
+            return _gpu_status(
                 device_index,
                 reason="gpu_memory_query_failed",
                 device_count=device_count,
                 query_error_type=type(exc).__name__,
                 torch_module=torch_module,
             )
-        allocated = None
-        reserved = None
-        gpu_name = None
-        try:
-            allocated = int(torch_module.cuda.memory_allocated(device_index))
-            reserved = int(torch_module.cuda.memory_reserved(device_index))
-        except Exception:
-            logger.debug(
-                "CUDA allocated/reserved memory query failed for device %s",
-                device_index,
-                exc_info=True,
-            )
-        try:
-            gpu_name = str(torch_module.cuda.get_device_name(device_index))
-        except Exception:
-            gpu_name = None
-        used = None
-        if total is not None and available is not None:
-            used = max(total - available, 0)
-        return {
-            "gpu_name": gpu_name,
-            "available_bytes": available,
-            "total_bytes": total,
-            "used_bytes": used,
-            "allocated_bytes": allocated,
-            "reserved_bytes": reserved,
-            "gpu_index": device_index,
-            "device_count": device_count,
-            "reason": None,
-            "query_error_type": None,
-        }
+        return _gpu_status(
+            device_index,
+            device_count=device_count,
+            torch_module=torch_module,
+            available=available,
+            total=total,
+        )
 
     @staticmethod
     def check_model_load_safe(
@@ -1043,22 +1020,6 @@ def check_model_load_resource_preflight(
         device=device,
     )
     return ResourcePreflightResult.from_checks(result.to_diagnostics(), result)
-
-
-def _resource_risk_levels(diagnostics: dict[str, Any]) -> set[ResourceRiskLevel]:
-    """Read aggregate/component risk values from compatibility diagnostics."""
-    values = {
-        diagnostics.get("risk_level"),
-        diagnostics.get("dataset_ram_risk_level"),
-        diagnostics.get("vram_risk_level"),
-    }
-    known_levels = {risk_level.value: risk_level for risk_level in ResourceRiskLevel}
-    levels: set[ResourceRiskLevel] = set()
-    for value in values:
-        risk_level = known_levels.get(str(value))
-        if risk_level is not None:
-            levels.add(risk_level)
-    return levels
 
 
 def estimate_training_resources(
@@ -1325,59 +1286,23 @@ def preview_training_resources(
     vram = ResourceChecker.get_gpu_vram_status(gpu_index)
     owned_work_checkpoint("GPU memory status ready")
     available = vram.get("available_bytes")
-    if available is None:
-        return TrainingResourcePreviewResult(
-            request_generation=request.request_generation,
-            publication_generation=request.publication_generation,
-            requested_batch_size=request.batch_size,
-            suggested_batch_size=request.batch_size,
-            estimated_vram_bytes=estimated_vram,
-            available_vram_bytes=None,
-            risk_level=RISK_UNKNOWN,
-            vram_known=False,
-            warning=None,
-            model_parameter_estimate_reliable=bool(
-                estimate.get("model_parameter_estimate_reliable")
-            ),
-            model_parameter_estimate_source=str(
-                estimate.get("model_parameter_estimate_source") or "unavailable"
-            ),
-        )
-
-    available_bytes = max(int(available), 0)
-    warning_budget = int(available_bytes * VRAM_WARNING_RATIO)
-    blocking_budget = int(available_bytes * VRAM_BLOCKING_RATIO)
-    if estimated_vram >= blocking_budget:
-        risk_level = RISK_BLOCKING
-    elif estimated_vram >= warning_budget:
-        risk_level = RISK_WARNING
-    else:
-        risk_level = RISK_SAFE
-
+    available_bytes = None if available is None else max(int(available), 0)
     suggested_batch = request.batch_size
-    if risk_level != RISK_SAFE:
-        peak_samples = max(int(estimate.get("peak_batch_samples") or 1), 1)
-        variable_before_margin = sum(
-            int(estimate.get(key) or 0)
-            for key in ("peak_batch_bytes", "activation_bytes", "logits_bytes")
-        )
-        before_margin = int(estimate.get("estimated_gpu_before_margin_bytes") or 0)
-        fixed_before_margin = max(before_margin - variable_before_margin, 0)
-        variable_per_sample = variable_before_margin / peak_samples
-        candidate = 1 << (request.batch_size.bit_length() - 1)
-        if candidate == request.batch_size:
-            candidate //= 2
-        candidate = max(candidate, 1)
-        while candidate > 1:
-            owned_work_checkpoint("Refining preview batch size")
-            candidate_estimate = math.ceil(
-                (fixed_before_margin + variable_per_sample * candidate)
-                * VRAM_SAFETY_MARGIN
+    risk_level = RISK_UNKNOWN
+    if available_bytes is not None:
+        # Preview deliberately reserves headroom at the threshold. The final
+        # preflight checks actual consumption against the unrounded limit.
+        warning_budget = int(available_bytes * VRAM_WARNING_RATIO)
+        if estimated_vram >= int(available_bytes * VRAM_BLOCKING_RATIO):
+            risk_level = RISK_BLOCKING
+        elif estimated_vram >= warning_budget:
+            risk_level = RISK_WARNING
+        else:
+            risk_level = RISK_SAFE
+        if risk_level != RISK_SAFE:
+            suggested_batch = _suggest_batch_size(
+                request.batch_size, estimate, warning_budget
             )
-            if candidate_estimate < warning_budget:
-                break
-            candidate //= 2
-        suggested_batch = min(request.batch_size, max(candidate, 1))
 
     warning = None
     refinement = None
@@ -1398,7 +1323,7 @@ def preview_training_resources(
         estimated_vram_bytes=estimated_vram,
         available_vram_bytes=available_bytes,
         risk_level=risk_level,
-        vram_known=True,
+        vram_known=available_bytes is not None,
         warning=warning,
         refinement=refinement,
         model_parameter_estimate_reliable=bool(
@@ -1408,6 +1333,33 @@ def preview_training_resources(
             estimate.get("model_parameter_estimate_source") or "unavailable"
         ),
     )
+
+
+def _suggest_batch_size(
+    batch_size: int, estimate: Mapping[str, Any], warning_budget: int
+) -> int:
+    """Try smaller powers of two, keeping the model and optimizer cost fixed."""
+    peak_samples = max(int(estimate.get("peak_batch_samples") or 1), 1)
+    variable_before_margin = sum(
+        int(estimate.get(key) or 0)
+        for key in ("peak_batch_bytes", "activation_bytes", "logits_bytes")
+    )
+    before_margin = int(estimate.get("estimated_gpu_before_margin_bytes") or 0)
+    fixed_before_margin = max(before_margin - variable_before_margin, 0)
+    variable_per_sample = variable_before_margin / peak_samples
+    candidate = 1 << (batch_size.bit_length() - 1)
+    if candidate == batch_size:
+        candidate //= 2
+    candidate = max(candidate, 1)
+    while candidate > 1:
+        owned_work_checkpoint("Refining preview batch size")
+        candidate_estimate = math.ceil(
+            (fixed_before_margin + variable_per_sample * candidate) * VRAM_SAFETY_MARGIN
+        )
+        if candidate_estimate < warning_budget:
+            break
+        candidate //= 2
+    return candidate
 
 
 def available_ram_bytes() -> int | None:
@@ -1541,15 +1493,17 @@ def _resource_message(
     return "\n".join(lines)
 
 
-def _unknown_gpu_vram_status(
+def _gpu_status(
     gpu_idx: Any,
     *,
-    reason: str,
+    reason: str | None = None,
+    available: int | None = None,
+    total: int | None = None,
     device_count: int | None = None,
     query_error_type: str | None = None,
     torch_module: Any | None = None,
 ) -> dict[str, Any]:
-    """Build one complete unknown-GPU diagnostic without hiding the cause."""
+    """Keep device details even when the free-memory query failed."""
     try:
         device_index = 0 if gpu_idx is None else int(gpu_idx)
     except (TypeError, ValueError):
@@ -1558,16 +1512,24 @@ def _unknown_gpu_vram_status(
     allocated = None
     reserved = None
     if torch_module is not None and device_index is not None:
-        with suppress(Exception):
-            gpu_name = str(torch_module.cuda.get_device_name(device_index))
-        with suppress(Exception):
+        try:
             allocated = int(torch_module.cuda.memory_allocated(device_index))
             reserved = int(torch_module.cuda.memory_reserved(device_index))
+        except Exception:
+            logger.debug(
+                "CUDA allocated/reserved memory query failed for device %s",
+                device_index,
+                exc_info=True,
+            )
+        with suppress(Exception):
+            gpu_name = str(torch_module.cuda.get_device_name(device_index))
     return {
         "gpu_name": gpu_name,
-        "available_bytes": None,
-        "total_bytes": None,
-        "used_bytes": None,
+        "available_bytes": available,
+        "total_bytes": total,
+        "used_bytes": None
+        if total is None or available is None
+        else max(total - available, 0),
         "allocated_bytes": allocated,
         "reserved_bytes": reserved,
         "gpu_index": device_index,

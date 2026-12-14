@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -35,7 +36,6 @@ from XBrainLab.backend.application.owned_work import (
     OwnedWorkPhase,
 )
 from XBrainLab.backend.application.resource_guard import (
-    ResourceChecker,
     TrainingResourcePreviewRequest,
     TrainingResourcePreviewResult,
     TrainingResourceRefinement,
@@ -44,11 +44,22 @@ from XBrainLab.backend.application.training_submission import (
     attach_training_submission_provenance,
 )
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingEvaluation
 
 
-def _cpu_preview_request(publication):
+@pytest.fixture
+def service() -> Iterator[ApplicationService]:
+    with closing(ApplicationService(Study())) as instance:
+        yield instance
+
+
+def _publish_epochs(service: ApplicationService):
+    service.study.data_manager.epoch_data = _positive_epoch_data()
+    service.get_state()
+    return service.get_view_publication()
+
+
+def _cpu_preview_request(publication) -> TrainingResourcePreviewRequest:
     return TrainingResourcePreviewRequest(
         request_generation=1,
         publication_generation=publication.generation,
@@ -60,9 +71,29 @@ def _cpu_preview_request(publication):
     )
 
 
-def test_training_recommendation_previews_model_family_without_committing_model():
-    service = ApplicationService(Study())
+def _hold_cpu_preview(
+    service: ApplicationService, timeout: float, *, unknown: bool = False
+):
+    """Delay returning the CPU estimate until the caller has changed the study."""
+    started, release = Event(), Event()
+    coordinator = service.training_resource_preview
+    estimate = coordinator._estimate
 
+    def hold(draft, context):
+        result = estimate(draft, context)
+        started.set()
+        assert release.wait(timeout)
+        if unknown:
+            return replace(result, estimated_vram_bytes=1024, risk_level="unknown")
+        return result
+
+    coordinator._estimate = hold
+    return started, release
+
+
+def test_training_recommendation_previews_model_family_without_committing_model(
+    service: ApplicationService,
+):
     with patch(
         "XBrainLab.backend.application.training_service.get_model_spec",
         side_effect=AssertionError(
@@ -81,8 +112,9 @@ def test_training_recommendation_previews_model_family_without_committing_model(
     model_lookup.assert_not_called()
 
 
-def test_training_model_signal_context_is_detached_from_epoch_state():
-    service = ApplicationService(Study())
+def test_training_model_signal_context_is_detached_from_epoch_state(
+    service: ApplicationService,
+):
     source = {
         "n_classes": 4,
         "channels": 22,
@@ -90,9 +122,9 @@ def test_training_model_signal_context_is_detached_from_epoch_state():
         "sfreq": 128.0,
         "chs_info": [],
     }
-    service.training.get_epoch_data = MagicMock(
-        return_value=SimpleNamespace(get_model_args=lambda: source),
-    )
+    epoch = _positive_epoch_data()
+    epoch.get_model_args = lambda: source
+    service.study.data_manager.epoch_data = epoch
 
     context = service.get_training_model_signal_context()
 
@@ -101,30 +133,26 @@ def test_training_model_signal_context_is_detached_from_epoch_state():
     assert service.get_view_publication().state.training.model_name is None
 
 
-def test_training_recommendation_previews_device_in_backend_owned_context():
-    service = ApplicationService(Study())
-
-    cpu = service.get_training_recommendation(
-        prospective_model_name="braindecode.deep4net",
-        prospective_model_params={"n_filters_time": 25},
-        prospective_device="cpu",
-    )
-    gpu = service.get_training_recommendation(
-        prospective_model_name="braindecode.deep4net",
-        prospective_model_params={"n_filters_time": 25},
-        prospective_device="cuda:0",
-    )
-
-    assert cpu.recommended_values.batch_size == 8
-    assert gpu.recommended_values.batch_size == 8
-    assert cpu.context_fingerprint != gpu.context_fingerprint
-    assert not any("GPU memory" in warning for warning in cpu.warnings)
-    assert not any("GPU memory" in warning for warning in gpu.warnings)
+def test_training_recommendation_previews_device_in_backend_owned_context(
+    service: ApplicationService,
+):
+    fingerprints = []
+    for device in ("cpu", "cuda:0"):
+        recommendation = service.get_training_recommendation(
+            prospective_model_name="braindecode.deep4net",
+            prospective_model_params={"n_filters_time": 25},
+            prospective_device=device,
+        )
+        assert recommendation.recommended_values.batch_size == 8
+        assert not any("GPU memory" in warning for warning in recommendation.warnings)
+        fingerprints.append(recommendation.context_fingerprint)
+    assert fingerprints[0] != fingerprints[1]
     assert service.get_state().training.model_name is None
 
 
-def test_training_resource_preview_is_typed_generation_bound_and_non_mutating():
-    service = ApplicationService(Study())
+def test_training_resource_preview_is_typed_generation_bound_and_non_mutating(
+    service: ApplicationService,
+):
     publication = service.get_view_publication()
     request = _cpu_preview_request(publication)
 
@@ -137,41 +165,23 @@ def test_training_resource_preview_is_typed_generation_bound_and_non_mutating():
         service.get_training_resource_preview(stale)
 
 
-def test_training_resource_preview_begin_is_nonblocking_and_exactly_owned() -> None:
-    estimate_started = Event()
-    release_estimate = Event()
-    service = ApplicationService(Study())
-    service.study.data_manager.epoch_data = _positive_epoch_data()
-    service.get_state()
-    publication = service.get_view_publication()
+def test_training_resource_preview_begin_is_nonblocking_and_exactly_owned(
+    service: ApplicationService,
+) -> None:
+    publication = _publish_epochs(service)
     request = _cpu_preview_request(publication)
 
-    def estimate(draft, _context):
-        estimate_started.set()
-        assert release_estimate.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return TrainingResourcePreviewResult(
-            request_generation=draft.request_generation,
-            publication_generation=draft.publication_generation,
-            requested_batch_size=draft.batch_size,
-            suggested_batch_size=draft.batch_size,
-            estimated_vram_bytes=0,
-            available_vram_bytes=None,
-            risk_level="safe",
-            vram_known=False,
-        )
-
-    service.training_resource_preview._estimate = estimate
+    estimate_started, release_estimate = _hold_cpu_preview(
+        service, THREAD_WATCHDOG_SECONDS
+    )
     ticket = service.begin_training_resource_preview(request)
     assert estimate_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
     snapshot = service.training_resource_preview_background_work_snapshot()
 
     assert ticket.done is False
-    assert service.get_owned_operation(ticket.operation_id).kind.value == (
-        "training_resource_preview"
-    )
-    assert service.get_owned_operation(ticket.operation_id).phase is (
-        OwnedWorkPhase.RUNNING
-    )
+    active = service.get_owned_operation(ticket.operation_id)
+    assert active.kind.value == "training_resource_preview"
+    assert active.phase is OwnedWorkPhase.RUNNING
     assert snapshot["remaining_workers"] == 1
     assert snapshot["alive_workers"] == 1
     assert snapshot["active_jobs"] == 1
@@ -195,7 +205,6 @@ def test_training_resource_preview_begin_is_nonblocking_and_exactly_owned() -> N
     assert service.get_owned_operation(retried.operation_id).phase is (
         OwnedWorkPhase.COMPLETED
     )
-    service.close()
 
 
 def _small_eegnet():
@@ -210,11 +219,10 @@ def _small_eegnet():
     )
 
 
-def test_lazy_training_service_import_configures_after_epoch_preparation() -> None:
-    service = ApplicationService(Study())
-    service.study.data_manager.epoch_data = _positive_epoch_data()
-    service.get_state()
-    publication = service.get_view_publication()
+def test_lazy_training_service_import_configures_after_epoch_preparation(
+    service: ApplicationService,
+) -> None:
+    publication = _publish_epochs(service)
 
     assert "training_commands" not in vars(service)
 
@@ -228,12 +236,11 @@ def test_lazy_training_service_import_configures_after_epoch_preparation() -> No
     assert configured.state.training.training_option is not None
     assert configured.state.training.training_option["batch_size"] == 2
     assert "training_commands" in vars(service)
-    service.close()
 
 
-def test_configure_training_rejects_early_stopping_without_proven_validation() -> None:
-    service = ApplicationService(Study())
-
+def test_configure_training_rejects_early_stopping_without_proven_validation(
+    service: ApplicationService,
+) -> None:
     result = service.execute(
         replace(
             _small_eegnet(),
@@ -245,11 +252,11 @@ def test_configure_training_rejects_early_stopping_without_proven_validation() -
     assert result.failed is True
     assert "Early stopping requires a validation split" in result.message
     assert service.study.training_manager.training_option is None
-    service.close()
 
 
-def test_start_admission_rejects_stale_early_stopping_without_validation() -> None:
-    service = ApplicationService(Study())
+def test_start_admission_rejects_stale_early_stopping_without_validation(
+    service: ApplicationService,
+) -> None:
     option = _valid_training_option()
     option.evaluation_option = TrainingEvaluation.VAL_LOSS
     option.early_stopping_enabled = True
@@ -258,37 +265,19 @@ def test_start_admission_rejects_stale_early_stopping_without_validation() -> No
 
     with pytest.raises(PreconditionError, match="validation split"):
         service.training_commands._validate_early_stopping_admission()
-    service.close()
 
 
-def test_training_resource_preview_rejects_epoch_mutation_after_estimation() -> None:
-    estimate_started = Event()
-    release_estimate = Event()
+def test_training_resource_preview_rejects_epoch_mutation_after_estimation(
+    service: ApplicationService,
+) -> None:
     failures: list[BaseException] = []
-    service = ApplicationService(Study())
     service.study.data_manager.loaded_data_list = [
         _minimal_raw(Path("/tmp/training-preview-stale.fif"))
     ]
-    service.study.data_manager.epoch_data = _positive_epoch_data()
-    service.get_state()
-    publication = service.get_view_publication()
+    publication = _publish_epochs(service)
     request = _cpu_preview_request(publication)
 
-    def estimate(draft, _context):
-        estimate_started.set()
-        assert release_estimate.wait(timeout=2.0)
-        return TrainingResourcePreviewResult(
-            request_generation=draft.request_generation,
-            publication_generation=draft.publication_generation,
-            requested_batch_size=draft.batch_size,
-            suggested_batch_size=draft.batch_size,
-            estimated_vram_bytes=1024,
-            available_vram_bytes=None,
-            risk_level="unknown",
-            vram_known=False,
-        )
-
-    service.training_resource_preview._estimate = estimate
+    estimate_started, release_estimate = _hold_cpu_preview(service, 2.0, unknown=True)
 
     def query_preview() -> None:
         try:
@@ -310,19 +299,16 @@ def test_training_resource_preview_rejects_epoch_mutation_after_estimation() -> 
     assert len(failures) == 1
     assert isinstance(failures[0], ApplicationError)
     assert "Training context changed" in str(failures[0])
-    service.close()
 
 
 @pytest.mark.parametrize(
     "submit_receipt", [False, True], ids=["coincidental-match", "accepted-refinement"]
 )
 def test_only_receipted_adjustment_survives_configure_snapshot_and_reopen(
+    service: ApplicationService,
     submit_receipt,
 ):
-    service = ApplicationService(Study())
-    service.study.data_manager.epoch_data = _positive_epoch_data()
-    service.get_state()
-    publication = service.get_view_publication()
+    publication = _publish_epochs(service)
     request = _cpu_preview_request(publication)
     refinement = TrainingResourceRefinement.batch_size(
         requested=16,
@@ -366,12 +352,11 @@ def test_only_receipted_adjustment_survives_configure_snapshot_and_reopen(
         assert (
             recommendation.provenance["batch_size"].value == "resource_adjusted"
         ) is submit_receipt
-    service.close()
 
 
-def test_get_training_recommendation_does_not_touch_payload_or_resource_queries():
-    service = ApplicationService(Study())
-
+def test_get_training_recommendation_does_not_touch_payload_or_resource_queries(
+    service: ApplicationService,
+):
     class UnreadableDataset:
         @property
         def epoch_data(self):
@@ -382,40 +367,34 @@ def test_get_training_recommendation_does_not_touch_payload_or_resource_queries(
 
     service.study.data_manager.datasets = [UnreadableDataset()]
     publication = service.get_view_publication()
-    with (
-        patch.object(ResourceChecker, "check_training_config_safe") as resource_check,
-        patch.object(ResourceChecker, "get_gpu_vram_status") as gpu_query,
-        patch(
-            "XBrainLab.backend.application.resource_guard.estimate_training_resources",
-            side_effect=AssertionError("recommendation ran direct estimator"),
-        ) as direct_estimator,
-        patch.object(
-            ModelHolder,
-            "get_model",
-            side_effect=AssertionError("recommendation instantiated a model"),
-        ) as model_factory,
-        patch(
-            "XBrainLab.backend.application.training_service.get_model_spec",
-            side_effect=AssertionError("recommendation resolved a model factory"),
-        ) as model_lookup,
-    ):
+    targets = (
+        "XBrainLab.backend.application.resource_guard.ResourceChecker.check_training_config_safe",
+        "XBrainLab.backend.application.resource_guard.ResourceChecker.get_gpu_vram_status",
+        "XBrainLab.backend.application.resource_guard.estimate_training_resources",
+        "XBrainLab.backend.training.model_holder.ModelHolder.get_model",
+        "XBrainLab.backend.application.training_service.get_model_spec",
+    )
+    with ExitStack() as stack:
+        guards = [
+            stack.enter_context(
+                patch(
+                    target,
+                    side_effect=AssertionError(f"Recommendation called {target}"),
+                )
+            )
+            for target in targets
+        ]
         recommendation = service.get_training_recommendation()
 
     assert recommendation.is_starting_point is True
     assert service.get_view_publication().revision == publication.revision
-    resource_check.assert_not_called()
-    gpu_query.assert_not_called()
-    direct_estimator.assert_not_called()
-    model_factory.assert_not_called()
-    model_lookup.assert_not_called()
+    for guard in guards:
+        guard.assert_not_called()
 
 
 def _train_capability(*, n_times, sfreq, **dataset):
-    service = ApplicationService(Study())
-    try:
-        state = service.get_state()
-    finally:
-        service.close()
+    with closing(ApplicationService(Study())) as instance:
+        state = instance.get_state()
     ready_for_train = replace(
         state,
         epoch=replace(
@@ -483,14 +462,16 @@ def test_train_capability_blocks_split_audit_errors():
     ) in train.reasons
 
 
-def test_train_resource_warning_is_returned_before_training_starts(monkeypatch):
-    service = ApplicationService(Study())
+def test_train_resource_warning_is_returned_before_training_starts(
+    service: ApplicationService, monkeypatch
+):
     option = _valid_training_option(batch_size=4)
     _prepare_saved_training_split(service)
     service.study.training_manager.apply_configuration(
         model_holder=_valid_model_holder(), training_option=option
     )
-    service.training.start_training = MagicMock(return_value=1)
+    start_training = MagicMock(return_value=1)
+    monkeypatch.setattr(service.training, "start_training", start_training)
     monkeypatch.setattr(
         "XBrainLab.backend.application.resource_guard.available_ram_bytes",
         # The tiny split with a parameter-free Identity model needs 2,040 B.
@@ -504,7 +485,7 @@ def test_train_resource_warning_is_returned_before_training_starts(monkeypatch):
     assert warning.diagnostics["resource_preflight"]["risk_level"] == "warning"
     receipt = warning.diagnostics["resource_preflight"]["confirmation_token"]
     assert receipt
-    service.training.start_training.assert_not_called()
+    start_training.assert_not_called()
 
     _publish_mock_training_identity(service)
     continued = service.execute(
@@ -517,4 +498,4 @@ def test_train_resource_warning_is_returned_before_training_starts(monkeypatch):
 
     assert continued.ok is True
     assert continued.diagnostics["resource_preflight"]["risk_level"] == "warning"
-    service.training.start_training.assert_called_once()
+    start_training.assert_called_once()

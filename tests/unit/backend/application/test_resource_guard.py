@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
+from scipy.io import savemat
 
 from tests.split_data import materialized_dataset
 from tests.unit.backend.load_data.interpretation_fixtures import (
@@ -60,32 +61,27 @@ def _dataset(epoch):
     return dataset
 
 
-def _gpu_memory(monkeypatch, available, total):
-    def status(_gpu_idx=None):
-        return {
-            "available_bytes": available,
-            "total_bytes": total,
-            "used_bytes": total - available,
-            "allocated_bytes": 0,
-            "reserved_bytes": 0,
-            "gpu_name": "Test GPU",
-        }
-
+def _stub_gpu_status(monkeypatch: pytest.MonkeyPatch, **status: Any) -> None:
     monkeypatch.setattr(
-        resource_guard.ResourceChecker, "get_gpu_vram_status", staticmethod(status)
+        resource_guard.ResourceChecker,
+        "get_gpu_vram_status",
+        staticmethod(lambda _gpu_idx=None: status.copy()),
     )
 
 
-def _gpu_status(*, available_bytes: int | None) -> dict[str, Any]:
-    return {
-        "gpu_name": "Test GPU",
-        "available_bytes": available_bytes,
-        "total_bytes": 2_000,
-        "used_bytes": None if available_bytes is None else 2_000 - available_bytes,
-        "allocated_bytes": 0,
-        "reserved_bytes": 0,
-        "reason": None,
-    }
+def _gpu_memory(
+    monkeypatch: pytest.MonkeyPatch, available: int, total: int, **extra: Any
+) -> None:
+    _stub_gpu_status(
+        monkeypatch,
+        gpu_name="Test GPU",
+        available_bytes=available,
+        total_bytes=total,
+        used_bytes=total - available,
+        allocated_bytes=0,
+        reserved_bytes=0,
+        **extra,
+    )
 
 
 def _training_estimate(required_bytes: int) -> dict[str, Any]:
@@ -98,8 +94,6 @@ def _training_estimate(required_bytes: int) -> dict[str, Any]:
 
 class _EpochSource:
     def __init__(self) -> None:
-        import numpy as np
-
         self._events = np.array(
             [
                 [100, 0, 1],
@@ -240,34 +234,44 @@ def test_brainvision_dependency_accounting_resolves_paths_linearly(
     assert calls <= 10 * len(paths), calls
 
 
+def _write_eeglab(path: Path, *, compressed: bool = False, **fields: Any) -> None:
+    savemat(path, {"EEG": fields}, do_compression=compressed)
+
+
+def _assert_embedded_estimate(path: Path, *, channels: int, samples: int) -> None:
+    estimate = import_resource_estimation.estimate_dataset_ram([str(path)])
+    [detail] = estimate["files"]
+    assert detail["estimate_source"] == "eeglab_mat_header_embedded"
+    assert detail["materializes_signal_data"] is False
+    assert detail["file_bytes"] == path.stat().st_size
+    assert detail["channels"] == channels
+    assert detail["time_samples"] == samples
+    assert detail["trials"] == 1
+    assert detail["source_dtype"] == "float32"
+    assert detail["estimated_raw_bytes"] == channels * samples * 8
+
+
 def test_embedded_eeglab_set_preflight_never_invokes_mne_reader(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A real embedded EEGLAB MAT payload must stay on the bounded path."""
     import mne
-    import numpy as np
-    from scipy.io import savemat
 
     set_path = tmp_path / "embedded.set"
-    savemat(
+    _write_eeglab(
         set_path,
-        {
-            "EEG": {
-                "data": np.zeros((2, 1_000), dtype=np.float32),
-                "setname": "embedded-preflight-regression",
-                "nbchan": 2.0,
-                "pnts": 1_000.0,
-                "trials": 1.0,
-                "srate": 100.0,
-                "xmin": 0.0,
-                "xmax": 9.99,
-                "ref": "common",
-                "chanlocs": np.array([], dtype=object),
-                "event": np.array([], dtype=object),
-            }
-        },
-        do_compression=False,
+        data=np.zeros((2, 1_000), dtype=np.float32),
+        setname="embedded-preflight-regression",
+        nbchan=2.0,
+        pnts=1_000.0,
+        trials=1.0,
+        srate=100.0,
+        xmin=0.0,
+        xmax=9.99,
+        ref="common",
+        chanlocs=np.array([], dtype=object),
+        event=np.array([], dtype=object),
     )
 
     reader_calls: list[Path] = []
@@ -287,17 +291,7 @@ def test_embedded_eeglab_set_preflight_never_invokes_mne_reader(
 
     monkeypatch.setattr(import_resource_estimation, "import_module", _reject_mne_import)
 
-    estimate = import_resource_estimation.estimate_dataset_ram([str(set_path)])
-
-    [detail] = estimate["files"]
-    assert detail["estimate_source"] == "eeglab_mat_header_embedded"
-    assert detail["materializes_signal_data"] is False
-    assert detail["file_bytes"] == set_path.stat().st_size
-    assert detail["channels"] == 2
-    assert detail["time_samples"] == 1_000
-    assert detail["trials"] == 1
-    assert detail["source_dtype"] == "float32"
-    assert detail["estimated_raw_bytes"] == 2 * 1_000 * 8
+    _assert_embedded_estimate(set_path, channels=2, samples=1_000)
     assert reader_calls == []
 
 
@@ -305,34 +299,19 @@ def test_compressed_embedded_eeglab_uses_signal_shape_instead_of_fixed_floor(
     tmp_path: Path,
 ) -> None:
     """A reachable compressed matrix header gives an exact decoded shape bound."""
-    import numpy as np
-    from scipy.io import savemat
 
     set_path = tmp_path / "compressed.set"
-    savemat(
+    _write_eeglab(
         set_path,
-        {
-            "EEG": {
-                "data": np.zeros((8, 250_000), dtype=np.float32),
-                "nbchan": 8.0,
-                "pnts": 250_000.0,
-                "trials": 1.0,
-                "srate": 250.0,
-            }
-        },
-        do_compression=True,
+        compressed=True,
+        data=np.zeros((8, 250_000), dtype=np.float32),
+        nbchan=8.0,
+        pnts=250_000.0,
+        trials=1.0,
+        srate=250.0,
     )
 
-    estimate = import_resource_estimation.estimate_dataset_ram([str(set_path)])
-
-    [detail] = estimate["files"]
-    assert detail["estimate_source"] == "eeglab_mat_header_embedded"
-    assert detail["channels"] == 8
-    assert detail["time_samples"] == 250_000
-    assert detail["trials"] == 1
-    assert detail["source_dtype"] == "float32"
-    assert detail["estimated_raw_bytes"] == 8 * 250_000 * 8
-    assert detail["materializes_signal_data"] is False
+    _assert_embedded_estimate(set_path, channels=8, samples=250_000)
 
 
 def test_compressed_eeglab_without_reachable_data_header_blocks_before_load(
@@ -360,21 +339,13 @@ def test_complex_embedded_eeglab_data_is_blocking_unknown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import numpy as np
-    from scipy.io import savemat
-
     set_path = tmp_path / "complex.set"
-    savemat(
+    _write_eeglab(
         set_path,
-        {
-            "EEG": {
-                "data": np.zeros((2, 100), dtype=np.complex64),
-                "nbchan": 2.0,
-                "pnts": 100.0,
-                "trials": 1.0,
-            }
-        },
-        do_compression=False,
+        data=np.zeros((2, 100), dtype=np.complex64),
+        nbchan=2.0,
+        pnts=100.0,
+        trials=1.0,
     )
     stub_system_ram(monkeypatch)
 
@@ -389,8 +360,6 @@ def test_complex_embedded_eeglab_data_is_blocking_unknown(
 def test_eeglab_preflight_discovers_arbitrary_external_fdt_reference(
     tmp_path: Path,
 ) -> None:
-    from scipy.io import savemat
-
     set_path = tmp_path / "subject.SET"
     fdt_path = tmp_path / "Run-01-Signal.FdT"
     decoy_path = tmp_path / "subject.fdt"
@@ -399,18 +368,14 @@ def test_eeglab_preflight_discovers_arbitrary_external_fdt_reference(
     trials = 2
     fdt_path.write_bytes(b"\0" * (channels * points * trials * 4))
     decoy_path.write_bytes(b"\0" * 4_096)
-    savemat(
+    _write_eeglab(
         set_path,
-        {
-            "EEG": {
-                "data": fdt_path.name.lower(),
-                "nbchan": float(channels),
-                "pnts": float(points),
-                "trials": float(trials),
-                "srate": 250.0,
-            }
-        },
-        do_compression=True,
+        compressed=True,
+        data=fdt_path.name.lower(),
+        nbchan=float(channels),
+        pnts=float(points),
+        trials=float(trials),
+        srate=250.0,
     )
 
     estimate = import_resource_estimation.estimate_dataset_ram([str(set_path)])
@@ -450,25 +415,17 @@ def test_eeglab_external_fdt_shape_size_mismatch_is_blocking(
 def test_eeglab_preflight_accounts_for_conventional_fdt_sidecar(
     tmp_path: Path,
 ) -> None:
-    import numpy as np
-    from scipy.io import savemat
-
     set_path = tmp_path / "external.set"
     fdt_path = tmp_path / "external.fdt"
     fdt_path.write_bytes(b"0" * 10_000)
-    savemat(
+    _write_eeglab(
         set_path,
-        {
-            "EEG": {
-                "data": fdt_path.name,
-                "nbchan": 10.0,
-                "pnts": 250.0,
-                "trials": 1.0,
-                "srate": 250.0,
-                "chanlocs": np.array([], dtype=object),
-            }
-        },
-        do_compression=False,
+        data=fdt_path.name,
+        nbchan=10.0,
+        pnts=250.0,
+        trials=1.0,
+        srate=250.0,
+        chanlocs=np.array([], dtype=object),
     )
 
     estimate = import_resource_estimation.estimate_dataset_ram([str(set_path)])
@@ -525,11 +482,7 @@ def test_training_vram_thresholds_use_strict_greater_than_semantics(
     expected_risk: str,
     monkeypatch,
 ) -> None:
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_gpu_vram_status",
-        staticmethod(lambda _gpu_idx=None: _gpu_status(available_bytes=1_000)),
-    )
+    _gpu_memory(monkeypatch, 1_000, 2_000, reason=None)
     option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=8, optim=object)
 
     result = resource_guard.ResourceChecker.check_training_config_safe(
@@ -610,9 +563,6 @@ def test_dataset_ram_estimate_includes_deduplicated_external_label_carriers(
 def test_mat_label_estimate_uses_uncompressed_matrix_size_from_bounded_header(
     tmp_path,
 ) -> None:
-    import numpy as np
-    from scipy.io import savemat
-
     mat_path = tmp_path / "compressed-labels.mat"
     labels = np.zeros(1_000_000, dtype=np.int16)
     confidence = np.ones(10_000, dtype=np.float32)
@@ -667,9 +617,6 @@ def test_mat_preflight_enforces_one_global_byte_read_budget(
     tmp_path,
     monkeypatch,
 ) -> None:
-    import numpy as np
-    from scipy.io import savemat
-
     mat_path = tmp_path / "bounded-labels.mat"
     savemat(
         mat_path,
@@ -697,9 +644,6 @@ def test_import_preflight_shares_one_mat_byte_budget_across_300_files(
     tmp_path,
     monkeypatch,
 ) -> None:
-    import numpy as np
-    from scipy.io import savemat
-
     template = tmp_path / "template.mat"
     savemat(
         template,
@@ -797,12 +741,15 @@ def test_many_tiny_csv_labels_share_one_sequential_parser_transient(
     assert estimate["label_carrier_persistent_bytes"] > 0
 
 
-def test_dataset_ram_check_warns_without_blocking(tmp_path, monkeypatch) -> None:
+def _warning_preflight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     path = tmp_path / "warning.unknown"
     path.write_bytes(b"0" * 100)
     stub_system_ram(monkeypatch, available=2_000_000, total=4_000_000)
+    return resource_guard.check_import_resource_preflight([str(path)])
 
-    preflight = resource_guard.check_import_resource_preflight([str(path)])
+
+def test_dataset_ram_check_warns_without_blocking(tmp_path, monkeypatch) -> None:
+    preflight = _warning_preflight(tmp_path, monkeypatch)
 
     assert preflight.ok is True
     assert preflight.warnings
@@ -813,11 +760,7 @@ def test_resource_preflight_exposes_typed_confirmation_contract(
     tmp_path,
     monkeypatch,
 ) -> None:
-    path = tmp_path / "warning.unknown"
-    path.write_bytes(b"0" * 100)
-    stub_system_ram(monkeypatch, available=2_000_000, total=4_000_000)
-
-    preflight = resource_guard.check_import_resource_preflight([str(path)])
+    preflight = _warning_preflight(tmp_path, monkeypatch)
 
     assert preflight.risk_level is resource_guard.ResourceRiskLevel.WARNING
     assert preflight.requires_confirmation is True
@@ -881,51 +824,72 @@ def blocked_headers(tmp_path, monkeypatch):
     return paths, started, release, inspected
 
 
-def test_import_resource_preflight_publishes_truthful_per_resource_progress(
-    blocked_headers,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "cancel", [False, True], ids=["progress", "cancel-after-first"]
+)
+def test_import_resource_preflight_inspects_one_resource_at_a_time(
+    blocked_headers, monkeypatch: pytest.MonkeyPatch, cancel: bool
 ) -> None:
     paths, started, release, inspected = blocked_headers
-    stub_system_ram(monkeypatch, available=1_000_000, total=2_000_000)
+    filenames = [str(path) for path in paths]
+    if not cancel:
+        stub_system_ram(monkeypatch, available=1_000_000, total=2_000_000)
     registry = OwnedWorkRegistry()
-    operation = registry.begin(OwnedWorkKind.IMPORT_APPLY, cancellable=True)
+    operation_id = registry.begin(
+        OwnedWorkKind.IMPORT_APPLY, cancellable=True
+    ).operation_id
     results: list[resource_guard.ResourcePreflightResult] = []
+    failures: list[BaseException] = []
 
-    def _run() -> None:
-        with registry.bind(operation.operation_id):
-            registry.claim_start(operation.operation_id)
-            results.append(
-                resource_guard.check_import_resource_preflight(
-                    [str(path) for path in paths]
+    def run() -> None:
+        try:
+            with registry.bind(operation_id):
+                registry.claim_start(operation_id)
+                results.append(
+                    resource_guard.check_import_resource_preflight(filenames)
                 )
-            )
-            registry.complete(operation.operation_id)
+                if not cancel:
+                    registry.complete(operation_id)
+        except BaseException as exc:
+            failures.append(exc)
 
-    worker = Thread(target=_run)
+    worker = Thread(target=run)
     worker.start()
     try:
         assert started[0].wait(timeout=1.0)
-        first = registry.snapshot(operation.operation_id)
-        release[0].set()
-        assert started[1].wait(timeout=1.0)
-        second = registry.snapshot(operation.operation_id)
+        if cancel:
+            assert registry.cancel(operation_id) is True
+        else:
+            first = registry.snapshot(operation_id)
+            assert (first.stage, first.completed, first.total) == (
+                "Inspecting import resource 1 of 2",
+                0,
+                2,
+            )
+            release[0].set()
+            assert started[1].wait(timeout=1.0)
+            second = registry.snapshot(operation_id)
+            assert (second.stage, second.completed, second.total) == (
+                "Inspecting import resource 2 of 2",
+                1,
+                2,
+            )
     finally:
         for event in release:
             event.set()
         worker.join(timeout=2.0)
 
     assert not worker.is_alive()
-    assert (first.stage, first.completed, first.total) == (
-        "Inspecting import resource 1 of 2",
-        0,
-        2,
-    )
-    assert (second.stage, second.completed, second.total) == (
-        "Inspecting import resource 2 of 2",
-        1,
-        2,
-    )
-    terminal = registry.snapshot(operation.operation_id)
+    terminal = registry.snapshot(operation_id)
+    if cancel:
+        assert not results
+        assert len(failures) == 1
+        assert isinstance(failures[0], OwnedOperationCancelledError)
+        assert terminal.phase is OwnedWorkPhase.CANCELLED
+        assert inspected == [str(paths[0])]
+        return
+
+    assert not failures
     assert terminal.phase is OwnedWorkPhase.COMPLETED
     assert (terminal.stage, terminal.completed, terminal.total) == (
         "Import resource estimate ready",
@@ -933,55 +897,20 @@ def test_import_resource_preflight_publishes_truthful_per_resource_progress(
         2,
     )
     assert len(results) == 1
-    assert inspected == [str(path) for path in paths]
+    assert inspected == filenames
 
 
-def test_import_resource_preflight_cancellation_stops_before_next_resource(
-    blocked_headers,
-) -> None:
-    paths, started, release, inspected = blocked_headers
-    registry = OwnedWorkRegistry()
-    operation = registry.begin(OwnedWorkKind.IMPORT_APPLY, cancellable=True)
-    failures: list[BaseException] = []
-
-    def _run() -> None:
-        try:
-            with registry.bind(operation.operation_id):
-                registry.claim_start(operation.operation_id)
-                resource_guard.check_import_resource_preflight(
-                    [str(path) for path in paths]
-                )
-        except BaseException as exc:
-            failures.append(exc)
-
-    worker = Thread(target=_run)
-    worker.start()
-    try:
-        assert started[0].wait(timeout=1.0)
-        assert registry.cancel(operation.operation_id) is True
-    finally:
-        for event in release:
-            event.set()
-        worker.join(timeout=2.0)
-
-    assert not worker.is_alive()
-    assert len(failures) == 1
-    assert isinstance(failures[0], OwnedOperationCancelledError)
-    assert registry.snapshot(operation.operation_id).phase is OwnedWorkPhase.CANCELLED
-    assert inspected == [str(paths[0])]
+def _byte_dataset():
+    data = np.zeros((10, 1000), dtype=np.uint8)
+    labels = np.zeros(10, dtype="S100")
+    return _dataset(_epoch(data, labels))
 
 
 def test_training_preflight_keeps_warning_and_unknown_details(monkeypatch) -> None:
-    data = np.zeros((10, 1000), dtype=np.uint8)
-    labels = np.zeros(10, dtype="S100")
-    datasets = [_dataset(_epoch(data, labels))]
+    datasets = [_byte_dataset()]
     option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=4, optim=object)
     stub_system_ram(monkeypatch, available=90_000, total=180_000)
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_gpu_vram_status",
-        staticmethod(lambda _gpu_idx=None: {"available_bytes": None, "gpu_name": None}),
-    )
+    _stub_gpu_status(monkeypatch, available_bytes=None, gpu_name=None)
 
     preflight = resource_guard.check_training_resource_preflight(
         datasets,
@@ -997,12 +926,8 @@ def test_training_preflight_keeps_warning_and_unknown_details(monkeypatch) -> No
     assert "GPU memory" in preflight.message
 
 
-@pytest.mark.parametrize(("use_cpu", "expected_estimates"), [(True, 1), (False, 1)])
-def test_training_preflight_model_and_dataset_work(
-    monkeypatch, use_cpu, expected_estimates
-) -> None:
-    import numpy as np
-
+@pytest.mark.parametrize("use_cpu", [True, False])
+def test_training_preflight_model_and_dataset_work(monkeypatch, use_cpu: bool) -> None:
     constructions = []
     data_reads = []
 
@@ -1041,7 +966,7 @@ def test_training_preflight_model_and_dataset_work(
         iter((first, second)), option, ModelHolder(model_factory, {})
     )
 
-    assert len(constructions) == expected_estimates
+    assert len(constructions) == 1
     assert len(data_reads) == 1
     assert result.diagnostics["fold_count"] == 2
     assert result.diagnostics["peak_input_batch_bytes"] == 4 * 2 * 5 * 4
@@ -1104,9 +1029,7 @@ def test_training_vram_missing_settings_does_not_read_estimate_or_gpu(monkeypatc
 
 
 def test_training_preflight_materializes_dataset_iterable_once(monkeypatch) -> None:
-    data = np.zeros((10, 1000), dtype=np.uint8)
-    labels = np.zeros(10, dtype="S100")
-    dataset = _dataset(_epoch(data, labels))
+    dataset = _byte_dataset()
     option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=4, optim=object)
     stub_system_ram(monkeypatch, available=10_000_000, total=20_000_000)
     _gpu_memory(monkeypatch, 10_000_000, 20_000_000)
@@ -1272,10 +1195,11 @@ def test_training_vram_check_is_unknown_when_model_cannot_be_estimated(
 ) -> None:
     datasets = [_dataset(_epoch())]
     option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=5, optim=object)
-    model_holder = SimpleNamespace(
-        target_model=type("BrokenModel", (), {}),
-        get_model=lambda _args: (_ for _ in ()).throw(ValueError("bad model args")),
-    )
+
+    def BrokenModel(**_kwargs):
+        raise ValueError("bad model args")
+
+    model_holder = ModelHolder(BrokenModel, {})
     _gpu_memory(monkeypatch, 1_000_000_000, 2_000_000_000)
 
     result = resource_guard.ResourceChecker.check_training_config_safe(
@@ -1294,11 +1218,7 @@ def test_training_vram_check_is_unknown_when_model_cannot_be_estimated(
 
 def test_training_vram_check_unknown_when_cuda_memory_unavailable(monkeypatch) -> None:
     option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=32, optim=object)
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_gpu_vram_status",
-        staticmethod(lambda _gpu_idx=None: {"available_bytes": None, "gpu_name": None}),
-    )
+    _stub_gpu_status(monkeypatch, available_bytes=None, gpu_name=None)
 
     result = resource_guard.ResourceChecker.check_training_config_safe(
         resource_guard.estimate_training_resources([], option), option
@@ -1368,8 +1288,6 @@ def test_resource_guard_releases_the_lazy_cuda_runtime_cache(monkeypatch) -> Non
 def test_draft_preview_matches_full_gpu_estimate_for_same_epoch_input(
     monkeypatch, batch_size
 ):
-    import numpy as np
-
     context = resource_guard.TrainingResourcePreviewContext(
         input_shape=(2, 32), sample_count=9, class_count=3, sampling_frequency=128.0
     )
@@ -1400,11 +1318,7 @@ def test_draft_preview_matches_full_gpu_estimate_for_same_epoch_input(
         batch_size=batch_size,
         optimizer="Adam",
     )
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_gpu_vram_status",
-        lambda _: _gpu_status(available_bytes=10**12),
-    )
+    _gpu_memory(monkeypatch, 10**12, 2 * 10**12, reason=None)
     preview = resource_guard.preview_training_resources(
         request, context, model_holder=holder
     )
@@ -1414,14 +1328,6 @@ def test_draft_preview_matches_full_gpu_estimate_for_same_epoch_input(
     assert (
         preview.estimated_vram_bytes
         == estimate["estimated_gpu_batch_working_set_bytes"]
-    )
-
-
-def _stub_preview_gpu(monkeypatch, status):
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_gpu_vram_status",
-        staticmethod(lambda _gpu_idx=None: dict(status)),
     )
 
 
@@ -1438,20 +1344,18 @@ def test_draft_training_preview_keeps_batch_and_warning_empty_when_vram_unknown(
         optimizer="Adam",
     )
     context = training_preview_context()
-    _stub_preview_gpu(
+    _stub_gpu_status(
         monkeypatch,
-        {
-            "gpu_name": None,
-            "available_bytes": None,
-            "total_bytes": None,
-            "used_bytes": None,
-            "allocated_bytes": None,
-            "reserved_bytes": None,
-            "gpu_index": 0,
-            "device_count": 1,
-            "reason": "gpu_memory_query_failed",
-            "query_error_type": "RuntimeError",
-        },
+        gpu_name=None,
+        available_bytes=None,
+        total_bytes=None,
+        used_bytes=None,
+        allocated_bytes=None,
+        reserved_bytes=None,
+        gpu_index=0,
+        device_count=1,
+        reason="gpu_memory_query_failed",
+        query_error_type="RuntimeError",
     )
 
     result = resource_guard.preview_training_resources(request, context)
@@ -1503,20 +1407,14 @@ def test_draft_training_preview_only_reduces_batch_to_known_vram_budget(
         class_count=4,
         sampling_frequency=250.0,
     )
-    _stub_preview_gpu(
+    _gpu_memory(
         monkeypatch,
-        {
-            "gpu_name": "Test GPU",
-            "available_bytes": 256 * 1024**2,
-            "total_bytes": 512 * 1024**2,
-            "used_bytes": 256 * 1024**2,
-            "allocated_bytes": 0,
-            "reserved_bytes": 0,
-            "gpu_index": 0,
-            "device_count": 1,
-            "reason": None,
-            "query_error_type": None,
-        },
+        256 * 1024**2,
+        512 * 1024**2,
+        gpu_index=0,
+        device_count=1,
+        reason=None,
+        query_error_type=None,
     )
 
     result = resource_guard.preview_training_resources(request, context)
