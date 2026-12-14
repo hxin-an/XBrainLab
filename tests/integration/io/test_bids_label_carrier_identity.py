@@ -333,11 +333,12 @@ def test_alias_carrier_choices_preserve_reviewed_classes_and_recipe(
     (root / "alias-prefix").mkdir()
     alias = root / "alias-prefix" / ".." / events.relative_to(root)
     choices = flash_trial_choices(eeg, events)
-    carrier_choice = choices["label_carrier_choices"].pop(str(events))
+    carriers = choices["label_carrier_choices"]
+    carrier_choice = carriers.pop(str(events))
     key = events.name if key_kind == "basename" else str(alias)
-    choices["label_carrier_choices"][key] = carrier_choice
+    carriers[key] = carrier_choice
     if key_kind == "matching_aliases":
-        choices["label_carrier_choices"][str(events)] = dict(carrier_choice)
+        carriers[str(events)] = dict(carrier_choice)
     elif key_kind == "known_unselected":
         duplicate = root / "sub-01" / "ses-02" / "eeg"
         shutil.copytree(events.parent, duplicate)
@@ -354,13 +355,12 @@ def test_alias_carrier_choices_preserve_reviewed_classes_and_recipe(
                     encoding="utf-8",
                 )
         other_events = duplicate / events.name.replace("_task-cvep", "_task-cvep_run-2")
-        choices["label_carrier_choices"][str(other_events)] = {
+        carriers[str(other_events)] = {
             **carrier_choice,
             "label_field": "trial_type",
         }
-    service = ApplicationService()
     recipe = tmp_path / "recipe.json"
-    try:
+    with closing(ApplicationService()) as service:
         preview = preview_bids(service, root, choices)
         assert preview.state.interpretation.class_map == {
             "0": "Target 0",
@@ -370,8 +370,6 @@ def test_alias_carrier_choices_preserve_reviewed_classes_and_recipe(
         assert Path(plan["path"]) == events
         _assert_applied_labels(service)
         execute_ok(service, SaveInterpretationRecipeCommand(str(recipe)))
-    finally:
-        service.close()
     with closing(ApplicationService()) as replay:
         execute_ok(replay, ReloadInterpretationRecipeCommand(str(recipe)))
         _assert_applied_labels(replay)
@@ -387,24 +385,25 @@ def test_invalid_carrier_choice_identity_is_rejected_before_publication_and_can_
     root, eeg, events = _fixture(tmp_path)
     choices = flash_trial_choices(eeg, events)
     valid_choices = flash_trial_choices(eeg, events)
-    carrier_choice = choices["label_carrier_choices"].pop(str(events))
+    carriers = choices["label_carrier_choices"]
+    carrier_choice = carriers.pop(str(events))
     if invalid_kind in {"outside_path", "outside_required"}:
         outside = tmp_path / "outside" / events.name
         outside.parent.mkdir()
         outside.write_bytes(events.read_bytes())
-        choices["label_carrier_choices"][str(outside)] = carrier_choice
+        carriers[str(outside)] = carrier_choice
         if invalid_kind == "outside_required":
             choices["required_label_carriers"] = [str(outside)]
     elif invalid_kind == "conflict":
-        choices["label_carrier_choices"][str(events)] = carrier_choice
-        choices["label_carrier_choices"][events.name] = {
+        carriers[str(events)] = carrier_choice
+        carriers[events.name] = {
             **carrier_choice,
             "label_field": "trial_type",
         }
     else:
         duplicate = root / "sub-01" / "ses-02" / "eeg"
         shutil.copytree(events.parent, duplicate)
-        choices["label_carrier_choices"][events.name] = carrier_choice
+        carriers[events.name] = carrier_choice
     with closing(ApplicationService()) as service:
         scanned = execute_ok(service, ScanSourceCommand(str(root), source_hint="bids"))
         preview = service.execute(PreviewInterpretationCommand(choices=choices))
@@ -428,8 +427,7 @@ def test_single_recording_reads_its_reviewed_bids_table(
     events.write_text(
         "onset\tduration\ttrial_id\n1.0\t0\t0\n3.0\t0\t1\n", encoding="utf-8"
     )
-    choices = flash_trial_choices(eeg, events)
-    choices["label_carrier_choices"][str(events)]["selected_target_file"] = str(eeg)
+    choices = flash_trial_choices(eeg, events, selected_target_file=str(eeg))
     with closing(ApplicationService()) as service:
         execute_ok(
             service,
@@ -561,9 +559,8 @@ def test_generic_preview_checks_duration_for_retained_events(
         "onset\tDuration\ttrial_id\n1.0\t0\t0\n2.0\tn/a\tother\n3.0\t0\t1\n",
         encoding="utf-8",
     )
-    choices = flash_trial_choices(eeg, events)
+    choices = flash_trial_choices(eeg, events, selected_target_file=str(eeg))
     carrier = choices["label_carrier_choices"][str(events)]
-    carrier["selected_target_file"] = str(eeg)
     carrier["value_decisions"]["other"] = {
         "role": "stimulus",
         "keep_event": keep_unknown,
@@ -599,9 +596,8 @@ def test_generic_onsets_without_duration_column(
 ) -> None:
     _root, eeg, events = _fixture(tmp_path)
     events.write_text("onset\ttrial_id\n1.0\t0\n3.0\t1\n", encoding="utf-8")
-    choices = flash_trial_choices(eeg, events)
+    choices = flash_trial_choices(eeg, events, selected_target_file=str(eeg))
     carrier = choices["label_carrier_choices"][str(events)]
-    carrier["selected_target_file"] = str(eeg)
     if not request_duration:
         carrier.pop("duration_field")
     with closing(ApplicationService()) as service:

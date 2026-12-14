@@ -194,23 +194,17 @@ def write_flash_bids(
     return root, eeg, events
 
 
-def flash_trial_choices(eeg: Path, events: Path) -> dict[str, object]:
-    return {
-        "selected_eeg_files": [str(eeg)],
-        "label_carrier_choices": {
-            str(events): {
-                "label_field": "trial_id",
-                "anchor": "onset",
-                "duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "time_field",
-                "granularity": "trial",
-                "value_decisions": class_value_decisions(
-                    {"0": "Target 0", "1": "Target 1"}
-                ),
-            }
-        },
-    }
+def flash_trial_choices(eeg: Path, events: Path, **options) -> dict[str, Any]:
+    """Use trial identity in place of the generic flash code."""
+    options.setdefault("label_field", "trial_id")
+    options.setdefault("placement_method", "time_field")
+    options.setdefault("granularity", "trial")
+    return interval_choices(
+        eeg,
+        events,
+        class_value_decisions({"0": "Target 0", "1": "Target 1"}),
+        **options,
+    )
 
 
 def inherited_flash_dataset(tmp_path: Path, *, multiple: bool = False):
@@ -293,7 +287,9 @@ def embedded_fif_commands(path: Path):
     )
 
 
-def interval_choices(eeg: Path, events: Path, value_decisions=None, **options):
+def interval_choices(
+    eeg: Path, events: Path, value_decisions=None, **options
+) -> dict[str, Any]:
     """Leave values unresolved for label review unless decisions are supplied."""
     if value_decisions is not None:
         options["value_decisions"] = value_decisions

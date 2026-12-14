@@ -155,7 +155,7 @@ def test_channel_selection_undo_and_replacement_use_the_current_recording(tmp_pa
     with closing(Session()) as session:
         session.import_data(paths[0], choices={"skip_labels": True}, confirmed=True)
         manager = session.study.data_manager
-        before = manager.loaded_data_list[0].get_mne().get_data().copy()
+        before = np.copy(manager.loaded_data_list[0].get_mne().get_data())
         session.select_channels(["C4", "C3"])
         assert manager.loaded_data_list[0].get_mne().ch_names == ["C4", "C3"]
         session.reset_preprocess(confirmed=True)

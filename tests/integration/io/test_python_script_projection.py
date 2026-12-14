@@ -506,7 +506,10 @@ def test_preprocess_history_replays_signals_events_and_deferred_normalization(
         row = desktop.study.preprocessed_data_list[0]
         applied = row.get_runtime_detail("normalization")
         assert applied and applied["status"] == "applied"
-        values = row.get_mne().get_data()
+        expected_epochs = row.get_mne()
+        assert isinstance(expected_epochs, mne.BaseEpochs)
+        values = expected_epochs.get_data()
+        assert isinstance(values, np.ndarray)
         if standard:
             np.testing.assert_allclose(values.mean(axis=-1), 0, atol=1e-7)
             np.testing.assert_allclose(values.std(axis=-1), 1, atol=1e-6)
@@ -516,11 +519,11 @@ def test_preprocess_history_replays_signals_events_and_deferred_normalization(
         source = scripts.export(service)
         with scripts.analysis(source) as (replay, _):
             actual = replay.study.preprocessed_data_list[0]
-            np.testing.assert_array_equal(
-                actual.get_mne().get_data(), row.get_mne().get_data()
-            )
-            np.testing.assert_array_equal(actual.get_mne().events, row.get_mne().events)
-            assert actual.get_mne().event_id == row.get_mne().event_id
+            replay_epochs = actual.get_mne()
+            assert isinstance(replay_epochs, mne.BaseEpochs)
+            np.testing.assert_array_equal(replay_epochs.get_data(), values)
+            np.testing.assert_array_equal(replay_epochs.events, expected_epochs.events)
+            assert replay_epochs.event_id == expected_epochs.event_id
             assert actual.get_preprocess_history() == row.get_preprocess_history()
             assert actual.get_runtime_detail("normalization") == applied
 

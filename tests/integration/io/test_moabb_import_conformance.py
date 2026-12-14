@@ -6,6 +6,7 @@ import hashlib
 import json
 from argparse import Namespace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -27,7 +28,7 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _write_case_fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
+def _write_case_fixture(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
     data_root = tmp_path / "data"
     root = data_root / "tiny-bids"
     eeg_dir = root / "sub-01" / "eeg"
@@ -75,7 +76,7 @@ def _write_case_fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
         events.with_suffix(".json"),
         channels,
     ]
-    case: dict[str, object] = {
+    case: dict[str, Any] = {
         "id": "tiny_bids",
         "bids_root": relative(root),
         "selected_recording": relative(eeg),
@@ -122,30 +123,6 @@ def test_import_case_replays_real_bids_commands_and_preserves_input(
     assert result["replay"]["waveform_max_abs_error"] == 0.0
     assert result["input_files_before"] == result["input_files_after"]
     assert Path(result["recipe"]["path"]).is_file()
-
-
-@pytest.mark.parametrize("bind_participants", [False, True])
-def test_import_case_requires_participant_metadata_in_input_identity(
-    tmp_path: Path, bind_participants: bool
-) -> None:
-    data_root, case = _write_case_fixture(tmp_path)
-    participants = data_root / "tiny-bids" / "participants.tsv"
-    participants.write_text("participant_id\tage\nsub-01\t29\n", encoding="utf-8")
-    if bind_participants:
-        case["input_files"].append(
-            {
-                "path": participants.relative_to(data_root).as_posix(),
-                "sha256": _sha256(participants),
-            }
-        )
-    result = run_import_case(case, data_root=data_root, output_root=tmp_path / "out")
-    if bind_participants:
-        assert result["status"] == "passed", result
-        assert result["input_files_before"] == result["input_files_after"]
-    else:
-        assert result["status"] == "failed", result
-        assert "unbound selected BIDS dependency" in result["failure"]["message"]
-        assert "participants.tsv" in result["failure"]["message"]
 
 
 @pytest.mark.parametrize("context_only_review", [False, True])
@@ -325,6 +302,41 @@ def test_import_case_binds_explicit_root_channel_metadata(tmp_path: Path) -> Non
     assert result["status"] == "passed", result
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["participants.tsv", "events.tsv", "channels.tsv", "events.json", "eeg.json"],
+)
+@pytest.mark.parametrize("bind_input", [False, True])
+def test_import_case_binds_root_dependencies(
+    tmp_path: Path, name: str, bind_input: bool
+) -> None:
+    data_root, case = _write_case_fixture(tmp_path)
+    root = data_root / "tiny-bids"
+    inherited = root / name
+    if name == "participants.tsv":
+        inherited.write_text("participant_id\tage\nsub-01\t29\n", encoding="utf-8")
+    else:
+        local = root / "sub-01" / "eeg" / f"sub-01_task-mi_{name}"
+        inherited.write_bytes(local.read_bytes() if local.exists() else b"{}")
+    if bind_input:
+        case["input_files"].append(
+            {
+                "path": inherited.relative_to(data_root).as_posix(),
+                "sha256": _sha256(inherited),
+            }
+        )
+
+    result = run_import_case(case, data_root, tmp_path / "out")
+    if bind_input:
+        assert result["status"] == "passed", result
+        assert result["input_files_before"] == result["input_files_after"]
+    else:
+        assert result["status"] == "failed", result
+        assert result["failure"]["stage"] == "admission"
+        assert "unbound selected BIDS dependency" in result["failure"]["message"]
+        assert name in result["failure"]["message"]
+
+
 def test_import_case_rejects_unbound_matching_bids_sidecar(tmp_path: Path) -> None:
     data_root, case = _write_case_fixture(tmp_path)
     sidecar = data_root / "tiny-bids" / "sub-01" / "eeg" / "sub-01_task-mi_eeg.json"
@@ -337,37 +349,9 @@ def test_import_case_rejects_unbound_matching_bids_sidecar(tmp_path: Path) -> No
     assert "unbound selected BIDS dependency" in result["failure"]["message"]
 
 
-@pytest.mark.parametrize(
-    "name", ["events.tsv", "channels.tsv", "events.json", "eeg.json"]
-)
-@pytest.mark.parametrize("bind_input", [False, True])
-def test_import_case_binds_generic_inherited_sidecars(
-    tmp_path: Path, name: str, bind_input: bool
-) -> None:
-    data_root, case = _write_case_fixture(tmp_path)
-    root = data_root / "tiny-bids"
-    local = root / "sub-01" / "eeg" / f"sub-01_task-mi_{name}"
-    inherited = root / name
-    inherited.write_bytes(local.read_bytes() if local.exists() else b"{}")
-    if bind_input:
-        case["input_files"].append(
-            {
-                "path": inherited.relative_to(data_root).as_posix(),
-                "sha256": _sha256(inherited),
-            }
-        )
-    result = run_import_case(case, data_root=data_root, output_root=tmp_path / "out")
-    if bind_input:
-        assert result["status"] == "passed", result.get("failure")
-    else:
-        assert result["status"] == "failed"
-        assert result["failure"]["stage"] == "admission"
-        assert "unbound selected BIDS dependency" in result["failure"]["message"]
-
-
 def test_import_case_uses_independent_event_expectation(tmp_path: Path) -> None:
     data_root, case = _write_case_fixture(tmp_path)
-    case["expected"] = {**case["expected"], "events": [[99, "left"], [300, "right"]]}
+    case["expected"]["events"] = [[99, "left"], [300, "right"]]
 
     result = run_import_case(case, data_root=data_root, output_root=tmp_path / "out")
 
@@ -390,10 +374,9 @@ def test_import_case_rejects_changed_hashed_source(tmp_path: Path) -> None:
 
 def test_import_case_rejects_choice_for_a_different_recording(tmp_path: Path) -> None:
     data_root, case = _write_case_fixture(tmp_path)
-    case["choices"] = {
-        **case["choices"],
-        "selected_eeg_files": ["tiny-bids/sub-01/eeg/not-the-selected-run.vhdr"],
-    }
+    case["choices"]["selected_eeg_files"] = [
+        "tiny-bids/sub-01/eeg/not-the-selected-run.vhdr"
+    ]
 
     result = run_import_case(case, data_root=data_root, output_root=tmp_path / "out")
 

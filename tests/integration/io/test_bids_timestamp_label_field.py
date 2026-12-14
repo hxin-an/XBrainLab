@@ -33,6 +33,8 @@ from XBrainLab.backend.application import (
     ValidateInterpretationCommand,
 )
 
+TARGET_SAMPLES = {"Target 0": [100], "Target 1": [300]}
+
 
 def test_bids_timestamp_label_field_allows_generic_value_codes_and_replays_recipe(
     tmp_path: Path,
@@ -49,10 +51,7 @@ def test_bids_timestamp_label_field_allows_generic_value_codes_and_replays_recip
         ]
         assert reviewed["event_code_class_map"] == {}
         apply_reviewed(writer)
-        assert flash_class_event_samples(writer) == {
-            "Target 0": [100],
-            "Target 1": [300],
-        }
+        assert flash_class_event_samples(writer) == TARGET_SAMPLES
         annotations = {
             str(description).removeprefix("Comment/")
             for description in writer.study.loaded_data_list[0]
@@ -72,20 +71,16 @@ def test_bids_timestamp_label_field_allows_generic_value_codes_and_replays_recip
     with closing(ApplicationService()) as replay:
         execute_ok(replay, ReloadInterpretationRecipeCommand(str(recipe)))
         apply_reviewed(replay)
-        assert flash_class_event_samples(replay) == {
-            "Target 0": [100],
-            "Target 1": [300],
-        }
+        assert flash_class_event_samples(replay) == TARGET_SAMPLES
 
 
 def test_bids_event_code_placement_still_rejects_generic_value_code_collisions(
     tmp_path: Path,
 ) -> None:
     root, eeg, events = write_flash_bids(tmp_path)
-    choices = flash_trial_choices(eeg, events)
-    carrier = choices["label_carrier_choices"][str(events)]
-    carrier["placement_method"] = "event_code"
-    carrier["anchor"] = "value"
+    choices = flash_trial_choices(
+        eeg, events, anchor="value", placement_method="event_code"
+    )
     with closing(ApplicationService()) as service:
         preview = preview_bids(service, root, choices)
         reviewed = preview.diagnostics["candidate"]["bids"]["event_validation"]["runs"][
@@ -117,8 +112,9 @@ def test_bids_sample_index_choices_survive_fresh_recipe_replay(
         f"1\t0\t0\t{samples[0]}\n3\t0\t1\t{samples[1]}\n",
         encoding="utf-8",
     )
-    choices = flash_trial_choices(eeg, events)
-    choices["label_carrier_choices"][str(events)].update(
+    choices = flash_trial_choices(
+        eeg,
+        events,
         anchor="sample",
         time_model="sample_index",
         sample_index_base=base,
@@ -128,19 +124,13 @@ def test_bids_sample_index_choices_survive_fresh_recipe_replay(
     with closing(ApplicationService()) as writer:
         preview_bids(writer, root, choices)
         apply_reviewed(writer)
-        assert flash_class_event_samples(writer) == {
-            "Target 0": [100],
-            "Target 1": [300],
-        }
+        assert flash_class_event_samples(writer) == TARGET_SAMPLES
         execute_ok(writer, SaveInterpretationRecipeCommand(str(recipe)))
 
     with closing(ApplicationService()) as replay:
         execute_ok(replay, ReloadInterpretationRecipeCommand(str(recipe)))
         apply_reviewed(replay)
-        assert flash_class_event_samples(replay) == {
-            "Target 0": [100],
-            "Target 1": [300],
-        }
+        assert flash_class_event_samples(replay) == TARGET_SAMPLES
 
 
 def test_shared_bids_sample_indexes_are_converted_for_each_recording(
@@ -204,8 +194,9 @@ def test_bids_selected_sample_anchor_is_checked_before_apply(
         f"onset\tduration\ttrial_id\tsample\n1\t0\t0\t100\n3\t0\t1\t{sample}\n",
         encoding="utf-8",
     )
-    choices = flash_trial_choices(eeg, events)
-    choices["label_carrier_choices"][str(events)].update(
+    choices = flash_trial_choices(
+        eeg,
+        events,
         anchor="sample",
         time_model="sample_index",
         sample_index_base="zero_based",
@@ -242,8 +233,9 @@ def test_bids_selected_absolute_sample_and_end_field_match_actual_placement(
         f"3\t{bids_duration}\t1\t{first_sample + 300}\t{first_sample + 350}\n",
         encoding="utf-8",
     )
-    choices = flash_trial_choices(eeg, events)
-    choices["label_carrier_choices"][str(events)].update(
+    choices = flash_trial_choices(
+        eeg,
+        events,
         anchor="sample",
         duration_field="end",
         time_model="sample_index",
