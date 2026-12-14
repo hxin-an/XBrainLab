@@ -54,6 +54,7 @@ from XBrainLab.ui.panels.preprocess import sidebar as preprocess
 from XBrainLab.ui.panels.preprocess.sidebar import PreprocessSidebar
 from XBrainLab.ui.panels.training import sidebar as training
 from XBrainLab.ui.panels.training.sidebar import TrainingSidebar
+from XBrainLab.ui.status import show_status_message
 
 
 def _command_result(**diagnostics):
@@ -105,14 +106,24 @@ def _command_failure(command: CommandName, message: str):
     )
 
 
-def _make_panel_mock():
-    p = MagicMock()
-    # main_window must be a real QWidget so AggregateInfoPanel can use it as parent
-    p.main_window = QMainWindow()
-    p.update_panel = MagicMock()
-    p.import_is_finishing.return_value = False
-    p.action_handler._data_interpretation.is_busy = False
-    return p
+def _sidebar_host(qtbot):
+    """Only the panel callbacks used by the standalone controls exist here."""
+
+    def unexpected_import():
+        pytest.fail("Sidebar unexpectedly started an import")
+
+    window = QMainWindow()
+    qtbot.addWidget(window)
+    return SimpleNamespace(
+        main_window=window,
+        update_panel=Mock(),
+        import_is_finishing=lambda: False,
+        action_handler=SimpleNamespace(
+            import_data=unexpected_import,
+            reload_interpretation_recipe=unexpected_import,
+            _data_interpretation=SimpleNamespace(is_busy=False),
+        ),
+    )
 
 
 def _running_trainer():
@@ -147,7 +158,7 @@ def loaded_publication(sidebar):
 class TestPreprocessSidebar:
     @pytest.fixture
     def sidebar(self, qtbot):
-        panel = _make_panel_mock()
+        panel = _sidebar_host(qtbot)
         sb = PreprocessSidebar(panel)
         qtbot.addWidget(sb)
         return sb
@@ -157,7 +168,7 @@ class TestPreprocessSidebar:
         sidebar,
         modal_alerts,
     ) -> None:
-        sidebar.panel.import_is_finishing.return_value = True
+        sidebar.panel.import_is_finishing = lambda: True
         sidebar.update_sidebar()
 
         assert not sidebar.import_finishing_label.isHidden()
@@ -181,7 +192,7 @@ class TestPreprocessSidebar:
             TrainingSidebar,
             ControlSidebar,
         ):
-            panel = _make_panel_mock()
+            panel = _sidebar_host(qtbot)
             sidebar = sidebar_class(panel)
             qtbot.addWidget(sidebar)
             sidebars.append(sidebar)
@@ -608,7 +619,7 @@ class TestPreprocessSidebar:
 class TestTrainingSidebar:
     @pytest.fixture
     def sidebar(self, qtbot):
-        panel = _make_panel_mock()
+        panel = _sidebar_host(qtbot)
         # Explicit ports keep these component tests on the same publication/query/action boundary
         # as MainWindow's production wiring; individual tests patch only the
         # port-facing query or command seam they exercise.
@@ -619,6 +630,9 @@ class TestTrainingSidebar:
         panel._publication_port = runtime
         panel._action_port = runtime
         panel._query_port = runtime
+        panel.show_status_message = Mock(
+            wraps=lambda message: show_status_message(panel, message)
+        )
         sb = TrainingSidebar(panel)
         qtbot.addWidget(sb)
         return sb
@@ -798,6 +812,10 @@ class TestTrainingSidebar:
         assert callbacks["on_result"](result).status is InteractionStatus.COMPLETED
         sidebar.panel.show_status_message.assert_called_once_with(
             "Data splitting configuration saved"
+        )
+        assert (
+            sidebar.panel.main_window.statusBar().currentMessage()
+            == "Data splitting configuration saved"
         )
         saved = split_service.get_state().dataset
         assert saved.split_specification == spec.to_payload()
@@ -1525,7 +1543,7 @@ class TestTrainingSidebar:
 class TestDatasetSidebar:
     @pytest.fixture
     def sidebar(self, qtbot):
-        panel = _make_panel_mock()
+        panel = _sidebar_host(qtbot)
         sidebar = DatasetSidebar(panel)
         qtbot.addWidget(sidebar)
         return sidebar

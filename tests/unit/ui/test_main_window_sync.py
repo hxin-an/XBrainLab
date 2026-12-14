@@ -48,11 +48,6 @@ from XBrainLab.ui.main_window import MainWindow
 from XBrainLab.ui.status import publish_owned_operation_progress, show_status_message
 
 
-@pytest.fixture
-def mock_study():
-    return MagicMock()
-
-
 def _window_without_background_startup(study, qtbot, window_type=MainWindow):
     with (
         patch.object(MainWindow, "_schedule_initial_panel_load"),
@@ -64,8 +59,8 @@ def _window_without_background_startup(study, qtbot, window_type=MainWindow):
 
 
 @pytest.fixture
-def main_window(mock_study, qtbot):
-    return _window_without_background_startup(mock_study, qtbot)
+def main_window(qtbot):
+    return _window_without_background_startup(Study(), qtbot)
 
 
 def test_assistant_top_bar_action_reserves_full_label_width(main_window):
@@ -554,25 +549,10 @@ def test_training_status_retains_non_summary_priority(condition):
     ) == (MainWindow._application_publication_status_message(publication))
 
 
-@contextmanager
-def _initialized_application():
-    with (
-        patch(
-            "XBrainLab.ui.main_window.has_real_application_context",
-            return_value=True,
-        ),
-        patch(
-            "XBrainLab.ui.main_window.application_runtime_initialized",
-            return_value=True,
-        ),
-    ):
-        yield
-
-
 def test_close_shutdown_requests_nonblocking_training_stop(main_window):
     result = SimpleNamespace(failed=False, diagnostics={"stopped": True})
+    get_application_service(main_window.study)
     with (
-        _initialized_application(),
         patch(
             "XBrainLab.ui.main_window.execute_application_command_async",
             return_value=True,
@@ -615,7 +595,8 @@ def test_close_waits_when_training_thread_does_not_stop(main_window):
 
 
 @pytest.mark.parametrize("source", ["prewarm", "import", "gui"])
-def test_close_waits_for_owned_ui_background_work(main_window, source):
+def test_close_waits_for_owned_ui_background_work(main_window, qtbot, source):
+    get_application_service(main_window.study)
     if source == "prewarm":
         main_window._startup_prewarm_worker = object()
     else:
@@ -632,6 +613,13 @@ def test_close_waits_for_owned_ui_background_work(main_window, source):
         ) as begin_render_shutdown,
         patch.object(main_window, "_schedule_close_retry") as retry,
     ):
+        main_window.closeEvent(event)
+        assert not event.isAccepted()
+        close_assistant.assert_not_called()
+        qtbot.waitUntil(lambda: main_window._training_close_ready)
+        retry.assert_called_once_with()
+        retry.reset_mock()
+        event = QCloseEvent()
         main_window.closeEvent(event)
 
     assert event.isAccepted() is False
@@ -1326,8 +1314,8 @@ def test_training_close_ready_is_not_reused_outside_active_close_attempt(main_wi
     main_window._training_close_ready = True
     main_window._closing_in_progress = False
 
+    get_application_service(main_window.study)
     with (
-        _initialized_application(),
         patch(
             "XBrainLab.ui.main_window.execute_application_command_async",
             return_value=True,
@@ -1352,8 +1340,8 @@ def test_failed_close_check_restores_window_interaction(main_window):
         callbacks["error"] = on_error
         return True
 
+    get_application_service(main_window.study)
     with (
-        _initialized_application(),
         patch(
             "XBrainLab.ui.main_window.execute_application_command_async",
             side_effect=fake_async,
@@ -1592,11 +1580,11 @@ def test_close_waits_when_assistant_thread_ownership_is_not_released(main_window
     assert "Assistant is still stopping" in main_window.statusBar().currentMessage()
 
 
-def test_main_window_replays_latest_info_to_new_panels(mock_study, qtbot):
+def test_main_window_replays_latest_info_to_new_panels(main_window):
     """Product MainWindow should not double-subscribe aggregate info refresh."""
     from XBrainLab.ui.components.info_panel import AggregateInfoPanel
 
-    window = _window_without_background_startup(mock_study, qtbot)
+    window = main_window
     panel = AggregateInfoPanel(window)
     state = ApplicationStateSnapshot.empty()
     publication = ApplicationViewPublication(
@@ -1616,11 +1604,9 @@ def test_main_window_replays_latest_info_to_new_panels(mock_study, qtbot):
     panel = AggregateInfoPanel(window)
     assert summary_value("EEG files") == "1"
     assert summary_value("Channels") == "22"
-    mock_study.get_controller.assert_not_called()
 
 
 def test_init_panels_never_resolves_workflow_controllers(
-    mock_study,
     qtbot,
 ):
     """Lazy product panels must materialize only through typed ports."""
@@ -1630,14 +1616,13 @@ def test_init_panels_never_resolves_workflow_controllers(
             return_value=lambda **kwargs: QWidget(kwargs["parent"]),
         ) as load_panel_class,
     ):
-        window = _window_without_background_startup(mock_study, qtbot)
+        window = _window_without_background_startup(Study(), qtbot)
         load_panel_class.assert_not_called()
         window.switch_page(0)
         ready_panels: list[QWidget] = []
         window.switch_page(2, on_ready=ready_panels.append)
         qtbot.waitUntil(lambda: len(ready_panels) == 1, timeout=1_000)
 
-    mock_study.get_controller.assert_not_called()
     loaded_classes = [call.args[1] for call in load_panel_class.call_args_list]
     assert sorted(loaded_classes) == ["DatasetPanel", "TrainingPanel"]
     assert window.stack.count() == 5
@@ -1658,7 +1643,7 @@ def test_init_panels_never_resolves_workflow_controllers(
     ],
 )
 def test_materialized_panel_receives_its_declared_ports(
-    index, attribute, port_names, main_window, mock_study
+    index, attribute, port_names, main_window
 ):
     window = main_window
     runtime = object()
@@ -1691,7 +1676,6 @@ def test_materialized_panel_receives_its_declared_ports(
     assert panel is getattr(window, attribute)
     assert window.stack.widget(index) is panel
     resolve.assert_called_once_with(window)
-    mock_study.get_controller.assert_not_called()
 
     # A mounted widget without an update_panel hook is still ready to open.
     ready: list[QWidget] = []
@@ -1714,9 +1698,7 @@ def test_initial_panel_lazy_load_preserves_current_page(lazy_window):
     assert window.nav_btns[0].isChecked()
 
 
-def test_startup_prewarm_keeps_the_dataset_panel_created_before_first_show(
-    mock_study, qtbot
-):
+def test_startup_prewarm_keeps_the_dataset_panel_created_before_first_show(qtbot):
     """Startup and the background prewarm result must share one Dataset widget."""
     with (
         patch.object(MainWindow, "_schedule_startup_prewarm"),
@@ -1726,7 +1708,7 @@ def test_startup_prewarm_keeps_the_dataset_panel_created_before_first_show(
             return_value=lambda **kwargs: QLabel("Ready", kwargs["parent"]),
         ) as load_panel,
     ):
-        window = MainWindow(mock_study)
+        window = MainWindow(Study())
         qtbot.addWidget(window)
         dataset = window.stack.currentWidget()
         assert isinstance(dataset, QLabel)
@@ -1743,7 +1725,6 @@ def test_startup_prewarm_keeps_the_dataset_panel_created_before_first_show(
 
 
 def test_startup_prewarm_start_failure_releases_worker_for_retry(
-    mock_study,
     qtbot,
 ):
     """A thread-pool setup fault must not permanently disable prewarming."""
@@ -1759,7 +1740,7 @@ def test_startup_prewarm_start_failure_releases_worker_for_retry(
         def start(self, worker):
             self.workers.append(worker)
 
-    window = _window_without_background_startup(mock_study, qtbot)
+    window = _window_without_background_startup(Study(), qtbot)
 
     with patch(
         "XBrainLab.ui.main_window.QThreadPool.globalInstance",
@@ -1780,8 +1761,8 @@ def test_startup_prewarm_start_failure_releases_worker_for_retry(
     assert accepting_pool.workers == [window._startup_prewarm_worker]
 
 
-def test_startup_prewarm_does_not_start_during_shutdown(mock_study, qtbot):
-    window = _window_without_background_startup(mock_study, qtbot)
+def test_startup_prewarm_does_not_start_during_shutdown(main_window):
+    window = main_window
     window._closing_in_progress = True
 
     with (
@@ -2066,7 +2047,6 @@ def test_navigation_does_not_prepare_panels_during_shutdown(lazy_window):
 
 
 def test_agent_manager_init_failure_rolls_back_and_second_click_opens_dock(
-    mock_study,
     qtbot,
 ):
     """A failed first assistant construction must leave the button retryable."""
@@ -2120,7 +2100,7 @@ def test_agent_manager_init_failure_rolls_back_and_second_click_opens_dock(
             return_value=SimpleNamespace(service=object()),
         ),
     ):
-        window = _window_without_background_startup(mock_study, qtbot)
+        window = _window_without_background_startup(Study(), qtbot)
         assert window.agent_manager is None
         load_manager.assert_not_called()
         window.show()
