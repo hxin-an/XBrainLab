@@ -125,11 +125,12 @@ def _service() -> Iterator[ApplicationService]:
             yield service
         finally:
             for data in service.study.loaded_data_list:
-                stack.callback(lambda item: item.get_mne().close(), data)
+                stack.callback(data.get_mne().close)
 
 
 def _assert_p300_events(data: Raw, events_path: Path, count: int) -> None:
     raw = data.get_mne()
+    assert isinstance(raw, mne.io.BaseRaw)
     expected = []
     with events_path.open(encoding="utf-8-sig", newline="") as handle:
         for row in csv.DictReader(handle, delimiter="\t"):

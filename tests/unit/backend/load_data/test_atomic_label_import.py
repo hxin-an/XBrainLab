@@ -25,16 +25,21 @@ def _recording(name, *, event_ids=None):
     return raw
 
 
-def _assert_unchanged(*targets):
+def _assert_unchanged(*targets, names=None, expected_events=None):
+    if expected_events is None:
+        expected_events = [[25, 0, 7], [60, 0, 8], [95, 0, 7]]
+    if names is None:
+        names = {"trial": 7, "cue": 8}
     for target in targets:
         assert target.is_labels_imported() is False
         annotations = target.get_mne().annotations
+        assert annotations is not None
         assert annotations.description.tolist() == ["acquisition"]
         np.testing.assert_allclose(annotations.onset, [0.25])
         np.testing.assert_allclose(annotations.duration, [0.1])
         events, event_id = target.get_event_list()
-        np.testing.assert_array_equal(events, [[25, 0, 7], [60, 0, 8], [95, 0, 7]])
-        assert event_id == {"trial": 7, "cue": 8}
+        np.testing.assert_array_equal(events, expected_events)
+        assert event_id == names
 
 
 @pytest.fixture
@@ -66,10 +71,7 @@ class TestApplyLabelsToSingleFile:
             service.apply_labels_to_single_file(data, [1, 2] * 5, {1: "A", 2: "B"})
 
         loader.assert_not_called()
-        assert data.is_labels_imported() is False
-        actual, event_id = data.get_event_list()
-        np.testing.assert_array_equal(actual, events)
-        assert event_id == names
+        _assert_unchanged(data, names=names, expected_events=events)
 
     @pytest.mark.parametrize(
         ("names", "target"),
@@ -109,10 +111,7 @@ class TestApplyLabelsToSingleFile:
             service.apply_labels_to_single_file(data, [1, 2], {1: "A", 2: "B"}, targets)
 
         loader.assert_not_called()
-        assert data.is_labels_imported() is False
-        events, event_id = data.get_event_list()
-        np.testing.assert_array_equal(events, [[25, 0, 7], [60, 0, 8], [95, 0, 7]])
-        assert event_id == names
+        _assert_unchanged(data, names=names)
 
     @pytest.mark.parametrize("container", [list, tuple, np.asarray])
     def test_timestamp_mode(self, service, container):
@@ -127,6 +126,7 @@ class TestApplyLabelsToSingleFile:
 
         assert data.is_labels_imported() is True
         annotations = data.get_mne().annotations
+        assert annotations is not None
         assert annotations.description.tolist() == ["acquisition", "Right", "Left"]
         np.testing.assert_allclose(annotations.onset, [0.25, 1.0, 2.0])
         np.testing.assert_allclose(annotations.duration, [0.1, 0.5, 0.25])
@@ -148,6 +148,17 @@ class TestApplyLabelsToSingleFile:
         assert data.is_labels_imported() is True
         np.testing.assert_array_equal(epochs.events, [[25, 0, 2], [60, 0, 1]])
         assert epochs.event_id == {"A": 1, "B": 2}
+
+
+def _epochs_recording(name):
+    info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
+    return Raw(name, mne.EpochsArray(np.zeros((2, 1, 20)), info, verbose=False))
+
+
+def _assert_epoch_views(target, labels):
+    for events, event_id in (target.get_event_list(), target.get_raw_event_list()):
+        np.testing.assert_array_equal(events[:, -1], labels)
+        assert event_id == {"A": 1, "B": 2}
 
 
 class TestApplyLabelsBatchChecked:
@@ -189,28 +200,17 @@ class TestApplyLabelsBatchChecked:
         _assert_unchanged(first, second)
 
     def test_relabel_epochs_replaces_both_mne_and_attached_events(self, service):
-        info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
-        epochs = mne.EpochsArray(np.zeros((2, 1, 20)), info, verbose=False)
-        target = Raw("epochs.fif", epochs)
+        target = _epochs_recording("epochs.fif")
         for labels in ([1, 2], [2, 1]):
             service.apply_labels_batch_checked(
                 [(target, labels, {1: "A", 2: "B"}, None)]
             )
-            for events, event_id in (
-                target.get_event_list(),
-                target.get_raw_event_list(),
-            ):
-                np.testing.assert_array_equal(events[:, -1], labels)
-                assert event_id == {"A": 1, "B": 2}
+            _assert_epoch_views(target, labels)
 
     def test_failed_relabel_restores_epoch_events_in_both_views(
         self, service, monkeypatch
     ):
-        info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
-        targets = [
-            Raw(f"{i}.fif", mne.EpochsArray(np.zeros((2, 1, 20)), info, verbose=False))
-            for i in range(2)
-        ]
+        targets = [_epochs_recording(f"{i}.fif") for i in range(2)]
         mapping = {1: "A", 2: "B"}
         service.apply_labels_batch_checked(
             [(raw, [1, 2], mapping, None) for raw in targets]
@@ -228,9 +228,7 @@ class TestApplyLabelsBatchChecked:
                 [(raw, [2, 1], mapping, None) for raw in targets]
             )
         for raw in targets:
-            for events, event_id in (raw.get_event_list(), raw.get_raw_event_list()):
-                np.testing.assert_array_equal(events[:, -1], [1, 2])
-                assert event_id == {"A": 1, "B": 2}
+            _assert_epoch_views(raw, [1, 2])
 
     def test_repeated_target_stages_separately_and_transfers_only_last_result(
         self, service, monkeypatch
@@ -255,10 +253,14 @@ class TestApplyLabelsBatchChecked:
             == 2
         )
         assert len(copies) == 2
-        assert target.get_mne() is copies[-1]
+        published = target.get_mne()
+        assert published is copies[-1]
+        assert isinstance(published, mne.io.BaseRaw)
         np.testing.assert_array_equal(target.get_event_list()[0][:, -1], [2, 1])
-        target.get_mne()._data[0, 0] = 1
-        assert original._data[0, 0] == copies[0]._data[0, 0] == 0
+        published.apply_function(lambda samples: samples + 1)
+        np.testing.assert_array_equal(published.get_data(), 1)
+        for untouched in (original, copies[0]):
+            np.testing.assert_array_equal(untouched.get_data(), 0)
 
     def test_failure_after_mne_swap_restores_shared_original(
         self, service, monkeypatch

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 
 import mne
@@ -85,11 +86,7 @@ def test_apply_indexes_85_alias_aware_runs_before_channel_mutation(
         data_interpretation_bids_channels, "_path_key", counting_path_key
     )
 
-    applied = apply_bids_channel_review(
-        review={"status": "ready", "runs": runs},
-        loaded_data=raws,
-        data_filepath=lambda item: item.get_filepath(),
-    )
+    applied = _apply_channels({"status": "ready", "runs": runs}, raws)
 
     assert len(applied) == 85
     assert all(raw.get_mne().info["bads"] == ["C3"] for raw in raws)
@@ -97,40 +94,36 @@ def test_apply_indexes_85_alias_aware_runs_before_channel_mutation(
     assert calls < 500
 
 
-def test_apply_prefers_exact_path_over_ambiguous_basename(tmp_path: Path) -> None:
-    first_path = tmp_path / "first" / "sub-01_eeg.edf"
-    second_path = tmp_path / "second" / "sub-01_eeg.edf"
-    first = _eeg_raw(first_path, ["C3"], samples=2)
-    second = _eeg_raw(second_path, ["C3"], samples=2)
+def _bad_channel_review(path: Path):
+    return {
+        "status": "ready",
+        "runs": [{"eeg_file": str(path), "channel_statuses": {"C3": "bad"}}],
+    }
 
-    apply_bids_channel_review(
-        review={
-            "status": "ready",
-            "runs": [{"eeg_file": str(second_path), "channel_statuses": {"C3": "bad"}}],
-        },
-        loaded_data=[first, second],
-        data_filepath=lambda item: item.get_filepath(),
+
+@pytest.fixture
+def same_basename(tmp_path: Path):
+    return tuple(
+        _eeg_raw(tmp_path / folder / "sub-01_eeg.edf", ["C3"], samples=2)
+        for folder in ("first", "second")
     )
 
+
+def test_apply_prefers_exact_path_over_ambiguous_basename(
+    tmp_path: Path, same_basename
+) -> None:
+    first, second = same_basename
+    review = _bad_channel_review(tmp_path / "second" / "sub-01_eeg.edf")
+    _apply_channels(review, [first, second])
     assert first.get_mne().info["bads"] == []
     assert second.get_mne().info["bads"] == ["C3"]
 
 
-def test_apply_basename_fallback_requires_a_unique_loaded_run(tmp_path: Path) -> None:
-    first_path = tmp_path / "first" / "sub-01_eeg.edf"
-    second_path = tmp_path / "second" / "sub-01_eeg.edf"
-    first = _eeg_raw(first_path, ["C3"], samples=2)
-    second = _eeg_raw(second_path, ["C3"], samples=2)
-    review = {
-        "status": "ready",
-        "runs": [
-            {
-                "eeg_file": str(tmp_path / "unavailable" / "sub-01_eeg.edf"),
-                "channel_statuses": {"C3": "bad"},
-            }
-        ],
-    }
-
+def test_apply_basename_fallback_requires_a_unique_loaded_run(
+    tmp_path: Path, same_basename
+) -> None:
+    first, second = same_basename
+    review = _bad_channel_review(tmp_path / "unavailable" / "sub-01_eeg.edf")
     _apply_channels(review, [first])
     assert first.get_mne().info["bads"] == ["C3"]
     with pytest.raises(ValueError, match="exactly one"):
@@ -147,16 +140,7 @@ def test_apply_rejects_duplicate_exact_canonical_paths(tmp_path: Path) -> None:
     ]
 
     with pytest.raises(ValueError, match="exactly one"):
-        apply_bids_channel_review(
-            review={
-                "status": "ready",
-                "runs": [
-                    {"eeg_file": str(eeg_path), "channel_statuses": {"C3": "bad"}},
-                ],
-            },
-            loaded_data=raws,
-            data_filepath=lambda item: item.get_filepath(),
-        )
+        _apply_channels(_bad_channel_review(eeg_path), raws)
 
 
 def test_review_marks_missing_required_columns_as_ready_with_warnings(
@@ -183,8 +167,15 @@ def test_review_marks_missing_required_columns_as_ready_with_warnings(
     assert run["missing_unit_channels"] == ["C3", "C4"]
     assert run["missing_required_columns"] == ["type", "units"]
     assert run["bad_channels"] == ["C4"]
-    assert len(run["status_identity"]) == 64
-    assert len(run["semantics_identity"]) == 64
+    # Hash source fields before replacing missing values with "unspecified".
+    assert run["status_identity"] == sha256(b'{"C3":"good","C4":"bad"}').hexdigest()
+    assert (
+        run["semantics_identity"]
+        == sha256(
+            b'{"C3":{"status":"good","type":"","units":""},'
+            b'"C4":{"status":"bad","type":"","units":""}}'
+        ).hexdigest()
+    )
 
 
 def test_apply_sets_exact_run_bads_and_rejects_channel_name_mismatch(
@@ -322,22 +313,19 @@ def test_apply_sets_reviewed_bids_types_units_and_status_on_mne_raw(
     }
     mne_raw = raw.get_mne()
     assert mne_raw.get_channel_types() == ["eeg", "eog", "temperature"]
-    assert [channel["unit"] for channel in mne_raw.info["chs"]] == [
-        FIFF.FIFF_UNIT_V,
-        FIFF.FIFF_UNIT_V,
-        FIFF.FIFF_UNIT_CEL,
-    ]
+    units = {
+        "Cz": int(FIFF["FIFF_UNIT_V"]),
+        "EOG horizontal": int(FIFF["FIFF_UNIT_V"]),
+        "Temp": int(FIFF["FIFF_UNIT_CEL"]),
+    }
+    assert [channel["unit"] for channel in mne_raw.info["chs"]] == list(units.values())
     assert mne_raw.info["bads"] == ["Temp"]
     assert applied[0]["applied_channel_types"] == {
         "Cz": "eeg",
         "EOG horizontal": "eog",
         "Temp": "temperature",
     }
-    assert applied[0]["applied_channel_units"] == {
-        "Cz": int(FIFF.FIFF_UNIT_V),
-        "EOG horizontal": int(FIFF.FIFF_UNIT_V),
-        "Temp": int(FIFF.FIFF_UNIT_CEL),
-    }
+    assert applied[0]["applied_channel_units"] == units
     assert raw.get_runtime_detail("bids_channels") == applied[0]
 
 
@@ -353,13 +341,12 @@ def test_unmapped_bids_type_and_unit_remain_explicit_without_guessing(
 
     applied = _apply_channels(review, [raw])
 
-    assert review.runs[0]["unmapped_type_channels"] == ["Aux"]
-    assert review.runs[0]["unmapped_unit_channels"] == ["Aux"]
+    for run in (review.runs[0], applied[0]):
+        assert run["unmapped_type_channels"] == ["Aux"]
+        assert run["unmapped_unit_channels"] == ["Aux"]
     assert len(review.warnings) == 2
     assert raw.get_mne().get_channel_types() == ["eeg"]
-    assert raw.get_mne().info["chs"][0]["unit"] == FIFF.FIFF_UNIT_V
-    assert applied[0]["unmapped_type_channels"] == ["Aux"]
-    assert applied[0]["unmapped_unit_channels"] == ["Aux"]
+    assert raw.get_mne().info["chs"][0]["unit"] == FIFF["FIFF_UNIT_V"]
 
 
 def test_review_blocks_unknown_channel_status(tmp_path: Path) -> None:

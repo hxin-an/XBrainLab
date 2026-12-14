@@ -215,9 +215,9 @@ def build_review_content_identity(
         interpretation_contract,
         path_identity_scope=path_identity_scope,
     )
-    content_sha256 = _canonical_sha256(identity_files)
-    review_contract_sha256 = _canonical_sha256(identity_contract)
-    scope_sha256 = _canonical_sha256(
+    content_sha256 = canonical_sha256(identity_files)
+    review_contract_sha256 = canonical_sha256(identity_contract)
+    scope_sha256 = canonical_sha256(
         {
             "version": CONTENT_IDENTITY_VERSION,
             "files": identity_files,
@@ -892,7 +892,8 @@ def _normalized_value_decisions(payload: Any) -> dict[str, dict[str, Any]]:
     return result
 
 
-def _canonical_sha256(payload: Any) -> str:
+def canonical_sha256(payload: Any) -> str:
+    """Hash JSON import identities with the stable ASCII recipe encoding."""
     encoded = json.dumps(
         payload,
         ensure_ascii=True,

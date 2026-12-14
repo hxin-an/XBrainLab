@@ -8,7 +8,7 @@ import io
 import math
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from itertools import islice, zip_longest
 from numbers import Real
 from pathlib import Path
@@ -590,6 +590,8 @@ def _bids_label_field_profile(
     row_limit: int = BIDS_LABEL_RECOMMENDATION_ROW_LIMIT_PER_RUN,
     byte_limit: int = BIDS_LABEL_RECOMMENDATION_BYTE_LIMIT_PER_RUN,
 ) -> dict[str, Any]:
+    row_limit = max(int(row_limit), 0)
+    byte_limit = max(int(byte_limit), 0)
     counts: dict[str, Counter[str]] = {"trial_type": Counter(), "value": Counter()}
     sampled_row_count = 0
     sampled_byte_count = 0
@@ -598,24 +600,23 @@ def _bids_label_field_profile(
     try:
         file_bytes = max(int(path.stat().st_size), 0)
         table = None
-        if file_bytes <= max(int(byte_limit), 0):
+        if file_bytes <= byte_limit:
             with contextlib.suppress(parsed_cache.ParsedContentTooLargeError):
                 table = parsed_cache.parsed_delimited_table(path, delimiter="\t")
         if table is not None:
             sampled_byte_count = table.file_bytes
             columns = {str(column).strip() for column in table.fieldnames}
-            sampled_rows = table.dict_rows(limit=max(int(row_limit), 0))
-            byte_truncated = False
+            sampled_rows = table.dict_rows(limit=row_limit)
             row_truncated = len(table.rows) > len(sampled_rows)
         else:
             text, sampled_byte_count, byte_truncated = _bounded_tsv_text(
                 path,
-                byte_limit=max(int(byte_limit), 0),
+                byte_limit=byte_limit,
             )
             with io.StringIO(text, newline="") as handle:
                 reader = csv.DictReader(handle, delimiter="\t")
                 columns = {str(column).strip() for column in reader.fieldnames or []}
-                sampled_rows = list(islice(reader, max(int(row_limit), 0)))
+                sampled_rows = list(islice(reader, row_limit))
                 row_truncated = next(reader, None) is not None
         for row in sampled_rows:
             sampled_row_count += 1
@@ -627,9 +628,9 @@ def _bids_label_field_profile(
     return {
         "columns": columns,
         "sampled_row_count": sampled_row_count,
-        "row_sample_limit": max(int(row_limit), 0),
+        "row_sample_limit": row_limit,
         "sampled_byte_count": sampled_byte_count,
-        "byte_sample_limit": max(int(byte_limit), 0),
+        "byte_sample_limit": byte_limit,
         "byte_truncated": byte_truncated,
         "row_truncated": row_truncated,
         "counts": counts,
@@ -644,134 +645,85 @@ def _bids_label_field_profile(
     }
 
 
+def _bids_field_coverage(
+    profiles: list[dict[str, Any]], field: str, sampled_rows: int
+) -> dict[str, float | bool]:
+    """Include empty runs in coverage, but only compare populated sets."""
+    runs = len(profiles)
+    populated = [p["counts"][field] for p in profiles if p["counts"][field]]
+    levels = [p["levels"][field] for p in profiles if p["levels"][field]]
+    return {
+        "nonempty_run_coverage": _ratio(len(populated), runs),
+        "nonempty_row_coverage": _ratio(
+            sum(c.total() for c in populated), sampled_rows
+        ),
+        "field_column_run_coverage": _ratio(
+            sum(field in p["columns"] for p in profiles), runs
+        ),
+        "categorical_run_coverage": _ratio(
+            sum(_is_repeated_categorical(c) for c in populated), runs
+        ),
+        "multi_value_run_coverage": _ratio(sum(len(c) >= 2 for c in populated), runs),
+        "cross_run_consistency": _cross_run_set_consistency(populated),
+        "sidecar_level_run_coverage": _ratio(len(levels), runs),
+        "sidecar_level_cross_run_consistency": _cross_run_set_consistency(levels),
+        "sidecar_observed_value_run_coverage": _ratio(
+            sum(_sidecar_levels_cover_observed(p, field) for p in profiles), runs
+        ),
+        "numeric_only": bool(populated)
+        and all(_numeric_value(value) is not None for c in populated for value in c),
+    }
+
+
 def _aggregate_bids_label_field_evidence(
     profiles: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    sampled_row_counts = [int(profile["sampled_row_count"]) for profile in profiles]
-    sampled_rows = sum(sampled_row_counts)
-    run_count = len(profiles)
-    nonempty_run_coverage: dict[str, float] = {}
-    nonempty_row_coverage: dict[str, float] = {}
-    categorical_run_coverage: dict[str, float] = {}
-    multi_value_run_coverage: dict[str, float] = {}
-    cross_run_consistency: dict[str, float] = {}
-    sidecar_level_run_coverage: dict[str, float] = {}
-    numeric_only: dict[str, bool] = {}
-    field_column_run_coverage: dict[str, float] = {}
-    sidecar_level_cross_run_consistency: dict[str, float] = {}
-    sidecar_observed_value_run_coverage: dict[str, float] = {}
+    runs = len(profiles)
+    row_counts = [p["sampled_row_count"] for p in profiles]
+    sampled_rows = sum(row_counts)
+    sample = row_counts[:PUBLIC_BIDS_RECOMMENDATION_RUN_SAMPLE_LIMIT]
 
-    for field in ("trial_type", "value"):
-        field_counts = [profile["counts"][field] for profile in profiles]
-        populated = [counts for counts in field_counts if counts]
-        field_column_run_coverage[field] = _ratio(
-            sum(field in profile["columns"] for profile in profiles),
-            run_count,
-        )
-        nonempty_run_coverage[field] = _ratio(len(populated), run_count)
-        nonempty_rows = sum(sum(counts.values()) for counts in field_counts)
-        nonempty_row_coverage[field] = _ratio(nonempty_rows, sampled_rows)
-        categorical_run_coverage[field] = _ratio(
-            sum(_is_repeated_categorical(counts) for counts in field_counts),
-            run_count,
-        )
-        multi_value_run_coverage[field] = _ratio(
-            sum(len(counts) >= 2 for counts in field_counts),
-            run_count,
-        )
-        cross_run_consistency[field] = _cross_run_set_consistency(
-            [set(counts) for counts in populated]
-        )
-        sidecar_level_run_coverage[field] = _ratio(
-            sum(bool(profile["levels"][field]) for profile in profiles),
-            run_count,
-        )
-        sidecar_level_cross_run_consistency[field] = _cross_run_set_consistency(
-            [
-                set(profile["levels"][field])
-                for profile in profiles
-                if profile["levels"][field]
-            ]
-        )
-        sidecar_observed_value_run_coverage[field] = _ratio(
-            sum(_sidecar_levels_cover_observed(profile, field) for profile in profiles),
-            run_count,
-        )
-        numeric_only[field] = bool(populated) and all(
-            _numeric_value(value) is not None
-            for counts in populated
-            for value in counts
-        )
-
-    generic_trial_role_run_coverage = _ratio(
-        sum(
-            _is_generic_event_role_taxonomy(profile["levels"]["trial_type"])
-            for profile in profiles
-        ),
-        run_count,
-    )
-    meaningful_value_refinement_run_coverage = _ratio(
-        sum(
-            _has_meaningful_value_refinement(
-                profile["levels"]["trial_type"],
-                profile["levels"]["value"],
+    generic = refined = 0
+    for profile in profiles:
+        levels = profile["levels"]
+        if _is_generic_event_role_taxonomy(levels["trial_type"]):
+            generic += 1
+            refined += _has_meaningful_value_refinement(
+                levels["trial_type"], levels["value"]
             )
-            for profile in profiles
-        ),
-        run_count,
-    )
-    value_refines_trial_type = bool(
-        generic_trial_role_run_coverage == 1.0
-        and meaningful_value_refinement_run_coverage == 1.0
-    )
-    sampled_row_count_sample = sampled_row_counts[
-        :PUBLIC_BIDS_RECOMMENDATION_RUN_SAMPLE_LIMIT
-    ]
+    generic_coverage = _ratio(generic, runs)
+    refinement_coverage = _ratio(refined, runs)
+
+    # Public evidence is keyed by metric, with both candidate fields under it.
+    coverage: dict[str, dict[str, float | bool]] = {}
+    for field in ("trial_type", "value"):
+        for metric, value in _bids_field_coverage(
+            profiles, field, sampled_rows
+        ).items():
+            coverage.setdefault(metric, {})[field] = value
+
     return {
-        "selected_run_count": run_count,
+        "selected_run_count": runs,
         "row_sample_limit_per_run": max(
-            (int(profile["row_sample_limit"]) for profile in profiles),
-            default=0,
+            (p["row_sample_limit"] for p in profiles), default=0
         ),
         "total_row_sample_limit": BIDS_LABEL_RECOMMENDATION_TOTAL_ROW_LIMIT,
         "byte_sample_limit_per_run": max(
-            (int(profile["byte_sample_limit"]) for profile in profiles),
-            default=0,
+            (p["byte_sample_limit"] for p in profiles), default=0
         ),
         "total_byte_sample_limit": BIDS_LABEL_RECOMMENDATION_TOTAL_BYTE_LIMIT,
-        "total_sampled_byte_count": sum(
-            int(profile["sampled_byte_count"]) for profile in profiles
-        ),
-        "byte_truncated_run_count": sum(
-            bool(profile["byte_truncated"]) for profile in profiles
-        ),
-        "row_truncated_run_count": sum(
-            bool(profile["row_truncated"]) for profile in profiles
-        ),
-        "sampled_row_counts": sampled_row_count_sample,
-        "sampled_row_counts_sample_limit": (
-            PUBLIC_BIDS_RECOMMENDATION_RUN_SAMPLE_LIMIT
-        ),
-        "sampled_row_counts_total": len(sampled_row_counts),
-        "sampled_row_counts_truncated": (
-            len(sampled_row_counts) - len(sampled_row_count_sample)
-        ),
+        "total_sampled_byte_count": sum(p["sampled_byte_count"] for p in profiles),
+        "byte_truncated_run_count": sum(p["byte_truncated"] for p in profiles),
+        "row_truncated_run_count": sum(p["row_truncated"] for p in profiles),
+        "sampled_row_counts": sample,
+        "sampled_row_counts_sample_limit": PUBLIC_BIDS_RECOMMENDATION_RUN_SAMPLE_LIMIT,
+        "sampled_row_counts_total": runs,
+        "sampled_row_counts_truncated": runs - len(sample),
         "total_sampled_row_count": sampled_rows,
-        "nonempty_run_coverage": nonempty_run_coverage,
-        "nonempty_row_coverage": nonempty_row_coverage,
-        "field_column_run_coverage": field_column_run_coverage,
-        "categorical_run_coverage": categorical_run_coverage,
-        "multi_value_run_coverage": multi_value_run_coverage,
-        "cross_run_consistency": cross_run_consistency,
-        "sidecar_level_run_coverage": sidecar_level_run_coverage,
-        "sidecar_level_cross_run_consistency": (sidecar_level_cross_run_consistency),
-        "sidecar_observed_value_run_coverage": (sidecar_observed_value_run_coverage),
-        "numeric_only": numeric_only,
-        "generic_trial_role_run_coverage": generic_trial_role_run_coverage,
-        "meaningful_value_refinement_run_coverage": (
-            meaningful_value_refinement_run_coverage
-        ),
-        "value_refines_trial_type": value_refines_trial_type,
+        **coverage,
+        "generic_trial_role_run_coverage": generic_coverage,
+        "meaningful_value_refinement_run_coverage": refinement_coverage,
+        "value_refines_trial_type": generic_coverage == refinement_coverage == 1.0,
     }
 
 
@@ -788,8 +740,7 @@ def _has_meaningful_value_refinement(
     trial_levels: dict[str, str],
     value_levels: dict[str, str],
 ) -> bool:
-    if not _is_generic_event_role_taxonomy(trial_levels):
-        return False
+    """Compare described values with an already verified generic role taxonomy."""
     if len(value_levels) <= len(trial_levels):
         return False
     meaningful_count = sum(
@@ -838,17 +789,22 @@ def _bounded_tsv_text(path: Path, *, byte_limit: int) -> tuple[str, int, bool]:
     return payload.decode("utf-8-sig"), len(payload), truncated
 
 
-def _cross_run_set_consistency(sets: list[set[str]]) -> float:
-    if not sets:
+def _cross_run_set_consistency(groups: list[Mapping[str, object]]) -> float:
+    """Compare observed keys without retaining another set for each recording."""
+    if not groups:
         return 0.0
-    if len(sets) == 1:
+    if len(groups) == 1:
         return 1.0
-    union = set().union(*sets)
-    return _ratio(len(set.intersection(*sets)), len(union))
+    common = set(groups[0])
+    union: set[str] = set()
+    for group in groups:
+        common.intersection_update(group)
+        union.update(group)
+    return _ratio(len(common), len(union))
 
 
 def _is_repeated_categorical(counts: Counter[str]) -> bool:
-    nonempty_count = sum(counts.values())
+    nonempty_count = counts.total()
     cardinality = len(counts)
     if nonempty_count < 2 or cardinality < 2:
         return False

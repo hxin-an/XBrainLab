@@ -1,7 +1,9 @@
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
+from scipy.io import loadmat, savemat
 
 from tests.unit.backend.load_data.interpretation_fixtures import (
     write_bids_level_files,
@@ -21,6 +23,7 @@ from XBrainLab.backend.load_data.label_carriers import (
     normalize_label_carrier_choices,
     review_label_carriers,
 )
+from XBrainLab.backend.load_data.label_loader import load_label_file
 from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
 
 
@@ -296,9 +299,6 @@ def test_label_carrier_preserves_column_order_and_distinct_anchor_roles(tmp_path
 
 
 def test_mat_interval_preview_reads_once_per_review(tmp_path, monkeypatch):
-    import numpy as np
-    from scipy.io import loadmat, savemat
-
     reads = 0
 
     def counted_loadmat(*args, **kwargs):
@@ -344,14 +344,9 @@ def test_mat_interval_preview_reads_once_per_review(tmp_path, monkeypatch):
     assert reads == 1
 
     labels.write_bytes(b"corrupt MAT")
-    choices = {
-        labels.name: {
-            "label_field": "classlabel",
-            "anchor": "onset",
-            "duration_field": "duration",
-        }
-    }
-    [invalid], _, _ = review_label_carriers([str(labels)], choices)
+    [invalid] = _label_plan(
+        labels, label_field="classlabel", anchor="onset", duration_field="duration"
+    )
     assert invalid["label_candidates"] == []
     assert invalid["label_row_count"] == 0
     assert invalid["selected_duration_stats"]["numeric_count"] == 0
@@ -851,9 +846,6 @@ def test_inherited_bids_levels_are_suggestions_not_classes(tmp_path):
 
 
 def test_infer_class_map_from_mat_label_carrier_plan(tmp_path):
-    import numpy as np
-    from scipy.io import savemat
-
     labels = tmp_path / "A01T.mat"
     savemat(
         labels,
@@ -876,6 +868,12 @@ def test_infer_class_map_from_mat_label_carrier_plan(tmp_path):
     }
 
 
+def _sample_label_preview(path: Path, field: str):
+    loaded = load_label_file(str(path), label_field=field, anchor="sample")
+    [plan] = _label_plan(path, label_field=field, anchor="sample")
+    return loaded, plan
+
+
 @pytest.mark.parametrize(
     "classes",
     [
@@ -886,19 +884,13 @@ def test_infer_class_map_from_mat_label_carrier_plan(tmp_path):
     ids=["events", "row", "column"],
 )
 def test_mat_label_preview_matches_loaded_events(tmp_path, classes):
-    from scipy.io import savemat
-
-    from XBrainLab.backend.load_data.label_loader import load_label_file
-
     path = tmp_path / "labels.mat"
     savemat(
         path, {"classlabel": classes, "sample": [10, 20, 30], "event": [71, 72, 71]}
     )
-    choice = {"label_field": "classlabel", "anchor": "sample"}
-    loaded = load_label_file(str(path), **choice)
+    loaded, plan = _sample_label_preview(path, "classlabel")
     assert loaded.tolist() == [[10, 0, 1], [20, 0, 2], [30, 0, 1]]
 
-    [plan] = _label_plan(path, **choice)
     assert plan["label_row_count"] == 3
     assert plan["label_value_counts"] == {"1": 2, "2": 1}
     assert derive_class_views([plan])[0] == {"1": "1", "2": "2"}
@@ -906,25 +898,19 @@ def test_mat_label_preview_matches_loaded_events(tmp_path, classes):
         {"time": str(sample), "label": str(label)} for sample, _, label in loaded
     ]
 
-    choice.update(anchor="event", placement_method="event_code")
-    [plan] = _label_plan(path, **choice)
+    [plan] = _label_plan(
+        path, label_field="classlabel", anchor="event", placement_method="event_code"
+    )
     assert plan["event_code_label_counts"] == {"71": {"1": 2}, "72": {"2": 1}}
 
 
 def test_mat_preview_preserves_flattened_anchors_and_higher_dimensions(tmp_path):
-    import numpy as np
-    from scipy.io import savemat
-
-    from XBrainLab.backend.load_data.label_loader import load_label_file
-
     path = tmp_path / "labels.mat"
     savemat(
         path,
         {"y": np.arange(1, 7).reshape(2, 1, 3), "sample": [[1, 2, 3], [4, 5, 6]]},
     )
-    choice = {"label_field": "y", "anchor": "sample"}
-    loaded = load_label_file(str(path), **choice)
-    [plan] = _label_plan(path, **choice)
+    loaded, plan = _sample_label_preview(path, "y")
     assert plan["selected_anchor_stats"]["row_count"] == plan["label_row_count"] == 6
     assert plan["event_code_label_counts"] == {
         str(sample): {str(label): 1} for sample, _, label in loaded
@@ -932,9 +918,6 @@ def test_mat_preview_preserves_flattened_anchors_and_higher_dimensions(tmp_path)
 
 
 def test_mat_preview_still_unwraps_singleton_cells(tmp_path):
-    import numpy as np
-    from scipy.io import savemat
-
     path = tmp_path / "labels.mat"
     cell = np.empty((1, 1), dtype=object)
     cell[0, 0] = [1, 2, 1]

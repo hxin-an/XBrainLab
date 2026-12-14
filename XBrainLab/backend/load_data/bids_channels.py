@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import csv
-import hashlib
-import json
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
@@ -13,9 +11,8 @@ from typing import Any
 
 from mne.io.constants import FIFF
 
-from .parsed_cache import (
-    open_delimited_rows,
-)
+from .content_identity import canonical_sha256
+from .parsed_cache import open_delimited_rows
 from .resource_reader import AdmittedResourceReader
 
 
@@ -103,20 +100,19 @@ def review_bids_channel_sidecars(
     resource_reader: AdmittedResourceReader | None = None,
 ) -> BidsChannelReview:
     """Parse exact per-run channels.tsv files after resource admission."""
-    if not bool(bids.get("is_bids")):
+    if not bids.get("is_bids"):
         return BidsChannelReview()
     selected = {_path_key(path) for path in selected_eeg_files}
     layout = bids.get("layout")
-    rows = (
-        [row for row in layout if isinstance(row, Mapping)]
-        if isinstance(layout, list)
-        else []
-    )
+    if not isinstance(layout, list):
+        return BidsChannelReview()
     run_reviews: list[dict[str, Any]] = []
     blockers: list[str] = []
     review_warnings: list[str] = []
 
-    for layout_row in rows:
+    for layout_row in layout:
+        if not isinstance(layout_row, Mapping):
+            continue
         eeg_file = _path_key(str(layout_row.get("file") or ""))
         if eeg_file not in selected:
             continue
@@ -131,136 +127,18 @@ def review_bids_channel_sidecars(
         )
         try:
             with guard:
-                channel_semantics, available_columns = _read_channel_semantics(
-                    channels_file
-                )
+                semantics, columns = _read_channel_semantics(channels_file)
         except (OSError, UnicodeDecodeError, csv.Error, ValueError) as exc:
-            reason = (
+            blockers.append(
                 f"BIDS channels.tsv review is blocked for {Path(eeg_file).name}: {exc}"
             )
-            blockers.append(reason)
-            run_reviews.append(
-                {
-                    "eeg_file": eeg_file,
-                    "channels_file": _path_key(channels_file),
-                    "status": "blocked",
-                    "channel_count": 0,
-                    "channel_statuses": {},
-                    "channel_types": {},
-                    "channel_units": {},
-                    "mne_channel_types": {},
-                    "mne_channel_units": {},
-                    "bad_channels": [],
-                    "missing_type_channels": [],
-                    "missing_unit_channels": [],
-                    "unmapped_type_channels": [],
-                    "unmapped_unit_channels": [],
-                    "missing_required_columns": [],
-                    "status_identity": "",
-                    "semantics_identity": "",
-                }
-            )
-            continue
-        missing_required_columns = sorted({"type", "units"} - available_columns)
-        if missing_required_columns:
-            review_warnings.append(
-                "BIDS channels.tsv is missing required column(s) for "
-                f"{Path(eeg_file).name}: {', '.join(missing_required_columns)}. "
-                "Raw import may continue, but channel semantics are incomplete."
-            )
-        channel_statuses = {
-            name: values["status"] for name, values in channel_semantics.items()
-        }
-        channel_types = {
-            name: values["type"] or "unspecified"
-            for name, values in channel_semantics.items()
-        }
-        channel_units = {
-            name: values["units"] or "unspecified"
-            for name, values in channel_semantics.items()
-        }
-        mne_channel_types = {
-            name: mne_type
-            for name, values in channel_semantics.items()
-            if values["type"]
-            and (mne_type := _BIDS_TO_MNE_CHANNEL_TYPE.get(values["type"].upper()))
-            is not None
-        }
-        mne_channel_units = {
-            name: fiff_unit
-            for name, values in channel_semantics.items()
-            if values["units"]
-            and (fiff_unit := _BIDS_TO_FIFF_UNIT.get(values["units"])) is not None
-        }
-        missing_type_channels = sorted(
-            name for name, values in channel_semantics.items() if not values["type"]
-        )
-        missing_unit_channels = sorted(
-            name for name, values in channel_semantics.items() if not values["units"]
-        )
-        unmapped_type_channels = sorted(
-            name
-            for name, values in channel_semantics.items()
-            if values["type"] and name not in mne_channel_types
-        )
-        unmapped_unit_channels = sorted(
-            name
-            for name, values in channel_semantics.items()
-            if values["units"] and name not in mne_channel_units
-        )
-        if unmapped_type_channels:
-            review_warnings.append(
-                "BIDS channels.tsv type is not safely representable in MNE for "
-                f"{Path(eeg_file).name}: {', '.join(unmapped_type_channels)}. "
-                "The loader-provided types will be retained."
-            )
-        unavailable_unit_channels = [
-            name
-            for name in unmapped_unit_channels
-            if channel_units[name].casefold() == "n/a"
-        ]
-        unsupported_unit_channels = sorted(
-            set(unmapped_unit_channels) - set(unavailable_unit_channels)
-        )
-        if unavailable_unit_channels:
-            review_warnings.append(
-                "BIDS channels.tsv declares n/a units for "
-                f"{Path(eeg_file).name}: {', '.join(unavailable_unit_channels)}. "
-                "MNE units will remain type- or loader-defined."
-            )
-        if unsupported_unit_channels:
-            review_warnings.append(
-                "BIDS channels.tsv unit is not safely representable in MNE for "
-                f"{Path(eeg_file).name}: {', '.join(unsupported_unit_channels)}. "
-                "The loader-provided units will be retained."
-            )
-        bad_channels = sorted(
-            name for name, status in channel_statuses.items() if status == "bad"
-        )
-        run_has_warnings = bool(
-            missing_required_columns or unmapped_type_channels or unmapped_unit_channels
-        )
-        run_reviews.append(
-            {
-                "eeg_file": eeg_file,
-                "channels_file": _path_key(channels_file),
-                "status": "ready_with_warnings" if run_has_warnings else "ready",
-                "channel_count": len(channel_statuses),
-                "channel_statuses": channel_statuses,
-                "channel_types": channel_types,
-                "channel_units": channel_units,
-                "mne_channel_types": mne_channel_types,
-                "mne_channel_units": mne_channel_units,
-                "bad_channels": bad_channels,
-                "missing_type_channels": missing_type_channels,
-                "missing_unit_channels": missing_unit_channels,
-                "unmapped_type_channels": unmapped_type_channels,
-                "unmapped_unit_channels": unmapped_unit_channels,
-                "missing_required_columns": missing_required_columns,
-                "status_identity": _status_identity(channel_statuses),
-                "semantics_identity": _semantics_identity(channel_semantics),
-            }
-        )
+            # Empty tables are rejected by the reader. A failed run still has
+            # the same public keys, with no invented identity or missing columns.
+            semantics, columns = {}, set()
+
+        run, notices = _channel_report(eeg_file, channels_file, semantics, columns)
+        run_reviews.append(run)
+        review_warnings.extend(notices)
 
     if blockers:
         status = "blocked"
@@ -274,6 +152,83 @@ def review_bids_channel_sidecars(
         blocked_reasons=blockers,
         warnings=sorted(set(review_warnings)),
     )
+
+
+def _channel_report(
+    eeg_file: str,
+    channels_file: Path,
+    semantics: dict[str, dict[str, str]],
+    columns: set[str],
+) -> tuple[dict[str, Any], list[str]]:
+    statuses = {}
+    types = {}
+    units = {}
+    missing_types = []
+    missing_units = []
+    for name, row in semantics.items():
+        statuses[name] = row["status"]
+        types[name] = row["type"] or "unspecified"
+        units[name] = row["units"] or "unspecified"
+        if not row["type"]:
+            missing_types.append(name)
+        if not row["units"]:
+            missing_units.append(name)
+
+    mapped_types = _map_channel_types(types)
+    mapped_units = _map_channel_units(units)
+    unknown_types = sorted(types.keys() - mapped_types.keys() - set(missing_types))
+    unknown_units = sorted(units.keys() - mapped_units.keys() - set(missing_units))
+    unavailable = [name for name in unknown_units if units[name].casefold() == "n/a"]
+    unsupported = sorted(set(unknown_units) - set(unavailable))
+    missing = sorted({"type", "units"} - columns) if semantics else []
+    filename = Path(eeg_file).name
+    notices = []
+    if missing:
+        notices.append(
+            "BIDS channels.tsv is missing required column(s) for "
+            f"{filename}: {', '.join(missing)}. "
+            "Raw import may continue, but channel semantics are incomplete."
+        )
+    if unknown_types:
+        notices.append(
+            "BIDS channels.tsv type is not safely representable in MNE for "
+            f"{filename}: "
+            f"{', '.join(unknown_types)}. The loader-provided types will be retained."
+        )
+    if unavailable:
+        notices.append(
+            "BIDS channels.tsv declares n/a units for "
+            f"{filename}: {', '.join(unavailable)}. "
+            "MNE units will remain type- or loader-defined."
+        )
+    if unsupported:
+        notices.append(
+            "BIDS channels.tsv unit is not safely representable in MNE for "
+            f"{filename}: "
+            f"{', '.join(unsupported)}. The loader-provided units will be retained."
+        )
+    status = "ready_with_warnings" if notices else "ready"
+    return {
+        "eeg_file": eeg_file,
+        "channels_file": _path_key(channels_file),
+        "status": status if semantics else "blocked",
+        "channel_count": len(statuses),
+        "channel_statuses": statuses,
+        "channel_types": types,
+        "channel_units": units,
+        "mne_channel_types": mapped_types,
+        "mne_channel_units": mapped_units,
+        "bad_channels": sorted(
+            name for name, status in statuses.items() if status == "bad"
+        ),
+        "missing_type_channels": sorted(missing_types),
+        "missing_unit_channels": sorted(missing_units),
+        "unmapped_type_channels": unknown_types,
+        "unmapped_unit_channels": unknown_units,
+        "missing_required_columns": missing,
+        "status_identity": canonical_sha256(statuses) if semantics else "",
+        "semantics_identity": canonical_sha256(semantics) if semantics else "",
+    }, notices
 
 
 def apply_bids_channel_review(
@@ -346,23 +301,26 @@ def _prepare_channel_apply_plan(
         raise ValueError("Loaded EEG run does not expose MNE channel metadata.")
     mne_data: Any = get_mne()
     loaded_names = [str(name) for name in getattr(mne_data, "ch_names", [])]
-    raw_statuses = run.get("channel_statuses")
-    statuses = (
-        {str(name): str(value) for name, value in raw_statuses.items()}
-        if isinstance(raw_statuses, Mapping)
-        else {}
-    )
-    if len(statuses) != len(loaded_names) or set(statuses) != set(loaded_names):
-        missing = sorted(set(loaded_names) - set(statuses))
-        unknown = sorted(set(statuses) - set(loaded_names))
+    statuses = _text_mapping(run.get("channel_statuses"))
+    names = set(loaded_names)
+    if len(statuses) != len(loaded_names) or statuses.keys() != names:
+        missing = sorted(names - statuses.keys())
+        unknown = sorted(statuses.keys() - names)
         raise ValueError(
             "BIDS channels.tsv names do not match the loaded EEG channels"
             f" (missing={missing}, unknown={unknown})."
         )
-    mne_channel_types = _reviewed_mne_channel_types(run)
-    mne_channel_units = _reviewed_mne_channel_units(run)
+    mne_channel_types = _text_mapping(
+        run.get("mne_channel_types")
+    ) or _map_channel_types(_text_mapping(run.get("channel_types")))
+    reviewed_units = run.get("mne_channel_units")
+    mne_channel_units = (
+        {str(name): int(value) for name, value in reviewed_units.items()}
+        if isinstance(reviewed_units, Mapping)
+        else _map_channel_units(_text_mapping(run.get("channel_units")))
+    )
     unknown_semantic_names = sorted(
-        (set(mne_channel_types) | set(mne_channel_units)) - set(loaded_names)
+        (mne_channel_types.keys() | mne_channel_units.keys()) - names
     )
     if unknown_semantic_names:
         raise ValueError(
@@ -413,8 +371,9 @@ def _apply_channel_plan(plan: _ChannelApplyPlan) -> dict[str, Any]:
             raise ValueError("Loaded EEG run cannot apply reviewed BIDS channel types.")
         type_setter(plan.mne_channel_types, on_unit_change="ignore")
     channels_info = mne_data.info["chs"]
-    for name, unit in plan.mne_channel_units.items():
-        channels_info[plan.loaded_names.index(name)]["unit"] = unit
+    for index, name in enumerate(plan.loaded_names):
+        if name in plan.mne_channel_units:
+            channels_info[index]["unit"] = plan.mne_channel_units[name]
     mne_data.info["bads"] = list(plan.bad_channels)
     applied_channel_types = dict(
         zip(plan.loaded_names, mne_data.get_channel_types(), strict=True)
@@ -474,8 +433,8 @@ def _restore_channel_plan(plan: _ChannelApplyPlan) -> None:
             on_unit_change="ignore",
         )
         channels_info = plan.mne_data.info["chs"]
-        for name, unit in plan.original_channel_units.items():
-            channels_info[plan.loaded_names.index(name)]["unit"] = unit
+        for index, name in enumerate(plan.loaded_names):
+            channels_info[index]["unit"] = plan.original_channel_units[name]
         plan.mne_data.info["bads"] = list(plan.original_bad_channels)
 
 
@@ -539,27 +498,19 @@ def _channel_semantics_from_rows(
     return semantics, set(fieldnames)
 
 
-def _reviewed_mne_channel_types(run: Mapping[str, Any]) -> dict[str, str]:
-    reviewed = _text_mapping(run.get("mne_channel_types"))
-    if reviewed:
-        return reviewed
+def _map_channel_types(types: dict[str, str]) -> dict[str, str]:
     return {
         name: mapped
-        for name, bids_type in _text_mapping(run.get("channel_types")).items()
-        if bids_type != "unspecified"
-        and (mapped := _BIDS_TO_MNE_CHANNEL_TYPE.get(bids_type.upper())) is not None
+        for name, value in types.items()
+        if (mapped := _BIDS_TO_MNE_CHANNEL_TYPE.get(value.upper())) is not None
     }
 
 
-def _reviewed_mne_channel_units(run: Mapping[str, Any]) -> dict[str, int]:
-    raw_reviewed = run.get("mne_channel_units")
-    if isinstance(raw_reviewed, Mapping):
-        return {str(name): int(value) for name, value in raw_reviewed.items()}
+def _map_channel_units(units: dict[str, str]) -> dict[str, int]:
     return {
         name: mapped
-        for name, bids_unit in _text_mapping(run.get("channel_units")).items()
-        if bids_unit != "unspecified"
-        and (mapped := _BIDS_TO_FIFF_UNIT.get(bids_unit)) is not None
+        for name, value in units.items()
+        if (mapped := _BIDS_TO_FIFF_UNIT.get(value)) is not None
     }
 
 
@@ -573,31 +524,6 @@ def _string_list(value: object) -> list[str]:
     if not isinstance(value, list):
         return []
     return [str(item) for item in value]
-
-
-def _status_identity(statuses: Mapping[str, str]) -> str:
-    encoded = json.dumps(
-        dict(sorted(statuses.items())),
-        ensure_ascii=True,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _semantics_identity(semantics: Mapping[str, Mapping[str, str]]) -> str:
-    encoded = json.dumps(
-        {
-            str(name): {
-                str(key): str(value) for key, value in sorted(channel_semantics.items())
-            }
-            for name, channel_semantics in sorted(semantics.items())
-        },
-        ensure_ascii=True,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _path_key(path: str | Path) -> str:

@@ -1,3 +1,4 @@
+from contextlib import closing
 from pathlib import Path
 from threading import Event
 
@@ -16,23 +17,22 @@ from XBrainLab.backend.application.commands import (
     ReviewInterpretationCommand,
     ScanSourceCommand,
 )
-from XBrainLab.backend.application.data_interpretation_service import (
-    DataInterpretationCommandService,
-)
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationSnapshot,
     OwnedWorkPhase,
 )
+from XBrainLab.backend.load_data import metadata, scan
 from XBrainLab.backend.load_data.bids_subject_catalog import (
     inspect_bids_subject_catalog,
 )
 from XBrainLab.backend.load_data.scan import (
     discover_source_preflight_scope,
 )
-from XBrainLab.backend.study import Study
 
 
-def _write_bids_dataset(root: Path) -> None:
+@pytest.fixture
+def bids_root(tmp_path: Path) -> Path:
+    root = tmp_path
     (root / "dataset_description.json").write_text(
         '{"Name": "subject-selection", "BIDSVersion": "1.9.0"}',
         encoding="utf-8",
@@ -55,15 +55,19 @@ def _write_bids_dataset(root: Path) -> None:
                 "onset\tduration\ttrial_type\n0\t1\ttarget\n",
                 encoding="utf-8",
             )
+    return root
 
 
-def _open_subject_catalog(root: Path) -> ApplicationService:
-    service = ApplicationService(Study())
-    catalog = service.execute(
-        ScanSourceCommand(source_path=str(root), source_hint="bids", catalog_only=True)
+@pytest.fixture
+def service():
+    with closing(ApplicationService()) as app:
+        yield app
+
+
+def _catalog_scan(root: Path) -> ScanSourceCommand:
+    return ScanSourceCommand(
+        source_path=str(root), source_hint="bids", catalog_only=True
     )
-    assert catalog.ok
-    return service
 
 
 def _subject_review(root: Path, subject: str) -> ReviewInterpretationCommand:
@@ -75,10 +79,9 @@ def _subject_review(root: Path, subject: str) -> ReviewInterpretationCommand:
 
 
 def test_catalog_lists_subject_scope_without_materializing_tsv(
-    tmp_path: Path,
+    bids_root: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _write_bids_dataset(tmp_path)
     original_read_text = Path.read_text
 
     def _guarded_read_text(path: Path, *args, **kwargs):
@@ -88,7 +91,7 @@ def test_catalog_lists_subject_scope_without_materializing_tsv(
 
     monkeypatch.setattr(Path, "read_text", _guarded_read_text)
 
-    catalog = inspect_bids_subject_catalog(tmp_path)
+    catalog = inspect_bids_subject_catalog(bids_root)
 
     assert catalog["subject_count"] == 3
     assert catalog["eeg_file_count"] == 4
@@ -104,12 +107,10 @@ def test_catalog_lists_subject_scope_without_materializing_tsv(
 
 
 def test_selected_subject_scope_excludes_unselected_subject_payloads(
-    tmp_path: Path,
+    bids_root: Path,
 ) -> None:
-    _write_bids_dataset(tmp_path)
-
     scope = discover_source_preflight_scope(
-        source_path=str(tmp_path),
+        source_path=str(bids_root),
         source_hint="bids",
         selected_bids_subjects=["02"],
     )
@@ -119,38 +120,24 @@ def test_selected_subject_scope_excludes_unselected_subject_payloads(
     assert all("sub-02" in path for path in scope.label_carriers)
     assert not any("sub-01" in path or "sub-03" in path for path in scope.paths)
     assert (
-        str((tmp_path / "dataset_description.json").resolve()) in scope.metadata_files
+        str((bids_root / "dataset_description.json").resolve()) in scope.metadata_files
     )
-    assert str((tmp_path / "participants.tsv").resolve()) in scope.metadata_files
+    assert str((bids_root / "participants.tsv").resolve()) in scope.metadata_files
 
 
-def test_selected_subject_scope_rejects_unknown_subject(tmp_path: Path) -> None:
-    _write_bids_dataset(tmp_path)
-
+def test_selected_subject_scope_rejects_unknown_subject(bids_root: Path) -> None:
     with pytest.raises(ValueError, match="sub-99"):
         discover_source_preflight_scope(
-            source_path=str(tmp_path),
+            source_path=str(bids_root),
             source_hint="bids",
             selected_bids_subjects=["99"],
         )
 
 
-def test_scan_command_can_publish_lightweight_bids_catalog(tmp_path: Path) -> None:
-    _write_bids_dataset(tmp_path)
-    service = DataInterpretationCommandService(
-        object(),
-        data_filepath=lambda data: str(data),
-    )
-
-    result = run_discovery(
-        service,
-        ScanSourceCommand(
-            source_path=str(tmp_path),
-            source_hint="bids",
-            catalog_only=True,
-        ),
-    )
-
+def test_scan_command_can_publish_lightweight_bids_catalog(
+    bids_root: Path, service: ApplicationService
+) -> None:
+    result = run_discovery(service.interpretation, _catalog_scan(bids_root))
     assert isinstance(result, tuple)
     message, diagnostics = result
     assert message == "Found 3 BIDS subject(s)."
@@ -158,23 +145,15 @@ def test_scan_command_can_publish_lightweight_bids_catalog(tmp_path: Path) -> No
     assert diagnostics["bids_subject_catalog"]["eeg_file_count"] == 4
 
 
-def test_review_command_materializes_only_selected_bids_subject(tmp_path: Path) -> None:
-    _write_bids_dataset(tmp_path)
-    service = DataInterpretationCommandService(
-        object(),
-        data_filepath=lambda data: str(data),
-    )
-
-    result = run_discovery(
-        service,
-        _subject_review(tmp_path, "02"),
-    )
-
+def test_review_command_materializes_only_selected_bids_subject(
+    bids_root: Path, service: ApplicationService
+) -> None:
+    result = run_discovery(service.interpretation, _subject_review(bids_root, "02"))
     assert isinstance(result, tuple)
-    scan = result[1]["scan_result"]
-    assert len(scan["eeg_files"]) == 1
-    assert all("sub-02" in path for path in scan["eeg_files"])
-    assert all("sub-02" in path for path in scan["label_carriers"])
+    selected = result[1]["scan_result"]
+    assert len(selected["eeg_files"]) == 1
+    assert all("sub-02" in path for path in selected["eeg_files"])
+    assert all("sub-02" in path for path in selected["label_carriers"])
 
 
 def _review_at_checkpoint(
@@ -209,16 +188,14 @@ def _review_at_checkpoint(
 
 
 def test_cached_bids_review_publishes_cancellable_metadata_materialization_stage(
-    tmp_path: Path,
+    bids_root: Path,
+    service: ApplicationService,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _write_bids_dataset(tmp_path)
-    service = _open_subject_catalog(tmp_path)
+    assert service.execute(_catalog_scan(bids_root)).ok
     before = service.get_view_publication()
 
-    from XBrainLab.backend.load_data import scan as data_interpretation_scan
-
-    original_bids_summary = data_interpretation_scan._bids_summary
+    original_bids_summary = scan._bids_summary
     materialization_started = Event()
     release_materialization = Event()
 
@@ -230,11 +207,11 @@ def test_cached_bids_review_publishes_cancellable_metadata_materialization_stage
         return original_bids_summary(*args, **kwargs)
 
     monkeypatch.setattr(
-        data_interpretation_scan,
+        scan,
         "_bids_summary",
         _blocking_bids_summary,
     )
-    command = _subject_review(tmp_path, "02")
+    command = _subject_review(bids_root, "02")
     operation = service.begin_owned_operation(command)
     snapshot, cancelled = _review_at_checkpoint(
         service,
@@ -255,23 +232,21 @@ def test_cached_bids_review_publishes_cancellable_metadata_materialization_stage
 
 
 def test_bids_review_advances_progress_before_slow_channel_metadata_read(
-    tmp_path: Path,
+    bids_root: Path,
+    service: ApplicationService,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _write_bids_dataset(tmp_path)
     channels_path = (
-        tmp_path
+        bids_root
         / "sub-02"
         / "ses-02"
         / "eeg"
         / "sub-02_ses-02_task-mi_run-1_channels.tsv"
     )
     channels_path.write_text("name\tstatus\nCz\tgood\n", encoding="utf-8")
-    service = _open_subject_catalog(tmp_path)
+    assert service.execute(_catalog_scan(bids_root)).ok
 
-    from XBrainLab.backend.load_data import metadata as data_interpretation_metadata
-
-    original_read_tsv = data_interpretation_metadata._read_tsv_rows
+    original_read_tsv = metadata._read_tsv_rows
     channel_read_started = Event()
     release_channel_read = Event()
 
@@ -282,11 +257,11 @@ def test_bids_review_advances_progress_before_slow_channel_metadata_read(
         return original_read_tsv(path)
 
     monkeypatch.setattr(
-        data_interpretation_metadata,
+        metadata,
         "_read_tsv_rows",
         _blocking_channel_read,
     )
-    command = _subject_review(tmp_path, "02")
+    command = _subject_review(bids_root, "02")
     snapshot, _result = _review_at_checkpoint(
         service,
         command,
@@ -302,15 +277,13 @@ def test_bids_review_advances_progress_before_slow_channel_metadata_read(
 
 
 def test_bids_review_checkpoints_before_slow_metadata_preparation(
-    tmp_path: Path,
+    bids_root: Path,
+    service: ApplicationService,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _write_bids_dataset(tmp_path)
-    service = _open_subject_catalog(tmp_path)
+    assert service.execute(_catalog_scan(bids_root)).ok
 
-    from XBrainLab.backend.load_data import metadata as data_interpretation_metadata
-
-    original_canonical_paths = data_interpretation_metadata._canonical_path_keys
+    original_canonical_paths = metadata._canonical_path_keys
     preparation_started = Event()
     release_preparation = Event()
     block_first_call = True
@@ -328,11 +301,11 @@ def test_bids_review_checkpoints_before_slow_metadata_preparation(
         return original_canonical_paths(values)
 
     monkeypatch.setattr(
-        data_interpretation_metadata,
+        metadata,
         "_canonical_path_keys",
         _blocking_canonical_paths,
     )
-    command = _subject_review(tmp_path, "02")
+    command = _subject_review(bids_root, "02")
     operation = service.begin_owned_operation(command)
     snapshot, _cancelled = _review_at_checkpoint(
         service,
@@ -354,40 +327,38 @@ def test_bids_review_checkpoints_before_slow_metadata_preparation(
 
 
 def test_cached_selected_bids_review_metadata_progress_is_monotonic(
-    tmp_path: Path,
+    bids_root: Path,
+    service: ApplicationService,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _write_bids_dataset(tmp_path)
-    service = _open_subject_catalog(tmp_path)
+    assert service.execute(_catalog_scan(bids_root)).ok
 
-    from XBrainLab.backend.load_data import scan as data_interpretation_scan
-
-    original_checkpoint = data_interpretation_scan.owned_work_checkpoint
+    original_checkpoint = scan.owned_work_checkpoint
     observed: list[tuple[int | None, int | None]] = []
 
     def _capture_checkpoint(stage: str, **kwargs):
-        if stage == data_interpretation_scan.BIDS_REVIEW_METADATA_STAGE:
+        if stage == scan.BIDS_REVIEW_METADATA_STAGE:
             observed.append((kwargs.get("completed"), kwargs.get("total")))
         return original_checkpoint(stage, **kwargs)
 
     monkeypatch.setattr(
-        data_interpretation_scan,
+        scan,
         "owned_work_checkpoint",
         _capture_checkpoint,
     )
 
-    result = service.execute(_subject_review(tmp_path, "02"))
+    result = service.execute(_subject_review(bids_root, "02"))
 
     assert result.ok
     assert observed == [(completed, 8) for completed in range(9)]
 
 
 def test_bids_review_publishes_candidate_preparation_before_slow_label_review(
-    tmp_path: Path,
+    bids_root: Path,
+    service: ApplicationService,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _write_bids_dataset(tmp_path)
-    service = _open_subject_catalog(tmp_path)
+    assert service.execute(_catalog_scan(bids_root)).ok
 
     from XBrainLab.backend.application import data_interpretation_service
 
@@ -407,7 +378,7 @@ def test_bids_review_publishes_candidate_preparation_before_slow_label_review(
         "build_interpretation_candidate",
         _blocking_build_candidate,
     )
-    command = _subject_review(tmp_path, "02")
+    command = _subject_review(bids_root, "02")
     snapshot, _result = _review_at_checkpoint(
         service,
         command,
