@@ -9,10 +9,15 @@ from XBrainLab.llm.agent.assembler import ContextAssembler
 from XBrainLab.llm.rag.config import RAGConfig
 
 
-def test_single_turn_query_cannot_accept_past_draft_values():
+@pytest.mark.parametrize(
+    "extra_context",
+    [{"pending_request": object()}, {"history": []}],
+    ids=["pending_request", "history"],
+)
+def test_single_turn_query_cannot_accept_past_draft_values(extra_context):
     assert ContextAssembler.retrieval_query("30 Hz.") == "30 Hz."
-    with pytest.raises(TypeError):
-        ContextAssembler.retrieval_query("30 Hz.", pending_request=object())
+    with pytest.raises(TypeError, match=next(iter(extra_context))):
+        ContextAssembler.retrieval_query("30 Hz.", **extra_context)
 
 
 def test_current_labels_reference_only_current_corpus_and_real_query():

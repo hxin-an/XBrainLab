@@ -23,6 +23,7 @@ from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.generation import ResolvedGenerationOptions
 from XBrainLab.llm.core.model_catalog import (
     BYTES_PER_GB,
+    LocalModelSpec,
     local_model_policy_error,
     local_model_spec,
 )
@@ -115,17 +116,9 @@ class LocalBackend:
                 "sequence": self._prompt_capture_sequence,
                 "prompt_bytes": len(prompt_bytes),
                 "prompt_sha256": hashlib.sha256(prompt_bytes).hexdigest(),
-                "raw_output_bytes": 0,
-                "raw_output_sha256": hashlib.sha256(b"").hexdigest(),
-                "status": "prepared",
             }
             self._write_capture_file(directory / "prompt.txt", prompt)
-            self._write_capture_file(directory / "raw-output.txt", "")
-            self._write_capture_file(
-                directory / "metadata.json",
-                json.dumps(metadata, ensure_ascii=False, sort_keys=True, indent=2)
-                + "\n",
-            )
+            self._write_capture_output(directory, metadata, "", "prepared")
         except Exception:
             logger.warning(
                 "Assistant prompt capture preparation failed; inference continues."
@@ -134,26 +127,27 @@ class LocalBackend:
         else:
             return {"directory": directory, "metadata": metadata}
 
+    def _write_capture_output(
+        self, directory: Path, metadata: dict[str, Any], raw_output: str, status: str
+    ) -> None:
+        raw_bytes = raw_output.encode("utf-8")
+        metadata.update(
+            raw_output_bytes=len(raw_bytes),
+            raw_output_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+            status=status,
+        )
+        self._write_capture_file(directory / "raw-output.txt", raw_output)
+        self._write_capture_file(
+            directory / "metadata.json",
+            json.dumps(metadata, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        )
+
     def _finish_prompt_capture(
-        self,
-        capture: dict[str, Any],
-        raw_output: str,
-        status: str,
+        self, capture: dict[str, Any], raw_output: str, status: str
     ) -> None:
         try:
-            metadata = dict(capture["metadata"])
-            raw_bytes = raw_output.encode("utf-8")
-            metadata.update(
-                raw_output_bytes=len(raw_bytes),
-                raw_output_sha256=hashlib.sha256(raw_bytes).hexdigest(),
-                status=status,
-            )
-            directory = capture["directory"]
-            self._write_capture_file(directory / "raw-output.txt", raw_output)
-            self._write_capture_file(
-                directory / "metadata.json",
-                json.dumps(metadata, ensure_ascii=False, sort_keys=True, indent=2)
-                + "\n",
+            self._write_capture_output(
+                capture["directory"], dict(capture["metadata"]), raw_output, status
             )
         except Exception:
             logger.warning(
@@ -204,6 +198,15 @@ class LocalBackend:
             local_files_only=True,
         )
 
+    def _require_model_spec(self) -> LocalModelSpec:
+        spec = local_model_spec(self.config.model_name)
+        if spec is None:
+            raise RuntimeError(
+                "Configured local model has no runtime specification: "
+                f"{self.config.model_name}."
+            )
+        return spec
+
     def load(self):
         """Loads the configured local model and tokenizer.
 
@@ -220,12 +223,7 @@ class LocalBackend:
         policy_error = local_model_policy_error(self.config.model_name)
         if policy_error is not None:
             raise RuntimeError(policy_error)
-        spec = local_model_spec(self.config.model_name)
-        if spec is None:
-            raise RuntimeError(
-                "Configured local model has no runtime specification: "
-                f"{self.config.model_name}."
-            )
+        spec = self._require_model_spec()
 
         import torch
         from transformers import (
@@ -519,6 +517,28 @@ class LocalBackend:
             inputs.update(temperature=options.temperature, top_p=options.top_p)
         return inputs
 
+    def _generate(
+        self,
+        lease: _GenerationLease,
+        inputs: dict[str, Any],
+        errors: list[BaseException],
+    ) -> None:
+        """The producer owns the lease after start, even if the stream ends early."""
+        try:
+            if not lease.cancel_event.is_set():
+                lease.model.generate(**inputs)
+        except BaseException as exc:
+            logger.error("Local generation failed: %s", exc, exc_info=True)
+            errors.append(exc)
+            streamer = inputs["streamer"]
+            try:
+                streamer.end()
+            except Exception:
+                # Wake the consumer even if the final tokens cannot be decoded.
+                streamer.on_finalized_text("", stream_end=True)
+        finally:
+            self._release_generation_lease(lease)
+
     def generate_stream(self, messages: list, *, options: ResolvedGenerationOptions):
         """Stream one request. Closing the consumer also stops the model thread."""
         if type(options) is not ResolvedGenerationOptions:
@@ -532,12 +552,7 @@ class LocalBackend:
         raw_chunks: list[str] = []
         terminal_status = "failed"
         try:
-            spec = local_model_spec(self.config.model_name)
-            if spec is None:
-                raise RuntimeError(
-                    "Configured local model has no runtime specification: "
-                    f"{self.config.model_name}."
-                )
+            spec = self._require_model_spec()
             max_input_tokens = spec.runtime_context_tokens - options.max_new_tokens
             if max_input_tokens <= 0:
                 raise RuntimeError(
@@ -557,22 +572,11 @@ class LocalBackend:
 
             errors: list[BaseException] = []
 
-            def _generate() -> None:
-                try:
-                    if not lease.cancel_event.is_set():
-                        lease.model.generate(**generation_kwargs)
-                except BaseException as exc:  # pragma: no cover - runtime path
-                    logger.error("Local generation failed: %s", exc, exc_info=True)
-                    errors.append(exc)
-                    try:
-                        streamer.end()
-                    except Exception:
-                        # Incomplete tokens can also fail decoding during end().
-                        streamer.on_finalized_text("", stream_end=True)
-                finally:
-                    self._release_generation_lease(lease)
-
-            thread = Thread(target=_generate, daemon=True)
+            thread = Thread(
+                target=self._generate,
+                args=(lease, generation_kwargs, errors),
+                daemon=True,
+            )
             with self._generation_lock:
                 if self._active_generation is not lease:
                     raise RuntimeError("Local generation lease was lost.")

@@ -42,6 +42,13 @@ PRIVATE_DIRECTORY_CASES = (
 )
 
 
+def tool_proposal(tool_name: object = "apply_bandpass_filter", parameters=None):
+    return {
+        "tool_name": tool_name,
+        "parameters": parameters if parameters is not None else {},
+    }
+
+
 def with_loaded_recording(empty):
     return replace(
         empty,

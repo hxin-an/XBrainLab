@@ -5,6 +5,7 @@ from collections import Counter
 
 import pytest
 
+from tests.unit.llm.examples import tool_proposal as _proposal
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
 from XBrainLab.llm.agent.parser import CommandParser, ToolEnvelopeStatus
 from XBrainLab.llm.rag.config import RAGConfig
@@ -13,10 +14,6 @@ from XBrainLab.llm.rag.example_policy import (
     prompt_example_from_metadata,
     prompt_proposal_from_metadata,
 )
-
-
-def _proposal(action, parameters=None):
-    return {"tool_name": action, "parameters": parameters or {}}
 
 
 def _metadata(proposal, text="User Input"):
@@ -163,6 +160,7 @@ def _answer(row):
     proposal = prompt_proposal_from_metadata(
         _metadata(row["expected_proposal"], row["input"])
     )
+    assert proposal is not None
     assert proposal["tool_name"] == "respond_to_user"
     assert set(proposal["parameters"]) == {"message"}
     return proposal["parameters"]["message"]

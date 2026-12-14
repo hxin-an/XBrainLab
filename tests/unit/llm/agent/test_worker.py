@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -22,15 +23,16 @@ from XBrainLab.llm.agent.turn import (
     AssistantGenerationStopAcknowledgement,
     AssistantGenerationStopRequest,
 )
+from XBrainLab.llm.agent.worker import AgentWorker
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.model_catalog import LOWER_MEMORY_LOCAL_MODEL_ID
 from XBrainLab.llm.core.runtime_process import LocalRuntimeLoadError
 from XBrainLab.llm.core.runtime_selection import (
-    AssistantRuntimeLaunchResolver,
-    AssistantRuntimeLaunchSpec,
     AssistantRuntimeSelectionOutcome,
 )
 from XBrainLab.llm.tools.result_contract import SAFE_UNEXPECTED_FAILURE_MESSAGE
+
+from .controller_support import runtime_launch_spec
 
 
 class _MessageCaptureHandler(logging.Handler):
@@ -92,33 +94,6 @@ class _OwnedProcessEngine:
         return True
 
 
-def _launch_spec(
-    model_id: str | None = None,
-    *,
-    fallback_reason: str | None = None,
-) -> AssistantRuntimeLaunchSpec:
-    requested_model = model_id or LLMConfig.default_local_model_id()
-
-    class TestConfig(LLMConfig):
-        def has_local_model_cache(self, model_name: str | None = None) -> bool:
-            return model_name == requested_model
-
-        def missing_local_runtime_packages(self) -> list[str]:
-            return []
-
-        def local_backend_cpu_fallback_reason(self) -> str | None:
-            return fallback_reason
-
-    config = TestConfig(
-        model_name=requested_model,
-        device="cuda" if fallback_reason else "cpu",
-        load_in_4bit=bool(fallback_reason),
-    )
-    resolution = AssistantRuntimeLaunchResolver().resolve(config)
-    assert resolution.launch_spec is not None
-    return resolution.launch_spec
-
-
 class TestGenerationThread:
     @pytest.mark.parametrize(
         ("generation", "interrupted", "error"),
@@ -167,14 +142,14 @@ class TestGenerationThread:
         assert "private generation detail" not in repr(errors)
 
 
+class _ObservedWorker(AgentWorker):
+    observed: SimpleNamespace
+
+
 @pytest.fixture
 def worker(qtbot):
     """Observe real signals, leaving the worker's Qt wiring intact."""
-    from types import SimpleNamespace
-
-    from XBrainLab.llm.agent.worker import AgentWorker
-
-    w = AgentWorker()
+    w = _ObservedWorker()
     w.observed = SimpleNamespace()
     for name in (
         "error",
@@ -228,7 +203,7 @@ def _wait_for_load(worker, qtbot):
 
 class TestInitializeAgent:
     def test_noop_if_already_initialized(self, worker):
-        spec = _launch_spec()
+        spec = runtime_launch_spec()
         engine = _OwnedProcessEngine(spec.build_config())
         engine.load_model()
         worker.engine = engine
@@ -239,7 +214,7 @@ class TestInitializeAgent:
         assert not worker.observed.log
 
     def test_initialize_agent_uses_frozen_spec_settings(self, worker, qtbot):
-        spec = _launch_spec(LOWER_MEMORY_LOCAL_MODEL_ID)
+        spec = runtime_launch_spec(LOWER_MEMORY_LOCAL_MODEL_ID)
         engine = _OwnedProcessEngine(spec.build_config())
         snapshots: list[AssistantRuntimeSnapshot] = []
         worker.runtime_snapshot_changed.connect(snapshots.append)
@@ -275,7 +250,7 @@ class TestInitializeAgent:
         private_path = "/home/alice/private/models/local"
         private_token = "Authorization: Bearer hf_super_secret"  # noqa: S105
         spec = replace(
-            _launch_spec(),
+            runtime_launch_spec(),
             model_id=private_path,
             requested_model_id=private_path,
             selection_detail=f"Using {private_path}; {private_token}",
@@ -302,7 +277,7 @@ class TestInitializeAgent:
         assert len(worker.observed.error) == 1
 
     def test_initialize_agent_logs_cpu_fallback_note(self, worker, qtbot):
-        spec = _launch_spec(fallback_reason="CUDA is unavailable")
+        spec = runtime_launch_spec(fallback_reason="CUDA is unavailable")
         engine = _OwnedProcessEngine(spec.build_config())
         logs: list[str] = []
         worker.log.connect(logs.append)
@@ -320,7 +295,7 @@ class TestInitializeAgent:
             "XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner",
             side_effect=RuntimeError("boom"),
         ):
-            worker.initialize_agent(_launch_spec())
+            worker.initialize_agent(runtime_launch_spec())
 
         assert worker.engine is None
         assert worker.runtime_load_thread is None
@@ -344,7 +319,7 @@ class TestInitializeAgent:
     def test_load_failure_releases_engine_and_retry_can_succeed(
         self, worker, qtbot, error
     ):
-        spec = _launch_spec()
+        spec = runtime_launch_spec()
         failed = _OwnedProcessEngine(spec.build_config(), error)
         working = _OwnedProcessEngine(spec.build_config())
         snapshots = []
@@ -373,7 +348,7 @@ class TestInitializeAgent:
 
 class TestGenerateFromMessages:
     def test_initializes_if_needed(self, worker):
-        spec = _launch_spec()
+        spec = runtime_launch_spec()
         worker._runtime_launch_spec = spec
         with patch(
             "XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner",
@@ -546,7 +521,7 @@ class TestGenerateFromMessages:
         if saved_model == LOWER_MEMORY_LOCAL_MODEL_ID:
             monkeypatch.setattr(LLMConfig, "load_from_file", lambda: fresh)
             worker = AgentWorker()
-            active_spec = _launch_spec()
+            active_spec = runtime_launch_spec()
             engine.config = active_spec.build_config()
             worker._runtime_launch_spec = active_spec
         else:
@@ -706,7 +681,7 @@ class TestReinitializeAgent:
         self, worker
     ):
         model_id = LLMConfig.default_local_model_id()
-        spec = _launch_spec(model_id)
+        spec = runtime_launch_spec(model_id)
         worker.engine = None
         with (
             patch.object(LLMConfig, "save_to_file") as save_config,
@@ -728,7 +703,7 @@ class TestReinitializeAgent:
         engine = _StreamingEngine()
         worker.engine = engine
         request = replace(
-            _launch_spec(),
+            runtime_launch_spec(),
             activation_id=31,
         )
         worker.reinitialize_agent(request)
@@ -746,9 +721,10 @@ class TestReinitializeAgent:
     def test_successful_switch_publishes_terminal_for_same_activation(
         self, worker, qtbot, activation_id
     ):
-        initial_spec = _launch_spec()
+        initial_spec = runtime_launch_spec()
         request = replace(
-            _launch_spec(LOWER_MEMORY_LOCAL_MODEL_ID), activation_id=activation_id
+            runtime_launch_spec(LOWER_MEMORY_LOCAL_MODEL_ID),
+            activation_id=activation_id,
         )
         engine = _OwnedProcessEngine(initial_spec.build_config())
         replacement = _OwnedProcessEngine(request.build_config())
@@ -784,9 +760,9 @@ class TestReinitializeAgent:
     def test_failed_switch_publishes_terminal_for_same_activation(
         self, worker, activation_id
     ):
-        initial_spec = _launch_spec(LLMConfig.default_local_model_id())
+        initial_spec = runtime_launch_spec(LLMConfig.default_local_model_id())
         request = replace(
-            _launch_spec(),
+            runtime_launch_spec(),
             activation_id=activation_id,
         )
         engine = _OwnedProcessEngine(initial_spec.build_config())
@@ -809,7 +785,7 @@ class TestReinitializeAgent:
         assert worker.engine is engine
 
     def test_replacement_load_failure_marks_runtime_uninitialized(self, worker, qtbot):
-        old_spec = _launch_spec()
+        old_spec = runtime_launch_spec()
         target_spec = replace(
             old_spec,
             requested_model_id="test/local-replacement",
@@ -856,7 +832,7 @@ class TestReinitializeAgent:
     def test_untyped_switch_preserves_loaded_model(
         self, worker, selection, active_mode
     ):
-        engine = _OwnedProcessEngine(_launch_spec().build_config())
+        engine = _OwnedProcessEngine(runtime_launch_spec().build_config())
         engine.load_model()
         engine.config.active_mode = active_mode
         worker.engine = engine

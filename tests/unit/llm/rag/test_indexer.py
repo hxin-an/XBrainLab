@@ -8,18 +8,12 @@ from langchain_core.documents import Document
 from qdrant_client import QdrantClient
 from qdrant_client.http import models as rest
 
+from tests.unit.llm.examples import tool_proposal as _proposal
 from XBrainLab.llm.rag.config import RAGConfig
-from XBrainLab.llm.rag.indexer import RAGIndexer
+from XBrainLab.llm.rag.indexer import RAGIndexer, _DocumentLike
 from XBrainLab.llm.rag.retriever import RAGRetriever
 
 from .support import DeterministicEmbeddings
-
-
-def _proposal(action):
-    return {
-        "tool_name": action,
-        "parameters": {},
-    }
 
 
 @pytest.fixture
@@ -36,25 +30,40 @@ def in_memory_indexer(tmp_path: Path):
 
 
 @pytest.fixture
-def identity_docs() -> list[Document]:
-    return [
-        Document(
-            page_content="inspect the dataset",
-            metadata={
+def write_corpus(tmp_path, monkeypatch):
+    corpus = tmp_path / "gold-set.json"
+    monkeypatch.setattr(RAGConfig, "get_gold_set_path", lambda: corpus)
+
+    def write_corpus(examples):
+        payload = json.dumps(examples).encode()
+        corpus.write_bytes(payload)
+        monkeypatch.setattr(
+            RAGConfig, "GOLD_SET_SHA256", hashlib.sha256(payload).hexdigest()
+        )
+
+    return write_corpus
+
+
+@pytest.fixture
+def identity_docs(write_corpus):
+    write_corpus(
+        [
+            {
                 "id": "dataset-info",
                 "category": "dataset",
-                "proposal": json.dumps(_proposal("import_eeg_data")),
-                "source_text": "inspect the dataset",
-            },
-        )
-    ]
+                "input": "inspect the dataset",
+                "expected_proposal": _proposal("import_eeg_data"),
+            }
+        ]
+    )
+    docs = RAGIndexer.load_gold_set()
+    assert len(docs) == 1
+    return docs
 
 
 def test_gold_set_indexes_only_current_proposals_with_grounded_inputs(
-    tmp_path, monkeypatch, in_memory_indexer
+    write_corpus, in_memory_indexer
 ):
-    corpus = tmp_path / "gold-set.json"
-    monkeypatch.setattr(RAGConfig, "get_gold_set_path", lambda: corpus)
     with pytest.raises(FileNotFoundError):
         RAGIndexer.load_gold_set()
 
@@ -81,13 +90,6 @@ def test_gold_set_indexes_only_current_proposals_with_grounded_inputs(
         },
     ]
 
-    def write_corpus(examples):
-        payload = json.dumps(examples).encode()
-        corpus.write_bytes(payload)
-        monkeypatch.setattr(
-            RAGConfig, "GOLD_SET_SHA256", hashlib.sha256(payload).hexdigest()
-        )
-
     write_corpus(rows[1:])
     assert RAGIndexer.load_gold_set() == []
     with pytest.raises(RuntimeError, match="no valid examples"):
@@ -100,14 +102,16 @@ def test_gold_set_indexes_only_current_proposals_with_grounded_inputs(
     (doc,) = RAGIndexer.load_gold_set()
     assert doc.page_content == doc.metadata["source_text"] == "Import EEG"
     assert doc.metadata["id"] == "valid"
-    assert json.loads(doc.metadata["proposal"]) == _proposal("import_eeg_data")
+    proposal = doc.metadata["proposal"]
+    assert isinstance(proposal, str)
+    assert json.loads(proposal) == _proposal("import_eeg_data")
     assert "tool_calls" not in doc.metadata
     assert doc.metadata["decision_name"] == "import_eeg_data"
 
 
 def test_indexing_keeps_borrowed_client_available_to_its_owner(
     in_memory_indexer: RAGIndexer,
-    identity_docs: list[Document],
+    identity_docs: list[_DocumentLike],
 ) -> None:
     client = in_memory_indexer.client
     with patch.object(client, "close", wraps=client.close) as close:

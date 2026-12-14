@@ -155,12 +155,13 @@ def test_live_feedback_projects_hostile_cyclic_and_nonfinite_values() -> None:
     assert "raw_result" not in payload
 
 
-def test_live_feedback_retains_bounded_multibyte_result_fields() -> None:
+@pytest.mark.parametrize("invalid_marker", [1, "true"])
+def test_live_feedback_retains_bounded_multibyte_result_fields(invalid_marker) -> None:
     result = ToolCommandResult(
         ok=True,
         tool_name="界" * 2_000,
         message="界" * 30_000,
-        changed_state={"preprocessed_changed": True, "invalid": 1},
+        changed_state={"preprocessed_changed": True, "invalid": invalid_marker},
     )
 
     payload = json.loads(format_tool_output("resample_data", True, result))

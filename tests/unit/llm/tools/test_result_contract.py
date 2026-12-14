@@ -409,7 +409,15 @@ def test_public_projection_shares_one_budget_across_envelope_fields() -> None:
     assert projection.diagnostics == {"shared": "[SHARED]"}
 
 
-def test_public_projection_and_tool_result_reject_hostile_truth_protocols() -> None:
+class _HostileTruth:
+    def __bool__(self) -> bool:
+        raise AssertionError("tool result truth protocol must not execute")
+
+
+@pytest.mark.parametrize("invalid_ok", [_HostileTruth(), 1], ids=["hostile", "integer"])
+def test_public_projection_and_tool_result_reject_hostile_truth_protocols(
+    invalid_ok,
+) -> None:
     class HostileDiagnostics(dict[str, object]):
         def __bool__(self) -> bool:
             raise AssertionError("diagnostic truth protocol must not execute")
@@ -417,17 +425,11 @@ def test_public_projection_and_tool_result_reject_hostile_truth_protocols() -> N
         def items(self):
             raise AssertionError("diagnostic mapping protocol must not execute")
 
-    class HostileTruth:
-        def __bool__(self) -> bool:
-            raise AssertionError("tool result truth protocol must not execute")
-
     projection = public_safe_result_projection(
         message="failed",
         diagnostics=HostileDiagnostics({"detail": "private"}),
     )
-    tool_result = ToolCommandResult(
-        ok=HostileTruth(), tool_name="probe", message="failed"
-    )  # type: ignore[arg-type]
+    tool_result = ToolCommandResult(ok=invalid_ok, tool_name="probe", message="failed")
 
     assert projection.diagnostics == {}
     assert tool_result.ok is False

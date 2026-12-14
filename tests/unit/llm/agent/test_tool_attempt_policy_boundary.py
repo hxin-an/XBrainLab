@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -15,6 +16,7 @@ from XBrainLab.llm.agent.assembler import PromptToolPublication
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
     ToolAttemptAction,
     ToolAttemptCoordinator,
+    ToolAttemptDecision,
     ToolAttemptRequest,
 )
 from XBrainLab.llm.agent.verifier import VerificationResult
@@ -26,7 +28,7 @@ from XBrainLab.llm.tools.base import BaseTool
 from XBrainLab.llm.tools.result_contract import ToolCommandResult
 
 
-class _Probe:
+class _Probe(Mapping[str, BaseTool]):
     """Record admission order, including reads that must never happen."""
 
     def __init__(self, context, *, error=None, confirmation=False):
@@ -38,17 +40,34 @@ class _Probe:
             registry=self, verifier=self, context_source=self
         )
 
-    def get_context(self, name):
-        self.calls.append(("context", name))
+    def get_context(self, tool_name):
+        self.calls.append(("context", tool_name))
         return self.context
 
-    def verify_tool_call(self, proposal):
-        self.calls.append(("verify", proposal))
+    def verify_tool_call(self, tool_call):
+        self.calls.append(("verify", tool_call))
         return VerificationResult(self.error is None, self.error)
 
-    def get(self, name):
+    def __iter__(self):
+        if self.context is not None:
+            yield self.context.availability.tool_name
+
+    def __len__(self):
+        return int(self.context is not None)
+
+    def __getitem__(self, name: str) -> BaseTool:
         self.calls.append(("registry", name))
+        if self.context is None or name != self.context.availability.tool_name:
+            raise KeyError(name)
         return BaseTool(name, "Test tool", requires_confirmation=self.confirmation)
+
+
+def _blocked_result(
+    decision: ToolAttemptDecision, action: ToolAttemptAction
+) -> ToolCommandResult:
+    assert decision.action is action
+    assert decision.result is not None
+    return decision.result
 
 
 def _context(
@@ -122,12 +141,10 @@ def test_unpublished_actions_block_before_context_or_verifier(
         _request(name, text=text, publication=publication)
     )
     assert probe.calls == []
-    assert decision.action is ToolAttemptAction.PUBLICATION_BLOCKED
-    assert decision.result.error_type == (
-        "precondition" if reason else "tool_not_published"
-    )
-    assert decision.result.blocked_reason == reason
-    assert decision.result.diagnostics == {
+    result = _blocked_result(decision, ToolAttemptAction.PUBLICATION_BLOCKED)
+    assert result.error_type == ("precondition" if reason else "tool_not_published")
+    assert result.blocked_reason == reason
+    assert result.diagnostics == {
         "publication_generation": generation,
         "published_tool_count": len(published),
     }
@@ -148,9 +165,9 @@ def test_stale_prompt_generation_blocks_immediate_execution(name):
         _request(name, text="Run the requested action.")
     )
     assert probe.calls == [("context", name)]
-    assert decision.action is ToolAttemptAction.PUBLICATION_BLOCKED
-    assert decision.result.error_type == "stale_publication"
-    assert decision.result.diagnostics == {
+    result = _blocked_result(decision, ToolAttemptAction.PUBLICATION_BLOCKED)
+    assert result.error_type == "stale_publication"
+    assert result.diagnostics == {
         "prompt_generation": 21,
         "current_generation": 22,
     }
@@ -271,8 +288,8 @@ def test_unprovided_direct_method_is_rejected_without_execution(name, method, te
 def test_current_turn_values_cannot_bypass_verification(name, params, text):
     context = _context(name, command_name="preprocess")
     decision = _evaluate(context, text, params, error="schema mismatch")
-    assert decision.action is ToolAttemptAction.VERIFICATION_BLOCKED
-    assert decision.result.message == "schema mismatch"
+    result = _blocked_result(decision, ToolAttemptAction.VERIFICATION_BLOCKED)
+    assert result.message == "schema mismatch"
 
 
 @pytest.mark.parametrize(
@@ -287,15 +304,16 @@ def test_disabled_capability_returns_generation_bound_block_result(
 ):
     context = _context(name, enabled=False, command_name=command)
     decision = _evaluate(context, text, params)
-    assert decision.action is ToolAttemptAction.CAPABILITY_BLOCKED
-    assert decision.result.blocked_reason == "Dataset is not ready."
-    assert decision.result.diagnostics == {"publication_generation": 21}
+    result = _blocked_result(decision, ToolAttemptAction.CAPABILITY_BLOCKED)
+    assert result.blocked_reason == "Dataset is not ready."
+    assert result.diagnostics == {"publication_generation": 21}
 
 
 def test_long_running_capability_requires_confirmation_from_single_context():
     context = _context("start_training", command_name="train", long_running=True)
     decision = _evaluate(context, "Start training", {})
     assert decision.action is ToolAttemptAction.CONFIRMATION_REQUIRED
+    assert decision.context is not None
     assert decision.context.generation == 21
 
 
@@ -463,20 +481,20 @@ def test_schema_rejection_prevents_registry_and_confirmation_checks():
     decision = _evaluate(
         context, "Show current workflow state", {}, error="schema mismatch"
     )
-    assert decision.action is ToolAttemptAction.VERIFICATION_BLOCKED
-    assert decision.result.message == "schema mismatch"
-    assert decision.result.error_type == "input"
-    assert decision.result.state == {"state_reliable": True}
-    assert decision.result.capability == context.availability.to_dict()
-    assert decision.result.diagnostics == {"publication_generation": 17}
+    result = _blocked_result(decision, ToolAttemptAction.VERIFICATION_BLOCKED)
+    assert result.message == "schema mismatch"
+    assert result.error_type == "input"
+    assert result.state == {"state_reliable": True}
+    assert result.capability == context.availability.to_dict()
+    assert result.diagnostics == {"publication_generation": 17}
 
 
 def test_capability_block_prevents_registry_lookup():
     decision = _evaluate(
         _query_context(enabled=False), "Show current workflow state", {}
     )
-    assert decision.action is ToolAttemptAction.CAPABILITY_BLOCKED
-    assert decision.result.diagnostics["publication_generation"] == 17
+    result = _blocked_result(decision, ToolAttemptAction.CAPABILITY_BLOCKED)
+    assert result.diagnostics["publication_generation"] == 17
 
 
 def test_tool_and_backend_confirmation_metadata_share_one_boundary():
@@ -487,6 +505,7 @@ def test_tool_and_backend_confirmation_metadata_share_one_boundary():
         confirmation=True,
     )
     assert decision.action is ToolAttemptAction.CONFIRMATION_REQUIRED
+    assert decision.context is not None
     assert decision.context.generation == 17
 
 
@@ -501,8 +520,8 @@ def test_missing_context_fails_closed_without_controller_fallback():
         )
     )
     assert decision.action is ToolAttemptAction.CAPABILITY_BLOCKED
-    assert decision.context.policy_error is not None
-    assert decision.result.error_type == "runtime"
+    assert decision.context is not None and decision.context.policy_error is not None
+    assert decision.result is not None and decision.result.error_type == "runtime"
     assert probe.calls == [("context", "query_state"), ("verify", ("query_state", {}))]
 
 
@@ -516,8 +535,8 @@ def test_schema_rejection_does_not_rewrite_verifier_message_from_prompt(tmp_path
         {"source_path": str(eeg_path)},
         error="Missing required parameter(s): source_path",
     )
-    assert decision.action is ToolAttemptAction.VERIFICATION_BLOCKED
-    assert decision.result.message == "Required input: source_path"
+    result = _blocked_result(decision, ToolAttemptAction.VERIFICATION_BLOCKED)
+    assert result.message == "Required input: source_path"
 
 
 def test_admission_preserves_the_exact_proposal_and_detaches_parameters():
@@ -525,6 +544,7 @@ def test_admission_preserves_the_exact_proposal_and_detaches_parameters():
     command = _Probe(_query_context()).coordinator.admit_proposal(
         ("resample_data", params), execution_count=0, cancelled=False
     )
+    assert command is not None
     assert command == ("resample_data", {"rate": 128})
     assert command[1] is not params
 

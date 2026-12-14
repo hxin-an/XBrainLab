@@ -215,26 +215,41 @@ def test_failed_stop_retains_process_until_cleanup_retry(operation, stop_raises)
     assert lifecycle.has_active_process is False
 
 
+def _retrieve_once(
+    lifecycle: ProcessRAGRetrieverLifecycle, turn_id: int, *, expect_exit: bool
+):
+    callback_ready = threading.Event()
+    callbacks: list[tuple[int, str, str, str]] = []
+
+    def received(turn: int, query: str, features: str, error: str) -> None:
+        callbacks.append((turn, query, features, error))
+        callback_ready.set()
+
+    try:
+        assert lifecycle.start()
+        assert lifecycle.retrieve(turn_id, "query", received)
+        assert callback_ready.wait(timeout=_CALLBACK_WAIT_SECONDS)
+        if expect_exit:
+            assert not lifecycle.has_active_process
+    finally:
+        assert lifecycle.close() is True
+    assert not lifecycle.has_active_process
+    [result] = callbacks
+    return result
+
+
 def test_process_lifecycle_delivers_result_and_closes_without_child() -> None:
     lifecycle = ProcessRAGRetrieverLifecycle(
         process_target=_responsive_worker,
         retrieval_timeout_seconds=2.0,
         shutdown_wait_seconds=0.5,
     )
-    callback_ready = threading.Event()
-    callbacks: list[tuple[int, str, str, str]] = []
-
-    assert lifecycle.start()
-    assert lifecycle.retrieve(
+    assert _retrieve_once(lifecycle, 4, expect_exit=False) == (
         4,
         "query",
-        lambda *args: (callbacks.append(args), callback_ready.set()),
+        "features",
+        "",
     )
-    assert callback_ready.wait(timeout=_CALLBACK_WAIT_SECONDS)
-
-    assert callbacks == [(4, "query", "features", "")]
-    assert lifecycle.close() is True
-    assert lifecycle.has_active_process is False
 
 
 def test_process_lifecycle_timeout_terminates_stuck_child() -> None:
@@ -243,21 +258,9 @@ def test_process_lifecycle_timeout_terminates_stuck_child() -> None:
         retrieval_timeout_seconds=0.1,
         shutdown_wait_seconds=0.5,
     )
-    callback_ready = threading.Event()
-    callbacks: list[tuple[int, str, str, str]] = []
-
-    assert lifecycle.start()
-    assert lifecycle.retrieve(
-        5,
-        "query",
-        lambda *args: (callbacks.append(args), callback_ready.set()),
-    )
-    assert callback_ready.wait(timeout=_CALLBACK_WAIT_SECONDS)
-
-    assert callbacks[0][:3] == (5, "query", "")
-    assert "timed out" in callbacks[0][3]
-    assert lifecycle.has_active_process is False
-    assert lifecycle.close() is True
+    result = _retrieve_once(lifecycle, 5, expect_exit=True)
+    assert result[:3] == (5, "query", "")
+    assert "timed out" in result[3]
 
 
 def test_process_lifecycle_cancel_terminates_stuck_child_without_callback() -> None:
@@ -296,22 +299,9 @@ def test_process_initialization_failure_releases_pending_retrieval(worker, reaso
         else 20.0,
         shutdown_wait_seconds=0.5,
     )
-    callback_ready = threading.Event()
-    callbacks: list[tuple[int, str, str, str]] = []
-
-    assert lifecycle.start()
-    assert lifecycle.retrieve(
-        7,
-        "query",
-        lambda *args: (callbacks.append(args), callback_ready.set()),
-    )
-    assert callback_ready.wait(timeout=_CALLBACK_WAIT_SECONDS)
-
-    assert callbacks[0][:3] == (7, "query", "")
-    assert reason in callbacks[0][3].casefold()
-    assert lifecycle.has_active_process is False
-    assert lifecycle.close() is True
-    assert len(callbacks) == 1
+    result = _retrieve_once(lifecycle, 7, expect_exit=True)
+    assert result[:3] == (7, "query", "")
+    assert reason in result[3].casefold()
 
 
 def test_process_lifecycle_escalates_from_terminate_to_kill() -> None:

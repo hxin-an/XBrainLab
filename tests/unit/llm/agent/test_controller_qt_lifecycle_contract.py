@@ -6,17 +6,16 @@ import ast
 from pathlib import Path
 from threading import Event
 from time import monotonic
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from PyQt6 import sip
-from PyQt6.QtCore import QObject, Qt, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
 from tests.qt_lifecycle import close_controller_and_wait
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent import controller as controller_module
 from XBrainLab.llm.agent.controller import LLMController
-from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
 from XBrainLab.llm.agent.turn import (
     AssistantGenerationRequest,
     AssistantGenerationStopAcknowledgement,
@@ -37,16 +36,23 @@ WORKER_SOURCE = Path(__file__).parents[4] / "XBrainLab/llm/agent/worker.py"
 class _WorkerThreadBlocker(QObject):
     block_requested = pyqtSignal()
 
-    def __init__(self, entered: Event, release: Event) -> None:
+    def __init__(self, thread, *, block_at_exit=False) -> None:
         super().__init__()
-        self._entered = entered
-        self._release = release
-        self.block_requested.connect(self._block)
+        self.entered = Event()
+        self.release = Event()
+        # The finished signal runs in the exiting thread. Keep the slot there so
+        # only that thread waits, even while the GUI is observing the terminal.
+        self.moveToThread(thread)
+        if block_at_exit:
+            thread.finished.connect(self._block)
+        else:
+            self.block_requested.connect(self._block)
+        thread.finished.connect(self.deleteLater)
 
     @pyqtSlot()
     def _block(self) -> None:
-        self._entered.set()
-        self._release.wait(timeout=2)
+        self.entered.set()
+        self.release.wait(timeout=2)
 
 
 def _wait_for_exit(qtbot, thread):
@@ -114,24 +120,8 @@ def test_assistant_shutdown_source_forbids_nested_loops_and_blocking_waits() -> 
 def test_real_controller_close_completes_from_worker_and_thread_signals(qtbot) -> None:
     """The first close returns immediately; Qt terminals complete ownership."""
 
-    class _Retriever:
-        def __init__(self) -> None:
-            self.close_calls = 0
-
-        def close(self) -> None:
-            self.close_calls += 1
-
-    class _RagLifecycle:
-        def __init__(self) -> None:
-            self.close_calls = 0
-            self.retriever = _Retriever()
-
-        def close(self) -> bool:
-            self.close_calls += 1
-            return True
-
-    rag_lifecycle = _RagLifecycle()
-    controller = LLMController(Study(), rag_lifecycle=rag_lifecycle)  # type: ignore[arg-type]
+    rag_lifecycle = DeferredRagLifecycle([True])
+    controller = LLMController(Study(), rag_lifecycle=rag_lifecycle)
     worker = controller.worker
     thread = controller.worker_thread
     terminals = observe_shutdown(controller)
@@ -163,10 +153,7 @@ def test_real_qt_close_retries_failed_rag_cleanup(
     """RAG failure stays retryable while real QObject/QThread cleanup completes."""
 
     rag_lifecycle = DeferredRagLifecycle([first_close_outcome, True])
-    controller = LLMController(
-        Study(),
-        rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, rag_lifecycle),
-    )
+    controller = LLMController(Study(), rag_lifecycle=rag_lifecycle)
     worker = controller.worker
     thread = controller.worker_thread
     terminals = observe_shutdown(controller)
@@ -197,74 +184,79 @@ def test_real_qt_close_retries_failed_rag_cleanup(
     _wait_for_exit(qtbot, thread)
 
 
-def test_real_qt_shutdown_fences_late_rag_stop_and_new_typed_turn(qtbot) -> None:
-    """Shutdown cancels one deferred RAG turn before any later delivery can run."""
-
+@pytest.fixture
+def deferred_controller(qtbot):
+    """Always settle the live worker, including when a turn assertion fails."""
     rag_lifecycle = DeferredRagLifecycle([True])
-    controller = LLMController(
-        Study(),
-        rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, rag_lifecycle),
-    )
+    controller = LLMController(Study(), rag_lifecycle=rag_lifecycle)
     worker = controller.worker
     thread = controller.worker_thread
+    try:
+        assert isinstance(worker, AgentWorker)
+        assert worker.thread() is thread
+        yield controller, worker, rag_lifecycle
+    finally:
+        rag_lifecycle.permit_final_cleanup()
+        close_controller_and_wait(controller, qtbot)
+    assert worker is not None
+    qtbot.waitUntil(lambda: sip.isdeleted(worker), timeout=2_000)
+    _wait_for_exit(qtbot, thread)
+
+
+def _request_alpha_explanation(controller):
+    accepted = controller.handle_user_turn(
+        AssistantTurnRequest(
+            correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
+            text="Explain alpha rhythms.",
+        )
+    )
+    assert accepted.phase is AssistantTurnDeliveryPhase.ACCEPTED
+
+
+def test_real_qt_shutdown_fences_late_rag_stop_and_new_typed_turn(
+    qtbot, deferred_controller
+) -> None:
+    """Shutdown cancels one deferred RAG turn before any later delivery can run."""
+
+    controller, _, rag_lifecycle = deferred_controller
     turn_terminals: list[AssistantTurnTerminal] = []
     generation_requests: list[object] = []
     shutdown_terminals = observe_shutdown(controller)
     controller.turn_finished.connect(turn_terminals.append)
     controller.sig_generate.connect(generation_requests.append)
 
-    try:
-        assert isinstance(worker, AgentWorker)
-        assert worker.thread() is thread
-        accepted = controller.handle_user_turn(
-            AssistantTurnRequest(
-                correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-                text="Explain alpha rhythms.",
-            )
+    _request_alpha_explanation(controller)
+    assert rag_lifecycle.pending_result_count == 1
+
+    assert controller.close() is False
+    rejected = controller.handle_user_turn(
+        AssistantTurnRequest(
+            correlation=AssistantTurnCorrelation(generation=2, turn_id=2),
+            text="This command must be rejected during cleanup.",
         )
-        assert accepted.phase is AssistantTurnDeliveryPhase.ACCEPTED
-        assert rag_lifecycle.pending_result_count == 1
+    )
+    assert rejected.phase is AssistantTurnDeliveryPhase.REJECTED
+    assert rejected.message == "Assistant controller is closing."
 
-        assert controller.close() is False
-        rejected = controller.handle_user_turn(
-            AssistantTurnRequest(
-                correlation=AssistantTurnCorrelation(generation=2, turn_id=2),
-                text="This command must be rejected during cleanup.",
-            )
-        )
-        assert rejected.phase is AssistantTurnDeliveryPhase.REJECTED
-        assert rejected.message == "Assistant controller is closing."
+    rag_lifecycle.complete(features="late context")
+    controller.stop_generation()
+    qtbot.waitUntil(lambda: bool(shutdown_terminals), timeout=2_000)
 
-        rag_lifecycle.complete(features="late context")
-        controller.stop_generation()
-        qtbot.waitUntil(lambda: bool(shutdown_terminals), timeout=2_000)
-
-        assert shutdown_terminals == [(True, "")]
-        assert rag_lifecycle.cancelled_turn_ids == [1]
-        assert generation_requests == []
-        assert [terminal.outcome for terminal in turn_terminals] == [
-            "shutdown_cancelled",
-            "rejected_closing",
-        ]
-    finally:
-        rag_lifecycle.permit_final_cleanup()
-        close_controller_and_wait(controller, qtbot)
-
-    assert worker is not None
-    qtbot.waitUntil(lambda: sip.isdeleted(worker), timeout=2_000)
-    _wait_for_exit(qtbot, thread)
+    assert shutdown_terminals == [(True, "")]
+    assert rag_lifecycle.cancelled_turn_ids == [1]
+    assert generation_requests == []
+    assert [terminal.outcome for terminal in turn_terminals] == [
+        "shutdown_cancelled",
+        "rejected_closing",
+    ]
 
 
-def test_real_qt_shutdown_supersedes_a_pending_worker_stop_ack(qtbot) -> None:
+def test_real_qt_shutdown_supersedes_a_pending_worker_stop_ack(
+    qtbot, deferred_controller
+) -> None:
     """A real worker's delayed cancellation acknowledgement cannot reopen shutdown."""
 
-    rag_lifecycle = DeferredRagLifecycle([True])
-    controller = LLMController(
-        Study(),
-        rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, rag_lifecycle),
-    )
-    worker = controller.worker
-    thread = controller.worker_thread
+    controller, worker, rag_lifecycle = deferred_controller
     pending_stop_acks: list[AssistantGenerationStopAcknowledgement] = []
     terminals: list[AssistantTurnTerminal] = []
     ack_capture_connected = False
@@ -272,16 +264,8 @@ def test_real_qt_shutdown_supersedes_a_pending_worker_stop_ack(qtbot) -> None:
     controller.turn_finished.connect(terminals.append)
 
     try:
-        assert isinstance(worker, AgentWorker)
-        assert worker.thread() is thread
         controller._sig_dispatch_generation.disconnect()
-        accepted = controller.handle_user_turn(
-            AssistantTurnRequest(
-                correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-                text="Explain alpha rhythms.",
-            )
-        )
-        assert accepted.phase is AssistantTurnDeliveryPhase.ACCEPTED
+        _request_alpha_explanation(controller)
         rag_lifecycle.complete(features="late context")
         generation_id = controller._turn_orchestrator.active_generation_id
         assert generation_id is not None
@@ -313,11 +297,6 @@ def test_real_qt_shutdown_supersedes_a_pending_worker_stop_ack(qtbot) -> None:
             worker.generation_stop_finished.connect(
                 controller._on_generation_stop_finished
             )
-        rag_lifecycle.permit_final_cleanup()
-        close_controller_and_wait(controller, qtbot)
-
-    qtbot.waitUntil(lambda: sip.isdeleted(worker), timeout=2_000)
-    _wait_for_exit(qtbot, thread)
 
 
 def test_controller_terminal_waits_for_native_cleanup_after_finished(qtbot) -> None:
@@ -326,23 +305,20 @@ def test_controller_terminal_waits_for_native_cleanup_after_finished(qtbot) -> N
     controller = LLMController(Study())
     worker = controller.worker
     thread = controller.worker_thread
-    entered = Event()
-    release = Event()
-    blocker = _WorkerThreadBlocker(entered, release)
-    thread.finished.connect(blocker._block, Qt.ConnectionType.DirectConnection)
+    blocker = _WorkerThreadBlocker(thread, block_at_exit=True)
     terminals = observe_shutdown(controller)
 
     try:
         assert controller.close() is False
-        qtbot.waitUntil(entered.is_set, timeout=1_000)
+        qtbot.waitUntil(blocker.entered.is_set, timeout=1_000)
         qtbot.wait(25)
-        assert not release.is_set()
+        assert not blocker.release.is_set()
         assert terminals == []
         assert controller.shutdown_in_progress
         assert controller.worker is worker
         assert controller.close() is False
     finally:
-        release.set()
+        blocker.release.set()
         assert thread.wait(2_000)
         qtbot.waitUntil(lambda: terminals == [(True, "")], timeout=2_000)
 
@@ -362,13 +338,7 @@ def test_shutdown_timeout_stays_pending_until_the_native_thread_exits(
     worker = controller.worker
     assert worker is not None
     thread = controller.worker_thread
-    entered = Event()
-    release = Event()
-    blocker = _WorkerThreadBlocker(entered, release)
-    blocker.moveToThread(thread)
-    thread.finished.connect(blocker.deleteLater)
-    blocker.block_requested.emit()
-    assert entered.wait(timeout=1)
+    blocker = _WorkerThreadBlocker(thread)
 
     late_statuses: list[str] = []
     late_runtime_snapshots: list[Any] = []
@@ -377,6 +347,8 @@ def test_shutdown_timeout_stays_pending_until_the_native_thread_exits(
     controller.runtime_state_changed.connect(late_runtime_snapshots.append)
 
     try:
+        blocker.block_requested.emit()
+        assert blocker.entered.wait(timeout=1)
         assert controller.close() is False
         qtbot.waitUntil(lambda: bool(terminals), timeout=2_000)
 
@@ -394,7 +366,9 @@ def test_shutdown_timeout_stays_pending_until_the_native_thread_exits(
         assert late_runtime_snapshots == []
         assert terminals == [terminals[0]]
     finally:
-        release.set()
+        blocker.release.set()
+        if not controller.shutdown_in_progress:
+            controller.close()
         _wait_for_exit(qtbot, thread)
 
     qtbot.waitUntil(lambda: len(terminals) == 2, timeout=2_000)

@@ -1,12 +1,45 @@
 """Deterministic retrieval and shutdown observation for real Qt controllers."""
 
-from collections.abc import Callable
 from typing import Any
 
+from tests.qt_lifecycle import EmptyRagLifecycle
+from XBrainLab.llm.agent.rag_process_lifecycle import RAGResultCallback
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
     ToolAttemptAction,
     ToolAttemptDecision,
 )
+from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.llm.core.runtime_selection import (
+    AssistantRuntimeLaunchResolver,
+    AssistantRuntimeLaunchSpec,
+)
+
+
+def runtime_launch_spec(
+    model_id: str | None = None,
+    *,
+    fallback_reason: str | None = None,
+) -> AssistantRuntimeLaunchSpec:
+    requested_model = model_id or LLMConfig.default_local_model_id()
+
+    class TestConfig(LLMConfig):
+        def has_local_model_cache(self, model_name: str | None = None) -> bool:
+            return model_name == requested_model
+
+        def missing_local_runtime_packages(self) -> list[str]:
+            return []
+
+        def local_backend_cpu_fallback_reason(self) -> str | None:
+            return fallback_reason
+
+    config = TestConfig(
+        model_name=requested_model,
+        device="cuda" if fallback_reason else "cpu",
+        load_in_4bit=bool(fallback_reason),
+    )
+    resolution = AssistantRuntimeLaunchResolver().resolve(config)
+    assert resolution.launch_spec is not None
+    return resolution.launch_spec
 
 
 def confirmation_decision(name: str, params: dict[str, Any]) -> ToolAttemptDecision:
@@ -23,18 +56,26 @@ def observe_shutdown(controller):
     return terminals
 
 
-class DeferredRagLifecycle:
+class _Retriever:
+    """The controller may close the lifecycle but must never close its retriever."""
+
+    def __init__(self):
+        self.close_calls = 0
+
+    def close(self):
+        self.close_calls += 1
+
+
+class DeferredRagLifecycle(EmptyRagLifecycle):
     """External RAG seam that leaves completion timing under the test's control."""
 
-    retriever = object()
-
     def __init__(self, close_outcomes: list[bool | BaseException]) -> None:
+        super().__init__()
+        self.retriever = _Retriever()
         self._close_outcomes = close_outcomes
         self.close_calls = 0
         self.cancelled_turn_ids: list[int] = []
-        self._callbacks: list[
-            tuple[int, str, Callable[[int, str, str, str], None]]
-        ] = []
+        self._callbacks: list[tuple[int, str, RAGResultCallback]] = []
 
     @property
     def pending_result_count(self) -> int:
@@ -43,13 +84,13 @@ class DeferredRagLifecycle:
     def retrieve(
         self,
         turn_id: int,
-        query: str,
-        callback: Callable[[int, str, str, str], None],
+        query_text: str,
+        callback: RAGResultCallback,
         *,
         allowed_tool_names: frozenset[str] | None = None,
     ) -> bool:
         del allowed_tool_names
-        self._callbacks.append((turn_id, query, callback))
+        self._callbacks.append((turn_id, query_text, callback))
         return True
 
     def cancel_retrieval(self, turn_id: int) -> bool:

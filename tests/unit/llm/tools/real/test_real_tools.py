@@ -5,7 +5,11 @@ from __future__ import annotations
 from tests.unit.llm.tools.real.dispatch import dispatch_ui_tool
 from XBrainLab.backend.application.commands import CommandName
 from XBrainLab.llm.tools import tool_catalog
-from XBrainLab.llm.tools.result_contract import UiRequest, UiRequestKind
+from XBrainLab.llm.tools.result_contract import (
+    ToolCommandResult,
+    UiRequest,
+    UiRequestKind,
+)
 
 _TARGET_GUI_HANDOFFS = {
     "import_eeg_data": (CommandName.SCAN_SOURCE, ()),
@@ -57,6 +61,7 @@ def test_switch_panel_dispatches_optional_subview_and_rejects_missing_panel():
     )
     failure = dispatch_ui_tool("switch_panel", {})
     assert not failure.success
+    assert isinstance(failure.result, ToolCommandResult)
     assert failure.result.error_type == "input"
     assert (
         failure.result.message

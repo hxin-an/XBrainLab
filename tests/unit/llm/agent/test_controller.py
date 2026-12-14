@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 
 from tests.assistant_runtime import ready_local_runtime
-from tests.qt_lifecycle import EmptyRagLifecycle
+from tests.qt_lifecycle import EmptyRagLifecycle, close_controller_and_wait
 from tests.split_data import configured_trial_split
 from tests.unit.llm.examples import with_loaded_recording
 from XBrainLab.backend.application import (
@@ -36,6 +36,7 @@ from XBrainLab.llm.agent.confirmation import (
     AgentConfirmationResolution,
     AgentConfirmationResolutionStatus,
 )
+from XBrainLab.llm.agent.controller import LLMController
 from XBrainLab.llm.agent.interaction import (
     AgentInteractionOutcome,
     AgentInteractionStatus,
@@ -77,10 +78,6 @@ from XBrainLab.llm.agent.ui_handoff import (
 )
 from XBrainLab.llm.agent.verifier import VerificationResult
 from XBrainLab.llm.core.config import LLMConfig
-from XBrainLab.llm.core.runtime_selection import (
-    AssistantRuntimeLaunchResolver,
-    AssistantRuntimeLaunchSpec,
-)
 from XBrainLab.llm.tools import application_surface
 from XBrainLab.llm.tools.application_surface import (
     CapabilityPolicyUnavailableError,
@@ -95,19 +92,7 @@ from XBrainLab.llm.tools.result_contract import (
 )
 from XBrainLab.product_language import tool_action_label
 
-from .controller_support import DeferredRagLifecycle
-
-
-def _runtime_launch_spec(model_id: str | None = None) -> AssistantRuntimeLaunchSpec:
-    selected_model = model_id or LLMConfig.default_local_model_id()
-    config = LLMConfig(model_name=selected_model, device="cpu")
-    config.has_local_model_cache = lambda candidate=None: (  # type: ignore[method-assign]
-        candidate == selected_model
-    )
-    config.missing_local_runtime_packages = list  # type: ignore[method-assign]
-    resolution = AssistantRuntimeLaunchResolver().resolve(config)
-    assert resolution.launch_spec is not None
-    return resolution.launch_spec
+from .controller_support import DeferredRagLifecycle, runtime_launch_spec
 
 
 def _response(tool_name, parameters):
@@ -253,7 +238,8 @@ def _resolve_confirmation(ctrl: Any, *, approved: bool) -> AgentConfirmationRequ
     return request
 
 
-def _publish_tool(ctrl: Any, name: str, generation: int = 1) -> None:
+def _publish_tool(ctrl: Any, name: str, generation: int | None = 1) -> None:
+    assert generation is not None
     ctrl._turn_orchestrator.set_active_publication(
         PromptToolPublication(
             tool_names=frozenset({name}), backend_generation=generation
@@ -262,23 +248,30 @@ def _publish_tool(ctrl: Any, name: str, generation: int = 1) -> None:
 
 
 def _set_context_reader(
-    ctrl: Any,
+    ctrl,
+    context: ToolAvailabilityContext | CapabilityPolicyUnavailableError | None = None,
     *,
-    return_value: Any | None = None,
-    side_effect: Any | None = None,
-) -> MagicMock:
-    """Install an explicit context source at the extracted policy boundary."""
-    source = SimpleNamespace()
-    source.get_context = MagicMock(
-        return_value=return_value,
-        side_effect=side_effect,
+    refreshed: ToolAvailabilityContext | None = None,
+) -> list[str]:
+    """Record policy reads, optionally returning a different snapshot on approval."""
+    reads: list[str] = []
+
+    def get_context(tool_name: str) -> ToolAvailabilityContext:
+        reads.append(tool_name)
+        if isinstance(context, CapabilityPolicyUnavailableError):
+            raise context
+        if refreshed is not None and len(reads) > 1:
+            return refreshed
+        return context if context is not None else _enabled_tool_context(tool_name)
+
+    ctrl._tool_attempt_coordinator._context_source = SimpleNamespace(
+        get_context=get_context
     )
-    ctrl._tool_attempt_coordinator._context_source = source
-    return source.get_context
+    return reads
 
 
 def _evaluate_policy(ctrl: Any, tool_name: str, context: Any) -> ToolAttemptDecision:
-    _set_context_reader(ctrl, return_value=context)
+    _set_context_reader(ctrl, context)
     return ctrl._tool_attempt_coordinator.evaluate(
         ToolAttemptRequest(
             command_name=tool_name,
@@ -286,14 +279,6 @@ def _evaluate_policy(ctrl: Any, tool_name: str, context: Any) -> ToolAttemptDeci
             publication=ctrl._turn_orchestrator.active_publication,
             latest_user_text=ctrl._conversation.latest_user_request_text(),
         )
-    )
-
-
-def _tool_context(availability: Any):
-    return ToolAvailabilityContext(
-        availability=availability,
-        state={"pipeline_stage": "empty"},
-        generation=1,
     )
 
 
@@ -423,17 +408,21 @@ def _use_rag_probe(ctrl: Any):
     return lifecycle
 
 
+class _ObservedController(LLMController):
+    observed: SimpleNamespace
+
+
 @pytest.fixture
-def idle_controller(qtbot):
-    """Use real Qt outputs while replacing the model and its thread."""
+def idle_controller(qtbot, monkeypatch):
+    """Keep the native worker lifecycle and drive model responses from the tests."""
 
-    with (
-        patch("XBrainLab.llm.agent.controller.QThread"),
-        patch("XBrainLab.llm.agent.controller.AgentWorker"),
-    ):
-        from XBrainLab.llm.agent.controller import LLMController
-
-        c = LLMController(SimpleNamespace(), rag_lifecycle=EmptyRagLifecycle())
+    c = _ObservedController(SimpleNamespace(), rag_lifecycle=EmptyRagLifecycle())
+    try:
+        # Disconnect model work before delivering any request. Shutdown stays wired.
+        c.sig_initialize.disconnect()
+        c.sig_reinit.disconnect()
+        c._sig_dispatch_generation.disconnect()
+        c.sig_cancel_generation.disconnect()
         events_by_signal = {}
         for name in (
             "response_presentation_ready",
@@ -460,6 +449,16 @@ def idle_controller(qtbot):
         c.observed.processing_finished = []
         c.processing_finished.connect(lambda: c.observed.processing_finished.append(()))
         yield c
+    finally:
+        # The finished signal can precede native thread exit. Probe again on the
+        # next timer tick without changing the shutdown deadline or success gate.
+        monkeypatch.setattr(
+            "XBrainLab.llm.agent.controller.WORKER_SHUTDOWN_RETRY_INTERVAL_MS", 1
+        )
+        with qtbot.waitSignal(c.shutdown_finished, timeout=2_000) as terminal:
+            assert c.close() is False
+        assert terminal.args == [True, ""]
+        assert c.worker is None and c.close() is True
         c.deleteLater()
         qtbot.wait(0)
 
@@ -470,9 +469,7 @@ def ctrl(idle_controller):
     idle_controller._turn_orchestrator.bind_correlation(
         AssistantTurnCorrelation(generation=1, turn_id=1)
     )
-    _set_context_reader(
-        idle_controller, side_effect=lambda name: _enabled_tool_context(name)
-    )
+    _set_context_reader(idle_controller)
     idle_controller.observed.turn_metrics = idle_controller.metrics.start_turn()
     return idle_controller
 
@@ -638,9 +635,7 @@ class TestHandleUserInput:
 def test_handle_user_input_does_not_block_qt_event_loop_during_rag(qtbot):
     from PyQt6.QtCore import QTimer
 
-    from tests.qt_lifecycle import close_controller_and_wait
     from tests.unit.llm.agent.test_rag_process_lifecycle import _stuck_worker
-    from XBrainLab.llm.agent.controller import LLMController
     from XBrainLab.llm.agent.rag_process_lifecycle import (
         ProcessRAGRetrieverLifecycle,
     )
@@ -1336,18 +1331,16 @@ class TestProcessToolCalls:
         self, ctrl, command, params, outcome, terminal
     ):
         context = _enabled_tool_context(command, generation=12)
-        context_reader = _set_context_reader(ctrl, return_value=context)
+        reads = _set_context_reader(ctrl, context)
         ctrl._tool_execution_coordinator.execute = MagicMock(return_value=outcome)
         correlation = ctrl._active_turn_correlation()
         _publish_tool(ctrl, command, context.generation)
-        ctrl._process_tool_call(
-            (command, params), json.dumps({"tool_name": command, "parameters": params})
-        )
+        ctrl._process_tool_call((command, params), _response(command, params))
 
         ctrl._tool_execution_coordinator.execute.assert_called_once_with(
             command, params, context=context, expected_publication_generation=None
         )
-        context_reader.assert_called_once_with(command)
+        assert reads == [command]
         assert not ctrl.observed.sig_generate
         assert not ctrl.observed.workflow_ui_handoff_requested
         assert ctrl.observed.turn_finished == [
@@ -1495,7 +1488,7 @@ def test_controller_preserves_exact_proposal_and_detaches_parameters(
 # --- set_model ---
 class TestSetModel:
     def test_preserves_approved_local_model_identifier(self, ctrl):
-        spec = _runtime_launch_spec(LLMConfig.default_local_model_id())
+        spec = runtime_launch_spec(LLMConfig.default_local_model_id())
 
         ctrl.set_model(spec)
 
@@ -1509,7 +1502,7 @@ class TestSetModel:
 
 
 def test_initialize_forwards_the_exact_launch_spec(ctrl):
-    spec = _runtime_launch_spec()
+    spec = runtime_launch_spec()
 
     ctrl.initialize(spec)
 
@@ -1676,9 +1669,7 @@ class TestExecuteDebugTool:
     def test_unprovided_reference_method_never_executes(self, ctrl):
         ctrl._append_history("user", "Set the EEG reference.")
         _publish_tool(ctrl, "set_reference", generation=17)
-        _set_context_reader(
-            ctrl, return_value=_enabled_tool_context("set_reference", generation=17)
-        )
+        _set_context_reader(ctrl, _enabled_tool_context("set_reference", generation=17))
         ctrl.current_response = _response("set_reference", {"method": "average"})
         ctrl.is_processing = True
         ctrl._turn_orchestrator.active_generation_id = 127
@@ -1698,7 +1689,7 @@ class TestExecuteDebugTool:
                 context.availability, enabled=False, reasons=("Import is unavailable.",)
             ),
         )
-        _set_context_reader(ctrl, return_value=blocked)
+        _set_context_reader(ctrl, blocked)
         ctrl._process_tool_call(
             ("import_eeg_data", {}), _response("import_eeg_data", {})
         )
@@ -1714,7 +1705,7 @@ class TestExecuteDebugTool:
         context = _enabled_tool_context(
             "import_eeg_data", generation=17, confirmation=True
         )
-        _set_context_reader(ctrl, return_value=context)
+        _set_context_reader(ctrl, context)
         ctrl._process_tool_call(
             ("import_eeg_data", {}), _response("import_eeg_data", {})
         )
@@ -1781,7 +1772,7 @@ class TestExecuteDebugTool:
         context = _enabled_tool_context(
             name, generation=generation, confirmation=backend_confirmation
         )
-        _set_context_reader(ctrl, return_value=context)
+        _set_context_reader(ctrl, context)
         ctrl.registry[name] = BaseTool(
             name,
             ctrl.registry[name].description,
@@ -1811,7 +1802,7 @@ class TestExecuteDebugTool:
         )
         _set_context_reader(
             ctrl,
-            return_value=_enabled_tool_context("apply_bandpass_filter"),
+            _enabled_tool_context("apply_bandpass_filter"),
         )
         acknowledgement = ctrl.execute_debug_tool(request)
         assert not ctrl.is_processing
@@ -1841,10 +1832,6 @@ class TestExecuteDebugTool:
         messages = [f"completed-{index}" for index in range(1, len(calls) + 1)]
         ctrl._tool_execution_coordinator.execute = MagicMock(
             side_effect=[_tool_outcome(message) for message in messages]
-        )
-        _set_context_reader(
-            ctrl,
-            side_effect=lambda tool_name: _enabled_tool_context(tool_name),
         )
         for index, (tool_name, params) in enumerate(calls, start=1):
             ctrl._turn_orchestrator.correlation = None
@@ -1880,7 +1867,7 @@ class TestExecuteDebugTool:
             state={"pipeline_stage": "empty"},
             generation=42,
         )
-        _set_context_reader(ctrl, return_value=context)
+        _set_context_reader(ctrl, context)
         ctrl.registry["start_training"] = BaseTool(
             "start_training",
             "Start the configured training run.",
@@ -2024,7 +2011,7 @@ class TestOnUserConfirmed:
         params = {} if changed else {"append": True}
         pending = _pending_training_resource_confirmation(ctrl, params=params.copy())
         context = _assert_training_resource_context(pending.context)
-        _set_context_reader(ctrl, return_value=context)
+        _set_context_reader(ctrl, context)
         _begin_confirmation(ctrl, pending)
         if changed:
             preflight = _training_resource_preflight(batch_size=64, receipt_suffix="2")
@@ -2076,9 +2063,7 @@ class TestOnUserConfirmed:
         pending = _pending_training_resource_confirmation(ctrl)
         context = _assert_training_resource_context(pending.context)
         assert context.generation is not None
-        _set_context_reader(
-            ctrl, return_value=replace(context, generation=context.generation + 1)
-        )
+        _set_context_reader(ctrl, replace(context, generation=context.generation + 1))
         pair = _begin_confirmation(ctrl, pending)
         _assert_stale_confirmation(ctrl, pair.request, context.generation + 1)
 
@@ -2087,7 +2072,7 @@ class TestOnUserConfirmed:
         ctrl,
     ):
         context = _enabled_tool_context("start_training", generation=33)
-        _set_context_reader(ctrl, return_value=context)
+        _set_context_reader(ctrl, context)
         resource_warning = ToolCommandResult(
             ok=False,
             tool_name="start_training",
@@ -2178,7 +2163,7 @@ class TestOnUserConfirmed:
             ctrl,
             _pending_decision("start_training", {}, context=prompt_context),
         )
-        _set_context_reader(ctrl, return_value=prompt_context)
+        _set_context_reader(ctrl, prompt_context)
         resource_warning = ToolCommandResult(
             ok=False,
             tool_name="start_training",
@@ -2224,7 +2209,7 @@ class TestOnUserConfirmed:
         self, ctrl, command, generation, response
     ):
         context = _enabled_tool_context(command, generation=generation)
-        reader = _set_context_reader(ctrl, return_value=context)
+        reads = _set_context_reader(ctrl, context)
         _begin_confirmation(ctrl, _pending_decision(command, {}, context=context))
         execute = ctrl._tool_execution_coordinator.execute = MagicMock(
             return_value=response
@@ -2252,7 +2237,7 @@ class TestOnUserConfirmed:
             )
         ]
         execute.assert_called_once()
-        reader.assert_called_once_with(command)
+        assert reads == [command]
         assert len(ctrl.observed.turn_finished) == 1
         assert len(ctrl.observed.processing_finished) == 1
         assert all(
@@ -2562,7 +2547,7 @@ class TestOnUserConfirmed:
         _begin_confirmation(ctrl, pending, request)
         _set_context_reader(
             ctrl,
-            return_value=_enabled_tool_context("reset_preprocess", generation=54),
+            _enabled_tool_context("reset_preprocess", generation=54),
         )
         _assert_stale_confirmation(ctrl, request, 54)
 
@@ -2638,7 +2623,7 @@ class TestOnUserConfirmed:
             ),
         )
         _begin_confirmation(ctrl, pending, request)
-        _set_context_reader(ctrl, return_value=current)
+        _set_context_reader(ctrl, current)
         if change != "progress":
             _assert_stale_confirmation(ctrl, request, current.generation)
             return
@@ -2739,8 +2724,10 @@ class TestProcessToolCallsConfirmation:
         self, ctrl, name, description, generation, requires_confirmation, policy
     ):
         availability = ToolAvailability(tool_name=name, enabled=True, **policy)
-        context = replace(_tool_context(availability), generation=generation)
-        reader = _set_context_reader(ctrl, return_value=context)
+        context = ToolAvailabilityContext(
+            availability, {"pipeline_stage": "empty"}, generation
+        )
+        reads = _set_context_reader(ctrl, context)
         ctrl.registry[name] = BaseTool(
             name, description, requires_confirmation=requires_confirmation
         )
@@ -2755,7 +2742,7 @@ class TestProcessToolCallsConfirmation:
             destructive=availability.destructive,
         )
         assert pending.context is context
-        reader.assert_called_once_with(name)
+        assert reads == [name]
         _assert_no_execution(ctrl)
 
     def test_confirmed_execution_uses_fresh_context_for_same_publication(self, ctrl):
@@ -2766,10 +2753,7 @@ class TestProcessToolCallsConfirmation:
         current_context = _enabled_tool_context(
             "reset_preprocessing", generation=41, confirmation=True
         )
-        context_reader = _set_context_reader(
-            ctrl,
-            side_effect=[prompt_context, current_context],
-        )
+        reads = _set_context_reader(ctrl, prompt_context, refreshed=current_context)
         ctrl._tool_execution_coordinator.execute = MagicMock(
             return_value=_tool_outcome("Preprocessing reset.")
         )
@@ -2781,10 +2765,7 @@ class TestProcessToolCallsConfirmation:
         assert pending.context is prompt_context
         _resolve_confirmation(ctrl, approved=True)
 
-        assert context_reader.call_args_list == [
-            call("reset_preprocessing"),
-            call("reset_preprocessing"),
-        ]
+        assert reads == ["reset_preprocessing", "reset_preprocessing"]
         execution_kwargs = ctrl._tool_execution_coordinator.execute.call_args.kwargs
         assert execution_kwargs["context"] is current_context
         assert execution_kwargs["context"] is not prompt_context
@@ -2806,10 +2787,7 @@ class TestProcessToolCallsConfirmation:
             "start_training",
             generation=publication_generation,
         )
-        context_reader = _set_context_reader(
-            ctrl,
-            side_effect=[attempt_context, current_context],
-        )
+        reads = _set_context_reader(ctrl, attempt_context, refreshed=current_context)
 
         with patch(
             "XBrainLab.llm.agent.tool_execution_coordinator."
@@ -2826,10 +2804,7 @@ class TestProcessToolCallsConfirmation:
             # Study must still win at the ApplicationService admission boundary.
             _resolve_confirmation(ctrl, approved=True)
 
-        assert context_reader.call_args_list == [
-            call("start_training"),
-            call("start_training"),
-        ]
+        assert reads == ["start_training", "start_training"]
         execute_surface.assert_called_once()
         assert execute_surface.call_args.kwargs["availability"] is (
             current_context.availability
@@ -2859,12 +2834,12 @@ class TestProcessToolCallsConfirmation:
             state=state,
             generation=43,
         )
-        context_reader = _set_context_reader(ctrl, return_value=context)
+        reads = _set_context_reader(ctrl, context)
 
         _publish_tool(ctrl, "start_training", context.generation)
         ctrl._process_tool_call(("start_training", {}), "json")
 
-        context_reader.assert_called_once_with("start_training")
+        assert reads == ["start_training"]
         _assert_no_execution(ctrl)
         _assert_terminal(ctrl, "blocked")
         result = blocked_attempt.call_args.args[1]
@@ -2880,7 +2855,7 @@ class TestProcessToolCallsConfirmation:
             }
         ]
         context = _enabled_tool_context("apply_bandpass_filter", generation=44)
-        context_reader = _set_context_reader(ctrl, return_value=context)
+        reads = _set_context_reader(ctrl, context)
         ctrl._tool_execution_coordinator.execute = MagicMock(
             return_value=_tool_outcome("done")
         )
@@ -2897,7 +2872,7 @@ class TestProcessToolCallsConfirmation:
             context=context,
             expected_publication_generation=None,
         )
-        context_reader.assert_called_once_with("apply_bandpass_filter")
+        assert reads == ["apply_bandpass_filter"]
         _assert_terminal(ctrl, "completed")
 
 
@@ -2947,7 +2922,7 @@ class TestPipelineGate:
             state=state,
             generation=17,
         )
-        context_reader = _set_context_reader(ctrl, return_value=expected_context)
+        reads = _set_context_reader(ctrl, expected_context)
 
         block = ctrl._tool_attempt_coordinator.context_for("start_training")
         result = ctrl._tool_attempt_coordinator.blocked_result(
@@ -2955,7 +2930,7 @@ class TestPipelineGate:
             block,
         )
 
-        context_reader.assert_called_once_with("start_training")
+        assert reads == ["start_training"]
         assert block is expected_context
         assert result.state == state
         assert result.capability == availability.to_dict()
@@ -2964,7 +2939,7 @@ class TestPipelineGate:
     def test_unavailable_capability_policy_fails_closed(self, ctrl):
         _set_context_reader(
             ctrl,
-            side_effect=CapabilityPolicyUnavailableError("policy missing"),
+            CapabilityPolicyUnavailableError("policy missing"),
         )
         result = ctrl._tool_attempt_coordinator.context_for("apply_bandpass_filter")
 
@@ -2978,13 +2953,13 @@ class TestPipelineGate:
         self, ctrl
     ):
         context = _enabled_tool_context("start_training", generation=34)
-        assert context.state["pipeline_stage"] == "empty"
+        assert context.state is not None and context.state["pipeline_stage"] == "empty"
         _publish_tool(ctrl, "query_state", generation=34)
-        reader = _set_context_reader(ctrl, return_value=context)
+        reads = _set_context_reader(ctrl, context)
 
         actual = ctrl._tool_attempt_coordinator.context_for("start_training")
 
-        reader.assert_called_once_with("start_training")
+        assert reads == ["start_training"]
         assert actual is context
         assert actual.availability.enabled is True
 

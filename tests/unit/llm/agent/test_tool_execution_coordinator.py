@@ -37,6 +37,18 @@ class _HeadlessContext:
         self.application_service = object()
 
 
+def _executor(study, events, *, registry=None, metrics=None, statuses=None):
+    """Keep starts and completions in delivery order, separate from status copy."""
+    return ToolExecutionCoordinator(
+        study,
+        tool_catalog() if registry is None else registry,
+        metrics if metrics is not None else AgentMetricsTracker(),
+        emit_status=statuses.append if statuses is not None else lambda _text: None,
+        emit_application_command_started=lambda: events.append("started"),
+        emit_application_command_completed=events.append,
+    )
+
+
 def _enabled_context(tool_name: str) -> ToolAvailabilityContext:
     return ToolAvailabilityContext(
         availability=ToolAvailability(
@@ -55,17 +67,12 @@ def _enabled_context(tool_name: str) -> ToolAvailabilityContext:
 
 def test_unknown_tool_name_is_redacted_from_status_metrics_and_payload() -> None:
     private_tool_name = "/srv/private/patient-Jane/session.edf"
-    registry = {}
     metrics = AgentMetricsTracker()
     current_turn = metrics.start_turn()
     statuses: list[str] = []
-    coordinator = ToolExecutionCoordinator(
-        object(),
-        registry,
-        metrics,
-        emit_status=statuses.append,
-        emit_application_command_started=lambda: None,
-        emit_application_command_completed=lambda _result: None,
+    events = []
+    coordinator = _executor(
+        object(), events, registry={}, metrics=metrics, statuses=statuses
     )
 
     outcome = coordinator.execute(
@@ -76,6 +83,7 @@ def test_unknown_tool_name_is_redacted_from_status_metrics_and_payload() -> None
 
     assert outcome.success is False
     assert isinstance(outcome.result, ToolCommandResult)
+    assert not events
     public_outputs = (
         statuses[0],
         format_tool_output(outcome.result.tool_name, outcome.success, outcome.result),
@@ -97,16 +105,8 @@ def test_all_mapped_target_names_fail_closed_without_runtime(
 ) -> None:
     for tool_name in APPLICATION_COMMAND_TOOLS:
         command_name = TOOL_TO_COMMAND[tool_name]
-        starts: list[bool] = []
-        completions: list[ToolCommandResult] = []
-        coordinator = ToolExecutionCoordinator(
-            study_factory(),
-            tool_catalog(),
-            AgentMetricsTracker(),
-            emit_status=lambda _message: None,
-            emit_application_command_started=lambda starts=starts: starts.append(True),
-            emit_application_command_completed=completions.append,
-        )
+        events = []
+        coordinator = _executor(study_factory(), events)
 
         outcome = coordinator.execute(
             tool_name,
@@ -120,8 +120,7 @@ def test_all_mapped_target_names_fail_closed_without_runtime(
         assert outcome.result.error_code == "application_tool_runtime_required", (
             tool_name
         )
-        assert starts == [True]
-        assert completions == [outcome.result]
+        assert events == ["started", outcome.result]
 
 
 @pytest.mark.parametrize(
@@ -133,16 +132,8 @@ def test_unclassified_tool_cannot_fall_through_to_direct_execution(
 ) -> None:
     assert tool_name not in TOOL_TO_COMMAND
     registry = {tool_name: BaseTool(tool_name, "Unregistered test tool.")}
-    starts: list[bool] = []
-    completions: list[ToolCommandResult] = []
-    coordinator = ToolExecutionCoordinator(
-        object(),
-        registry,
-        AgentMetricsTracker(),
-        emit_status=lambda _message: None,
-        emit_application_command_started=lambda: starts.append(True),
-        emit_application_command_completed=completions.append,
-    )
+    events = []
+    coordinator = _executor(object(), events, registry=registry)
 
     outcome = coordinator.execute(
         tool_name,
@@ -155,8 +146,7 @@ def test_unclassified_tool_cannot_fall_through_to_direct_execution(
     assert outcome.result.error_type == "contract"
     assert outcome.result.recoverable is False
     assert "not classified" in outcome.result.message
-    assert starts == []
-    assert completions == []
+    assert events == []
 
 
 def test_execution_exception_completes_one_command_and_recovers_current_state(
@@ -168,14 +158,7 @@ def test_execution_exception_completes_one_command_and_recovers_current_state(
     events: list[object] = []
     metrics = AgentMetricsTracker()
     turn = metrics.start_turn()
-    coordinator = ToolExecutionCoordinator(
-        study,
-        tool_catalog(),
-        metrics,
-        emit_status=lambda _message: None,
-        emit_application_command_started=lambda: events.append("started"),
-        emit_application_command_completed=events.append,
-    )
+    coordinator = _executor(study, events, metrics=metrics)
 
     def fail_execution(*_args, **_kwargs):
         raise RuntimeError("Injected command transport failure")
@@ -207,11 +190,10 @@ def test_stop_execution_carries_reviewed_run_and_rejects_replacement():
     old = Trainer([])
     old.run(interact=False)
     reviewed = old.get_terminal_outcome().run
+    assert reviewed is not None
     plan = _SlowCancellationPlan()
     current = Trainer([plan])
     study.training_manager.trainer = current
-    current.run(interact=True)
-    assert plan.started.wait(timeout=2)
     context = replace(
         _enabled_context("stop_training"),
         state={
@@ -223,16 +205,11 @@ def test_stop_execution_carries_reviewed_run_and_rejects_replacement():
             },
         },
     )
-    completed = []
-    coordinator = ToolExecutionCoordinator(
-        study,
-        tool_catalog(),
-        AgentMetricsTracker(),
-        emit_status=lambda _message: None,
-        emit_application_command_started=lambda: None,
-        emit_application_command_completed=completed.append,
-    )
+    events = []
+    coordinator = _executor(study, events)
     try:
+        current.run(interact=True)
+        assert plan.started.wait(timeout=2)
         outcome = coordinator.execute(
             "stop_training",
             {},
@@ -240,10 +217,11 @@ def test_stop_execution_carries_reviewed_run_and_rejects_replacement():
             expected_publication_generation=context.generation,
         )
         assert not outcome.success
+        assert isinstance(outcome.result, ToolCommandResult)
         assert outcome.result.error_type == "precondition"
         assert outcome.result.diagnostics["stale_confirmation"] is True
         assert outcome.result.diagnostics["expected_training_run"] == reviewed.to_dict()
-        assert completed == [outcome.result]
+        assert events == ["started", outcome.result]
         assert current.get_terminal_outcome().state is TrainingOutcomeState.RUNNING
         assert not current.interrupt
     finally:
@@ -262,8 +240,6 @@ def test_bound_stop_result_never_attributes_replacement_outcome_to_reviewed_run(
     old, replacement = Trainer([first]), Trainer([second])
     release_old, release_new = first.release, second.release
     study.training_manager.trainer = old
-    old.run(interact=True)
-    reviewed = old.get_terminal_outcome().run
     read_outcome = service.training_runtime.terminal_outcome
 
     def replace_before_result_observation():
@@ -275,10 +251,15 @@ def test_bound_stop_result_never_attributes_replacement_outcome_to_reviewed_run(
             replacement.run(interact=True)
         return read_outcome()
 
-    monkeypatch.setattr(
-        service.training_runtime, "terminal_outcome", replace_before_result_observation
-    )
     try:
+        old.run(interact=True)
+        reviewed = old.get_terminal_outcome().run
+        assert reviewed is not None
+        monkeypatch.setattr(
+            service.training_runtime,
+            "terminal_outcome",
+            replace_before_result_observation,
+        )
         result = service.execute(StopTrainingCommand(expected_run=reviewed))
         assert result.ok
         assert result.diagnostics["training_run"] == reviewed.to_dict()
@@ -298,14 +279,7 @@ def test_bound_stop_result_never_attributes_replacement_outcome_to_reviewed_run(
 
 def test_unbound_publication_blocks_before_starting_command():
     events = []
-    coordinator = ToolExecutionCoordinator(
-        Study(),
-        tool_catalog(),
-        AgentMetricsTracker(),
-        emit_status=events.append,
-        emit_application_command_started=lambda: events.append("started"),
-        emit_application_command_completed=events.append,
-    )
+    coordinator = _executor(Study(), events, statuses=events)
     context = replace(_enabled_context("reset_preprocessing"), generation=None)
     outcome = coordinator.execute(
         "reset_preprocessing", {"confirmed": True}, context=context

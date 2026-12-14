@@ -63,19 +63,20 @@ def test_waiting_activity_requires_a_typed_decision_owner_and_identity() -> None
         )
 
 
-@pytest.mark.parametrize("field_name", ["command_name", "request_id"])
-def test_waiting_activity_rejects_missing_decision_identity(field_name: str) -> None:
-    values = {
-        "command_name": "create_epoch",
-        "request_id": "epoch-dialog-1",
-    }
-    values[field_name] = ""
-
+@pytest.mark.parametrize(
+    ("command_name", "request_id"),
+    [("", "epoch-dialog-1"), ("create_epoch", "")],
+    ids=["command_name", "request_id"],
+)
+def test_waiting_activity_rejects_missing_decision_identity(
+    command_name, request_id
+) -> None:
     with pytest.raises(ValueError, match="decision identity"):
         AssistantTurnActivity(
             AssistantTurnActivityPhase.WAITING_FOR_DECISION,
             decision_owner=AssistantDecisionOwner.GUI_DIALOG,
-            **values,
+            command_name=command_name,
+            request_id=request_id,
         )
 
 

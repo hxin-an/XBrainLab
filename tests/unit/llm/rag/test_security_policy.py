@@ -4,7 +4,7 @@ import ast
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -12,7 +12,7 @@ import XBrainLab.llm.rag.config as rag_config_module
 from XBrainLab.llm.rag.config import RAGConfig
 from XBrainLab.llm.rag.retriever import RAGRetriever
 
-from .support import write_embedding_snapshot
+from .support import DeterministicEmbeddings, write_embedding_snapshot
 
 
 def test_embedding_identity_is_exact_pinned_and_auditable() -> None:
@@ -71,7 +71,7 @@ def test_runtime_embedding_constructor_uses_verified_local_snapshot(
         patch.object(RAGConfig, "get_embedding_cache_path", return_value=str(tmp_path)),
         patch(
             "langchain_huggingface.HuggingFaceEmbeddings",
-            return_value=MagicMock(),
+            return_value=DeterministicEmbeddings(),
         ) as embeddings,
     ):
         RAGRetriever._create_embeddings()
@@ -128,6 +128,7 @@ def test_missing_embedding_cache_disables_rag_without_loading_or_raising(
 def test_retrieved_text_is_bounded_and_labeled_as_untrusted(
     malicious_text: str,
     expected_drop: bool,
+    monkeypatch,
 ) -> None:
     point = SimpleNamespace(
         id="candidate",
@@ -152,14 +153,18 @@ def test_retrieved_text_is_bounded_and_labeled_as_untrusted(
         queries.append(query)
         return SimpleNamespace(points=[point])
 
-    retriever.embeddings = SimpleNamespace(embed_query=lambda _text: [0.1])
-    retriever.client = SimpleNamespace(query_points=query_points)
+    def embed_query(text):
+        assert text == "show dataset information"
+        return [0.1]
 
+    monkeypatch.setattr(
+        retriever, "embeddings", SimpleNamespace(embed_query=embed_query)
+    )
+    monkeypatch.setattr(retriever, "client", SimpleNamespace(query_points=query_points))
     result = retriever.get_similar_examples(
         "show dataset information",
         allowed_tool_names=frozenset({"import_eeg_data"}),
     )
-
     assert queries == [[0.1]]
     if expected_drop:
         assert result == ""

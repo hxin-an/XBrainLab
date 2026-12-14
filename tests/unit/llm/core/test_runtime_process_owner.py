@@ -112,6 +112,7 @@ class _StubbornEngine(_CooperativeEngine):
         profile: GenerationProfile,
     ) -> Iterator[str]:
         del messages, profile
+        assert self.entered is not None
         self.entered.set()
         while True:
             time.sleep(10)
@@ -135,6 +136,7 @@ class _CloseErrorAfterRestartEngine(_FiniteEngine):
 
 class _StubbornLoadEngine(_FiniteEngine):
     def load_model(self) -> None:
+        assert self.entered is not None
         self.entered.set()
         time.sleep(10)
 
@@ -247,53 +249,48 @@ def _start_generation(
     return thread, chunks, errors
 
 
-def test_process_owner_rejects_overlapping_turns() -> None:
+@pytest.fixture
+def cooperative_generation():
     entered = multiprocessing.get_context("spawn").Event()
     owner = LocalRuntimeProcessOwner(
         _config(),
         engine_factory=partial(_CooperativeEngine, entered=entered),
         startup_timeout=_SPAWN_TEST_STARTUP_TIMEOUT_SECONDS,
     )
-    owner.load_model()
-    thread, _, errors = _start_generation(owner, entered)
-
     try:
-        with pytest.raises(LocalRuntimeTurnBusyError):
-            list(
-                owner.generate_stream(
-                    _messages(),
-                    profile=GenerationProfile.INFORMATIONAL_TEXT,
-                )
+        owner.load_model()
+        thread, chunks, errors = _start_generation(owner, entered)
+        yield owner, thread, chunks, errors
+    finally:
+        assert owner.close(wait_timeout=0.2) is True
+
+
+def test_process_owner_rejects_overlapping_turns(cooperative_generation) -> None:
+    owner, thread, _, errors = cooperative_generation
+    with pytest.raises(LocalRuntimeTurnBusyError):
+        list(
+            owner.generate_stream(
+                _messages(),
+                profile=GenerationProfile.INFORMATIONAL_TEXT,
             )
-        assert owner.cancel_generation(wait_timeout=0.5) is True
-        thread.join(timeout=1.0)
-        assert thread.is_alive() is False
-        assert errors == []
-    finally:
-        assert owner.close(wait_timeout=0.2) is True
+        )
+    assert owner.cancel_generation(wait_timeout=0.5) is True
+    thread.join(timeout=1.0)
+    assert thread.is_alive() is False
+    assert errors == []
 
 
-def test_cooperative_cancel_keeps_process_ready_for_next_turn() -> None:
-    entered = multiprocessing.get_context("spawn").Event()
-    owner = LocalRuntimeProcessOwner(
-        _config(),
-        engine_factory=partial(_CooperativeEngine, entered=entered),
-        startup_timeout=_SPAWN_TEST_STARTUP_TIMEOUT_SECONDS,
-    )
-    owner.load_model()
-    first_thread, first_chunks, errors = _start_generation(owner, entered)
-
-    try:
-        assert owner.cancel_generation(wait_timeout=0.5) is True
-        first_thread.join(timeout=1.0)
-
-        assert first_thread.is_alive() is False
-        assert errors == []
-        assert first_chunks in ([], ["started"]) or first_chunks[0] == "started"
-        assert owner.restart_required is False
-        assert owner.is_alive is True
-    finally:
-        assert owner.close(wait_timeout=0.2) is True
+def test_cooperative_cancel_keeps_process_ready_for_next_turn(
+    cooperative_generation,
+) -> None:
+    owner, thread, chunks, errors = cooperative_generation
+    assert owner.cancel_generation(wait_timeout=0.5) is True
+    thread.join(timeout=1.0)
+    assert thread.is_alive() is False
+    assert errors == []
+    assert not chunks or chunks[0] == "started"
+    assert owner.restart_required is False
+    assert owner.is_alive is True
 
 
 def _stop_stubborn_generation(stop):
