@@ -232,14 +232,11 @@ def test_real_workflow_snapshot_exercises_hermetic_label_contracts(
         "generated_csv_event_code",
         "generated_txt_event_order",
     } == set(cases)
-    assert all(case["status"] == "passed" for case in cases.values())
-    assert all(
-        all(
-            case["stages"][stage]["ok"]
-            for stage in ("scan", "preview", "validate", "apply")
-        )
-        for case in cases.values()
-    )
+    for case in cases.values():
+        assert case["status"] == "passed", case["case_id"]
+        assert case["reviewed_evidence_tier"] == "generated_supervised_contract"
+        for stage in ("scan", "preview", "validate", "apply"):
+            assert case["stages"][stage]["ok"], (case["case_id"], stage)
     assert set(summary["passed_external_label_contracts"]) == (
         set(REQUIRED_EXTERNAL_LABEL_CONTRACTS) - {"bids_interval"}
     )
@@ -249,58 +246,44 @@ def test_real_workflow_snapshot_exercises_hermetic_label_contracts(
         "CNT",
         "GDF",
     ]
-    assert set(summary["missing_internal_event_profiles"]) == set(
-        REQUIRED_INTERNAL_EVENT_PROFILES
+    assert (
+        set(summary["missing_internal_event_profiles"])
+        == REQUIRED_INTERNAL_EVENT_PROFILES
     )
     assert summary["required_reviewed_label_case_count"] == 11
-    assert set(summary["required_reviewed_label_case_ids"]) == set(
-        REQUIRED_REVIEWED_LABEL_CASE_IDS
+    reviewed = REQUIRED_REVIEWED_LABEL_CASE_IDS
+    public_reviewed = reviewed & public_case_ids
+    assert set(summary["required_reviewed_label_case_ids"]) == reviewed
+    assert (
+        set(summary["passed_required_reviewed_label_case_ids"])
+        == reviewed - public_reviewed
     )
-    public_reviewed_case_ids = {
-        case_id
-        for case_id in REQUIRED_REVIEWED_LABEL_CASE_IDS
-        if case_id.startswith("public_")
-    }
-    assert set(summary["passed_required_reviewed_label_case_ids"]) == (
-        set(REQUIRED_REVIEWED_LABEL_CASE_IDS) - public_reviewed_case_ids
-    )
-    assert set(summary["missing_required_reviewed_label_case_ids"]) == (
-        public_reviewed_case_ids
-    )
+    assert set(summary["missing_required_reviewed_label_case_ids"]) == public_reviewed
     assert summary["downgraded_required_reviewed_label_case_ids"] == []
     assert summary["choice_preservation_failure_case_ids"] == []
     assert summary["public_source_families"] == []
     assert summary["all_required_passed"] is False
     assert summary["duplicate_case_ids"] == []
-    assert summary["evidence_layers"] == {
-        "checked_in_and_derived_formats": {
-            "required_case_count": 8,
-            "passed_required_case_count": 8,
-            "missing_required_case_ids": [],
-            "failed_required_case_ids": [],
-            "evidence_scopes": ["checked_in_source", "derived_format"],
-            "counts_toward_public_source_diversity": False,
-        },
-        "generated_contracts": {
-            "required_case_count": 5,
-            "passed_required_case_count": 5,
-            "missing_required_case_ids": [],
-            "failed_required_case_ids": [],
-            "evidence_scopes": ["generated_contract"],
-            "counts_toward_public_source_diversity": False,
-        },
-        "public_source_workflows": {
-            "required_case_count": 7,
-            "passed_required_case_count": 0,
-            "missing_required_case_ids": sorted(public_case_ids),
-            "failed_required_case_ids": [],
-            "evidence_scopes": ["public_source"],
-            "counts_toward_public_source_diversity": True,
-        },
+    layers = summary["evidence_layers"]
+    assert set(layers) == {
+        "checked_in_and_derived_formats",
+        "generated_contracts",
+        "public_source_workflows",
     }
-    assert {case["reviewed_evidence_tier"] for case in cases.values()} == {
-        "generated_supervised_contract"
-    }
+    for name, count, scopes in (
+        ("checked_in_and_derived_formats", 8, ["checked_in_source", "derived_format"]),
+        ("generated_contracts", 5, ["generated_contract"]),
+        ("public_source_workflows", 7, ["public_source"]),
+    ):
+        public = name == "public_source_workflows"
+        assert layers[name] == {
+            "required_case_count": count,
+            "passed_required_case_count": 0 if public else count,
+            "missing_required_case_ids": sorted(public_case_ids) if public else [],
+            "failed_required_case_ids": [],
+            "evidence_scopes": scopes,
+            "counts_toward_public_source_diversity": public,
+        }
 
 
 def test_empty_workflow_selection_cannot_vacuously_pass_required_contracts(
@@ -343,23 +326,20 @@ def test_reviewed_label_cases_cannot_change_tier():
 
 
 def test_reviewed_label_summary_cannot_shrink_or_accept_downgrade():
-    results = [
-        {
-            "case_id": case_id,
+    results = {
+        key: {
+            "case_id": key,
             "status": "passed",
             "reviewed_evidence_tier": requirement.evidence_tier,
             "reviewed_choice_preserved": True,
         }
-        for case_id, requirement in REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS.items()
-        if case_id != "public_mne_cnt"
-    ]
-    results_by_id = {result["case_id"]: result for result in results}
-    results_by_id["public_physionet_motor_edf"]["reviewed_evidence_tier"] = (
-        "io_epoch_only"
-    )
-    results_by_id["public_bbci_gdf"]["reviewed_choice_preserved"] = False
+        for key, requirement in REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS.items()
+        if key != "public_mne_cnt"
+    }
+    results["public_physionet_motor_edf"]["reviewed_evidence_tier"] = "io_epoch_only"
+    results["public_bbci_gdf"]["reviewed_choice_preserved"] = False
 
-    summary = summarize_real_workflow_results(results)
+    summary = summarize_real_workflow_results(list(results.values()))
 
     assert summary["required_reviewed_label_case_count"] == 11
     assert summary["missing_required_reviewed_label_case_ids"] == ["public_mne_cnt"]
@@ -385,14 +365,10 @@ def test_summary_rejects_duplicate_and_misclassified_required_evidence():
     assert summary["failed_case_count"] == 0
     assert summary["duplicate_case_ids"] == ["public_sccn_eeglab"]
     assert summary["evidence_scope_mismatch_case_ids"] == ["public_sccn_eeglab"]
-    assert any(
-        "Duplicate workflow evidence" in failure
-        for failure in summary["strict_failures"]
-    )
-    assert any(
-        "Evidence scope does not match" in failure
-        for failure in summary["strict_failures"]
-    )
+    assert summary["strict_failures"][:2] == [
+        "Duplicate workflow evidence is not allowed: public_sccn_eeglab.",
+        "Evidence scope does not match the fixed case contract: public_sccn_eeglab.",
+    ]
     assert summary["all_required_passed"] is False
 
 
@@ -427,17 +403,18 @@ def test_sccn_review_marks_rt_and_square_as_non_class_events():
 
 
 def test_sccn_choice_preservation_requires_both_non_class_codes():
+    excluded = ["square", "rt"]
     applied = {
         "internal_event_selection": {
             "label_event_codes": [],
-            "not_label_event_codes": ["square", "rt"],
+            "not_label_event_codes": excluded,
         },
         "class_map": {},
         "run_event_mappings": {},
     }
 
     preserved = _reviewed_choice_evidence("public_sccn_eeglab", applied)
-    applied["internal_event_selection"]["not_label_event_codes"] = ["rt"]
+    excluded.remove("square")
     dropped_choice = _reviewed_choice_evidence("public_sccn_eeglab", applied)
 
     assert preserved["preserved"] is True

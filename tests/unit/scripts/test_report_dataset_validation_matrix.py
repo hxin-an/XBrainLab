@@ -25,10 +25,17 @@ from scripts.validation.run_public_cross_source_training_smoke import (
     PUBLIC_TRAINING_FIXTURES as RUNNER_TRAINING_FIXTURES,
 )
 
+# Independent filenames for the runner, the partial inventory and the full gate.
+_TRAINING = ("physionet-eegmmidb-S008R04.edf", "bbci-competition-iii-O3VR.gdf")
+_EPOCH_ONLY = ("sccn-eeglab_data.set", "scan41_short.cnt")
+_BIDS = "mne-bids-tiny-eeg/sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest_eeg.vhdr"
 
-def _touch(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("fixture", encoding="utf-8")
+
+def _write_files(root: Path, *names: str) -> None:
+    for name in names:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture", encoding="utf-8")
 
 
 def _workflow_snapshot(*, passed: bool = True) -> dict[str, Any]:
@@ -54,58 +61,44 @@ def _workflow_snapshot(*, passed: bool = True) -> dict[str, Any]:
 
 
 def _rows(root: Path):
+    # A successful summary cannot substitute for the underlying cases.
     workflow = _workflow_snapshot()
     workflow["cases"] = []
     return build_snapshot(root, workflow_snapshot=workflow)["rows"]
 
 
-def _requirements(root: Path, workflow: dict[str, Any]):
-    report = build_snapshot(root, workflow_snapshot=workflow)
+def _requirements(report):
     return {r["key"]: r for r in report["strict_validation"]["requirements"]}
 
 
 @pytest.mark.parametrize(
     ("fixtures", "row", "formats", "expected"),
     [
-        (
-            RUNNER_TRAINING_FIXTURES,
-            2,
-            "EDF, GDF",
-            {"physionet-eegmmidb-S008R04.edf", "bbci-competition-iii-O3VR.gdf"},
-        ),
-        (
-            RUNNER_EPOCH_ONLY_FIXTURES,
-            3,
-            "EEGLAB .set, CNT",
-            {"sccn-eeglab_data.set", "scan41_short.cnt"},
-        ),
+        (RUNNER_TRAINING_FIXTURES, 2, "EDF, GDF", _TRAINING),
+        (RUNNER_EPOCH_ONLY_FIXTURES, 3, "EEGLAB .set, CNT", _EPOCH_ONLY),
     ],
 )
 def test_matrix_protocol_matches_strict_cross_source_runner(
     tmp_path, monkeypatch, fixtures, row, formats, expected
 ):
     monkeypatch.setenv("XBRAINLAB_DATA_DIR", str(tmp_path))
-    assert {fixture["filename"] for fixture in fixtures} == expected
-    for name in expected:
-        _touch(tmp_path / "datasets/public-fixtures" / name)
+    assert {fixture["filename"] for fixture in fixtures} == set(expected)
+    _write_files(tmp_path / "datasets/public-fixtures", *expected)
     assert _rows(validation_matrix.ROOT)[row]["representative_data"] == formats
 
 
 def test_build_dataset_validation_rows_reports_checked_in_and_public_layers(
     tmp_path: Path,
 ):
-    for filename in (
-        "A01T.gdf",
-        "label/A01T.mat",
-        "multiformat/A01T-mini-real.edf",
-        "public/physionet-eegmmidb-S008R01.edf",
-        "public/physionet-eegmmidb-S008R04.edf",
-        "public/bbci-competition-iii-O3VR.gdf",
-        "public/sccn-eeglab_data.set",
-        "public/scan41_short.cnt",
-        "public/mne-bids-tiny-eeg/sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest_eeg.vhdr",
-    ):
-        _touch(tmp_path / "tests/fixtures/data" / filename)
+    data = tmp_path / "tests/fixtures/data"
+    _write_files(data, "A01T.gdf", "label/A01T.mat", "multiformat/A01T-mini-real.edf")
+    _write_files(
+        data / "public",
+        "physionet-eegmmidb-S008R01.edf",
+        *_TRAINING,
+        *_EPOCH_ONLY,
+        _BIDS,
+    )
 
     rows = _rows(tmp_path)
 
@@ -128,9 +121,8 @@ def test_build_dataset_validation_rows_reports_checked_in_and_public_layers(
     assert rows[5]["layer"] == "public local-only BIDS EEG fixture"
     assert rows[5]["representative_data"] == "BIDS EEG"
     assert rows[5]["label_attach"] == "workflow not run"
-    assert rows[2]["reproducibility_class"] == "local-only"
-    assert rows[3]["reproducibility_class"] == "local-only"
-    assert rows[4]["reproducibility_class"] == "local-only"
+    for row in rows[2:5]:
+        assert row["reproducibility_class"] == "local-only"
     assert rows[5]["reproducibility_class"] == "local-only downloaded"
 
 
@@ -149,7 +141,7 @@ def test_dataset_validation_rows_ignore_empty_public_fixture(tmp_path: Path):
 def test_cnt_fixture_is_reported_as_import_preprocess_boundary_not_training(
     tmp_path: Path,
 ):
-    _touch(tmp_path / "tests" / "fixtures" / "data" / "public" / "scan41_short.cnt")
+    _write_files(tmp_path / "tests/fixtures/data/public", "scan41_short.cnt")
 
     rows = _rows(tmp_path)
 
@@ -167,8 +159,7 @@ def test_checked_in_matrix_requires_nonempty_recordings_and_paired_labels(
     tmp_path, entry_kind
 ):
     data = tmp_path / "tests/fixtures/data"
-    _touch(data / "label/A01T.mat")
-    _touch(data / "A02T.gdf")
+    _write_files(data, "label/A01T.mat", "A02T.gdf")
     bad = [data / "A01T.gdf", data / "multiformat/A01T-mini-real_raw.fif"]
     for path in bad:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -186,9 +177,7 @@ def test_checked_in_matrix_requires_nonempty_recordings_and_paired_labels(
     assert isinstance(snapshot["strict_validation"], dict)
     assert snapshot["rows"][0]["representative_data"] == "missing"
     assert snapshot["rows"][1]["representative_data"] == "missing"
-    requirements = {
-        row["key"]: row for row in snapshot["strict_validation"]["requirements"]
-    }
+    requirements = _requirements(snapshot)
     assert not requirements["checked_in_gdf_mat"]["ok"]
     assert not requirements["compact_multiformat"]["ok"]
 
@@ -196,9 +185,8 @@ def test_checked_in_matrix_requires_nonempty_recordings_and_paired_labels(
 def _write_required_inventory(root: Path) -> None:
     data = root / "tests/fixtures/data"
     for stem in ("A01T", "A02T", "A03T"):
-        _touch(data / f"{stem}.gdf")
-        _touch(data / "label" / f"{stem}.mat")
-    for extension in (
+        _write_files(data, f"{stem}.gdf", f"label/{stem}.mat")
+    suffixes = (
         "_raw.fif",
         "_raw.fif.gz",
         "-epo.fif",
@@ -208,55 +196,60 @@ def _write_required_inventory(root: Path) -> None:
         ".eeg",
         ".vmrk",
         ".set",
-    ):
-        _touch(data / "multiformat" / f"A01T-mini-real{extension}")
-    for filename in (
-        "physionet-eegmmidb-S008R04.edf",
-        "bbci-competition-iii-O3VR.gdf",
-        "sccn-eeglab_data.set",
-        "scan41_short.cnt",
-        "mne-bids-tiny-eeg/sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest_eeg.vhdr",
-    ):
-        _touch(data / "public" / filename)
-
-
-def test_required_dataset_matrix_passes_only_with_source_diverse_fixtures(
-    tmp_path: Path,
-):
-    _write_required_inventory(tmp_path)
-    by_key = _requirements(tmp_path, _workflow_snapshot())
-
-    assert list(by_key) == [
-        "checked_in_gdf_mat",
-        "compact_multiformat",
-        "public_event_rich_sources",
-        "public_epoch_only_sources",
-        "public_bids_eeg",
-        "real_data_interpretation_lifecycle",
-        "real_public_source_diversity",
-        "tier_format_apply_coverage",
-        "external_label_placement_contracts",
-        "reviewed_internal_event_contracts",
-        "reviewed_label_apply_coverage",
-    ]
-    assert all(r["ok"] for r in by_key.values())
-
-
-def test_required_dataset_matrix_rejects_single_source_only(tmp_path: Path):
-    data = tmp_path / "tests/fixtures/data"
-    _touch(data / "A01T.gdf")
-    _touch(data / "label/A01T.mat")
-    _touch(data / "public/physionet-eegmmidb-S008R04.edf")
-
-    by_key = _requirements(tmp_path, _workflow_snapshot(passed=False))
-
-    assert by_key["real_public_source_diversity"]["ok"] is True
-    assert len(by_key) == 11
-    assert all(
-        item["ok"] is False
-        for key, item in by_key.items()
-        if key != "real_public_source_diversity"
     )
+    _write_files(
+        data / "multiformat", *(f"A01T-mini-real{suffix}" for suffix in suffixes)
+    )
+    _write_files(data / "public", *_TRAINING, *_EPOCH_ONLY, _BIDS)
+
+
+_INVENTORY_KEYS = [
+    "checked_in_gdf_mat",
+    "compact_multiformat",
+    "public_event_rich_sources",
+    "public_epoch_only_sources",
+    "public_bids_eeg",
+]
+_WORKFLOW_KEYS = [
+    "real_data_interpretation_lifecycle",
+    "real_public_source_diversity",
+    "tier_format_apply_coverage",
+    "external_label_placement_contracts",
+    "reviewed_internal_event_contracts",
+    "reviewed_label_apply_coverage",
+]
+
+
+@pytest.mark.parametrize(
+    ("full_inventory", "complete_workflow"),
+    [(True, True), (False, False), (True, False)],
+    ids=["all-required", "single-source", "inventory-cannot-override-workflow"],
+)
+def test_required_dataset_matrix_checks_inventory_and_workflow_separately(
+    tmp_path: Path, full_inventory: bool, complete_workflow: bool
+):
+    if full_inventory:
+        _write_required_inventory(tmp_path)
+    else:
+        _write_files(
+            tmp_path / "tests/fixtures/data",
+            "A01T.gdf",
+            "label/A01T.mat",
+            f"public/{_TRAINING[0]}",
+        )
+
+    workflow = _workflow_snapshot(passed=complete_workflow)
+    report = build_snapshot(tmp_path, workflow_snapshot=workflow)
+    assert report["strict_validation"]["ok"] is (full_inventory and complete_workflow)
+    by_key = _requirements(report)
+    assert list(by_key) == _INVENTORY_KEYS + _WORKFLOW_KEYS
+    for key in _INVENTORY_KEYS:
+        assert by_key[key]["ok"] is full_inventory, key
+    for key in _WORKFLOW_KEYS:
+        # The other MNE recording still represents its source family without CNT.
+        assert by_key[key]["ok"] is (
+            complete_workflow or key == "real_public_source_diversity"
+        ), key
     assert "--profile required-ci" in by_key["public_event_rich_sources"]["required"]
 
 
@@ -266,29 +259,17 @@ def test_required_dataset_matrix_rejects_reviewed_case_denominator_shrink(
     workflow_snapshot = _workflow_snapshot()
     summary = workflow_snapshot["summary"]
     assert isinstance(summary, dict)
-    summary["required_reviewed_label_case_count"] = 10
-    summary["required_reviewed_label_case_ids"] = sorted(
-        REQUIRED_REVIEWED_LABEL_CASE_IDS - {"public_mne_cnt"}
-    )
-    summary["passed_required_reviewed_label_case_count"] = 10
-    summary["passed_required_reviewed_label_case_ids"] = sorted(
-        REQUIRED_REVIEWED_LABEL_CASE_IDS - {"public_mne_cnt"}
-    )
+    remaining = sorted(REQUIRED_REVIEWED_LABEL_CASE_IDS - {"public_mne_cnt"})
+    assert len(remaining) == 10
+    for prefix in ("required", "passed_required"):
+        summary[f"{prefix}_reviewed_label_case_count"] = 10
+        summary[f"{prefix}_reviewed_label_case_ids"] = remaining.copy()
     summary["missing_required_reviewed_label_case_ids"] = []
 
-    by_key = _requirements(tmp_path, workflow_snapshot)
-
+    by_key = _requirements(
+        build_snapshot(tmp_path, workflow_snapshot=workflow_snapshot)
+    )
     assert by_key["reviewed_label_apply_coverage"]["ok"] is False
-
-
-def test_inventory_presence_cannot_override_failed_real_workflow(tmp_path: Path):
-    _write_required_inventory(tmp_path)
-    by_key = _requirements(tmp_path, _workflow_snapshot(passed=False))
-
-    assert by_key["checked_in_gdf_mat"]["ok"] is True
-    assert by_key["compact_multiformat"]["ok"] is True
-    assert by_key["public_event_rich_sources"]["ok"] is True
-    assert by_key["real_data_interpretation_lifecycle"]["ok"] is False
 
 
 @pytest.mark.parametrize(

@@ -98,8 +98,13 @@ def _nonempty_file(path: Path) -> bool:
     return stat.S_ISREG(info.st_mode) and info.st_size > 0
 
 
-def _public_sources(case_ids: tuple[str, ...]) -> list[str]:
-    return sorted({PUBLIC_WORKFLOWS[key].source_family for key in case_ids})
+def _public_inventory(
+    required: tuple[str, ...], public: set[str]
+) -> tuple[list[str], list[str]]:
+    """Keep display order for available recordings and count each family once."""
+    available = [key for key in required if key in public]
+    families = sorted({PUBLIC_WORKFLOWS[key].source_family for key in available})
+    return available, families
 
 
 def _dataset_rows(
@@ -114,7 +119,7 @@ def _dataset_rows(
         if isinstance(case, dict) and case.get("case_id")
     }
 
-    def status(*case_ids: str) -> str:
+    def status(case_ids: Sequence[str]) -> str:
         if not cases:
             return "workflow not run"
         passed = sum(cases.get(key, {}).get("status") == "passed" for key in case_ids)
@@ -134,10 +139,9 @@ def _dataset_rows(
         label_attach: str = "no",
         dataset_generation: str = "no",
         training_smoke: str = "no",
-        bids: bool = False,
     ) -> DatasetLayerRow:
-        available = tuple(key for key in required if key in public)
-        sources = _public_sources(available)
+        bids = required == (_BIDS,)
+        available, sources = _public_inventory(required, public)
         families = ", ".join(sources)
         if sources and not bids:
             families = f"{len(sources)} ({families})"
@@ -150,20 +154,25 @@ def _dataset_rows(
             or "not downloaded",
             reproducibility_class="local-only downloaded" if bids else "local-only",
             source_families=families or "not downloaded",
-            import_facade=status(*required),
+            import_facade=status(required),
             label_attach=label_attach,
             dataset_generation=dataset_generation,
             training_smoke=training_smoke,
             notes=notes,
         )
 
+    derived = [
+        key
+        for key, scope in REQUIRED_CASE_EVIDENCE_SCOPES.items()
+        if scope == "derived_format"
+    ]
     return [
         DatasetLayerRow(
             layer="checked-in core GDF + MAT",
             representative_data=", ".join(stems) or "missing",
             reproducibility_class="checked-in",
             source_families="1 (Graz / BCI Competition IV 2a)",
-            import_facade=status("checked_in_graz_gdf_mat"),
+            import_facade=status(("checked_in_graz_gdf_mat",)),
             label_attach=label_status("checked_in_graz_gdf_mat"),
             dataset_generation="separate pipeline integration gate",
             training_smoke="separate one-epoch runner",
@@ -180,13 +189,7 @@ def _dataset_rows(
             ),
             reproducibility_class="checked-in",
             source_families="1 derived source",
-            import_facade=status(
-                *(
-                    key
-                    for key, scope in REQUIRED_CASE_EVIDENCE_SCOPES.items()
-                    if scope == "derived_format"
-                )
-            ),
+            import_facade=status(derived),
             label_attach="no",
             dataset_generation="no",
             training_smoke="no",
@@ -226,7 +229,6 @@ def _dataset_rows(
         public_row(
             "BIDS EEG fixture",
             (_BIDS,),
-            bids=True,
             label_attach=label_status(_BIDS),
             dataset_generation="epoch handoff; creation checked separately",
             notes=(
@@ -243,8 +245,7 @@ def _inventory_requirements(
     multiformat_files: Sequence[str],
     public: set[str],
 ) -> list[DatasetMatrixRequirement]:
-    training = tuple(key for key in _TRAINING if key in public)
-    families = _public_sources(training)
+    training, families = _public_inventory(_TRAINING, public)
     return [
         DatasetMatrixRequirement(
             key="checked_in_gdf_mat",
@@ -303,8 +304,11 @@ def _inventory_requirements(
 
 
 def _workflow_requirements(summary: dict[str, Any]) -> list[DatasetMatrixRequirement]:
-    def coverage(key: str, label: str) -> str:
-        passed = summary[f"passed_{key}_count"]
+    def coverage(passed_key: str, label: str) -> str:
+        # Cases and formats report a passed_required subset. Contracts and
+        # profiles already count only required matches.
+        key = passed_key.removeprefix("required_")
+        passed = summary[f"passed_{passed_key}_count"]
         required = summary[f"required_{key}_count"]
         return f"{passed} / {required} {label} passed"
 
@@ -314,10 +318,7 @@ def _workflow_requirements(summary: dict[str, Any]) -> list[DatasetMatrixRequire
             key="real_data_interpretation_lifecycle",
             label="Real Data Interpretation command lifecycle",
             ok=bool(summary["all_required_passed"]),
-            observed=(
-                f"{summary['passed_required_case_count']} / "
-                f"{summary['required_case_count']} required cases passed"
-            ),
+            observed=coverage("required_case", "required cases"),
             required=(
                 "every required checked-in, derived-format, and hash-pinned public "
                 "case must complete scan -> preview -> validate -> apply"
@@ -343,10 +344,7 @@ def _workflow_requirements(summary: dict[str, Any]) -> list[DatasetMatrixRequire
             key="tier_format_apply_coverage",
             label="Tier 1/2 format apply coverage",
             ok=not summary["missing_required_formats"],
-            observed=(
-                f"{summary['passed_required_format_count']} / "
-                f"{summary['required_format_count']} formats passed"
-            ),
+            observed=coverage("required_format", "formats"),
             required=(
                 "the fixed required set must reach apply: "
                 + ", ".join(sorted(REQUIRED_TIER_FORMATS))
@@ -386,10 +384,8 @@ def _workflow_requirements(summary: dict[str, Any]) -> list[DatasetMatrixRequire
                 and not summary["downgraded_required_reviewed_label_case_ids"]
                 and not summary["choice_preservation_failure_case_ids"]
             ),
-            observed=(
-                f"{summary['passed_required_reviewed_label_case_count']} / "
-                f"{summary['required_reviewed_label_case_count']} fixed "
-                "reviewed-label/event cases passed"
+            observed=coverage(
+                "required_reviewed_label_case", "fixed reviewed-label/event cases"
             ),
             required=(
                 "all 11 fixed external-label/reviewed-event case IDs, including CNT, "

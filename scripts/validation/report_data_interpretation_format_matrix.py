@@ -45,6 +45,11 @@ from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.utils.logger import logger as xbrainlab_logger
 
 WORKFLOW_STAGES = ("scan", "preview", "validate", "apply")
+_PREVIEW_COMMANDS = (
+    "ApplicationService.execute(ScanSourceCommand)",
+    "ApplicationService.execute(PreviewInterpretationCommand)",
+    "ApplicationService.execute(ValidateInterpretationCommand)",
+)
 REQUIRED_PUBLIC_SOURCE_FAMILIES = frozenset(
     {
         "BBCI",
@@ -954,11 +959,7 @@ def build_format_capability_snapshot() -> dict[str, Any]:
 
     return {
         "generator": "scripts/validation/report_data_interpretation_format_matrix.py",
-        "command_path": [
-            "ApplicationService.execute(ScanSourceCommand)",
-            "ApplicationService.execute(PreviewInterpretationCommand)",
-            "ApplicationService.execute(ValidateInterpretationCommand)",
-        ],
+        "command_path": list(_PREVIEW_COMMANDS),
         "summary": summarize_format_rows(rows),
         "cases": case_summaries,
         "rows": rows,
@@ -1231,9 +1232,7 @@ def build_real_workflow_snapshot(
     return {
         "evidence_level": "layered_application_workflow_evidence",
         "command_path": [
-            "ApplicationService.execute(ScanSourceCommand)",
-            "ApplicationService.execute(PreviewInterpretationCommand)",
-            "ApplicationService.execute(ValidateInterpretationCommand)",
+            *_PREVIEW_COMMANDS,
             "ApplicationService.execute(ApplyInterpretationCommand)",
         ],
         "summary": summary,
@@ -1292,94 +1291,104 @@ def summarize_real_workflow_results(
         ):
             profiles.add(str(row["protocol_choice_profile"]))
 
-    # The last row drives the per-case projection. Repeats still fail strict
-    # validation, and rows above retain their independent format failures.
+    # Last row wins for status, but a repeated ID still fails the gate.
     required = REQUIRED_REAL_WORKFLOW_CASE_IDS & by_id.keys()
-    reviewed = REQUIRED_REVIEWED_LABEL_CASE_IDS & by_id.keys()
-    facts = REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS & by_id.keys()
     statuses = [by_id[key].get("status") for key in required]
     passed = {key for key, row in by_id.items() if row.get("status") == "passed"}
-    scope_errors = {
-        key
-        for key in required
-        if by_id[key].get("evidence_scope") != REQUIRED_CASE_EVIDENCE_SCOPES[key]
-    }
-    passed_cases = (required & passed) - scope_errors
-    downgraded = {
-        key
-        for key in reviewed
-        if by_id[key].get("reviewed_evidence_tier")
-        != REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS[key].evidence_tier
-    }
-    lost_choices = {
-        key for key in reviewed if not by_id[key].get("reviewed_choice_preserved")
-    }
-    passed_reviews = (reviewed & passed) - downgraded - lost_choices
-    failed_facts = {
-        key
-        for key in facts
-        if by_id[key].get("fixture_facts", {}).get("status") != "passed"
-    }
     strict_failures = [
         f"{key}: {by_id[key].get('reason', by_id[key].get('status', 'missing'))}"
         for key in sorted(required - passed)
     ]
-    missing_cases = REQUIRED_REAL_WORKFLOW_CASE_IDS - required
-    missing_reviews = REQUIRED_REVIEWED_LABEL_CASE_IDS - reviewed
-    missing_facts = REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS - facts
-    passed_facts = facts - failed_facts
+
+    # Record issues in report order. The same sorted IDs appear in the summary
+    # and in the failure text, including when no workflows were run.
+    def report(label: str, values: set[str] | frozenset[str]) -> list[str]:
+        ids = sorted(values)
+        if ids:
+            strict_failures.append(f"{label}: {', '.join(ids)}.")
+        return ids
+
+    repeated = report("Duplicate workflow evidence is not allowed", duplicates)
+    scope_errors = report(
+        "Evidence scope does not match the fixed case contract",
+        {
+            key
+            for key in required
+            if by_id[key].get("evidence_scope") != REQUIRED_CASE_EVIDENCE_SCOPES[key]
+        },
+    )
+    missing_cases = report(
+        "Required real-workflow cases are missing",
+        REQUIRED_REAL_WORKFLOW_CASE_IDS - required,
+    )
+    passed_cases = (required & passed).difference(scope_errors)
     public_ids = REQUIRED_PUBLIC_SOURCE_WORKFLOW_CASE_IDS & passed_cases
     families = {str(by_id[key].get("source_family")) for key in public_ids}
-    missing_families = REQUIRED_PUBLIC_SOURCE_FAMILIES - families
+    missing_families = report(
+        "Public source diversity is incomplete",
+        REQUIRED_PUBLIC_SOURCE_FAMILIES - families,
+    )
     passed_formats = observed_formats - failed_formats
     required_formats = REQUIRED_TIER_FORMATS & passed_formats
-    missing_formats = REQUIRED_TIER_FORMATS - passed_formats
+    missing_formats = report(
+        "Tier format lifecycle coverage is incomplete",
+        REQUIRED_TIER_FORMATS - passed_formats,
+    )
     passed_contracts = REQUIRED_EXTERNAL_LABEL_CONTRACTS & contracts
-    missing_contracts = REQUIRED_EXTERNAL_LABEL_CONTRACTS - contracts
-    missing_profiles = REQUIRED_INTERNAL_EVENT_PROFILES - profiles
+    missing_contracts = report(
+        "External label placement coverage is incomplete",
+        REQUIRED_EXTERNAL_LABEL_CONTRACTS - contracts,
+    )
+    missing_profiles = report(
+        "Reviewed internal-event coverage is incomplete",
+        REQUIRED_INTERNAL_EVENT_PROFILES - profiles,
+    )
+
+    reviewed = REQUIRED_REVIEWED_LABEL_CASE_IDS & by_id.keys()
+    missing_reviews = report(
+        "Required reviewed-label cases are missing",
+        REQUIRED_REVIEWED_LABEL_CASE_IDS - reviewed,
+    )
+    downgraded = report(
+        "Required reviewed-label evidence was downgraded",
+        {
+            key
+            for key in reviewed
+            if by_id[key].get("reviewed_evidence_tier")
+            != REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS[key].evidence_tier
+        },
+    )
+    lost_choices = report(
+        "Reviewed choices were not preserved",
+        {key for key in reviewed if not by_id[key].get("reviewed_choice_preserved")},
+    )
+    passed_reviews = (reviewed & passed).difference(downgraded, lost_choices)
+
+    facts = REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS & by_id.keys()
+    missing_facts = report(
+        "Required public fixture fact cases are missing",
+        REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS - facts,
+    )
+    failed_facts = report(
+        "Pinned public fixture facts failed",
+        {
+            key
+            for key in facts
+            if by_id[key].get("fixture_facts", {}).get("status") != "passed"
+        },
+    )
+    passed_facts = facts.difference(failed_facts)
 
     def layer(ids: frozenset[str]) -> dict[str, Any]:
         scopes = {REQUIRED_CASE_EVIDENCE_SCOPES[key] for key in ids}
         return {
             "required_case_count": len(ids),
             "passed_required_case_count": len(ids & passed_cases),
-            "missing_required_case_ids": sorted(ids & missing_cases),
+            "missing_required_case_ids": sorted(ids - required),
             "failed_required_case_ids": sorted((ids & required) - passed_cases),
             "evidence_scopes": sorted(scopes),
             "counts_toward_public_source_diversity": scopes == {"public_source"},
         }
-
-    for label, values in (
-        ("Duplicate workflow evidence is not allowed", duplicates),
-        (
-            "Evidence scope does not match the fixed case contract",
-            scope_errors,
-        ),
-        ("Required real-workflow cases are missing", missing_cases),
-        ("Public source diversity is incomplete", missing_families),
-        ("Tier format lifecycle coverage is incomplete", missing_formats),
-        (
-            "External label placement coverage is incomplete",
-            missing_contracts,
-        ),
-        (
-            "Reviewed internal-event coverage is incomplete",
-            missing_profiles,
-        ),
-        ("Required reviewed-label cases are missing", missing_reviews),
-        (
-            "Required reviewed-label evidence was downgraded",
-            downgraded,
-        ),
-        ("Reviewed choices were not preserved", lost_choices),
-        (
-            "Required public fixture fact cases are missing",
-            missing_facts,
-        ),
-        ("Pinned public fixture facts failed", failed_facts),
-    ):
-        if values:
-            strict_failures.append(f"{label}: {', '.join(sorted(values))}.")
 
     return {
         "workflow_stages": list(WORKFLOW_STAGES),
@@ -1387,22 +1396,22 @@ def summarize_real_workflow_results(
         "required_case_ids": sorted(REQUIRED_REAL_WORKFLOW_CASE_IDS),
         "passed_required_case_count": len(passed_cases),
         "passed_required_case_ids": sorted(passed_cases),
-        "missing_required_case_ids": sorted(missing_cases),
-        "duplicate_case_ids": sorted(duplicates),
-        "evidence_scope_mismatch_case_ids": sorted(scope_errors),
+        "missing_required_case_ids": missing_cases,
+        "duplicate_case_ids": repeated,
+        "evidence_scope_mismatch_case_ids": scope_errors,
         "missing_case_count": statuses.count("missing") + len(missing_cases),
         "failed_case_count": statuses.count("failed"),
         "public_case_count": len(REQUIRED_PUBLIC_SOURCE_WORKFLOW_CASE_IDS),
         "passed_public_case_count": len(public_ids),
         "public_source_family_count": len(families),
         "public_source_families": sorted(families),
-        "missing_public_source_families": sorted(missing_families),
+        "missing_public_source_families": missing_families,
         "observed_format_count": len(observed_formats),
         "passed_formats": sorted(passed_formats),
         "required_format_count": len(REQUIRED_TIER_FORMATS),
         "passed_required_format_count": len(required_formats),
         "passed_required_formats": sorted(required_formats),
-        "missing_required_formats": sorted(missing_formats),
+        "missing_required_formats": missing_formats,
         "required_external_label_contract_count": len(
             REQUIRED_EXTERNAL_LABEL_CONTRACTS
         ),
@@ -1411,18 +1420,18 @@ def summarize_real_workflow_results(
         "unexpected_passed_external_label_contracts": (
             sorted(contracts - REQUIRED_EXTERNAL_LABEL_CONTRACTS)
         ),
-        "missing_external_label_contracts": sorted(missing_contracts),
+        "missing_external_label_contracts": missing_contracts,
         "required_internal_event_profile_count": len(REQUIRED_INTERNAL_EVENT_PROFILES),
         "passed_internal_event_profile_count": len(profiles),
         "passed_internal_event_profiles": sorted(profiles),
-        "missing_internal_event_profiles": sorted(missing_profiles),
+        "missing_internal_event_profiles": missing_profiles,
         "required_reviewed_label_case_count": len(REQUIRED_REVIEWED_LABEL_CASE_IDS),
         "required_reviewed_label_case_ids": sorted(REQUIRED_REVIEWED_LABEL_CASE_IDS),
         "passed_required_reviewed_label_case_count": len(passed_reviews),
         "passed_required_reviewed_label_case_ids": sorted(passed_reviews),
-        "missing_required_reviewed_label_case_ids": sorted(missing_reviews),
-        "downgraded_required_reviewed_label_case_ids": sorted(downgraded),
-        "choice_preservation_failure_case_ids": sorted(lost_choices),
+        "missing_required_reviewed_label_case_ids": missing_reviews,
+        "downgraded_required_reviewed_label_case_ids": downgraded,
+        "choice_preservation_failure_case_ids": lost_choices,
         "reviewed_label_case_count": len(REQUIRED_REVIEWED_LABEL_CASE_IDS),
         "passed_reviewed_label_case_count": len(passed_reviews),
         "required_public_fixture_fact_count": len(
@@ -1430,8 +1439,8 @@ def summarize_real_workflow_results(
         ),
         "passed_public_fixture_fact_count": len(passed_facts),
         "passed_public_fixture_fact_case_ids": sorted(passed_facts),
-        "missing_public_fixture_fact_case_ids": sorted(missing_facts),
-        "failed_public_fixture_fact_case_ids": sorted(failed_facts),
+        "missing_public_fixture_fact_case_ids": missing_facts,
+        "failed_public_fixture_fact_case_ids": failed_facts,
         "evidence_layers": {
             "checked_in_and_derived_formats": layer(
                 REQUIRED_CHECKED_IN_AND_DERIVED_CASE_IDS
@@ -1761,15 +1770,10 @@ def workflow_expectation_mismatches(
     ):
         mismatches.append("applied workflow lacks an unblocked validation decision")
 
-    for key, label in (
-        ("eeg_file_count", "selected EEG file"),
-        ("raw_file_count", "applied raw file"),
-    ):
+    def require_one(key: str, label: str) -> None:
         count = observations[key]
         if not same_json(count, 1):
             mismatches.append(f"expected one {label}, got {count}")
-    if observations["applied_interpretation"] is not True:
-        mismatches.append("applied interpretation state was not published")
 
     def check(label: str, expected: object, observed: object) -> None:
         matches = (
@@ -1780,6 +1784,10 @@ def workflow_expectation_mismatches(
         if not matches:
             mismatches.append(f"{label} mismatch: expected {expected}, got {observed}")
 
+    require_one("eeg_file_count", "selected EEG file")
+    require_one("raw_file_count", "applied raw file")
+    if observations["applied_interpretation"] is not True:
+        mismatches.append("applied interpretation state was not published")
     check(
         "label apply status",
         case.expected_label_apply_status,
@@ -1791,11 +1799,8 @@ def workflow_expectation_mismatches(
         observations["supervised_ready"],
     )
     check("BIDS state", case.expected_bids, observations["bids"])
-    if case.label_contract and not same_json(observations["label_carrier_count"], 1):
-        mismatches.append(
-            "expected one discovered label carrier, got "
-            f"{observations['label_carrier_count']}"
-        )
+    if case.label_contract:
+        require_one("label_carrier_count", "discovered label carrier")
     if case.choice_profile == "physionet_r04_internal":
         mappings = observations["run_event_mapping_count"]
         if type(mappings) is not int or mappings < 1:
@@ -1819,10 +1824,9 @@ def workflow_expectation_mismatches(
             mismatches.append("reviewed choices were not preserved into applied state")
     fact_contract = PUBLIC_FIXTURE_FACT_CONTRACTS.get(case.case_id)
     if fact_contract is not None:
-        expected_event_count = int(fact_contract["interpretation_event_count"])
         check(
             "interpretation event count",
-            expected_event_count,
+            int(fact_contract["interpretation_event_count"]),
             observations["source_event_count"],
         )
         if observations["fixture_facts_verified"] is not True:
