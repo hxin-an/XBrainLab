@@ -24,7 +24,6 @@ from XBrainLab.backend.training.manager import (
 from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingReadBoundary,
-    TrainingTerminalOutcome,
 )
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.observer import Observable
@@ -195,6 +194,10 @@ if TYPE_CHECKING:
         | CreateEpochCommand
     )
 
+_CLOSING_MESSAGE = (
+    "XBrainLab is closing. Wait for shutdown to finish or cancel closing."
+)
+_QUERY_BUSY_MESSAGE = "Application state is changing. Retry this query shortly."
 _CLOSED_SERVICE_MESSAGE = (
     "This XBrainLab application service is closed. Use the current application "
     "service instance."
@@ -428,9 +431,7 @@ class ApplicationService(Observable):
             training=self.training,
             has_trainer=self.training_runtime.has_trainer,
             pipeline_transaction=self.pipeline_transaction,
-            get_publication_generation=lambda: (
-                self._view_coordinator.committed().generation
-            ),
+            get_publication_generation=lambda: self._view_coordinator.generation,
         )
 
     @cached_property
@@ -2407,10 +2408,9 @@ class ApplicationService(Observable):
         acquired = self._command_lock.acquire(blocking=False)
         if not acquired:
             publication = self._view_coordinator.committed()
-            message = "Application state is changing. Retry this query shortly."
             return rejected_precondition(
                 command_name=CommandName.QUERY_STATE.value,
-                message=message,
+                message=_QUERY_BUSY_MESSAGE,
                 state=publication.state,
                 diagnostics={
                     "application_busy": True,
@@ -2459,10 +2459,9 @@ class ApplicationService(Observable):
             state = self.get_state()
         except Exception as exc:
             state = self._state_fallback(exc)
-        message = "XBrainLab is closing. Wait for shutdown to finish or cancel closing."
         return rejected_precondition(
             command_name=name,
-            message=message,
+            message=_CLOSING_MESSAGE,
             state=state,
             diagnostics={"shutdown_fenced": True},
         )
@@ -2891,27 +2890,7 @@ class ApplicationService(Observable):
 
     def _state_fallback(self, exc: Exception) -> ApplicationStateSnapshot:
         message = f"state snapshot unavailable: {public_exception_message(exc)}"
-        last_state = self._view_coordinator.committed().state
-        errors = [message]
-        return replace(
-            last_state,
-            pipeline_stage="unavailable",
-            training=replace(
-                last_state.training,
-                is_running=True,
-                terminal_outcome=TrainingTerminalOutcome(
-                    state=TrainingOutcomeState.UNKNOWN,
-                    detail=message,
-                ),
-            ),
-            active_training=replace(
-                last_state.active_training,
-                is_running=True,
-            ),
-            state_reliable=False,
-            training_liveness_reliable=False,
-            read_errors=errors,
-        )
+        return self._view_coordinator.committed().state.unavailable(message)
 
     def _state_before_command(
         self, name: CommandName, *, allow_recovery: bool = False
@@ -2961,9 +2940,7 @@ class ApplicationService(Observable):
     ) -> CommandResult:
         """Reject an object query without refreshing or mutating error truth."""
         app_error = map_exception(exc)
-        message = str(app_error) or (
-            "Application state is changing. Retry this query shortly."
-        )
+        message = str(app_error) or _QUERY_BUSY_MESSAGE
         return rejected_precondition(
             command_name=CommandName.QUERY_STATE.value,
             message=message,
@@ -3063,9 +3040,7 @@ class ApplicationService(Observable):
             command,
             (QueryStateCommand, StopTrainingCommand),
         ):
-            raise PreconditionError(
-                "XBrainLab is closing. Wait for shutdown to finish or cancel closing."
-            )
+            raise PreconditionError(_CLOSING_MESSAGE)
         ensure_command_allowed(command, state)
 
     def _unsupported_command_result(

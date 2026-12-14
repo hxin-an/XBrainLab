@@ -841,7 +841,8 @@ def test_view_store_restores_only_the_same_verified_generation() -> None:
     expected = store.read()
     store.mark_stale("command is awaiting confirmation")
 
-    restored = store.restore_verified(expected)
+    store.restore_verified(expected)
+    restored = store.read()
 
     assert restored.generation == expected.generation
     assert restored.revision == expected.revision + 2
@@ -856,7 +857,8 @@ def test_view_store_refuses_to_restore_over_a_newer_domain_generation() -> None:
     store = ApplicationViewStore(initial, TrainingReadBoundary.no_trainer())
     old = store.read()
     updated = replace(initial, pipeline_stage="data_loaded")
-    current = store.publish(updated, TrainingReadBoundary.no_trainer())
+    store.publish(updated, TrainingReadBoundary.no_trainer())
+    current = store.read()
 
     with pytest.raises(RuntimeError, match="changed during control-flow recovery"):
         store.restore_verified(old)

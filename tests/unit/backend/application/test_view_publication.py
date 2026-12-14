@@ -252,14 +252,16 @@ def test_opportunistic_failure_fails_closed_then_publishes_a_new_generation() ->
         capture_training_boundary=lambda: boundary,
     )
 
-    failed = coordinator.refresh_opportunistic()
+    coordinator.refresh_opportunistic()
+    failed = coordinator.committed()
 
     assert failed.usable is False
     assert failed.state.state_reliable is False
     assert failed.generation == 1
     assert failed.refresh_error == "transient snapshot failure"
 
-    recovered = coordinator.refresh_opportunistic()
+    coordinator.refresh_opportunistic()
+    recovered = coordinator.committed()
 
     assert recovered.usable is True
     assert recovered.state == initial
@@ -453,7 +455,8 @@ def test_unreliable_recovery_snapshot_remains_fail_closed() -> None:
         capture_training_boundary=lambda: _boundary(),
     )
 
-    publication = coordinator.refresh_opportunistic()
+    coordinator.refresh_opportunistic()
+    publication = coordinator.committed()
 
     assert publication.usable is False
     assert publication.verified is False
@@ -588,8 +591,11 @@ def test_publication_detaches_rows_before_unlock_and_isolates_each_reader():
             publication = coordinator.committed()
         else:
             values.append(epoch)
-            publication = coordinator.refresh_opportunistic()
+            coordinator.refresh_opportunistic()
+            publication = coordinator.committed()
         assert not values
+        assert publication.training_history is not None
+        assert publication.data_summary_rows is not None
         assert publication.training_history == ({"epochs": [epoch]},)
         assert publication.data_summary_rows == ({"event": {"labels": [epoch]}},)
         publication.training_history[0]["epochs"].clear()
@@ -612,9 +618,38 @@ def test_application_service_publication_captures_detached_data_summary_rows(
         service.get_state()
         publication = service.get_view_publication()
 
+        assert publication.data_summary_rows is not None
         assert publication.data_summary_rows == tuple(raw_rows)
         raw_rows[0]["event"]["labels"].append("unexpected")
         assert publication.data_summary_rows[0]["event"]["labels"] == ["left", "right"]
         assert publication.usable is True
     finally:
         service.close()
+
+
+def test_state_only_refresh_does_not_copy_history_for_an_unused_view():
+    copies = []
+
+    class HistoryRow(dict):
+        def __deepcopy__(self, memo):
+            copies.append(self["epoch"])
+            return HistoryRow(self)
+
+    source = HistoryRow(epoch=1)
+    coordinator = ApplicationViewCoordinator(
+        build_state=lambda _: ApplicationStateSnapshot.empty(),
+        capture_training_boundary=lambda: _boundary(),
+        build_training_history=lambda: [source],
+    )
+    assert copies == [1]
+    coordinator.mark_stale("loading")
+    source["epoch"] = 2
+    state = coordinator.refresh_strict()
+    assert coordinator.generation == 2
+    assert copies == [1, 2]
+    state.read_errors.append("reader")
+    source.clear()
+    committed = coordinator.committed()
+    assert committed.training_history == ({"epoch": 2},)
+    assert committed.state.read_errors == []
+    assert copies == [1, 2, 2]

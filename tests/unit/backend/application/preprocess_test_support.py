@@ -129,12 +129,14 @@ def settle_montage_after_capture(
         )
     ]
     service.state_snapshot.montage_snapshot_provider = lambda: montage_status[0]
-    reviewed = service._view_coordinator.refresh_opportunistic()
+    service._view_coordinator.refresh_opportunistic()
+    reviewed = service._view_coordinator.committed()
     montage_status[0] = MontagePreparationSnapshot(
         state="ready",
         generation=1,
         requested_recording_paths=("channels.fif",),
     )
-    current = service._view_coordinator.refresh_opportunistic()
+    service._view_coordinator.refresh_opportunistic()
+    current = service._view_coordinator.committed()
     assert current.generation > reviewed.generation
     return reviewed

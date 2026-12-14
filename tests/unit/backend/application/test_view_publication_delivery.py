@@ -22,9 +22,12 @@ def test_view_store_revisions_include_stale_and_recovery_transitions() -> None:
     store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
     initial = store.read()
 
-    stale = store.mark_stale("background read failed")
-    duplicate_stale = store.mark_stale("background read failed")
-    recovered = store.restore_verified(initial)
+    store.mark_stale("background read failed")
+    stale = store.read()
+    store.mark_stale("background read failed")
+    duplicate_stale = store.read()
+    store.restore_verified(initial)
+    recovered = store.read()
 
     assert stale.generation == initial.generation
     assert stale.revision == initial.revision + 1
@@ -39,10 +42,11 @@ def publications():
     state = ApplicationStateSnapshot.empty()
     store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
     initial = store.read()
-    changed = store.publish(
+    store.publish(
         replace(state, pipeline_stage="data_loaded"),
         TrainingReadBoundary.no_trainer(),
     )
+    changed = store.read()
     return initial, changed
 
 
@@ -238,14 +242,16 @@ def _successive_publications():
     state = ApplicationStateSnapshot.empty()
     store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
     initial = store.read()
-    first = store.publish(
+    store.publish(
         replace(state, pipeline_stage="data_loaded"),
         TrainingReadBoundary.no_trainer(),
     )
-    second = store.publish(
+    first = store.read()
+    store.publish(
         replace(state, pipeline_stage="preprocessed"),
         TrainingReadBoundary.no_trainer(),
     )
+    second = store.read()
     return initial, first, second
 
 

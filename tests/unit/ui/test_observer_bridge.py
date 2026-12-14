@@ -44,10 +44,11 @@ def publication_delivery(**bridge_options):
     state = ApplicationStateSnapshot.empty()
     store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
     initial = store.read()
-    publication = store.publish(
+    store.publish(
         replace(state, pipeline_stage="data_loaded"),
         TrainingReadBoundary.no_trainer(),
     )
+    publication = store.read()
     publisher = ApplicationViewEventPublisher(
         initial_revision=initial.revision,
         deliver=lambda candidate: observable.notify_delivery(

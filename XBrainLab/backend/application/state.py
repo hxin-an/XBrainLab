@@ -322,6 +322,24 @@ class ApplicationStateSnapshot:
             read_errors=errors,
         )
 
+    def unavailable(self, reason: str) -> ApplicationStateSnapshot:
+        """Fail closed when the entire view is unverified, replacing stale outcomes."""
+        return replace(
+            self,
+            pipeline_stage="unavailable",
+            training=replace(
+                self.training,
+                is_running=True,
+                terminal_outcome=TrainingTerminalOutcome(
+                    state=TrainingOutcomeState.UNKNOWN, detail=reason
+                ),
+            ),
+            active_training=replace(self.active_training, is_running=True),
+            state_reliable=False,
+            training_liveness_reliable=False,
+            read_errors=[reason],
+        )
+
     def with_unreliable_training(self, reason: str) -> ApplicationStateSnapshot:
         """Prevent commands from acting on an inconsistent training read."""
         return replace(

@@ -595,41 +595,35 @@ def _model_epoch_blockers(state: ApplicationStateSnapshot) -> list[str]:
 
 
 def _supervised_label_blockers(state: ApplicationStateSnapshot) -> list[str]:
-    handoff = state.interpretation.epoch_handoff
-    if not state.interpretation.has_applied_interpretation or not handoff:
-        return (
-            _epoch_label_blockers(state.epoch)
-            if _has_usable_epoch_payload(state)
-            else []
-        )
-    if handoff.get("supervised_ready"):
-        return []
-
-    blockers = handoff.get("supervised_blockers")
-    reasons = (
-        [str(item).strip() for item in blockers if str(item).strip()]
-        if isinstance(blockers, list)
-        else []
+    interpretation = state.interpretation
+    handoff = (
+        interpretation.epoch_handoff
+        if interpretation.has_applied_interpretation
+        else None
     )
-    codes = decode_epoch_handoff_blocker_codes(
-        handoff.get("supervised_blocker_codes"), expected_count=len(reasons)
-    )
-    # Only typed missing defaults can be resolved by an explicit epoch selection.
-    if reasons and not (
-        codes and _MISSING_IMPORT_DEFAULT_BLOCKER_CODES.issuperset(codes)
-    ):
-        return reasons
-    if reasons:
-        return (
-            _epoch_label_blockers(state.epoch)
-            if _has_usable_epoch_payload(state)
-            else reasons
-        )
+    reasons: list[str] = []
+    if handoff:
+        if handoff.get("supervised_ready"):
+            return []
+        blockers = handoff.get("supervised_blockers")
+        if isinstance(blockers, list):
+            reasons = [str(item).strip() for item in blockers if str(item).strip()]
+        if reasons:
+            # Only typed missing defaults can be resolved by explicit epoch selection.
+            codes = decode_epoch_handoff_blocker_codes(
+                handoff.get("supervised_blocker_codes"), expected_count=len(reasons)
+            )
+            if not codes or not _MISSING_IMPORT_DEFAULT_BLOCKER_CODES.issuperset(codes):
+                return reasons
 
-    # A handoff with no explanation is not evidence of missing defaults.
     if _has_usable_epoch_payload(state):
-        reasons = _epoch_label_blockers(state.epoch)
-    return reasons or ["No class labels are available for supervised workflows."]
+        epoch_reasons = _epoch_label_blockers(state.epoch)
+        if epoch_reasons or reasons:
+            return epoch_reasons
+    # An unexplained handoff must stay blocked, even with a valid epoch.
+    if handoff and not reasons:
+        return ["No class labels are available for supervised workflows."]
+    return reasons
 
 
 def _has_usable_epoch_payload(state: ApplicationStateSnapshot) -> bool:
