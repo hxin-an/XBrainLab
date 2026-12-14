@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dc_field
 from pathlib import Path
@@ -351,6 +351,21 @@ class _ScanBudget:
         )
 
 
+def _scan_progress(stage: str, total: int) -> Callable[[], None]:
+    """Open a nonempty scan stage and checkpoint each completed unit."""
+    completed = 0
+    if total:
+        owned_work_checkpoint(stage, completed=0, total=total)
+
+    def advance() -> None:
+        nonlocal completed
+        if total:
+            completed += 1
+            owned_work_checkpoint(stage, completed=completed, total=total)
+
+    return advance
+
+
 def scan_source_path(
     *,
     scan_id: str,
@@ -371,67 +386,36 @@ def scan_source_path(
     source_kind = scope.source_kind
     normalized_hint = str(scope.source_hint or source_hint or "auto").strip().lower()
     scan_root = Path(scope.scan_root)
+
     eeg_files = list(scope.eeg_files)
     label_carriers = list(scope.label_carriers)
     metadata_files = list(scope.metadata_files)
     all_files = [Path(item) for item in scope.all_files]
     if resource_reader is not None:
+        admitted = resource_reader.admits
         eeg_files = [
-            file_path
-            for file_path in eeg_files
-            if resource_reader.admits(file_path)
-            if not is_edf_annotation_sidecar(
-                Path(file_path),
-                resource_reader=resource_reader,
+            path
+            for path in eeg_files
+            if admitted(path)
+            and not is_edf_annotation_sidecar(
+                Path(path), resource_reader=resource_reader
             )
         ]
-        label_carriers = [
-            file_path
-            for file_path in label_carriers
-            if resource_reader.admits(file_path)
-        ]
-        metadata_files = [
-            file_path
-            for file_path in metadata_files
-            if resource_reader.admits(file_path)
-        ]
+        label_carriers = [path for path in label_carriers if admitted(path)]
+        metadata_files = [path for path in metadata_files if admitted(path)]
         if materialize_metadata:
-            all_files = [
-                file_path
-                for file_path in all_files
-                if resource_reader.admits(file_path)
-            ]
+            all_files = [path for path in all_files if admitted(path)]
     bids_layout = [
         dict(row) for row in scope.bids.get("layout", []) if isinstance(row, dict)
     ]
     admitted_metadata = set(metadata_files)
-    admitted_channel_files = _dedupe_strings(
-        [
-            str(row.get("channels_file") or "")
-            for row in bids_layout
-            if str(row.get("channels_file") or "") in admitted_metadata
-        ]
-    )
-    bids_review_metadata_total = (
-        # Each materialization unit owns a cancellable begin and end boundary.
-        # The fixed units are BIDS summary preparation, participants, and the
-        # dataset description, followed by every channel file and EEG row.
-        2 * (len(eeg_files) + len(admitted_channel_files) + 3)
-        if materialize_metadata and source_kind == "bids"
-        else None
-    )
-    bids_review_metadata_completed = 0
-
-    def _publish_bids_metadata_unit() -> None:
-        nonlocal bids_review_metadata_completed
-        if bids_review_metadata_total is None:
-            return
-        bids_review_metadata_completed += 1
-        owned_work_checkpoint(
-            BIDS_REVIEW_METADATA_STAGE,
-            completed=bids_review_metadata_completed,
-            total=bids_review_metadata_total,
-        )
+    metadata_units = 0
+    if materialize_metadata and source_kind == "bids":
+        channels = {str(row.get("channels_file") or "") for row in bids_layout}
+        channels.discard("")
+        # Start and end of summary, participants, description, channels and EEG rows.
+        metadata_units = 2 * (3 + len(channels & admitted_metadata) + len(eeg_files))
+    advance_metadata = _scan_progress(BIDS_REVIEW_METADATA_STAGE, metadata_units)
 
     def _metadata_file_guard(path: Path):
         return (
@@ -443,12 +427,6 @@ def scan_source_path(
             else contextlib.nullcontext()
         )
 
-    if bids_review_metadata_total is not None:
-        owned_work_checkpoint(
-            BIDS_REVIEW_METADATA_STAGE,
-            completed=0,
-            total=bids_review_metadata_total,
-        )
     bids = _bids_summary(
         scan_root,
         source_kind,
@@ -457,11 +435,7 @@ def scan_source_path(
         layout=bids_layout,
         materialize=materialize_metadata,
         admitted_metadata_files=metadata_files,
-        on_metadata_checkpoint=(
-            _publish_bids_metadata_unit
-            if bids_review_metadata_total is not None
-            else None
-        ),
+        on_metadata_checkpoint=advance_metadata if metadata_units else None,
         metadata_file_guard=(
             _metadata_file_guard
             if materialize_metadata and resource_reader is not None
@@ -513,31 +487,14 @@ def scan_source_path(
         bids["selection_root"] = str(scope.bids["selection_root"])
     metadata: list[FileMetadataResolution] = []
     for file_path in eeg_files:
-        _publish_bids_metadata_unit()
+        advance_metadata()
         metadata.append(_metadata_for_file(Path(file_path), scan_root, source_kind))
-        _publish_bids_metadata_unit()
+        advance_metadata()
 
-    format_classification_completed = 0
-
-    def _publish_format_classification() -> None:
-        nonlocal format_classification_completed
-        format_classification_completed += 1
-        owned_work_checkpoint(
-            "Classifying import formats",
-            completed=format_classification_completed,
-            total=len(all_files),
-        )
-
-    if all_files:
-        owned_work_checkpoint(
-            "Classifying import formats",
-            completed=0,
-            total=len(all_files),
-        )
     format_capabilities = _format_capabilities(
         all_files,
         resource_reader=resource_reader,
-        on_file_classified=_publish_format_classification if all_files else None,
+        on_file_classified=_scan_progress("Classifying import formats", len(all_files)),
     )
     warnings = _scan_warnings(
         source_kind,

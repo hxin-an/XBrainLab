@@ -10,10 +10,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 from XBrainLab.backend.application.errors import PreconditionError
-from XBrainLab.backend.event_semantics import (
-    event_code_sort_key,
-    sorted_event_codes,
-)
 
 from . import internal_events as _internal_events
 from .bids import review_strict_bids_event_runs
@@ -27,6 +23,7 @@ from .brainvision_preflight import brainvision_parser_dependencies
 from .choices import (
     choice_strings,
     nested_string_mapping,
+    review_event_selection,
     selected_event_roles,
     string_mapping,
 )
@@ -54,18 +51,8 @@ from .path_identity import (
     resolve_scan_paths,
     unresolved_scan_path_descriptions,
 )
-from .placement import (
-    annotate_label_carrier_placements as _annotate_label_carrier_placements,
-)
-from .placement import (
-    placement_blocked_reasons as _blocked_placement_reasons,
-)
-from .placement import (
-    placement_confirmation_items as _placement_confirmation_items,
-)
-from .public_projection import (
-    project_interpretation_candidate,
-)
+from .placement import annotate_label_carrier_placements, placement_messages
+from .public_projection import project_interpretation_candidate
 from .resource_reader import AdmittedResourceReader
 from .scan import ScanResult
 
@@ -242,10 +229,9 @@ def _bids_events_json_catalog_for_scope(
     label_carriers: list[str],
     catalog: dict[str, tuple[str, ...]] | None,
 ) -> dict[str, tuple[str, ...]]:
-    available = dict(catalog or {})
     available_by_identity = {
         normalized_path_identity(carrier): tuple(paths)
-        for carrier, paths in available.items()
+        for carrier, paths in (catalog or {}).items()
     }
     result: dict[str, tuple[str, ...]] = {}
     missing: list[str] = []
@@ -324,13 +310,9 @@ def build_interpretation_candidate(
             )
         )
     )
-    metadata = _metadata_for_selected_files(
+    metadata = _selected_metadata(
         scan.metadata,
-        selected_files,
-        restrict=bool(selection),
-    )
-    metadata = _apply_metadata_overrides(
-        metadata,
+        selected_files if selection else None,
         _remapped_per_file_choices(
             choices.get("metadata_overrides"),
             eeg_file_remap,
@@ -341,8 +323,12 @@ def build_interpretation_candidate(
     active_label_carriers = list(resource_scope.label_carriers)
     bids = dict(resource_scope.bids)
     blocked_reasons.extend(
-        _bids_selection_issues(
-            scan, bids, selected_files, external_labels=label_mode == "external"
+        _selection_issues(
+            scan,
+            bids,
+            selected_files,
+            missing_selected_files,
+            external_labels=label_mode == "external",
         )
     )
     label_carrier_choices, missing, had_carrier_choices = _reviewable_carrier_choices(
@@ -377,52 +363,35 @@ def build_interpretation_candidate(
     )
     warnings.extend(carrier_warnings)
     is_bids = bool(scan.bids.get("is_bids"))
-    event_roles: dict[str, str] = {}
-    if active_label_carriers:
-        event_roles["label_carrier"] = "external label or event source"
-    internal_event_preview: dict[str, Any] = {}
-    internal_event_selection: dict[str, Any] = {}
-    complete = False
-    if is_bids and active_label_carriers and label_mode == "external":
-        event_roles.update(
-            onset="time anchor",
-            duration="event duration",
-            trial_type="class label candidate",
+    internal_event_preview, event_roles, needs_review = _event_evidence(
+        materializable_files,
+        choices,
+        resource_reader,
+        has_carriers=bool(active_label_carriers),
+        is_bids=is_bids,
+        label_mode=label_mode,
+    )
+    scan_warnings = internal_event_preview.get("scan_warnings")
+    if isinstance(scan_warnings, list):
+        warnings.extend(map(str, scan_warnings))
+    internal_event_selection, complete = review_event_selection(
+        internal_event_preview,
+        choices,
+        event_roles,
+        embedded=label_mode == "embedded",
+    )
+    if needs_review and not active_label_carriers and not complete:
+        confirmation_items.append(
+            "Confirm which events are trial anchors, class cues, responses, "
+            "artifacts, or boundaries."
         )
-        event_roles.update(string_mapping(choices.get("event_roles")))
-    elif label_mode != "skip":
-        internal_event_preview = _internal_events.build_internal_event_preview(
-            materializable_files,
-            resource_reader=resource_reader,
-        )
-        internal_event_warnings = internal_event_preview.get("scan_warnings")
-        if isinstance(internal_event_warnings, list):
-            warnings.extend(map(str, internal_event_warnings))
-        explicit = choices.get("internal_event_selection")
-        needs_review = _needs_event_review(internal_event_preview, materializable_files)
-        if needs_review:
-            event_roles["internal_events"] = "event role candidates"
-        event_roles.update(string_mapping(choices.get("event_roles")))
-        if label_mode == "embedded" or (isinstance(explicit, dict) and explicit):
-            internal_event_selection = _internal_event_selection(
-                internal_event_preview, explicit, event_roles
-            )
-        complete = _internal_event_selection_is_complete(
-            internal_event_preview, explicit, choices.get("event_roles")
-        )
-        if needs_review and not active_label_carriers and not complete:
-            confirmation_items.append(
-                "Confirm which events are trial anchors, class cues, responses, "
-                "artifacts, or boundaries."
-            )
 
     class_map: dict[str, str] = {}
     class_map_source = ""
     if label_mode == "external":
         blocked_reasons.extend(carrier_blockers)
         class_map, run_class_maps = derive_class_views(label_carrier_plan)
-        if run_class_maps:
-            class_map_source = "value_decisions"
+        class_map_source = "value_decisions" if run_class_maps else ""
     elif label_mode == "embedded":
         class_map, class_map_source = _review_embedded_classes(
             choices,
@@ -433,7 +402,7 @@ def build_interpretation_candidate(
             complete=complete,
         )
 
-    label_carrier_plan = _annotate_label_carrier_placements(
+    label_carrier_plan = annotate_label_carrier_placements(
         label_carrier_plan,
         internal_event_preview,
         selected_files,
@@ -464,8 +433,9 @@ def build_interpretation_candidate(
         bids["channel_review"] = channel_review.to_dict()
         blocked_reasons.extend(channel_review.blocked_reasons)
         warnings.extend(channel_review.warnings)
-    blocked_reasons.extend(_blocked_placement_reasons(label_carrier_plan))
-    confirmation_items.extend(_placement_confirmation_items(label_carrier_plan))
+    placement_blockers, prompts = placement_messages(label_carrier_plan)
+    blocked_reasons.extend(placement_blockers)
+    confirmation_items.extend(prompts)
 
     # Only subject is required by the generic import contract.
     confirmation_items.extend(
@@ -475,14 +445,6 @@ def build_interpretation_candidate(
     )
 
     confirmation_items = sorted(set(confirmation_items))
-    if not selected_files:
-        blocked_reasons.append("No EEG files were selected for interpretation.")
-    if missing_selected_files:
-        blocked_reasons.append(
-            "Selected EEG file(s) were not found in the current scan: "
-            + ", ".join(missing_selected_files)
-            + "."
-        )
     if not missing_selected_files and pairing and not pairing.complete:
         blocked_reasons.append(pairing.blocking_reason())
 
@@ -547,14 +509,23 @@ def build_interpretation_candidate(
     )
 
 
-def _apply_metadata_overrides(
+def _selected_metadata(
     metadata: list[FileMetadataResolution],
+    selected_files: list[str] | None,
     overrides_payload: Any,
 ) -> list[FileMetadataResolution]:
-    """Return metadata with user-confirmed wizard overrides applied."""
+    """Bind overrides only after restricting metadata to selected recordings."""
+    if selected_files is not None:
+        selected = {normalized_path_identity(path) for path in selected_files}
+        short_keys = set(file_choice_keys(selected_files).values())
+        metadata = [
+            item
+            for item in metadata
+            if normalized_path_identity(item.file) in selected
+            or item.file in short_keys
+        ]
     if not isinstance(overrides_payload, dict) or not overrides_payload:
-        return list(metadata)
-
+        return list(metadata) if selected_files is None else metadata
     normalized_overrides = bind_file_choices(
         nested_string_mapping(overrides_payload), (item.file for item in metadata)
     )
@@ -642,15 +613,24 @@ def _filter_bids_label_carriers_for_selected_scope(
     ]
 
 
-def _bids_selection_issues(
+def _selection_issues(
     scan: ScanResult,
     bids: dict[str, Any],
     selected_files: list[str],
+    missing_files: list[str],
     *,
     external_labels: bool,
 ) -> list[str]:
-    """Only selected recordings may block the review of channels and events."""
+    """Only selected recordings may block review of EEG, channels and events."""
     issues: list[str] = []
+    if not selected_files:
+        issues.append("No EEG files were selected for interpretation.")
+    if missing_files:
+        issues.append(
+            "Selected EEG file(s) were not found in the current scan: "
+            + ", ".join(missing_files)
+            + "."
+        )
     if bids.get("is_bids"):
         selected_keys = {normalized_path_identity(path) for path in selected_files}
         for row in bids.get("layout", []):
@@ -724,32 +704,42 @@ def _override_field(
     )
 
 
-def _metadata_for_selected_files(
-    metadata: list[FileMetadataResolution],
-    selected_files: list[str],
+def _event_evidence(
+    files: list[str],
+    choices: dict[str, Any],
+    resource_reader: AdmittedResourceReader | None,
     *,
-    restrict: bool,
-) -> list[FileMetadataResolution]:
-    """Return metadata rows relevant to the candidate EEG file selection."""
-    if not restrict:
-        return list(metadata)
-    selected = {normalized_path_identity(path) for path in selected_files}
-    short_keys = set(file_choice_keys(selected_files).values())
-    return [
-        item
-        for item in metadata
-        if normalized_path_identity(item.file) in selected or item.file in short_keys
-    ]
-
-
-def _needs_event_review(preview: dict[str, Any], files: list[str]) -> bool:
-    """Some recording formats require review even when no event could be read."""
-    if preview.get("candidate_label_events") or preview.get("not_used_events"):
-        return True
-    return any(
-        Path(path).suffix.lower() in {".gdf", ".edf", ".bdf", ".set", ".vhdr"}
-        for path in files
-    )
+    has_carriers: bool,
+    is_bids: bool,
+    label_mode: str,
+) -> tuple[dict[str, Any], dict[str, str], bool]:
+    """Scan embedded events only when the chosen source needs recording evidence."""
+    roles = {"label_carrier": "external label or event source"} if has_carriers else {}
+    if label_mode == "skip":
+        return {}, roles, False
+    preview: dict[str, Any] = {}
+    needs_review = False
+    if is_bids and has_carriers and label_mode == "external":
+        roles.update(
+            onset="time anchor",
+            duration="event duration",
+            trial_type="class label candidate",
+        )
+    else:
+        preview = _internal_events.build_internal_event_preview(
+            files, resource_reader=resource_reader
+        )
+        # Some formats require review even if the file supplied no readable events.
+        needs_review = bool(
+            preview.get("candidate_label_events") or preview.get("not_used_events")
+        ) or any(
+            Path(path).suffix.lower() in {".gdf", ".edf", ".bdf", ".set", ".vhdr"}
+            for path in files
+        )
+        if needs_review:
+            roles["internal_events"] = "event role candidates"
+    roles.update(string_mapping(choices.get("event_roles")))
+    return preview, roles, needs_review
 
 
 def _review_embedded_classes(
@@ -776,125 +766,6 @@ def _review_embedded_classes(
                 "embedded labels. Alternatively, choose Continue without labels."
             )
     return labels, source if labels else ""
-
-
-def _internal_event_selection(
-    internal_event_preview: dict[str, Any],
-    payload: Any,
-    event_roles: dict[str, str],
-) -> dict[str, Any]:
-    """Build a replayable internal-event selection from preview evidence."""
-    if not internal_event_preview:
-        return {}
-    explicit = payload if isinstance(payload, dict) else {}
-    # Both buckets are rebuilt from the selected recordings on every preview.
-    candidates = internal_event_preview["candidate_label_events"]
-    unused = internal_event_preview["not_used_events"]
-    selected = choice_strings(explicit.get("label_event_codes"))
-    not_label = choice_strings(explicit.get("not_label_event_codes"))
-    class_map = string_mapping(explicit.get("class_map"))
-    if "label_event_codes" not in explicit:
-        selected = [row["event_code"] for row in candidates]
-    if "not_label_event_codes" not in explicit:
-        not_label = [
-            row["event_code"] for row in sorted(unused, key=_not_label_event_sort_key)
-        ]
-    # Preserve review order when roles move a code between buckets.
-    labels = dict.fromkeys(selected)
-    excluded = dict.fromkeys(not_label)
-    for code, role in event_roles.items():
-        normalized_role = str(role).strip().lower()
-        code_text = str(code).strip()
-        if not code_text:
-            continue
-        if normalized_role == "class label":
-            labels[code_text] = None
-            excluded.pop(code_text, None)
-        elif normalized_role == "not a label":
-            excluded[code_text] = None
-            labels.pop(code_text, None)
-    if "class_map" not in explicit:
-        class_map = {
-            row["event_code"]: label
-            for row in candidates
-            if (label := str(row.get("class_name") or "").strip())
-        }
-    selected = sorted_event_codes(labels)
-    not_label = [item for item in excluded if item not in labels]
-    event_counts = {
-        row["event_code"]: row["event_count"] for row in candidates + unused
-    }
-    result: dict[str, Any] = {
-        "label_event_codes": selected,
-        "label_event_counts": {code: event_counts.get(code, 0) for code in selected},
-        "not_label_event_codes": not_label,
-    }
-    if class_map:
-        # Sorting must never rewrite a saved key or merge conflicting classes.
-        keys = sorted(class_map, key=lambda key: event_code_sort_key(key.strip()))
-        result["class_map"] = {key: class_map[key] for key in keys}
-    return result
-
-
-def _internal_event_selection_is_complete(
-    internal_event_preview: dict[str, Any],
-    explicit_selection: Any,
-    explicit_roles: Any,
-) -> bool:
-    """Return whether user-authored buckets cover every observed event."""
-    if not isinstance(explicit_selection, dict):
-        return False
-    required_fields = {
-        "label_event_codes",
-        "not_label_event_codes",
-        "class_map",
-    }
-    if not required_fields.issubset(explicit_selection):
-        return False
-    observed = {
-        row["event_code"]
-        for key in ("candidate_label_events", "not_used_events")
-        for row in internal_event_preview.get(key, [])
-    }
-    selected = set(choice_strings(explicit_selection.get("label_event_codes")))
-    not_selected = set(choice_strings(explicit_selection.get("not_label_event_codes")))
-    if (
-        not observed
-        or bool(selected & not_selected)
-        or selected | not_selected != observed
-    ):
-        return False
-    class_map = string_mapping(explicit_selection.get("class_map"))
-    if any(key != key.strip() for key in class_map):
-        return False
-    if not all(str(class_map.get(code) or "").strip() for code in selected):
-        return False
-    if not isinstance(explicit_roles, dict):
-        return True
-    roles = {
-        str(code).strip(): str(role).strip().lower()
-        for code, role in explicit_roles.items()
-        if str(code).strip()
-    }
-    return all(
-        roles.get(code) == ("class label" if code in selected else "not a label")
-        for code in observed
-    )
-
-
-def _not_label_event_sort_key(row: dict[str, Any]) -> tuple[int, tuple[int, int | str]]:
-    text = " ".join(
-        str(row.get(key) or "").lower() for key in ("use_as", "reason", "evidence")
-    )
-    if any(token in text for token in ("artifact", "artefact", "exclude", "bad")):
-        rank = 0
-    elif any(token in text for token in ("boundary", "system", "ignore")):
-        rank = 1
-    elif any(token in text for token in ("trial", "start", "anchor", "timing")):
-        rank = 2
-    else:
-        rank = 3
-    return (rank, event_code_sort_key(row["event_code"]))
 
 
 def _remapped_per_file_choices(
@@ -1045,5 +916,4 @@ def _choice_recipe_trace(
             labels.get("internal_event_selection"), dict
         ),
     }
-    traces = [f"choices:{key}" for key, value in selected.items() if value]
-    return traces
+    return [f"choices:{key}" for key, value in selected.items() if value]

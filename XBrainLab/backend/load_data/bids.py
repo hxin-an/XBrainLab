@@ -435,15 +435,16 @@ def _review_event_table(
             ),
         )
 
-    row_evidence: list[dict[str, Any]] = []
+    row_evidence = evidence["row_evidence"]
     usable_count = 0
     usable_labels: dict[str, None] = {}
     code_labels: dict[str, set[str]] = {}
     event_code_placement = (
         str(plan.get("placement_method") or "").strip().lower() == "event_code"
     )
-    excluded_rows: list[dict[str, Any]] = []
-    unknown_duration_rows: list[dict[str, Any]] = []
+    placement = evidence["placement"]
+    excluded_rows = placement["excluded_rows"]
+    unknown_duration_rows = placement["unknown_duration_rows"]
     raw_decisions = plan.get("value_decisions")
     value_decisions = raw_decisions if isinstance(raw_decisions, dict) else {}
     unresolved_values: set[str] = set()
@@ -544,6 +545,34 @@ def _review_event_table(
             )
         )
 
+    event_code_class_map = _resolve_code_labels(code_labels, compatibility_issues)
+    usable_labels.update(dict.fromkeys(event_code_class_map.values()))
+    all_issues = [*schema_issues, *compatibility_issues]
+    if all_issues:
+        status = placement_status = "blocked"
+    else:
+        placement_status = "ready_with_exclusions" if excluded_rows else "ready"
+        status = "needs_review" if excluded_rows or unknown_duration_rows else "safe"
+    placement.update(
+        status=placement_status,
+        usable_event_count=usable_count,
+        excluded_event_count=len(excluded_rows),
+        unknown_duration_count=len(unknown_duration_rows),
+    )
+    evidence.update(
+        status=status,
+        event_code_class_map=event_code_class_map,
+        issues=all_issues,
+    )
+    classes = class_map_from_value_decisions(value_decisions)
+    return {label: classes[label] for label in usable_labels if label in classes}
+
+
+def _resolve_code_labels(
+    code_labels: dict[str, set[str]],
+    compatibility_issues: list[dict[str, Any]],
+) -> dict[str, str]:
+    """Admit only unambiguous codes within this run, in stable code order."""
     event_code_class_map = {}
     for code, labels in sorted(code_labels.items()):
         if len(labels) > 1:
@@ -555,41 +584,8 @@ def _review_event_table(
                 )
             )
         else:
-            label = next(iter(labels))
-            event_code_class_map[code] = label
-            usable_labels[label] = None
-    carrier_class_map = class_map_from_value_decisions(value_decisions)
-    effective_class_map = {
-        label: carrier_class_map[label]
-        for label in usable_labels
-        if label in carrier_class_map
-    }
-
-    all_issues = [*schema_issues, *compatibility_issues]
-    if all_issues:
-        status = placement_status = "blocked"
-    else:
-        placement_status = "ready_with_exclusions" if excluded_rows else "ready"
-        status = "needs_review" if excluded_rows or unknown_duration_rows else "safe"
-    evidence["placement"].update(
-        {
-            "status": placement_status,
-            "usable_event_count": usable_count,
-            "excluded_event_count": len(excluded_rows),
-            "excluded_rows": excluded_rows,
-            "unknown_duration_count": len(unknown_duration_rows),
-            "unknown_duration_rows": unknown_duration_rows,
-        }
-    )
-    evidence.update(
-        {
-            "status": status,
-            "event_code_class_map": event_code_class_map,
-            "row_evidence": row_evidence,
-            "issues": all_issues,
-        }
-    )
-    return effective_class_map
+            event_code_class_map[code] = next(iter(labels))
+    return event_code_class_map
 
 
 def _review_bids_timing(

@@ -29,8 +29,7 @@ from XBrainLab.backend.load_data.path_identity import (
 from XBrainLab.backend.load_data.placement import (
     annotate_label_carrier_placements,
     event_counts_for_recordings,
-    placement_blocked_reasons,
-    placement_confirmation_items,
+    placement_messages,
 )
 from XBrainLab.backend.load_data.public_projection import (
     project_bids_review,
@@ -616,6 +615,7 @@ class DataInterpretationSessionState:
             label_imports=[*applied.label_imports, record],
             recipe_trace=[*applied.recipe_trace, trace],
         )
+        blockers, prompts = placement_messages(placements)
         updated = replace(
             candidate,
             label_sources=list(draft.label_sources),
@@ -624,8 +624,8 @@ class DataInterpretationSessionState:
             event_roles=dict(draft.event_roles),
             class_map=dict(draft.class_map),
             class_map_source="label_import",
-            confirmation_items=placement_confirmation_items(placements),
-            blocked_reasons=placement_blocked_reasons(placements),
+            confirmation_items=prompts,
+            blocked_reasons=blockers,
             choices=self._post_load_label_choices(candidate.choices, applied=draft),
             content_identity=self._post_load_content_identity(
                 candidate=candidate, applied=draft

@@ -49,7 +49,7 @@ from XBrainLab.backend.load_data.path_identity import (
     normalized_path_identity,
     resolved_path_identity,
 )
-from XBrainLab.backend.load_data.placement import placement_blocked_reasons
+from XBrainLab.backend.load_data.placement import placement_messages
 from XBrainLab.backend.load_data.recipe import (
     IMPORT_RECIPE_MAX_BYTES,
     ImportRecipe,
@@ -1481,9 +1481,7 @@ class DataInterpretationCommandService:
     ) -> None:
         """Enforce the target candidate's own validation decision."""
         if not bool(candidate.choices.get("skip_labels")):
-            placement_reasons = placement_blocked_reasons(
-                candidate.label_carrier_plan,
-            )
+            placement_reasons, _ = placement_messages(candidate.label_carrier_plan)
             if placement_reasons:
                 raise PreconditionError("; ".join(placement_reasons))
         if decision.decision == InterpretationDecision.BLOCKED.value:

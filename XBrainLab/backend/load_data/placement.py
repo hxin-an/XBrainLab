@@ -47,11 +47,12 @@ def annotate_label_carrier_placements(
     return result
 
 
-def placement_confirmation_items(
+def placement_messages(
     label_carrier_plan: list[dict[str, Any]],
-) -> list[str]:
-    """Return concise review prompts for placement choices needing attention."""
-    items: list[str] = []
+) -> tuple[list[str], list[str]]:
+    """Collect blocking reasons in carrier order and sorted confirmation prompts."""
+    blockers: dict[str, None] = {}
+    prompts: set[str] = set()
     for carrier in label_carrier_plan:
         review = carrier.get("placement_review")
         if not isinstance(review, dict):
@@ -60,31 +61,13 @@ def placement_confirmation_items(
         if status not in {"needs_review", "blocked"}:
             continue
         name = str(carrier.get("name") or Path(str(carrier.get("path") or "")).name)
-        summary = str(review.get("summary") or "Review label placement.").strip()
-        items.append(f"Confirm label placement for {name}: {summary}")
-    return sorted(set(items))
-
-
-def placement_blocked_reasons(
-    label_carrier_plan: list[dict[str, Any]],
-) -> list[str]:
-    """Return carrier-scoped reasons for placement states that cannot be applied."""
-    reasons: list[str] = []
-    for carrier in label_carrier_plan:
-        review = carrier.get("placement_review")
-        if not isinstance(review, dict):
-            continue
-        status = str(review.get("status") or "").strip()
-        if status != "blocked" and not (
-            status == "needs_review" and _is_trial_order_placement(carrier)
-        ):
-            continue
-        name = str(carrier.get("name") or Path(str(carrier.get("path") or "")).name)
-        summary = str(review.get("summary") or "Label placement is blocked.").strip()
-        reason = f"{name}: {summary}" if name else summary
-        if reason not in reasons:
-            reasons.append(reason)
-    return reasons
+        summary = review.get("summary")
+        prompt = str(summary or "Review label placement.").strip()
+        prompts.add(f"Confirm label placement for {name}: {prompt}")
+        if status == "blocked" or _is_trial_order_placement(carrier):
+            reason = str(summary or "Label placement is blocked.").strip()
+            blockers[f"{name}: {reason}" if name else reason] = None
+    return list(blockers), sorted(prompts)
 
 
 def _is_trial_order_placement(carrier: dict[str, Any]) -> bool:
