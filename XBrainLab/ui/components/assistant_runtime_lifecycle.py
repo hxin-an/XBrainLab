@@ -52,6 +52,12 @@ from XBrainLab.ui.components.assistant_runtime_coordinator import (
 )
 
 
+def _log_failure(error: Exception, operation: str) -> None:
+    safe_unexpected_failure(
+        logger, error, boundary="assistant_runtime_lifecycle", operation=operation
+    )
+
+
 class _RuntimeDispatcher(Protocol):
     """Command dispatcher contract owned by the runtime lifecycle."""
 
@@ -527,14 +533,6 @@ class AssistantRuntimeLifecycle(QObject):
     def activate_persisted(self) -> RuntimeActivationResult:
         return self.activate(self.load_config())
 
-    @staticmethod
-    def _require_delivery(delivered: object, command_name: str) -> None:
-        """Raise when a startup command did not report explicit delivery."""
-        if delivered is not True:
-            raise RuntimeError(
-                f"Assistant {command_name} command delivery was rejected."
-            )
-
     def start(
         self,
         *,
@@ -617,17 +615,9 @@ class AssistantRuntimeLifecycle(QObject):
             self._dispatcher.bind(controller)
             dispatcher_bound = True
             if activation_request is not None:
-                self._require_delivery(
-                    self._dispatcher.initialize(activation_request),
-                    "initialization",
-                )
+                self._initialize_controller(activation_request)
         except Exception as exc:
-            safe_unexpected_failure(
-                logger,
-                exc,
-                boundary="assistant_runtime_lifecycle",
-                operation=operation,
-            )
+            _log_failure(exc, operation)
             self._rollback_failed_start(
                 controller,
                 dispatcher_bound=dispatcher_bound,
@@ -640,6 +630,12 @@ class AssistantRuntimeLifecycle(QObject):
         self.controller_created.emit(controller)
         self._finish_restart_if_ready()
         return True
+
+    def _initialize_controller(self, request: AssistantRuntimeLaunchSpec) -> None:
+        if self._dispatcher.initialize(request) is not True:
+            raise RuntimeError(
+                "Assistant initialization command delivery was rejected."
+            )
 
     def _bind_controller_lifecycle_signals(self, controller: object) -> None:
         """Bind the required runtime-state and turn-terminal signal contract."""
@@ -800,12 +796,7 @@ class AssistantRuntimeLifecycle(QObject):
         try:
             admission = self.stop_generation()
         except Exception as exc:
-            safe_unexpected_failure(
-                logger,
-                exc,
-                boundary="assistant_runtime_lifecycle",
-                operation="stop_after_delivery_timeout",
-            )
+            _log_failure(exc, "stop_after_delivery_timeout")
         else:
             if not admission.accepted:
                 logger.error(
@@ -890,11 +881,9 @@ class AssistantRuntimeLifecycle(QObject):
                 cleanup_complete = self._close_unbound_controller(controller)
         except Exception as exc:
             cleanup_complete = False
-            safe_unexpected_failure(
-                logger,
+            _log_failure(
                 exc,
-                boundary="assistant_runtime_lifecycle",
-                operation=(
+                (
                     "rollback_close_dispatcher"
                     if dispatcher_bound
                     else "rollback_close_controller"
@@ -969,12 +958,7 @@ class AssistantRuntimeLifecycle(QObject):
         try:
             delivered = self._dispatcher.set_model(activation_request)
         except Exception as exc:
-            safe_unexpected_failure(
-                logger,
-                exc,
-                boundary="assistant_runtime_lifecycle",
-                operation="dispatch_model_switch",
-            )
+            _log_failure(exc, "dispatch_model_switch")
             delivered = False
         if delivered is not True:
             logger.error(
@@ -1031,16 +1015,22 @@ class AssistantRuntimeLifecycle(QObject):
             return _rejected(
                 "submit", "Enter a request before sending it to the assistant."
             )
-        if not self.accepts_commands:
-            return self._dispatch_if_open("submit", normalized)
-        if self.turn_in_flight:
-            return self._busy_turn_result("submit")
+        if rejection := self._turn_rejection("submit"):
+            return rejection
 
         return self._dispatch_turn(
             AssistantTurnRequest(
                 correlation=self._next_turn_correlation(generation), text=normalized
             )
         )
+
+    def _turn_rejection(self, command: str) -> RuntimeCommandAdmissionResult | None:
+        """Refuse before allocating a turn ID or creating a watchdog."""
+        if not self.accepts_commands:
+            return self._not_ready(command)
+        if self.turn_in_flight:
+            return self._busy_turn_result(command)
+        return None
 
     def _next_turn_correlation(
         self, generation: int | None
@@ -1056,13 +1046,17 @@ class AssistantRuntimeLifecycle(QObject):
         self, request: AssistantTurnRequest | AssistantDebugToolRequest
     ) -> RuntimeCommandAdmissionResult:
         """Reserve one turn until its correlated delivery fails or it terminates."""
-        command = (
-            "debug" if isinstance(request, AssistantDebugToolRequest) else "submit"
-        )
         correlation = request.correlation
         self._active_turn = correlation
         self._arm_turn_delivery_watchdog(correlation)
-        admission = self._dispatch_if_open(command, request)
+        if isinstance(request, AssistantDebugToolRequest):
+            admission = self._dispatch_if_open(
+                "debug", lambda: self._dispatcher.debug(request), require_ready=True
+            )
+        else:
+            admission = self._dispatch_if_open(
+                "submit", lambda: self._dispatcher.submit(request), require_ready=True
+            )
         if not admission.accepted:
             self._clear_active_turn(correlation)
             return admission
@@ -1083,7 +1077,7 @@ class AssistantRuntimeLifecycle(QObject):
                 turn_id=active.turn_id,
                 generation=active.generation,
             )
-        admission = self._dispatch_if_open("stop", require_ready=False)
+        admission = self._dispatch_if_open("stop", lambda: self._dispatcher.stop())
         if not admission.accepted:
             return admission
         if self._active_turn == active:
@@ -1093,7 +1087,7 @@ class AssistantRuntimeLifecycle(QObject):
     def reset_conversation(self) -> RuntimeCommandAdmissionResult:
         if self.turn_in_flight:
             return self._busy_turn_result("reset")
-        return self._dispatch_if_open("reset", require_ready=False)
+        return self._dispatch_if_open("reset", lambda: self._dispatcher.reset())
 
     def _busy_turn_result(self, command: str) -> RuntimeCommandAdmissionResult:
         return RuntimeCommandAdmissionResult(
@@ -1115,9 +1109,7 @@ class AssistantRuntimeLifecycle(QObject):
         if not isinstance(resolution, AgentConfirmationResolution):
             raise TypeError("Assistant confirmation resolution must be typed.")
         return self._dispatch_if_open(
-            "confirm",
-            resolution,
-            require_ready=False,
+            "confirm", lambda: self._dispatcher.confirm(resolution)
         )
 
     def resolve_ui_handoff(
@@ -1128,8 +1120,7 @@ class AssistantRuntimeLifecycle(QObject):
             raise TypeError("Workflow UI handoff resolution must be typed.")
         admission = self._dispatch_if_open(
             "resolve_ui_handoff",
-            resolution,
-            require_ready=False,
+            lambda: self._dispatcher.resolve_ui_handoff(resolution),
         )
         if (
             admission.accepted
@@ -1168,9 +1159,7 @@ class AssistantRuntimeLifecycle(QObject):
             return _rejected("resolve_panel_navigation", self._DELIVERY_FAILURE_MESSAGE)
         return self._dispatch_if_open(
             "resolve_panel_navigation",
-            request,
-            success=success,
-            require_ready=False,
+            lambda: self._dispatcher.resolve_panel_navigation(request, success=success),
         )
 
     def debug(
@@ -1182,10 +1171,8 @@ class AssistantRuntimeLifecycle(QObject):
         confirmed: bool = False,
         authorization_text: str = "",
     ) -> RuntimeCommandAdmissionResult:
-        if not self.accepts_commands:
-            return self._dispatch_if_open("debug", object())
-        if self.turn_in_flight:
-            return self._busy_turn_result("debug")
+        if rejection := self._turn_rejection("debug"):
+            return rejection
         correlation = self._next_turn_correlation(generation)
         try:
             request = AssistantDebugToolRequest.from_params(
@@ -1199,33 +1186,31 @@ class AssistantRuntimeLifecycle(QObject):
             return _rejected("debug", redact_public_text(exc))
         return self._dispatch_turn(request)
 
+    def _not_ready(self, command: str) -> RuntimeCommandAdmissionResult:
+        logger.warning(
+            "Assistant runtime command '%s' rejected while lifecycle is %s",
+            command,
+            self._state.value,
+        )
+        return _rejected(command, self._admission_failure_message())
+
     def _dispatch_if_open(
         self,
         method_name: str,
-        *args: Any,
-        require_ready: bool = True,
-        **kwargs: Any,
+        send: Callable[[], bool],
+        *,
+        require_ready: bool = False,
     ) -> RuntimeCommandAdmissionResult:
+        # Existing turns can still be stopped or resolved after model failure.
         can_dispatch = (
             self.accepts_commands if require_ready else self._owns_command_transport
         )
         if not can_dispatch:
-            logger.warning(
-                "Assistant runtime command '%s' rejected while lifecycle is %s",
-                method_name,
-                self._state.value,
-            )
-            return _rejected(method_name, self._admission_failure_message())
-        method = getattr(self._dispatcher, method_name)
+            return self._not_ready(method_name)
         try:
-            dispatched = method(*args, **kwargs)
+            dispatched = send()
         except Exception as exc:
-            safe_unexpected_failure(
-                logger,
-                exc,
-                boundary="assistant_runtime_lifecycle",
-                operation=f"dispatch_{method_name}",
-            )
+            _log_failure(exc, f"dispatch_{method_name}")
             return _rejected(method_name, self._DELIVERY_FAILURE_MESSAGE)
         if dispatched is not True:
             logger.error(
@@ -1332,12 +1317,7 @@ class AssistantRuntimeLifecycle(QObject):
             else:
                 closed = bool(dispatcher.close())
         except Exception as exc:
-            safe_unexpected_failure(
-                logger,
-                exc,
-                boundary="assistant_runtime_lifecycle",
-                operation=intent,
-            )
+            _log_failure(exc, intent)
             message = self._fail_unload("")
             return _rejected(intent, message)
         if closed and self._dispatcher is dispatcher:
@@ -1377,12 +1357,7 @@ class AssistantRuntimeLifecycle(QObject):
         try:
             self._replace_dispatcher(factory())
         except Exception as exc:
-            safe_unexpected_failure(
-                logger,
-                exc,
-                boundary="assistant_runtime_lifecycle",
-                operation="replace_dispatcher",
-            )
+            _log_failure(exc, "replace_dispatcher")
             self._fail_unload(self._START_FAILURE_MESSAGE)
             return
         self._unload_intent = None
@@ -1394,12 +1369,7 @@ class AssistantRuntimeLifecycle(QObject):
             try:
                 result = self.activate_persisted()
             except Exception as exc:
-                safe_unexpected_failure(
-                    logger,
-                    exc,
-                    boundary="assistant_runtime_lifecycle",
-                    operation="restart_load",
-                )
+                _log_failure(exc, "restart_load")
                 self.mark_unavailable(self._START_FAILURE_MESSAGE)
                 self._finish_restart(False, self._START_FAILURE_MESSAGE)
             else:
@@ -1459,12 +1429,7 @@ class AssistantRuntimeLifecycle(QObject):
                 closed = bool(self._dispatcher.close())
         except Exception as exc:
             closed = False
-            safe_unexpected_failure(
-                logger,
-                exc,
-                boundary="assistant_runtime_lifecycle",
-                operation="close",
-            )
+            _log_failure(exc, "close")
         if closed:
             self._complete_close()
         else:

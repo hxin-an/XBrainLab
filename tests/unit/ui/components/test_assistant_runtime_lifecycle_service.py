@@ -23,6 +23,7 @@ from XBrainLab.llm.agent.runtime_state import (
 )
 from XBrainLab.llm.agent.turn import (
     AssistantDebugToolRequest,
+    AssistantTurnRequest,
     AssistantTurnTerminal,
 )
 from XBrainLab.llm.agent.ui_handoff import (
@@ -465,9 +466,7 @@ class _Controller(QObject):
     turn_finished = pyqtSignal(object)
     error_occurred = pyqtSignal(str)
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.closed = False
+    closed = False
 
     def close(self) -> bool:
         self.closed = True
@@ -526,9 +525,7 @@ class _SignalDrivenShutdownController(_Controller):
 class _ControllerMissingTerminalSignal(QObject):
     runtime_state_changed = pyqtSignal(object)
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.closed = False
+    closed = False
 
     def close(self) -> bool:
         self.closed = True
@@ -558,8 +555,7 @@ class _Dispatcher(QObject):
         self.initialized = False
         self.launch_specs: list[AssistantRuntimeLaunchSpec] = []
         self.models: list[AssistantRuntimeLaunchSpec] = []
-        self.submissions: list[str] = []
-        self.turn_requests: list[object] = []
+        self.turn_requests: list[AssistantTurnRequest] = []
         self.confirmation_resolutions: list[AgentConfirmationResolution] = []
         self.handoff_resolutions: list[WorkflowUiHandoffResolution] = []
         self.closed = False
@@ -583,9 +579,13 @@ class _Dispatcher(QObject):
         self.models.append(launch_spec)
         return True
 
-    def submit(self, request: object) -> bool:
+    @property
+    def submissions(self) -> list[str]:
+        return [request.text for request in self.turn_requests]
+
+    def submit(self, request: AssistantTurnRequest) -> bool:
+        assert isinstance(request, AssistantTurnRequest)
         self.turn_requests.append(request)
-        self.submissions.append(str(getattr(request, "text", request)))
         return self.failure != "submit"
 
     def stop(self) -> bool:
@@ -788,10 +788,8 @@ def test_start_fails_and_cleans_controller_without_terminal_signal() -> None:
     assert lifecycle.current.phase is AssistantRuntimePhase.FAILED
 
 
-def test_submit_admission_is_owned_by_the_ready_runtime_phase() -> None:
-    controller = _Controller()
-    dispatcher = _Dispatcher()
-    lifecycle = _lifecycle(controller, dispatcher)
+def test_submit_admission_is_owned_by_the_ready_runtime_phase(idle_runtime) -> None:
+    lifecycle, _controller, dispatcher = idle_runtime
 
     idle = lifecycle.submit("before startup")
     assert idle.status is RuntimeCommandAdmissionStatus.REJECTED
@@ -815,14 +813,20 @@ def test_submit_admission_is_owned_by_the_ready_runtime_phase() -> None:
 
 
 @pytest.fixture
-def ready_runtime():
+def idle_runtime():
     controller = _Controller()
     dispatcher = _Dispatcher()
     lifecycle = _lifecycle(controller, dispatcher)
-    assert lifecycle.start() is True
-    _publish_ready(lifecycle)
     yield lifecycle, controller, dispatcher
     lifecycle.close()
+
+
+@pytest.fixture
+def ready_runtime(idle_runtime):
+    lifecycle, _controller, _dispatcher = idle_runtime
+    assert lifecycle.start() is True
+    _publish_ready(lifecycle)
+    return idle_runtime
 
 
 def test_rapid_double_submit_reserves_one_turn_until_processing_finishes(
@@ -883,10 +887,10 @@ def test_reset_is_rejected_until_active_turn_reaches_its_terminal_signal(
     assert dispatcher.reset_calls == 1
 
 
-def test_model_switch_is_rejected_while_a_turn_is_active(synthetic_models) -> None:
-    controller = _Controller()
-    dispatcher = _Dispatcher()
-    lifecycle = _lifecycle(controller, dispatcher)
+def test_model_switch_is_rejected_while_a_turn_is_active(
+    idle_runtime, synthetic_models
+) -> None:
+    lifecycle, _controller, dispatcher = idle_runtime
     assert lifecycle.start() is True
     _publish_ready(lifecycle)
     turn = lifecycle.submit("active")
@@ -953,12 +957,10 @@ def test_stop_reaches_active_turn_after_runtime_phase_becomes_failed(
     assert lifecycle.turn_in_flight is False
 
 
-def test_pending_interaction_resolutions_use_control_plane_after_runtime_failure() -> (
-    None
-):
-    controller = _Controller()
-    dispatcher = _Dispatcher()
-    lifecycle = _lifecycle(controller, dispatcher)
+def test_pending_interaction_resolutions_use_control_plane_after_runtime_failure(
+    idle_runtime,
+) -> None:
+    lifecycle, _controller, dispatcher = idle_runtime
     assert lifecycle.start() is True
     lifecycle.mark_unavailable("runtime failed while the dialog was open")
 
@@ -974,10 +976,10 @@ def test_pending_interaction_resolutions_use_control_plane_after_runtime_failure
     assert dispatcher.handoff_resolutions == [handoff]
 
 
-def test_interaction_resolution_rejection_is_typed_after_runtime_close() -> None:
-    controller = _Controller()
-    dispatcher = _Dispatcher()
-    lifecycle = _lifecycle(controller, dispatcher)
+def test_interaction_resolution_rejection_is_typed_after_runtime_close(
+    idle_runtime,
+) -> None:
+    lifecycle, _controller, _dispatcher = idle_runtime
     assert lifecycle.start() is True
     assert lifecycle.close() is True
     resolution = cancelled_handoff()
@@ -1145,14 +1147,13 @@ def test_real_dispatcher_waits_for_controller_and_thread_before_terminal(
 
 
 def test_lifecycle_activation_owns_readiness_start_and_model_switch(
+    idle_runtime,
     synthetic_models,
 ) -> None:
     primary_model = TEST_ACTIVE_MODEL_ID
     target_model = TEST_TARGET_MODEL_ID
     assert primary_model != target_model
-    controller = _Controller()
-    dispatcher = _Dispatcher()
-    lifecycle = _lifecycle(controller, dispatcher)
+    lifecycle, _controller, dispatcher = idle_runtime
 
     started = lifecycle.activate(
         _ready_config(primary_model),
@@ -1349,13 +1350,11 @@ def test_failed_activation_can_retry_without_rebuilding_controller(
     assert len(dispatcher.models) == 2
 
 
-def test_failed_reconfiguration_preserves_live_runtime_identity_and_delete_guard() -> (
-    None
-):
+def test_failed_reconfiguration_preserves_live_runtime_identity_and_delete_guard(
+    idle_runtime,
+) -> None:
     model_id = LLMConfig.default_local_model_id()
-    controller = _Controller()
-    dispatcher = _Dispatcher()
-    lifecycle = _lifecycle(controller, dispatcher)
+    lifecycle, controller, dispatcher = idle_runtime
     started = lifecycle.activate(_ready_config(model_id))
     _publish_ready(lifecycle, model_id=model_id, activation_id=started.activation_id)
     invalid = _ready_config(model_id)
