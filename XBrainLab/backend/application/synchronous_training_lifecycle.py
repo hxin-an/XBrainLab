@@ -10,7 +10,7 @@ from typing import Any, Protocol
 from XBrainLab.backend.training.state import TrainingRunIdentity
 
 from .commands import CommandName
-from .errors import ApplicationError
+from .errors import ApplicationError, require_trainer_identity
 from .results import ChangedState, CommandResult, CommandStatus, ErrorType
 from .state import ApplicationStateSnapshot
 from .view_publication import ApplicationViewPublication
@@ -168,7 +168,9 @@ class SynchronousTrainingLifecycleCoordinator:
                         "training_handoff_generation_invalid": True,
                     },
                 )
-            trainer_identity = self._require_trainer_identity(started)
+            trainer_identity = require_trainer_identity(
+                started.diagnostics.get("training_trainer_identity")
+            ).strip()
             worker_complete = self._training_runtime.wait_for_training_completion(
                 expected_trainer_identity=trainer_identity,
                 expected_run=started.state.training.terminal_outcome.run,
@@ -219,21 +221,6 @@ class SynchronousTrainingLifecycleCoordinator:
         ):
             return None
         return generation
-
-    @staticmethod
-    def _require_trainer_identity(result: CommandResult) -> str:
-        identity = result.diagnostics.get("training_trainer_identity")
-        if not isinstance(identity, str) or not identity.strip():
-            raise ApplicationError(
-                message="Training runtime identity is unavailable.",
-                error_type=ErrorType.TRAINING,
-                recoverable=True,
-                diagnostics={
-                    "training_failed": True,
-                    "training_trainer_identity_invalid": True,
-                },
-            )
-        return identity.strip()
 
     @staticmethod
     def background_delivery_failure(

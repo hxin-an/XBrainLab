@@ -90,6 +90,21 @@ class ConfirmationRequiredError(ApplicationError):
         )
 
 
+def require_trainer_identity(identity: object) -> str:
+    """Reject a missing or blank trainer identity at either side of the handoff."""
+    if not isinstance(identity, str) or not identity.strip():
+        raise ApplicationError(
+            message="Training runtime identity is unavailable.",
+            error_type=ErrorType.TRAINING,
+            recoverable=True,
+            diagnostics={
+                "training_failed": True,
+                "training_trainer_identity_invalid": True,
+            },
+        )
+    return identity
+
+
 def map_exception(exc: Exception) -> ApplicationError:
     """Convert arbitrary exceptions to an application error."""
     if isinstance(exc, ApplicationError):

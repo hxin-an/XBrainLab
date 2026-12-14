@@ -107,6 +107,14 @@ class BraindecodeProviderStatus:
     checked: bool
 
 
+_DROPOUT_HALF = ModelParameter("drop_prob", "Dropout", 0.5, "Dropout probability.")
+_DEPTH_MULTIPLIER = ModelParameter(
+    "depth_multiplier",
+    "Depth multiplier",
+    2,
+    "Depthwise convolution multiplier.",
+)
+
 _BRAINCDECODE_PARAMETERS: dict[str, tuple[ModelParameter, ...]] = {
     "EEGNet": (
         ModelParameter("F1", "Temporal filters", 8, "Number of temporal filters."),
@@ -146,7 +154,7 @@ _BRAINCDECODE_PARAMETERS: dict[str, tuple[ModelParameter, ...]] = {
         ModelParameter(
             "pool_time_stride", "Pooling stride", 15, "Pooling stride in samples."
         ),
-        ModelParameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
+        _DROPOUT_HALF,
     ),
     "Deep4Net": (
         ModelParameter(
@@ -161,7 +169,7 @@ _BRAINCDECODE_PARAMETERS: dict[str, tuple[ModelParameter, ...]] = {
         ModelParameter(
             "n_filters_spat", "Spatial filters", 25, "First spatial-filter count."
         ),
-        ModelParameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
+        _DROPOUT_HALF,
     ),
     "EEGConformer": (
         ModelParameter(
@@ -218,13 +226,8 @@ _BRAINCDECODE_PARAMETERS: dict[str, tuple[ModelParameter, ...]] = {
         ModelParameter(
             "n_filters", "Inception filters", 8, "Filters per inception branch."
         ),
-        ModelParameter(
-            "depth_multiplier",
-            "Depth multiplier",
-            2,
-            "Depthwise convolution multiplier.",
-        ),
-        ModelParameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
+        _DEPTH_MULTIPLIER,
+        _DROPOUT_HALF,
     ),
     "SCCNet": (
         ModelParameter(
@@ -239,7 +242,7 @@ _BRAINCDECODE_PARAMETERS: dict[str, tuple[ModelParameter, ...]] = {
             20,
             "Spatio-temporal filter count.",
         ),
-        ModelParameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
+        _DROPOUT_HALF,
     ),
     "EEGNeX": (
         ModelParameter(
@@ -248,13 +251,8 @@ _BRAINCDECODE_PARAMETERS: dict[str, tuple[ModelParameter, ...]] = {
         ModelParameter(
             "filter_2", "Second filters", 32, "Second convolution filter count."
         ),
-        ModelParameter(
-            "depth_multiplier",
-            "Depth multiplier",
-            2,
-            "Depthwise convolution multiplier.",
-        ),
-        ModelParameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
+        _DEPTH_MULTIPLIER,
+        _DROPOUT_HALF,
     ),
     "EEGITNet": (
         ModelParameter(
@@ -291,12 +289,7 @@ _BRAINCDECODE_PARAMETERS: dict[str, tuple[ModelParameter, ...]] = {
             64,
             "Temporal kernel length in samples.",
         ),
-        ModelParameter(
-            "depth_multiplier",
-            "Depth multiplier",
-            2,
-            "Depthwise convolution multiplier.",
-        ),
+        _DEPTH_MULTIPLIER,
         ModelParameter("cnn_drop_prob", "CNN dropout", 0.3, "CNN dropout probability."),
         ModelParameter(
             "final_drop_prob",

@@ -16,6 +16,7 @@ from .owned_work import (
     OwnedWorkRegistry,
     owned_work_checkpoint,
     owned_work_commit_boundary,
+    wait_for_work_idle,
 )
 from .resource_guard import (
     TrainingResourcePreviewContext,
@@ -165,20 +166,10 @@ class TrainingResourcePreviewCoordinator:
 
     def wait_for_idle(self, timeout: float | None = None) -> bool:
         """Wait for active and pending estimates at an explicit lifecycle boundary."""
-        deadline = None if timeout is None else monotonic() + max(0.0, timeout)
-        with self._idle:
-            while (
-                self._active is not None
-                or self._pending is not None
-                or self._worker is not None
-            ):
-                remaining = (
-                    None if deadline is None else max(0.0, deadline - monotonic())
-                )
-                if remaining == 0.0:
-                    return False
-                self._idle.wait(timeout=remaining)
-            return True
+        return wait_for_work_idle(self._idle, self._is_idle_locked, timeout)
+
+    def _is_idle_locked(self) -> bool:
+        return self._active is None and self._pending is None and self._worker is None
 
     def begin_close(self) -> None:
         """Fence submissions and cancel active and pending preview ownership."""
@@ -216,8 +207,7 @@ class TrainingResourcePreviewCoordinator:
             worker = self._worker
             if worker is not None and not worker.is_alive():
                 self._worker = None
-                worker = None
-            return worker is None and self._active is None and self._pending is None
+            return self._is_idle_locked()
 
     @property
     def worker_thread(self) -> Thread | None:
@@ -234,9 +224,7 @@ class TrainingResourcePreviewCoordinator:
             alive_workers = int(worker is not None and worker.is_alive())
             remaining_workers = int(worker is not None)
             return {
-                "idle": (
-                    remaining_workers == 0 and active_jobs == 0 and pending_jobs == 0
-                ),
+                "idle": self._is_idle_locked(),
                 "remaining_workers": remaining_workers,
                 "alive_workers": alive_workers,
                 "active_jobs": active_jobs,
@@ -369,9 +357,7 @@ class TrainingResourcePreviewCoordinator:
                     message="Training resource preview failed.",
                 )
         with self._idle:
-            job.error = error
-            job.result = None
-            job.completed.set()
+            self._fail_job(job, error)
             if self._active is job:
                 self._active = None
             self._idle.notify_all()

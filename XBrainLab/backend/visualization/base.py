@@ -1,6 +1,6 @@
 """Generate matplotlib figures from detached saliency render publications."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -9,6 +9,8 @@ from matplotlib.figure import Figure
 
 from XBrainLab.backend.application.saliency_render import SaliencyRenderData
 from XBrainLab.backend.saliency.methods import has_saliency_data, saliency_class_token
+
+from .saliency_semantics import mean_saliency_over_trials
 
 
 @dataclass(frozen=True)
@@ -190,6 +192,26 @@ class Visualizer:
                 plt.close(self.fig)
                 self.fig = None
             raise
+
+    @property
+    def _figure(self) -> Figure:
+        if self.fig is None:
+            raise RuntimeError("Visualizer figure was not initialized")
+        return self.fig
+
+    def _empty_plot(self) -> Figure:
+        fig = self._figure
+        ax = fig.gca()
+        ax.text(0.5, 0.5, "No saliency data for this run.", ha="center")
+        ax.set_axis_off()
+        return fig
+
+    def _trial_means(
+        self, method: str, *, absolute: bool
+    ) -> Iterator[tuple[object, str, np.ndarray]]:
+        """Apply the magnitude option before averaging trials for either map."""
+        for key, name, values in self.iter_saliency_by_label(method):
+            yield key, name, mean_saliency_over_trials(values, absolute=absolute)
 
     def iter_saliency_by_label(
         self,

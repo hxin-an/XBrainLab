@@ -203,7 +203,7 @@ class _SaliencyWorker:
 class _TrainingPipelineOperationLease:
     """Short manager-owned lease for work executed outside the lifecycle lock."""
 
-    trainer: object | None
+    trainer: Trainer | None
     admission: _TrainingStartAdmission | None = None
 
 
@@ -476,23 +476,17 @@ class TrainingManager:
             model_holder = self.model_holder
             if model_holder is None:
                 raise ValueError("No valid model holder is generated")
-            trainer = self.trainer
-            if not append and trainer is not None and not force_update:
-                raise ValueError(
-                    "This step has already been done, "
-                    "all following data will be removed if you reset this step.\n"
-                    "Please clean_trainer first.",
-                )
+            if not append:
+                self._require_replacement_allowed_locked(force_update)
 
             saliency_params = (
                 deepcopy(self.saliency_params)
                 if isinstance(self.saliency_params, dict)
                 else self.saliency_params
             )
-            append_to_existing = append and trainer is not None
             lease = self._begin_training_operation_locked()
 
-        try:
+        with self._operation_scope(lease):
             from .trainer import Trainer  # noqa: PLC0415
             from .training_plan import TrainingPlanHolder  # noqa: PLC0415
 
@@ -507,32 +501,18 @@ class TrainingManager:
                 )
                 for dataset in datasets
             ]
-            replacement = None if append_to_existing else Trainer(training_plan_holders)
-        except BaseException:
-            with self._training_pipeline_lock:
-                self._finish_training_operation_locked(lease)
-            raise
-
-        if replacement is None:
-            if trainer is None:
-                raise RuntimeError("append operation lost its existing trainer")
-            try:
+            if append and lease.trainer is not None:
                 self._cancel_post_training_saliency(wait=True)
                 with self._training_pipeline_lock:
                     self._require_operation_current_locked(lease)
-                    trainer.add_training_plan_holders(training_plan_holders)
+                    lease.trainer.add_training_plan_holders(training_plan_holders)
                 logger.info("Appended %s training plans", len(training_plan_holders))
-            finally:
-                with self._training_pipeline_lock:
-                    self._finish_training_operation_locked(lease)
-            return
+                return
+            replacement = Trainer(training_plan_holders)
+            self._replace_trainer_with_lease(
+                replacement=replacement, lease=lease, force_update=force_update
+            )
 
-        self._replace_trainer_with_lease(
-            trainer=trainer,
-            replacement=replacement,
-            lease=lease,
-            force_update=force_update,
-        )
         logger.info("Generated training plan")
 
     # --- Execution ---
@@ -1427,7 +1407,7 @@ class TrainingManager:
             current = self.trainer
             lease = self._begin_training_operation_locked()
 
-        try:
+        with self._operation_scope(lease):
             if current is not None:
                 clean = getattr(current, "clean", None)
                 if not callable(clean):
@@ -1453,9 +1433,6 @@ class TrainingManager:
                 self._saliency_request_sequence = snapshot.saliency_request_sequence
                 self._saliency_cancellation_epoch = snapshot.saliency_cancellation_epoch
                 self._post_training_saliency_status = snapshot.saliency_status
-        finally:
-            with self._training_pipeline_lock:
-                self._finish_training_operation_locked(lease)
 
     def _capture_pipeline_mutation_boundary_locked(
         self,
@@ -1485,6 +1462,17 @@ class TrainingManager:
         lease = _TrainingPipelineOperationLease(self.trainer, admission)
         self._training_operation_owner = lease
         return lease
+
+    @contextmanager
+    def _operation_scope(
+        self, lease: _TrainingPipelineOperationLease
+    ) -> Iterator[None]:
+        """Release an admitted operation after work outside the pipeline lock."""
+        try:
+            yield
+        finally:
+            with self._training_pipeline_lock:
+                self._finish_training_operation_locked(lease)
 
     def _training_operation_is_current_locked(
         self,
@@ -1588,20 +1576,17 @@ class TrainingManager:
                 )
             ):
                 raise StaleTrainingPipelineMutationError
-            trainer = self.trainer
             lease = self._begin_training_operation_locked()
             try:
                 publish()
             except BaseException:
                 self._finish_training_operation_locked(lease)
                 raise
-        self._replace_trainer_with_lease(
-            trainer=trainer,
-            replacement=None,
-            lease=lease,
-            force_update=True,
-        )
-        return trainer is not None
+        with self._operation_scope(lease):
+            self._replace_trainer_with_lease(
+                replacement=None, lease=lease, force_update=True
+            )
+        return lease.trainer is not None
 
     def has_trainer(self) -> bool:
         """Return whether a trainer is configured."""
@@ -1618,39 +1603,35 @@ class TrainingManager:
 
         """
         with self._training_pipeline_lock:
-            trainer = self.trainer
-            if not force_update and trainer is not None:
-                raise ValueError(
-                    "This step has already been done, "
-                    "all following data will be removed if you reset this step.\n"
-                    "Please clean_trainer first.",
-                )
+            self._require_replacement_allowed_locked(force_update)
             lease = self._begin_training_operation_locked()
-        self._replace_trainer_with_lease(
-            trainer=trainer,
-            replacement=None,
-            lease=lease,
-            force_update=force_update,
-        )
+        with self._operation_scope(lease):
+            self._replace_trainer_with_lease(
+                replacement=None, lease=lease, force_update=force_update
+            )
+
+    def _require_replacement_allowed_locked(self, force_update: bool) -> None:
+        if not force_update and self.trainer is not None:
+            raise ValueError(
+                "This step has already been done, "
+                "all following data will be removed if you reset this step.\n"
+                "Please clean_trainer first.",
+            )
 
     def _replace_trainer_with_lease(
         self,
         *,
-        trainer: Trainer | None,
         replacement: Trainer | None,
         lease: _TrainingPipelineOperationLease,
         force_update: bool,
     ) -> None:
         """Clean outside the manager lock, then compare-and-publish replacement."""
-        try:
-            self._cancel_post_training_saliency(wait=True)
-            if trainer is not None:
-                force_running_cleanup = force_update and trainer.is_running()
-                trainer.clean(force_update=force_running_cleanup)
-            with self._training_pipeline_lock:
-                self._require_operation_current_locked(lease)
-                self.trainer = replacement
-                self._retire_post_training_saliency_status()
-        finally:
-            with self._training_pipeline_lock:
-                self._finish_training_operation_locked(lease)
+        self._cancel_post_training_saliency(wait=True)
+        trainer = lease.trainer
+        if trainer is not None:
+            force_running_cleanup = force_update and trainer.is_running()
+            trainer.clean(force_update=force_running_cleanup)
+        with self._training_pipeline_lock:
+            self._require_operation_current_locked(lease)
+            self.trainer = replacement
+            self._retire_post_training_saliency_status()

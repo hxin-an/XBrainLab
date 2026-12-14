@@ -35,7 +35,8 @@ from .saliency_coverage import ordered_store_keys
 from .training_runtime import TrainingRuntimePort
 from .view_publication import (
     ApplicationViewPublication,
-    stale_render_diagnostics,
+    render_split_provenance,
+    stale_render_error,
     validate_render_source,
 )
 
@@ -802,8 +803,9 @@ class SaliencyRenderPublisher:
             or not after_boundary.stable
             or not self._targets_current(request.run, targets)
         ):
-            raise self._stale_error(
-                request,
+            raise stale_render_error(
+                "Visualization",
+                request.publication_generation,
                 before_publication,
                 after_publication,
                 before_boundary,
@@ -814,29 +816,14 @@ class SaliencyRenderPublisher:
             publication=after_publication,
             boundary=after_boundary,
         )
-        publication_state = getattr(after_publication, "state", None)
-        dataset_state = getattr(publication_state, "dataset", None)
-        split_fingerprint = getattr(
-            dataset_state, "split_specification_fingerprint", None
-        )
-        split_epoch_revision = getattr(dataset_state, "split_epoch_revision", None)
+        fingerprint, revision = render_split_provenance(after_publication)
         return SaliencyRenderPublication(
             request=request,
             generation=after_publication.generation,
             training_generation=after_boundary.token.generation,
             data=data,
-            split_specification_fingerprint=(
-                split_fingerprint
-                if isinstance(split_fingerprint, str) and split_fingerprint.strip()
-                else None
-            ),
-            split_epoch_revision=(
-                split_epoch_revision
-                if isinstance(split_epoch_revision, int)
-                and not isinstance(split_epoch_revision, bool)
-                and split_epoch_revision > 0
-                else None
-            ),
+            split_specification_fingerprint=fingerprint,
+            split_epoch_revision=revision,
         )
 
     def _validate_guard(
@@ -852,8 +839,9 @@ class SaliencyRenderPublisher:
             or not boundary.stable
             or publication.training_boundary != boundary
         ):
-            raise self._stale_error(
-                request,
+            raise stale_render_error(
+                "Visualization",
+                request.publication_generation,
                 publication,
                 publication,
                 boundary,
@@ -1342,29 +1330,6 @@ class SaliencyRenderPublisher:
             diagnostics={
                 "saliency_render_stale": True,
                 "retryable": True,
-            },
-        )
-
-    @staticmethod
-    def _stale_error(
-        request: SaliencyRenderRequest,
-        before_publication: ApplicationViewPublication,
-        after_publication: ApplicationViewPublication,
-        before_boundary: TrainingReadBoundary,
-        after_boundary: TrainingReadBoundary,
-    ) -> PreconditionError:
-        return PreconditionError(
-            "Visualization results changed while render data was being read. "
-            "Refresh Visualization and try again.",
-            diagnostics={
-                "saliency_render_stale": True,
-                **stale_render_diagnostics(
-                    request.publication_generation,
-                    before_publication,
-                    after_publication,
-                    before_boundary,
-                    after_boundary,
-                ),
             },
         )
 

@@ -38,7 +38,8 @@ from .render_arrays import readonly_array, readonly_concatenate
 from .training_runtime import TrainingProjectionReadPort
 from .view_publication import (
     ApplicationViewPublication,
-    stale_render_diagnostics,
+    render_split_provenance,
+    stale_render_error,
     validate_render_source,
 )
 
@@ -439,8 +440,9 @@ class EvaluationRenderPublisher:
         if not self._request_origin_matches(
             request, before_publication, before_boundary
         ):
-            raise self._stale_error(
-                request,
+            raise stale_render_error(
+                "Evaluation",
+                request.publication_generation,
                 before_publication,
                 before_publication,
                 before_boundary,
@@ -466,8 +468,9 @@ class EvaluationRenderPublisher:
             self._selected_targets(request.selection, split=request.split),
             selected_targets,
         ):
-            raise self._stale_error(
-                request,
+            raise stale_render_error(
+                "Evaluation",
+                request.publication_generation,
                 before_publication=before_publication,
                 after_publication=after_publication,
                 before_boundary=before_boundary,
@@ -494,7 +497,11 @@ class EvaluationRenderPublisher:
             or boundary.trainer_identity != request.trainer_identity
         ):
             return False
-        fingerprint, revision = _split_provenance(publication)
+        fingerprint, revision = render_split_provenance(publication)
+        if fingerprint is None or revision is None:
+            raise EvaluationRenderPublisher._target_error(
+                "Evaluation split provenance is unavailable"
+            )
         return (
             request.split_specification_fingerprint == fingerprint
             and request.split_epoch_revision == revision
@@ -663,29 +670,6 @@ class EvaluationRenderPublisher:
             diagnostics={
                 "evaluation_render_stale": True,
                 "retryable": True,
-            },
-        )
-
-    @staticmethod
-    def _stale_error(
-        request: EvaluationRenderRequest,
-        before_publication: ApplicationViewPublication,
-        after_publication: ApplicationViewPublication,
-        before_boundary: TrainingReadBoundary,
-        after_boundary: TrainingReadBoundary,
-    ) -> PreconditionError:
-        return PreconditionError(
-            "Evaluation results changed while render data was being read. "
-            "Refresh Evaluation and try again.",
-            diagnostics={
-                "evaluation_render_stale": True,
-                **stale_render_diagnostics(
-                    request.publication_generation,
-                    before_publication,
-                    after_publication,
-                    before_boundary,
-                    after_boundary,
-                ),
             },
         )
 
@@ -949,27 +933,6 @@ def _record_metrics(eval_record: Any) -> Mapping[Any, Any]:
             "The selected evaluation metrics are invalid"
         )
     return metrics
-
-
-def _split_provenance(
-    publication: ApplicationViewPublication,
-) -> tuple[str, int]:
-    """Require the saved split identity from the exact verified publication."""
-    state = getattr(publication, "state", None)
-    dataset = getattr(state, "dataset", None)
-    fingerprint = getattr(dataset, "split_specification_fingerprint", None)
-    revision = getattr(dataset, "split_epoch_revision", None)
-    if (
-        not isinstance(fingerprint, str)
-        or not fingerprint.strip()
-        or isinstance(revision, bool)
-        or not isinstance(revision, int)
-        or revision < 1
-    ):
-        raise EvaluationRenderPublisher._target_error(
-            "Evaluation split provenance is unavailable"
-        )
-    return fingerprint, revision
 
 
 def build_evaluation_cross_fold_choices(

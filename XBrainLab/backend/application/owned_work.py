@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -101,6 +101,18 @@ class OwnedOperationClaimError(RuntimeError):
         self.reason = reason
         self.snapshot = snapshot
         super().__init__("The owned operation could not be admitted.")
+
+
+def wait_for_work_idle(
+    condition: Condition,
+    is_idle: Callable[[], bool],
+    timeout: float | None,
+) -> bool:
+    """Check ownership under its lock and include lock contention in the timeout."""
+    deadline = None if timeout is None else monotonic() + max(0.0, timeout)
+    with condition:
+        remaining = None if deadline is None else max(0.0, deadline - monotonic())
+        return condition.wait_for(is_idle, timeout=remaining)
 
 
 class OwnedWorkRegistry:
@@ -276,21 +288,25 @@ class OwnedWorkRegistry:
             self._condition.notify_all()
             return operation.snapshot
 
+    @staticmethod
+    def _request_cancel_locked(operation: _OwnedOperation) -> bool:
+        snapshot = operation.snapshot
+        if snapshot.phase.terminal or not snapshot.cancellable:
+            return False
+        operation.cancel_event.set()
+        operation.snapshot = replace(
+            snapshot,
+            phase=OwnedWorkPhase.CANCELLING,
+            cancel_requested=True,
+            updated_at_monotonic=monotonic(),
+        )
+        return True
+
     def cancel(self, operation_id: str) -> bool:
         with self._condition:
             operation = self._operations.get(operation_id)
-            if operation is None:
+            if operation is None or not self._request_cancel_locked(operation):
                 return False
-            snapshot = operation.snapshot
-            if snapshot.phase.terminal or not snapshot.cancellable:
-                return False
-            operation.cancel_event.set()
-            operation.snapshot = replace(
-                snapshot,
-                phase=OwnedWorkPhase.CANCELLING,
-                cancel_requested=True,
-                updated_at_monotonic=monotonic(),
-            )
             self._condition.notify_all()
             return True
 
@@ -299,17 +315,8 @@ class OwnedWorkRegistry:
         cancelled: list[str] = []
         with self._condition:
             for operation_id, operation in self._operations.items():
-                snapshot = operation.snapshot
-                if snapshot.phase.terminal or not snapshot.cancellable:
-                    continue
-                operation.cancel_event.set()
-                operation.snapshot = replace(
-                    snapshot,
-                    phase=OwnedWorkPhase.CANCELLING,
-                    cancel_requested=True,
-                    updated_at_monotonic=monotonic(),
-                )
-                cancelled.append(operation_id)
+                if self._request_cancel_locked(operation):
+                    cancelled.append(operation_id)
             if cancelled:
                 self._condition.notify_all()
         return tuple(cancelled)
@@ -420,21 +427,14 @@ class OwnedWorkRegistry:
         *,
         excluding_operation_id: str | None = None,
     ) -> bool:
-        deadline = None if timeout is None else monotonic() + max(0.0, timeout)
-        with self._condition:
-            while any(
-                not operation.snapshot.phase.terminal
-                and operation.snapshot.operation_id != excluding_operation_id
+        def idle() -> bool:
+            return all(
+                operation.snapshot.phase.terminal
+                or operation.snapshot.operation_id == excluding_operation_id
                 for operation in self._operations.values()
-            ):
-                if deadline is None:
-                    self._condition.wait()
-                    continue
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    return False
-                self._condition.wait(remaining)
-            return True
+            )
+
+        return wait_for_work_idle(self._condition, idle, timeout)
 
     @contextmanager
     def bind(self, operation_id: str) -> Iterator[OwnedOperationSnapshot]:

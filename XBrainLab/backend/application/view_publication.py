@@ -8,7 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from itertools import count
 from threading import Lock
-from typing import Any
+from typing import Any, Literal
 
 from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
@@ -30,28 +30,54 @@ PUBLIC_VIEW_UNAVAILABLE_MESSAGE = "Workflow state is temporarily unavailable."
 _STABLE_CAPTURE_ATTEMPTS = 3
 
 
-def stale_render_diagnostics(
+def stale_render_error(
+    surface: Literal["Evaluation", "Visualization"],
     requested_generation: int,
     before_publication: ApplicationViewPublication,
     after_publication: ApplicationViewPublication,
     before_boundary: TrainingReadBoundary,
     after_boundary: TrainingReadBoundary,
-) -> dict[str, int | bool]:
-    """Describe changes observed while reading a training result for display."""
-    return {
-        "training_state_changed": (
-            before_boundary != after_boundary or not after_boundary.stable
-        ),
-        "retryable": True,
-        "publication_generation_before": requested_generation,
-        "publication_generation_after": after_publication.generation,
-        "observed_publication_generation_before": (before_publication.generation),
-        "training_generation_before": before_boundary.token.generation,
-        "training_generation_after": after_boundary.token.generation,
-        "trainer_identity_changed": (
-            before_boundary.trainer_identity != after_boundary.trainer_identity
-        ),
-    }
+) -> PreconditionError:
+    """Report identity changes without exposing training objects or identifiers."""
+    stale_key = (
+        "evaluation_render_stale"
+        if surface == "Evaluation"
+        else "saliency_render_stale"
+    )
+    return PreconditionError(
+        f"{surface} results changed while render data was being read. "
+        f"Refresh {surface} and try again.",
+        diagnostics={
+            stale_key: True,
+            "training_state_changed": (
+                before_boundary != after_boundary or not after_boundary.stable
+            ),
+            "retryable": True,
+            "publication_generation_before": requested_generation,
+            "publication_generation_after": after_publication.generation,
+            "observed_publication_generation_before": before_publication.generation,
+            "training_generation_before": before_boundary.token.generation,
+            "training_generation_after": after_boundary.token.generation,
+            "trainer_identity_changed": (
+                before_boundary.trainer_identity != after_boundary.trainer_identity
+            ),
+        },
+    )
+
+
+def render_split_provenance(
+    publication: ApplicationViewPublication,
+) -> tuple[str | None, int | None]:
+    """Extract valid split fields independently for older saliency publications."""
+    state = getattr(publication, "state", None)
+    dataset = getattr(state, "dataset", None)
+    fingerprint = getattr(dataset, "split_specification_fingerprint", None)
+    revision = getattr(dataset, "split_epoch_revision", None)
+    if not isinstance(fingerprint, str) or not fingerprint.strip():
+        fingerprint = None
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+        revision = None
+    return fingerprint, revision
 
 
 def validate_render_source(

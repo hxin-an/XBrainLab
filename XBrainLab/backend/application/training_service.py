@@ -28,7 +28,6 @@ from XBrainLab.backend.training.option import (
 from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingRunIdentity,
-    TrainingTerminalOutcome,
 )
 from XBrainLab.backend.training.utils import (
     get_optimizer_classes,
@@ -43,7 +42,12 @@ from .commands import (
     DiscardTrainingPreparationCommand,
     TrainCommand,
 )
-from .errors import ApplicationError, PreconditionError, map_exception
+from .errors import (
+    ApplicationError,
+    PreconditionError,
+    map_exception,
+    require_trainer_identity,
+)
 from .owned_work import owned_work_checkpoint
 from .resource_guard import (
     ResourceConfirmationRequiredError,
@@ -81,6 +85,13 @@ from .training_submission import (
 
 if TYPE_CHECKING:
     from .dataset_generation_service import DatasetGenerationCommandService
+
+
+def _split_failure(exc: Exception, **diagnostics: bool) -> ApplicationError:
+    """Attach the split transaction outcome to an isolated application error."""
+    error = map_exception(exc)
+    error.diagnostics.update(diagnostics)
+    return error
 
 
 class TrainingCommandService:
@@ -264,16 +275,8 @@ class TrainingCommandService:
             raise
         except Exception as exc:
             candidate_discarded = dataset_generation.discard_prepared_split()
-            application_error = map_exception(exc)
-            raise ApplicationError(
-                message=application_error.message,
-                error_type=application_error.error_type,
-                recoverable=application_error.recoverable,
-                diagnostics={
-                    **application_error.diagnostics,
-                    "state_preserved": True,
-                    "split_candidate_discarded": candidate_discarded,
-                },
+            raise _split_failure(
+                exc, state_preserved=True, split_candidate_discarded=candidate_discarded
             ) from exc
 
         split_preparation: dict[str, Any] | None = None
@@ -285,35 +288,21 @@ class TrainingCommandService:
                 receipt_reused=receipt_reused,
             )
         except Exception as exc:
-            if split_preparation is not None:
-                try:
-                    dataset_generation.restore_committed_candidate(candidate)
-                except Exception as rollback_exc:
-                    rollback_error = map_exception(rollback_exc)
-                    raise ApplicationError(
-                        message=rollback_error.message,
-                        error_type=rollback_error.error_type,
-                        recoverable=rollback_error.recoverable,
-                        diagnostics={
-                            **rollback_error.diagnostics,
-                            "state_preserved": False,
-                            "split_rollback": False,
-                            "rollback_failed": True,
-                        },
-                    ) from rollback_exc
-                application_error = map_exception(exc)
-                raise ApplicationError(
-                    message=application_error.message,
-                    error_type=application_error.error_type,
-                    recoverable=application_error.recoverable,
-                    diagnostics={
-                        **application_error.diagnostics,
-                        "state_preserved": True,
-                        "split_rollback": True,
-                    },
-                ) from exc
-            dataset_generation.discard_prepared_split()
-            raise
+            if split_preparation is None:
+                dataset_generation.discard_prepared_split()
+                raise
+            try:
+                dataset_generation.restore_committed_candidate(candidate)
+            except Exception as rollback_exc:
+                raise _split_failure(
+                    rollback_exc,
+                    state_preserved=False,
+                    split_rollback=False,
+                    rollback_failed=True,
+                ) from rollback_exc
+            raise _split_failure(
+                exc, state_preserved=True, split_rollback=True
+            ) from exc
         return message, {**diagnostics, "split_preparation": split_preparation}
 
     def _resolve_train_preflight(
@@ -363,8 +352,9 @@ class TrainingCommandService:
             raise RuntimeError(
                 "Training controller returned an invalid terminal handoff generation."
             )
-        trainer_identity = self._require_training_identity(
-            self.training_runtime.terminal_outcome()
+        run = self.training_runtime.terminal_outcome().run
+        trainer_identity = require_trainer_identity(
+            run.trainer_id if run is not None else None
         )
         completion_diagnostics: dict[str, Any] = {}
         if not command.interactive:
@@ -520,21 +510,6 @@ class TrainingCommandService:
                 **diagnostics,
             },
         )
-
-    @staticmethod
-    def _require_training_identity(outcome: TrainingTerminalOutcome) -> str:
-        run = outcome.run
-        if run is None or not run.trainer_id.strip():
-            raise ApplicationError(
-                message="Training runtime identity is unavailable.",
-                error_type=ErrorType.TRAINING,
-                recoverable=True,
-                diagnostics={
-                    "training_failed": True,
-                    "training_trainer_identity_invalid": True,
-                },
-            )
-        return run.trainer_id
 
     def get_resource_preview(
         self,

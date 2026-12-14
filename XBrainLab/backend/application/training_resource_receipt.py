@@ -7,6 +7,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from XBrainLab.backend.utils.check import bounded_sample_indices
+
 from .commands import TrainCommand
 from .resource_guard import (
     ResourcePreflightResult,
@@ -179,7 +181,7 @@ def _bounded_array_sample(
     if element_count == 0:
         return {"status": "empty", "values": []}
 
-    indices = _bounded_sample_indices(
+    indices = bounded_sample_indices(
         element_count,
         limit=ARRAY_FINGERPRINT_MAX_SAMPLES,
     )
@@ -193,19 +195,6 @@ def _bounded_array_sample(
             }
         samples.append([index, _canonical_sample_value(item)])
     return {"status": "sampled", "values": samples}
-
-
-def _bounded_sample_indices(element_count: int, *, limit: int) -> tuple[int, ...]:
-    sample_count = min(max(int(limit), 0), element_count)
-    if sample_count <= 0:
-        return ()
-    if sample_count == 1:
-        return (0,)
-    last_index = element_count - 1
-    return tuple(
-        (sample_index * last_index) // (sample_count - 1)
-        for sample_index in range(sample_count)
-    )
 
 
 def _read_flat_item(

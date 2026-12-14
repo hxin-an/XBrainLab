@@ -452,30 +452,15 @@ class SaliencySpectrogramMapViz(Visualizer):
         selected_label_key: object | None = None,
         display_mode: str = "all",
     ) -> Any:
-        """Render the saliency spectrogram figure.
-
-        Args:
-            method: Name of the saliency method (e.g. ``"Gradient"``).
-            absolute: Accepted for interface consistency with sibling
-                visualisers but currently unused by this implementation.
-
-        Returns:
-            matplotlib.figure.Figure: The rendered spectrogram figure.
-
-        """
+        """Compute the spectrogram from the original per-class trials."""
         del absolute  # STFT magnitude is non-negative by definition.
         sfreq = self.render_data.sfreq
         if sfreq <= 0:
             raise ValueError("Sampling frequency must be positive for a spectrogram.")
-        if self.fig is None:
-            raise RuntimeError("Visualizer figure was not initialized")
-        fig = self.fig
+        fig = self._figure
         saliency_by_label = self.iter_saliency_by_label(method)
         if not saliency_by_label:
-            ax = fig.gca()
-            ax.text(0.5, 0.5, "No saliency data for this run.", ha="center")
-            ax.set_axis_off()
-            return fig
+            return self._empty_plot()
         raw_sources = tuple(np.asarray(entry[2]) for entry in saliency_by_label)
 
         def prepare() -> _PreparedSpectrogram:

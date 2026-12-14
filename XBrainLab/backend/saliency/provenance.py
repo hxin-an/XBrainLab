@@ -15,6 +15,8 @@ from typing import Any, cast
 import numpy as np
 import torch
 
+from XBrainLab.backend.utils.check import bounded_sample_indices
+
 __all__ = [
     "SALIENCY_CONTEXT_SCHEMA_VERSION",
     "SALIENCY_PRODUCER_SCHEMA_VERSION",
@@ -110,19 +112,6 @@ def _is_sha256_fingerprint(value: object) -> bool:
         isinstance(value, str)
         and len(value) == _SHA256_HEX_LENGTH
         and all(character in "0123456789abcdef" for character in value)
-    )
-
-
-def _bounded_indices(element_count: int) -> tuple[int, ...]:
-    sample_count = min(element_count, _IDENTITY_SAMPLE_LIMIT)
-    if sample_count <= 0:
-        return ()
-    if sample_count == 1:
-        return (0,)
-    last_index = element_count - 1
-    return tuple(
-        (sample_index * last_index) // (sample_count - 1)
-        for sample_index in range(sample_count)
     )
 
 
@@ -336,7 +325,7 @@ def _bounded_sequence_descriptor(
         return {"count": 0, "sentinels": []}
     count = len(values)
     sentinels = []
-    for index in _bounded_indices(count):
+    for index in bounded_sample_indices(count, limit=_IDENTITY_SAMPLE_LIMIT):
         item = values[index]
         sentinels.append(
             {
