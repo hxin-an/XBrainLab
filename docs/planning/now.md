@@ -56,13 +56,13 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 目前為 **checkpoint**。第 0–9 階段的具體修正與跨檔保留理由已核對，表內為各階段的代表性反例。
 第 10 階段仍須核對整合版本的實際結果與縮減差額。此表沒有宣告全案交付。
 
-覆核版本 5463fc569f520a0fb5fc4cfbd9fdc2a6a8598051
+覆核版本 781251095bad315bfa51a29e4cf782b943ee6fec
 
 | 階段 | 施工內容 | 未決數 | 方案與證據 | 測試與觀察 | 作者 | 非作者覆核 |
 | --- | --- | --- | --- | --- | --- | --- |
 | 0 | Harness、Skills、Workflow | 0 | scripts/dev/audit_agent_guidance.py:391 明確納入未追蹤檔，固定指引換行及校正驗證入口 | tests/unit/scripts/test_audit_agent_guidance.py:296 隱藏未追蹤檔仍須拒絕結案 | root | 通過 tests_design |
 | 1 | 架構及模組介面 | 0 | docs/architecture/README.md:22 分開 Study、服務、結果發布與 UI 進度 | tests/unit/test_architecture_compliance.py:102 保留禁止應用層直接取 controller 的規則 | root | 通過 desktop22 |
-| 2 | 腳本、CI、安裝 | 0 | scripts/dev/handoff_gate_spec.py:260 驗證與執行共用選取範圍 | tests/unit/scripts/test_handoff_evidence_recorder.py:807 拒收無關通過結果 | root | 通過 gates22 |
+| 2 | 腳本、CI、安裝 | 0 | scripts/dev/handoff_gate_spec.py:257 驗證與執行共用選取範圍 | tests/unit/scripts/test_handoff_evidence_recorder.py:807 拒收無關通過結果 | root | 通過 gates22 |
 | 3 | Study、Command、Query、發布 | 0 | XBrainLab/backend/application/view_publication.py:535 合併重試，保留不穩定時的拒絕 | tests/unit/backend/application/test_application_publication.py:276 狀態與能力同世代 | root | 通過 domain22 |
 | 4 | Import、BIDS、Metadata、Labels、Recipe | 0 | XBrainLab/backend/load_data/bids.py:46 一次綁定事件檔，保留重名核對 | tests/unit/backend/load_data/test_atomic_label_import.py:263 交換失敗還原事件與來源 | core_design | 通過 root |
 | 5 | Preprocess、Epoch、Dataset、Split | 0 | XBrainLab/backend/application/dataset_generation_service.py:798 重用切分前核對候選與預覽內容 | tests/unit/backend/application/test_deferred_dataset_split.py:693 同摘要不同列須拒絕 | root | 通過 domain22 |
@@ -117,18 +117,18 @@ python -m scripts.validation.run_public_cross_source_training_smoke --strict --f
 
 ## 尚未達成的目標
 
-核對上列版本，Python 共 463,615 行，產品 185,153、測試 231,577、腳本 46,885。
-相對 a5e88b57 共減 57,373 行（11.01%），分別減 15,254、33,899、8,220。
-20% 仍差 46,825 行。29,335 行固定上游模型計入產品分母。以下結構計數排除該上游，C901 含 noqa。
+核對上列版本，Python 共 462,355 行，產品 184,995、測試 231,213、腳本 46,147。
+相對 a5e88b57 共減 58,633 行（11.25%），分別減 15,412、34,263、8,958。
+20% 仍差 45,565 行。29,335 行固定上游模型計入產品分母。以下結構計數排除該上游，C901 含 noqa。
 
 | 項目 | a5e88b57 | fd62e8f6 | 本批 |
 | --- | ---: | ---: | ---: |
-| 超過千行的檔案 | 129 | 108 | 103 |
+| 超過千行的檔案 | 129 | 108 | 102 |
 | C901 大於 15 的函式 | 71 | 22 | 0 |
-| 超過 60 行的函式 | 1,194 | 858 | 799 |
-| 直接含四次以上疑似替換的測試 | 321 | 144 | 19 |
-| 展開共用準備後含四次以上替換的測試 | 1,006 | 688 | 392 |
-| 疑似替換呼叫，含 setattr 和同名的 patch.* | 4,584 | 3,366 | 2,789 |
+| 超過 60 行的函式 | 1,194 | 858 | 789 |
+| 直接含四次以上疑似替換的測試 | 321 | 144 | 20 |
+| 展開共用準備後含四次以上替換的測試 | 1,006 | 688 | 304 |
+| 疑似替換呼叫，含 setattr 和同名的 patch.* | 4,584 | 3,366 | 2,719 |
 
 展開計數沿可解析的直接呼叫、類別方法及明列的 fixture 參數，每個定義只計一次。
 共同的視窗初始化、磁碟與模型隔離、繪圖提交觀察會被多個測試觸及。
@@ -136,8 +136,8 @@ python -m scripts.validation.run_public_cross_source_training_smoke --strict --f
 保留的直接訊號涉及關閉順序、平台與裝置、模型就緒、禁止查詢及多種互斥的失敗注入。
 
 以 tokenize 忽略空白、註解與文件字串，按檔名排序，取連續十個有 token 的來源行。
-扣除首次出現及重疊行後，同 token 的產品 11 行、測試 76 行、腳本 0 行，均為匯入片段。
-若另忽略識別字、字串及數字，分別為 7,403、10,881 與 2,378 行，含不同設定、用語與預期值。
+扣除首次出現及重疊行後，同 token 的產品 11 行、測試 86 行、腳本 10 行，均為匯入片段。
+若另忽略識別字、字串及數字，分別為 7,395、10,691 與 2,434 行，含不同設定、用語與預期值。
 即使都能消去也不到差額一半，且無法與其他推估相加。這個檢查無法辨認所有語意重複。
 資源與 Assistant 的 SHA 計算已共用。集合排序前已逐項轉為可序列化值，另比對 121 組輸入。
 
@@ -147,21 +147,13 @@ python -m scripts.validation.run_public_cross_source_training_smoke --strict --f
 
 ## 目前批次
 
-`4b25395f9` 的 24 項 CI、134 組必要資料與 446 項原生測試通過。後續本機版
-`fd71a3b51` 改用真實側欄與控制器、拆開選項和繪圖並共用服務等待與失敗處理。
-Windows 已驗證原生 3D 和繪圖中斷釋放。測試補充型別診斷由 155 降到 22。
-完整驗證仍需對最終版執行。
+`4b25395f9` 的 24 項 CI、134 組必要資料與 446 項原生測試只代表前版。本批改用真實側欄及
+匯入面板、分離選項與繪圖、共用等待及診斷。已重現並遮蔽兩處匯入錯誤的私人路徑，
+保留權限原因與重試。Windows 相關 364 項通過。補充型別檢查仍有 22 項測試診斷。
 
-### 以實際用途重審全部腳本
+腳本由 80 檔收斂至 76 檔。啟動檢查、全套測試與 MOABB 計畫改由既有入口執行。
+移除重複報告，保留檔案檢查、失敗退出和原生啟動證據。已核對兩站本機建置、
+舊 YAML 損壞時保留原檔、部分匯入失敗時拒絕，以及 648 組模型評估輸入與記錄的一致性。
 
-本機分組驗證後 80 份 Python 工具仍有 46,890 行。從使用者、CI、安裝及交接所需結果
-反推必要入口。分組撤除一次性或僅自我引用的工具、重複 CLI、已失效的報告分支及其專屬測試，
-合併同一操作與證據的重複實作。逐項核對命令、動態引用、CI 與文件，保持已支援的操作、
-結果語意、平台與失敗時拒絕條件。對照產物或測試反例，跑各組直接測試、型別、入口與交叉複核。
-先累積本機改動再跑整合 CI。此批不變更產品 UI 或使用者操作。
-
-覆核發現部分匯入失敗可能仍以成功退出，網站重新發布也可能覆寫無法解析的舊 YAML。
-補驗單項失敗、未關閉服務、原檔損毀和資產回復。保留不需啟動 Qt 的檔案校驗。
-
-與腳本同步重構產品及測試。從匯入精靈的非同步命令、發布版本和測試替身，以及
-共用錯誤訊息、診斷與其重複案例下手。核對失敗、取消、重試與各平台的文字及隱私行為。
+先驗整合版本的 CI、實際資料、原生視窗與模型。再核對仍有多重替身的匯入與啟閉測試，
+以及大型驗證工具各自保留的必要產物。未證明行為等價前保留原有驗證。
