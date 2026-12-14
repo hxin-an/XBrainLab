@@ -12,7 +12,6 @@ from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any, TypeVar, cast
 from unittest.mock import patch
@@ -61,6 +60,7 @@ from scripts.validation.app_polish_capture_contract import (
     validate_app_polish_evidence,
 )
 from scripts.validation.capture_artifacts import (
+    capture_staging_directory,
     collect_source_identity,
     dispose_capture_widget,
     publish_capture_files,
@@ -186,12 +186,7 @@ def main(argv: list[str] | None = None) -> int:
         if not source_identity_at_start.get("source_digest"):
             raise RuntimeError("App-polish capture requires an initial source digest.")
         _apply_capture_application_theme(app)
-        output_dir.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(
-            prefix=f".{output_dir.name}-capture-",
-            dir=output_dir.parent,
-        ) as staging_name:
-            staging_dir = Path(staging_name)
+        with capture_staging_directory(output_dir) as staging_dir:
             surface_contracts = {
                 filename: capture_surface(app, staging_dir / filename, factory)
                 for filename, factory in captures

@@ -155,25 +155,22 @@ def build_resource_smoke_summary(
         "threads are reported as limited-introspection evidence only when Qt "
         "and Python report no active work."
     )
+    failed: list[str] = []
+    summary = {
+        "checked": resource_notes is not None,
+        "passed": False,
+        "failed_checks": failed,
+        "boundary": boundary,
+    }
     if resource_notes is None:
-        return {
-            "checked": False,
-            "passed": False,
-            "failed_checks": ["resource evidence was not collected"],
-            "boundary": boundary,
-        }
+        failed.append("resource evidence was not collected")
+        return summary
 
     start = _resource_note(resource_notes, "start")
     after_close = _resource_note(resource_notes, "after_close")
-    failed: list[str] = []
     if start is None or after_close is None:
         failed.append("resource notes missing start/after_close snapshots")
-        return {
-            "checked": True,
-            "passed": False,
-            "failed_checks": failed,
-            "boundary": boundary,
-        }
+        return summary
 
     for note in (start, after_close):
         for key in (
@@ -187,12 +184,7 @@ def build_resource_smoke_summary(
             if type(value) is not int or value < 0:
                 failed.append(f"Invalid resource metric {key} at {note['label']}.")
     if failed:
-        return {
-            "checked": True,
-            "passed": False,
-            "failed_checks": failed,
-            "boundary": boundary,
-        }
+        return summary
 
     start_threads = start["live_python_threads"]
     after_threads = after_close["live_python_threads"]

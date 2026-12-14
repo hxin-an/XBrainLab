@@ -12,7 +12,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -167,6 +168,16 @@ def save_capture_png(pixmap: QPixmap, destination: Path, *, optimize: bool) -> N
         normalized.save(destination, format="PNG", optimize=optimize)
     if is_nearly_black(destination):
         raise RuntimeError(f"Screenshot is nearly black: {destination}.")
+
+
+@contextmanager
+def capture_staging_directory(output_dir: Path) -> Iterator[Path]:
+    """Stage beside the destination so publication stays on one filesystem."""
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix=f".{output_dir.name}-capture-", dir=output_dir.parent
+    ) as directory:
+        yield Path(directory)
 
 
 def publish_capture_files(

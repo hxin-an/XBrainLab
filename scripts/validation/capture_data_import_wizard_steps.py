@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -42,6 +41,7 @@ from PyQt6.QtWidgets import (
 
 from scripts.validation import data_import_capture_fixtures as fixtures
 from scripts.validation.capture_artifacts import (
+    capture_staging_directory,
     collect_source_identity,
     dispose_capture_widget,
     inspect_screenshot_artifact,
@@ -265,12 +265,7 @@ def main(argv: list[str] | None = None) -> int:
     capture_started_at = datetime.now(UTC)
     source_identity_at_start = collect_source_identity(ROOT, refresh=True)
     session_id = f"{capture_started_at:%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
-    output_dir.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(
-        prefix=f".{output_dir.name}-capture-",
-        dir=output_dir.parent,
-    ) as staging_name:
-        staging_dir = Path(staging_name)
+    with capture_staging_directory(output_dir) as staging_dir:
         if args.only:
             _capture_specs_in_process(selected_specs, staging_dir)
         else:

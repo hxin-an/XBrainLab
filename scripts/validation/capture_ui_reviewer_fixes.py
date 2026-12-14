@@ -12,7 +12,6 @@ from datetime import UTC, datetime
 from functools import partial
 from itertools import combinations
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -46,6 +45,7 @@ from PyQt6.QtWidgets import (
 )
 
 from scripts.validation.capture_artifacts import (
+    capture_staging_directory,
     collect_source_identity,
     dispose_capture_widget,
     publish_capture_files,
@@ -222,13 +222,7 @@ def main(argv: list[str] | None = None) -> int:
         app = instance if isinstance(instance, QApplication) else QApplication(sys.argv)
         app.setStyle("Fusion")
         app.setStyleSheet(Stylesheets.MAIN_WINDOW)
-        output_dir.parent.mkdir(parents=True, exist_ok=True)
-
-        with TemporaryDirectory(
-            prefix=f".{output_dir.name}-capture-",
-            dir=output_dir.parent,
-        ) as staging_name:
-            staging_dir = Path(staging_name)
+        with capture_staging_directory(output_dir) as staging_dir:
             plot_checks, runtime_fixture_evidence = _capture_preprocess_states(
                 app,
                 staging_dir,

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from XBrainLab.backend.application import ConfigureTrainingCommand
     from XBrainLab.backend.application.dataset_split_preview import (
         DatasetSplitContext,
         DatasetSplitPreviewPublication,
@@ -213,6 +214,22 @@ def data_split_capture_dialog(
     return dialog
 
 
+def capture_training_command(
+    output_dir: Path, *, model_name: str | None = None
+) -> ConfigureTrainingCommand:
+    """Use one CPU epoch consistently across desktop evidence captures."""
+    from XBrainLab.backend.application import ConfigureTrainingCommand
+
+    return ConfigureTrainingCommand(
+        model_name=model_name,
+        epoch=1,
+        batch_size=2,
+        learning_rate=0.001,
+        device="cpu",
+        output_dir=str(output_dir),
+    )
+
+
 def prepare_training_dataset_ready_state(
     study: Any,
     source_path: Path,
@@ -221,7 +238,6 @@ def prepare_training_dataset_ready_state(
     """Prepare dataset-ready state with epoch duration suitable for EEGNet."""
     from XBrainLab.backend.application import (
         ApplyInterpretationCommand,
-        ConfigureTrainingCommand,
         CreateEpochCommand,
         PreprocessCommand,
         PreprocessOperation,
@@ -251,13 +267,7 @@ def prepare_training_dataset_ready_state(
             split_strategy="trial",
             training_mode="individual",
         ),
-        ConfigureTrainingCommand(
-            epoch=1,
-            batch_size=2,
-            learning_rate=0.001,
-            device="cpu",
-            output_dir=str(training_output_dir),
-        ),
+        capture_training_command(training_output_dir),
     ]
     results: list[dict[str, Any]] = []
     for command in commands:

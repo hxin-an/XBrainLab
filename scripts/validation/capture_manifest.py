@@ -117,7 +117,7 @@ class SurfaceManifest:
                 False,
                 f"{self.name} artifact type or generator is missing or unsupported.",
             )
-        environment = _mapping(payload.get("capture_environment"))
+        environment = manifest_mapping(payload.get("capture_environment"))
         if not environment.get("qt_platform") or any(
             environment.get(key) != value for key, value in self.environment.items()
         ):
@@ -160,7 +160,7 @@ def validate_screenshots(
     *,
     check_pixels: Mapping[str, Callable[[Image.Image], bool]] | None = None,
 ) -> tuple[bool, str]:
-    screenshots = _mapping(value)
+    screenshots = manifest_mapping(value)
     if screenshots.keys() != set(filenames):
         return False, f"{name} screenshot manifest does not match selected surfaces."
     root = output_dir.expanduser().resolve()
@@ -184,9 +184,9 @@ def selected_capture_surfaces(
     require_complete: bool,
     artifact_name: str,
 ) -> tuple[list[str], str]:
-    declaration = _mapping(scope)
-    expected = _string_list(declaration.get("expected_surfaces"))
-    selected = _string_list(declaration.get("selected_surfaces"))
+    declaration = manifest_mapping(scope)
+    expected = manifest_strings(declaration.get("expected_surfaces"))
+    selected = manifest_strings(declaration.get("selected_surfaces"))
     if expected != list(dict.fromkeys(map(str, expected_surfaces))):
         return (
             [],
@@ -307,7 +307,7 @@ def validate_source_bound_capture_session(
     source_identity: object,
     artifact_name: str,
 ) -> tuple[bool, str]:
-    session = _mapping(value)
+    session = manifest_mapping(value)
     required = {
         "started_at_utc",
         "completed_at_utc",
@@ -339,7 +339,7 @@ def validate_source_bound_capture_session(
     ):
         return False, f"{artifact_name} capture completion timestamps are inconsistent."
 
-    identity_digest = str(_mapping(source_identity).get("source_digest") or "")
+    identity_digest = str(manifest_mapping(source_identity).get("source_digest") or "")
     start_digest = str(session.get("source_digest_at_start") or "")
     completion_digest = str(session.get("source_digest_at_completion") or "")
     if (
@@ -363,7 +363,7 @@ def validate_source_bound_screenshot(
     artifact_name: str,
     check_pixels: Callable[[Image.Image], bool] | None = None,
 ) -> tuple[bool, str]:
-    metadata = _mapping(value)
+    metadata = manifest_mapping(value)
     if not metadata:
         return False, f"{artifact_name} screenshot metadata is missing: {filename}."
     missing = [field for field in SCREENSHOT_FIELDS if field not in metadata]
@@ -398,11 +398,11 @@ def validate_source_bound_screenshot(
     return True, ""
 
 
-def _mapping(value: object) -> dict[str, Any]:
+def manifest_mapping(value: object) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
-def _string_list(value: object) -> list[str]:
+def manifest_strings(value: object) -> list[str]:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
         return []
     return [str(item) for item in value]

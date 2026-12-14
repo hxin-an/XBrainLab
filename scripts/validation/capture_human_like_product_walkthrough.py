@@ -147,6 +147,7 @@ from scripts.validation.human_like_walkthrough.validation import (
 from scripts.validation.run_native_platform_product_smoke import (
     shutdown_snapshot_is_clean,
 )
+from scripts.validation.training_evidence_fixture import capture_training_command
 from scripts.validation.ui_navigation import (
     BASELINE_WINDOW_SIZE as WINDOW_SIZE,
 )
@@ -160,7 +161,6 @@ from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
     Command,
-    ConfigureTrainingCommand,
     CreateEpochCommand,
     DatasetSplitPreviewRequest,
     DatasetSplitSpecification,
@@ -1187,13 +1187,8 @@ class _Walkthrough:
 
     def train_and_evaluate(self) -> None:
         _, training = self.execute(
-            ConfigureTrainingCommand(
-                model_name="SCCNet",
-                epoch=1,
-                batch_size=2,
-                learning_rate=0.001,
-                device="cpu",
-                output_dir=str(self.output_dir / "training-smoke-output"),
+            capture_training_command(
+                self.output_dir / "training-smoke-output", model_name="SCCNet"
             ),
         )
         train, train_note = self.execute(

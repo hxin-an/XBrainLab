@@ -792,6 +792,31 @@ def validate_fixture_set(public_dir: Path, groups: list[FixtureGroup]) -> None:
             )
 
 
+def _prepare_fixture_group(
+    public_dir: Path, fixture_group: FixtureGroup, *, force: bool
+) -> None:
+    print(
+        f"Preparing {fixture_group['name']} "
+        f"({fixture_group['source']}, entrypoint {fixture_group['entrypoint']})...",
+    )
+    for fixture_file in fixture_group["files"]:
+        destination = public_dir / fixture_file["filename"]
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.exists() and not force:
+            if fixture_file_is_valid(
+                destination, fixture_file["sha256"], fixture_file["size_bytes"]
+            ):
+                print(f"  Using existing fixture: {destination}")
+                continue
+            print(
+                f"  Existing fixture failed validation; re-downloading {destination.name}..."
+            )
+
+        print(f"  Downloading {fixture_file['filename']}...")
+        download_fixture_file(fixture_file, destination)
+        print(f"  Saved {destination}")
+
+
 def main() -> int:
     """Download or verify a controlled public-fixture profile."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -856,42 +881,9 @@ def main() -> int:
         return 0
 
     public_dir.mkdir(parents=True, exist_ok=True)
-    if args.verify_only:
-        validate_fixture_set(public_dir, groups)
-        print(
-            f"Verified {args.profile} public EEG fixture profile "
-            f"({profile_size_bytes} bytes)."
-        )
-        return 0
-
-    for fixture_group in groups:
-        print(
-            f"Preparing {fixture_group['name']} "
-            f"({fixture_group['source']}, entrypoint {fixture_group['entrypoint']})...",
-        )
-        for fixture_file in fixture_group["files"]:
-            destination = public_dir / fixture_file["filename"]
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            if (
-                destination.exists()
-                and not args.force
-                and fixture_file_is_valid(
-                    destination,
-                    fixture_file["sha256"],
-                    fixture_file["size_bytes"],
-                )
-            ):
-                print(f"  Using existing fixture: {destination}")
-                continue
-            if destination.exists() and not args.force:
-                print(
-                    f"  Existing fixture failed validation; re-downloading {destination.name}..."
-                )
-
-            print(f"  Downloading {fixture_file['filename']}...")
-            download_fixture_file(fixture_file, destination)
-            print(f"  Saved {destination}")
-
+    if not args.verify_only:
+        for group in groups:
+            _prepare_fixture_group(public_dir, group, force=args.force)
     validate_fixture_set(public_dir, groups)
     print(
         f"Verified {args.profile} public EEG fixture profile "

@@ -264,19 +264,15 @@ FORMAT_CASES = (
         "tabular_and_text_labels",
         "Generic CSV, TSV, and TXT label carriers",
         (
-            ExpectedCapability(
-                "CSV labels",
-                "labels.csv",
-                "CSV / TSV labels",
-                "label column",
-                role="external_labels",
-            ),
-            ExpectedCapability(
-                "TSV labels",
-                "labels.tsv",
-                "CSV / TSV labels",
-                "label column",
-                role="external_labels",
+            *(
+                ExpectedCapability(
+                    f"{ext.upper()} labels",
+                    f"labels.{ext}",
+                    "CSV / TSV labels",
+                    "label column",
+                    role="external_labels",
+                )
+                for ext in ("csv", "tsv")
             ),
             ExpectedCapability(
                 "TXT labels",
@@ -672,14 +668,20 @@ def _external_signature(
     }
 
 
-EXPECTED_EXTERNAL_CHOICE_SIGNATURES = {
-    "checked_in_graz_gdf_mat": _external_signature(
-        "classlabel",
+def _event_order_signature(field: str, classes: dict[str, str]) -> dict[str, Any]:
+    return _external_signature(
+        field,
         "768",
         "eeg_event",
         "trial_order",
-        {"1": "1", "2": "2", "3": "3", "4": "4"},
+        classes,
         selected_target_event_codes=["768"],
+    )
+
+
+EXPECTED_EXTERNAL_CHOICE_SIGNATURES = {
+    "checked_in_graz_gdf_mat": _event_order_signature(
+        "classlabel", {"1": "1", "2": "2", "3": "3", "4": "4"}
     ),
     "public_mne_bids_eeg": _external_signature(
         "trial_type",
@@ -703,13 +705,8 @@ EXPECTED_EXTERNAL_CHOICE_SIGNATURES = {
             },
         },
     ),
-    "generated_csv_event_order": _external_signature(
-        "label",
-        "768",
-        "eeg_event",
-        "trial_order",
-        {"1": "Left", "2": "Right"},
-        selected_target_event_codes=["768"],
+    "generated_csv_event_order": _event_order_signature(
+        "label", {"1": "Left", "2": "Right"}
     ),
     "generated_csv_sample_time": _external_signature(
         "label",
@@ -735,13 +732,8 @@ EXPECTED_EXTERNAL_CHOICE_SIGNATURES = {
         "seconds",
         {"left": "Left", "right": "Right"},
     ),
-    "generated_txt_event_order": _external_signature(
-        "line label sequence",
-        "768",
-        "eeg_event",
-        "trial_order",
-        {"1": "Left", "2": "Right"},
-        selected_target_event_codes=["768"],
+    "generated_txt_event_order": _event_order_signature(
+        "line label sequence", {"1": "Left", "2": "Right"}
     ),
 }
 

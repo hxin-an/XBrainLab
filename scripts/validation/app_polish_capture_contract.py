@@ -8,7 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from scripts.validation.capture_artifacts import ROOT, collect_source_identity
-from scripts.validation.capture_manifest import SurfaceManifest
+from scripts.validation.capture_manifest import (
+    SurfaceManifest,
+    manifest_mapping,
+    manifest_strings,
+)
 
 MANIFEST_NAME = "app-polish-evidence.json"
 POLISH_MANIFEST = SurfaceManifest(
@@ -159,7 +163,7 @@ def validate_app_polish_evidence(
     )
     if not ok:
         return False, reason
-    contracts = _mapping(payload.get("surface_contracts"))
+    contracts = manifest_mapping(payload.get("surface_contracts"))
     if contracts.keys() != payload["screenshots"].keys():
         return False, "App-polish surface contracts do not match selected surfaces."
     for filename in payload["capture_scope"]["selected_surfaces"]:
@@ -172,7 +176,7 @@ def validate_app_polish_evidence(
 def _validated_frame_regions(
     filename: str, frame: Mapping[str, Any]
 ) -> tuple[set[str], str]:
-    required = _string_list(frame.get("required_regions"))
+    required = manifest_strings(frame.get("required_regions"))
     if (
         _positive_int(frame.get("consecutive_complete_frames")) != 2
         or frame.get("stable") is not True
@@ -225,14 +229,14 @@ def _validated_frame_regions(
 
 
 def _validate_surface_contract(filename: str, value: object) -> tuple[bool, str]:
-    contract = _mapping(value)
+    contract = manifest_mapping(value)
     if contract.get("contract_version") != 1 or contract.get("passed") is not True:
         return False, f"App-polish surface contract did not pass: {filename}."
-    verified_controls = _string_list(contract.get("verified_controls"))
+    verified_controls = manifest_strings(contract.get("verified_controls"))
     if not verified_controls:
         return False, f"App-polish visible-control contract is missing: {filename}."
     region_names, reason = _validated_frame_regions(
-        filename, _mapping(contract.get("frame_readiness"))
+        filename, manifest_mapping(contract.get("frame_readiness"))
     )
     if reason:
         return False, reason
@@ -429,8 +433,8 @@ def _training_history_horizontal_scroll_valid(state: Mapping[str, Any]) -> bool:
 def _validate_training_history_visual_pair(
     contracts: Mapping[str, Any],
 ) -> tuple[bool, str]:
-    few = _mapping(contracts.get("training-history-few-rows.png"))
-    many = _mapping(contracts.get("training-history-many-rows.png"))
+    few = manifest_mapping(contracts.get("training-history-few-rows.png"))
+    many = manifest_mapping(contracts.get("training-history-many-rows.png"))
     if not few or not many:
         return True, ""
     few_start = _button_visual_signature(few.get("start_visual"))
@@ -455,7 +459,7 @@ def _validate_training_history_visual_pair(
 
 
 def _button_visual_signature(value: object) -> dict[str, float] | None:
-    signature = _mapping(value)
+    signature = manifest_mapping(value)
     rgb = signature.get("mean_rgb")
     if (
         not isinstance(rgb, list)
@@ -526,16 +530,6 @@ def _validate_reference_region(
     ):
         return False, f"App-polish reference region failed: {filename} ({name})."
     return True, ""
-
-
-def _mapping(value: object) -> dict[str, Any]:
-    return dict(value) if isinstance(value, Mapping) else {}
-
-
-def _string_list(value: object) -> list[str]:
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
-        return []
-    return [str(item) for item in value]
 
 
 def _mapping_list(value: object) -> list[dict[str, Any]]:

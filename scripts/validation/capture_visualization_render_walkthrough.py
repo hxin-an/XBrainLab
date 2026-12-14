@@ -58,6 +58,7 @@ from scripts.validation.capture_artifacts import (
 )
 from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.training_evidence_fixture import (
+    capture_training_command,
     prepare_training_dataset_ready_state,
     write_training_ready_raw_fif,
 )
@@ -453,13 +454,7 @@ def _prepare_tiny_trained_state(
 ) -> bool:
     commands = [
         ConfigureTrainingCommand(model_name="EEGNet"),
-        ConfigureTrainingCommand(
-            epoch=1,
-            batch_size=2,
-            learning_rate=0.001,
-            device="cpu",
-            output_dir=str(training_output_dir),
-        ),
+        capture_training_command(training_output_dir),
         SaliencyCommand(method="Gradient", params={}),
         ApplyMontageCommand(
             channels=["C3", "C4", "Cz", "Pz"],
