@@ -285,6 +285,14 @@ def _scrollbars(scroll: QScrollArea) -> tuple[QScrollBar, QScrollBar]:
     return horizontal, vertical
 
 
+def _matrix_scroll(
+    panel: EvaluationPanel,
+) -> tuple[QScrollArea, tuple[QScrollBar, QScrollBar]]:
+    scroll = panel.matrix_widget.findChild(QScrollArea)
+    assert scroll is not None
+    return scroll, _scrollbars(scroll)
+
+
 def _measure_preserving_scroll(window, horizontal: QScrollBar, vertical: QScrollBar):
     before = horizontal.value(), vertical.value()
     evidence = evaluation_plot_readability_evidence(window)
@@ -301,9 +309,7 @@ def test_narrow_evaluation_scroll_endpoint_survives_queued_control_reflow(qtbot)
         QApplication.processEvents()
     canvas = panel.matrix_widget.canvas
     assert canvas is not None
-    scroll = panel.matrix_widget.findChild(QScrollArea)
-    assert scroll is not None
-    bars = _scrollbars(scroll)
+    _, bars = _matrix_scroll(panel)
     assert all(bar.maximum() > 0 for bar in bars)
     assert panel._charts_are_tabbed
     assert panel._details_in_chart_tabs
@@ -330,9 +336,7 @@ def test_narrow_evaluation_scroll_endpoint_survives_queued_control_reflow(qtbot)
 def test_evaluation_readability_measures_visible_viewport(qtbot, class_count):
     panel = _show_evaluation_readability_panel(qtbot, class_count)
     window = SimpleNamespace(evaluation_panel=panel)
-    scroll = panel.matrix_widget.findChild(QScrollArea)
-    assert scroll is not None
-    hbar, vbar = _scrollbars(scroll)
+    scroll, (hbar, vbar) = _matrix_scroll(panel)
     hbar.setValue(hbar.maximum() // 2)
     evidence = _measure_preserving_scroll(window, hbar, vbar)
 
@@ -423,9 +427,7 @@ def test_evaluation_scroll_readability_rejects_unreachable_or_clipped_content(
     panel = _show_evaluation_readability_panel(qtbot, 20)
     canvas = panel.matrix_widget.canvas
     assert canvas is not None
-    scroll = panel.matrix_widget.findChild(QScrollArea)
-    assert scroll is not None
-    hbar, vbar = _scrollbars(scroll)
+    scroll, (hbar, vbar) = _matrix_scroll(panel)
     assert hbar.maximum() > 0
     cover = None
     if fault in {"covered", "covered_bar"}:
@@ -1030,13 +1032,14 @@ def test_capture_named_settles_layout_before_recording(qtbot, tmp_path) -> None:
     calls: list[str] = []
 
     with (
-        patch(
-            "scripts.validation.capture_human_like_product_walkthrough."
+        patch.object(
+            walkthrough_module,
             "settle_widget_for_capture",
             side_effect=lambda *_args, **_kwargs: calls.append("settle"),
         ),
-        patch(
-            "scripts.validation.capture_human_like_product_walkthrough.capture_widget",
+        patch.object(
+            walkthrough_module,
+            "capture_widget",
             side_effect=lambda *_args, **_kwargs: calls.append("capture"),
         ),
     ):
@@ -1100,18 +1103,23 @@ def test_only_current_run_captures_supply_frame_readiness(
     monkeypatch.setattr(
         walkthrough_module, "_run_walkthrough_steps", capture_one_widget
     )
-    first = walkthrough_module.capture_walkthrough(qapp, tmp_path)["ui_quality_review"]
+
+    def capture_review():
+        payload = walkthrough_module.capture_walkthrough(qapp, tmp_path)
+        return payload["ui_quality_review"]
+
+    first = capture_review()
     assert first["frame_readiness_coverage"]
     assert first["screenshot_review"][0]["frame_readiness"]["stable"]
 
-    second = walkthrough_module.capture_walkthrough(qapp, tmp_path)["ui_quality_review"]
+    second = capture_review()
     previous, current = second["screenshot_review"]
     assert previous["nonblank"] and previous["frame_readiness"] == {}
     assert current["frame_readiness"]["consecutive_complete_frames"] == 2
     assert not second["frame_readiness_coverage"]
 
     # The same filename qualifies again once this run measures its two frames.
-    third = walkthrough_module.capture_walkthrough(qapp, tmp_path)["ui_quality_review"]
+    third = capture_review()
     assert third["frame_readiness_coverage"]
     assert caller_window.isVisible()
     assert all(not widget.isVisible() for widget in captured_widgets)
@@ -1308,6 +1316,12 @@ def _save_grab(widget: QWidget, path: Path) -> Path:
     return path
 
 
+def _show_and_grab(qtbot, widget: QWidget, path: Path) -> Path:
+    widget.show()
+    qtbot.wait(20)
+    return _save_grab(widget, path)
+
+
 @pytest.fixture
 def import_wizard(qtbot):
     from scripts.validation.data_import_capture_fixtures import main_dialog
@@ -1417,10 +1431,7 @@ def test_main_navigation_guard_uses_text_span_not_whole_button_area(
         )
         buttons.append(button)
     cast(Any, widget).nav_btns = buttons
-    widget.show()
-    qtbot.wait(20)
-
-    complete = _save_grab(widget, tmp_path / "complete-navigation.png")
+    complete = _show_and_grab(qtbot, widget, tmp_path / "complete-navigation.png")
     _assert_main_navigation_rendered(widget, complete)
 
     partial = tmp_path / "partial-navigation.png"
@@ -1480,10 +1491,7 @@ def test_text_paint_guard_honors_label_alignment_and_contents_margins(
     root.resize(label_width + 60, 120)
     label.setAlignment(alignment | Qt.AlignmentFlag.AlignVCenter)
     label.setStyleSheet("color: #f2f2f2; background: #303030;")
-    root.show()
-    qtbot.wait(20)
-
-    screenshot = _save_grab(root, tmp_path / f"aligned-{alignment.name}.png")
+    screenshot = _show_and_grab(qtbot, root, tmp_path / f"aligned-{alignment.name}.png")
 
     _check_painted(root, screenshot, label, "Aligned interpretation summary")
 
@@ -1535,10 +1543,7 @@ def test_text_paint_guard_honors_word_wrap_and_rejects_real_label_clipping(
     clipped.setContentsMargins(12, 2, 12, 2)
     clipped.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
     clipped.setStyleSheet("color: #f2f2f2; background: #303030;")
-    root.show()
-    qtbot.wait(20)
-
-    screenshot = _save_grab(root, tmp_path / "word-wrap-and-clipped.png")
+    screenshot = _show_and_grab(qtbot, root, tmp_path / "word-wrap-and-clipped.png")
     _check_painted(root, screenshot, wrapped, "Wrapped interpretation summary")
 
     with pytest.raises(RuntimeError, match=r"clipped|text width painted"):
@@ -1560,9 +1565,7 @@ def test_text_paint_guard_validates_icon_only_controls_by_icon_and_accessible_na
     assert style is not None
     button.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_ArrowForward))
     button.setGeometry(30, 20, 38, 38)
-    root.show()
-    qtbot.wait(20)
-    screenshot = _save_grab(root, tmp_path / "icon-only-control.png")
+    screenshot = _show_and_grab(qtbot, root, tmp_path / "icon-only-control.png")
 
     _check_painted(root, screenshot, button, "Assistant primary action")
 
@@ -1660,10 +1663,7 @@ def test_right_panel_guard_accepts_compact_main_window_layout(
     window_state.nav_btns = [QPushButton("Dataset", central)]
     window_state.stack = object()
     window_state.compact_nav_combo = compact_navigation
-    window.show()
-    qtbot.wait(20)
-
-    screenshot = _save_grab(window, tmp_path / "compact-main-window.png")
+    screenshot = _show_and_grab(qtbot, window, tmp_path / "compact-main-window.png")
 
     _assert_right_panels_rendered(window, screenshot)
 
@@ -1799,13 +1799,7 @@ def test_unverified_run_keeps_previous_success_and_publishes_failure(
     payload = {
         "status": status,
         "screenshots": {"new": str(current)},
-        "shutdown_snapshot": {
-            "close_attempt_id": "test-close",
-            "application_closed": True,
-            "pre_close_application_idle": True,
-            "pre_close_remaining_workers": 0,
-            "pre_close_remaining_subprocesses": 0,
-        },
+        "shutdown_snapshot": _shutdown_snapshot("test-close"),
         "phases": [],
         "pass_fail_summary": {"passed": status == "passed", "failed_checks": []},
     }
@@ -2243,25 +2237,20 @@ def test_published_pixel_review_uses_the_same_bytes_as_the_digest(
         return data
 
     monkeypatch.setattr(Path, "read_bytes", replace_after_read)
-    screenshots = {key: str(screenshot)}
+    row = {
+        "screenshot": key,
+        "path": str(screenshot),
+        "exists": True,
+        "nonblank": True,
+        "automated_review": "nonblank",
+    }
     payload = {
         "artifact_run": {"screenshot_sha256": {key: blank_digest}},
         "phases": [],
-        "screenshots": screenshots,
+        "screenshots": {key: str(screenshot)},
+        "ui_quality_review": {"screenshot_review": [row]},
     }
-    rows = [
-        {
-            "screenshot": key,
-            "path": str(screenshot),
-            "exists": True,
-            "nonblank": True,
-            "automated_review": "nonblank",
-        }
-    ]
-
-    valid, reason = walkthrough_module._validate_published_screenshots(
-        payload, screenshots, rows
-    )
+    valid, reason = walkthrough_module._validate_published_screenshots(payload)
     assert not valid
     assert "pixel evidence" in reason
     assert not is_nearly_black(screenshot)
@@ -2503,6 +2492,17 @@ def _native_thread(native_id, name, wait_channel):
     return {"native_id": native_id, "name": name, "wait_channel": wait_channel}
 
 
+def _cuda_sample(label, records, **observations):
+    return _resource_sample(
+        label,
+        os_ids=[row["native_id"] for row in records],
+        os_thread_records=records,
+        qt_max_threads=8,
+        cuda_runtime_initialized=label == "after_close",
+        **observations,
+    )
+
+
 def test_resource_smoke_accepts_idle_qt_and_explicit_cuda_runtime_threads() -> None:
     base = [
         _native_thread(10, "python", "0"),
@@ -2514,24 +2514,15 @@ def test_resource_smoke_accepts_idle_qt_and_explicit_cuda_runtime_threads() -> N
         _native_thread(23, "pt_autograd_0", "futex_wait_queue"),
         _native_thread(24, "cuda-EvtHandlr", "do_sys_poll"),
     ]
-    start = _resource_sample(
-        "start",
-        platform_name="linux",
-        os_thread_records=base,
-        qt_max_threads=8,
-        cuda_runtime_initialized=False,
-    )
-    end = _resource_sample(
+    start = _cuda_sample("start", base, platform_name="linux")
+    end = _cuda_sample(
         "after_close",
+        base + extra,
         live_ids=[10, 21],
-        os_ids=[10, 11, 21, 22, 23, 24],
         platform_name="linux",
         python_thread_records=[
             {"native_id": 21, "kind": "_DummyThread", "backed_by_os_thread": True}
         ],
-        os_thread_records=base + extra,
-        qt_max_threads=8,
-        cuda_runtime_initialized=True,
         max_rss_kb=120,
         current_rss_kb=120,
     )
@@ -2800,22 +2791,7 @@ def test_cuda_runtime_does_not_hide_unattributed_or_unbounded_threads(
         for i, name in enumerate(thread_names, start=21)
     ]
     summary = build_resource_smoke_summary(
-        [
-            _resource_sample(
-                "start",
-                os_ids=[10],
-                os_thread_records=[main],
-                qt_max_threads=8,
-                cuda_runtime_initialized=False,
-            ),
-            _resource_sample(
-                "after_close",
-                os_ids=[10, *(row["native_id"] for row in extra)],
-                os_thread_records=[main, *extra],
-                qt_max_threads=8,
-                cuda_runtime_initialized=True,
-            ),
-        ]
+        [_cuda_sample("start", [main]), _cuda_sample("after_close", [main, *extra])]
     )
     assert summary["passed"] is (not unexpected_ids)
     assert summary["persistent_runtime_os_thread_ids"] == persistent_ids

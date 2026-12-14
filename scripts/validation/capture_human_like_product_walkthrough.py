@@ -80,6 +80,7 @@ from scripts.validation.capture_artifacts import (
 from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.capture_manifest import (
     build_source_bound_capture_session,
+    manifest_mapping,
     validate_capture_source_binding,
 )
 from scripts.validation.data_import_capture_contract import (
@@ -668,10 +669,9 @@ def _preview_candidate(
         else "interpretation_preview",
         required_fields=fields,
     )
-    candidate_id = _required_payload_id(
-        payload["candidate"], "candidate_id", context=f"{stage} interpretation preview"
+    return payload, _candidate_id(
+        payload["candidate"], f"{stage} interpretation preview"
     )
-    return payload, candidate_id
 
 
 def _show_workflow_panel(app: QApplication, window: Any, index: int) -> None:
@@ -804,6 +804,10 @@ class _Walkthrough:
         )
         return result, summary, generation
 
+    def command_notes(self, **commands: Command) -> dict[str, Any]:
+        """Execute in phase order and retain the same summaries as the transcript."""
+        return {key: self.execute(command)[1] for key, command in commands.items()}
+
     def capture_screenshot(self, target: QWidget, key: str) -> str:
         path = capture_named(
             target, self.output_dir, key, frame_readiness=self.frame_readiness
@@ -853,7 +857,7 @@ class _Walkthrough:
             result, expected_payload_type=payload_type, required_fields=(payload_type,)
         )
         detail = payload[payload_type]
-        identity = _required_payload_id(detail, "candidate_id", context=payload_type)
+        identity = _candidate_id(detail, payload_type)
         if identity != command.candidate_id:
             raise RuntimeError(
                 f"{payload_type} returned candidate_id={identity!r}; expected {command.candidate_id!r}."
@@ -917,7 +921,14 @@ class _Walkthrough:
         dialog.show()
         self.app.processEvents()
 
-        def capture_wizard(phase: str, details: Callable[[], dict[str, Any]]) -> None:
+        def capture_wizard(
+            phase: str,
+            details: Callable[[], dict[str, Any]],
+            *,
+            step: str | None = None,
+        ) -> None:
+            if step is not None:
+                show_dialog_step(dialog, step)
             self.capture_step(
                 phase,
                 widget=dialog,
@@ -937,32 +948,28 @@ class _Walkthrough:
                 **counts,
             },
         )
-        show_dialog_step(dialog, "Load Labels")
         capture_wizard(
             "data_interpretation_scan_result",
-            lambda: {
-                "decision": validation["decision"],
-                **counts,
-            },
+            lambda: {"decision": validation["decision"], **counts},
+            step="Load Labels",
         )
 
         apply_review_choices(dialog)
         self.app.processEvents()
         review_choices = dialog.get_result().get("choices", {})
-        show_dialog_step(dialog, "Review Metadata")
         capture_wizard(
             "data_interpretation_preview",
             lambda: {
                 "review_choices": sanitize(review_choices),
                 "metadata_rows": tree_rows(dialog.file_tree),
             },
+            step="Review Metadata",
         )
-        show_dialog_step(dialog, "Match Labels")
         capture_wizard(
             "data_interpretation_confirm_metadata_labels",
             lambda: {"file_pairing_rows": pairing_rows(dialog)},
+            step="Match Labels",
         )
-        show_dialog_step(dialog, "Review and Import")
         capture_wizard(
             "data_interpretation_review_and_import",
             lambda: {
@@ -970,6 +977,7 @@ class _Walkthrough:
                 "save_recipe_selected": dialog.save_recipe_check.isChecked(),
                 "review_summary_rows": review_summary_rows(dialog),
             },
+            step="Review and Import",
         )
         if dialog.save_recipe_check.isChecked():
             raise RuntimeError("Save recipe must remain optional by default.")
@@ -1001,11 +1009,11 @@ class _Walkthrough:
             ScanSourceCommand(source_path=str(self.source_path), source_hint="file")
         )
         preview, _, _ = self.execute_current(PreviewInterpretationCommand())
-        scan_payload = _required_command_payload(
+        scan_result = _required_command_payload(
             scan,
             expected_payload_type="scan_result",
             required_fields=("scan_result",),
-        )
+        )["scan_result"]
         preview_payload, preview_candidate_id = _preview_candidate(preview, "initial")
         _, validation_detail, _ = self._checked_candidate(
             ValidateInterpretationCommand(candidate_id=preview_candidate_id),
@@ -1013,16 +1021,16 @@ class _Walkthrough:
 
         dialog = DataInterpretationPreviewDialog(
             self.window.dataset_panel,
-            scan_result=scan_payload["scan_result"],
+            scan_result=scan_result,
             preview=preview_payload["preview"],
             validation_decision=validation_detail,
         )
         review_choices = self._review_import_choices(
-            dialog, scan_payload["scan_result"], validation_detail
+            dialog, scan_result, validation_detail
         )
         reviewed_preview, _, _ = self.execute_current(
             PreviewInterpretationCommand(
-                scan_id=scan_payload["scan_result"]["scan_id"],
+                scan_id=scan_result["scan_id"],
                 choices=review_choices,
             ),
         )
@@ -1204,8 +1212,9 @@ class _Walkthrough:
             else {"completed": False, "reason": "training command failed"}
         )
         _, evaluate = self.execute(EvaluateCommand())
-        _, visualize = self.execute(VisualizeCommand())
-        _, saliency = self.execute(SaliencyCommand())
+        visualization = self.command_notes(
+            visualize=VisualizeCommand(), saliency=SaliencyCommand()
+        )
         self.capture_step(
             "training_readiness",
             panel=2,
@@ -1215,10 +1224,6 @@ class _Walkthrough:
                 "training_wait": training_wait,
             },
         )
-        visualization = {
-            "visualize": visualize,
-            "saliency": saliency,
-        }
         self.capture_step(
             "evaluation_visualization_saliency_readiness",
             panel=3,
@@ -1227,24 +1232,18 @@ class _Walkthrough:
         self.capture_step("visualization_readiness", panel=4, notes=visualization)
 
     def reset_and_recover(self) -> None:
-        _, new_session_blocked = self.execute(NewSessionCommand())
-        _, new_session_confirmed = self.execute(NewSessionCommand(confirmed=True))
+        reset = self.command_notes(
+            unconfirmed=NewSessionCommand(), confirmed=NewSessionCommand(confirmed=True)
+        )
         self.window.dataset_panel.update_panel()
         self.window.agent_manager.refresh_backend_status()
-        self.capture_step(
-            "reset_new_session_boundary",
-            panel=0,
-            notes={
-                "unconfirmed": new_session_blocked,
-                "confirmed": new_session_confirmed,
-            },
-        )
+        self.capture_step("reset_new_session_boundary", panel=0, notes=reset)
 
-        _, preview_missing_scan = self.execute(PreviewInterpretationCommand())
-        _, recovery_scan = self.execute(
-            ScanSourceCommand(source_path=str(self.source_path.parent))
+        recovery = self.command_notes(
+            blocked_preview=PreviewInterpretationCommand(),
+            recovery_scan=ScanSourceCommand(source_path=str(self.source_path.parent)),
+            recovery_preview=PreviewInterpretationCommand(),
         )
-        _, recovery_preview = self.execute(PreviewInterpretationCommand())
         self.window.agent_manager.refresh_backend_status()
         drive_assistant_request(
             self.window.agent_manager,
@@ -1255,14 +1254,7 @@ class _Walkthrough:
             self.user_transcript,
             self.window.agent_manager.chat_controller.messages,
         )
-        self.capture_step(
-            "error_recovery",
-            notes={
-                "blocked_preview": preview_missing_scan,
-                "recovery_scan": recovery_scan,
-                "recovery_preview": recovery_preview,
-            },
-        )
+        self.capture_step("error_recovery", notes=recovery)
 
 
 def active_dialog_step(dialog: DataInterpretationPreviewDialog) -> str:
@@ -1319,16 +1311,10 @@ def _required_command_payload(
     return payload
 
 
-def _required_payload_id(
-    value: Any,
-    field: str,
-    *,
-    context: str,
-) -> str:
-    """Return one non-empty identity from a detached command payload."""
-    identity = value.get(field) if isinstance(value, Mapping) else None
+def _candidate_id(value: Any, context: str) -> str:
+    identity = value.get("candidate_id") if isinstance(value, Mapping) else None
     if not isinstance(identity, str) or not identity.strip():
-        raise RuntimeError(f"{context} is missing required identity '{field}'.")
+        raise RuntimeError(f"{context} is missing required identity 'candidate_id'.")
     return identity
 
 
@@ -2073,13 +2059,7 @@ def _assert_right_panels_rendered(
             raise RuntimeError("Workflow sidebar has no visible action contract.")
         visible_actions.extend(panel_actions)
     for panel in right_panels:
-        top_left = panel.mapTo(widget, QPoint(0, 0))
-        bounds = (
-            top_left.x(),
-            top_left.y(),
-            top_left.x() + panel.width(),
-            top_left.y() + panel.height(),
-        )
+        bounds = qt_control_bounds(panel.mapTo(widget, QPoint()), panel, 1.0, 1.0)
         _assert_region_matches_reference(
             screenshot,
             bounds,
@@ -2772,44 +2752,45 @@ def build_table_geometry_review(phases: list[dict[str, Any]]) -> dict[str, Any]:
                     }
                 )
                 continue
-            horizontal_scrollbar_max = state.get("horizontal_scrollbar_max")
+            data_rows = state.get("rows")
+            scroll_max = state.get("horizontal_scrollbar_max")
             width_gap = viewport_width - header_length
-            has_right_boundary = (
+            has_boundary = (
                 widget_name == "dataset_table"
                 or "right_boundary_x" in state
                 or "right_gap_to_boundary" in state
             )
-            table_right_x = state.get("table_right_x")
-            right_boundary_x = state.get("right_boundary_x")
-            right_gap_to_boundary = state.get(
-                "right_gap_to_boundary", None if has_right_boundary else 0
-            )
-            partial_visible_rows = state.get("partial_visible_rows")
-            fits_panel = (
-                header_length <= viewport_width + GEOMETRY_WIDTH_TOLERANCE_PX
-                and type(horizontal_scrollbar_max) is int
-                and horizontal_scrollbar_max == 0
-                and (
-                    widget_name != "file_pairing"
-                    or state.get("overflowing_controls") == []
-                )
-            )
-            fills_panel = width_gap <= GEOMETRY_WIDTH_TOLERANCE_PX
-            fills_content_boundary = not has_right_boundary or (
-                type(table_right_x) is int
-                and type(right_boundary_x) is int
-                and type(right_gap_to_boundary) is int
-                and right_gap_to_boundary == right_boundary_x - table_right_x
-                and abs(right_gap_to_boundary) <= GEOMETRY_WIDTH_TOLERANCE_PX
-            )
-            shows_only_complete_rows = partial_visible_rows == []
+            table_right = state.get("table_right_x")
+            boundary = state.get("right_boundary_x")
+            gap = state.get("right_gap_to_boundary", None if has_boundary else 0)
+            partial_rows = state.get("partial_visible_rows")
+            # Evaluate the raw measurements before normalizing values for display.
+            checks = {
+                "fits_panel": (
+                    width_gap >= -GEOMETRY_WIDTH_TOLERANCE_PX
+                    and type(scroll_max) is int
+                    and scroll_max == 0
+                    and (
+                        widget_name != "file_pairing"
+                        or state.get("overflowing_controls") == []
+                    )
+                ),
+                "fills_panel": width_gap <= GEOMETRY_WIDTH_TOLERANCE_PX,
+                "fills_content_boundary": not has_boundary
+                or (
+                    type(table_right) is int
+                    and type(boundary) is int
+                    and type(gap) is int
+                    and gap == boundary - table_right
+                    and abs(gap) <= GEOMETRY_WIDTH_TOLERANCE_PX
+                ),
+                "shows_only_complete_rows": partial_rows == [],
+            }
             row = {
                 "phase": phase_name,
                 "widget": widget_name,
                 "headers": list(state.get("headers", [])),
-                "row_count": len(state.get("rows", []))
-                if isinstance(state.get("rows"), list)
-                else 0,
+                "row_count": len(data_rows) if isinstance(data_rows, list) else 0,
                 "header_length": header_length,
                 "viewport_width": viewport_width,
                 "width_gap": width_gap,
@@ -2817,29 +2798,18 @@ def build_table_geometry_review(phases: list[dict[str, Any]]) -> dict[str, Any]:
                 "panel_width": geometry_int(state, "panel_width"),
                 "table_right_x": geometry_int(state, "table_right_x"),
                 "right_boundary_x": geometry_int(state, "right_boundary_x"),
-                "right_gap_to_boundary": right_gap_to_boundary,
-                "horizontal_scrollbar_max": horizontal_scrollbar_max,
-                "vertical_scrollbar_max": geometry_int(
-                    state,
-                    "vertical_scrollbar_max",
-                ),
-                "partial_visible_rows": partial_visible_rows,
-                "fits_panel": fits_panel,
-                "fills_panel": fills_panel,
-                "fills_content_boundary": fills_content_boundary,
-                "shows_only_complete_rows": shows_only_complete_rows,
+                "right_gap_to_boundary": gap,
+                "horizontal_scrollbar_max": scroll_max,
+                "vertical_scrollbar_max": geometry_int(state, "vertical_scrollbar_max"),
+                "partial_visible_rows": partial_rows,
+                **checks,
                 "resize_modes": list(state.get("resize_modes", [])),
                 "column_widths": list(state.get("column_widths", [])),
                 "text_elide_mode": state.get("text_elide_mode"),
                 "alternating_row_colors": state.get("alternating_row_colors"),
             }
             rows.append(row)
-            if (
-                not fits_panel
-                or not fills_panel
-                or not fills_content_boundary
-                or not shows_only_complete_rows
-            ):
+            if not all(checks.values()):
                 findings.append(row)
     clipped_row_findings = [
         row for row in findings if row.get("shows_only_complete_rows") is False
@@ -2994,22 +2964,16 @@ def validate_walkthrough_payload(
     )
     if failure:
         return False, failure
-    screenshots = payload["screenshots"]
-    review = payload["ui_quality_review"]
-    rows = review["screenshot_review"]
     try:
-        failure = _observed_review_failure(payload, screenshots, review, rows)
+        failure = _observed_review_failure(payload)
     except (AttributeError, KeyError, TypeError, ValueError):
         return False, "walkthrough phase or review evidence is malformed"
     if failure:
         return False, failure
-    files_ok, files_reason = _validate_published_screenshots(payload, screenshots, rows)
-    if not files_ok:
-        return False, files_reason
-    if "not human Windows desktop acceptance" not in payload.get(
-        "claim_boundary",
-        "",
-    ):
+    verified, reason = _validate_published_screenshots(payload)
+    if not verified:
+        return False, reason
+    if "not human Windows desktop acceptance" not in payload.get("claim_boundary", ""):
         return False, "claim boundary does not distinguish human acceptance"
     return True, ""
 
@@ -3061,12 +3025,10 @@ def _screenshot_manifest_failure(
     return ""
 
 
-def _observed_review_failure(
-    payload: dict[str, Any],
-    screenshots: dict[str, str],
-    review: dict[str, Any],
-    rows: list[dict[str, Any]],
-) -> str:
+def _observed_review_failure(payload: dict[str, Any]) -> str:
+    screenshots = payload["screenshots"]
+    review = payload["ui_quality_review"]
+    rows = review["screenshot_review"]
     frame_failure = _first_frame_readiness_failure(rows)
     if frame_failure:
         return frame_failure
@@ -3096,11 +3058,9 @@ def _observed_review_failure(
     return "" if assistant_ok else assistant_reason
 
 
-def _validate_published_screenshots(
-    payload: dict[str, Any],
-    screenshots: dict[str, str],
-    rows: list[dict[str, Any]],
-) -> tuple[bool, str]:
+def _validate_published_screenshots(payload: dict[str, Any]) -> tuple[bool, str]:
+    screenshots = payload["screenshots"]
+    rows = payload["ui_quality_review"]["screenshot_review"]
     file_metadata: dict[str, dict[str, Any]] = {}
     if [row["screenshot"] for row in rows] != list(screenshots):
         return False, "saved screenshot review does not match required PNG order"
@@ -3141,8 +3101,7 @@ def _validate_artifact_run_manifest(
     payload: Mapping[str, Any],
     file_metadata: Mapping[str, dict[str, Any]],
 ) -> tuple[bool, str]:
-    run_value = payload.get("artifact_run")
-    run = run_value if isinstance(run_value, Mapping) else {}
+    run = manifest_mapping(payload.get("artifact_run"))
     if run.get("schema_version") != 2 or run.get("generator") != GENERATOR:
         return False, "artifact run generator/schema binding is missing"
     if payload.get("phase_sha256") != _phase_digest(payload):
@@ -3157,8 +3116,7 @@ def _validate_artifact_run_manifest(
     if not source_ok:
         return source_ok, source_reason
 
-    environment_value = run.get("capture_environment")
-    environment = environment_value if isinstance(environment_value, Mapping) else {}
+    environment = manifest_mapping(run.get("capture_environment"))
     if (
         environment.get("qt_style") != "Fusion"
         or environment.get("standard_viewport")
@@ -3174,8 +3132,7 @@ def _validate_artifact_run_manifest(
     if run.get("limitations") != list(ARTIFACT_LIMITATIONS):
         return False, "artifact run limitations are missing or unsupported"
 
-    metadata_value = run.get("screenshots")
-    metadata = metadata_value if isinstance(metadata_value, Mapping) else {}
+    metadata = manifest_mapping(run.get("screenshots"))
     if set(metadata) != set(file_metadata):
         return False, "artifact run screenshot metadata manifest is incomplete"
     for key, observed in file_metadata.items():
