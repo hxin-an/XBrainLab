@@ -530,168 +530,77 @@ _IDENTITY_ASSIGNMENT_PATTERN = re.compile(
     )
     """
 )
-_IDENTITY_COMMA_ACTION_PATTERN = re.compile(
-    r"""(?ix)
-    (?P<separator>,\s*)
-    (?P<action>
-        retry\b
-        | choose\b
-        | select\b
-        | continue\b
-        | review\b
-        | update\b
-        | open\b
-        | fix\b
-    )
-    .*\Z
-    """
+# Only the start of the action matters. Keep punctuation before bare status
+# matches so recovery instructions survive projection in the original order.
+_IDENTITY_ACTION_PATTERNS = (
+    re.compile(
+        r"(?i),\s*(?:retry|choose|select|continue|review|update|open|fix)\b.*\Z"
+    ),
+    re.compile(r"\uFF0C\s*(?:請|请|重新|選擇|选择|重試|重试|檢查|检查|繼續|继续).*\Z"),
+    re.compile(
+        r"(?i)\s+(?:failed\s+validation|was\s+rejected|loaded\s+successfully|"
+        r"is\s+(?:invalid|missing))\b.*\Z"
+    ),
 )
-_IDENTITY_STATUS_ACTION_PATTERN = re.compile(
-    r"""(?ix)
-    (?P<separator>\s+)
-    (?P<action>
-        failed\s+validation\b
-        | was\s+rejected\b
-        | loaded\s+successfully\b
-        | is\s+invalid\b
-        | is\s+missing\b
-    )
-    .*\Z
-    """
+
+# The identifier is the only span that is replaced. Prefixes and status
+# clauses establish its bounds without reconstructing any surrounding text.
+_NATURAL_IDENTITY = (
+    rf"{_IDENTITY_LABEL}"
+    r"\s+(?P<identifier>[^\r\n;.!?\u3002\uFF01\uFF1F]{1,160}?)"
 )
-_IDENTITY_CJK_ACTION_PATTERN = re.compile(
-    r"""(?ix)
-    (?P<separator>\uFF0C\s*)
-    (?P<action>
-        \u8acb
-        | \u8bf7
-        | \u91cd\u65b0
-        | \u9078\u64c7
-        | \u9009\u62e9
-        | \u91cd\u8a66
-        | \u91cd\u8bd5
-        | \u6aa2\u67e5
-        | \u68c0\u67e5
-        | \u7e7c\u7e8c
-        | \u7ee7\u7eed
-    )
-    .*\Z
-    """
-)
+_IDENTITY_END = r"(?=$|[;.!?\u3002\uFF01\uFF1F])"
 _NATURAL_IDENTITY_STATUS_PATTERN = re.compile(
     rf"""(?ix)
-    \b(?P<label>{_IDENTITY_LABEL})
-    (?P<label_separator>\s+)
-    (?P<identifier>[^\r\n;.!?\u3002\uFF01\uFF1F]{{1,160}}?)
-    (?P<action_separator>\s+)
-    (?P<action>
-        failed\s+(?:preprocessing|pre-processing|validation|import|loading)\b
-        |
-        was\s+rejected\b
-        |
-        was\s+accepted\b
-        |
-        was\s+completed\b
-        |
-        completed\s+(?:preprocessing|pre-processing|validation|import|loading)\b
-        |
-        (?:loaded|imported|processed)\s+successfully\b
-        |
-        was\s+successful\b
-        |
-        encountered\s+an?\s+(?:import|loading|validation)\s+error\b
-    )
+    \b{_NATURAL_IDENTITY}\s+
+    (?:
+        (?:failed|completed)\s+(?:preprocessing|pre-processing|validation|import|loading)
+        | was\s+(?:rejected|accepted|completed|successful)
+        | (?:loaded|imported|processed)\s+successfully
+        | encountered\s+an?\s+(?:import|loading|validation)\s+error
+    )\b
     """
 )
 _NATURAL_IDENTITY_FAILURE_PREFIX_PATTERN = re.compile(
     rf"""(?ix)
-    (?P<prefix>
-        could\s+not\s+(?:load|import|process)\s+
-        |
-        failed\s+to\s+(?:load|import|process)\s+
-        |
-        training\s+failed\s+for\s+
-    )
-    (?P<label>{_IDENTITY_LABEL})
-    (?P<label_separator>\s+)
-    (?P<identifier>[^\r\n;.!?\u3002\uFF01\uFF1F]{{1,160}}?)
-    (?=$|[;.!?\u3002\uFF01\uFF1F])
+    (?:
+        (?:could\s+not|failed\s+to)\s+(?:load|import|process)
+        | training\s+failed\s+for
+    )\s+{_NATURAL_IDENTITY}{_IDENTITY_END}
     """
 )
 _NATURAL_IDENTITY_CONTEXT_PATTERN = re.compile(
-    rf"""(?ix)
-    \b(?P<label>{_IDENTITY_LABEL})
-    (?P<label_separator>\s+)
-    (?P<identifier>[^\r\n;.!?\u3002\uFF01\uFF1F]{{1,160}}?)
-    (?P<context_separator>\s+)
-    (?P<context>at|because|from|in|during)
-    (?=\s+\S)
-    """
+    rf"(?i)\b{_NATURAL_IDENTITY}\s+(?:at|because|from|in|during)(?=\s+\S)"
 )
 _NATURAL_IDENTITY_TERMINAL_PATTERN = re.compile(
-    rf"""(?ix)
-    \b(?P<label>{_IDENTITY_LABEL})
-    (?P<label_separator>\s+)
-    (?P<identifier>[^\r\n;.!?\u3002\uFF01\uFF1F]{{1,160}}?)
-    (?=$|[;.!?\u3002\uFF01\uFF1F])
-    """
+    rf"(?i)\b{_NATURAL_IDENTITY}{_IDENTITY_END}"
 )
+_CJK_NAME = r"[\u3400-\u9fff]{2,6}"
+_NATURAL_CJK_IDENTITY = rf"{_CJK_IDENTITY_LABEL}(?P<identifier>{_CJK_NAME}?)"
+_CJK_OPERATIONS_TRADITIONAL = r"(?:匯入|載入|前處理|預處理)"
+_CJK_OPERATIONS_SIMPLIFIED = r"(?:导入|加载|前处理|预处理)"
 _NATURAL_CJK_IDENTITY_STATUS_PATTERN = re.compile(
     rf"""(?x)
-    (?P<label>{_CJK_IDENTITY_LABEL})
-    (?P<identifier>[\u3400-\u9fff]{{2,6}}?)
-    (?P<action>
-        前處理失敗
-        |
-        前处理失败
-        |
-        預處理失敗
-        |
-        预处理失败
-        |
-        失敗
-        |
-        失败
-        |
-        已完成(?:匯入|导入|載入|加载|前處理|前处理|預處理|预处理)
-        |
-        已接受
-        |
-        匯入成功
-        |
-        导入成功
-        |
-        載入成功
-        |
-        加载成功
-        |
-        發生(?:匯入|載入|前處理|預處理)錯誤
-        |
-        发生(?:导入|加载|前处理|预处理)错误
-        |
-        無法完成(?:匯入|載入|前處理|預處理)
-        |
-        无法完成(?:导入|加载|前处理|预处理)
+    {_NATURAL_CJK_IDENTITY}
+    (?:
+        (?:前處理|預處理)?失敗
+        | (?:前处理|预处理)?失败
+        | 已完成(?:{_CJK_OPERATIONS_TRADITIONAL}|{_CJK_OPERATIONS_SIMPLIFIED})
+        | 已接受
+        | (?:匯入|导入|載入|加载)成功
+        | 發生{_CJK_OPERATIONS_TRADITIONAL}錯誤
+        | 发生{_CJK_OPERATIONS_SIMPLIFIED}错误
+        | 無法完成{_CJK_OPERATIONS_TRADITIONAL}
+        | 无法完成{_CJK_OPERATIONS_SIMPLIFIED}
     )
     """
 )
 _NATURAL_CJK_IDENTITY_FAILURE_PREFIX_PATTERN = re.compile(
-    rf"""(?x)
-    (?P<prefix>
-        無法(?:匯入|載入|完成|處理)
-        |
-        无法(?:导入|加载|完成|处理)
-    )
-    (?P<label>{_CJK_IDENTITY_LABEL})
-    (?P<identifier>[\u3400-\u9fff]{{2,6}})
-    """
+    rf"(?:無法(?:匯入|載入|完成|處理)|无法(?:导入|加载|完成|处理))"
+    rf"{_CJK_IDENTITY_LABEL}(?P<identifier>{_CJK_NAME})"
 )
 _NATURAL_CJK_IDENTITY_CONTEXT_PATTERN = re.compile(
-    rf"""(?x)
-    (?P<label>{_CJK_IDENTITY_LABEL})
-    (?P<identifier>[\u3400-\u9fff]{{2,6}}?)
-    (?P<context>因為|因为|於|于|在|從|从)
-    """
+    rf"{_NATURAL_CJK_IDENTITY}(?:因為|因为|於|于|在|從|从)"
 )
 _NON_IDENTITY_INSTRUCTION_PATTERN = re.compile(
     r"""(?ix)^
@@ -1531,11 +1440,7 @@ def _is_high_confidence_prefixed_identity(
 
 
 def _split_identity_action(value: str) -> tuple[str, str]:
-    for pattern in (
-        _IDENTITY_COMMA_ACTION_PATTERN,
-        _IDENTITY_CJK_ACTION_PATTERN,
-        _IDENTITY_STATUS_ACTION_PATTERN,
-    ):
+    for pattern in _IDENTITY_ACTION_PATTERNS:
         match = pattern.search(value)
         if match is not None:
             return value[: match.start()], value[match.start() :]
