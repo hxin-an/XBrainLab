@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from XBrainLab.ui.status import show_status_message
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.styles.theme import Theme
 
@@ -444,21 +445,30 @@ class AggregateInfoPanel(QGroupBox):
         self._refresh_table_metrics()
 
 
-def install_sidebar(
-    host: QWidget, window: QWidget
-) -> tuple[SidebarScrollArea, AggregateInfoPanel]:
-    """Mount the shared scrolling summary before the page adds its controls."""
-    host.setFixedWidth(260)
-    host.setObjectName("RightPanel")
-    host.setStyleSheet(Stylesheets.SIDEBAR_CONTAINER)
-    layout = QVBoxLayout(host)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(0)
-    area = SidebarScrollArea(host)
-    layout.addWidget(area)
-    summary = AggregateInfoPanel(window)
-    area.content_layout.addWidget(summary)
-    return area, summary
+class PanelSidebar(QWidget):
+    """Shared scrolling summary and status delivery for workflow controls."""
+
+    def __init__(self, panel, parent=None):
+        super().__init__(parent)
+        self.panel = panel
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedWidth(260)
+        self.setObjectName("RightPanel")
+        self.setStyleSheet(Stylesheets.SIDEBAR_CONTAINER)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.scroll_area = SidebarScrollArea(self)
+        layout.addWidget(self.scroll_area)
+        self.info_panel = AggregateInfoPanel(self.main_window)
+        self.scroll_area.content_layout.addWidget(self.info_panel)
+
+    @property
+    def main_window(self):
+        return self.panel.main_window
+
+    def _show_status(self, message: str) -> None:
+        show_status_message(self.panel, message)
 
 
 def sidebar_group(

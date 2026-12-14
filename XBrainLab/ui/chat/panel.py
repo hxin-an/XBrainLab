@@ -8,7 +8,7 @@ debug-mode interception.
 from contextlib import suppress
 from weakref import ReferenceType, ref
 
-from PyQt6.QtCore import QEvent, QRect, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
     QBoxLayout,
@@ -69,7 +69,7 @@ from .styles import (
     TURN_ACTIVITY_STYLE,
     TURN_ACTIVITY_TITLE_STYLE,
 )
-from .suggestion_card import AssistantSuggestionCard
+from .suggestion_card import AssistantSuggestionCard, fit_wrapped_label
 from .transcript_view import ChatTranscriptView
 
 CHAT_SURFACE_MAX_WIDTH = 620
@@ -1114,22 +1114,7 @@ class ChatPanel(QWidget):
         if label.isHidden() or not label.text():
             label.setMinimumHeight(0)
             return
-        label.ensurePolished()
-        width = max(label.contentsRect().width(), 1)
-        needed = (
-            label.fontMetrics()
-            .boundingRect(
-                QRect(0, 0, width, 10_000),
-                int(
-                    Qt.AlignmentFlag.AlignLeft
-                    | Qt.AlignmentFlag.AlignTop
-                    | Qt.TextFlag.TextWordWrap
-                ),
-                label.text(),
-            )
-            .height()
-        )
-        label.setMinimumHeight(max(needed, label.fontMetrics().height()))
+        fit_wrapped_label(label)
 
     def set_product_status(
         self,

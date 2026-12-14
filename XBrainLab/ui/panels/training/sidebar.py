@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
-from PyQt6.QtCore import QEvent, Qt, QTimer
+from PyQt6.QtCore import QEvent, QTimer
 from PyQt6.QtWidgets import (
     QApplication,
     QWidget,
@@ -55,15 +55,14 @@ from XBrainLab.ui.application_capabilities import (
     execute_application_command,
     execute_application_command_async,
     get_application_view_publication,
-    get_command_capability,
     get_command_review_context,
     get_dataset_split_dialog_binding,
     is_stale_publication_result,
     published_capability,
 )
 from XBrainLab.ui.components.info_panel import (
+    PanelSidebar,
     add_sidebar_button,
-    install_sidebar,
     sidebar_group,
 )
 from XBrainLab.ui.components.modal_presentation import (
@@ -110,7 +109,7 @@ class _TrainingResourcePreviewTask:
     callback: Callable[[TrainingResourcePreviewResult], object]
 
 
-class TrainingSidebar(QWidget):
+class TrainingSidebar(PanelSidebar):
     """Sidebar for ``TrainingPanel`` providing configuration and execution controls.
 
     Hosts data-splitting, model-selection, training-setting dialogs,
@@ -130,15 +129,7 @@ class TrainingSidebar(QWidget):
     """
 
     def __init__(self, panel, parent=None):
-        """Initialize the training sidebar.
-
-        Args:
-            panel: The parent ``TrainingPanel``.
-            parent: Optional parent widget.
-
-        """
-        super().__init__()
-        self.panel = panel
+        super().__init__(panel)
         self._training_resource_preview_active_task: (
             _TrainingResourcePreviewTask | None
         ) = None
@@ -156,7 +147,6 @@ class TrainingSidebar(QWidget):
             application.aboutToQuit.connect(
                 self._shutdown_training_resource_previews,
             )
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.init_ui()
 
     def eventFilter(self, watched, event):  # noqa: N802
@@ -174,11 +164,6 @@ class TrainingSidebar(QWidget):
         self._shutdown_training_resource_previews()
         super().closeEvent(event)
 
-    @property
-    def main_window(self):
-        """QMainWindow: The application main window reference."""
-        return self.panel.main_window
-
     def _panel_port(self, name: str):
         panel_state = getattr(self.panel, "__dict__", {})
         return panel_state.get(name) if isinstance(panel_state, dict) else None
@@ -189,16 +174,6 @@ class TrainingSidebar(QWidget):
             return None
         return get_application_view_publication(
             self,
-            runtime=publication_port,
-        )
-
-    def _command_capability(self, command_name: CommandName | str):
-        publication_port = self._panel_port("_publication_port")
-        if publication_port is None:
-            return None
-        return get_command_capability(
-            self,
-            command_name,
             runtime=publication_port,
         )
 
@@ -236,7 +211,6 @@ class TrainingSidebar(QWidget):
 
     def init_ui(self):
         """Build the sidebar layout with info, configuration, and execution groups."""
-        self.scroll_area, self.info_panel = install_sidebar(self, self.main_window)
         layout = self.scroll_area.content_layout
 
         self.scroll_area.add_separator()
@@ -489,10 +463,8 @@ class TrainingSidebar(QWidget):
         Saves the reviewed specification; datasets are built when training starts.
         """
         publication = self._application_publication()
-        generate_capability = (
-            published_capability(publication, CommandName.CONFIGURE_DATASET_SPLIT)
-            if publication is not None
-            else None
+        generate_capability = published_capability(
+            publication, CommandName.CONFIGURE_DATASET_SPLIT
         )
         if self._data_splitting_blocked(generate_capability):
             return InteractionOutcome.blocked("Data splitting is not available.")
@@ -1396,7 +1368,9 @@ class TrainingSidebar(QWidget):
         ):
             self._show_status("Training stop requested")
             return
-        stop_capability = self._command_capability(CommandName.STOP_TRAINING)
+        stop_capability = published_capability(
+            self._application_publication(), CommandName.STOP_TRAINING
+        )
         if stop_capability is not None and not stop_capability.enabled:
             show_warning(
                 self,
@@ -1405,15 +1379,11 @@ class TrainingSidebar(QWidget):
             )
             return
 
-        if stop_capability is None:
-            show_warning(
-                self,
-                "Stop Training Blocked",
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-            )
-            return
-
-        result = self._execute_action(StopTrainingCommand())
+        result = (
+            self._execute_action(StopTrainingCommand())
+            if stop_capability is not None
+            else None
+        )
         if result is None:
             show_warning(
                 self,
@@ -1421,7 +1391,7 @@ class TrainingSidebar(QWidget):
                 CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
             )
             return
-        elif result.failed:
+        if result.failed:
             show_warning(
                 self,
                 "Warning",

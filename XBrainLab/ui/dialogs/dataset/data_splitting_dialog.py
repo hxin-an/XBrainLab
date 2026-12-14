@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 
-from PyQt6.QtCore import QRect, Qt
+from PyQt6.QtCore import QRect, QSignalBlocker, Qt
 from PyQt6.QtGui import QBrush, QColor, QPainter
 from PyQt6.QtWidgets import (
     QBoxLayout,
@@ -566,11 +566,10 @@ class DataSplittingDialog(BaseDialog):
     @staticmethod
     def _replace_combo_items(combo: QComboBox, values: tuple[str, ...]) -> None:
         selected = combo.currentText()
-        combo.blockSignals(True)
-        combo.clear()
-        combo.addItems(values)
-        combo.setCurrentText(selected if selected in values else values[0])
-        combo.blockSignals(False)
+        with QSignalBlocker(combo):
+            combo.clear()
+            combo.addItems(values)
+            combo.setCurrentText(selected if selected in values else values[0])
 
     def update_preview(self, *args):
         """Recalculate and redraw the split preview based on current settings."""

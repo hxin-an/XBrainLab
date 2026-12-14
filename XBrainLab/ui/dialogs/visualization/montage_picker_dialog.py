@@ -43,6 +43,7 @@ from XBrainLab.ui.components.user_error_presentation import (
 )
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.dialogs.common import (
+    combo_popup_stylesheet,
     configure_dark_table,
     dark_dialog_stylesheet,
     fit_table_height_to_contents,
@@ -97,13 +98,7 @@ def _mapping_combo_stylesheet(row_color: str) -> str:
             border: none;
             width: 22px;
         }}
-        QComboBox#MontageChannelCombo QAbstractItemView {{
-            background-color: {Theme.METRICS_TABLE_BG};
-            color: {Theme.TEXT_PRIMARY};
-            border: 1px solid {Theme.METRICS_TABLE_BORDER};
-            selection-background-color: {Theme.TABLE_SELECTION};
-            selection-color: {Theme.TEXT_PRIMARY};
-        }}
+        {combo_popup_stylesheet("QComboBox#MontageChannelCombo")}
     """
 
 

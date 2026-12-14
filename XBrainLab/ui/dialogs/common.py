@@ -224,6 +224,19 @@ def dark_dialog_stylesheet() -> str:
     """
 
 
+def combo_popup_stylesheet(selector: str = "QComboBox") -> str:
+    """Apply the same popup colors even when a dialog overrides the control itself."""
+    return f"""
+        {selector} QAbstractItemView {{
+            background-color: {Theme.METRICS_TABLE_BG};
+            color: {Theme.TEXT_PRIMARY};
+            border: 1px solid {Theme.METRICS_TABLE_BORDER};
+            selection-background-color: {Theme.TABLE_SELECTION};
+            selection-color: {Theme.TEXT_PRIMARY};
+        }}
+    """
+
+
 def form_control_stylesheet() -> str:
     """Common dark styling for line edits, combo boxes, and spin boxes."""
     chevron = icon_path("chevron-down.svg")
@@ -251,13 +264,7 @@ def form_control_stylesheet() -> str:
             width: 10px;
             height: 10px;
         }}
-        QComboBox QAbstractItemView {{
-            background-color: {Theme.METRICS_TABLE_BG};
-            color: {Theme.TEXT_PRIMARY};
-            border: 1px solid {Theme.METRICS_TABLE_BORDER};
-            selection-background-color: {Theme.TABLE_SELECTION};
-            selection-color: {Theme.TEXT_PRIMARY};
-        }}
+        {combo_popup_stylesheet()}
     """
 
 

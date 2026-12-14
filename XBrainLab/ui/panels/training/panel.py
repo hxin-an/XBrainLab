@@ -6,7 +6,6 @@ from typing import cast
 
 from PyQt6.QtWidgets import (
     QGroupBox,
-    QHBoxLayout,
     QLabel,
     QSizePolicy,
     QTabWidget,
@@ -23,7 +22,6 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.application.view_publication import (
-    APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewPublication,
 )
 from XBrainLab.backend.training.record.key import RecordKey, TrainRecordKey
@@ -42,10 +40,6 @@ from XBrainLab.ui.application_capabilities import (
     application_ui_runtime,
     published_capability,
     training_transient_ui_port,
-)
-from XBrainLab.ui.application_publication_renderer import (
-    ApplicationPublicationRenderLedger,
-    is_valid_application_view_publication,
 )
 from XBrainLab.ui.core.base_panel import BasePanel
 from XBrainLab.ui.status import show_status_message
@@ -134,17 +128,9 @@ class TrainingPanel(BasePanel):
             self._transient_port = (
                 training_transient_ui_port(self) if runtime is not None else None
             )
-        self._application_view_publication: ApplicationViewPublication | None = None
-        self._last_application_revision = 0
         self._last_training_publication_signature: (
             _TrainingPublicationSignature | None
         ) = None
-        self._application_render_ledger = ApplicationPublicationRenderLedger(
-            panel_name="Training",
-            render_publication=self._render_application_publication,
-            commit_publication=self._commit_application_publication,
-            parent=self,
-        )
         self._rendered_training_running: bool | None = None
         self._rendered_terminal_outcome: TrainingTerminalOutcome | None = None
 
@@ -159,58 +145,32 @@ class TrainingPanel(BasePanel):
         self._rendered_history_rows: list[dict] = []
         self._latest_terminal_outcome: TrainingTerminalOutcome | None = None
 
-        # 3. Setup bridges & UI
-        self._setup_bridges()
-        self.init_ui()
-
-        self.training_completed_shown = False
-        self._training_outcome_unverified_shown = False
-
-    def _setup_bridges(self):
-        """Register Qt observer bridges for training and dataset events."""
-        self._create_bridge(
-            cast("Observable | None", self._publication_port),
-            APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-            self._on_application_view_publication_changed,
-        )
+        self._subscribe_to_publications(self._publication_port)
         self._create_bridge(
             cast("Observable | None", self._transient_port),
             TRAINING_PROGRESS_UPDATED_EVENT,
             self.update_loop,
         )
 
-    def _on_application_view_publication_changed(
-        self,
-        publication: object,
-    ) -> bool:
-        """Queue one Training render for each monotonic application revision."""
-        if not is_valid_application_view_publication(publication):
-            logger.error("Ignored malformed Training application publication.")
-            return False
-        typed_publication = cast(ApplicationViewPublication, publication)
-        if typed_publication.revision <= self._last_application_revision:
-            return True
-        self._application_view_publication = typed_publication
-        signature = self._training_publication_signature(typed_publication)
-        if signature == self._last_training_publication_signature:
-            return self._application_render_ledger.record_rendered(typed_publication)
-        return self._application_render_ledger.queue(typed_publication)
+        self.init_ui()
+        self.training_completed_shown = False
+        self._training_outcome_unverified_shown = False
 
-    def _render_application_publication(
-        self,
-        publication: ApplicationViewPublication,
-    ) -> None:
+    def _queue_application_publication(
+        self, publication: ApplicationViewPublication
+    ) -> bool:
+        if publication.revision <= self._last_application_revision:
+            return True
         self._application_view_publication = publication
-        self.update_panel()
+        signature = self._training_publication_signature(publication)
+        if signature == self._last_training_publication_signature:
+            return self._application_render_ledger.record_rendered(publication)
+        return self._application_render_ledger.queue(publication)
 
     def _commit_application_publication(
         self,
         publication: ApplicationViewPublication,
     ) -> None:
-        self._last_application_revision = max(
-            self._last_application_revision,
-            publication.revision,
-        )
         self._last_training_publication_signature = (
             self._training_publication_signature(publication)
         )
@@ -316,16 +276,9 @@ class TrainingPanel(BasePanel):
 
     def init_ui(self):
         """Build the panel layout with metric plots, history table, log, and sidebar."""
-        # Main Layout: Horizontal (Left: Content, Right: Controls)
-        main_layout = QHBoxLayout(self)
-        main_layout.setContentsMargins(0, 0, 0, 0)  # Full width
-        main_layout.setSpacing(0)
-
-        # --- Left Column: Training Status (Main Content) ---
-        left_widget = QWidget()
-        left_layout = QVBoxLayout(left_widget)
-        left_layout.setContentsMargins(20, 8, 20, 8)
-        left_layout.setSpacing(0)
+        main_layout, left_widget, left_layout = self._panel_columns(
+            vertical_margin=8, spacing=0
+        )
 
         # Training Plots Group
         self.plots_group = QGroupBox("TRAINING PLOTS")
@@ -885,5 +838,4 @@ class TrainingPanel(BasePanel):
     def cleanup(self) -> None:
         """Cancel queued publication work and release observer bridges."""
         self.begin_training_resource_preview_shutdown()
-        self._application_render_ledger.cleanup()
         super().cleanup()

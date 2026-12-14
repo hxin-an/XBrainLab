@@ -1,27 +1,17 @@
 """Preprocessing panel for signal filtering, resampling, and epoching."""
 
-from typing import cast
-
-from PyQt6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
-
 from XBrainLab.backend.application.owned_work import OwnedWorkKind
 from XBrainLab.backend.application.preprocess_render import (
     PreprocessRenderPublication,
     PreprocessSignalState,
 )
 from XBrainLab.backend.application.view_publication import (
-    APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewPublication,
 )
 from XBrainLab.backend.utils.logger import logger
-from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.application_capabilities import (
     ApplicationViewPublicationPort,
-    application_ui_runtime,
-)
-from XBrainLab.ui.application_publication_renderer import (
-    ApplicationPublicationRenderLedger,
-    is_valid_application_view_publication,
+    resolve_application_port,
 )
 from XBrainLab.ui.core.base_panel import BasePanel
 from XBrainLab.ui.panels.preprocess.data_query import (
@@ -47,25 +37,8 @@ class PreprocessPanel(BasePanel):
         *,
         publication_port: ApplicationViewPublicationPort | None = None,
     ):
-        """Initialize the preprocessing panel.
-
-        Args:
-            parent: Parent widget (typically the main window).
-
-        """
         super().__init__(parent=parent)
-        runtime = application_ui_runtime(self)
-        self._publication_port = (
-            publication_port if publication_port is not None else runtime
-        )
-        self._application_view_publication: ApplicationViewPublication | None = None
-        self._last_application_revision = 0
-        self._application_render_ledger = ApplicationPublicationRenderLedger(
-            panel_name="Preprocess",
-            render_publication=self._render_application_publication,
-            commit_publication=self._commit_application_publication,
-            parent=self,
-        )
+        self._publication_port = resolve_application_port(self, publication_port)
 
         self.preview_widget = PreviewWidget(self)
         self.history_widget = HistoryWidget(self)
@@ -75,40 +48,8 @@ class PreprocessPanel(BasePanel):
 
         self.preview_widget.request_plot_update.connect(self.update_plot_only)
 
-        self._setup_bridges()
+        self._subscribe_to_publications(self._publication_port)
         self.init_ui()
-
-    def _setup_bridges(self):
-        """Register the revisioned application-publication bridge."""
-        self._create_bridge(
-            cast("Observable | None", self._publication_port),
-            APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-            self._on_application_view_publication_changed,
-        )
-
-    def _on_application_view_publication_changed(
-        self,
-        publication: object,
-    ) -> bool:
-        """Queue one Preprocess render for each monotonic application revision."""
-        if not is_valid_application_view_publication(publication):
-            logger.error("Ignored malformed Preprocess application publication.")
-            return False
-        typed_publication = cast(ApplicationViewPublication, publication)
-        return self._application_render_ledger.queue(typed_publication)
-
-    def _render_application_publication(
-        self,
-        publication: ApplicationViewPublication,
-    ) -> None:
-        self._application_view_publication = publication
-        self.update_panel()
-
-    def _commit_application_publication(
-        self,
-        publication: ApplicationViewPublication,
-    ) -> None:
-        self._last_application_revision = publication.revision
 
     def _application_publication_for_controls(
         self,
@@ -141,15 +82,7 @@ class PreprocessPanel(BasePanel):
 
     def init_ui(self):
         """Build the panel layout with preview, history, and sidebar widgets."""
-        main_layout = QHBoxLayout(self)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
-
-        # --- Left Side: Preview & History ---
-        left_widget = QWidget()
-        left_layout = QVBoxLayout(left_widget)
-        left_layout.setContentsMargins(20, 20, 20, 20)
-        left_layout.setSpacing(10)
+        main_layout, left_widget, left_layout = self._panel_columns()
 
         left_layout.addWidget(self.preview_widget, stretch=1)
         left_layout.addWidget(self.history_widget, stretch=0)
@@ -165,11 +98,6 @@ class PreprocessPanel(BasePanel):
             return
         self.cleanup()
         super().closeEvent(event)
-
-    def cleanup(self) -> None:
-        """Cancel queued publication work and release observer bridges."""
-        self._application_render_ledger.cleanup()
-        super().cleanup()
 
     def update_panel(self, *args):
         """Refresh Preprocess and commit a direct render only after success."""

@@ -1,9 +1,7 @@
 """Sidebar widget for the visualization panel with configuration controls."""
 
-from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QPushButton,
-    QWidget,
 )
 
 from XBrainLab.backend.application import (
@@ -20,8 +18,8 @@ from XBrainLab.ui.application_capabilities import (
     is_stale_publication_result,
 )
 from XBrainLab.ui.components.info_panel import (
+    PanelSidebar,
     add_sidebar_button,
-    install_sidebar,
     sidebar_group,
 )
 from XBrainLab.ui.components.modal_presentation import show_warning
@@ -29,39 +27,15 @@ from XBrainLab.ui.dialogs.visualization import (
     SaliencySettingDialog,
 )
 from XBrainLab.ui.interaction_outcome import InteractionOutcome
-from XBrainLab.ui.status import show_status_message
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.styles.theme import Theme
 
 
-class ControlSidebar(QWidget):
+class ControlSidebar(PanelSidebar):
     """Sidebar for Visualization Panel configuration."""
 
     def __init__(self, panel, parent=None):
-        """Initialize the control sidebar.
-
-        Args:
-            panel: The parent ``VisualizationPanel``.
-            parent: Optional parent widget.
-
-        """
-        super().__init__(parent)
-        self.panel = panel
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-
-        self.init_ui()
-
-    @property
-    def main_window(self):
-        """QMainWindow: The application main window reference."""
-        return self.panel.main_window
-
-    def _show_status(self, message: str) -> None:
-        show_status_message(self.panel, message)
-
-    def init_ui(self):
-        """Build the sidebar layout with info, configuration, and operation groups."""
-        self.scroll_area, self.info_panel = install_sidebar(self, self.main_window)
+        super().__init__(panel, parent)
         layout = self.scroll_area.content_layout
 
         self.scroll_area.add_separator()

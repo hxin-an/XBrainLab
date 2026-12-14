@@ -28,8 +28,12 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.application.saliency_render import SaliencyRenderPublication
+from XBrainLab.backend.application.saliency_render import (
+    SaliencyRenderData,
+    SaliencyRenderPublication,
+)
 from XBrainLab.backend.application.state import SaliencyMethodCoverageSnapshot
+from XBrainLab.backend.visualization.base import Visualizer
 from XBrainLab.ui.core.figure_canvas import OwnedDrawFigureCanvas as FigureCanvas
 from XBrainLab.ui.core.worker import Worker
 from XBrainLab.ui.styles.theme import Theme
@@ -834,16 +838,17 @@ class BaseSaliencyView(QWidget):
             return
         try:
             self.require_complete_saliency_coverage(publication.data.method)
-            render = self._figure_task(
-                publication,
-                absolute,
-                selected_label_key,
-                display_mode,
-                display_normalized,
-            )
-            if render is not None:
+            options = self._plot_options(publication, display_normalized)
+            if options is not None:
                 self._render_figure_async(
-                    render,
+                    partial(
+                        self._render_plot,
+                        publication.data,
+                        absolute,
+                        selected_label_key,
+                        display_mode,
+                        **options,
+                    ),
                     error_context=self._plot_context,
                     publication_generation=publication.generation,
                 )
@@ -855,15 +860,31 @@ class BaseSaliencyView(QWidget):
 
     _plot_context: str
 
-    def _figure_task(
-        self,
-        publication: SaliencyRenderPublication,
+    _visualizer: type[Visualizer]
+
+    def _plot_options(
+        self, publication: SaliencyRenderPublication, display_normalized: bool | None
+    ) -> dict[str, object] | None:
+        """Collect view-specific options on the GUI thread, or decline the render."""
+        return {}
+
+    @classmethod
+    def _render_plot(
+        cls,
+        data: SaliencyRenderData,
         absolute: bool,
-        selected_label_key: object | None,
-        display_mode: str,
-        display_normalized: bool | None,
-    ) -> Callable[[], Figure | None] | None:
-        raise NotImplementedError
+        selected_label_key: object | None = None,
+        display_mode: str = "all",
+        **options,
+    ) -> Figure:
+        """Only detached inputs and the renderer class cross to the worker."""
+        return cls._visualizer(data).get_plt(
+            method=data.method,
+            absolute=absolute,
+            selected_label_key=selected_label_key,
+            display_mode=display_mode,
+            **options,
+        )
 
     def require_complete_saliency_coverage(
         self,

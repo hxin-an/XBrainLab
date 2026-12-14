@@ -28,6 +28,11 @@ class WorkerSignals(QObject):
     result = pyqtSignal(object)
 
 
+def worker_error_details(error: tuple) -> tuple[object, object]:
+    """Return the diagnostic and traceback, including for incomplete signals."""
+    return (error[1] if len(error) > 1 else error, error[2] if len(error) > 2 else "")
+
+
 def _run_worker_task(worker: Any) -> None:
     """Execute one worker callback through the shared signal contract."""
     try:

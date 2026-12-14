@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
 )
 
 from XBrainLab.backend.event_semantics import (
+    EVENT_COUNT_KEYS,
     event_code_sort_key,
     internal_event_code_from_row,
 )
@@ -525,14 +526,7 @@ class InternalEventStepMixin(WizardStepHost):
 
     @staticmethod
     def _event_count_text(row: dict[str, Any]) -> str:
-        for key in (
-            "event_count",
-            "total_events",
-            "occurrence_count",
-            "occurrences",
-            "count",
-            "total_count",
-        ):
+        for key in EVENT_COUNT_KEYS:
             value = row.get(key)
             if isinstance(value, int) and value >= 0:
                 return f"{value} events"

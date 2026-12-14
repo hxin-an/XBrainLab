@@ -101,37 +101,32 @@ def _require_typed_enum(
         raise TypeError(f"Workflow UI handoff {contract} {field_name} must be typed.")
 
 
-def _normalize_request_id(value: object, *, contract: str) -> str:
-    """Return one stable correlation identity or reject malformed input."""
-    if type(value) is not str:
-        raise TypeError(f"Workflow UI handoff {contract} request id must be a string.")
-    normalized = value.strip()
-    if not normalized:
-        raise ValueError(f"Workflow UI handoff {contract} id cannot be empty.")
-    return normalized
-
-
-def _validate_decision_fields(
-    value: object,
+def _normalize_handoff(
+    handoff: WorkflowUiHandoffRequest | WorkflowUiHandoffResolution,
     *,
     contract: str,
 ) -> None:
-    """Validate the immutable decision-field representation."""
-    if type(value) is not tuple:
-        raise TypeError(
-            f"Workflow UI handoff {contract} decision_fields must be a tuple."
-        )
-    for field_name in value:
+    """Keep the correlation fields identical on both sides of the handoff."""
+    prefix = f"Workflow UI handoff {contract}"
+    if type(handoff.request_id) is not str:
+        raise TypeError(f"{prefix} request id must be a string.")
+    request_id = handoff.request_id.strip()
+    if not request_id:
+        raise ValueError(f"{prefix} id cannot be empty.")
+    object.__setattr__(handoff, "request_id", request_id)
+
+    tool_name = str(handoff.tool_name or handoff.command.value).strip()
+    if not tool_name:
+        raise ValueError(f"{prefix} tool name cannot be empty.")
+    object.__setattr__(handoff, "tool_name", tool_name)
+
+    if type(handoff.decision_fields) is not tuple:
+        raise TypeError(f"{prefix} decision_fields must be a tuple.")
+    for field_name in handoff.decision_fields:
         if type(field_name) is not str:
-            raise TypeError(
-                "Workflow UI handoff "
-                f"{contract} decision_fields entries must be strings."
-            )
+            raise TypeError(f"{prefix} decision_fields entries must be strings.")
         if not field_name.strip():
-            raise ValueError(
-                "Workflow UI handoff "
-                f"{contract} decision_fields entries cannot be empty."
-            )
+            raise ValueError(f"{prefix} decision_fields entries cannot be empty.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,16 +330,7 @@ class WorkflowUiHandoffRequest:
             contract="request",
             field_name="command",
         )
-        object.__setattr__(
-            self,
-            "request_id",
-            _normalize_request_id(self.request_id, contract="request"),
-        )
-        normalized_tool_name = str(self.tool_name or self.command.value).strip()
-        if not normalized_tool_name:
-            raise ValueError("Workflow UI handoff request tool name cannot be empty.")
-        object.__setattr__(self, "tool_name", normalized_tool_name)
-        _validate_decision_fields(self.decision_fields, contract="request")
+        _normalize_handoff(self, contract="request")
 
     @property
     def command_name(self) -> str:
@@ -442,18 +428,7 @@ class WorkflowUiHandoffResolution:
             contract="resolution",
             field_name="status",
         )
-        object.__setattr__(
-            self,
-            "request_id",
-            _normalize_request_id(self.request_id, contract="resolution"),
-        )
-        normalized_tool_name = str(self.tool_name or self.command.value).strip()
-        if not normalized_tool_name:
-            raise ValueError(
-                "Workflow UI handoff resolution tool name cannot be empty."
-            )
-        object.__setattr__(self, "tool_name", normalized_tool_name)
-        _validate_decision_fields(self.decision_fields, contract="resolution")
+        _normalize_handoff(self, contract="resolution")
 
     @property
     def command_name(self) -> str:

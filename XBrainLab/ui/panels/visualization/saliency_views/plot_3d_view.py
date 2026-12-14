@@ -42,7 +42,7 @@ from XBrainLab.backend.application.state import (
 )
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.async_command_runner import qt_object_deleted
-from XBrainLab.ui.core.worker import Worker
+from XBrainLab.ui.core.worker import Worker, worker_error_details
 from XBrainLab.ui.styles.theme import Theme
 
 from .base_saliency_view import (
@@ -933,12 +933,8 @@ class Saliency3DPlotWidget(QWidget):
             worker, self._engine_worker, request_id, publication_generation
         ):
             return
-        diagnostic = error[1] if len(error) > 1 else error
-        formatted_traceback = error[2] if len(error) > 2 else ""
         logger.error(
-            "3D saliency engine worker failed: %s\n%s",
-            diagnostic,
-            formatted_traceback,
+            "3D saliency engine worker failed: %s\n%s", *worker_error_details(error)
         )
         self._active_scene_key = None
         self.show_error(SALIENCY_RENDER_FAILED_TEXT)
@@ -1199,13 +1195,7 @@ class Saliency3DPlotWidget(QWidget):
         ):
             return
         self._pending_3d_request = None
-        diagnostic = error[1] if len(error) > 1 else error
-        formatted_traceback = error[2] if len(error) > 2 else ""
-        logger.error(
-            "3D runtime probe failed: %s\n%s",
-            diagnostic,
-            formatted_traceback,
-        )
+        logger.error("3D runtime probe failed: %s\n%s", *worker_error_details(error))
         self.show_message(_RUNTIME_PROBE_FAILED_TEXT)
 
     def _has_active_background_worker(self) -> bool:

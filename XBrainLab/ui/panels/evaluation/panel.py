@@ -37,7 +37,6 @@ from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.application.serialization import serialize_json_value
 from XBrainLab.backend.application.state import EvaluationStateSnapshot
 from XBrainLab.backend.application.view_publication import (
-    APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewPublication,
 )
 from XBrainLab.backend.evaluation.results import EvaluationSelectionIdentity
@@ -45,7 +44,6 @@ from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     TrainingTerminalOutcome,
 )
-from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.application_capabilities import (
     ApplicationCommandPort,
     ApplicationPublicationSubscriptionPort,
@@ -59,7 +57,6 @@ from XBrainLab.ui.application_capabilities import (
     get_application_view_publication,
 )
 from XBrainLab.ui.application_publication_renderer import (
-    ApplicationPublicationRenderLedger,
     is_valid_application_view_publication,
 )
 from XBrainLab.ui.components.info_panel import AggregateInfoPanel
@@ -70,7 +67,7 @@ from XBrainLab.ui.components.presentation import (
     set_combo_options,
 )
 from XBrainLab.ui.core.base_panel import BasePanel
-from XBrainLab.ui.core.worker import PythonThreadWorker
+from XBrainLab.ui.core.worker import PythonThreadWorker, worker_error_details
 from XBrainLab.ui.panels.evaluation.confusion_matrix import ConfusionMatrixWidget
 from XBrainLab.ui.panels.evaluation.metrics_bar_chart import MetricsBarChartWidget
 from XBrainLab.ui.panels.evaluation.metrics_table import MetricsTableWidget
@@ -183,8 +180,6 @@ class EvaluationPanel(BasePanel):
         self._evaluation_summary: EvaluationChoices | None = None
         self._evaluation_error: str | None = None
         self._application_generation: int | None = None
-        self._application_view_publication: ApplicationViewPublication | None = None
-        self._last_application_revision = 0
         self._last_evaluation_publication_signature: (
             _EvaluationPublicationSignature | None
         ) = None
@@ -200,44 +195,27 @@ class EvaluationPanel(BasePanel):
         self._info_in_chart_tabs = False
 
         super().__init__(parent=parent)
-
-        self._application_render_ledger = ApplicationPublicationRenderLedger(
-            panel_name="Evaluation",
-            render_publication=self._render_application_publication,
-            commit_publication=self._record_application_revision,
-            parent=self,
-        )
         runtime = application_ui_runtime(self)
         self._query_port = query_port if query_port is not None else runtime
         self._publication_port = (
             publication_port if publication_port is not None else runtime
         )
         self._action_port = action_port if action_port is not None else runtime
-        self._create_bridge(
-            cast("Observable | None", self._publication_port),
-            APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-            self._on_application_view_publication_changed,
-        )
+        self._subscribe_to_publications(self._publication_port)
         self.init_ui()
 
-    def _on_application_view_publication_changed(
-        self,
-        publication: object,
+    def _queue_application_publication(
+        self, publication: ApplicationViewPublication
     ) -> bool:
-        """Render each valid application publication revision at most once."""
-        if not is_valid_application_view_publication(publication):
-            logger.error("Ignored malformed Evaluation application publication.")
-            return False
-        typed_publication = cast(ApplicationViewPublication, publication)
-        if typed_publication.revision <= self._last_application_revision:
+        if publication.revision <= self._last_application_revision:
             return True
-        self._application_view_publication = typed_publication
-        signature = self._evaluation_publication_signature(typed_publication)
+        self._application_view_publication = publication
+        signature = self._evaluation_publication_signature(publication)
         if signature == self._last_evaluation_publication_signature:
-            self._application_generation = typed_publication.generation
-            return self._application_render_ledger.record_rendered(typed_publication)
+            self._application_generation = publication.generation
+            return self._application_render_ledger.record_rendered(publication)
         self.mark_refresh_dirty()
-        return self._application_render_ledger.queue(typed_publication)
+        return self._application_render_ledger.queue(publication)
 
     def _render_application_publication(
         self,
@@ -408,14 +386,10 @@ class EvaluationPanel(BasePanel):
             return None
         return cast(ApplicationViewPublication, publication)
 
-    def _record_application_revision(
+    def _commit_application_publication(
         self,
         publication: ApplicationViewPublication,
     ) -> None:
-        self._last_application_revision = max(
-            self._last_application_revision,
-            publication.revision,
-        )
         self._last_evaluation_publication_signature = (
             self._evaluation_publication_signature(publication)
         )
@@ -508,12 +482,9 @@ class EvaluationPanel(BasePanel):
         def _handle_error(error: tuple) -> None:
             if self._active_model_summary_request is not request:
                 return
-            value = error[1] if len(error) > 1 else error
-            formatted_traceback = error[2] if len(error) > 2 else ""
             logger.error(
                 "Evaluation background query raised: %s\n%s",
-                value,
-                formatted_traceback,
+                *worker_error_details(error),
             )
             self._active_model_summary_request = None
             self._show_async_query_failure()
@@ -940,12 +911,11 @@ class EvaluationPanel(BasePanel):
         self._evaluation_render_cleaned_up = True
         self.begin_evaluation_render_shutdown()
         self._invalidate_model_summary_request()
-        self._application_render_ledger.cleanup()
+        super().cleanup()
         if hasattr(self, "matrix_widget"):
             self.matrix_widget.cleanup()
         if hasattr(self, "bar_chart"):
             self.bar_chart.cleanup()
-        super().cleanup()
 
     def begin_evaluation_render_shutdown(self) -> None:
         """Reject new renders and request cancellation without blocking Qt."""
@@ -1112,18 +1082,10 @@ class EvaluationPanel(BasePanel):
             }}
             """
         )
-        main_layout = QHBoxLayout(self)
+        main_layout, left_widget, left_layout = self._panel_columns(spacing=20)
         # Native minimum hints must not prevent the tabbed compact mode.
         main_layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
-
-        # --- Left Side: Main Content ---
-        left_widget = QWidget()
         left_widget.setObjectName("EvaluationLeft")
-        left_layout = QVBoxLayout(left_widget)
-        left_layout.setContentsMargins(20, 20, 20, 20)
-        left_layout.setSpacing(20)
         self.left_widget = left_widget
         self.left_layout = left_layout
 

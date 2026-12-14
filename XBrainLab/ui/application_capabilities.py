@@ -290,8 +290,11 @@ class ApplicationUiRuntime:
     study: Study
     desktop_host_ref: ReferenceType[Any] | None = None
 
+    def _desktop_host(self) -> Any | None:
+        return self.desktop_host_ref() if self.desktop_host_ref is not None else None
+
     def _service(self) -> ApplicationService:
-        host = self.desktop_host_ref() if self.desktop_host_ref is not None else None
+        host = self._desktop_host()
         ensure_renderer = getattr(
             host,
             "_ensure_application_publication_renderer",
@@ -405,14 +408,17 @@ class ApplicationUiRuntime:
             expected_publication_generation=expected_publication_generation,
         )
 
-    def subscribe(self, event_name: str, callback: Callable[..., Any]) -> None:
+    def _publication_host(self, event_name: str) -> Any | None:
         from XBrainLab.backend.application.view_publication import (  # noqa: PLC0415
             APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
         )
 
         if event_name != APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT:
             raise ValueError("UI runtime exposes only application publications.")
-        host = self.desktop_host_ref() if self.desktop_host_ref is not None else None
+        return self._desktop_host()
+
+    def subscribe(self, event_name: str, callback: Callable[..., Any]) -> None:
+        host = self._publication_host(event_name)
         defer_subscription = getattr(
             host,
             "_defer_application_runtime_subscription",
@@ -426,13 +432,8 @@ class ApplicationUiRuntime:
         from XBrainLab.backend.application.runtime import (  # noqa: PLC0415
             get_initialized_application_service,
         )
-        from XBrainLab.backend.application.view_publication import (  # noqa: PLC0415
-            APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-        )
 
-        if event_name != APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT:
-            raise ValueError("UI runtime exposes only application publications.")
-        host = self.desktop_host_ref() if self.desktop_host_ref is not None else None
+        host = self._publication_host(event_name)
         cancel_deferred = getattr(
             host,
             "_cancel_deferred_application_runtime_subscription",
@@ -445,7 +446,7 @@ class ApplicationUiRuntime:
             service.unsubscribe(event_name, callback)
 
     def wait_for_background_tasks(self, timeout: float | None = None) -> bool:
-        host = self.desktop_host_ref() if self.desktop_host_ref is not None else None
+        host = self._desktop_host()
         if bool(getattr(host, "_closing_in_progress", False)):
             from XBrainLab.backend.application.runtime import (  # noqa: PLC0415
                 get_initialized_application_service,
@@ -568,7 +569,7 @@ def training_transient_ui_port(
     return _StudyTrainingTransientUiPort(cast(Study, study))
 
 
-def _resolve_application_ui_runtime(
+def resolve_application_port(
     context: Any, runtime: _Port | None
 ) -> _Port | ApplicationUiRuntime | None:
     return runtime if runtime is not None else application_ui_runtime(context)
@@ -610,7 +611,7 @@ def get_application_view_publication(
     runtime: _PublicationReader | None = None,
 ) -> ApplicationViewPublication | None:
     """Read one full state/capability publication for an atomic UI render."""
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
+    application_runtime = resolve_application_port(context, runtime)
     if application_runtime is None:
         return None
     try:
@@ -683,7 +684,7 @@ def get_interpretation_review(
     runtime: ApplicationUiRuntime | None = None,
 ) -> dict[str, Any]:
     """Return the current review through the production ApplicationService."""
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
+    application_runtime = resolve_application_port(context, runtime)
     if application_runtime is None:
         raise ControllerCompatibilityUnavailableError(
             CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
@@ -703,7 +704,7 @@ def get_epoch_dialog_context(
         EpochDialogContext,
     )
 
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
+    application_runtime = resolve_application_port(context, runtime)
     if application_runtime is None:
         return EpochDialogContext.unavailable()
     try:
@@ -780,7 +781,7 @@ def get_dataset_split_dialog_binding(
         DatasetSplitContextRequest,
     )
 
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
+    application_runtime = resolve_application_port(context, runtime)
     if application_runtime is None:
         return None
 
@@ -853,7 +854,7 @@ def cancel_application_operation(
     | None = None,
 ) -> bool:
     """Cancel one backend-owned operation without entering the command lock."""
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
+    application_runtime = resolve_application_port(context, runtime)
     canceller = getattr(application_runtime, "cancel_owned_operation", None)
     if not callable(canceller):
         return False
@@ -875,7 +876,7 @@ def fail_application_operation(
     | None = None,
 ) -> bool:
     """Terminate ownership when a UI worker could not be scheduled."""
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
+    application_runtime = resolve_application_port(context, runtime)
     fail = getattr(application_runtime, "fail_owned_operation", None)
     if not callable(fail):
         return False
@@ -894,7 +895,7 @@ def get_application_operation(
     runtime: ApplicationCommandPort | None = None,
 ) -> OwnedOperationSnapshot | None:
     """Read lock-independent application progress for visible status surfaces."""
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
+    application_runtime = resolve_application_port(context, runtime)
     getter = getattr(application_runtime, "get_owned_operation", None)
     if not callable(getter):
         return None
@@ -937,7 +938,7 @@ def execute_application_command(
     application runtime. Product UI callers should treat that as blocked for
     state-changing commands; read-only compatibility adapters are separate.
     """
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
+    application_runtime = resolve_application_port(context, runtime)
     if application_runtime is None:
         return None
     if reviewed_preprocess_boundary is not None:
@@ -959,7 +960,7 @@ def request_application_shutdown_fence(
     runtime: ApplicationUiRuntime | None = None,
 ) -> bool:
     """Close command admission immediately without waiting for the command lock."""
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
+    application_runtime = resolve_application_port(context, runtime)
     if application_runtime is None:
         return False
     application_runtime.request_shutdown_fence()
@@ -972,7 +973,7 @@ def release_application_shutdown_fence(
     runtime: ApplicationUiRuntime | None = None,
 ) -> bool:
     """Reopen command admission immediately after a cancelled close attempt."""
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
+    application_runtime = resolve_application_port(context, runtime)
     if application_runtime is None:
         return False
     released = application_runtime.release_shutdown_fence()
@@ -986,7 +987,7 @@ def application_background_tasks_idle(
     runtime: ApplicationUiRuntime | None = None,
 ) -> bool:
     """Observe application-owned worker completion without blocking the GUI."""
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
+    application_runtime = resolve_application_port(context, runtime)
     waiter = getattr(application_runtime, "wait_for_background_tasks", None)
     if not callable(waiter):
         return True
@@ -1042,7 +1043,7 @@ def execute_application_command_async(
         )
         return False
 
-    application_runtime = _resolve_application_ui_runtime(context, runtime)
+    application_runtime = resolve_application_port(context, runtime)
     if application_runtime is None:
         return False
 

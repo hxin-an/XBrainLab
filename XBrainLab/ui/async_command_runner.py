@@ -13,7 +13,7 @@ from PyQt6.QtCore import QObject, QThreadPool, pyqtSlot
 from XBrainLab.backend.application.commands import Command
 from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.utils.logger import logger
-from XBrainLab.ui.core.worker import PythonThreadWorker, Worker
+from XBrainLab.ui.core.worker import PythonThreadWorker, Worker, worker_error_details
 
 
 class AsyncCommandDelivery(QObject):
@@ -54,8 +54,7 @@ class AsyncCommandDelivery(QObject):
     @pyqtSlot(tuple)
     def handle_error(self, error: tuple) -> None:
         """Log and deliver one worker error while the receiver is alive."""
-        message = error[1] if len(error) > 1 else error
-        formatted_traceback = error[2] if len(error) > 2 else ""
+        message, formatted_traceback = worker_error_details(error)
         logger.error(
             "Async application command failed: %s: %s",
             self._command.name,

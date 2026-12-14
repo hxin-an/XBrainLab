@@ -8,7 +8,6 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QPushButton,
-    QWidget,
 )
 
 from XBrainLab.backend.application.commands import (
@@ -35,7 +34,7 @@ from XBrainLab.ui.application_capabilities import (
     published_capability,
 )
 from XBrainLab.ui.components.info_panel import (
-    install_sidebar,
+    PanelSidebar,
     sidebar_group,
 )
 from XBrainLab.ui.components.modal_presentation import (
@@ -48,7 +47,6 @@ from XBrainLab.ui.components.user_error_presentation import (
 )
 from XBrainLab.ui.interaction_outcome import InteractionOutcome
 from XBrainLab.ui.montage_positions import normalize_montage_positions
-from XBrainLab.ui.status import show_status_message
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 
 _ACTION_TEXT_HORIZONTAL_PADDING = 26
@@ -87,7 +85,7 @@ def _channel_selection_raw_identity(
     return raw.count, tuple(raw.files), tuple(raw.channels)
 
 
-class DatasetSidebar(QWidget):
+class DatasetSidebar(PanelSidebar):
     """Sidebar for ``DatasetPanel`` containing information and action controls.
 
     Hosts an aggregate info panel, primary import buttons, and channel selection.
@@ -103,29 +101,7 @@ class DatasetSidebar(QWidget):
     """
 
     def __init__(self, panel, parent=None):
-        """Initialize the dataset sidebar.
-
-        Args:
-            panel: The parent ``DatasetPanel``.
-            parent: Optional parent widget.
-
-        """
-        super().__init__(parent)
-        self.panel = panel  # Reference to main panel (for actions access)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.init_ui()
-
-    @property
-    def main_window(self):
-        """QMainWindow: The application main window reference."""
-        return self.panel.main_window
-
-    def _show_status(self, message: str) -> None:
-        show_status_message(self.panel, message)
-
-    def init_ui(self):
-        """Build sidebar layout: info panel, operation and execution buttons."""
-        self.scroll_area, self.info_panel = install_sidebar(self, self.main_window)
+        super().__init__(panel, parent)
         layout = self.scroll_area.content_layout
 
         self.scroll_area.add_separator()

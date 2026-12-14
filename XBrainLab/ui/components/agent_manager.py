@@ -8,6 +8,7 @@ from weakref import ref
 from PyQt6 import sip
 from PyQt6.QtCore import (
     QObject,
+    QSignalBlocker,
     Qt,
     pyqtSignal,
     pyqtSlot,
@@ -332,9 +333,8 @@ class AgentManager(QObject):
     def update_ai_btn_state(self, visible):
         """Reflect dock visibility without triggering another toggle."""
         if hasattr(self.main_window, "ai_btn"):
-            self.main_window.ai_btn.blockSignals(True)
-            self.main_window.ai_btn.setChecked(visible)
-            self.main_window.ai_btn.blockSignals(False)
+            with QSignalBlocker(self.main_window.ai_btn):
+                self.main_window.ai_btn.setChecked(visible)
 
     def toggle(self):
         """Toggle the Agent dock visibility, initializing on first open."""

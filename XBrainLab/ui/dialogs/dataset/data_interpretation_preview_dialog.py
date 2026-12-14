@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from XBrainLab.backend.event_semantics import nonblank_class_map
 from XBrainLab.backend.load_data.choices import selected_event_roles
 from XBrainLab.backend.load_data.pairing import (
     resolve_label_file_pairing,
@@ -386,33 +387,15 @@ class DataInterpretationPreviewDialog(
         )
         self._configure_tree(self.file_tree)
         self._fit_compact_tree_height(self.file_tree, min_height=86)
-        metadata_table_card = QFrame()
-        metadata_table_card.setObjectName("DataImportCard")
-        metadata_table_card.setSizePolicy(
-            QSizePolicy.Policy.Preferred,
-            QSizePolicy.Policy.Maximum,
-        )
-        metadata_table_layout = QVBoxLayout(metadata_table_card)
-        metadata_table_layout.setContentsMargins(14, 12, 14, 12)
-        metadata_table_layout.setSpacing(8)
-        metadata_title_layout = QHBoxLayout()
-        metadata_title_layout.setContentsMargins(0, 0, 0, 0)
-        metadata_title_layout.setSpacing(10)
-        metadata_title = QLabel("Metadata")
-        metadata_title.setObjectName("DataImportCardTitle")
-        metadata_title_layout.addWidget(
-            metadata_title,
-            alignment=Qt.AlignmentFlag.AlignTop,
-        )
-        metadata_title_layout.addStretch()
         metadata_tool_holder = QFrame()
         metadata_tool_holder.setObjectName("DataImportMetadataToolHolder")
         metadata_tool_layout = QVBoxLayout(metadata_tool_holder)
         metadata_tool_layout.setContentsMargins(0, 3, 0, 0)
         metadata_tool_layout.setSpacing(0)
         metadata_tool_layout.addWidget(self.smart_parse_btn)
-        metadata_title_layout.addWidget(metadata_tool_holder)
-        metadata_table_layout.addLayout(metadata_title_layout)
+        metadata_table_card, metadata_table_layout = self._card(
+            "Metadata", action=metadata_tool_holder
+        )
         metadata_summary = QLabel(self.file_tree.metadata_caption())
         metadata_summary.setObjectName("DataImportSummaryValue")
         metadata_summary.setWordWrap(False)
@@ -561,7 +544,9 @@ class DataInterpretationPreviewDialog(
         return header
 
     @staticmethod
-    def _card(title: str) -> tuple[QFrame, QVBoxLayout]:
+    def _card(
+        title: str, *, action: QWidget | None = None
+    ) -> tuple[QFrame, QVBoxLayout]:
         card = QFrame()
         card.setObjectName("DataImportCard")
         card.setSizePolicy(
@@ -570,10 +555,19 @@ class DataInterpretationPreviewDialog(
         )
         layout = QVBoxLayout(card)
         layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(10)
+        layout.setSpacing(10 if action is None else 8)
         title_label = QLabel(title)
         title_label.setObjectName("DataImportCardTitle")
-        layout.addWidget(title_label)
+        if action is None:
+            layout.addWidget(title_label)
+        else:
+            header = QHBoxLayout()
+            header.setContentsMargins(0, 0, 0, 0)
+            header.setSpacing(10)
+            header.addWidget(title_label, alignment=Qt.AlignmentFlag.AlignTop)
+            header.addStretch()
+            header.addWidget(action)
+            layout.addLayout(header)
         return card, layout
 
     def _metric_card(self, title: str, value: str, detail: str = "") -> QFrame:
@@ -1713,13 +1707,7 @@ class DataInterpretationPreviewDialog(
 
     @staticmethod
     def _nonblank_mapping(values: Any) -> dict[str, str]:
-        if not isinstance(values, dict):
-            return {}
-        return {
-            str(code): str(name)
-            for code, name in values.items()
-            if str(code).strip() and str(name).strip()
-        }
+        return nonblank_class_map(values) if isinstance(values, dict) else {}
 
     @staticmethod
     def _staged_internal_event_roles_from_choices(

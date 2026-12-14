@@ -1,8 +1,6 @@
 from dataclasses import replace
-from functools import partial
 
 from XBrainLab.backend.application.saliency_render import (
-    SaliencyRenderData,
     SaliencyRenderPublication,
 )
 from XBrainLab.backend.visualization.saliency_spectrogram_map import (
@@ -26,47 +24,21 @@ class SaliencySpectrogramWidget(BaseSaliencyView):
 
     _plot_context = "saliency spectrogram"
 
-    def _figure_task(
-        self,
-        publication: SaliencyRenderPublication,
-        absolute,
-        selected_label_key,
-        display_mode,
-        display_normalized,
-    ):
-        return partial(
-            self._render_plot,
-            publication.data,
-            self._preparation_cache,
-            (
+    _visualizer = SaliencySpectrogramMapViz
+
+    def _plot_options(
+        self, publication: SaliencyRenderPublication, display_normalized: bool | None
+    ) -> dict[str, object]:
+        return {
+            "preparation_cache": self._preparation_cache,
+            "preparation_key": (
                 publication.training_generation,
                 replace(publication.request, normalize=False),
             ),
-            publication.data.normalized
+            "display_normalized": publication.data.normalized
             if display_normalized is None
             else bool(display_normalized),
-            selected_label_key,
-            display_mode,
-        )
-
-    @staticmethod
-    def _render_plot(
-        data: SaliencyRenderData,
-        preparation_cache: SaliencySpectrogramPreparationCache,
-        preparation_key: tuple[object, ...],
-        display_normalized: bool,
-        selected_label_key: object | None = None,
-        display_mode: str = "all",
-    ):
-        visualizer = SaliencySpectrogramMapViz(data)
-        return visualizer.get_plt(
-            method=data.method,
-            display_normalized=display_normalized,
-            preparation_cache=preparation_cache,
-            preparation_key=preparation_key,
-            selected_label_key=selected_label_key,
-            display_mode=display_mode,
-        )
+        }
 
     def closeEvent(self, event):  # noqa: N802
         self._preparation_cache.clear()

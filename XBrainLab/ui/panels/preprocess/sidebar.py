@@ -7,7 +7,6 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QLabel,
     QPushButton,
-    QWidget,
 )
 
 from XBrainLab.backend.application import (
@@ -33,8 +32,8 @@ from XBrainLab.ui.application_capabilities import (
     published_capability,
 )
 from XBrainLab.ui.components.info_panel import (
+    PanelSidebar,
     add_sidebar_button,
-    install_sidebar,
     sidebar_group,
 )
 from XBrainLab.ui.components.modal_presentation import (
@@ -73,7 +72,7 @@ _APPLICATION_PUBLICATION_UNSET = object()
 _IMPORT_FINISHING_MESSAGE = "Import is still finishing..."
 
 
-class PreprocessSidebar(QWidget):
+class PreprocessSidebar(PanelSidebar):
     """Sidebar for ``PreprocessPanel`` with operation and execution controls.
 
     Hosts buttons for filtering, resampling, re-referencing, normalization,
@@ -93,28 +92,8 @@ class PreprocessSidebar(QWidget):
     """
 
     def __init__(self, panel, parent=None):
-        """Initialize the preprocessing sidebar.
-
-        Args:
-            panel: The parent ``PreprocessPanel``.
-            parent: Optional parent widget.
-
-        """
-        super().__init__(parent)
-        self.panel = panel
+        super().__init__(panel, parent)
         self._operation_busy = False
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-
-        self.init_ui()
-
-    @property
-    def main_window(self):
-        """QMainWindow: The application main window reference."""
-        return self.panel.main_window
-
-    def init_ui(self):
-        """Build the sidebar layout with info, operation, and execution groups."""
-        self.scroll_area, self.info_panel = install_sidebar(self, self.main_window)
         layout = self.scroll_area.content_layout
 
         self.import_finishing_label = QLabel(_IMPORT_FINISHING_MESSAGE)

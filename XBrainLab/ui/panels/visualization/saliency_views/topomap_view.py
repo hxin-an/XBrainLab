@@ -1,7 +1,4 @@
-from functools import partial
-
 from XBrainLab.backend.application.saliency_render import (
-    SaliencyRenderData,
     SaliencyRenderPublication,
 )
 from XBrainLab.backend.visualization.saliency_topomap import SaliencyTopoMapViz
@@ -28,39 +25,15 @@ class SaliencyTopographicMapWidget(BaseSaliencyView):
 
     _plot_context = "topographic saliency map"
 
-    def _figure_task(
-        self,
-        publication: SaliencyRenderPublication,
-        absolute,
-        selected_label_key,
-        display_mode,
-        display_normalized,
-    ):
+    _visualizer = SaliencyTopoMapViz
+
+    def _plot_options(
+        self, publication: SaliencyRenderPublication, display_normalized: bool | None
+    ) -> dict[str, object] | None:
         positions = publication.data.channel_positions
         if positions is None or len(positions) == 0:
             self.show_warning(
                 "Please Set Montage First\n(Go to Configuration -> Set Montage)"
             )
             return None
-        return partial(
-            self._render_plot,
-            publication.data,
-            absolute,
-            selected_label_key,
-            display_mode,
-        )
-
-    @staticmethod
-    def _render_plot(
-        data: SaliencyRenderData,
-        absolute: bool,
-        selected_label_key: object | None = None,
-        display_mode: str = "all",
-    ):
-        visualizer = SaliencyTopoMapViz(data)
-        return visualizer.get_plt(
-            method=data.method,
-            absolute=absolute,
-            selected_label_key=selected_label_key,
-            display_mode=display_mode,
-        )
+        return {}

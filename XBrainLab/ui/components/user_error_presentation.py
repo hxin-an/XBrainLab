@@ -10,17 +10,12 @@ from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.components.modal_presentation import AlertSeverity, show_alert
 
 
-class _UnexpectedErrorSeverity(Enum):
-    CRITICAL = "critical"
-    WARNING = "warning"
-
-
 @dataclass(frozen=True)
 class _UnexpectedErrorPresentation:
     title: str
     message: str
     log_message: str
-    severity: _UnexpectedErrorSeverity = _UnexpectedErrorSeverity.CRITICAL
+    severity: AlertSeverity = AlertSeverity.CRITICAL
 
 
 class UnexpectedErrorContext(Enum):
@@ -145,7 +140,7 @@ class UnexpectedErrorContext(Enum):
             "problem. Review the model parameters and selected weights, then try again."
         ),
         log_message="Unexpected failure while applying model settings",
-        severity=_UnexpectedErrorSeverity.WARNING,
+        severity=AlertSeverity.WARNING,
     )
     TRAINING_OPTIMIZER_SETTINGS = _UnexpectedErrorPresentation(
         title="Optimizer settings could not be applied",
@@ -154,7 +149,7 @@ class UnexpectedErrorContext(Enum):
             "unexpected problem. Review the optimizer parameters and try again."
         ),
         log_message="Unexpected failure while applying optimizer settings",
-        severity=_UnexpectedErrorSeverity.WARNING,
+        severity=AlertSeverity.WARNING,
     )
     TRAINING_SETTINGS = _UnexpectedErrorPresentation(
         title="Training settings could not be applied",
@@ -163,7 +158,7 @@ class UnexpectedErrorContext(Enum):
             "unexpected problem. Review the training configuration and try again."
         ),
         log_message="Unexpected failure while applying training settings",
-        severity=_UnexpectedErrorSeverity.WARNING,
+        severity=AlertSeverity.WARNING,
     )
     MONTAGE_MAPPING_PREPARE = _UnexpectedErrorPresentation(
         title="Montage mapping could not be prepared",
@@ -172,7 +167,7 @@ class UnexpectedErrorContext(Enum):
             "unexpected problem. Reopen the montage setup and try again."
         ),
         log_message="Unexpected failure while preparing a montage mapping",
-        severity=_UnexpectedErrorSeverity.WARNING,
+        severity=AlertSeverity.WARNING,
     )
     SALIENCY_SETTINGS = _UnexpectedErrorPresentation(
         title="Saliency settings could not be applied",
@@ -181,7 +176,7 @@ class UnexpectedErrorContext(Enum):
             "problem. Review the selected methods and parameters, then try again."
         ),
         log_message="Unexpected failure while applying saliency settings",
-        severity=_UnexpectedErrorSeverity.WARNING,
+        severity=AlertSeverity.WARNING,
     )
     MONTAGE_SETUP = _UnexpectedErrorPresentation(
         title="Montage setup could not be applied",
@@ -232,11 +227,7 @@ def present_unexpected_error(
         _log_worker_error(presentation.log_message, error_info)
     show_alert(
         parent,
-        severity=(
-            AlertSeverity.WARNING
-            if presentation.severity is _UnexpectedErrorSeverity.WARNING
-            else AlertSeverity.CRITICAL
-        ),
+        severity=presentation.severity,
         title=title or presentation.title,
         message=presentation.message,
     )

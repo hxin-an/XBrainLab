@@ -46,7 +46,6 @@ from XBrainLab.backend.application.state import (
     SaliencyRunCoverageSnapshot,
 )
 from XBrainLab.backend.application.view_publication import (
-    APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewPublication,
 )
 from XBrainLab.backend.saliency.methods import ALL_SALIENCY_METHODS
@@ -61,7 +60,7 @@ from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
 )
 from XBrainLab.backend.utils.logger import logger
-from XBrainLab.backend.utils.observer import Observable, ObserverDeliveryStatus
+from XBrainLab.backend.utils.observer import ObserverDeliveryStatus
 from XBrainLab.backend.visualization.saliency_semantics import (
     NONNEGATIVE_SALIENCY_METHODS,
 )
@@ -78,7 +77,6 @@ from XBrainLab.ui.application_capabilities import (
     is_stale_publication_result,
 )
 from XBrainLab.ui.application_publication_renderer import (
-    ApplicationPublicationRenderLedger,
     is_valid_application_view_publication,
 )
 from XBrainLab.ui.components.modal_presentation import (
@@ -88,7 +86,7 @@ from XBrainLab.ui.components.modal_presentation import (
 )
 from XBrainLab.ui.components.presentation import select_combo_option, set_combo_options
 from XBrainLab.ui.core.base_panel import BasePanel
-from XBrainLab.ui.core.worker import PythonThreadWorker
+from XBrainLab.ui.core.worker import PythonThreadWorker, worker_error_details
 from XBrainLab.ui.interaction_outcome import (
     InteractionContinuationLease,
     InteractionOutcome,
@@ -239,7 +237,6 @@ class VisualizationPanel(BasePanel):
         self._choices = SaliencyChoices()
         self.last_application_query: CommandResult | None = None
         self._last_active_saliency_view: _SaliencyView | None = None
-        self._application_view_publication: ApplicationViewPublication | None = None
         self._saliency_render_cache: dict[
             SaliencyRenderRequest, SaliencyRenderPublication
         ] = {}
@@ -269,43 +266,25 @@ class VisualizationPanel(BasePanel):
         self._native_render_bindings: dict[_SaliencyView, _NativeRenderBinding] = {}
 
         super().__init__(parent=parent)
-
-        self._application_render_ledger = ApplicationPublicationRenderLedger(
-            panel_name="Visualization",
-            render_publication=self._render_application_publication,
-            commit_publication=self._record_application_publication,
-            parent=self,
-        )
         runtime = application_ui_runtime(self)
         self._query_port = query_port if query_port is not None else runtime
-        self._publication_port = (
-            publication_port if publication_port is not None else runtime
-        )
         self._action_port = action_port if action_port is not None else runtime
-        self._create_bridge(
-            cast("Observable | None", self._publication_port),
-            APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-            self._on_application_view_publication_changed,
+        self._subscribe_to_publications(
+            publication_port if publication_port is not None else runtime
         )
         self.init_ui()
 
-    def _on_application_view_publication_changed(
-        self,
-        publication: object,
+    def _queue_application_publication(
+        self, publication: ApplicationViewPublication
     ) -> bool:
-        """Queue at most one render for each relevant monotonic revision."""
-        if not is_valid_application_view_publication(publication):
-            logger.error("Ignored malformed Visualization application publication.")
-            return False
-        typed_publication = cast(ApplicationViewPublication, publication)
         if (
-            typed_publication.revision
+            publication.revision
             <= self._application_render_ledger.last_rendered_revision
         ):
             return True
-        signature = self._visualization_publication_signature(typed_publication)
-        accepted = self._accept_application_publication(typed_publication)
-        explicit_status = typed_publication.state.visualization.post_training_saliency
+        signature = self._visualization_publication_signature(publication)
+        accepted = self._accept_application_publication(publication)
+        explicit_status = publication.state.visualization.post_training_saliency
         if (
             accepted
             and self._saliency_compute_in_progress
@@ -322,16 +301,16 @@ class VisualizationPanel(BasePanel):
             # rebuilding every saliency view; the generation-bound terminal
             # publication below still performs the result render.
             self._show_saliency_action_bar(self._saliency_compute_method_name())
-            return self._application_render_ledger.record_rendered(typed_publication)
+            return self._application_render_ledger.record_rendered(publication)
         if signature == self._last_visualization_publication_signature:
-            return self._application_render_ledger.record_rendered(typed_publication)
+            return self._application_render_ledger.record_rendered(publication)
         pending = self._application_render_ledger.pending_publication
-        if pending is not None and pending.revision == typed_publication.revision:
+        if pending is not None and pending.revision == publication.revision:
             # Redelivery must not invalidate the same summary while its result
             # callback is rendering. The existing ledger still owns the retry.
-            return self._application_render_ledger.queue(typed_publication)
+            return self._application_render_ledger.queue(publication)
         self._mark_application_summaries_dirty()
-        return self._application_render_ledger.queue(typed_publication)
+        return self._application_render_ledger.queue(publication)
 
     def _render_application_publication(
         self,
@@ -349,16 +328,7 @@ class VisualizationPanel(BasePanel):
 
     def init_ui(self):
         """Build the panel layout with control bar, tabbed plots, and sidebar."""
-        # Main Layout: Horizontal (Left: Content, Right: Controls)
-        main_layout = QHBoxLayout(self)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
-
-        # --- Left Column: Visualization Content ---
-        left_widget = QWidget()
-        left_layout = QVBoxLayout(left_widget)
-        left_layout.setContentsMargins(20, 20, 20, 20)
-        left_layout.setSpacing(10)
+        main_layout, left_widget, left_layout = self._panel_columns()
 
         # 1. Unified Control Bar
         self.ctrl_bar = QGroupBox("VISUALIZATION CONTROLS")
@@ -1759,7 +1729,6 @@ class VisualizationPanel(BasePanel):
         self._active_application_summary_request = None
         self.begin_native_render_shutdown()
         self._saliency_render_cache.clear()
-        self._application_render_ledger.cleanup()
         super().cleanup()
 
     def event(self, event):
@@ -2196,12 +2165,8 @@ class VisualizationPanel(BasePanel):
         attempt_key: tuple[object, ...] | None = None,
         current_widget=None,
     ) -> None:
-        diagnostic = error[1] if len(error) > 1 else error
-        formatted_traceback = error[2] if len(error) > 2 else ""
         logger.error(
-            "Saliency compute worker failed: %s\n%s",
-            diagnostic,
-            formatted_traceback,
+            "Saliency compute worker failed: %s\n%s", *worker_error_details(error)
         )
         self._finish_saliency_compute_failure(
             message=_SALIENCY_COMPUTE_FAILED_MESSAGE,
@@ -2681,7 +2646,7 @@ class VisualizationPanel(BasePanel):
         if continuation is not None:
             continuation.start(lambda: outcome)
 
-    def _record_application_publication(
+    def _commit_application_publication(
         self,
         publication: ApplicationViewPublication,
     ) -> None:

@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from PyQt6 import sip
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QWidget
+from PyQt6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
+from XBrainLab.backend.application.view_publication import (
+    APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+    ApplicationViewPublication,
+)
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.application_publication_renderer import (
+    ApplicationPublicationRenderLedger,
     is_valid_application_view_publication,
 )
 from XBrainLab.ui.core.observer_bridge import QtObserverBridge
@@ -18,14 +23,10 @@ from XBrainLab.ui.core.observer_bridge import QtObserverBridge
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from XBrainLab.backend.application.view_publication import (
-        ApplicationViewPublication,
-    )
+    from XBrainLab.backend.utils.observer import ObserverDeliveryStatus
     from XBrainLab.ui.application_capabilities import (
+        ApplicationPublicationSubscriptionPort,
         ApplicationViewPublicationPort,
-    )
-    from XBrainLab.ui.application_publication_renderer import (
-        ApplicationPublicationRenderLedger,
     )
 
 
@@ -36,17 +37,77 @@ class BasePanel(QWidget):
         super().__init__(parent)
         self.main_window = parent if getattr(parent, "study", None) else None
         self._bridges: list[QtObserverBridge] = []
+        self._reset_publication_renderer()
+
+    def _reset_publication_renderer(self) -> None:
+        """Start with a fresh revision sequence when binding a new runtime."""
+        self._application_view_publication: ApplicationViewPublication | None = None
+        self._application_render_ledger = ApplicationPublicationRenderLedger(
+            panel_name=type(self).__name__.removesuffix("Panel"),
+            render_publication=self._render_application_publication,
+            commit_publication=self._commit_application_publication,
+            parent=self,
+        )
+
+    def _subscribe_to_publications(
+        self, port: ApplicationPublicationSubscriptionPort | None
+    ) -> None:
+        self._create_bridge(
+            cast("Observable | None", port),
+            APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+            self._on_application_view_publication_changed,
+        )
+
+    @property
+    def _last_application_revision(self) -> int:
+        return self._application_render_ledger.last_rendered_revision
+
+    def _on_application_view_publication_changed(self, publication: object) -> bool:
+        if not is_valid_application_view_publication(publication):
+            logger.error(
+                "Ignored malformed %s application publication.",
+                type(self).__name__.removesuffix("Panel"),
+            )
+            return False
+        return self._queue_application_publication(
+            cast(ApplicationViewPublication, publication)
+        )
+
+    def _queue_application_publication(
+        self, publication: ApplicationViewPublication
+    ) -> bool:
+        return self._application_render_ledger.queue(publication)
+
+    def _render_application_publication(
+        self, publication: ApplicationViewPublication
+    ) -> bool | None | ObserverDeliveryStatus:
+        self._application_view_publication = publication
+        return self.update_panel() is not False
+
+    def _commit_application_publication(
+        self, publication: ApplicationViewPublication
+    ) -> None:
+        """Panels with selective refresh record their rendered projection here."""
+
+    def _panel_columns(
+        self, *, margin: int = 20, vertical_margin: int = 20, spacing: int = 10
+    ) -> tuple[QHBoxLayout, QWidget, QVBoxLayout]:
+        """Build the shared content column. Each panel adds it and its own sidebar."""
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(margin, vertical_margin, margin, vertical_margin)
+        layout.setSpacing(spacing)
+        return row, content, layout
 
     def init_ui(self) -> None:
         """Build the panel contents."""
         raise NotImplementedError
 
-    def update_panel(self, *args, **kwargs) -> None:
+    def update_panel(self, *args, **kwargs) -> bool | None:
         """Refresh on observer or navigation events when needed."""
-
-    _application_view_publication: ApplicationViewPublication | None
-    _application_render_ledger: ApplicationPublicationRenderLedger
-    _last_application_revision: int
 
     def _read_panel_publication(
         self,
@@ -113,6 +174,7 @@ class BasePanel(QWidget):
         Unsubscribes all observer bridges created via ``_create_bridge``.
         Subclasses should call ``super().cleanup()`` when overriding.
         """
+        self._application_render_ledger.cleanup()
         for bridge in self._bridges:
             bridge.cleanup()
         self._bridges.clear()

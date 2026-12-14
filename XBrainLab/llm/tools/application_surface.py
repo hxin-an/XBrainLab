@@ -450,42 +450,6 @@ def execute_application_tool_command(
     except TrainingInputContractError as exc:
         command = None
         input_error = str(exc)
-    if command is None:
-        if availability is None:
-            try:
-                availability = get_tool_availability(
-                    study,
-                    tool_name,
-                    runtime=application_runtime,
-                )
-            except CapabilityPolicyUnavailableError:
-                return None
-
-        if not availability.enabled:
-            return blocked_tool_result(
-                tool_name,
-                availability,
-                state=(
-                    state
-                    if state is not None
-                    else _state_snapshot_dict(study, runtime=application_runtime)
-                ),
-            )
-
-        return result_contract.ToolCommandResult.failure(
-            tool_name,
-            input_error or "Required inputs are missing for this workflow command.",
-            command_name=mapped_command.value,
-            state=(
-                state
-                if state is not None
-                else _state_snapshot_dict(study, runtime=application_runtime)
-            ),
-            capability=availability.to_dict(),
-            error_type="input",
-            recoverable=True,
-        )
-
     if availability is None:
         try:
             availability = get_tool_availability(
@@ -495,6 +459,24 @@ def execute_application_tool_command(
             )
         except CapabilityPolicyUnavailableError:
             availability = None
+
+    if command is None:
+        if availability is None:
+            return None
+        if state is None:
+            state = _state_snapshot_dict(study, runtime=application_runtime)
+        if not availability.enabled:
+            return blocked_tool_result(tool_name, availability, state=state)
+
+        return result_contract.ToolCommandResult.failure(
+            tool_name,
+            input_error or "Required inputs are missing for this workflow command.",
+            command_name=mapped_command.value,
+            state=state,
+            capability=availability.to_dict(),
+            error_type="input",
+            recoverable=True,
+        )
 
     result = application_runtime.execute(command)
     result_availability = availability
@@ -546,23 +528,16 @@ def _command_for_tool(
             rate=int(rate),
         )
 
-    if tool_name == "normalize_data":
+    if tool_name in ("normalize_data", "set_reference"):
         method = params.get("method")
         if method is None:
             return None
-        return PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method=str(method),
+        operation = (
+            PreprocessOperation.NORMALIZE
+            if tool_name == "normalize_data"
+            else PreprocessOperation.REREFERENCE
         )
-
-    if tool_name == "set_reference":
-        method = params.get("method")
-        if method is None:
-            return None
-        return PreprocessCommand(
-            operation=PreprocessOperation.REREFERENCE,
-            method=str(method),
-        )
+        return PreprocessCommand(operation=operation, method=str(method))
 
     if tool_name == "reset_preprocessing":
         return ResetPreprocessCommand(
