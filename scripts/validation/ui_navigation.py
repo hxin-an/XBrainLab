@@ -141,3 +141,17 @@ def observe_window_close(
         "window_visible": window_visible,
         "snapshot": snapshot or {},
     }
+
+
+def close_capture_window(app: QApplication, window: QWidget) -> dict[str, Any]:
+    """Complete a standalone capture after the real window has fenced its workers."""
+    from PyQt6 import sip
+
+    from XBrainLab.ui.qt_runtime import drain_qt_runtime_after_event_loop
+
+    shutdown = observe_window_close(app, window)
+    if shutdown["ok"] and not sip.isdeleted(window):
+        window.deleteLater()
+    drain_qt_runtime_after_event_loop(app)
+    app.quit()
+    return shutdown

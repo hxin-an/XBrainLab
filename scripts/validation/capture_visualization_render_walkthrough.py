@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import copy
 import hashlib
 import logging
@@ -17,7 +16,6 @@ import time
 import traceback
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import suppress
 from io import BytesIO
 from itertools import combinations
 from pathlib import Path
@@ -32,7 +30,6 @@ if __name__ == "__main__" and not __package__:
 
 from XBrainLab.ui.qt_runtime import (
     configure_qt_platform_for_runtime,
-    drain_qt_runtime_after_event_loop,
 )
 
 configure_qt_platform_for_runtime()
@@ -49,6 +46,7 @@ from PyQt6.QtWidgets import (
 )
 
 from scripts.validation.capture_artifacts import (
+    capture_parser,
     collect_source_identity,
     image_is_nearly_black,
     qt_reference_image,
@@ -63,7 +61,7 @@ from scripts.validation.training_evidence_fixture import (
     write_training_ready_raw_fif,
 )
 from scripts.validation.ui_navigation import (
-    observe_window_close,
+    close_capture_window,
     open_workflow_panel,
     set_window_geometry,
     settle_window_geometry_for_capture,
@@ -83,7 +81,6 @@ DEFAULT_OUTPUT_DIR = ROOT / "build" / "dev-artifacts" / "visualization-render"
 TEMP_ROOT = Path(tempfile.gettempdir())
 TRAINING_OUTPUT_DIR = TEMP_ROOT / "xbrainlab-visualization-render-output"
 JSON_ARTIFACT = "visualization-render-walkthrough.json"
-MD_ARTIFACT = "visualization-render-walkthrough.md"
 RENDER_TAB_SPECS: list[dict[str, str]] = [
     {
         "tab": "Saliency Map",
@@ -210,12 +207,7 @@ def _install_uncaught_exception_capture() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--output-dir",
-        default=str(DEFAULT_OUTPUT_DIR),
-        help="Directory for visualization screenshots and transcript artifacts.",
-    )
+    parser = capture_parser(__doc__, DEFAULT_OUTPUT_DIR)
     parser.add_argument(
         "--timeout-seconds",
         type=int,
@@ -224,14 +216,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--training-output-dir",
-        default=str(TRAINING_OUTPUT_DIR),
+        type=Path,
+        default=TRAINING_OUTPUT_DIR,
         help="Temporary directory for tiny training outputs.",
     )
     args = parser.parse_args(argv)
 
-    output_dir = Path(args.output_dir)
+    output_dir = args.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
-    training_output_dir = Path(args.training_output_dir)
+    training_output_dir = args.training_output_dir
     training_output_dir.mkdir(parents=True, exist_ok=True)
 
     with (
@@ -252,9 +245,10 @@ def main(argv: list[str] | None = None) -> int:
             args.timeout_seconds,
             source_path=source_path,
         )
-        _write_artifacts(output_dir, payload)
+        write_capture_manifest(
+            output_dir / JSON_ARTIFACT, stable_artifact_payload(payload)
+        )
         print(f"Wrote {output_dir / JSON_ARTIFACT}")
-        print(f"Wrote {output_dir / MD_ARTIFACT}")
         return 0 if payload["status"] == "passed" else 1
 
 
@@ -389,7 +383,7 @@ def run_visualization_render_walkthrough(
             )
 
         payload["final_state"] = service.get_state().to_dict()
-        payload["shutdown"] = _close_window_for_capture(app, window)
+        payload["shutdown"] = close_capture_window(app, window)
         window_closed = True
         payload["uncaught_exceptions"] = list(UNCAUGHT_EXCEPTIONS)
         _seal_source_identity(payload)
@@ -401,7 +395,7 @@ def run_visualization_render_walkthrough(
     finally:
         try:
             if window is not None and not window_closed:
-                _close_window_for_capture(app, window)
+                close_capture_window(app, window)
         finally:
             dismissal.stop()
             try:
@@ -409,16 +403,6 @@ def run_visualization_render_walkthrough(
                     service.close()
             finally:
                 sys.excepthook = original_hook
-
-
-def _close_window_for_capture(app: QApplication, window: Any) -> dict[str, Any]:
-    shutdown = observe_window_close(app, window)
-    if shutdown["ok"]:
-        with suppress(RuntimeError):
-            window.deleteLater()
-    drain_qt_runtime_after_event_loop(app)
-    app.quit()
-    return shutdown
 
 
 def _prepare_tiny_trained_state(
@@ -2170,119 +2154,6 @@ def _mask_runtime_values(value: Any) -> None:
             _mask_runtime_values(item)
 
 
-def _render_tab_markdown(group: str, render: dict[str, Any]) -> list[str]:
-    region = render.get("screenshot_region") or {}
-    heading = [
-        f"### {render.get('tab', '')}",
-        "",
-        f"- status: `{'ok' if render.get('ok') else 'failed'}`",
-        f"- screenshot: `{render.get('screenshot', '')}`",
-        f"- screenshot SHA-256: `{render.get('screenshot_sha256', '')}`",
-    ]
-    if group == "renders":
-        return [
-            *heading,
-            f"- axes count: `{render.get('axes_count')}`",
-            f"- image count: `{render.get('image_count')}`",
-            f"- scientific context: {render.get('explanation_context', '')}",
-            f"- error visible: `{render.get('error_visible')}`",
-            f"- canvas visible: `{render.get('canvas_visible')}`",
-            f"- artist layout: `{'inside canvas' if (render.get('artist_layout') or {}).get('ok') else 'invalid'}`",
-            f"- canvas color count: `{region.get('unique_color_count')}`",
-            f"- canvas chromatic fraction: `{region.get('chromatic_fraction')}`",
-        ]
-    if group == "blocked_renders":
-        return [
-            *heading,
-            f"- plotter created: `{render.get('plotter_created')}`",
-            f"- terminal outcome: `{render.get('outcome')}`",
-            f"- blocked reason: {render.get('blocked_reason', '')}",
-            f"- message chromatic fraction: `{region.get('chromatic_fraction')}`",
-        ]
-    evidence = render.get("render_evidence") or {}
-    return [
-        *heading,
-        f"- capture method: `{render.get('capture_method', '')}`",
-        f"- terminal outcome: `{render.get('outcome')}`",
-        f"- plotter visible: `{render.get('plotter_visible')}`",
-        f"- VTK render completed: `{evidence.get('render_window_rendered')}`",
-        f"- actor count: `{evidence.get('actor_count')}`",
-        f"- render time seconds: `{evidence.get('last_render_seconds')}`",
-        f"- framebuffer color count: `{region.get('unique_color_count')}`",
-        f"- framebuffer chromatic fraction: `{region.get('chromatic_fraction')}`",
-        f"- unpainted pixel fraction: `{region.get('sentinel_fraction')}`",
-    ]
-
-
-def render_markdown(payload: dict[str, Any]) -> str:
-    """Render a compact visualization render summary."""
-    metadata = payload.get("artifact_metadata") or {}
-    lines = [
-        "# Visualization Render Walkthrough",
-        "",
-        f"- artifact status: `{metadata.get('status', 'current visualization evidence')}`",
-        f"- generator: `{metadata.get('generator', 'scripts/validation/capture_visualization_render_walkthrough.py')}`",
-        f"- environment: {metadata.get('environment', '')}",
-        f"- supports: {metadata.get('supports', '')}",
-        f"- does_not_support: {metadata.get('does_not_support', '')}",
-        f"- next_human_or_runtime_gate: {metadata.get('next_human_or_runtime_gate', '')}",
-        f"- Qt platform: `{(payload.get('three_d_runtime') or {}).get('qt_platform', '')}`",
-        f"- expected 3D outcome: `{(payload.get('three_d_runtime') or {}).get('expected_outcome', '')}`",
-        "",
-        f"- status: `{payload['status']}`",
-        f"- failure reason: {payload.get('failure_reason') or 'none'}",
-        f"- source path: `{payload.get('source_path', '')}`",
-        f"- training output dir: `{payload.get('training_output_dir', '')}`",
-        f"- dataset preparation ok: `{payload['dataset_preparation']['ok']}`",
-        f"- finished runs: `{payload.get('training', {}).get('finished_run_count')}`",
-        f"- metrics available: `{payload.get('training', {}).get('metrics_available')}`",
-        f"- Compute Saliency action: `{(payload.get('saliency_compute') or {}).get('action_status', '')}`",
-        f"- Compute Saliency terminal: `{(payload.get('saliency_compute') or {}).get('operation_phase', '')}`",
-        f"- saliency available: `{payload.get('training', {}).get('saliency_available')}`",
-        f"- ready screenshot: `{payload.get('screenshots', {}).get('ready', '')}`",
-        f"- elapsed seconds: `{payload['elapsed_seconds']}`",
-        f"- uncaught exceptions: `{len(payload.get('uncaught_exceptions') or [])}`",
-        f"- clean shutdown: `{bool((payload.get('shutdown') or {}).get('ok'))}`",
-        "",
-    ]
-    for group, title in (
-        ("renders", "Rendered Tabs"),
-        ("blocked_renders", "Blocked Tabs"),
-        ("interactive_renders", "Interactive 3D Renders"),
-    ):
-        renders = payload.get(group, [])
-        if group != "renders" and not renders:
-            continue
-        lines.extend([f"## {title}", ""])
-        for render in renders:
-            lines.extend(_render_tab_markdown(group, render))
-            lines.append("")
-
-    final_state = payload.get("final_state") or {}
-    visualization = _section(final_state, "visualization")
-    ui = payload.get("ui_state") or {}
-    lines.extend(
-        [
-            "## UI State",
-            "",
-            f"- current panel: `{ui.get('current_panel', '')}`",
-            f"- plan: `{ui.get('plan', '')}`",
-            f"- run: `{ui.get('run', '')}`",
-            f"- method: `{ui.get('method', '')}`",
-            f"- montage available: `{visualization.get('montage_available')}`",
-            "",
-            "## Claim Boundary",
-            "",
-        ],
-    )
-    boundary = payload.get("claim_boundary") or {}
-    for item in boundary.get("supports") or []:
-        lines.append(f"- Supports {item}.")
-    for item in boundary.get("does_not_support") or []:
-        lines.append(f"- Does not support {item}.")
-    return "\n".join(lines).rstrip() + "\n"
-
-
 def _find_tab_index(panel: Any, tab_name: str) -> int:
     for index in range(panel.tabs.count()):
         if panel.tabs.tabText(index) == tab_name:
@@ -2412,12 +2283,6 @@ def _command_payload(result: Any) -> dict[str, Any]:
 def _section(payload: dict[str, Any], key: str) -> dict[str, Any]:
     value = payload.get(key)
     return dict(value) if isinstance(value, dict) else {}
-
-
-def _write_artifacts(output_dir: Path, payload: dict[str, Any]) -> None:
-    payload = stable_artifact_payload(payload)
-    write_capture_manifest(output_dir / JSON_ARTIFACT, payload)
-    (output_dir / MD_ARTIFACT).write_text(render_markdown(payload), encoding="utf-8")
 
 
 if __name__ == "__main__":

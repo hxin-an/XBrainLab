@@ -49,7 +49,6 @@ from scripts.validation.capture_visualization_render_walkthrough import (
     _visible_label_text,
     _wait_for_3d_capture_terminal_state,
     _wait_for_saliency_render,
-    render_markdown,
     stable_artifact_payload,
     validate_visualization_render_payload,
 )
@@ -210,9 +209,6 @@ def test_main_preserves_training_directory_on_rerun(
         assert capture_script.main() == exit_code
         artifact = json.loads((output_dir / capture_script.JSON_ARTIFACT).read_text())
         assert artifact["status"] == status
-        assert f"- status: `{status}`" in (
-            output_dir / capture_script.MD_ARTIFACT
-        ).read_text(encoding="utf-8")
     assert len(calls) == 2
     assert sources[0] != sources[1]
     assert all(not source.parent.exists() for source in sources)
@@ -1595,17 +1591,6 @@ def test_content_addressed_screenshot_path_changes_when_pixels_change(
     with pytest.raises(FileExistsError):
         capture()
     assert second_path.read_bytes() == b"unrelated"
-
-
-def test_render_markdown_records_render_claim_boundary(payload):
-    markdown = render_markdown(payload)
-
-    assert "# Visualization Render Walkthrough" in markdown
-    assert "generator:" in markdown
-    assert "does_not_support:" in markdown
-    assert "Saliency Map" in markdown
-    assert "Topographic Map" in markdown
-    assert "3D" in markdown
 
 
 def test_visualization_training_walkthrough_confirms_training_boundary(qapp, tmp_path):

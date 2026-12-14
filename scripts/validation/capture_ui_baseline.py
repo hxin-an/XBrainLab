@@ -14,7 +14,6 @@ Expected usage in WSL/headless environments:
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import platform
@@ -34,7 +33,6 @@ from PIL import Image, ImageChops, ImageStat
 
 from XBrainLab.ui.qt_runtime import (
     configure_qt_platform_for_runtime,
-    drain_qt_runtime_after_event_loop,
 )
 
 configure_qt_platform_for_runtime()
@@ -44,6 +42,7 @@ from PyQt6.QtWidgets import QApplication
 
 from scripts.validation.app_polish_capture_contract import FILTERING_SURFACES
 from scripts.validation.capture_artifacts import (
+    capture_parser,
     collect_source_identity,
     image_is_nearly_black,
     is_nearly_black,
@@ -56,7 +55,7 @@ from scripts.validation.human_like_walkthrough.readiness import (
     assert_consecutive_complete_frames,
 )
 from scripts.validation.ui_navigation import (
-    observe_window_close,
+    close_capture_window,
     open_workflow_panel,
     set_window_geometry,
     shutdown_evidence_is_clean,
@@ -84,7 +83,6 @@ MAX_CONSECUTIVE_FRAME_CHANGED_RATIO = 0.02
 MAX_UI_MEAN_DIFF = 1.5
 MAX_UI_CHANGED_RATIO = 0.02
 PIXEL_DIFF_THRESHOLD = 12
-SHUTDOWN_TIMEOUT_MS = 20_000
 CAPTURE_STEPS = [
     ("main-window-initial.png", None),
     ("panel-dataset.png", 0),
@@ -512,56 +510,22 @@ def capture_window(
         print(f"{stage} baseline capture failed: {error}", file=sys.stderr)
         code = 5
     finally:
-        shutdown = observe_window_close(app, window, timeout_ms=SHUTDOWN_TIMEOUT_MS)
-        if shutdown["ok"]:
-            window.deleteLater()
-        drain_qt_runtime_after_event_loop(app)
-        app.quit()
+        shutdown = close_capture_window(app, window)
     return (code if shutdown["ok"] else 9), shutdown
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Capture or validate the canonical default-scale visual baseline."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=ARTIFACTS_DIR,
-        help="Candidate screenshot and evidence directory.",
-    )
+    """Capture and validate the canonical default-scale visual baseline."""
+    parser = capture_parser(__doc__, ARTIFACTS_DIR)
     parser.add_argument(
         "--reference-dir",
         type=Path,
         default=REFERENCE_UI_DIR,
         help="Explicitly approved visual reference directory.",
     )
-    parser.add_argument(
-        "--validate-only",
-        action="store_true",
-        help="Validate existing exact-source evidence without capturing.",
-    )
     args = parser.parse_args(argv)
     output_dir = args.output_dir.expanduser().resolve()
     reference_dir = args.reference_dir.expanduser().resolve()
-    if args.validate_only:
-        try:
-            payload = json.loads(
-                (output_dir / MANIFEST_NAME).read_text(encoding="utf-8")
-            )
-        except (OSError, ValueError, TypeError) as error:
-            print(f"UI baseline evidence could not be read: {error}", file=sys.stderr)
-            return 1
-        if not isinstance(payload, Mapping):
-            print("UI baseline evidence is not a JSON object.", file=sys.stderr)
-            return 1
-        ok, reason = validate_ui_baseline_evidence(
-            payload,
-            output_dir=output_dir,
-            reference_dir=reference_dir,
-        )
-        print(reason, file=sys.stdout if ok else sys.stderr)
-        return 0 if ok else 1
-
     if reason := _capture_path_error(output_dir, reference_dir):
         print(reason, file=sys.stderr)
         return 1

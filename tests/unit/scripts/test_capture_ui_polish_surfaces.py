@@ -769,9 +769,7 @@ def test_app_polish_validator_accepts_cells_hidden_by_horizontal_scroll(
 
 
 @pytest.mark.usefixtures("capture_application_theme")
-def test_partial_capture_publishes_selected_pngs_and_readme_before_manifest(
-    monkeypatch, tmp_path
-):
+def test_partial_capture_publishes_selected_pngs_before_manifest(monkeypatch, tmp_path):
     selected = [
         "preprocess-filtering-default.png",
         "preprocess-filtering-notch-only.png",
@@ -785,23 +783,18 @@ def test_partial_capture_publishes_selected_pngs_and_readme_before_manifest(
         )
 
     rename = type(tmp_path).replace
-    before_manifest = []
+    published = []
 
     def track_publish(source, target):
-        if target == tmp_path / MANIFEST_NAME:
-            assert all((tmp_path / name).is_file() for name in selected)
-            before_manifest.extend(
-                (tmp_path / "README.md").read_text(encoding="utf-8").splitlines()
-            )
+        if target.parent == tmp_path:
+            published.append(target)
         return rename(source, target)
 
     monkeypatch.setattr(type(tmp_path), "replace", track_publish)
     args = ["--output-dir", str(tmp_path), "--only", selected[0], "--only", selected[1]]
     assert capture_ui_polish_surfaces.main(args) == 0
 
-    assert [line for line in before_manifest if line.startswith("- ")] == [
-        f"- [{name}]({name})" for name in selected
-    ]
+    assert published == [tmp_path / name for name in (*selected, MANIFEST_NAME)]
     assert list(POLISH_MANIFEST.load(tmp_path)["screenshots"]) == selected
     assert sentinel.read_bytes() == b"unrelated"
 

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import os
 import platform
 import subprocess
@@ -26,6 +25,7 @@ from scripts.validation.app_polish_capture_contract import (
     MANIFEST_NAME as APP_POLISH_MANIFEST,
 )
 from scripts.validation.capture_artifacts import (
+    capture_parser,
     collect_source_identity,
     dpi_scale,
     dpi_scale_label,
@@ -216,8 +216,7 @@ def read_scale_capture(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser = capture_parser(__doc__, DEFAULT_OUTPUT_DIR)
     parser.add_argument(
         "--scale",
         action="append",

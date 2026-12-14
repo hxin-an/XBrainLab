@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import sys
 import time
@@ -45,6 +44,7 @@ from PyQt6.QtWidgets import (
 )
 
 from scripts.validation.capture_artifacts import (
+    capture_parser,
     capture_staging_directory,
     collect_source_identity,
     dispose_capture_widget,
@@ -198,13 +198,7 @@ class _RealFixtureProjection:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=DEFAULT_OUTPUT_DIR,
-        help="Directory for the complete screenshot set and evidence manifest.",
-    )
+    parser = capture_parser(__doc__, DEFAULT_OUTPUT_DIR)
     parser.add_argument(
         "--fixture",
         type=Path,

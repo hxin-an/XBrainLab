@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import os
@@ -11,7 +10,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from functools import partial
@@ -25,6 +23,8 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(ROOT))
 
 from scripts.validation.capture_artifacts import (
+    capture_parser,
+    capture_staging_directory,
     collect_source_identity,
     dpi_scale,
     dpi_scale_label,
@@ -406,11 +406,7 @@ def run_dpi_gate(output_dir: Path) -> dict[str, Any]:
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     capture_started_at = datetime.now(UTC)
     source_identity_at_start = collect_source_identity(ROOT, refresh=True)
-    with tempfile.TemporaryDirectory(
-        prefix=f".{output_dir.name}-capture-",
-        dir=output_dir.parent,
-    ) as temporary_root:
-        root = Path(temporary_root)
+    with capture_staging_directory(output_dir) as root:
         publication_dir = root / "publication"
         publication_dir.mkdir()
         records = [
@@ -466,10 +462,6 @@ def run_dpi_gate(output_dir: Path) -> dict[str, Any]:
             payload["status"] = "failed"
             payload["failures"].append(manifest_reason)
         write_capture_manifest(publication_dir / MANIFEST_NAME, payload)
-        (publication_dir / "README.md").write_text(
-            _render_readme(payload),
-            encoding="utf-8",
-        )
         replace_capture_directory(
             publication_dir, output_dir, manifest=MANIFEST_NAME, variable_files=True
         )
@@ -601,38 +593,8 @@ def validate_dpi_manifest(
     return _validate_records(payload, output_dir)
 
 
-def _render_readme(payload: Mapping[str, Any]) -> str:
-    lines = [
-        "# ChatPanel Qt Scale Gate",
-        "",
-        f"- status: `{payload['status']}`",
-        f"- generator: `{payload['generator']}`",
-        f"- replay: `{payload['replay_command']}`",
-        "",
-        "| QT scale | Observed DPR | Status | Full window | Narrow | Content |",
-        "| ---: | ---: | --- | ---: | ---: | ---: |",
-    ]
-    for record in payload["records"]:
-        lines.append(
-            f"| {record['scale']:g} | "
-            f"{record['observed_screen_device_pixel_ratio']} | "
-            f"{record['status']} | {len(record['full_window_dock'])} | "
-            f"{len(record['narrow_crops'])} | {len(record['dpi_content'])} |"
-        )
-    lines.extend(["", "## Limitations", ""])
-    lines.extend(f"- {item}" for item in payload.get("limitations", []))
-    lines.append("")
-    return "\n".join(lines)
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=DEFAULT_OUTPUT_DIR,
-        help="Directory for compact DPI evidence.",
-    )
+    parser = capture_parser(__doc__, DEFAULT_OUTPUT_DIR)
     args = parser.parse_args()
     payload = run_dpi_gate(args.output_dir)
     print(f"ChatPanel Qt scale gate: {payload['status']}")

@@ -41,6 +41,7 @@ from PyQt6.QtWidgets import (
 
 from scripts.validation import data_import_capture_fixtures as fixtures
 from scripts.validation.capture_artifacts import (
+    capture_parser,
     capture_staging_directory,
     collect_source_identity,
     dispose_capture_widget,
@@ -212,13 +213,7 @@ EXPECTED_SURFACES = tuple(spec.filename for spec in CANONICAL_SPECS)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=DEFAULT_OUTPUT_DIR,
-        help="Directory for canonical PNG evidence.",
-    )
+    parser = capture_parser(__doc__, DEFAULT_OUTPUT_DIR)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--only",

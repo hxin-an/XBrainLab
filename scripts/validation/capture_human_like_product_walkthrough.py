@@ -9,7 +9,6 @@ not human Windows desktop acceptance.
 
 from __future__ import annotations
 
-import argparse
 import gc
 import hashlib
 import json
@@ -69,6 +68,7 @@ from PyQt6.QtWidgets import (
 from scipy import ndimage
 
 from scripts.validation.capture_artifacts import (
+    capture_parser,
     collect_source_identity,
     inspect_screenshot_artifact,
     publication_io_path,
@@ -196,7 +196,6 @@ from XBrainLab.ui.main_window import MainWindow
 GENERATOR = "scripts/validation/capture_human_like_product_walkthrough.py"
 DEFAULT_OUTPUT_DIR = ROOT / "build" / "dev-artifacts" / "human-like-product"
 JSON_ARTIFACT = "human-like-walkthrough.json"
-MD_ARTIFACT = "human-like-walkthrough.md"
 RECIPE_ARTIFACT = "walkthrough-import.recipe.json"
 
 SCREENSHOT_NAMES: dict[str, str] = {
@@ -308,19 +307,16 @@ WALKTHROUGH_EVENT_ROWS = tuple(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--output-dir",
-        default=str(DEFAULT_OUTPUT_DIR),
-        help=(
-            "Directory for screenshots and reports. Each saved recipe retains "
-            "its synthetic inputs in a sibling walkthrough-recipe-* bundle."
-        ),
+    parser = capture_parser(
+        __doc__,
+        DEFAULT_OUTPUT_DIR,
+        output_help="Directory for screenshots and evidence. Each saved recipe retains "
+        "its synthetic inputs in a sibling walkthrough-recipe-* bundle.",
     )
     args = parser.parse_args(argv)
 
     with isolated_capture_config():
-        output_dir = Path(args.output_dir)
+        output_dir = args.output_dir
         run_id = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
         staging_dir = output_dir.parent / f".{output_dir.name}-staging-{run_id}"
         staging_dir.mkdir(parents=True, exist_ok=False)
@@ -340,7 +336,6 @@ def main(argv: list[str] | None = None) -> int:
             capture_started_at=capture_started_at,
         )
         print(f"Wrote {published_dir / JSON_ARTIFACT}")
-        print(f"Wrote {published_dir / MD_ARTIFACT}")
         return 0 if payload["status"] == "passed" else 1
 
 
@@ -395,7 +390,7 @@ def publish_artifact_run(
         destination_io = publication_io_path(destination)
         destination_io.parent.mkdir(parents=True, exist_ok=True)
         published = _relocate_artifact_payload(candidate, publication_dir, destination)
-        write_artifacts(publication_dir, published)
+        write_capture_manifest(publication_dir / JSON_ARTIFACT, published)
         replace_capture_directory(
             publication_dir, destination_io, manifest=JSON_ARTIFACT, variable_files=True
         )
@@ -3174,41 +3169,6 @@ def claim_boundary() -> str:
         "launcher click-through, dual-monitor/DPI behavior, and long real local-model "
         "desktop sessions remain human verification."
     )
-
-
-def render_markdown(payload: dict[str, Any]) -> str:
-    """Render a compact Markdown report."""
-    run = payload.get("artifact_run", {})
-    source = run.get("source_identity", {})
-    lines = [
-        "# Human-Like Product Walkthrough",
-        "",
-        f"- status: `{payload.get('status')}`",
-        f"- run ID: `{run.get('run_id', '')}`",
-        f"- Git revision: `{source.get('commit_sha', '')}`",
-        f"- working tree dirty: `{source.get('dirty', '')}`",
-        f"- source fingerprint: `{source.get('source_digest', '')}`",
-        f"- failure reason: {payload.get('failure_reason') or 'none'}",
-        "",
-        payload.get("claim_boundary", ""),
-        "",
-        f"[Full report with phase, thread, memory and capture evidence]({JSON_ARTIFACT})",
-    ]
-    smoke = payload.get("pass_fail_summary", {}).get("resource_smoke", {})
-    if smoke.get("limited_introspection_os_thread_ids"):
-        lines.append(
-            f"- limited-introspection OS threads: `{smoke['limited_introspection_os_thread_ids']}` "
-            f"/ cap `{smoke.get('limited_introspection_os_thread_limit')}`"
-        )
-    for name, path in payload.get("screenshots", {}).items():
-        lines.append(f"- [{name}]({Path(path).name})")
-    return "\n".join(lines) + "\n"
-
-
-def write_artifacts(output_dir: Path, payload: dict[str, Any]) -> None:
-    """Write JSON and Markdown artifacts."""
-    write_capture_manifest(output_dir / JSON_ARTIFACT, payload)
-    (output_dir / MD_ARTIFACT).write_text(render_markdown(payload), encoding="utf-8")
 
 
 if __name__ == "__main__":

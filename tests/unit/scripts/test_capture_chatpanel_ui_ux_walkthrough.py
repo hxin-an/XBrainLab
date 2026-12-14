@@ -17,7 +17,6 @@ from scripts.validation.capture_chatpanel_ui_ux_walkthrough import (
     ASSISTANT_SETTINGS_SCREEN_FILES,
     DEFAULT_OUTPUT_DIR,
     EXPECTED_SCREEN_FILES,
-    README_ARTIFACT,
     SCENARIOS,
     capture_walkthrough,
 )
@@ -207,11 +206,8 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
         patch.setattr(walkthrough_module, "inspect_screenshot_artifact", inspect)
         _assert_mutations_fail(stored, payload["source_identity"])
     _assert_file_mutations_fail(stored, tmp_path, payload["source_identity"])
-    readme = (tmp_path / README_ARTIFACT).read_text(encoding="utf-8")
-    assert "[walkthrough.json](walkthrough.json)" in readme
     for screen in payload["assistant_settings"]["screens"]:
         assert (tmp_path / screen["file"]).is_file()
-        assert f"({screen['file']})" in readme
 
 
 def _assert_mutations_fail(report, source_identity):

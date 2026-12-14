@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import math
@@ -72,6 +73,20 @@ _SOURCE_DIGEST_FIELDS = (
     frozenset(SOURCE_IDENTITY_REQUIRED_FIELDS)
     | frozenset(SOURCE_IDENTITY_FRESHNESS_POLICY_FIELDS)
 ) - {"source_digest"}
+
+
+def capture_parser(
+    description: str | None,
+    default_dir: Path,
+    *,
+    output_help: str = "Directory for screenshots and capture evidence.",
+) -> argparse.ArgumentParser:
+    """Keep the output path unmodified until the generator applies its path policy."""
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument(
+        "--output-dir", type=Path, default=default_dir, help=output_help
+    )
+    return parser
 
 
 def dispose_capture_widget(app: QApplication, widget: QWidget) -> None:

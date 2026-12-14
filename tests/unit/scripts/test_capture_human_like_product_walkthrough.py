@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import os
 import runpy
 import sys
@@ -65,7 +66,6 @@ from scripts.validation.capture_human_like_product_walkthrough import (
     forbidden_visible_text,
     is_nearly_black,
     publish_artifact_run,
-    render_markdown,
     settle_window_geometry_for_capture,
     visible_widget_snapshot,
 )
@@ -1800,7 +1800,7 @@ def test_unverified_run_keeps_previous_success_and_publishes_failure(
     latest = tmp_path / latest_path
     latest.mkdir(parents=True)
     (latest / "old.png").write_bytes(b"old-screenshot")
-    (latest / "human-like-walkthrough.md").write_text("old report", encoding="utf-8")
+    (latest / "human-like-walkthrough.json").write_text("old report", encoding="utf-8")
     staging = tmp_path / ".walkthrough-staging"
     staging.mkdir()
     current = staging / "new.png"
@@ -1833,7 +1833,7 @@ def test_unverified_run_keeps_previous_success_and_publishes_failure(
     assert published == tmp_path / retained_dir / "run-failed"
     assert not staging.exists()
     assert (latest / "old.png").read_bytes() == b"old-screenshot"
-    assert (latest / "human-like-walkthrough.md").read_text(
+    assert (latest / "human-like-walkthrough.json").read_text(
         encoding="utf-8"
     ) == "old report"
     assert (published / "new.png").read_bytes() == b"new-screenshot"
@@ -1913,11 +1913,10 @@ def test_failed_walkthrough_cli_publishes_diagnostic_and_source_fingerprint(
     ):
         assert walkthrough_module.main(["--output-dir", str(output_dir)]) == 1
     assert not output_dir.exists()
-    (report,) = output_dir.parent.glob("*/human-like-walkthrough.md")
-    rendered = report.read_text(encoding="utf-8")
-    assert "scan contract failed" in rendered
-    assert "working tree dirty: `True`" in rendered
-    assert f"source fingerprint: `{source['source_digest']}`" in rendered
+    (report,) = output_dir.parent.glob("*/human-like-walkthrough.json")
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["failure_reason"] == "scan contract failed"
+    assert payload["artifact_run"]["source_identity"] == source
 
 
 def test_publication_keeps_nested_training_artifacts(
@@ -2759,18 +2758,6 @@ def test_resource_smoke_rejects_unproven_anonymous_runtime_threads(
     if extra_live_ids:
         assert summary["extra_live_python_thread_native_ids"] == extra_live_ids
     assert summary["unexpected_extra_os_thread_ids"] == extra_ids
-
-
-def test_resource_smoke_limited_introspection_is_visible_in_markdown() -> None:
-    notes = _pool_notes(9, platform="darwin", thread_name=None, wait_channel="")
-    smoke = build_resource_smoke_summary(notes)
-    assert smoke["passed"]
-    rendered = render_markdown({"pass_fail_summary": {"resource_smoke": smoke}})
-
-    assert (
-        "limited-introspection OS threads: `[21, 22, 23, 24, 25, 26, 27, 28, 29]` "
-        "/ cap `12`" in rendered
-    )
 
 
 @pytest.mark.parametrize(

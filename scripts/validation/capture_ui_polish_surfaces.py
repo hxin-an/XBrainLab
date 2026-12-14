@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import os
 import platform
 import sys
@@ -53,13 +52,13 @@ from scripts.validation.app_polish_capture_contract import (
     FILTERING_SURFACES,
     INTERNAL_EPOCH_SCREENSHOT,
     MANIFEST_NAME,
-    POLISH_MANIFEST,
     build_app_polish_evidence,
     data_split_state_error,
     training_history_state_error,
     validate_app_polish_evidence,
 )
 from scripts.validation.capture_artifacts import (
+    capture_parser,
     capture_staging_directory,
     collect_source_identity,
     dispose_capture_widget,
@@ -143,37 +142,15 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError(
             "App-polish capture factories do not match the canonical surface inventory."
         )
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = capture_parser(__doc__, DEFAULT_OUTPUT_DIR)
     parser.add_argument(
         "--only",
         action="append",
         choices=capture_names,
         help="Capture only this filename; repeat for multiple surfaces.",
     )
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=DEFAULT_OUTPUT_DIR,
-        help="Directory for screenshots and the generated review README.",
-    )
-    parser.add_argument(
-        "--validate-only",
-        action="store_true",
-        help="Validate the existing complete evidence manifest without capturing.",
-    )
     args = parser.parse_args(argv)
     output_dir = args.output_dir.expanduser().resolve()
-    if args.validate_only:
-        if args.only:
-            parser.error("--validate-only cannot be combined with --only")
-        payload = POLISH_MANIFEST.load(output_dir)
-        ok, reason = validate_app_polish_evidence(payload, output_dir=output_dir)
-        if not ok:
-            print(f"App-polish evidence rejected: {reason}", file=sys.stderr)
-            return 1
-        print(f"Validated {output_dir}")
-        return 0
-
     selected = set(args.only or APP_POLISH_SURFACES)
     if args.only and output_dir == DEFAULT_OUTPUT_DIR:
         parser.error("--only requires a non-canonical --output-dir")
@@ -193,7 +170,6 @@ def main(argv: list[str] | None = None) -> int:
                 if filename in selected
             }
             selected_surfaces = list(surface_contracts)
-            _write_readme(staging_dir, selected_surfaces)
             source_identity_at_end = collect_source_identity(ROOT, refresh=True)
             screen = app.primaryScreen()
             evidence = build_app_polish_evidence(
@@ -222,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
             publish_capture_files(
                 staging_dir,
                 output_dir,
-                (*selected_surfaces, "README.md"),
+                selected_surfaces,
                 manifest=MANIFEST_NAME,
             )
         return 0
@@ -1633,16 +1609,6 @@ def _visible_control_text(widget: QWidget) -> list[str]:
             and item.text().strip()
         )
     return list(dict.fromkeys(texts))
-
-
-def _write_readme(output_dir: Path, selected_surfaces: list[str]) -> None:
-    links = [f"- [{filename}]({filename})" for filename in selected_surfaces]
-    (output_dir / "README.md").write_text(
-        "# App Polish Screenshots\n\n"
-        "The [capture manifest](app-polish-evidence.json) records the platform, "
-        "scale and checks for this run.\n\n" + "\n".join(links) + "\n",
-        encoding="utf-8",
-    )
 
 
 if __name__ == "__main__":

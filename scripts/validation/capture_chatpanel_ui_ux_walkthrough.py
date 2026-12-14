@@ -8,7 +8,6 @@ display-scaling evidence.
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import inspect
 import os
@@ -45,7 +44,6 @@ from PyQt6.QtCore import (
     QThread,
     QTimer,
     pyqtSignal,
-    pyqtSlot,
 )
 from PyQt6.QtTest import QSignalSpy, QTest
 from PyQt6.QtWidgets import (
@@ -59,6 +57,7 @@ from PyQt6.QtWidgets import (
 
 import XBrainLab
 from scripts.validation.capture_artifacts import (
+    capture_parser,
     collect_source_identity,
     inspect_screenshot_artifact,
     qt_physical_dimension,
@@ -88,6 +87,9 @@ from scripts.validation.chatpanel_capture_contract import (
     widget_geometry,
 )
 from scripts.validation.human_like_walkthrough import evidence as human_evidence
+from scripts.validation.human_like_walkthrough.driver import (
+    WalkthroughAssistantController,
+)
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantTurnActivity,
@@ -140,7 +142,6 @@ from XBrainLab.ui.styles.stylesheets import Stylesheets
 
 DEFAULT_OUTPUT_DIR = ROOT / "build" / "dev-artifacts" / "chatpanel-ui-ux"
 JSON_ARTIFACT = "walkthrough.json"
-README_ARTIFACT = "README.md"
 SCHEMA_VERSION = 14
 GENERATOR = "scripts/validation/capture_chatpanel_ui_ux_walkthrough.py"
 CLAIM_BOUNDARY = (
@@ -215,33 +216,12 @@ class _FirstPaintProbe(QObject):
         return super().eventFilter(watched, event)
 
 
-class _TeardownProbeController(QObject):
-    """Minimal QObject controller used only to exercise real transport teardown."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.worker_thread = QThread.currentThread()
-
-    # Bind the real dispatcher without faking execution of model commands.
-    @pyqtSlot()
-    def _unused(self) -> None:
-        pass
-
-    initialize = _unused
-    stop_generation = _unused
-    set_model = _unused
-    reset_conversation = _unused
-    on_user_confirmation_resolved = _unused
-    on_workflow_ui_handoff_resolved = _unused
-    on_panel_navigation_resolved = _unused
-    execute_debug_tool = _unused
-    handle_user_turn = _unused
+class _TeardownProbeController(WalkthroughAssistantController):
+    """Hold the command thread briefly to measure GUI responsiveness during cleanup."""
 
     def close(self) -> bool:
-        # Keep the owned command thread busy long enough to observe that the GUI
-        # event loop remains responsive while asynchronous cleanup completes.
         QThread.msleep(80)
-        return True
+        return super().close()
 
 
 class _AssistantSettingsCaptureLifecycle(QObject):
@@ -2428,39 +2408,11 @@ def capture_walkthrough(
     payload["status"] = "passed" if not failures else "failed"
     payload["failures"] = failures
     write_capture_manifest(output_dir / JSON_ARTIFACT, payload)
-    (output_dir / README_ARTIFACT).write_text(render_readme(payload), encoding="utf-8")
     return payload
 
 
-def render_readme(payload: dict[str, Any]) -> str:
-    """Render reviewer-facing replay instructions and evidence boundaries."""
-    lines = [
-        "# ChatPanel UI/UX Walkthrough",
-        "",
-        f"Machine gate: **{payload['status']}**. Full measurements: [walkthrough.json](walkthrough.json).",
-        "",
-        f"Replay: `{payload['replay_command']}`",
-        "",
-        payload["claim_boundary"],
-        "",
-    ]
-    lines.extend(f"- {failure}" for failure in payload["failures"])
-    lines.extend(
-        f"- [{screen['name']}]({screen['file']})" for screen in payload["screens"]
-    )
-    for screen in payload["assistant_settings"]["screens"]:
-        lines.append(f"- [Assistant settings: {screen['file']}]({screen['file']})")
-    return "\n".join(lines) + "\n"
-
-
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=DEFAULT_OUTPUT_DIR,
-        help="Directory for PNG, JSON, and README artifacts.",
-    )
+    parser = capture_parser(__doc__, DEFAULT_OUTPUT_DIR)
     args = parser.parse_args(argv)
     with isolated_capture_config():
         app = QApplication.instance() or QApplication(
@@ -2473,7 +2425,6 @@ def main(argv: list[str] | None = None) -> int:
         for failure in payload["failures"]:
             print(f"- {failure}", file=sys.stderr)
         print(f"Wrote {args.output_dir / JSON_ARTIFACT}")
-        print(f"Wrote {args.output_dir / README_ARTIFACT}")
         return 0 if payload["status"] == "passed" else 1
 
 

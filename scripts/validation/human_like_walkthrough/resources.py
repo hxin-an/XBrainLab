@@ -289,110 +289,71 @@ def _classify_persistent_runtime_threads(
     known_live_python_ids: set[int],
 ) -> tuple[set[int], set[int], set[int]]:
     """Separate bounded idle runtime pools from unknown post-close workers."""
-    raw_records = after_close.get("os_thread_records", [])
     records = {
-        int(record["native_id"]): record
-        for record in raw_records
-        if isinstance(record, Mapping) and isinstance(record.get("native_id"), int)
+        int(record["native_id"]): (
+            str(record.get("name", "")),
+            str(record.get("wait_channel", "")),
+        )
+        for record in after_close.get("os_thread_records", [])
+        if isinstance(record, Mapping)
+        and isinstance(record.get("native_id"), int)
+        and record["native_id"] in extra_os_ids
     }
-    cuda_initialized = bool(after_close.get("cuda_runtime_initialized", False))
-    platform_name = str(after_close.get("platform_name", "")).strip().lower()
-    foreign_python_ids = {
+    platform = str(after_close.get("platform_name", "")).strip().lower()
+    foreign_ids = {
         record.get("native_id")
         for record in after_close.get("python_thread_records", [])
         if isinstance(record, Mapping)
         and record.get("kind") == "_DummyThread"
         and record.get("backed_by_os_thread") is True
     }
-    idle_qt_ids: set[int] = set()
-    cuda_runtime_ids: set[int] = set()
-    unexpected_ids: set[int] = set()
-
-    # macOS does not expose Linux /proc thread names or wait channels. The
-    # collector still emits one blank record per OS thread because /proc is
-    # absent, so treat records with no identity evidence as anonymous. Qt's
-    # global pool may retain a bounded inactive worker set after a burst. The
-    # current maxThreadCount can be lower than the already-created worker set,
-    # so use a narrow observed-platform cap while requiring zero active work
-    # and rejecting any thread that Python can still prove is live.
-    darwin_records_are_anonymous = platform_name == "darwin" and all(
-        not str(records.get(native_id, {}).get("name", "")).strip()
-        and not str(records.get(native_id, {}).get("wait_channel", "")).strip()
-        for native_id in extra_os_ids
-    )
-    anonymous_idle_qt_ids = (
-        set(extra_os_ids)
-        if (
-            darwin_records_are_anonymous
-            and qt_active_threads == 0
-            and not (extra_os_ids & known_live_python_ids)
-            and len(extra_os_ids) <= MAX_DARWIN_UNINSPECTABLE_IDLE_THREADS
+    # macOS provides no /proc identity. Only allow the entire anonymous pool
+    # if it is bounded and neither Qt nor Python can identify active work.
+    if (
+        platform == "darwin"
+        and qt_active_threads == 0
+        and not extra_os_ids.intersection(known_live_python_ids)
+        and len(extra_os_ids) <= MAX_DARWIN_UNINSPECTABLE_IDLE_THREADS
+        and all(
+            not name.strip() and not wait.strip() for name, wait in records.values()
         )
-        else set()
-    )
+    ):
+        return extra_os_ids, set(), extra_os_ids
 
-    for native_id in extra_os_ids:
-        if native_id in anonymous_idle_qt_ids:
-            idle_qt_ids.add(native_id)
-            continue
-        record = records.get(native_id)
-        if record is None:
-            unexpected_ids.add(native_id)
-            continue
-        name = str(record.get("name", ""))
-        wait_channel = str(record.get("wait_channel", ""))
-        if (
-            platform_name == "linux"
+    idle_qt_ids: set[int] = set()
+    if platform == "linux" and qt_active_threads == 0:
+        # A dormant Qt worker can retain the process name on Linux. Its wait
+        # channel and native identity must still agree with an idle pool.
+        idle_qt_ids = {
+            tid
+            for tid, (name, wait) in records.items()
+            if wait in LINUX_DORMANT_QT_WAIT_CHANNELS
             and (
                 name == "Thread (pooled)"
-                or LINUX_PYTHON_THREAD_NAME_PATTERN.fullmatch(name) is not None
+                or LINUX_PYTHON_THREAD_NAME_PATTERN.fullmatch(name)
             )
-            and qt_active_threads == 0
-            and wait_channel in LINUX_DORMANT_QT_WAIT_CHANNELS
-            and (
-                native_id not in known_live_python_ids
-                or native_id in foreign_python_ids
-            )
-        ):
-            # Some Linux CI builds preserve Qt's native thread name, while
-            # others expose the process name ("python") for the same inactive
-            # QThreadPool workers. Identity records plus a futex wait prove the
-            # worker is dormant; the product-level cap below still rejects an
-            # unbounded retained pool.
-            idle_qt_ids.add(native_id)
-            continue
-        if cuda_initialized and name.startswith(("cuda", "pt_autograd_")):
-            cuda_runtime_ids.add(native_id)
-            continue
-        if (
-            cuda_initialized
-            and name
-            in {
-                MODEL_STATUS_PROBE_THREAD_NAME,
-                MODEL_STATUS_PROBE_THREAD_NAME[:15],
-            }
-            and wait_channel == "do_sys_poll"
-        ):
-            cuda_runtime_ids.add(native_id)
-            continue
-        unexpected_ids.add(native_id)
+            and (tid not in known_live_python_ids or tid in foreign_ids)
+        }
+        if len(idle_qt_ids) > MAX_LINUX_DORMANT_QT_THREADS:
+            idle_qt_ids.clear()
 
-    # QThreadPool may lower maxThreadCount after a burst without immediately
-    # destroying already-created idle workers. Bound the retained pool by a
-    # product-level ceiling instead of comparing it with the *current*
-    # concurrency setting, while still requiring zero active workers above.
-    if (
-        not darwin_records_are_anonymous
-        and len(idle_qt_ids) > MAX_LINUX_DORMANT_QT_THREADS
-    ):
-        unexpected_ids.update(idle_qt_ids)
-        idle_qt_ids.clear()
-    if len(cuda_runtime_ids) > MAX_PERSISTENT_CUDA_RUNTIME_THREADS:
-        unexpected_ids.update(cuda_runtime_ids)
-        cuda_runtime_ids.clear()
-    persistent_ids = idle_qt_ids | cuda_runtime_ids
-    limited_introspection_ids = idle_qt_ids if darwin_records_are_anonymous else set()
-    return persistent_ids, unexpected_ids, limited_introspection_ids
+    cuda_ids: set[int] = set()
+    if after_close.get("cuda_runtime_initialized"):
+        probe_names = {
+            MODEL_STATUS_PROBE_THREAD_NAME,
+            MODEL_STATUS_PROBE_THREAD_NAME[:15],
+        }
+        cuda_ids = {
+            tid
+            for tid, (name, wait) in records.items()
+            if name.startswith(("cuda", "pt_autograd_"))
+            or (name in probe_names and wait == "do_sys_poll")
+        }
+        if len(cuda_ids) > MAX_PERSISTENT_CUDA_RUNTIME_THREADS:
+            cuda_ids.clear()
+
+    persistent = idle_qt_ids | cuda_ids
+    return persistent, extra_os_ids - persistent, set()
 
 
 def _resource_note(

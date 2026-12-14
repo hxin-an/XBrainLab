@@ -3,15 +3,16 @@ from __future__ import annotations
 import ast
 import shutil
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 VALIDATION = ROOT / "scripts" / "validation"
 CAPTURE_SOURCES = (
     *sorted(VALIDATION.glob("capture_*.py")),
-    *sorted(VALIDATION.glob("chatpanel_*/*.py")),
+    *sorted(VALIDATION.glob("human_like_walkthrough/*.py")),
+    *sorted(VALIDATION.glob("run_*_ui_dpi_gate.py")),
     VALIDATION / "report_data_interpretation_format_matrix.py",
-    VALIDATION / "run_chatpanel_ui_dpi_gate.py",
     ROOT / "scripts/dev/update_quality_dashboard.py",
 )
 OUTPUT_OPTIONS = {"--artifact-dir", "--artifacts-dir", "--eval-dir", "--output-dir"}
@@ -21,14 +22,6 @@ TRACKED_ARTIFACT_ALLOWLIST = {
     "artifacts/quality/.gitignore",
     "artifacts/ui/.gitignore",
 }
-
-
-def _assignment_name(node: ast.Assign | ast.AnnAssign) -> str | None:
-    if isinstance(node, ast.AnnAssign):
-        return node.target.id if isinstance(node.target, ast.Name) else None
-    if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
-        return None
-    return node.targets[0].id
 
 
 def _is_output_default_name(name: str) -> bool:
@@ -44,70 +37,48 @@ def _is_output_default_name(name: str) -> bool:
     )
 
 
-def _forbidden_segments(node: ast.AST) -> set[str]:
-    segments: set[str] = set()
-    for child in ast.walk(node):
-        if not isinstance(child, ast.Constant) or not isinstance(child.value, str):
-            continue
-        path_segments = child.value.replace("\\", "/").split("/")
-        segments.update(FORBIDDEN_SEGMENTS.intersection(path_segments))
-    return segments
-
-
-def _output_option(call: ast.Call) -> str | None:
-    if not isinstance(call.func, ast.Attribute) or call.func.attr != "add_argument":
-        return None
-    options = {
-        arg.value
-        for arg in call.args
-        if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
-    }
-    return next(iter(OUTPUT_OPTIONS.intersection(options)), None)
-
-
-def _violations(source_path: Path) -> list[str]:
-    relative_path = source_path.relative_to(ROOT).as_posix()
-    tree = ast.parse(
-        source_path.read_text(encoding="utf-8"),
-        filename=str(source_path),
-    )
-    violations: list[str] = []
+def _capture_defaults(tree: ast.Module) -> Iterator[tuple[str, ast.expr | ast.stmt]]:
     for node in tree.body:
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            name = _assignment_name(node)
-            value = node.value
-            if name is None or value is None or not _is_output_default_name(name):
-                continue
-            segments = _forbidden_segments(value)
-            if segments:
-                violations.append(
-                    f"{relative_path}:{node.lineno}:{name} uses {sorted(segments)}"
-                )
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name) and _is_output_default_name(target.id):
+                    yield target.id, node.value
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.name.startswith("_default_") and node.name.endswith("_dir"):
-                segments = _forbidden_segments(node)
-                if segments:
-                    violations.append(
-                        f"{relative_path}:{node.lineno}:{node.name} uses "
-                        f"{sorted(segments)}"
-                    )
+                yield node.name, node
+    for call in ast.walk(tree):
+        if isinstance(call, ast.Call):
+            yield from _option_defaults(call)
 
-    for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
-        option = _output_option(call)
-        if option is None:
-            continue
-        default = next(
-            (keyword.value for keyword in call.keywords if keyword.arg == "default"),
-            None,
-        )
-        if default is None:
-            continue
-        segments = _forbidden_segments(default)
-        if segments:
-            violations.append(
-                f"{relative_path}:{call.lineno}:{option} uses {sorted(segments)}"
-            )
-    return violations
+
+def _option_defaults(call: ast.Call) -> Iterator[tuple[str, ast.expr]]:
+    if isinstance(call.func, ast.Name) and call.func.id == "capture_parser":
+        if len(call.args) >= 2:
+            yield "--output-dir", call.args[1]
+        for keyword in call.keywords:
+            if keyword.arg == "default_dir":
+                yield "--output-dir", keyword.value
+    elif isinstance(call.func, ast.Attribute) and call.func.attr == "add_argument":
+        for arg in call.args:
+            if isinstance(arg, ast.Constant) and arg.value in OUTPUT_OPTIONS:
+                for keyword in call.keywords:
+                    if keyword.arg == "default":
+                        yield arg.value, keyword.value
+
+
+def _violations(source_path: Path) -> Iterator[str]:
+    relative = source_path.relative_to(ROOT).as_posix()
+    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=relative)
+    for name, default in _capture_defaults(tree):
+        segments = {
+            segment
+            for node in ast.walk(default)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            for segment in node.value.replace("\\", "/").split("/")
+        }
+        if blocked := segments.intersection(FORBIDDEN_SEGMENTS):
+            yield f"{relative}:{default.lineno}:{name} uses {sorted(blocked)}"
 
 
 def test_active_capture_defaults_avoid_tracked_and_final_handoff_namespaces() -> None:
