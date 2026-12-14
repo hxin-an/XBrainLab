@@ -481,13 +481,12 @@ def test_runner_preserves_retrieval_order_and_verifies_one_capture_after_close(
 
     monkeypatch.setattr(evaluator, "LLMEngine", Engine)
     checkpoints = []
-    write_report = evaluator._write_report
 
-    def save_checkpoint(path, payload):
-        write_report(path, payload)
+    def save_checkpoint(payload):
+        path = tmp_path / "checkpoint.json"
+        evaluator._write_report(path, payload)
         checkpoints.append(json.loads(path.read_text(encoding="utf-8")))
 
-    monkeypatch.setattr(evaluator, "_write_report", save_checkpoint)
     cases = load_precision_cases()
     with patch.object(evaluator, "ProcessRAGRetrieverLifecycle") as lifecycle:
         lifecycle.return_value.retrieve.side_effect = _ImmediateProductRAGLifecycle(
@@ -497,7 +496,7 @@ def test_runner_preserves_retrieval_order_and_verifies_one_capture_after_close(
             config,
             cases,
             product_rag=True,
-            checkpoint_path=tmp_path / "checkpoint.json",
+            on_checkpoint=save_checkpoint,
         )
     assert closed == [len(cases)]
     lifecycle.return_value.close.assert_called_once_with()
@@ -1405,6 +1404,53 @@ def test_comparison_cli_returns_failure_when_execution_raises(
     report = json.loads(capsys.readouterr().out)
     assert report["failure"] == "RuntimeError: engine unavailable"
     assert report["candidate_gate"]["passed"] is False
+
+
+@pytest.mark.parametrize("completed", [0, 1])
+def test_cli_failure_keeps_only_cases_completed_in_this_run(
+    model_free_eval_cli, tmp_path, capsys, completed
+):
+    output = tmp_path / "results.json"
+    stale = '{"results":[{"case":"older run"}],"engine_closed":true}'
+    output.write_text(stale, encoding="utf-8")
+    first = _model_response("apply_bandpass_filter", {"low_freq": 4, "high_freq": 38})
+    answers = iter([first] * completed)
+
+    def generate(messages, *, profile):
+        reply = next(answers, None)
+        if reply is None:
+            # Even a replacement after the first checkpoint must be ignored.
+            if completed:
+                checkpoint = json.loads(output.read_text(encoding="utf-8"))
+                assert checkpoint["results"][0]["raw_response"] == first
+                assert checkpoint["candidate_gate"]["passed"] is False
+            output.write_text(stale, encoding="utf-8")
+            raise RuntimeError("inference interrupted")
+        yield reply
+
+    with patch.object(model_free_eval_cli, "LLMEngine") as factory:
+        engine = factory.return_value
+        engine.generate_stream.side_effect = generate
+        args = ["--strict", "--rag-mode", "off", "--json-out", str(output)]
+        assert model_free_eval_cli.main(args) == 1
+        engine.close.assert_called_once_with()
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report == json.loads(capsys.readouterr().out)
+    assert report["failure"] == "RuntimeError: inference interrupted"
+    assert report["candidate_gate"]["passed"] is False
+    assert not model_free_eval_cli.report_automated_model_checks_passed(report)
+    assert "engine_closed" not in report
+    if not completed:
+        assert not report.get("results") and not report.get("generation_trace")
+        return
+    assert report["case_summaries"]["total"]["complete"] is False
+    assert report["case_summaries"]["total"]["case_count"] == 1
+    (result,) = report["results"]
+    (trace,) = report["generation_trace"]
+    assert result["case"]["case_id"] == trace["case_id"] == "apply_bandpass_filter_01"
+    assert result["raw_response"] == first
+    assert trace["raw_output_sha256"] == hashlib.sha256(first.encode()).hexdigest()
 
 
 @pytest.mark.parametrize("mode", ["hybrid", "dense", "off"])

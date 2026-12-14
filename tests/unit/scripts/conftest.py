@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +15,16 @@ def child_test_project(tmp_path: Path) -> Path:
     """Give generated child tests their own collection root, including across drives."""
     (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     return tmp_path
+
+
+@pytest.fixture
+def moabb_disk(monkeypatch):
+    """Keep the real resource plan independent of free space on the checkout drive."""
+    from scripts.validation.moabb_user_journeys import storage
+
+    usage = SimpleNamespace(free=4 * 1024**3)
+    monkeypatch.setattr(storage, "shutil", SimpleNamespace(disk_usage=lambda _: usage))
+    return usage
 
 
 @pytest.fixture

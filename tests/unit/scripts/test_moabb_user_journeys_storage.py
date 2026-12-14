@@ -18,6 +18,7 @@ from scripts.validation.moabb_user_journeys.storage import (
 )
 
 
+@pytest.mark.usefixtures("moabb_disk")
 def test_plan_is_no_download_serial_and_below_cap(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(
         "scripts.validation.moabb_user_journeys.storage.REPO_ROOT", tmp_path
@@ -41,6 +42,21 @@ def test_plan_is_no_download_serial_and_below_cap(tmp_path, monkeypatch) -> None
     )
 
 
+def test_plan_rechecks_disk_headroom_before_reading_cached_files(tmp_path, moabb_disk):
+    moabb_disk.free = 979_833_042 + 2 * 1024**3
+    path = tmp_path / "plan.json"
+    assert journeys.main(["plan", "--output", str(path)]) == 0
+
+    moabb_disk.free -= 1
+    receipt = tmp_path / "receipt.json"
+    with pytest.raises(OSError, match=r"Insufficient .* free space"):
+        journeys.main(
+            ["validate", "--plan", str(path), "--files-only", "--output", str(receipt)]
+        )
+    assert not receipt.exists()
+
+
+@pytest.mark.usefixtures("moabb_disk")
 def test_plan_binds_the_registry_that_was_validated(tmp_path, monkeypatch):
     from scripts.validation.moabb_user_journeys import registry
 
@@ -68,6 +84,7 @@ def test_plan_binds_the_registry_that_was_validated(tmp_path, monkeypatch):
     ("field", "invalid"),
     [("expected_download_bytes", 0), ("serial_downloads", 1), ("validated", 1)],
 )
+@pytest.mark.usefixtures("moabb_disk")
 def test_written_plan_fails_closed_after_tampering(
     tmp_path: Path, field, invalid
 ) -> None:
@@ -81,6 +98,7 @@ def test_written_plan_fails_closed_after_tampering(
         load_validated_plan(path, registry=registry)
 
 
+@pytest.mark.usefixtures("moabb_disk")
 def test_mutating_a_plan_cannot_rewrite_the_next_plan():
     registry = load_registry()
     plan = build_plan(registry)
@@ -89,6 +107,7 @@ def test_mutating_a_plan_cannot_rewrite_the_next_plan():
     assert build_plan(registry)["plan_id"] == plan["plan_id"]
 
 
+@pytest.mark.usefixtures("moabb_disk")
 def test_capture_rejects_registry_change_before_writing_manifest(tmp_path, monkeypatch):
     from scripts.validation.moabb_ui_evidence import capture as renderer
 

@@ -30,6 +30,7 @@ else:
 ROOT = Path(__file__).resolve().parents[2]
 assert_active_checkout_import(ROOT)
 
+from scripts.dev.evidence_io import write_json_atomic
 from XBrainLab.backend.application import Command
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.pipeline_stage import PipelineStage
@@ -1688,11 +1689,7 @@ def _capture_integrity_report(
 
 
 def _write_report(path: Path, report: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    write_json_atomic(path, report, ensure_ascii=False, sort_keys=False)
 
 
 def _stable_eval_config(
@@ -2041,7 +2038,7 @@ def run_eval(
     config: LLMConfig,
     cases: tuple[_EvalCase, ...],
     *,
-    checkpoint_path: Path | None = None,
+    on_checkpoint: Callable[[dict[str, Any]], None] | None = None,
     product_rag: bool = False,
     rag_mode: str | None = None,
 ) -> dict[str, Any]:
@@ -2196,8 +2193,8 @@ def run_eval(
                     "rag_context": context,
                 }
             )
-            if checkpoint_path is not None:
-                _write_report(checkpoint_path, snapshot(False))
+            if on_checkpoint is not None:
+                on_checkpoint(snapshot(False))
     finally:
         closed = engine.close()
         if lifecycle is not None:
@@ -2254,17 +2251,30 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"Unknown fixed case IDs: {sorted(unknown)}")
         cases = tuple(case for case in cases if case.case_id in args.case_id)
     config = _stable_eval_config(LLMConfig.load_from_file(), device=args.device)
+    # Only trust this invocation's progress. The output path may contain a
+    # previous run or have been replaced while the next case was running.
+    progress: dict[str, Any] = {}
+
+    def save_checkpoint(partial: dict[str, Any]) -> None:
+        nonlocal progress
+        progress = partial
+        _write_report(args.json_out, partial)
+
     try:
         if args.preview_inputs:
             report = _preview_inputs(config, cases, args.rag_mode)
         else:
             report = run_eval(
-                config, cases, checkpoint_path=args.json_out, rag_mode=args.rag_mode
+                config,
+                cases,
+                on_checkpoint=save_checkpoint if args.json_out is not None else None,
+                rag_mode=args.rag_mode,
             )
     except Exception as exc:
         report = {
             "schema_version": REPORT_SCHEMA,
             "candidate_gate": {"passed": False},
+            **progress,
             "failure": f"{type(exc).__name__}: {exc}",
         }
     commit, changes = checkout_revision(ROOT)
