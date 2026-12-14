@@ -129,10 +129,7 @@ def _make_config(**overrides):
         "do_sample": True,
     }
     defaults.update(overrides)
-    cfg = MagicMock(spec=LLMConfig)
-    for k, v in defaults.items():
-        setattr(cfg, k, v)
-    return cfg
+    return LLMConfig(**defaults)
 
 
 def _safe_gpu_status(gpu_index: int | None = None) -> dict[str, object]:
@@ -254,9 +251,10 @@ class TestLocalBackendLoad:
         torch, transformers = local_dependencies
         tokenizer = transformers.AutoTokenizer.from_pretrained
         model = transformers.AutoModelForCausalLM.from_pretrained
-        backend = LocalBackend(
-            _make_config(device=device, load_in_4bit=quantized, trust_remote_code=True)
-        )
+        config = _make_config(device=device, load_in_4bit=quantized)
+        # Simulate an extra, untrusted field outside the supported config schema.
+        vars(config)["trust_remote_code"] = True
+        backend = LocalBackend(config)
         with patch.object(
             ResourceChecker, "get_gpu_vram_status", side_effect=_safe_gpu_status
         ):
@@ -421,31 +419,42 @@ class TestGenerateStream:
     def test_cancel_during_thread_start_cannot_claim_completion(self, monkeypatch):
         from XBrainLab.llm.core.backends import local
 
-        backend = local.LocalBackend(_make_config())
+        backend = local.LocalBackend(
+            LLMConfig(model_name=GRANITE_MODEL_ID, device="cpu")
+        )
         backend.tokenizer = _tokenizer("input")
-        backend.model = MagicMock(device="cpu")
-        backend.is_loaded = True
         observed = []
+        calls = []
+
+        class Model:
+            device = "cpu"
+
+            def generate(self, **kwargs):
+                calls.append("generate")
+
+        class FailingEndStreamer(TextIteratorStreamer):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, timeout=2, **kwargs)
+
+            def end(self):
+                calls.append("end")
+                raise ValueError("end failed")
 
         class CancelOnStart(Thread):
             def start(self):
                 observed.append(backend.cancel_generation())
                 super().start()
 
+        backend.model = Model()
+        backend.is_loaded = True
         monkeypatch.setattr(local, "Thread", CancelOnStart)
-        monkeypatch.setattr(
-            "transformers.TextIteratorStreamer",
-            partial(TextIteratorStreamer, timeout=2),
-        )
-        end = MagicMock(side_effect=ValueError("end failed"))
-        monkeypatch.setattr(TextIteratorStreamer, "end", end)
+        monkeypatch.setattr("transformers.TextIteratorStreamer", FailingEndStreamer)
         stream = backend.generate_stream(
             [{"role": "user", "content": "first"}], options=CONFIGURED_TEST_OPTIONS
         )
         assert list(stream) == []
         assert observed == [False]
-        end.assert_not_called()
-        backend.model.generate.assert_not_called()
+        assert calls == []
         assert backend.cancel_generation()
 
     @pytest.mark.parametrize("consumer_close", [True, False])

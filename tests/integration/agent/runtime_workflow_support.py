@@ -11,6 +11,10 @@ from XBrainLab.backend.application import (
     TrainCommand,
     get_application_service,
 )
+from XBrainLab.llm.agent.runtime_state import (
+    AssistantRuntimePhase,
+    AssistantRuntimeSnapshot,
+)
 from XBrainLab.llm.agent.turn import (
     AssistantGenerationDispatchAcknowledgement,
     AssistantGenerationDispatchPhase,
@@ -25,6 +29,18 @@ def local_test_launch_spec() -> AssistantRuntimeLaunchSpec:
     model_id = LLMConfig.default_local_model_id()
     config = LLMConfig(model_name=model_id)
     return local_launch_spec(config, "Local runtime ready.")
+
+
+def emit_runtime_ready(worker, launch_spec: AssistantRuntimeLaunchSpec) -> None:
+    worker.runtime_snapshot_changed.emit(
+        AssistantRuntimeSnapshot(
+            phase=AssistantRuntimePhase.READY,
+            initialized=True,
+            backend_mode=launch_spec.backend_mode,
+            model_id=launch_spec.model_id,
+            activation_id=launch_spec.activation_id,
+        )
+    )
 
 
 def acknowledge_generation(worker, generation_id):

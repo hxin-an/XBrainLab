@@ -66,6 +66,7 @@ def test_runtime_readiness_inspects_each_dependency_once(
     config = LLMConfig(
         model_name=PRIMARY_MODEL_ID, cache_dir=str(tmp_path), device="cuda"
     )
+    original_package_check = LLMConfig.missing_local_runtime_packages
     original_cache_check = model_catalog._model_artifacts_complete
     probes = []
 
@@ -73,9 +74,9 @@ def test_runtime_readiness_inspects_each_dependency_once(
         probes.append("cache")
         return original_cache_check(*args, **kwargs)
 
-    def packages(_self):
+    def packages(config):
         probes.append("packages")
-        return []
+        return original_package_check(config)
 
     def fallback(_self):
         probes.append("device")
@@ -195,7 +196,7 @@ def test_cancel_preserves_partial_target_and_unrelated_cache(
     assert installed.read_bytes() == b"installed"
 
 
-def test_success_path_forwards_one_target_aware_terminal_outcome(qtbot) -> None:
+def _observe_download():
     downloader = _FakeDownloader()
     lifecycle = ModelDownloadLifecycle(downloader=downloader)
     terminal_events: list[tuple[bool, str]] = []
@@ -204,6 +205,11 @@ def test_success_path_forwards_one_target_aware_terminal_outcome(qtbot) -> None:
         lambda ok, message: terminal_events.append((ok, message))
     )
     lifecycle.finished.connect(finished_outcomes.append)
+    return downloader, lifecycle, terminal_events, finished_outcomes
+
+
+def test_success_path_forwards_one_target_aware_terminal_outcome(qtbot) -> None:
+    downloader, lifecycle, terminal_events, finished_outcomes = _observe_download()
 
     assert lifecycle.start_download("repo/id", "/cache") is True
     downloader.complete(
@@ -225,14 +231,7 @@ def test_ensure_download_reuses_complete_pinned_cache_without_worker(
 ) -> None:
     model_root = _write_complete_model_cache(tmp_path)
     snapshot = model_root / "snapshots" / PRIMARY_MODEL_REVISION
-    downloader = _FakeDownloader()
-    lifecycle = ModelDownloadLifecycle(downloader=downloader)
-    terminal_events: list[tuple[bool, str]] = []
-    finished_outcomes: list[ModelDownloadOutcome] = []
-    lifecycle.terminal.connect(
-        lambda ok, message: terminal_events.append((ok, message))
-    )
-    lifecycle.finished.connect(finished_outcomes.append)
+    downloader, lifecycle, terminal_events, finished_outcomes = _observe_download()
 
     assert lifecycle.ensure_download(PRIMARY_MODEL_ID, str(tmp_path)) is True
 

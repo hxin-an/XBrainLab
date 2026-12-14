@@ -295,6 +295,17 @@ def test_recovered_valid_envelope_reaches_real_execution_coordinator(
         close_controller_and_wait(controller, qtbot)
 
 
+def _cancel_import_handoff(controller, handoff, qtbot):
+    controller.on_workflow_ui_handoff_resolved(
+        WorkflowUiHandoffResolution.for_request(
+            handoff,
+            status=WorkflowUiHandoffResolutionStatus.CANCELLED,
+            message="Import was cancelled in the existing UI.",
+        )
+    )
+    qtbot.waitUntil(lambda: not controller.is_processing, timeout=3_000)
+
+
 @pytest.mark.parametrize("malformed_count", (0, 1))
 @pytest.mark.parametrize("fenced", (False, True))
 def test_parsed_import_handoff_executes_once_despite_recovery_or_duplicate_finish(
@@ -334,14 +345,7 @@ def test_parsed_import_handoff_executes_once_despite_recovery_or_duplicate_finis
         assert controller._tool_attempt_session.execution_count == 1
         assert len(terminals) == 0
 
-        controller.on_workflow_ui_handoff_resolved(
-            WorkflowUiHandoffResolution.for_request(
-                handoff,
-                status=WorkflowUiHandoffResolutionStatus.CANCELLED,
-                message="Import was cancelled in the existing UI.",
-            )
-        )
-        qtbot.waitUntil(lambda: not controller.is_processing, timeout=3_000)
+        _cancel_import_handoff(controller, handoff, qtbot)
         assert len(terminals) == 1
         assert controller.pending_interactions.workflow_handoff is None
         assert coordinator.commands == ["import_eeg_data"]
@@ -374,14 +378,7 @@ def test_same_import_action_in_three_fresh_turns_never_accumulates_a_loop(
             assert coordinator.commands == ["import_eeg_data"] * generation
             assert controller._tool_attempt_session.execution_count == 1
 
-            controller.on_workflow_ui_handoff_resolved(
-                WorkflowUiHandoffResolution.for_request(
-                    handoff,
-                    status=WorkflowUiHandoffResolutionStatus.CANCELLED,
-                    message="Import was cancelled in the existing UI.",
-                )
-            )
-            qtbot.waitUntil(lambda: not controller.is_processing, timeout=3_000)
+            _cancel_import_handoff(controller, handoff, qtbot)
             assert len(terminals) == generation
 
         assert worker.generation_count == 3

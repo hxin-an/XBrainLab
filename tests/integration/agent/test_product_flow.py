@@ -443,115 +443,91 @@ def test_product_controller_cancel_then_close_publishes_one_terminal(
 
 
 def test_qt_chat_wiring_rejects_prose_prefixed_target_action_without_execution(
-    qtbot,
-    tmp_path: Path,
+    qtbot, product_harness
 ):
     from XBrainLab.ui.chat.message_bubble import MessageBubble
     from XBrainLab.ui.chat.panel import ChatPanel
 
-    with (
-        patch("XBrainLab.llm.agent.controller.AgentWorker", _NoopWorker),
-        patch(
-            "XBrainLab.llm.agent.controller.ProcessRAGRetrieverLifecycle",
-            EmptyRagLifecycle,
+    controller = product_harness.controller
+    generation_events = product_harness.generation_events
+    panel = ChatPanel()
+    qtbot.addWidget(panel)
+    panel.connect_controller(product_harness.chat)
+    product_harness.send("Import EEG data.")
+    product_harness.wait_for_generation_start()
+    controller._generate_response = MagicMock()
+    controller._process_tool_call = MagicMock()
+    generation_id = controller._turn_orchestrator.active_generation_id
+    assert isinstance(generation_id, int)
+    assert not isinstance(generation_id, bool)
+    assert generation_id > 0
+    controller._on_chunk_received(generation_id, "Sure, I will check.\n")
+    controller._on_chunk_received(
+        generation_id,
+        '{"tool_name":"import_',
+    )
+    controller._on_chunk_received(
+        generation_id,
+        'eeg_data","parameters":{}}',
+    )
+
+    assert [
+        (bubble.is_user, bubble.get_text())
+        for bubble in panel.findChildren(MessageBubble)
+        if not bubble.isHidden()
+    ] == [(True, "Import EEG data.")]
+
+    controller._on_generation_finished(generation_id, [])
+    assert generation_events == [
+        AssistantGenerationEvent(
+            generation_id=generation_id,
+            phase=AssistantGenerationEventPhase.STARTED,
         ),
-    ):
-        controller = LLMController(Study())
-        panel = ChatPanel()
-        qtbot.addWidget(panel)
-        history = ChatController()
-        panel.connect_controller(history)
-        controller.response_presentation_ready.connect(
-            lambda presentation: history.add_agent_message(presentation.text)
-        )
-        generation_events: list[AssistantGenerationEvent] = []
-        controller.generation_event.connect(generation_events.append)
+        AssistantGenerationEvent(
+            generation_id=generation_id,
+            phase=AssistantGenerationEventPhase.CHUNK,
+            text="Sure, I will check.\n",
+        ),
+        AssistantGenerationEvent(
+            generation_id=generation_id,
+            phase=AssistantGenerationEventPhase.CHUNK,
+            text='{"tool_name":"import_',
+        ),
+        AssistantGenerationEvent(
+            generation_id=generation_id,
+            phase=AssistantGenerationEventPhase.CHUNK,
+            text='eeg_data","parameters":{}}',
+        ),
+        AssistantGenerationEvent(
+            generation_id=generation_id,
+            phase=AssistantGenerationEventPhase.FINISHED,
+        ),
+    ]
+    response_after_finish = controller.current_response
+    controller._on_chunk_received(generation_id, "stale chunk")
+    controller._on_generation_finished(generation_id, [])
+    controller._on_generation_error(generation_id, "stale error")
+    assert controller.current_response == response_after_finish
+    assert len(generation_events) == 5
+    bubbles = panel.findChildren(MessageBubble)
+    visible_text = "\n".join(
+        bubble.get_text() for bubble in bubbles if not bubble.isHidden()
+    )
 
-        controller.handle_user_turn(
-            AssistantTurnRequest(
-                correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-                text="Import EEG data.",
-            )
-        )
-        qtbot.waitUntil(
-            lambda: (
-                controller._turn_orchestrator.dispatch_phase
-                is AssistantGenerationDispatchPhase.STARTED
-            ),
-            timeout=2_000,
-        )
-        controller._generate_response = MagicMock()
-        controller._process_tool_call = MagicMock()
-        generation_id = controller._turn_orchestrator.active_generation_id
-        assert isinstance(generation_id, int)
-        assert not isinstance(generation_id, bool)
-        assert generation_id > 0
-        controller._on_chunk_received(generation_id, "Sure, I will check.\n")
-        controller._on_chunk_received(
-            generation_id,
-            '{"tool_name":"import_',
-        )
-        controller._on_chunk_received(
-            generation_id,
-            'eeg_data","parameters":{}}',
-        )
-
-        assert not any(
-            bubble.isVisible() for bubble in panel.findChildren(MessageBubble)
-        )
-
-        controller._on_generation_finished(generation_id, [])
-        assert generation_events == [
-            AssistantGenerationEvent(
-                generation_id=generation_id,
-                phase=AssistantGenerationEventPhase.STARTED,
-            ),
-            AssistantGenerationEvent(
-                generation_id=generation_id,
-                phase=AssistantGenerationEventPhase.CHUNK,
-                text="Sure, I will check.\n",
-            ),
-            AssistantGenerationEvent(
-                generation_id=generation_id,
-                phase=AssistantGenerationEventPhase.CHUNK,
-                text='{"tool_name":"import_',
-            ),
-            AssistantGenerationEvent(
-                generation_id=generation_id,
-                phase=AssistantGenerationEventPhase.CHUNK,
-                text='eeg_data","parameters":{}}',
-            ),
-            AssistantGenerationEvent(
-                generation_id=generation_id,
-                phase=AssistantGenerationEventPhase.FINISHED,
-            ),
-        ]
-        response_after_finish = controller.current_response
-        controller._on_chunk_received(generation_id, "stale chunk")
-        controller._on_generation_finished(generation_id, [])
-        controller._on_generation_error(generation_id, "stale error")
-        assert controller.current_response == response_after_finish
-        assert len(generation_events) == 5
-        bubbles = panel.findChildren(MessageBubble)
-        visible_text = "\n".join(
-            bubble.get_text() for bubble in bubbles if not bubble.isHidden()
-        )
-
-        controller._process_tool_call.assert_not_called()
-        controller._generate_response.assert_called_once_with()
-        assert "Sure, I will check" not in visible_text
-        _assert_no_raw_tool_language(visible_text)
-        close_controller_and_wait(controller, qtbot)
+    controller._process_tool_call.assert_not_called()
+    controller._generate_response.assert_called_once_with()
+    assert "Sure, I will check" not in visible_text
+    _assert_no_raw_tool_language(visible_text)
 
 
 def test_local_runtime_disabled_flow_is_user_visible(qtbot):
-    from PyQt6.QtWidgets import QMainWindow
+    from PyQt6.QtWidgets import QMainWindow, QPushButton
 
     from XBrainLab.llm.core.config import LLMConfig
     from XBrainLab.ui.components.agent_manager import AgentManager
 
     main_window = QMainWindow()
-    cast(Any, main_window).ai_btn = MagicMock()
+    cast(Any, main_window).ai_btn = QPushButton(main_window)
     qtbot.addWidget(main_window)
 
     manager = AgentManager(main_window, Study())

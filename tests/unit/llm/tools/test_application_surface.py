@@ -7,6 +7,7 @@ import mne
 import numpy as np
 import pytest
 
+from tests.unit.llm.examples import EXPECTED_CONTROLLER_TOOL_NAMES
 from XBrainLab.backend.application import (
     CommandName,
     QueryStateCommand,
@@ -38,28 +39,7 @@ from XBrainLab.llm.tools.result_contract import ToolCommandResult
 
 
 def test_registry_is_the_complete_runtime_and_prompt_boundary() -> None:
-    expected = frozenset(
-        {
-            "import_eeg_data",
-            "select_channels",
-            "set_montage",
-            "create_epochs",
-            "configure_dataset_split",
-            "select_model",
-            "configure_training",
-            "compute_saliency",
-            "apply_bandpass_filter",
-            "apply_notch_filter",
-            "resample_data",
-            "set_reference",
-            "normalize_data",
-            "start_training",
-            "stop_training",
-            "reset_preprocessing",
-            "clear_training_history",
-            "switch_panel",
-        }
-    )
+    expected = frozenset(EXPECTED_CONTROLLER_TOOL_NAMES)
 
     assert AGENT_ACTION_CONTRACTS.tool_names() == expected
     assert {tool.name for tool in tool_catalog().values()} == expected

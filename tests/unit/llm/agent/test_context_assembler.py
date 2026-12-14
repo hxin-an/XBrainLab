@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests.unit.llm.examples import PRIVATE_DIRECTORY_CASES, with_loaded_recording
 from XBrainLab.backend.application import Command, CommandResult
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.commands import CommandName
@@ -695,20 +696,7 @@ def test_prompt_policy_consolidation_preserves_publication_and_decision_contract
 
 @pytest.mark.parametrize(
     ("private_path", "private_fragments"),
-    (
-        (
-            "/home/alice/Clinical Records/Mary Example",
-            ("Clinical Records", "Mary Example"),
-        ),
-        (
-            r"C:\Users\Alice\Patient Records\Mary Example",
-            ("Patient Records", "Mary Example"),
-        ),
-        (
-            r"\\clinical-nas\EEG Archive\Mary Example",
-            ("EEG Archive", "Mary Example"),
-        ),
-    ),
+    PRIVATE_DIRECTORY_CASES,
 )
 def test_state_card_never_projects_private_directory_path(
     private_path: str,
@@ -1167,20 +1155,7 @@ def test_real_service_prompt_reads_one_committed_publication_generation():
     study = Study()
     service = get_application_service(study)
     empty = ApplicationStateSnapshot.empty()
-    loaded = replace(
-        empty,
-        pipeline_stage="data_loaded",
-        raw=replace(
-            empty.raw,
-            loaded=True,
-            count=1,
-            files=["subject.gdf"],
-        ),
-        active_dataset=replace(
-            empty.active_dataset,
-            has_raw_data=True,
-        ),
-    )
+    loaded = with_loaded_recording(empty)
     service.state_snapshot.build = MagicMock(side_effect=[empty, loaded])
     registry = _tools("import_eeg_data", "apply_bandpass_filter")
 

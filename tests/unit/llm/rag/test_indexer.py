@@ -5,13 +5,14 @@ from unittest.mock import patch
 
 import pytest
 from langchain_core.documents import Document
-from langchain_core.embeddings import Embeddings
 from qdrant_client import QdrantClient
 from qdrant_client.http import models as rest
 
 from XBrainLab.llm.rag.config import RAGConfig
 from XBrainLab.llm.rag.indexer import RAGIndexer
 from XBrainLab.llm.rag.retriever import RAGRetriever
+
+from .support import DeterministicEmbeddings
 
 
 def _proposal(action):
@@ -21,18 +22,10 @@ def _proposal(action):
     }
 
 
-class _DeterministicEmbeddings(Embeddings):
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return [self.embed_query(text) for text in texts]
-
-    def embed_query(self, _text: str) -> list[float]:
-        return [1.0] + [0.0] * (RAGConfig.VECTOR_SIZE - 1)
-
-
 @pytest.fixture
 def in_memory_indexer(tmp_path: Path):
     client = QdrantClient(":memory:")
-    indexer = RAGIndexer(client=client, embeddings=_DeterministicEmbeddings())
+    indexer = RAGIndexer(client=client, embeddings=DeterministicEmbeddings())
     with patch.object(
         RAGConfig,
         "get_index_manifest_path",

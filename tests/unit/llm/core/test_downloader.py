@@ -798,7 +798,12 @@ class TestDownloadWorker:
                 total_cache_bytes=size,
                 available_disk_bytes=10_000_000_000,
             )
-            snapshot = "/cache/pinned-snapshot"
+            snapshot = str(
+                Path("/cache")
+                / "models--ibm-granite--granite-4.0-micro"
+                / "snapshots"
+                / PRIMARY_MODEL_REVISION
+            )
             validate = MagicMock(
                 return_value=model_catalog.ModelCacheValidationResult(
                     ok=valid,
@@ -816,13 +821,8 @@ class TestDownloadWorker:
                 "inspect_model_download_consumption",
                 lambda *args, **kwargs: observation,
             )
-            monkeypatch.setattr(
-                downloader,
-                "model_snapshot_path",
-                lambda *args, **kwargs: Path(snapshot),
-            )
             monkeypatch.setattr(downloader, "validate_downloaded_model_cache", validate)
-            return validate
+            return validate, snapshot
 
         return install
 
@@ -831,25 +831,23 @@ class TestDownloadWorker:
         self, stalled_snapshot, valid
     ):
         worker = DownloadWorker(PRIMARY_MODEL_ID, "/cache")
-        validate = stalled_snapshot(valid)
+        validate, snapshot = stalled_snapshot(valid)
         assert worker._check_consumption_if_due(now=100.0) is True
         assert (
             worker._check_consumption_if_due(now=100.0 + MODEL_DOWNLOAD_INACTIVITY_SEC)
             is False
         )
-        validate.assert_called_once_with(
-            PRIMARY_MODEL_ID, "/cache", str(Path("/cache/pinned-snapshot"))
-        )
+        validate.assert_called_once_with(PRIMARY_MODEL_ID, "/cache", snapshot)
         assert worker._pending_terminal_kind == ("finished" if valid else "failed")
         assert worker._pending_terminal_payload == (
-            "/cache/pinned-snapshot" if valid else MODEL_DOWNLOAD_INACTIVITY_DIAGNOSTIC
+            snapshot if valid else MODEL_DOWNLOAD_INACTIVITY_DIAGNOSTIC
         )
 
     def test_valid_stalled_snapshot_reaps_child_before_success_terminal(
         self, stalled_snapshot, mock_multiprocessing, monkeypatch
     ):
         worker = DownloadWorker(PRIMARY_MODEL_ID, "/cache")
-        stalled_snapshot(True)
+        _, snapshot = stalled_snapshot(True)
         _, process, _ = mock_multiprocessing
         process.is_alive.side_effect = lambda: not process.terminate.called
         monkeypatch.setattr(downloader, "DOWNLOAD_CONSUMPTION_POLL_INTERVAL_SEC", 0.0)
@@ -863,7 +861,7 @@ class TestDownloadWorker:
 
         worker.run()
 
-        assert successes == [("/cache/pinned-snapshot", True, True, None)]
+        assert successes == [(snapshot, True, True, None)]
         process.terminate.assert_called_once_with()
         process.join.assert_called()
         process.close.assert_called_once_with()

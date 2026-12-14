@@ -5,13 +5,13 @@ from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 from tests.qt_lifecycle import close_controller_and_wait
+from tests.unit.llm.examples import generation_request
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.controller import LLMController
 from XBrainLab.llm.agent.response_presentation import AssistantResponsePresentation
 from XBrainLab.llm.agent.turn import (
     AssistantGenerationEvent,
     AssistantGenerationEventPhase,
-    AssistantGenerationRequest,
     AssistantGenerationStopAcknowledgement,
     AssistantGenerationStopRequest,
     AssistantTurnCorrelation,
@@ -20,17 +20,6 @@ from XBrainLab.llm.agent.turn import (
 )
 from XBrainLab.llm.agent.worker import ACTIVE_GENERATION_THREADS, AgentWorker
 from XBrainLab.llm.core.config import LLMConfig
-
-
-def _request(
-    text: str = "hi",
-    *,
-    generation_id: int = 1,
-) -> AssistantGenerationRequest:
-    request = AssistantGenerationRequest.from_messages(
-        [{"role": "user", "content": text}],
-    )
-    return request.correlated(generation_id)
 
 
 def _blocking_generation(timeout):
@@ -97,7 +86,7 @@ class TestAgentWorkerTimeout:
             "XBrainLab.llm.agent.worker.LLMConfig.load_from_file",
             return_value=engine.config,
         ):
-            worker.generate_from_messages(_request("run", generation_id=201))
+            worker.generate_from_messages(generation_request("run", generation_id=201))
             qtbot.waitUntil(started.is_set, timeout=1000)
             active_thread = worker.generation_thread
 
@@ -112,7 +101,7 @@ class TestAgentWorkerTimeout:
             assert not timer.isActive()
             assert generation_errors == []
             assert finished == []
-            worker.generate_from_messages(_request("run", generation_id=202))
+            worker.generate_from_messages(generation_request("run", generation_id=202))
 
             assert worker.generation_thread is active_thread
             assert engine.calls == 1
@@ -130,7 +119,7 @@ class TestAgentWorkerTimeout:
             ]
 
             release.clear()
-            worker.generate_from_messages(_request("run", generation_id=203))
+            worker.generate_from_messages(generation_request("run", generation_id=203))
             qtbot.waitUntil(lambda: engine.calls == 2, timeout=1000)
             retry = worker.generation_thread
             assert retry is not None and retry is not active_thread

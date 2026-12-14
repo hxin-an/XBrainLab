@@ -495,7 +495,8 @@ class TestPerUserSettingsBoundary:
 
 
 class TestLocalRuntimeReadiness:
-    def test_missing_local_runtime_packages(self):
+    @pytest.fixture
+    def missing_packages_config(self):
         cfg = LLMConfig()
         cfg.load_in_4bit = True
 
@@ -505,10 +506,13 @@ class TestLocalRuntimeReadiness:
             if name in {"accelerate", "bitsandbytes"}
             else object(),
         ):
-            assert cfg.missing_local_runtime_packages() == [
-                "accelerate",
-                "bitsandbytes",
-            ]
+            yield cfg
+
+    def test_missing_local_runtime_packages(self, missing_packages_config):
+        assert missing_packages_config.missing_local_runtime_packages() == [
+            "accelerate",
+            "bitsandbytes",
+        ]
 
     def test_local_backend_status_message_ready(self, tmp_path, monkeypatch):
         cfg = LLMConfig()
@@ -540,17 +544,10 @@ class TestLocalRuntimeReadiness:
         assert "Model cache not found" in message
         assert cfg.model_name in message
 
-    def test_local_backend_status_message_missing_packages(self):
-        cfg = LLMConfig()
-        cfg.load_in_4bit = True
-
-        with patch(
-            "XBrainLab.llm.core.config.importlib.util.find_spec",
-            side_effect=lambda name: None
-            if name in {"accelerate", "bitsandbytes"}
-            else object(),
-        ):
-            message = cfg.inspect_local_backend().message
+    def test_local_backend_status_message_missing_packages(
+        self, missing_packages_config
+    ):
+        message = missing_packages_config.inspect_local_backend().message
 
         assert "accelerate, bitsandbytes" in message
         assert "enable local startup" in message

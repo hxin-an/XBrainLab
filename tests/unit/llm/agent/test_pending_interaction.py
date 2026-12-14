@@ -17,7 +17,6 @@ from XBrainLab.llm.agent.pending_interaction import (
     PendingInteractionCoordinator,
 )
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
-    ToolAttemptAction,
     ToolAttemptDecision,
 )
 from XBrainLab.llm.agent.ui_handoff import (
@@ -27,15 +26,13 @@ from XBrainLab.llm.agent.ui_handoff import (
     WorkflowUiHandoffTransitionStatus,
 )
 
+from .controller_support import confirmation_decision
+
 
 def _confirmation_pair(
     command_name: str = "destructive_probe",
 ) -> tuple[ToolAttemptDecision, AgentConfirmationRequest]:
-    decision = ToolAttemptDecision(
-        action=ToolAttemptAction.CONFIRMATION_REQUIRED,
-        command_name=command_name,
-        params={"reason": "test"},
-    )
+    decision = confirmation_decision(command_name, {"reason": "test"})
     request = AgentConfirmationRequest.for_action(
         command_name=command_name,
         params=decision.params,

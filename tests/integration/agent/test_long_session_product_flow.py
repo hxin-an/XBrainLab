@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import pairwise
 from math import ceil
+from operator import attrgetter
 from time import monotonic
 from typing import Any, cast
 
@@ -21,6 +22,7 @@ from PyQt6.QtWidgets import QMainWindow, QPushButton
 
 from tests.integration.agent.runtime_workflow_support import (
     acknowledge_generation,
+    emit_runtime_ready,
     local_test_launch_spec,
 )
 from tests.qt_lifecycle import EmptyRagLifecycle
@@ -42,10 +44,8 @@ from XBrainLab.chat_contract import (
 )
 from XBrainLab.llm.agent.context_encoding import decode_untrusted_context
 from XBrainLab.llm.agent.controller import LLMController
-from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
 from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
-    AssistantRuntimeSnapshot,
 )
 from XBrainLab.llm.agent.turn import (
     AssistantGenerationRequest,
@@ -121,12 +121,13 @@ def _long_session_timing_policy(
 
 class _CountingRag(EmptyRagLifecycle):
     def __init__(self) -> None:
+        super().__init__()
         self.requests = []
 
-    def retrieve(self, turn_id, query, callback, *, allowed_tool_names=None):
-        self.requests.append((query, allowed_tool_names))
+    def retrieve(self, turn_id, query_text, callback, *, allowed_tool_names=None):
+        self.requests.append((query_text, allowed_tool_names))
         return super().retrieve(
-            turn_id, query, callback, allowed_tool_names=allowed_tool_names
+            turn_id, query_text, callback, allowed_tool_names=allowed_tool_names
         )
 
 
@@ -141,15 +142,7 @@ class _DeterministicModelWorker(AgentWorker):
 
     @pyqtSlot(object)
     def initialize_agent(self, launch_spec):
-        self.runtime_snapshot_changed.emit(
-            AssistantRuntimeSnapshot(
-                phase=AssistantRuntimePhase.READY,
-                initialized=True,
-                backend_mode=launch_spec.backend_mode,
-                model_id=launch_spec.model_id,
-                activation_id=launch_spec.activation_id,
-            )
-        )
+        emit_runtime_ready(self, launch_spec)
 
     @pyqtSlot(object)
     def generate_from_messages(self, request: AssistantGenerationRequest) -> None:
@@ -584,16 +577,15 @@ class _ResetPreprocessingProposalWorker(_DeterministicModelWorker):
     proposed_action = "reset_preprocessing"
 
 
-def _prepare_preprocessed_confirmation_state(
-    service: Any,
-    source_path: Any,
-) -> tuple[bytes, Any]:
+def _write_recording(source_path):
     raw = mne.io.RawArray(
         np.zeros((2, 512)),
         mne.create_info(["C3", "C4"], sfreq=256, ch_types="eeg"),
     )
     raw.save(source_path, overwrite=True, verbose=False)
-    source_bytes = source_path.read_bytes()
+
+
+def _import_recording(service, source_path):
     for command in (
         ScanSourceCommand(source_path=str(source_path), source_hint="file"),
         PreviewInterpretationCommand(
@@ -604,9 +596,19 @@ def _prepare_preprocessed_confirmation_state(
         ),
         ValidateInterpretationCommand(),
         ApplyInterpretationCommand(confirmed=True),
-        PreprocessCommand(operation=PreprocessOperation.RESAMPLE, rate=128.0),
     ):
         assert service.execute(command).success is True
+
+
+def _prepare_preprocessed_confirmation_state(
+    service: Any,
+    source_path: Any,
+) -> tuple[bytes, Any]:
+    _write_recording(source_path)
+    source_bytes = source_path.read_bytes()
+    _import_recording(service, source_path)
+    resample = PreprocessCommand(operation=PreprocessOperation.RESAMPLE, rate=128.0)
+    assert service.execute(resample).success is True
     assert len(service.study.loaded_data_list) == 1
     assert len(service.study.preprocessed_data_list) == 1
     assert service.study.loaded_data_list[0].get_mne().info["sfreq"] == 256.0
@@ -641,7 +643,7 @@ def reset_prompt(qtbot, tmp_path):
     controller = LLMController(
         study,
         worker_factory=_ResetPreprocessingProposalWorker,
-        rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, rag_lifecycle),
+        rag_lifecycle=rag_lifecycle,
     )
     worker = controller.worker
     assert isinstance(worker, _ResetPreprocessingProposalWorker)
@@ -660,22 +662,22 @@ def reset_prompt(qtbot, tmp_path):
         qtbot.waitUntil(
             lambda: runtime.current.phase is AssistantRuntimePhase.READY, timeout=2_000
         )
-        assert manager.chat_panel is not None
+        chat = manager.chat_panel
+        assert chat is not None
+        assert manager.chat_dock is not None
         main_window.show()
         manager.chat_dock.show()
-        manager.chat_panel.input_field.setText("Reset preprocessing changes.")
-        manager.chat_panel._on_send()
+        chat.input_field.setText("Reset preprocessing changes.")
+        chat._on_send()
         qtbot.waitUntil(
-            lambda: manager.chat_panel.confirmation_card_widget.isVisible(),
+            lambda: chat.confirmation_card_widget.isVisible(),
             timeout=2_000,
         )
         assert (
             worker.requests[-1].generation_profile
             is GenerationProfile.STRUCTURED_DECISION
         )
-        assert manager.chat_panel.confirmation_card_widget.command_name == (
-            "reset_preprocessing"
-        )
+        assert chat.confirmation_card_widget.command_name == ("reset_preprocessing")
         yield service, manager, runtime, controller, worker, source_bytes, loaded_raw
     finally:
         if manager is not None:
@@ -791,7 +793,7 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
         controller = LLMController(
             study,
             worker_factory=_DeterministicModelWorker,
-            rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, rag_lifecycle),
+            rag_lifecycle=rag_lifecycle,
         )
         worker = controller.worker
         assert isinstance(worker, _DeterministicModelWorker)
@@ -842,11 +844,18 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
         publication_stages: dict[int, str] = {}
         turn_count = 202
         external_data_path = tmp_path / "external-session_raw.fif"
-        raw = mne.io.RawArray(
-            np.zeros((2, 512)),
-            mne.create_info(["C3", "C4"], sfreq=256, ch_types="eeg"),
-        )
-        raw.save(external_data_path, overwrite=True, verbose=False)
+        _write_recording(external_data_path)
+
+        def wait_for_projection(stage: str) -> None:
+            publication = service.get_view_publication()
+            assert publication.state.pipeline_stage == stage
+            qtbot.waitUntil(
+                lambda: manager is not None
+                and manager.assistant_status_projection is not None
+                and manager.assistant_status_projection.publication_revision
+                == publication.revision,
+                timeout=2_000,
+            )
 
         for turn_index in range(turn_count):
             # Start each measurement from a newly delivered tick. Otherwise the
@@ -874,44 +883,12 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
                 text = f"Record a bounded session checkpoint for turn {turn_index}."
 
             if turn_index == turn_count // 4:
-                for command in (
-                    ScanSourceCommand(
-                        source_path=str(external_data_path), source_hint="file"
-                    ),
-                    PreviewInterpretationCommand(
-                        choices={
-                            "selected_eeg_files": [str(external_data_path)],
-                            "skip_labels": True,
-                        }
-                    ),
-                    ValidateInterpretationCommand(),
-                    ApplyInterpretationCommand(confirmed=True),
-                ):
-                    result = service.execute(command)
-                    assert result.success is True
-                publication = service.get_view_publication()
-                assert publication.state.pipeline_stage == "data_loaded"
-                expected_revision = publication.revision
-                qtbot.waitUntil(
-                    lambda expected_revision=expected_revision: manager is not None
-                    and manager.assistant_status_projection is not None
-                    and manager.assistant_status_projection.publication_revision
-                    == expected_revision,
-                    timeout=2_000,
-                )
+                _import_recording(service, external_data_path)
+                wait_for_projection("data_loaded")
             elif turn_index == (turn_count * 3) // 4:
                 result = service.execute(ResetSessionCommand(confirmed=True))
                 assert result.success is True
-                publication = service.get_view_publication()
-                assert publication.state.pipeline_stage == "empty"
-                expected_revision = publication.revision
-                qtbot.waitUntil(
-                    lambda expected_revision=expected_revision: manager is not None
-                    and manager.assistant_status_projection is not None
-                    and manager.assistant_status_projection.publication_revision
-                    == expected_revision,
-                    timeout=2_000,
-                )
+                wait_for_projection("empty")
 
             if turn_index in {turn_count // 3, (turn_count * 2) // 3}:
                 main_window.resize(
@@ -1083,15 +1060,6 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
 
         records = manager.chat_controller.get_typed_history()
         persisted = manager.chat_controller.get_history()
-        layout_bubbles: list[MessageBubble] = []
-        for index in range(manager.chat_panel.transcript_view.content_layout.count()):
-            item = manager.chat_panel.transcript_view.content_layout.itemAt(index)
-            if item is None:
-                continue
-            widget = item.widget()
-            if isinstance(widget, MessageBubble):
-                layout_bubbles.append(widget)
-
         assert len(records) == (
             MAX_CHAT_HISTORY_ROWS
             + turn_count * 2
@@ -1099,30 +1067,19 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
         )
         assert len(records) <= MAX_CHAT_HISTORY_ROWS
         assert len(persisted) == len(records)
-        layout_ids = [bubble.property("chatMessageId") for bubble in layout_bubbles]
+        layout_ids = _layout_bubble_ids(manager.chat_panel)
         record_ids = [record.message_id for record in records]
         assert layout_ids == record_ids
         assert len(layout_ids) == len(set(layout_ids))
         restored = ChatController()
         assert restored.restore_history(persisted) == len(records)
         restored_records = restored.get_typed_history()
-        assert [
-            (
-                record.role,
-                record.content,
-                record.presentation_kind,
-                record.message_id,
-            )
-            for record in restored_records
-        ] == [
-            (
-                record.role,
-                record.content,
-                record.presentation_kind,
-                record.message_id,
-            )
-            for record in records
-        ]
+        persisted_fields = attrgetter(
+            "role", "content", "presentation_kind", "message_id"
+        )
+        assert list(map(persisted_fields, restored_records)) == list(
+            map(persisted_fields, records)
+        )
         assert all(not hasattr(record, "actions") for record in restored_records)
         normalized_persistence = restored.get_history()
         canonical_restore = ChatController()

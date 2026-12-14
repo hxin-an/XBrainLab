@@ -3,15 +3,10 @@
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 
-from tests.integration.agent.deferred_split_support import (
-    build_saved_split_runtime,
-    install_materialized_candidate,
-)
-from XBrainLab.backend.application import ConfigureTrainingCommand
+from tests.split_data import configured_trial_split
 from XBrainLab.backend.application import training_service as training_service_module
 from XBrainLab.backend.application.resource_guard import ResourcePreflightResult
 from XBrainLab.backend.application.resource_preflight import (
@@ -119,23 +114,11 @@ def _training_receipt_runtime(
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[
     Study,
-    ToolAttemptCoordinator,
     ToolAttemptDecision,
     _TrainingProbe,
 ]:
     study = Study()
-    service, epoch = build_saved_split_runtime(study)
-    install_materialized_candidate(study, epoch)
-    configured = service.execute(
-        ConfigureTrainingCommand(
-            model_name="EEGNet",
-            epoch=1,
-            batch_size=2,
-            learning_rate=0.001,
-            device="cpu",
-        )
-    )
-    assert configured.ok is True
+    service = configured_trial_split(study, training_mode="individual")
     probe = _TrainingProbe(service.training_runtime)
     service.training_commands = TrainingCommandService(
         training=probe,
@@ -198,22 +181,16 @@ def _training_receipt_runtime(
     pending = ToolAttemptCoordinator.resource_confirmation(initial, first)
     assert pending is not None
     assert pending.action is ToolAttemptAction.CONFIRMATION_REQUIRED
-    coordinator = ToolAttemptCoordinator(
-        registry=MagicMock(),
-        verifier=MagicMock(),
-        context_source=context_source,
-    )
-    return study, coordinator, pending, probe
+    return study, pending, probe
 
 
 def _execute_training_replay(
     study: Study,
-    coordinator: ToolAttemptCoordinator,
     pending: ToolAttemptDecision,
 ) -> ToolCommandResult:
     context = pending.context
     assert context is not None
-    params = coordinator.approved_params(pending)
+    params = ToolAttemptCoordinator.approved_params(pending)
     result = execute_application_tool_command(
         study,
         "start_training",
@@ -228,9 +205,9 @@ def _execute_training_replay(
 def test_agent_start_training_replays_matching_preflight_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    study, coordinator, pending, probe = _training_receipt_runtime(monkeypatch)
+    study, pending, probe = _training_receipt_runtime(monkeypatch)
 
-    result = _execute_training_replay(study, coordinator, pending)
+    result = _execute_training_replay(study, pending)
 
     assert result.ok
     assert (
@@ -239,7 +216,7 @@ def test_agent_start_training_replays_matching_preflight_once(
     assert result.diagnostics["training_trainer_identity"] == probe.trainer_identity
     assert probe.start_count == 1
 
-    replayed = _execute_training_replay(study, coordinator, pending)
+    replayed = _execute_training_replay(study, pending)
 
     assert replayed.error_type == "confirmation_required"
     assert probe.start_count == 1
@@ -250,7 +227,7 @@ def test_agent_start_training_rejects_stale_receipt_before_execution(
     monkeypatch: pytest.MonkeyPatch,
     change: str,
 ) -> None:
-    study, coordinator, pending, probe = _training_receipt_runtime(monkeypatch)
+    study, pending, probe = _training_receipt_runtime(monkeypatch)
     old_receipt = _required_receipt(pending)
     if change == "configuration":
         option = study.training_option
@@ -260,7 +237,7 @@ def test_agent_start_training_rejects_stale_receipt_before_execution(
     else:
         probe.preflight_revision += 1
 
-    result = _execute_training_replay(study, coordinator, pending)
+    result = _execute_training_replay(study, pending)
 
     assert result.error_type == "confirmation_required"
     assert probe.start_count == 0
@@ -287,7 +264,7 @@ def test_agent_start_training_rejects_stale_receipt_before_execution(
 def test_agent_training_confirmation_never_bypasses_blocking_preflight(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    study, coordinator, pending, probe = _training_receipt_runtime(monkeypatch)
+    study, pending, probe = _training_receipt_runtime(monkeypatch)
     monkeypatch.setattr(
         training_service_module,
         "check_training_resource_preflight",
@@ -298,7 +275,7 @@ def test_agent_training_confirmation_never_bypasses_blocking_preflight(
         ),
     )
 
-    result = _execute_training_replay(study, coordinator, pending)
+    result = _execute_training_replay(study, pending)
 
     assert result.error_type == "precondition"
     assert "exceeds available GPU memory" in result.message

@@ -578,6 +578,20 @@ def test_partial_cache_never_bypasses_download_estimate(
     assert "already cached" not in result.message
 
 
+def _assert_total_limit_rejected(empty_plan, result, *, current_bytes):
+    assert empty_plan.ok is True
+    assert result.estimated_download_bytes == empty_plan.estimated_download_bytes
+    assert result.current_cache_bytes == current_bytes
+    assert result.projected_cache_bytes == (
+        result.current_cache_bytes + result.estimated_download_bytes
+    )
+    assert result.current_cache_bytes < result.max_total_cache_bytes
+    assert result.estimated_download_bytes <= result.max_total_cache_bytes
+    assert result.ok is False
+    assert result.projected_cache_bytes > result.max_total_cache_bytes
+    assert "would raise" in result.message
+
+
 def test_large_partial_cache_cannot_bypass_total_limit(tmp_path: Path) -> None:
     repo_id = PRIMARY_MODEL_ID
     cache_dir = tmp_path / "models"
@@ -590,17 +604,7 @@ def test_large_partial_cache_cannot_bypass_total_limit(tmp_path: Path) -> None:
 
     result = plan_model_download(repo_id, str(cache_dir), max_total_cache_gb=quota_gb)
 
-    assert empty_plan.ok is True
-    assert result.estimated_download_bytes == empty_plan.estimated_download_bytes
-    assert result.current_cache_bytes == 302
-    assert result.projected_cache_bytes == (
-        result.current_cache_bytes + result.estimated_download_bytes
-    )
-    assert result.current_cache_bytes < result.max_total_cache_bytes
-    assert result.estimated_download_bytes <= result.max_total_cache_bytes
-    assert result.ok is False
-    assert result.projected_cache_bytes > result.max_total_cache_bytes
-    assert "would raise" in result.message
+    _assert_total_limit_rejected(empty_plan, result, current_bytes=302)
 
 
 def test_download_preflight_blocks_total_cache_over_limit(tmp_path: Path):
@@ -617,17 +621,7 @@ def test_download_preflight_blocks_total_cache_over_limit(tmp_path: Path):
         max_total_cache_gb=quota_gb,
     )
 
-    assert empty_plan.ok is True
-    assert result.estimated_download_bytes == empty_plan.estimated_download_bytes
-    assert result.current_cache_bytes == 300
-    assert result.projected_cache_bytes == (
-        result.current_cache_bytes + result.estimated_download_bytes
-    )
-    assert result.current_cache_bytes < result.max_total_cache_bytes
-    assert result.estimated_download_bytes <= result.max_total_cache_bytes
-    assert result.ok is False
-    assert result.projected_cache_bytes > result.max_total_cache_bytes
-    assert "would raise" in result.message
+    _assert_total_limit_rejected(empty_plan, result, current_bytes=300)
     assert str(blocked_cache) in result.cleanup_candidates
     assert disallowed_cache_candidates(str(cache_dir)) == [str(blocked_cache)]
 

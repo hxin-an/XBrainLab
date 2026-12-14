@@ -12,18 +12,7 @@ import XBrainLab.llm.rag.config as rag_config_module
 from XBrainLab.llm.rag.config import RAGConfig
 from XBrainLab.llm.rag.retriever import RAGRetriever
 
-
-def _write_embedding_snapshot(cache_dir: Path) -> Path:
-    snapshot = RAGConfig.embedding_snapshot_path(cache_dir)
-    snapshot.mkdir(parents=True)
-    (snapshot / "config.json").write_text("{}", encoding="utf-8")
-    (snapshot / "modules.json").write_text("[]", encoding="utf-8")
-    (snapshot / "tokenizer_config.json").write_text("{}", encoding="utf-8")
-    (snapshot / "model.safetensors").write_bytes(b"weights")
-    pooling = snapshot / "1_Pooling"
-    pooling.mkdir()
-    (pooling / "config.json").write_text("{}", encoding="utf-8")
-    return snapshot
+from .support import write_embedding_snapshot
 
 
 def test_embedding_identity_is_exact_pinned_and_auditable() -> None:
@@ -76,7 +65,7 @@ def test_rag_paths_use_the_explicit_per_user_cache_boundary(tmp_path: Path) -> N
 def test_runtime_embedding_constructor_uses_verified_local_snapshot(
     tmp_path: Path,
 ) -> None:
-    _write_embedding_snapshot(tmp_path)
+    write_embedding_snapshot(tmp_path)
 
     with (
         patch.object(RAGConfig, "get_embedding_cache_path", return_value=str(tmp_path)),

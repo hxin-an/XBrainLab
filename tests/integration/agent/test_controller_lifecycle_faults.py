@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from PyQt6 import sip
@@ -18,7 +18,6 @@ from tests.integration.agent.runtime_workflow_support import local_test_launch_s
 from tests.qt_lifecycle import EmptyRagLifecycle
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.controller import LLMController
-from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
 from XBrainLab.llm.agent.response_presentation import AssistantResponseKind
 from XBrainLab.llm.agent.runtime_state import AssistantRuntimePhase
 from XBrainLab.llm.agent.turn import (
@@ -46,9 +45,7 @@ _RAG_CONTEXT = "EEG band context from the retriever."
 
 
 class _RagWithContext(EmptyRagLifecycle):
-    def retrieve(self, turn_id, query, callback, *, allowed_tool_names=None) -> bool:
-        callback(turn_id, query, _RAG_CONTEXT, "")
-        return True
+    context = _RAG_CONTEXT
 
 
 class _InMemoryEngine:
@@ -105,7 +102,7 @@ def _running_lifecycle(
     lifecycle = AssistantRuntimeLifecycle(
         study,
         controller_factory=lambda owner: LLMController(
-            owner, rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, rag_factory())
+            owner, rag_lifecycle=rag_factory()
         ),
     )
     manager = None
@@ -344,6 +341,17 @@ def test_moved_controller_stop_and_late_generation_cannot_finish_next_turn(
             event.set()
 
 
+def _observe_assistant_replies(manager):
+    replies = []
+
+    def capture(record):
+        if record.role.value == "assistant":
+            replies.append(record.content)
+
+    manager.chat_controller.message_record_added.connect(capture)
+    return replies
+
+
 def test_manager_queued_controller_slot_exception_releases_and_next_turn_succeeds(
     manager_lifecycle_harness,
     qtbot,
@@ -355,12 +363,7 @@ def test_manager_queued_controller_slot_exception_releases_and_next_turn_succeed
     delivery_threads: list[QThread] = []
     uncaught: list[BaseException] = []
     terminals: list[AssistantTurnTerminal] = []
-    visible_errors: list[str] = []
-    original_add_agent_message = manager.chat_controller.add_agent_message
-
-    def _capture_agent_message(message: str, *args: Any, **kwargs: Any) -> object:
-        visible_errors.append(message)
-        return original_add_agent_message(message, *args, **kwargs)
+    visible_errors = _observe_assistant_replies(manager)
 
     def _fail_first_delivery(payload: object):
         nonlocal attempts
@@ -377,11 +380,6 @@ def test_manager_queued_controller_slot_exception_releases_and_next_turn_succeed
         sys,
         "excepthook",
         lambda _type, value, _traceback: uncaught.append(value),
-    )
-    monkeypatch.setattr(
-        manager.chat_controller,
-        "add_agent_message",
-        _capture_agent_message,
     )
     lifecycle.turn_finished.connect(terminals.append)
     command_thread = lifecycle.dispatcher.command_thread
@@ -466,13 +464,9 @@ def test_manager_delivery_watchdog_fences_retry_until_terminal_exactly_once(
     assert bridge is not None
     lifecycle._turn_delivery_timeout_ms = 50
     terminals: list[AssistantTurnTerminal] = []
-    visible_errors: list[str] = []
     uncaught: list[BaseException] = []
-    original_add_agent_message = manager.chat_controller.add_agent_message
 
-    def _capture_agent_message(message: str, *args: Any, **kwargs: Any) -> object:
-        visible_errors.append(message)
-        return original_add_agent_message(message, *args, **kwargs)
+    visible_errors = _observe_assistant_replies(manager)
 
     def _accept_without_terminal(
         request: object,
@@ -487,11 +481,6 @@ def test_manager_delivery_watchdog_fences_retry_until_terminal_exactly_once(
         raise RuntimeError("fault injection: queued acknowledgement handler failed")
 
     monkeypatch.setattr(controller, "handle_user_turn", _accept_without_terminal)
-    monkeypatch.setattr(
-        manager.chat_controller,
-        "add_agent_message",
-        _capture_agent_message,
-    )
     monkeypatch.setattr(
         sys,
         "excepthook",
@@ -563,18 +552,6 @@ def test_manager_delivery_watchdog_fences_retry_until_terminal_exactly_once(
     engine = worker.engine
     assert engine is not None
 
-    def _valid_recovery_response(
-        _messages: list[dict[str, Any]],
-        *,
-        profile: Any,
-    ):
-        del profile
-        yield (
-            '{"tool_name":"respond_to_user","parameters":'
-            '{"message":"Transport recovered."}}'
-        )
-
-    monkeypatch.setattr(engine, "generate_stream", _valid_recovery_response)
     monkeypatch.setattr(controller, "handle_user_turn", original_handler)
     lifecycle._turn_delivery_timeout_ms = lifecycle.DEFAULT_TURN_DELIVERY_TIMEOUT_MS
     manager.handle_user_input("Complete a request after transport recovery.")
@@ -589,6 +566,7 @@ def test_manager_delivery_watchdog_fences_retry_until_terminal_exactly_once(
     )
     _assert_released(manager, lifecycle)
     assert len(visible_errors) == 2
+    assert "Recovered assistant response." in visible_errors[1]
 
 
 def test_manager_controller_turn_setup_exception_releases_and_retries(

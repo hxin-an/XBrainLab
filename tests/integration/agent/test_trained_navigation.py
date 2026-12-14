@@ -30,7 +30,7 @@ _TIMEOUT_MS = 20_000
 @pytest.fixture
 def trained_runtime(qtbot, monkeypatch, tmp_path):
     with _runtime_harness(
-        qtbot, monkeypatch, use_real_workflow_router=True, use_real_main_window=True
+        qtbot, monkeypatch, tmp_path, use_real_main_window=True
     ) as harness:
         _release_initial_load(qtbot, harness)
         service = get_application_service(harness.study)

@@ -3,7 +3,6 @@ from collections.abc import Iterator
 from contextlib import suppress
 from copy import deepcopy
 from threading import Event
-from typing import cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -11,11 +10,11 @@ from PyQt6 import sip
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
 from tests.qt_lifecycle import EmptyRagLifecycle
+from tests.unit.llm.examples import EXPECTED_CONTROLLER_TOOL_NAMES
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assembler import ContextAssembler, PromptToolPublication
 from XBrainLab.llm.agent.assistant_activity import AssistantTurnActivityPhase
 from XBrainLab.llm.agent.controller import LLMController
-from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
 from XBrainLab.llm.agent.response_presentation import AssistantResponseKind
 from XBrainLab.llm.agent.turn import (
     AssistantGenerationDispatchAcknowledgement,
@@ -30,27 +29,6 @@ from XBrainLab.llm.agent.turn import (
 )
 from XBrainLab.llm.agent.verifier import VerificationLayer, VerificationResult
 from XBrainLab.llm.agent.worker import AgentWorker
-
-EXPECTED_CONTROLLER_TOOL_NAMES = (
-    "import_eeg_data",
-    "select_channels",
-    "set_montage",
-    "create_epochs",
-    "configure_dataset_split",
-    "select_model",
-    "configure_training",
-    "compute_saliency",
-    "apply_bandpass_filter",
-    "apply_notch_filter",
-    "resample_data",
-    "set_reference",
-    "normalize_data",
-    "start_training",
-    "stop_training",
-    "reset_preprocessing",
-    "clear_training_history",
-    "switch_panel",
-)
 
 
 class _LateGenerationEmitter(QThread):
@@ -101,11 +79,7 @@ class _DelayedStopAcknowledgementEmitter(QThread):
 @pytest.fixture
 def controller(qtbot) -> Iterator[LLMController]:
     """Run integration assertions against the real QObject worker lifecycle."""
-    lifecycle = EmptyRagLifecycle()
-    instance = LLMController(
-        Study(),
-        rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, lifecycle),
-    )
+    instance = LLMController(Study(), rag_lifecycle=EmptyRagLifecycle())
     worker = instance.worker
     worker_thread = instance.worker_thread
 
@@ -215,6 +189,15 @@ def pending_model_request(controller, qtbot):
     return request, dispatched[0].generation_id
 
 
+def _dispatch(worker, generation_id, *phases):
+    for phase in phases:
+        worker.generation_dispatch_acknowledged.emit(
+            AssistantGenerationDispatchAcknowledgement(
+                generation_id=generation_id, phase=phase
+            )
+        )
+
+
 def test_dispatch_accepts_only_ordered_acknowledgements_for_active_turn(
     controller, pending_model_request
 ):
@@ -239,19 +222,12 @@ def test_dispatch_accepts_only_ordered_acknowledgements_for_active_turn(
     assert controller.history == [{"role": "user", "content": request.text}]
     assert not responses
 
-    def dispatch(id_, phase):
-        worker.generation_dispatch_acknowledged.emit(
-            AssistantGenerationDispatchAcknowledgement(generation_id=id_, phase=phase)
-        )
-
     accepted = AssistantGenerationDispatchPhase.ACCEPTED
     started = AssistantGenerationDispatchPhase.STARTED
-    dispatch(generation_id + 1, accepted)
-    dispatch(generation_id + 1, started)
-    dispatch(generation_id, started)
+    _dispatch(worker, generation_id + 1, accepted, started)
+    _dispatch(worker, generation_id, started)
     assert not events
-    for phase in (accepted, accepted, started, started):
-        dispatch(generation_id, phase)
+    _dispatch(worker, generation_id, accepted, accepted, started, started)
     assert [(e.generation_id, e.phase) for e in events] == [
         (generation_id, AssistantGenerationEventPhase.STARTED)
     ]
@@ -294,15 +270,12 @@ def test_stop_waits_for_worker_ack_and_publishes_once(
         )
     )
     assert statuses[-1] == "Stopping..."
-    for phase in (
+    _dispatch(
+        worker,
+        generation_id,
         AssistantGenerationDispatchPhase.ACCEPTED,
         AssistantGenerationDispatchPhase.STARTED,
-    ):
-        worker.generation_dispatch_acknowledged.emit(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=generation_id, phase=phase
-            )
-        )
+    )
     worker.generation_chunk_received.emit(generation_id, "late text")
 
     def emit_terminal(kind):
@@ -547,13 +520,7 @@ def test_controller_verification_flow_rejection(controller: LLMController) -> No
     assert "Safety Violation" in last_msg["content"]
 
 
-@pytest.mark.parametrize("during_format_recovery", (False, True))
-def test_late_generation_events_cannot_mutate_the_next_host_turn(
-    controller: LLMController,
-    qtbot,
-    during_format_recovery: bool,
-) -> None:
-    """A queued native turn-A terminal cannot attach itself to active turn B."""
+def _start_observed_turn(controller, qtbot, text):
     controller._sig_dispatch_generation.disconnect()
     generation_requests = []
     controller.sig_generate.connect(generation_requests.append)
@@ -563,10 +530,30 @@ def test_late_generation_events_cannot_mutate_the_next_host_turn(
     controller.handle_user_turn(
         AssistantTurnRequest(
             correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-            text="summarize the current dataset",
+            text=text,
         )
     )
     qtbot.waitUntil(lambda: len(generation_requests) == 1, timeout=2_000)
+    return generation_requests, terminals
+
+
+def _assert_only_first_turn_cancelled(controller, terminals, generation_b):
+    assert controller.is_processing is True
+    assert controller._turn_orchestrator.correlation == AssistantTurnCorrelation(2, 2)
+    assert controller._turn_orchestrator.active_generation_id == generation_b
+    assert [(item.turn_id, item.outcome) for item in terminals] == [(1, "cancelled")]
+
+
+@pytest.mark.parametrize("during_format_recovery", (False, True))
+def test_late_generation_events_cannot_mutate_the_next_host_turn(
+    controller: LLMController,
+    qtbot,
+    during_format_recovery: bool,
+) -> None:
+    """A queued native turn-A terminal cannot attach itself to active turn B."""
+    generation_requests, terminals = _start_observed_turn(
+        controller, qtbot, "summarize the current dataset"
+    )
     if during_format_recovery:
         controller.current_response = '{"tool_name":"import_eeg_data"}'
         controller._on_generation_finished(generation_requests[0].generation_id, [])
@@ -617,14 +604,7 @@ def test_late_generation_events_cannot_mutate_the_next_host_turn(
         assert controller.history == before_history
         assert controller._tool_attempt_session.execution_count == before_tool_count
         assert controller.pending_interactions.has_pending is False
-        assert controller.is_processing is True
-        assert controller._turn_orchestrator.correlation == AssistantTurnCorrelation(
-            2, 2
-        )
-        assert controller._turn_orchestrator.active_generation_id == generation_b
-        assert [(item.turn_id, item.outcome) for item in terminals] == [
-            (1, "cancelled")
-        ]
+        _assert_only_first_turn_cancelled(controller, terminals, generation_b)
     finally:
         release_late_a.set()
         emitter.wait(2_000)
@@ -638,19 +618,9 @@ def test_delayed_duplicate_stop_ack_for_a_cannot_affect_active_or_stopping_b(
     qtbot,
 ) -> None:
     """Exercise A/B stop correlation through real QObject/QThread signal routing."""
-    controller._sig_dispatch_generation.disconnect()
-    generation_requests = []
-    controller.sig_generate.connect(generation_requests.append)
-    terminals = []
-    controller.turn_finished.connect(terminals.append)
-
-    controller.handle_user_turn(
-        AssistantTurnRequest(
-            correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-            text="Compare alpha and beta EEG rhythms",
-        )
+    generation_requests, terminals = _start_observed_turn(
+        controller, qtbot, "Compare alpha and beta EEG rhythms"
     )
-    qtbot.waitUntil(lambda: len(generation_requests) == 1, timeout=2_000)
     generation_a = generation_requests[-1].generation_id
 
     controller.stop_generation()
@@ -692,12 +662,7 @@ def test_delayed_duplicate_stop_ack_for_a_cannot_affect_active_or_stopping_b(
         qtbot.waitUntil(lambda: not active_emitter.isRunning(), timeout=2_000)
         qtbot.wait(25)
 
-        assert controller.is_processing is True
-        assert controller._turn_orchestrator.correlation == AssistantTurnCorrelation(
-            2, 2
-        )
-        assert controller._turn_orchestrator.active_generation_id == generation_b
-        assert len(terminals) == 1
+        _assert_only_first_turn_cancelled(controller, terminals, generation_b)
 
         controller.stop_generation()
         qtbot.waitUntil(lambda: len(delayed_b_acks) == 1, timeout=2_000)
@@ -727,14 +692,7 @@ def test_delayed_duplicate_stop_ack_for_a_cannot_affect_active_or_stopping_b(
         )
         qtbot.wait(25)
 
-        assert controller.is_processing is True
-        assert controller._turn_orchestrator.correlation == AssistantTurnCorrelation(
-            2, 2
-        )
-        assert controller._turn_orchestrator.active_generation_id == generation_b
-        assert [(item.turn_id, item.outcome) for item in terminals] == [
-            (1, "cancelled")
-        ]
+        _assert_only_first_turn_cancelled(controller, terminals, generation_b)
 
         completion_release = Event()
         completion_emitter = _DelayedStopAcknowledgementEmitter(

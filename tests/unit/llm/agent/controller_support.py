@@ -1,6 +1,18 @@
 """Deterministic retrieval and shutdown observation for real Qt controllers."""
 
 from collections.abc import Callable
+from typing import Any
+
+from XBrainLab.llm.agent.tool_attempt_coordinator import (
+    ToolAttemptAction,
+    ToolAttemptDecision,
+)
+
+
+def confirmation_decision(name: str, params: dict[str, Any]) -> ToolAttemptDecision:
+    return ToolAttemptDecision(
+        action=ToolAttemptAction.CONFIRMATION_REQUIRED, command_name=name, params=params
+    )
 
 
 def observe_shutdown(controller):

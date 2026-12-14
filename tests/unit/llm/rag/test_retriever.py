@@ -6,11 +6,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from qdrant_client import QdrantClient
 
 from XBrainLab.llm.rag.bm25 import BM25Index
 from XBrainLab.llm.rag.config import RAGConfig
 from XBrainLab.llm.rag.indexer import RAGIndexer
 from XBrainLab.llm.rag.retriever import RAGRetriever
+
+from .support import DeterministicEmbeddings, write_embedding_snapshot
 
 
 @pytest.fixture
@@ -80,22 +83,23 @@ def test_get_similar_examples_empty(mock_retriever):
     assert mock_retriever.get_similar_examples("query") == ""
 
 
+class _ObservedClient(QdrantClient):
+    """Track only this client's releases, including failed initialization."""
+
+    close_count = 0
+
+    def close(self, *args, **kwargs):
+        super().close(*args, **kwargs)
+        self.close_count += 1
+
+
 @pytest.fixture
-def offline_index(monkeypatch):
-    """Run real corpus verification and BM25 without vector storage or downloads."""
-    monkeypatch.setattr(RAGConfig, "embedding_cache_ready", lambda: True)
-    monkeypatch.setattr(RAGRetriever, "_create_embeddings", staticmethod(object))
-    clients = []
-
-    def create_client():
-        client = MagicMock(spec=["close"])
-        clients.append(client)
-        return client
-
-    monkeypatch.setattr(RAGRetriever, "_create_client", staticmethod(create_client))
-    index = MagicMock()
-    monkeypatch.setattr(RAGIndexer, "index_data", index)
-    return clients, index
+def offline_index(tmp_path, monkeypatch):
+    """Use a real pinned snapshot layout, local Qdrant and deterministic vectors."""
+    monkeypatch.setenv("XBRAINLAB_RAG_CACHE_DIR", str(tmp_path / "rag"))
+    write_embedding_snapshot(tmp_path / "rag" / "models")
+    assert RAGConfig.embedding_cache_ready()
+    return tmp_path / "rag"
 
 
 def test_indexes_share_one_verified_corpus_even_when_file_is_replaced(
@@ -111,17 +115,29 @@ def test_indexes_share_one_verified_corpus_even_when_file_is_replaced(
     )
     dense = []
 
-    def replace_after_index(docs):
-        dense.extend(doc.page_content for doc in docs)
-        path.write_bytes(b"[]")
+    class ReplaceAfterEmbedding(DeterministicEmbeddings):
+        def embed_documents(self, texts):
+            vectors = super().embed_documents(texts)
+            dense.extend(texts)
+            path.write_bytes(b"[]")
+            return vectors
 
-    _, index = offline_index
-    index.side_effect = replace_after_index
+    monkeypatch.setattr(
+        RAGRetriever, "_create_embeddings", staticmethod(ReplaceAfterEmbedding)
+    )
     retriever = RAGRetriever()
     try:
         retriever.initialize()
         assert retriever.is_initialized
         assert dense == [first["input"]]
+        assert retriever.client is not None
+        assert retriever.bm25_index is not None
+        assert (
+            retriever.client.count(
+                collection_name=RAGConfig.COLLECTION_NAME, exact=True
+            ).count
+            == 1
+        )
         assert retriever.bm25_index.doc_count == len(dense)
         assert retriever.bm25_index.query(first["input"])[0][1] == first["id"]
     finally:
@@ -141,23 +157,30 @@ def test_indexes_share_one_verified_corpus_even_when_file_is_replaced(
 def test_sparse_failure_is_not_misreported_as_successful_hybrid(
     dense_only, offline_index
 ):
-    with patch.object(
-        BM25Index, "add_document", side_effect=RuntimeError("sparse failed")
-    ) as sparse:
+    client = _ObservedClient(path=RAGConfig.get_storage_path())
+    with (
+        patch.object(
+            BM25Index, "add_document", side_effect=RuntimeError("sparse failed")
+        ) as sparse,
+        patch.object(RAGRetriever, "_create_embeddings", DeterministicEmbeddings),
+        patch.object(RAGRetriever, "_create_client", return_value=client),
+    ):
         retriever = RAGRetriever(dense_only=dense_only)
-        clients, index = offline_index
         retriever.initialize()
-        [client] = clients
         try:
             if dense_only:
                 sparse.assert_not_called()
-                index.assert_called_once()
                 assert retriever.is_initialized
+                assert retriever.client is client
+                assert client.count(
+                    collection_name=RAGConfig.COLLECTION_NAME, exact=True
+                ).count == len(RAGIndexer.load_gold_set())
                 assert retriever.bm25_index is None
+                assert client.close_count == 0
             else:
                 sparse.assert_called_once()
                 assert not retriever.is_initialized
-                client.close.assert_called_once_with()
+                assert client.close_count == 1
         finally:
             retriever.close()
 
@@ -306,18 +329,24 @@ def test_initialize_failure_remains_unavailable_and_closes_created_client(
     offline_index,
 ):
     retriever = RAGRetriever()
-    clients, index = offline_index
-    index.side_effect = RuntimeError("index inspection failed")
-    retriever.initialize()
-    [client] = clients
-
+    client = _ObservedClient(path=RAGConfig.get_storage_path())
+    with (
+        patch.object(RAGRetriever, "_create_embeddings", DeterministicEmbeddings),
+        patch.object(
+            RAGIndexer,
+            "index_data",
+            side_effect=RuntimeError("index inspection failed"),
+        ) as index,
+        patch.object(RAGRetriever, "_create_client", return_value=client),
+    ):
+        retriever.initialize()
     index.assert_called_once()
     assert retriever.is_initialized is False
     assert retriever.client is None
     assert retriever.bm25_index is None
     assert retriever.embeddings is None
     assert retriever.get_similar_examples("inspect the dataset") == ""
-    client.close.assert_called_once_with()
+    assert client.close_count == 1
 
 
 def test_retrieval_failure_propagates_and_releases_lifecycle_lease(mock_retriever):
@@ -333,29 +362,26 @@ def test_retrieval_failure_propagates_and_releases_lifecycle_lease(mock_retrieve
     client.close.assert_called_once_with()
 
 
-def test_close_fences_in_flight_initialize_and_prevents_resource_republish():
+def test_close_fences_in_flight_initialize_and_prevents_resource_republish(
+    offline_index,
+):
     """Closing during init must prevent late-published clients/vector stores."""
     constructor_entered = threading.Event()
     release_constructor = threading.Event()
     created_clients = []
 
-    class _FakeClient:
-        def __init__(self, path: str) -> None:
-            self.closed = False
-            created_clients.append(self)
-            constructor_entered.set()
-            assert release_constructor.wait(timeout=2)
-
-        def close(self) -> None:
-            self.closed = True
+    def delayed_client():
+        client = _ObservedClient(":memory:")
+        created_clients.append(client)
+        constructor_entered.set()
+        assert release_constructor.wait(timeout=5)
+        return client
 
     retriever = RAGRetriever()
 
     with (
-        patch("langchain_huggingface.HuggingFaceEmbeddings"),
-        patch("qdrant_client.QdrantClient", _FakeClient),
-        patch.object(RAGIndexer, "index_data"),
-        patch.object(RAGConfig, "embedding_cache_ready", return_value=True),
+        patch.object(RAGRetriever, "_create_embeddings", DeterministicEmbeddings),
+        patch.object(RAGRetriever, "_create_client", staticmethod(delayed_client)),
     ):
         init_thread = threading.Thread(target=retriever.initialize)
         init_thread.start()
@@ -363,11 +389,11 @@ def test_close_fences_in_flight_initialize_and_prevents_resource_republish():
 
         retriever.close()
         release_constructor.set()
-        init_thread.join(timeout=2)
+        init_thread.join(timeout=10)
 
     assert not init_thread.is_alive()
     assert len(created_clients) == 1
-    assert created_clients[0].closed
+    assert created_clients[0].close_count == 1
     assert retriever.client is None
     assert retriever.bm25_index is None
     assert retriever.embeddings is None
@@ -375,7 +401,7 @@ def test_close_fences_in_flight_initialize_and_prevents_resource_republish():
     assert retriever.get_similar_examples("query") == ""
 
 
-def test_concurrent_initialize_has_single_initializer():
+def test_concurrent_initialize_has_single_initializer(offline_index):
     """Only one thread may perform RAG initialization work."""
     constructor_entered = threading.Event()
     release_constructor = threading.Event()
@@ -388,23 +414,25 @@ def test_concurrent_initialize_has_single_initializer():
             embedding_constructor_count += 1
         constructor_entered.set()
         assert release_constructor.wait(timeout=2)
-        return object()
+        return DeterministicEmbeddings()
 
     retriever = RAGRetriever()
     threads = [threading.Thread(target=retriever.initialize) for _ in range(4)]
 
     with (
-        patch("langchain_huggingface.HuggingFaceEmbeddings", _fake_embeddings),
-        patch("qdrant_client.QdrantClient") as mock_client_cls,
-        patch.object(RAGIndexer, "index_data"),
-        patch.object(RAGConfig, "embedding_cache_ready", return_value=True),
+        patch.object(
+            RAGRetriever, "_create_embeddings", staticmethod(_fake_embeddings)
+        ),
+        patch.object(
+            RAGRetriever, "_create_client", side_effect=lambda: QdrantClient(":memory:")
+        ) as mock_client_cls,
     ):
         for thread in threads:
             thread.start()
         assert constructor_entered.wait(timeout=2)
         release_constructor.set()
         for thread in threads:
-            thread.join(timeout=2)
+            thread.join(timeout=10)
 
     assert all(not thread.is_alive() for thread in threads)
     assert embedding_constructor_count == 1
