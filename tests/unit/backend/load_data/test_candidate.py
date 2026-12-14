@@ -568,7 +568,7 @@ def test_internal_event_confirmation_requires_complete_consistent_decisions(
     decision,
 ):
     stub_internal_event_counts(monkeypatch, {"768": 36, "769": 18, "1023": 6})
-    choices = {"label_carrier": "embedded_events"}
+    choices: dict[str, object] = {"label_carrier": "embedded_events"}
     if selected is not None:
         names = {"769": "Left hand", "stale-removed": "Stale class"}
         classes = {code: names[code] for code in selected}
@@ -780,45 +780,25 @@ def test_external_mat_decisions_do_not_require_internal_event_roles(
         },
     )
     scan = _recordings("/data/A01T.gdf", labels=[label_path], metadata=[])
-    complete_choices = {
-        "label_carrier_choices": {
-            str(label_path): {
-                "label_field": "classlabel",
-                "anchor": "768",
-                "placement_method": "eeg_event",
-                "value_decisions": {
-                    "1": _class_value_decision("left hand"),
-                    "2": _class_value_decision("right hand"),
-                },
-            }
-        }
-    }
 
-    complete = build_interpretation_candidate(
-        candidate_id="candidate-complete-external-mat",
-        scan=scan,
-        choices=complete_choices,
-    )
-    partial = build_interpretation_candidate(
-        candidate_id="candidate-partial-external-mat",
-        scan=scan,
-        choices={
-            "label_carrier_choices": {
-                str(label_path): {
-                    **complete_choices["label_carrier_choices"][str(label_path)],
-                    "value_decisions": {
-                        "1": _class_value_decision("left hand"),
-                        "2": {
-                            "role": "stimulus",
-                            "keep_event": True,
-                            "use_as_class": True,
-                            "class_name": "",
-                        },
-                    },
-                }
-            }
-        },
-    )
+    def review_classes(candidate_id, second_class):
+        carrier = {
+            "label_field": "classlabel",
+            "anchor": "768",
+            "placement_method": "eeg_event",
+            "value_decisions": {
+                "1": _class_value_decision("left hand"),
+                "2": _class_value_decision(second_class),
+            },
+        }
+        return build_interpretation_candidate(
+            candidate_id=candidate_id,
+            scan=scan,
+            choices={"label_carrier_choices": {str(label_path): carrier}},
+        )
+
+    complete = review_classes("candidate-complete-external-mat", "right hand")
+    partial = review_classes("candidate-partial-external-mat", "")
 
     generic_internal_confirmation = (
         "Confirm which events are trial anchors, class cues, responses, artifacts, "
@@ -957,14 +937,12 @@ def test_duplicate_basename_recipe_selection_is_ambiguous_and_blocks_import():
     saved = "/recipe/old/run_raw.fif"
     scanned = ["/scan/site-a/run_raw.fif", "/scan/site-b/run_raw.fif"]
     scan = _recordings(*scanned, bids={"is_bids": False}, metadata=[])
-    scope = resolve_interpretation_resource_scope(
-        scan,
-        {"recipe_id": "recipe-1", "selected_eeg_files": [saved]},
-    )
+    choices = {"recipe_id": "recipe-1", "selected_eeg_files": [saved]}
+    scope = resolve_interpretation_resource_scope(scan, choices)
     candidate = build_interpretation_candidate(
         candidate_id="candidate-ambiguous",
         scan=scan,
-        choices={"recipe_id": "recipe-1", "selected_eeg_files": [saved]},
+        choices=choices,
     )
     preview = build_interpretation_preview(
         preview_id="preview-ambiguous",
@@ -1202,16 +1180,7 @@ def test_selected_recordings_keep_their_own_metadata_and_edits():
         "/data/sub-02/run_raw.fif",
         "/data/other_raw.fif",
     ]
-    metadata = [
-        FileMetadataResolution(
-            file=path,
-            subject=_field("subject", str(index)),
-            session=_field("session", "01"),
-            task=_field("task", "mi"),
-            run=_field("run", "1"),
-        )
-        for index, path in enumerate(paths)
-    ]
+    metadata = [_mi_metadata(path, str(index)) for index, path in enumerate(paths)]
     scan = _scan(
         eeg_files=paths,
         metadata=metadata,
@@ -1237,6 +1206,10 @@ def test_selected_recordings_keep_their_own_metadata_and_edits():
         },
     )
     assert [row.subject.value for row in edited.metadata] == ["edited", "1", "2"]
+    assert edited.metadata[0].subject.recipe_trace == ["metadata_override:subject"]
+    assert edited.metadata[0].session == metadata[0].session
+    assert metadata[0].subject.value == "0"
+    assert not metadata[0].subject.recipe_trace
 
 
 def test_candidate_only_requires_subject_metadata_confirmation():
@@ -1393,11 +1366,9 @@ def test_build_interpretation_candidate_skip_labels_suppresses_external_carriers
     assert candidate.internal_event_selection == {}
     assert candidate.run_event_mappings == {}
     assert candidate.confirmation_items == []
-    assert "choices:skip_labels" in candidate.recipe_trace
-    assert "choices:label_carrier" not in candidate.recipe_trace
-    assert "choices:class_map" not in candidate.recipe_trace
-    assert "choices:event_roles" not in candidate.recipe_trace
-    assert "choices:label_carriers" not in candidate.recipe_trace
+    assert [
+        entry for entry in candidate.recipe_trace if entry.startswith("choices:")
+    ] == ["choices:skip_labels"]
 
 
 @pytest.mark.parametrize("basename", [False, True])
@@ -1411,11 +1382,7 @@ def test_build_interpretation_candidate_remaps_saved_label_carrier_choices(
         encoding="utf-8",
     )
     candidate = _candidate(
-        _scan(
-            label_carriers=[str(renamed)],
-            label_carrier_sources={str(renamed): "auto"},
-            bids={"is_bids": True, "events_files": [str(renamed)]},
-        ),
+        _events_scan(renamed, label_carrier_sources={str(renamed): "auto"}),
         choices={
             "recipe_id": "recipe-1",
             "required_label_carriers": [str(original)],

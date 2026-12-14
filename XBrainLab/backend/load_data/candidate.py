@@ -35,8 +35,8 @@ from .label_carriers import (
 )
 from .label_carriers import review_label_carriers
 from .metadata import (
+    NEEDS_CONFIRMATION,
     FileMetadataResolution,
-    MetadataFieldResolution,
     bids_scope_summary,
 )
 from .pairing import resolve_label_file_pairing
@@ -295,21 +295,14 @@ def build_interpretation_candidate(
         for path, match in zip(known_eeg_files, eeg_matches, strict=True)
         if not match.accepted
     }
-    run_event_mappings = (
-        {}
-        if label_mode == "skip"
-        else nested_string_mapping(
-            _remapped_per_file_choices(
-                choices.get("run_event_mappings"),
-                {**eeg_file_remap, **carrier_remap},
-                unavailable=unavailable,
-                known_paths=[
-                    *known_eeg_files,
-                    *(required_carriers or scan.label_carriers),
-                ],
-            )
+    run_event_mappings = {}
+    if label_mode != "skip":
+        run_event_mappings = _remapped_per_file_choices(
+            choices.get("run_event_mappings"),
+            {**eeg_file_remap, **carrier_remap},
+            unavailable=unavailable,
+            known_paths=[*known_eeg_files, *(required_carriers or scan.label_carriers)],
         )
-    )
     metadata = _selected_metadata(
         scan.metadata,
         selected_files if selection else None,
@@ -441,10 +434,9 @@ def build_interpretation_candidate(
     confirmation_items.extend(
         f"Confirm {item.subject.field} metadata for {Path(item.file).name}."
         for item in metadata
-        if item.subject.decision == "needs_confirmation"
+        if item.subject.decision == NEEDS_CONFIRMATION
     )
 
-    confirmation_items = sorted(set(confirmation_items))
     if not missing_selected_files and pairing and not pairing.complete:
         blocked_reasons.append(pairing.blocking_reason())
 
@@ -496,7 +488,7 @@ def build_interpretation_candidate(
         metadata=metadata,
         format_capabilities=[dict(item) for item in scan.format_capabilities],
         warnings=warnings,
-        confirmation_items=confirmation_items,
+        confirmation_items=sorted(set(confirmation_items)),
         blocked_reasons=sorted(set(blocked_reasons)),
         choices=choices,
         content_identity=content_identity,
@@ -512,7 +504,7 @@ def build_interpretation_candidate(
 def _selected_metadata(
     metadata: list[FileMetadataResolution],
     selected_files: list[str] | None,
-    overrides_payload: Any,
+    overrides_payload: dict[str, dict[str, str]],
 ) -> list[FileMetadataResolution]:
     """Bind overrides only after restricting metadata to selected recordings."""
     if selected_files is not None:
@@ -524,27 +516,11 @@ def _selected_metadata(
             if normalized_path_identity(item.file) in selected
             or item.file in short_keys
         ]
-    if not isinstance(overrides_payload, dict) or not overrides_payload:
-        return list(metadata) if selected_files is None else metadata
-    normalized_overrides = bind_file_choices(
-        nested_string_mapping(overrides_payload), (item.file for item in metadata)
-    )
-    result: list[FileMetadataResolution] = []
-    for item in metadata:
-        field_overrides = normalized_overrides.get(item.file)
-        if not field_overrides:
-            result.append(item)
-            continue
-        result.append(
-            FileMetadataResolution(
-                file=item.file,
-                subject=_override_field(item.subject, field_overrides),
-                session=_override_field(item.session, field_overrides),
-                task=_override_field(item.task, field_overrides),
-                run=_override_field(item.run, field_overrides),
-            )
-        )
-    return result
+    overrides = bind_file_choices(overrides_payload, (item.file for item in metadata))
+    return [
+        item.with_overrides(overrides[item.file]) if item.file in overrides else item
+        for item in metadata
+    ]
 
 
 def _bids_for_selected_scope(
@@ -685,25 +661,6 @@ def _label_carrier_plan_messages(
     return list(warnings), blockers
 
 
-def _override_field(
-    field: MetadataFieldResolution,
-    overrides: dict[str, str],
-) -> MetadataFieldResolution:
-    value = overrides.get(field.field)
-    if value is None:
-        return field
-    trace = [*field.recipe_trace, f"metadata_override:{field.field}"]
-    return MetadataFieldResolution(
-        field=field.field,
-        value=value,
-        source="user_override",
-        decision="safe",
-        reason="User confirmed this value in the Data Interpretation wizard.",
-        override=value,
-        recipe_trace=trace,
-    )
-
-
 def _event_evidence(
     files: list[str],
     choices: dict[str, Any],
@@ -774,9 +731,9 @@ def _remapped_per_file_choices(
     *,
     known_paths: list[str],
     unavailable: set[str],
-) -> Any:
+) -> dict[str, dict[str, str]]:
     if not isinstance(payload, dict) or not (remap or unavailable):
-        return payload
+        return nested_string_mapping(payload)
     keys = [str(key) for key in payload]
     ambiguous = {
         match.requested
@@ -797,7 +754,7 @@ def _remapped_per_file_choices(
             result.setdefault(mapped, fields)
         elif mapped:
             result[mapped] = fields
-    return result
+    return nested_string_mapping(result)
 
 
 def _reviewable_carrier_choices(

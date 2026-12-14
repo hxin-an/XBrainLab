@@ -1,3 +1,4 @@
+import json
 from typing import Any
 
 import pytest
@@ -19,7 +20,7 @@ from XBrainLab.backend.load_data.review import (
     target_step_for_interpretation_text,
     validate_interpretation_candidate,
 )
-from XBrainLab.backend.load_data.scan import ScanResult
+from XBrainLab.backend.load_data.scan import ScanPreflightScope, ScanResult
 
 
 def _candidate(**overrides) -> InterpretationCandidate:
@@ -107,32 +108,18 @@ def test_build_interpretation_preview_serializes_review_payload():
 
 
 def test_build_interpretation_preview_describes_selected_file_scope():
+    selected = ["/data/A01T.gdf", "/data/A02T.gdf", "/data/A03T.gdf"]
     preview = build_interpretation_preview(
         preview_id="preview-1",
         candidate=_candidate(
             source_kind="folder",
-            selected_eeg_files=[
-                "/data/A01T.gdf",
-                "/data/A02T.gdf",
-                "/data/A03T.gdf",
-            ],
-            choices={
-                "selected_eeg_files": [
-                    "/data/A01T.gdf",
-                    "/data/A02T.gdf",
-                    "/data/A03T.gdf",
-                ],
-            },
+            selected_eeg_files=selected.copy(),
+            choices={"selected_eeg_files": selected.copy()},
         ),
     )
-
     assert preview.file_count == 3
     assert preview.source_selection == "3 selected file(s)"
-    assert preview.selected_eeg_files == [
-        "/data/A01T.gdf",
-        "/data/A02T.gdf",
-        "/data/A03T.gdf",
-    ]
+    assert preview.selected_eeg_files == selected
 
 
 def test_build_interpretation_preview_summarizes_recipe_reload_diff():
@@ -141,14 +128,12 @@ def test_build_interpretation_preview_summarizes_recipe_reload_diff():
         source_kind="folder",
         recipe_id="recipe-1",
         source_path="/data",
-        selected_eeg_files=[
-            " /data/sub-01.fif ",
-            "",
-            None,
-            "/data/sub-01.fif",
-            "/data/missing.fif",
-        ],
-        label_carriers=[None, " /data/old_events.tsv ", "/data/old_events.tsv", ""],
+        selected_eeg_files=json.loads(
+            '[" /data/sub-01.fif ", "", null, "/data/sub-01.fif", "/data/missing.fif"]'
+        ),
+        label_carriers=json.loads(
+            '[null, " /data/old_events.tsv ", "/data/old_events.tsv", ""]'
+        ),
         metadata=[],
         event_roles={"trial_type": "class cue"},
         class_map={"1": "left"},
@@ -157,14 +142,12 @@ def test_build_interpretation_preview_summarizes_recipe_reload_diff():
     scan = ScanResult(
         scan_id="scan",
         source_path="/data",
-        eeg_files=[
-            None,
-            " /data/sub-01.fif ",
-            "/data/sub-02.fif",
-            "/data/sub-02.fif",
-            "",
-        ],
-        label_carriers=[" /data/events.tsv ", "", None, "/data/events.tsv"],
+        eeg_files=json.loads(
+            '[null, " /data/sub-01.fif ", "/data/sub-02.fif", "/data/sub-02.fif", ""]'
+        ),
+        label_carriers=json.loads(
+            '[" /data/events.tsv ", "", null, "/data/events.tsv"]'
+        ),
     )
 
     preview = build_interpretation_preview(
@@ -283,6 +266,36 @@ def test_recipe_reload_duplicate_basename_preserves_full_identity_and_remap_opti
             ],
         }
     ]
+
+
+def test_recipe_reload_discovery_does_not_reselect_a_removed_recording():
+    removed = "/data/removed.fif"
+    kept = "/data/kept.fif"
+    preview = build_interpretation_preview(
+        preview_id="preview",
+        candidate=_candidate(choices={"recipe_id": "saved"}, selected_eeg_files=[kept]),
+        scan=ScanResult(scan_id="scan", source_path="/data", eeg_files=[kept]),
+        remap_scan=ScanPreflightScope(
+            source_path="/data",
+            source_hint="auto",
+            source_kind="folder",
+            scan_root="/data",
+            eeg_files=[kept, removed],
+        ),
+        recipe=ImportRecipe(
+            recipe_id="saved",
+            interpretation_id="review",
+            source_path="/data",
+            source_kind="folder",
+            selected_eeg_files=[removed],
+        ),
+    )
+    summary = preview.recipe_reload_summary
+    assert summary["status"] == "needs_review"
+    assert summary["eeg_file_remap_options"] == []
+    assert summary["diff_rows"][0]["detail"] == (
+        "Matched 0 saved file(s). Missing from scan: removed.fif. New in scan: kept.fif."
+    )
 
 
 def test_validate_interpretation_candidate_needs_confirmation_and_blocked():

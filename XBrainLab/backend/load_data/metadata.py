@@ -7,10 +7,10 @@ import json
 import re
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dc_field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from .bids_resources import is_bids_events_name
 from .parsed_cache import (
@@ -79,6 +79,29 @@ class FileMetadataResolution:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    def with_overrides(self, values: dict[str, str]) -> FileMetadataResolution:
+        """Keep the scan's provenance and trace each explicit user decision."""
+
+        def resolve(name: str) -> MetadataFieldResolution:
+            original: MetadataFieldResolution = getattr(self, name)
+            value = values.get(original.field)
+            if value is None:
+                return original
+            return replace(
+                original,
+                value=value,
+                source="user_override",
+                decision=SAFE,
+                reason="User confirmed this value in the Data Interpretation wizard.",
+                override=value,
+                recipe_trace=[
+                    *original.recipe_trace,
+                    f"metadata_override:{original.field}",
+                ],
+            )
+
+        return _recording_metadata(self.file, resolve)
+
 
 def metadata_for_file(
     path: Path,
@@ -88,12 +111,21 @@ def metadata_for_file(
     """Resolve subject/session/task/run metadata for one EEG source file."""
     rel_text = relative_text(path, scan_root)
     is_bids = source_kind == "bids" or "sub-" in rel_text
+    return _recording_metadata(
+        str(path), lambda name: field_resolution(name, path, rel_text, is_bids)
+    )
+
+
+def _recording_metadata(
+    file: str, resolve: Callable[[str], MetadataFieldResolution]
+) -> FileMetadataResolution:
+    """Resolve the same fields in order for scans, recipe reloads and edits."""
     return FileMetadataResolution(
-        file=str(path),
-        subject=field_resolution("subject", path, rel_text, is_bids),
-        session=field_resolution("session", path, rel_text, is_bids),
-        task=field_resolution("task", path, rel_text, is_bids),
-        run=field_resolution("run", path, rel_text, is_bids),
+        file=file,
+        subject=resolve("subject"),
+        session=resolve("session"),
+        task=resolve("task"),
+        run=resolve("run"),
     )
 
 
@@ -208,9 +240,7 @@ def bids_summary(
         available_metadata,
         containment_root=bids_root,
     )
-    channels_files = _unique_paths(
-        row.get("channels_file") for row in layout if row.get("channels_file")
-    )
+    channels_files = _unique_paths(row.get("channels_file") for row in layout)
     checkpoint()
     participants: list[dict[str, str]] = []
     dataset: dict[str, Any] = {}
@@ -352,12 +382,8 @@ def bids_scope_summary(
         **_entity_summary(rows),
         "datatypes": _unique_strings(row.get("datatype") for row in rows),
         "eeg_files": [str(row.get("file")) for row in rows if row.get("file")],
-        "events_files": _unique_paths(
-            row.get("events_file") for row in rows if row.get("events_file")
-        ),
-        "channels_files": _unique_paths(
-            row.get("channels_file") for row in rows if row.get("channels_file")
-        ),
+        "events_files": _unique_paths(row.get("events_file") for row in rows),
+        "channels_files": _unique_paths(row.get("channels_file") for row in rows),
     }
 
 
@@ -508,18 +534,8 @@ def _restrict_bids_layout_to_admitted_files(
 
 
 def _unique_paths(values: Iterable[Any]) -> list[str]:
-    result: list[str] = []
-    seen: set[str] = set()
-    for value in values:
-        text = str(value or "").strip()
-        if not text:
-            continue
-        normalized = str(Path(text).resolve())
-        if normalized in seen:
-            continue
-        seen.add(normalized)
-        result.append(normalized)
-    return result
+    paths = (str(value or "").strip() for value in values)
+    return list(dict.fromkeys(str(Path(path).resolve()) for path in paths if path))
 
 
 def _unique_strings(values: Iterable[Any]) -> list[str]:
@@ -568,18 +584,9 @@ def relative_text(path: Path, root: Path) -> str:
 
 def file_metadata_from_dict(payload: dict[str, Any]) -> FileMetadataResolution:
     """Build file metadata resolution from serialized recipe payload."""
-    return FileMetadataResolution(
-        file=str(payload.get("file", "")),
-        subject=field_from_dict(
-            cast(dict[str, Any], payload.get("subject", {})),
-            "subject",
-        ),
-        session=field_from_dict(
-            cast(dict[str, Any], payload.get("session", {})),
-            "session",
-        ),
-        task=field_from_dict(cast(dict[str, Any], payload.get("task", {})), "task"),
-        run=field_from_dict(cast(dict[str, Any], payload.get("run", {})), "run"),
+    return _recording_metadata(
+        str(payload.get("file", "")),
+        lambda name: field_from_dict(payload.get(name, {}), name),
     )
 
 

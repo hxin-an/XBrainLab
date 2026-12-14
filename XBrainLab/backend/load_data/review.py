@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, dataclass
 from dataclasses import field as dc_field
 from pathlib import Path
@@ -93,16 +94,6 @@ def build_interpretation_preview(
     summary = (
         f"Found {file_count} EEG file(s) and {label_count} label/event carrier(s)."
     )
-    metadata_preview = [
-        {
-            "file": Path(item.file).name,
-            "subject": item.subject.to_dict(),
-            "session": item.session.to_dict(),
-            "task": item.task.to_dict(),
-            "run": item.run.to_dict(),
-        }
-        for item in candidate.metadata
-    ]
     return InterpretationPreview(
         preview_id=preview_id,
         candidate_id=candidate.candidate_id,
@@ -113,7 +104,10 @@ def build_interpretation_preview(
         selected_eeg_files=list(candidate.selected_eeg_files),
         action_items=_build_action_items(candidate),
         label_carrier_preview=project_label_carrier_plan(candidate.label_carrier_plan),
-        metadata_preview=metadata_preview,
+        metadata_preview=[
+            {**item.to_dict(), "file": Path(item.file).name}
+            for item in candidate.metadata
+        ],
         format_capabilities=[dict(item) for item in candidate.format_capabilities],
         warnings=list(candidate.warnings),
         confirmation_items=list(candidate.confirmation_items),
@@ -164,60 +158,56 @@ def validate_interpretation_candidate(
     identity_error = (
         _review_content_identity_error(candidate) if recheck_content_identity else None
     )
-    identity_reasons = [str(identity_error)] if identity_error is not None else []
-    if candidate.blocked_reasons or identity_reasons:
-        blocked_reasons = [*candidate.blocked_reasons, *identity_reasons]
-        action_items = _build_action_items(candidate)
-        if identity_error is not None:
-            action_items.append(
-                _action_item(
-                    issue=str(identity_error),
-                    impact=(
-                        "The reviewed label/event content is no longer the content "
-                        "that would be imported."
-                    ),
-                    next_action=(
-                        "Preview and review the label source again before import."
-                    ),
-                    target_step="Load Labels",
-                    severity="blocked",
-                )
+    blockers = list(candidate.blocked_reasons)
+    actions = _build_action_items(candidate)
+    if identity_error is not None:
+        issue = str(identity_error)
+        blockers.append(issue)
+        actions.append(
+            _action_item(
+                issue=issue,
+                impact=(
+                    "The reviewed label/event content is no longer the content "
+                    "that would be imported."
+                ),
+                next_action="Preview and review the label source again before import.",
+                target_step="Load Labels",
+                severity="blocked",
             )
-        return ValidationDecision(
-            candidate_id=candidate.candidate_id,
-            decision="blocked",
-            reasons=["Interpretation cannot be applied until blockers are resolved."],
-            warnings=list(candidate.warnings),
-            blocked_reasons=list(dict.fromkeys(blocked_reasons)),
-            downstream_impacts=[
-                "Preprocessing, EEG epoch creation, dataset generation, and training "
-                "remain blocked.",
-            ],
-            action_items=_dedupe_action_items(action_items),
         )
-    if candidate.confirmation_items:
-        return ValidationDecision(
-            candidate_id=candidate.candidate_id,
-            decision="needs_confirmation",
-            reasons=["Candidate has reviewable semantic choices."],
-            warnings=list(candidate.warnings),
-            required_confirmations=list(candidate.confirmation_items),
-            downstream_impacts=[
-                "Downstream workflow remains blocked until the interpretation "
-                "is confirmed and applied.",
-            ],
-            action_items=_build_action_items(candidate),
+        actions = _dedupe_action_items(actions)
+
+    if blockers:
+        decision = "blocked"
+        reason = "Interpretation cannot be applied until blockers are resolved."
+        impact = (
+            "Preprocessing, EEG epoch creation, dataset generation, and training "
+            "remain blocked."
         )
+    elif candidate.confirmation_items:
+        decision = "needs_confirmation"
+        reason = "Candidate has reviewable semantic choices."
+        impact = (
+            "Downstream workflow remains blocked until the interpretation "
+            "is confirmed and applied."
+        )
+    else:
+        decision = "safe"
+        reason = "Source files and required metadata are sufficient for apply."
+        impact = (
+            "Applied interpretation becomes the source truth for preprocessing, "
+            "EEG epoching, dataset generation, training, and saliency."
+        )
+
     return ValidationDecision(
         candidate_id=candidate.candidate_id,
-        decision="safe",
-        reasons=["Source files and required metadata are sufficient for apply."],
+        decision=decision,
+        reasons=[reason],
         warnings=list(candidate.warnings),
-        downstream_impacts=[
-            "Applied interpretation becomes the source truth for preprocessing, "
-            "EEG epoching, dataset generation, training, and saliency.",
-        ],
-        action_items=_build_action_items(candidate),
+        required_confirmations=[] if blockers else list(candidate.confirmation_items),
+        blocked_reasons=list(dict.fromkeys(blockers)),
+        downstream_impacts=[impact],
+        action_items=actions,
     )
 
 
@@ -244,25 +234,12 @@ def _review_content_identity_error(
 
 
 def _build_action_items(candidate: InterpretationCandidate) -> list[dict[str, str]]:
-    items: list[dict[str, str]] = []
-    choices = candidate.choices
-    skip_labels = bool(choices.get("skip_labels"))
-    event_value_items = _event_value_decision_action_items(candidate)
-    items.extend(event_value_items)
-    blocked_reasons = choice_strings(candidate.blocked_reasons)
-    confirmation_items = choice_strings(candidate.confirmation_items)
-    if event_value_items:
-        blocked_reasons = [
-            reason
-            for reason in blocked_reasons
-            if not _is_event_value_consequence(reason)
-        ]
-        confirmation_items = [
-            item for item in confirmation_items if not _is_event_value_consequence(item)
-        ]
-
-    items.extend(
-        [
+    items = _event_value_decision_action_items(candidate)
+    has_unresolved_values = bool(items)
+    for reason in choice_strings(candidate.blocked_reasons):
+        if has_unresolved_values and _is_event_value_consequence(reason):
+            continue
+        items.append(
             _action_item(
                 issue=reason,
                 impact="This import cannot be applied until the issue is fixed.",
@@ -270,14 +247,13 @@ def _build_action_items(candidate: InterpretationCandidate) -> list[dict[str, st
                 target_step=target_step_for_interpretation_text(reason),
                 severity="blocked",
             )
-            for reason in blocked_reasons
-        ]
-    )
-    items.extend(
-        [_confirmation_action_item(confirmation) for confirmation in confirmation_items]
-    )
-    items.extend(
-        [
+        )
+    for confirmation in choice_strings(candidate.confirmation_items):
+        if has_unresolved_values and _is_event_value_consequence(confirmation):
+            continue
+        items.append(_confirmation_action_item(confirmation))
+    for warning in choice_strings(candidate.warnings):
+        items.append(
             _action_item(
                 issue=warning,
                 impact=(
@@ -291,12 +267,9 @@ def _build_action_items(candidate: InterpretationCandidate) -> list[dict[str, st
                 target_step=target_step_for_interpretation_text(warning),
                 severity="warning",
             )
-            for warning in choice_strings(candidate.warnings)
-        ]
-    )
+        )
 
-    label_carriers = list(candidate.label_carriers)
-    if not label_carriers and skip_labels:
+    if not candidate.label_carriers and candidate.choices.get("skip_labels"):
         items.append(
             _action_item(
                 issue="Labels skipped for now.",
@@ -312,7 +285,7 @@ def _build_action_items(candidate: InterpretationCandidate) -> list[dict[str, st
                 severity="limited",
             )
         )
-    elif not label_carriers and not _uses_internal_event_labels(candidate):
+    elif not candidate.label_carriers and not _uses_internal_event_labels(candidate):
         items.append(
             _action_item(
                 issue="No external label file or folder is attached.",
@@ -543,18 +516,72 @@ def _recipe_reload_summary(
     else:
         message = "Saved recipe source was rescanned before validation."
     available = remap_scan or scan
+    saved_files = _raw_paths(recipe.selected_eeg_files) if recipe else []
     saved_carriers = required_label_carriers_from_recipe(recipe)
-    available_files = _raw_paths(available.eeg_files) if available else []
-    available_carriers = _raw_paths(available.label_carriers) if available else []
-    diff_rows = _recipe_reload_diff_rows(
-        recipe=recipe,
-        available_carriers=available_carriers,
-        available_files=available_files,
-        saved_carriers=saved_carriers,
-        scan=scan,
-        candidate=candidate,
-        reapplied_choice_types=reapplied,
+    current_files = _raw_paths(scan.eeg_files if scan else candidate.selected_eeg_files)
+    current_carriers = _raw_paths(
+        scan.label_carriers if scan else candidate.label_carriers
     )
+
+    def review_paths(saved: list[str], current: list[str], discovered: list[str]):
+        # A wider discovery may offer replacements, but a deselected recording
+        # must not count as a match in the active scan.
+        matches = resolve_required_paths(saved, discovered)
+        options = _replacement_options(matches=matches, current=discovered)
+        if discovered != current:
+            matches = resolve_required_paths(
+                saved, discovered if scan else current, active=current
+            )
+        return matches, options
+
+    files, file_options = review_paths(
+        saved_files, current_files, _raw_paths(available.eeg_files) if available else []
+    )
+    carriers, carrier_options = review_paths(
+        saved_carriers,
+        current_carriers,
+        _raw_paths(available.label_carriers) if available else [],
+    )
+    diff_rows = [
+        _path_diff_row(
+            item="EEG files",
+            matches=files,
+            current=current_files,
+            saved_label="saved file",
+        )
+    ]
+    if saved_carriers or current_carriers:
+        diff_rows.append(
+            _path_diff_row(
+                item="Label carriers",
+                matches=carriers,
+                current=current_carriers,
+                saved_label="saved carrier",
+            )
+        )
+    if reapplied:
+        diff_rows.append(
+            {
+                "item": "Saved choices",
+                "status": "Reapplied",
+                "detail": ", ".join(reapplied) + ".",
+            }
+        )
+    if recipe and recipe.content_identity and candidate.content_identity:
+        matched = recipe.content_identity.get(
+            "scope_sha256"
+        ) == candidate.content_identity.get("scope_sha256")
+        diff_rows.append(
+            {
+                "item": "Reviewed label content",
+                "status": "Matched" if matched else "Changed",
+                "detail": (
+                    "Label/event carrier content matches the saved recipe."
+                    if matched
+                    else "Label/event carrier content changed and requires review."
+                ),
+            }
+        )
     changed = any(row.get("status") == "Changed" for row in diff_rows)
     return {
         "recipe_id": recipe_id,
@@ -562,16 +589,8 @@ def _recipe_reload_summary(
         "reapplied_choice_types": reapplied,
         "message": message,
         "diff_rows": diff_rows,
-        "eeg_file_remap_options": _replacement_options(
-            matches=resolve_required_paths(
-                _raw_paths(recipe.selected_eeg_files) if recipe else [], available_files
-            ),
-            current=available_files,
-        ),
-        "label_carrier_remap_options": _replacement_options(
-            matches=resolve_required_paths(saved_carriers, available_carriers),
-            current=available_carriers,
-        ),
+        "eeg_file_remap_options": file_options,
+        "label_carrier_remap_options": carrier_options,
     }
 
 
@@ -608,78 +627,6 @@ def _raw_paths(values: list[str]) -> list[str]:
     return list(dict.fromkeys(path for path in paths if path))
 
 
-def _recipe_reload_diff_rows(
-    *,
-    recipe: ImportRecipe | None,
-    available_carriers: list[str],
-    available_files: list[str],
-    saved_carriers: list[str],
-    scan: ScanResult | None,
-    candidate: InterpretationCandidate,
-    reapplied_choice_types: list[str],
-) -> list[dict[str, str]]:
-    rows: list[dict[str, str]] = []
-    saved_files = _raw_paths(recipe.selected_eeg_files if recipe is not None else [])
-    current_files = _raw_paths(
-        scan.eeg_files if scan is not None else candidate.selected_eeg_files
-    )
-    rows.append(
-        _path_diff_row(
-            item="EEG files",
-            matches=resolve_required_paths(
-                saved_files,
-                available_files if scan is not None else current_files,
-                active=current_files,
-            ),
-            current=current_files,
-            saved_label="saved file",
-        )
-    )
-
-    current_carriers = _raw_paths(
-        scan.label_carriers if scan is not None else candidate.label_carriers
-    )
-    if saved_carriers or current_carriers:
-        rows.append(
-            _path_diff_row(
-                item="Label carriers",
-                matches=resolve_required_paths(
-                    saved_carriers,
-                    available_carriers if scan is not None else current_carriers,
-                    active=current_carriers,
-                ),
-                current=current_carriers,
-                saved_label="saved carrier",
-            )
-        )
-    if reapplied_choice_types:
-        rows.append(
-            {
-                "item": "Saved choices",
-                "status": "Reapplied",
-                "detail": ", ".join(reapplied_choice_types) + ".",
-            }
-        )
-    saved_identity = recipe.content_identity if recipe is not None else {}
-    current_identity = candidate.content_identity
-    if saved_identity and current_identity:
-        matched = saved_identity.get("scope_sha256") == current_identity.get(
-            "scope_sha256"
-        )
-        rows.append(
-            {
-                "item": "Reviewed label content",
-                "status": "Matched" if matched else "Changed",
-                "detail": (
-                    "Label/event carrier content matches the saved recipe."
-                    if matched
-                    else "Label/event carrier content changed and requires review."
-                ),
-            }
-        )
-    return rows
-
-
 def _path_diff_row(
     *,
     item: str,
@@ -709,7 +656,7 @@ def _path_diff_row(
         if missing:
             detail_parts.append(
                 "Missing from scan: "
-                + ", ".join(_display_paths([match.requested])[0] for match in missing)
+                + ", ".join(path_basename(match.requested) for match in missing)
                 + "."
             )
         if ambiguous:
@@ -748,13 +695,9 @@ def _path_diff_row(
 
 def _display_paths(values: list[str]) -> list[str]:
     """Use compact names unless duplicate names require full identities."""
-    counts: dict[str, int] = {}
-    for value in values:
-        name = path_basename(value)
-        counts[name.casefold()] = counts.get(name.casefold(), 0) + 1
+    names = [path_basename(value) for value in values]
+    counts = Counter(name.casefold() for name in names)
     return [
-        value
-        if counts.get(path_basename(value).casefold(), 0) > 1
-        else path_basename(value)
-        for value in values
+        value if counts[name.casefold()] > 1 else name
+        for value, name in zip(values, names, strict=True)
     ]
