@@ -1,6 +1,7 @@
 """Helpers for driving Assistant turns through the real UI state machine."""
 
 from PyQt6.QtCore import QObject, pyqtSignal
+from PyQt6.QtWidgets import QMainWindow, QPushButton
 
 from XBrainLab.llm.agent.confirmation import AgentConfirmationRequest
 from XBrainLab.llm.agent.turn import AssistantTurnCorrelation
@@ -16,6 +17,15 @@ def admit_turn(
     )
     assert state.complete_admission(submission, correlation) is True
     return correlation
+
+
+class AssistantWindow(QMainWindow):
+    """Use the same checkable control as the main window without starting other panels."""
+
+    def __init__(self):
+        super().__init__()
+        self.ai_btn = QPushButton("AI Assistant", self)
+        self.ai_btn.setCheckable(True)
 
 
 class ControllerSignals(QObject):

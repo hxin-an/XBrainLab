@@ -25,7 +25,6 @@ from PyQt6.QtWidgets import (
     QAbstractButton,
     QDockWidget,
     QMainWindow,
-    QPushButton,
     QStackedWidget,
     QTabWidget,
     QWidget,
@@ -37,7 +36,7 @@ from tests.integration.agent.runtime_workflow_support import (
     emit_runtime_ready,
     local_test_launch_spec,
 )
-from tests.unit.ui.chat.support import ControllerSignals, admit_turn
+from tests.unit.ui.chat.support import AssistantWindow, ControllerSignals, admit_turn
 from tests.unit.ui.components.assistant_resolutions import reset_request
 from tests.unit.ui.publication_support import training_states
 from XBrainLab.backend.application import (
@@ -169,10 +168,9 @@ def _waiting_handoff(agent_mgr, status, *, fields=(), stale=False):
 
 
 @pytest.fixture
-def main_window(qtbot, monkeypatch):
-    window = QMainWindow()
+def main_window(qtbot):
+    window = AssistantWindow()
     qtbot.addWidget(window)
-    monkeypatch.setattr(window, "ai_btn", QPushButton(window), raising=False)
     return window
 
 
@@ -265,10 +263,10 @@ def ready_panel(agent_mgr):
 
 
 @pytest.fixture
-def notice_panel(ready_panel, monkeypatch):
+def notice_panel(ready_panel):
     """Observe notification count and arguments while rendering the actual label."""
-    monkeypatch.setattr(ready_panel, "show_notice", Mock(wraps=ready_panel.show_notice))
-    return ready_panel
+    with patch.object(ready_panel, "show_notice", wraps=ready_panel.show_notice):
+        yield ready_panel
 
 
 @pytest.fixture
@@ -2394,6 +2392,7 @@ class TestAgentManagerMethods:
 
         settings_dialog.assert_not_called()
         assert agent_mgr.chat_dock.isVisible()
+        assert agent_mgr.main_window.ai_btn.isChecked()
         if first_run:
             runtime.activate.assert_not_called()
             setup.assert_called_once()

@@ -14,9 +14,9 @@ from unittest.mock import patch
 import pytest
 from PyQt6 import sip
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSlot
-from PyQt6.QtWidgets import QApplication, QMainWindow, QPushButton
+from PyQt6.QtWidgets import QApplication
 
-from tests.unit.ui.chat.support import ControllerSignals, admit_turn
+from tests.unit.ui.chat.support import AssistantWindow, ControllerSignals, admit_turn
 from XBrainLab.backend.application import ChangedState, CommandName, CommandResult
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assistant_activity import (
@@ -254,7 +254,7 @@ def _ready_manager_runtime(qtbot, controller: QObject) -> Iterator[Any]:
     """Mount the real dock with a controlled controller and local cache."""
     from XBrainLab.ui.components.agent_manager import AgentManager
 
-    main_window = QMainWindow()
+    main_window = AssistantWindow()
     config = _CachedConfig(
         model_name=LLMConfig.default_local_model_id(),
         device="cpu",
@@ -267,7 +267,6 @@ def _ready_manager_runtime(qtbot, controller: QObject) -> Iterator[Any]:
             "XBrainLab.ui.components.agent_manager.LLMController",
             return_value=controller,
         ),
-        patch.object(main_window, "ai_btn", QPushButton(main_window), create=True),
         patch.object(LLMConfig, "load_from_file", return_value=config),
     ):
         manager = AgentManager(main_window, Study())
