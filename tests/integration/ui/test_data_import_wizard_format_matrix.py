@@ -70,6 +70,7 @@ def test_real_recording_format_warning_reaches_eeg_review_row(
         scroll = dialog.scroll_area
         scroll.ensureWidgetVisible(summary)
         viewport = scroll.viewport()
+        assert viewport is not None
         assert viewport.rect().contains(
             summary.mapTo(viewport, summary.rect().center())
         )

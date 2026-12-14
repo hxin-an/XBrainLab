@@ -5,24 +5,13 @@ import pytest
 
 @pytest.fixture
 def dataset_window(qtbot):
-    from PyQt6.QtWidgets import QMainWindow
-
-    from XBrainLab.backend.application.runtime import (
-        get_initialized_application_service,
-    )
+    from tests.unit.ui.panel_support import StudyWindow
     from XBrainLab.backend.study import Study
 
-    class DatasetWindow(QMainWindow):
-        def __init__(self):
-            super().__init__()
-            self.study = Study()
-
-    window = DatasetWindow()
+    window = StudyWindow(Study())
     qtbot.addWidget(window)
     yield window
-    service = get_initialized_application_service(window.study)
-    if service is not None:
-        service.close()
+    window.close_service()
 
 
 @pytest.fixture

@@ -22,6 +22,8 @@ from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import QDockWidget, QLabel, QWidget
 
 from XBrainLab.backend.application import (
+    ChangedState,
+    CommandResult,
     StopTrainingCommand,
     TrainCommand,
     get_application_service,
@@ -50,17 +52,9 @@ from XBrainLab.ui.main_window import MainWindow
 from XBrainLab.ui.status import publish_owned_operation_progress, show_status_message
 
 
-def _window_without_background_startup(make_main_window, window_type=MainWindow):
-    with (
-        patch.object(MainWindow, "_schedule_initial_panel_load"),
-        patch.object(MainWindow, "_schedule_startup_prewarm"),
-    ):
-        return make_main_window(window_type=window_type)
-
-
 @pytest.fixture
-def main_window(make_main_window):
-    return _window_without_background_startup(make_main_window)
+def main_window(lazy_window):
+    return lazy_window
 
 
 def test_assistant_top_bar_action_reserves_full_label_width(main_window):
@@ -90,12 +84,9 @@ def test_top_bar_flexible_space_does_not_cover_the_full_width_header(main_window
 
 
 def test_assistant_dock_width_keeps_constraints_on_content(main_window, qtbot):
-    dock = QDockWidget("Assistant", main_window)
-    content = QWidget(dock)
-    content.setMinimumWidth(main_window.ASSISTANT_DOCK_MINIMUM_WIDTH)
-    dock.setWidget(content)
-    main_window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
-    main_window.agent_manager = SimpleNamespace(chat_dock=dock)
+    dock = _bind_hidden_assistant_dock(main_window)
+    content = dock.widget()
+    assert content is not None
     main_window.resize(1_200, 800)
     main_window.show()
     dock.show()
@@ -517,8 +508,15 @@ def test_training_status_retains_non_summary_priority(condition):
     ) == (MainWindow._application_publication_status_message(publication))
 
 
-def test_close_shutdown_requests_nonblocking_training_stop(main_window):
-    result = SimpleNamespace(failed=False, diagnostics={"stopped": True})
+@pytest.mark.parametrize("stopped", [True, False], ids=["stopped", "still-running"])
+def test_close_shutdown_requests_nonblocking_training_stop(main_window, stopped):
+    result = CommandResult.success_result(
+        "stop_training",
+        "Stopped" if stopped else "Stopping",
+        None,
+        ChangedState(),
+        {"stopped": stopped},
+    )
     get_application_service(main_window.study)
     with (
         patch(
@@ -539,7 +537,8 @@ def test_close_shutdown_requests_nonblocking_training_stop(main_window):
         # The callback still owns the async handle, so an idle check here would wait on itself.
         dispatch.call_args.kwargs["on_result"](result)
 
-    assert main_window._training_close_ready is True
+    assert main_window._training_close_ready is stopped
+    assert main_window._closing_in_progress
     assert main_window._training_close_check_in_flight is False
     idle.assert_not_called()
     assert main_window._close_retry_pending
@@ -723,7 +722,7 @@ def test_subprocess_ownership_is_reported_only_by_assistant(main_window, count):
     "runtime_closed,geometry_saved", [(False, False), (True, False), (True, True)]
 )
 def test_close_verifies_and_releases_owners_in_order(
-    make_main_window, qtbot, monkeypatch, runtime_closed, geometry_saved
+    make_lazy_window, qtbot, monkeypatch, runtime_closed, geometry_saved
 ):
     steps = []
     emitted = []
@@ -746,7 +745,7 @@ def test_close_verifies_and_releases_owners_in_order(
             steps.append("qt-close")
             return super()._delegate_close_event_if_alive(event)
 
-    main_window = _window_without_background_startup(make_main_window, ObservedWindow)
+    main_window = make_lazy_window(ObservedWindow)
     if geometry_saved:
         main_window.show()
         qtbot.waitUntil(main_window.isVisible, timeout=1_000)
@@ -1573,7 +1572,7 @@ def test_main_window_replays_latest_info_to_new_panels(main_window):
 
 
 def test_init_panels_never_resolves_workflow_controllers(
-    make_main_window,
+    make_lazy_window,
     qtbot,
 ):
     """Lazy product panels must materialize only through typed ports."""
@@ -1583,7 +1582,7 @@ def test_init_panels_never_resolves_workflow_controllers(
             return_value=lambda **kwargs: QWidget(kwargs["parent"]),
         ) as load_panel_class,
     ):
-        window = _window_without_background_startup(make_main_window)
+        window = make_lazy_window()
         load_panel_class.assert_not_called()
         window.switch_page(0)
         ready_panels: list[QWidget] = []
@@ -1671,7 +1670,6 @@ def test_startup_prewarm_keeps_the_dataset_panel_created_before_first_show(
     """Startup and the background prewarm result must share one Dataset widget."""
     with (
         patch.object(MainWindow, "_schedule_startup_prewarm"),
-        patch.object(MainWindow, "apply_vscode_theme"),
         patch(
             "XBrainLab.ui.main_window._load_panel_class",
             return_value=lambda **kwargs: QLabel("Ready", kwargs["parent"]),
@@ -1817,6 +1815,35 @@ def test_prepared_panel_materialization_failure_rolls_back_and_can_retry(
     assert window.stack.widget(1) is getattr(window, "preprocess_panel", None)
     assert window._prepared_panel_classes == {}
     assert window._panel_preparation is None
+
+
+def test_failed_panel_insert_restores_current_page_and_releases_replacement(
+    lazy_window, qtbot
+):
+    window = lazy_window
+    window._show_page(1)
+    stack = window.stack
+    original = stack.currentWidget()
+    replacement = QWidget(window)
+    insert = stack.insertWidget
+
+    def fail_after_insert(index, widget):
+        insert(index, widget)
+        if widget is replacement:
+            raise RuntimeError("failed after insertion")
+
+    with (
+        patch.object(stack, "insertWidget", fail_after_insert),
+        pytest.raises(RuntimeError, match="failed after insertion"),
+    ):
+        window._materialize_panel(1, panel_class=lambda **_ports: replacement)
+    assert stack.count() == 5
+    assert original is not None
+    assert (
+        stack.currentWidget() is original is getattr(window, "preprocess_panel", None)
+    )
+    assert 1 not in window._loaded_panel_indices
+    qtbot.waitUntil(lambda: sip.isdeleted(replacement), timeout=1000)
 
 
 def test_materialize_panel_disposes_rejected_qobject_before_raising(
@@ -1976,7 +2003,7 @@ def test_navigation_does_not_prepare_panels_during_shutdown(lazy_window):
 
 
 def test_agent_manager_init_failure_rolls_back_and_second_click_opens_dock(
-    make_main_window,
+    make_lazy_window,
 ):
     """A failed first assistant construction must leave the button retryable."""
 
@@ -2029,7 +2056,7 @@ def test_agent_manager_init_failure_rolls_back_and_second_click_opens_dock(
             return_value=SimpleNamespace(service=object()),
         ),
     ):
-        window = _window_without_background_startup(make_main_window)
+        window = make_lazy_window()
         assert window.agent_manager is None
         load_manager.assert_not_called()
         window.show()

@@ -7,7 +7,6 @@ from typing import Any
 
 import pytest
 from PyQt6.QtCore import QPoint, QRect, Qt, QThreadPool, QTimer
-from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -200,6 +199,7 @@ def complete_required_metadata(dialog: DataInterpretationPreviewDialog) -> None:
 
 
 def complete_bbci_internal_event_choices(
+    qtbot: QtBot,
     dialog: DataInterpretationPreviewDialog,
 ) -> None:
     def move_event(code: str, action: str) -> None:
@@ -237,14 +237,13 @@ def complete_bbci_internal_event_choices(
         index = selector.findData(class_name)
         if index < 0:
             raise AssertionError(f"BBCI class selector does not offer {class_name!r}.")
-        selector.showPopup()
         view = selector.view()
         model = selector.model()
         assert view is not None and model is not None
         popup = view.window()
         assert popup is not None
-        if not QTest.qWaitForWindowExposed(popup, 1_000):
-            raise AssertionError("BBCI class dropdown did not become visible.")
+        with qtbot.waitExposed(popup, timeout=1_000):
+            selector.showPopup()
         model_index = model.index(index, 0)
         view.scrollTo(model_index)
         QApplication.processEvents()

@@ -3,6 +3,8 @@ from PyQt6 import sip
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QWidget
 
+from tests.unit.ui.panel_support import StudyWindow
+from XBrainLab.backend.study import Study
 from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.core.base_panel import BasePanel
 
@@ -19,14 +21,13 @@ def panel(qtbot):
     return widget
 
 
-def test_init(panel):
+def test_init(panel: ConcretePanel):
     assert isinstance(panel, QWidget)
     assert panel.main_window is None
 
 
 def test_parent_context_is_retained(qtbot):
-    parent = QWidget()
-    parent.study = object()
+    parent = StudyWindow(Study())
     qtbot.addWidget(parent)
     panel = ConcretePanel(parent=parent)
     assert panel.main_window is parent

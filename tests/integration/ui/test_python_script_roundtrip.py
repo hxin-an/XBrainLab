@@ -7,15 +7,19 @@ from pathlib import Path
 
 import numpy as np
 from PyQt6.QtCore import QTimer
-from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog
+from PyQt6.QtWidgets import QApplication
 
+from tests.integration.ui.script_desktop import (
+    EEG,
+    ROOT,
+    choose_script_file,
+    open_editor,
+    open_preprocess,
+)
 from XBrainLab import Session
 from XBrainLab.ui.dialogs.preprocess.resampling_dialog import ResampleDialog
 from XBrainLab.ui.dialogs.python_script_dialog import PythonScriptDialog
 from XBrainLab.ui.main_window import MainWindow
-
-ROOT = Path(__file__).resolve().parents[3]
-EEG = ROOT / "tests/fixtures/data/multiformat/A01T-mini-real_raw.fif"
 
 
 def test_python_gui_export_replays_the_signal_in_a_new_interpreter(
@@ -31,12 +35,8 @@ def test_python_gui_export_replays_the_signal_in_a_new_interpreter(
         dialog.accept()
         return dialog.result()
 
-    def choose_destination(picker):
-        picker.selectFile(str(script))
-        return QDialog.DialogCode.Accepted
-
     monkeypatch.setattr(ResampleDialog, "exec", choose_rate)
-    monkeypatch.setattr(QFileDialog, "exec", choose_destination)
+    choose_script_file(monkeypatch, script)
     errors = []
 
     def use_desktop():
@@ -45,16 +45,16 @@ def test_python_gui_export_replays_the_signal_in_a_new_interpreter(
         )
         try:
             assert window.study is session.study
-            window.nav_btns[1].click()
-            qtbot.waitUntil(lambda: hasattr(window.preprocess_panel, "sidebar"))
-            window.preprocess_panel.sidebar.btn_resample.click()
+            panel = open_preprocess(qtbot, window)
+            panel.sidebar.btn_resample.click()
+            status = window.statusBar()
+            assert status is not None
             qtbot.waitUntil(
-                lambda: window.statusBar().currentMessage() == "Resampling applied.",
+                lambda: status.currentMessage() == "Resampling applied.",
                 timeout=30_000,
             )
-            window.script_btn.click()
-            qtbot.waitUntil(lambda: window._python_script_run.dialog is not None)
-            preview = window.findChild(PythonScriptDialog)
+            preview = open_editor(qtbot, window)
+            assert preview is window.findChild(PythonScriptDialog)
             assert preview.isVisible() and preview.export_button.isEnabled(), (
                 preview.status_label.text()
             )

@@ -22,6 +22,7 @@ from tests.unit.ui.data_split_test_support import (
     split_context,
     successful_preview,
 )
+from tests.unit.ui.publication_support import detached_publication
 from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewPublisher,
     DatasetSplitPreviewRow,
@@ -56,6 +57,13 @@ class _HostileSplitError(Exception, metaclass=_HostileExceptionMeta):
 # This module retains the detached preview and worker-lifecycle contracts.
 
 
+def _join_preview(dialog: DataSplittingPreviewDialog):
+    worker = dialog.preview_worker
+    assert worker is not None
+    worker.join(timeout=1)
+    assert not worker.is_alive()
+
+
 def _publish_preview(dialog, name="Fold_0"):
     row = DatasetSplitPreviewRow(
         name=name, train_count=80, validation_count=10, test_count=10
@@ -77,8 +85,7 @@ class TestDataSplittingPreviewDialogSplitters:
         )
         qtbot.addWidget(dialog)
         dialog.timer.stop()
-        dialog.preview_worker.join(timeout=1)
-        assert not dialog.preview_worker.is_alive()
+        _join_preview(dialog)
         yield dialog
         assert dialog.close(), "Preview test left its worker running during teardown"
 
@@ -95,11 +102,7 @@ class TestDataSplittingPreviewDialogSplitters:
         dlg.preview_provider = successful_preview
         dlg.preview_worker = None
         dlg.preview()
-        worker = dlg.preview_worker
-        assert worker is not None
-        worker.join(timeout=1.0)
-
-        assert worker.is_alive() is False
+        _join_preview(dlg)
         dlg.update_table()
         assert dlg._preview_status == "succeeded"
         assert dlg.tree.topLevelItem(0).text(0) == "Fold 1"
@@ -186,8 +189,7 @@ class TestDataSplittingPreviewDialogSplitters:
             **dialog_context_kwargs(context=split_context(subject_count=1)),
         )
         qtbot.addWidget(dialog)
-        dialog.preview_worker.join(timeout=1)
-        assert not dialog.preview_worker.is_alive()
+        _join_preview(dialog)
 
         test_combo, test_entry = dialog.test_widgets[0]
         val_combo, val_entry = dialog.val_widgets[0]
@@ -398,11 +400,7 @@ class TestDataSplittingPreviewDialogSplitters:
         dlg.preview_worker = None
 
         dlg.preview()
-        worker = dlg.preview_worker
-        assert worker is not None
-        worker.join(timeout=1.0)
-
-        assert worker.is_alive() is False
+        _join_preview(dlg)
         provider.assert_called_once()
         dlg.update_table()
 
@@ -425,9 +423,7 @@ class TestDataSplittingPreviewDialogSplitters:
         dlg.preview_provider = hostile_provider
         dlg.preview_worker = None
         dlg.preview()
-        worker = dlg.preview_worker
-        assert worker is not None
-        worker.join(timeout=1.0)
+        _join_preview(dlg)
 
         assert dlg._preview_status == "failed"
         assert dlg._preview_error == (
@@ -464,11 +460,7 @@ class TestDataSplittingPreviewDialogSplitters:
         assert dlg._active_preview_request is None
 
         dlg.preview()
-        worker = dlg.preview_worker
-        assert worker is not None
-        worker.join(timeout=1.0)
-
-        assert not worker.is_alive()
+        _join_preview(dlg)
         dlg.update_table()
         assert dlg.tree.topLevelItem(0).text(0) == "Fold 1"
         assert dlg.btn_confirm.isEnabled()
@@ -507,11 +499,7 @@ class TestDataSplittingPreviewDialogSplitters:
             ) as logged,
         ):
             dlg.preview()
-            worker = dlg.preview_worker
-            assert worker is not None
-            worker.join(timeout=1.0)
-
-        assert worker.is_alive() is False
+            _join_preview(dlg)
         assert dlg._preview_status == "failed"
         assert "one subject cannot be split" in dlg._preview_error
         logged.assert_not_called()
@@ -562,7 +550,7 @@ class TestDataSplittingPreviewDialogSplitters:
         assert dlg.get_preview_receipt() is None
         assert dlg._active_preview_request is None
         dlg.preview()
-        dlg.preview_worker.join(timeout=1)
+        _join_preview(dlg)
         assert len(calls) == 2
         assert dlg.get_preview_receipt().request_id == calls[1]
 
@@ -678,8 +666,8 @@ class TestDataSplittingPreviewDialogSplitters:
         publisher = DatasetSplitPreviewPublisher(
             dataset=SimpleNamespace(get_epoch_data=lambda: SimpleNamespace()),
             generator_factory=delayed_factory,
-            get_publication=lambda: SimpleNamespace(
-                generation=dlg.publication_generation, usable=True
+            get_publication=lambda: detached_publication(
+                generation=dlg.publication_generation
             ),
         )
         cancellation_results = []

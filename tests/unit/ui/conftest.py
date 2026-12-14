@@ -31,15 +31,23 @@ def make_main_window(qtbot):
 
 
 @pytest.fixture
-def lazy_window(make_main_window):
+def make_lazy_window(make_main_window):
+    """Hold first load and prewarming only while the desktop is constructed."""
     from XBrainLab.ui.main_window import MainWindow
 
-    with (
-        patch.object(MainWindow, "_schedule_startup_prewarm"),
-        patch.object(MainWindow, "_schedule_initial_panel_load"),
-        patch.object(MainWindow, "apply_vscode_theme"),
-    ):
-        return make_main_window()
+    def create(window_type=MainWindow):
+        with (
+            patch.object(window_type, "_schedule_initial_panel_load"),
+            patch.object(window_type, "_schedule_startup_prewarm"),
+        ):
+            return make_main_window(window_type=window_type)
+
+    return create
+
+
+@pytest.fixture
+def lazy_window(make_lazy_window):
+    return make_lazy_window()
 
 
 @pytest.fixture

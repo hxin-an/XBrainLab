@@ -70,7 +70,7 @@ from XBrainLab.ui.components.user_error_presentation import (
     UnexpectedErrorContext,
     present_unexpected_error,
 )
-from XBrainLab.ui.core.worker import Worker
+from XBrainLab.ui.core.worker import Worker, worker_error_details
 from XBrainLab.ui.panel_navigation import PanelPreparationFailure
 from XBrainLab.ui.product_language import workflow_stage_hint
 from XBrainLab.ui.refresh_coordinator import refresh_after_navigation
@@ -770,7 +770,7 @@ class MainWindow(QMainWindow):
 
     def _on_panel_prepare_error(self, index: int, error: tuple) -> None:
         """Expose a recoverable inline first-open failure without a modal dialog."""
-        message = error[1] if len(error) > 1 else error
+        message, _ = worker_error_details(error)
         logger.warning(
             "Could not prepare %s panel: %s",
             _PANEL_SPECS[index].label,
@@ -788,25 +788,6 @@ class MainWindow(QMainWindow):
         )
         self._notify_panel_callbacks(index, self._panel_callbacks.pop(index, []), None)
 
-    def _restore_panel_placeholder(self, index: int) -> _LazyPanelPlaceholder:
-        """Restore the pre-materialization widget after a failed construction."""
-        spec = _PANEL_SPECS[index]
-        current = self.stack.widget(index)
-        if isinstance(current, _LazyPanelPlaceholder):
-            placeholder = current
-        else:
-            was_current = self.stack.currentIndex() == index
-            if current is not None:
-                self.stack.removeWidget(current)
-                current.setParent(None)
-                current.deleteLater()
-            placeholder = _LazyPanelPlaceholder(spec.label, self)
-            self.stack.insertWidget(index, placeholder)
-            if was_current:
-                self.stack.setCurrentIndex(index)
-        setattr(self, spec.attr, placeholder)
-        return placeholder
-
     def _handle_panel_materialization_failure(
         self,
         index: int,
@@ -823,7 +804,11 @@ class MainWindow(QMainWindow):
         self._prepared_panel_classes.pop(index, None)
         self._panel_materialization_pending.discard(index)
         self._loaded_panel_indices.discard(index)
-        self._restore_panel_placeholder(index)
+        current = self.stack.widget(index)
+        if isinstance(current, _LazyPanelPlaceholder):
+            setattr(self, spec.attr, current)
+        else:
+            self._replace_panel_widget(index, _LazyPanelPlaceholder(spec.label, self))
         self._show_panel_prepare_failure(index)
 
     def _schedule_panel_materialization(self, index: int) -> None:
@@ -845,9 +830,8 @@ class MainWindow(QMainWindow):
             window._panel_materialization_pending.discard(index)
             if window._closing_in_progress or window.stack.currentIndex() != index:
                 return
-            panel_class = window._prepared_panel_classes.get(index)
             try:
-                panel = window._materialize_panel(index, panel_class=panel_class)
+                panel = window._materialize_panel(index)
             except Exception as exc:
                 window._handle_panel_materialization_failure(index, exc)
                 return
@@ -1060,37 +1044,41 @@ class MainWindow(QMainWindow):
         panel_widget = self._create_panel_widget(
             spec, panel_class or self._prepared_panel_classes.get(index)
         )
-        old_widget = self.stack.widget(index)
-        was_current = self.stack.currentIndex() == index
-        try:
-            if old_widget is not None:
-                self.stack.removeWidget(old_widget)
-                old_widget.setParent(None)
-            self.stack.insertWidget(index, panel_widget)
-            if was_current:
-                self.stack.setCurrentIndex(index)
-            setattr(self, spec.attr, panel_widget)
-            self._loaded_panel_indices.add(index)
-            self._prepared_panel_classes.pop(index, None)
-            self._panel_materialization_pending.discard(index)
-        except Exception:
-            if self.stack.indexOf(panel_widget) >= 0:
-                self.stack.removeWidget(panel_widget)
-            panel_widget.setParent(None)
-            panel_widget.deleteLater()
-            if old_widget is not None and self.stack.indexOf(old_widget) < 0:
-                self.stack.insertWidget(index, old_widget)
-                if was_current:
-                    self.stack.setCurrentIndex(index)
-                setattr(self, spec.attr, old_widget)
-            raise
-
-        if old_widget is not None:
-            old_widget.deleteLater()
-
+        self._replace_panel_widget(index, panel_widget)
+        self._loaded_panel_indices.add(index)
+        self._prepared_panel_classes.pop(index, None)
+        self._panel_materialization_pending.discard(index)
         if spec.attr == "visualization_panel":
             self._connect_agent_visualization_monitor()
         return panel_widget
+
+    def _replace_panel_widget(self, index: int, replacement: QWidget) -> None:
+        """Keep the stack, current page and named panel in sync, including rollback."""
+        previous = self.stack.widget(index)
+        was_current = self.stack.currentIndex() == index
+
+        def install(widget: QWidget) -> None:
+            self.stack.insertWidget(index, widget)
+            if was_current:
+                self.stack.setCurrentIndex(index)
+            setattr(self, _PANEL_SPECS[index].attr, widget)
+
+        try:
+            if previous is not None:
+                self.stack.removeWidget(previous)
+                previous.setParent(None)
+            install(replacement)
+        except Exception:
+            if self.stack.indexOf(replacement) >= 0:
+                self.stack.removeWidget(replacement)
+            replacement.setParent(None)
+            replacement.deleteLater()
+            if previous is not None and self.stack.indexOf(previous) < 0:
+                install(previous)
+            raise
+
+        if previous is not None:
+            previous.deleteLater()
 
     def init_agent(self):
         """Initialize the AI agent system via AgentManager.
@@ -2037,8 +2025,6 @@ class MainWindow(QMainWindow):
         """Install the backend command fence before stopping owned workers."""
         if self._shutdown_fence_active:
             return True
-        if not has_real_application_context(self):
-            return True
         if not application_runtime_initialized(self):
             return True
         try:
@@ -2088,8 +2074,6 @@ class MainWindow(QMainWindow):
             self._training_close_ready = False
         if self._training_close_check_in_flight:
             return False
-        if not has_real_application_context(self):
-            return True
         if not application_runtime_initialized(self):
             return True
 
@@ -2097,24 +2081,20 @@ class MainWindow(QMainWindow):
 
         def _handle_result(result) -> None:
             self._training_close_check_in_flight = False
-            if self._training_stop_result_allows_close(result):
-                # The result callback runs before its own async command handle is
-                # released. Waiting for application background idleness here can
-                # therefore wait on the callback that is performing the check and
-                # dispatch Stop Training forever. A terminal stop result is the
-                # training-liveness gate; subsequent close stages independently
-                # quiesce UI and native-render owners.
-                self._training_close_ready = True
+            # This callback still owns its command handle. Only a later close
+            # attempt can safely check background idleness.
+            self._training_close_ready = self._training_stop_result_allows_close(result)
+            if self._training_close_ready or (
+                not result.failed and result.diagnostics.get("stopped") is False
+            ):
                 self._schedule_close_retry()
-                return
-            if not result.failed and result.diagnostics.get("stopped") is False:
-                self._schedule_close_retry()
-                return
-            _stop_failed(result.message)
+            else:
+                _stop_failed(result.message)
 
         def _handle_error(error: tuple) -> None:
             self._training_close_check_in_flight = False
-            _stop_failed(error[1] if len(error) > 1 else error)
+            message, _ = worker_error_details(error)
+            _stop_failed(message)
 
         def _stop_failed(message: object) -> None:
             logger.warning("Close-time training stop failed: %s", message)
@@ -2131,10 +2111,9 @@ class MainWindow(QMainWindow):
             on_error=_handle_error,
             allow_during_shutdown=True,
         )
-        if started:
-            return False
-        self._cancel_close_attempt()
-        logger.warning("Could not start close-time training status check.")
+        if not started:
+            self._cancel_close_attempt()
+            logger.warning("Could not start close-time training status check.")
         return False
 
     @staticmethod

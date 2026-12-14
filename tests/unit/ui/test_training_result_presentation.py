@@ -1,13 +1,14 @@
 """Training status, historical metrics, and unavailable result surfaces."""
 
+from contextlib import closing
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from PyQt6.QtWidgets import QMainWindow, QWidget
 
 from tests.split_data import materialized_dataset, split_epochs
+from tests.unit.ui.panel_support import StudyWindow, table_item
 from XBrainLab import Study
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -96,19 +97,18 @@ def _attach_running_history(study, option, epoch, value_type):
     study.training_manager.trainer = trainer
 
 
-def _panel(qtbot, panel_type, study, *, parent_type=QWidget):
-    parent = parent_type()
-    parent.study = study
-    qtbot.addWidget(parent)
+def _panel(qtbot, panel_type, study):
+    parent = StudyWindow(study)
+    qtbot.addWidget(parent, before_close_func=StudyWindow.close_service)
     panel = panel_type(parent=parent)
     qtbot.addWidget(panel)
     return parent, panel
 
 
 def test_repeated_training_no_duplicate_messages(qtbot, configured_study):
-    parent, panel = _panel(
-        qtbot, TrainingPanel, configured_study, parent_type=QMainWindow
-    )
+    parent, panel = _panel(qtbot, TrainingPanel, configured_study)
+    status = parent.statusBar()
+    assert status is not None
     assert panel.training_completed_shown is False
     with (
         patch("PyQt6.QtWidgets.QMessageBox.information") as modal,
@@ -121,10 +121,7 @@ def test_repeated_training_no_duplicate_messages(qtbot, configured_study):
         for _ in range(3):
             panel.training_finished()
             modal.assert_not_called()
-            assert (
-                parent.statusBar().currentMessage()
-                == "Training complete · Review results"
-            )
+            assert status.currentMessage() == "Training complete · Review results"
 
 
 @pytest.mark.parametrize("value_type", [float, str])
@@ -136,7 +133,7 @@ def test_history_and_charts_show_restored_metrics(
     panel.update_loop()
     table = panel.history_table
     assert table.rowCount() == 1
-    assert [table.item(0, i).text() for i in range(11)] == [
+    assert [table_item(table, 0, i).text() for i in range(11)] == [
         "Group 1",
         "1",
         "SCCNet",
@@ -187,7 +184,8 @@ def test_visualization_uses_command_blocked_reason(qtbot):
     qtbot.waitUntil(
         lambda: (
             panel.last_application_query is not None
-            and not cast(Any, panel.tabs.currentWidget()).error_label.isHidden()
+            and panel.tabs.currentWidget() is panel.tab_map
+            and not panel.tab_map.error_label.isHidden()
         )
     )
     assert panel.last_application_query is not None
@@ -206,7 +204,8 @@ def test_visualization_uses_command_blocked_reason(qtbot):
     assert panel.plan_combo.placeholderText() == "Select a fold"
     assert not panel.plan_combo.isEnabled()
     assert panel.run_combo.count() == 0
-    current_widget = cast(Any, panel.tabs.currentWidget())
+    current_widget = panel.tab_map
+    assert panel.tabs.currentWidget() is current_widget
     assert current_widget.error_label.isHidden() is False
     assert current_widget.error_label.text() == panel.last_application_query.message
 
@@ -214,37 +213,34 @@ def test_visualization_uses_command_blocked_reason(qtbot):
 def test_progress_bar_calculation_with_string_epoch(
     qtbot, tmp_path, real_training_option
 ):
-    service = ApplicationService()
-    study = service.study
-    configure_result = service.execute(
-        ConfigureTrainingCommand(
-            output_dir=str(tmp_path / "training-output"),
-            device="cpu",
-            epoch=_ui_text("10"),
-            batch_size=_ui_text("4"),
-            learning_rate=_ui_text("0.001"),
-            save_checkpoints_every=_ui_text("1"),
-            evaluation_option="val_acc",
-            repeat=_ui_text("1"),
-        ),
-    )
-    assert configure_result.ok is True
+    with closing(ApplicationService()) as service:
+        study = service.study
+        configure_result = service.execute(
+            ConfigureTrainingCommand(
+                output_dir=str(tmp_path / "training-output"),
+                device="cpu",
+                epoch=_ui_text("10"),
+                batch_size=_ui_text("4"),
+                learning_rate=_ui_text("0.001"),
+                save_checkpoints_every=_ui_text("1"),
+                evaluation_option="val_acc",
+                repeat=_ui_text("1"),
+            ),
+        )
+        assert configure_result.ok is True
 
-    query_result = service.execute(QueryStateCommand(query="state"))
-    assert query_result.ok is True
-    training_option = query_result.diagnostics["state"]["training"]["training_option"]
-    assert isinstance(training_option["epoch"], int)
-    assert training_option["epoch"] == 10
-    service.close()
+        query_result = service.execute(QueryStateCommand(query="state"))
+        assert query_result.ok is True
+        training_option = query_result.diagnostics["state"]["training"][
+            "training_option"
+        ]
+        assert isinstance(training_option["epoch"], int)
+        assert training_option["epoch"] == 10
 
     _attach_running_history(study, real_training_option, 5, float)
     _, panel = _panel(qtbot, TrainingPanel, study)
     panel.update_loop()
 
     assert panel.history_table.rowCount() == 1
-    status_item = panel.history_table.item(0, 3)
-    assert status_item is not None
-    assert status_item.text() == "Running"
-    progress_item = panel.history_table.item(0, 4)
-    assert progress_item is not None
-    assert progress_item.text() == "5/10"
+    assert table_item(panel.history_table, 0, 3).text() == "Running"
+    assert table_item(panel.history_table, 0, 4).text() == "5/10"

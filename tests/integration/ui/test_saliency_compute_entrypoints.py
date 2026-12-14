@@ -40,6 +40,7 @@ from XBrainLab.ui.dialogs.visualization.saliency_setting_dialog import (
     SaliencySettingDialog,
 )
 from XBrainLab.ui.main_window import MainWindow
+from XBrainLab.ui.panels.visualization.panel import VisualizationPanel
 
 _TIMEOUT_MS = 120_000
 
@@ -102,6 +103,14 @@ def _wait_for_visible_finite_saliency(qtbot, panel) -> None:
     qtbot.waitUntil(rendered, timeout=_TIMEOUT_MS)
 
 
+def _select_map(window: MainWindow):
+    panel = window.stack.currentWidget()
+    assert isinstance(panel, VisualizationPanel)
+    assert getattr(window, "visualization_panel", None) is panel
+    panel.tabs.setCurrentWidget(panel.tab_map)
+    return panel
+
+
 def _open_visualization_panel(qtbot, window):
     window.switch_page(4)
     qtbot.waitUntil(
@@ -112,8 +121,7 @@ def _open_visualization_panel(qtbot, window):
         ),
         timeout=_TIMEOUT_MS,
     )
-    panel = window.visualization_panel
-    panel.tabs.setCurrentWidget(panel.tab_map)
+    panel = _select_map(window)
     qtbot.waitUntil(
         lambda: panel.compute_saliency_btn.isVisible()
         and panel.compute_saliency_btn.isEnabled(),
@@ -208,8 +216,7 @@ def test_real_gui_and_assistant_saliency_entrypoints_render_finite_results(
             )
         else:
             _compute_saliency_from_assistant(qtbot, host, request)
-            panel = window.visualization_panel
-            panel.tabs.setCurrentWidget(panel.tab_map)
+            panel = _select_map(window)
         _wait_for_visible_finite_saliency(qtbot, panel)
         first_generation = (
             service.get_state().visualization.post_training_saliency.generation

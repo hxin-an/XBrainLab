@@ -156,6 +156,7 @@ class TestLocalBootstrapValidation:
                 qtbot.waitUntil(
                     lambda: worker.runtime_load_thread is None, timeout=3000
                 )
+                assert worker.engine is not None
                 assert worker.engine is MockEngine.return_value
                 assert worker.engine.active_backend is not None
             finally:

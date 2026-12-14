@@ -7,17 +7,18 @@ from threading import Event
 import numpy as np
 import pytest
 from PyQt6.QtCore import QTimer
-from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog
+from PyQt6.QtWidgets import QApplication
 
 from tests.integration import script_study as scripts
+from tests.integration.ui.script_desktop import (
+    EEG,
+    choose_script_file,
+    open_editor,
+    open_preprocess,
+    wait_for_editor,
+)
 from XBrainLab import Session
 from XBrainLab.ui.main_window import MainWindow
-from XBrainLab.ui.panels.preprocess.panel import PreprocessPanel
-
-EEG = (
-    Path(__file__).resolve().parents[3]
-    / "tests/fixtures/data/multiformat/A01T-mini-real_raw.fif"
-)
 
 
 @pytest.fixture
@@ -31,28 +32,6 @@ def _window(qtbot, session):
     qtbot.addWidget(window)
     window.show()
     return window
-
-
-def _open_editor(qtbot, window):
-    window.script_btn.click()
-    return _wait_for_editor(qtbot, window)
-
-
-def _wait_for_editor(qtbot, window):
-    controller = window._python_script_run
-    assert controller is not None
-    qtbot.waitUntil(lambda: controller.dialog is not None)
-    assert controller.dialog is not None
-    return controller.dialog
-
-
-def _load_script(editor, monkeypatch, path):
-    def choose(picker):
-        picker.selectFile(str(path))
-        return QDialog.DialogCode.Accepted
-
-    monkeypatch.setattr(QFileDialog, "exec", choose)
-    editor.open_button.click()
 
 
 def _run_script(qtbot, window, editor):
@@ -71,17 +50,12 @@ def test_edited_script_replaces_visible_signal_and_preserves_a_failed_draft(
     session.import_data(EEG, choices={"skip_labels": True}, confirmed=True)
     session.filter(1, 40)
     window = _window(qtbot, session)
-    window.nav_btns[1].click()
-    qtbot.waitUntil(lambda: isinstance(window.stack.currentWidget(), PreprocessPanel))
-    panel = window.stack.currentWidget()
-    assert isinstance(panel, PreprocessPanel)
-    assert getattr(window, "preprocess_panel", None) is panel
-    assert panel.sidebar is not None
+    panel = open_preprocess(qtbot, window)
     history = panel.history_widget.history_list
 
     original = session.study.preprocessed_data_list[0].get_mne().get_data()
     assert isinstance(original, np.ndarray)
-    editor = _open_editor(qtbot, window)
+    editor = open_editor(qtbot, window)
     source = editor.preview.toPlainText()
     assert "high_freq=40" in source
     edited = source.replace("high_freq=40", "high_freq=30")
@@ -109,14 +83,14 @@ def test_edited_script_replaces_visible_signal_and_preserves_a_failed_draft(
     indices = np.rint(times * recording.get_sfreq()).astype(int)
     np.testing.assert_allclose(displayed, updated[ch_index, indices] * 1e6)
 
-    editor = _open_editor(qtbot, window)
+    editor = open_editor(qtbot, window)
     assert "high_freq=30" in editor.preview.toPlainText()
     _run_script(qtbot, window, editor)
     latest = session.study.preprocessed_data_list[0]
     np.testing.assert_array_equal(latest.get_mne().get_data(), updated)
     assert latest.get_preprocess_history() == steps
 
-    editor = _open_editor(qtbot, window)
+    editor = open_editor(qtbot, window)
     draft = edited.replace(
         "    return session", '    raise ValueError("draft failed")\n    return session'
     )
@@ -144,7 +118,7 @@ def test_stale_or_closing_destination_rejects_background_script(
 ):
     session.import_data(EEG, choices={"skip_labels": True}, confirmed=True)
     window = _window(qtbot, session)
-    editor = _open_editor(qtbot, window)
+    editor = open_editor(qtbot, window)
 
     # Coordinate with real Python on its worker without delaying the GUI thread.
     marker = tmp_path / "continue"
@@ -211,9 +185,10 @@ def test_opened_bids_script_applies_external_event_classes_to_empty_window(
         encoding="utf-8",
     )
     window = _window(qtbot, session)
-    editor = _open_editor(qtbot, window)
+    editor = open_editor(qtbot, window)
 
-    _load_script(editor, monkeypatch, script)
+    choose_script_file(monkeypatch, script)
+    editor.open_button.click()
     assert not session.study.loaded_data_list
     _run_script(qtbot, window, editor)
     assert flash_class_event_samples(scripts.backend(session)) == {
@@ -242,9 +217,10 @@ def test_cancelling_downstream_replacement_does_not_start_the_script(
         f"from pathlib import Path\nPath({str(marker)!r}).touch()\n" + source
     )
     window = _window(qtbot, session)
-    editor = _open_editor(qtbot, window)
+    editor = open_editor(qtbot, window)
 
-    _load_script(editor, monkeypatch, file)
+    choose_script_file(monkeypatch, file)
+    editor.open_button.click()
     opened = editor.preview.toPlainText()
 
     button_states = []
@@ -319,7 +295,7 @@ def test_slow_recipe_preview_keeps_desktop_responsive(
         qtbot.waitUntil(lambda: not window.isVisible())
         assert window._python_script_run is None
         return
-    dialog = _wait_for_editor(qtbot, window)
+    dialog = wait_for_editor(qtbot, window)
     if during_read == "change_recipe":
         assert "recipe" in dialog.status_label.text().lower()
         assert not dialog.export_button.isEnabled()
@@ -348,7 +324,7 @@ def test_empty_preview_does_not_replace_a_newly_loaded_study(qtbot, monkeypatch)
             session.import_data(EEG, choices={"skip_labels": True}, confirmed=True)
         finally:
             release.set()
-        dialog = _wait_for_editor(qtbot, window)
+        dialog = wait_for_editor(qtbot, window)
         assert (
             dialog.status_label.text()
             == "Updating study. Reopen Python Script in a moment."

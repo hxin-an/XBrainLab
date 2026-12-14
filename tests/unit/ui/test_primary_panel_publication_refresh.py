@@ -9,12 +9,15 @@ from unittest.mock import MagicMock
 import pytest
 from PyQt6.QtWidgets import QWidget
 
-from tests.unit.ui.publication_support import PublicationPort, check_render_retry
+from tests.unit.ui.publication_support import (
+    PublicationPort,
+    check_render_retry,
+    detached_publication,
+)
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ErrorType,
     QueryStateCommand,
-    get_application_service,
 )
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.results import ChangedState, CommandResult
@@ -30,46 +33,20 @@ from XBrainLab.ui.panels.dataset.panel import DatasetPanel
 from XBrainLab.ui.panels.preprocess.panel import PreprocessPanel
 from XBrainLab.ui.panels.training.panel import TrainingPanel
 
-
-class _PublicationPort(PublicationPort):
-    def __init__(self):
-        baseline = get_application_service(Study()).get_view_publication()
-        super().__init__(
-            replace(
-                baseline,
-                generation=baseline.generation + 1,
-                revision=baseline.revision + 1,
-            )
-        )
-
-
 _PRIMARY_PANEL_KINDS = ("dataset", "preprocess", "training")
 
 
-def _make_primary_panel(panel_kind: str, port: _PublicationPort) -> Any:
-    if panel_kind == "dataset":
-        return DatasetPanel(
-            publication_port=port,
-        )
-    if panel_kind == "preprocess":
-        return PreprocessPanel(publication_port=port)
-    if panel_kind == "training":
-        return TrainingPanel(
-            query_port=port,
-            publication_port=port,
-            action_port=port,
-            transient_port=port,
-        )
-    raise AssertionError(f"Unknown primary panel kind: {panel_kind}")
+def _publication_port():
+    return PublicationPort(detached_publication(generation=2, revision=2))
 
 
-def _publish_revision(port: _PublicationPort, revision: int) -> None:
+def _publish_revision(port: PublicationPort, revision: int) -> None:
     port.publish(replace(port.publication, revision=revision))
 
 
 def test_application_view_publication_validator_has_structural_contract() -> None:
     """Revision shape admission is shared; queue ordering remains panel-owned."""
-    baseline = _PublicationPort().publication
+    baseline = _publication_port().publication
     stale_revision = max(1, baseline.revision - 1)
 
     assert is_valid_application_view_publication(baseline) is True
@@ -88,8 +65,14 @@ def test_application_view_publication_validator_has_structural_contract() -> Non
 
 @pytest.fixture(params=_PRIMARY_PANEL_KINDS)
 def primary_panel(qtbot, request):
-    port = _PublicationPort()
-    panel = _make_primary_panel(request.param, port)
+    port = _publication_port()
+    if request.param == "training":
+        panel = TrainingPanel(publication_port=port, transient_port=port)
+    else:
+        panel_type = {"dataset": DatasetPanel, "preprocess": PreprocessPanel}[
+            request.param
+        ]
+        panel = panel_type(publication_port=port)
     qtbot.addWidget(panel)
     return panel, port
 
@@ -217,7 +200,7 @@ def test_primary_panel_does_not_redraw_successful_duplicate_or_stale_revision(
 def test_dataset_query_failure_retries_without_reporting_empty_data(
     qtbot, caplog, monkeypatch, diagnostics, message
 ):
-    port = _PublicationPort()
+    port = _publication_port()
     panel = DatasetPanel(publication_port=port)
     qtbot.addWidget(panel)
     revision = port.publication.revision + 2
@@ -270,7 +253,7 @@ def test_preprocess_render_uses_queued_publication_for_filtering_readiness(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A transient live read cannot override the revision being rendered."""
-    port = _PublicationPort()
+    port = _publication_port()
     panel = PreprocessPanel(publication_port=port)
     qtbot.addWidget(panel)
     ready_state = replace(
@@ -339,12 +322,10 @@ def test_preprocess_render_uses_queued_publication_for_filtering_readiness(
 def test_training_state_render_uses_publication_while_progress_stays_transient(
     qtbot,
 ) -> None:
-    port = _PublicationPort()
+    port = _publication_port()
     transient_port = Observable()
     panel = TrainingPanel(
-        query_port=MagicMock(),
         publication_port=port,
-        action_port=MagicMock(),
         transient_port=transient_port,
     )
     qtbot.addWidget(panel)

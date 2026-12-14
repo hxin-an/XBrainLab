@@ -6,6 +6,7 @@ from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewPublication,
 )
+from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.state import (
     ActiveTrainingSnapshot,
     ApplicationStateSnapshot,
@@ -17,6 +18,18 @@ from XBrainLab.backend.training.state import (
     TrainingTerminalOutcome,
 )
 from XBrainLab.backend.utils.observer import Observable
+
+
+def detached_publication(*, generation=1, revision=1, state=None, verified=True):
+    if state is None:
+        state = ApplicationStateSnapshot.empty()
+    return ApplicationViewPublication(
+        generation=generation,
+        revision=revision,
+        state=state,
+        capabilities=build_capability_policy(state),
+        verified=verified,
+    )
 
 
 def training_states(run: TrainingRunIdentity, terminal: TrainingTerminalOutcome):

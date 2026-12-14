@@ -7,7 +7,6 @@ import mne
 import numpy as np
 import pytest
 from PyQt6.QtCore import Qt
-from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QComboBox, QFileDialog, QLabel, QLineEdit
 
 from tests.integration.data_interpretation_support import execute_ok
@@ -151,7 +150,7 @@ def test_changing_label_field_requests_backend_repreview_at_match_labels(
     dialog._step_titles[dialog.step_stack.currentIndex()] = "Assign classes"
     dialog.scroll_area.ensureWidgetVisible(dialog.rule_label_field_combo)
     select_combo_data(dialog.rule_label_field_combo, "value")
-    QTest.mouseClick(dialog.next_button, Qt.MouseButton.LeftButton)
+    qtbot.mouseClick(dialog.next_button, Qt.MouseButton.LeftButton)
     qtbot.wait(0)
 
     result = dialog.get_result()
@@ -189,7 +188,7 @@ def test_changing_label_field_requests_backend_repreview_at_match_labels(
             select_combo_data(role, "stimulus")
             select_combo_data(use, "class")
             replace_line_edit_text(name, expected)
-            QTest.keyClick(name, Qt.Key.Key_Tab)
+            qtbot.keyClick(name, Qt.Key.Key_Tab)
         assert editor.is_complete()
         assert not service.study.loaded_data_list
         choices = refreshed.get_result()["choices"]

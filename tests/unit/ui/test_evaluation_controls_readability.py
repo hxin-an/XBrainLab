@@ -8,6 +8,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 
 from tests.unit.ui.button_pixels import assert_result_popup
+from tests.unit.ui.panel_support import table_item
 from tests.unit.ui.test_evaluation_panel_redesign import (
     _detached_render,
     _evaluation_panel,
@@ -66,8 +67,12 @@ def test_long_labels_use_full_width_chart_tabs_and_restore_parallel_layout(
     assert panel.chart_tabs.currentWidget() is panel.matrix_widget
     assert panel.matrix_widget.width() > 750
     matrix_scroll = panel.matrix_widget.findChild(QScrollArea)
-    qtbot.waitUntil(lambda: matrix_scroll.verticalScrollBar().maximum() == 0)
-    assert matrix_scroll.horizontalScrollBar().maximum() == 0
+    assert matrix_scroll is not None
+    horizontal = matrix_scroll.horizontalScrollBar()
+    vertical = matrix_scroll.verticalScrollBar()
+    assert horizontal is not None and vertical is not None
+    qtbot.waitUntil(lambda: vertical.maximum() == 0)
+    assert horizontal.maximum() == 0
     original_selection = panel.run_combo.currentData()
     panel.chart_tabs.setCurrentWidget(panel.bar_chart)
     assert panel.bar_chart.isVisible()
@@ -76,13 +81,15 @@ def test_long_labels_use_full_width_chart_tabs_and_restore_parallel_layout(
         QApplication.processEvents()
         qtbot.waitUntil(lambda: panel._charts_are_tabbed)
         panel.chart_tabs.setCurrentWidget(panel.matrix_widget)
-        qtbot.waitUntil(lambda: matrix_scroll.horizontalScrollBar().maximum() == 0)
+        qtbot.waitUntil(lambda: horizontal.maximum() == 0)
     parent.resize(1800, 920)
     qtbot.waitUntil(lambda: not panel._charts_are_tabbed)
     assert panel.matrix_widget.isVisible() and panel.bar_chart.isVisible()
     parent.resize(1280, 920)
     qtbot.waitUntil(lambda: panel._charts_are_tabbed)
     assert panel.run_combo.currentData() == original_selection
+    assert panel.matrix_widget.canvas is not None
+    assert panel.matrix_widget.fig is not None
     panel.matrix_widget.canvas.draw()
     bounds = panel.matrix_widget.fig.axes[0].get_window_extent()
     assert abs(bounds.width - bounds.height) < 1
@@ -107,9 +114,14 @@ def test_summary_requires_multiple_completed_runs(
         assert panel.run_combo.itemData(2) == EvaluationPlanIdentity(plan_index=0)
 
 
-def test_many_metric_rows_scroll_without_stealing_plot_height(qtbot):
+@pytest.fixture
+def panel(qtbot):
     panel = EvaluationPanel()
     qtbot.addWidget(panel)
+    return panel
+
+
+def test_many_metric_rows_scroll_without_stealing_plot_height(panel):
     panel.resize(1280, 760)
     panel.show()
     metric = {"precision": 0.8, "recall": 0.7, "f1-score": 0.75, "support": 10}
@@ -121,34 +133,32 @@ def test_many_metric_rows_scroll_without_stealing_plot_height(qtbot):
     assert panel.plots_group.height() >= initial_plot_height - 2
     assert panel.plots_group.height() > panel.bottom_tabs.height()
     table = panel.metrics_table
-    assert table.verticalScrollBar().isVisible()
-    table.scrollToItem(table.item(39, 0))
+    scrollbar = table.verticalScrollBar()
+    assert scrollbar is not None and scrollbar.isVisible()
+    last = table_item(table, 39, 0)
+    table.scrollToItem(last)
     QApplication.processEvents()
-    assert (
-        table.viewport()
-        .rect()
-        .contains(table.visualItemRect(table.item(39, 0)).center())
-    )
+    viewport = table.viewport()
+    assert viewport is not None
+    assert viewport.rect().contains(table.visualItemRect(last).center())
 
 
-def test_full_class_name_remains_available_in_metric_table(qtbot):
-    panel = EvaluationPanel()
-    qtbot.addWidget(panel)
+def test_full_class_name_remains_available_in_metric_table(panel):
     label = "Imagined movement of the left hand and forearm"
     panel.metrics_table.update_data(
         {0: {"precision": 0.8, "recall": 0.7, "f1-score": 0.75, "support": 10}},
         class_names={0: label},
     )
-    item = panel.metrics_table.item(0, 0)
+    item = table_item(panel.metrics_table, 0, 0)
     assert item.text() == label
     assert item.toolTip() == label
 
 
 @pytest.mark.parametrize("selector", ["model_combo", "run_combo", "split_combo"])
 @pytest.mark.parametrize("count", [2, 50])
-def test_evaluation_popup_edges_and_last_item(qtbot, qapp, tmp_path, selector, count):
-    panel = EvaluationPanel()
-    qtbot.addWidget(panel)
+def test_evaluation_popup_edges_and_last_item(
+    panel, qtbot, qapp, tmp_path, selector, count
+):
     panel.resize(1100, 700)
     assert_result_popup(
         qtbot,
@@ -161,9 +171,7 @@ def test_evaluation_popup_edges_and_last_item(qtbot, qapp, tmp_path, selector, c
     )
 
 
-def test_queued_resize_cannot_reparent_charts_after_close(qtbot):
-    panel = EvaluationPanel()
-    qtbot.addWidget(panel)
+def test_queued_resize_cannot_reparent_charts_after_close(qtbot, panel):
     panel.resize(1800, 920)
     panel.show()
     qtbot.waitUntil(lambda: not panel._charts_are_tabbed)

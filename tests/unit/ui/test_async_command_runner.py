@@ -9,7 +9,7 @@ from typing import Any, cast
 
 import pytest
 from PyQt6 import sip
-from PyQt6.QtCore import QCoreApplication, QObject, QRunnable, QThread
+from PyQt6.QtCore import QCoreApplication, QObject, QThread
 from PyQt6.QtWidgets import QWidget
 
 from XBrainLab.backend.application import ChangedState, CommandResult, QueryStateCommand
@@ -20,7 +20,7 @@ from XBrainLab.ui.async_command_runner import (
     AsyncCommandRegistry,
     QtApplicationCommandRunner,
 )
-from XBrainLab.ui.core.worker import WorkerSignals
+from XBrainLab.ui.core.worker import Worker
 from XBrainLab.ui.interaction_outcome import (
     InteractionCompletionSession,
     InteractionCompletionStatus,
@@ -46,12 +46,8 @@ class _FakeWorker:
         )
 
 
-class _FinishedOnlyWorker(QRunnable):
+class _FinishedOnlyWorker(Worker):
     """Malformed worker used to prove finished-without-outcome is terminal."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.signals = WorkerSignals()
 
     def run(self) -> None:
         self.signals.finished.emit()
@@ -305,7 +301,7 @@ def test_finished_only_worker_fails_interaction_session_and_releases_ownership(
         on_finished=callbacks.on_finished,
         busy_target=context,
         allow_during_shutdown=False,
-        worker_factory=lambda _execute: _FinishedOnlyWorker(),
+        worker_factory=_FinishedOnlyWorker,
         registry=registry,
     )
 

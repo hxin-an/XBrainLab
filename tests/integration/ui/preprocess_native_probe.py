@@ -19,6 +19,7 @@ if _NATIVE_PROCESS_SAFETY.core_dump_limit_supported is not (
 if not __debug__:
     raise RuntimeError("The native probe requires assertions.")
 
+from mne.io import BaseRaw
 from PyQt6 import sip
 from PyQt6.QtCore import QCoreApplication, QEvent
 from PyQt6.QtTest import QSignalSpy
@@ -196,6 +197,7 @@ def run_stress(fixture: Path, cycles: int) -> None:
         raise RuntimeError(f"Could not load real GDF fixture: {fixture}")
 
     mne_raw = raw.get_mne()
+    assert isinstance(mne_raw, BaseRaw)
     try:
         state = ApplicationStateSnapshot.empty()
         view_publication = ApplicationViewPublication(

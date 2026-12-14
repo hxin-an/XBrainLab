@@ -282,7 +282,8 @@ def test_warning_confirmation_retries_exact_receipt_and_mutates_once(
     assert publication_after.generation > publication_before.generation
     assert publication_after.state.active_dataset.has_raw_data is True
     qtbot.waitUntil(lambda: runtime.panel.table.rowCount() == 1)
-    assert runtime.panel.table.item(0, 0).text() == MNE_BIDS_EEG.name
+    item = runtime.panel.table.item(0, 0)
+    assert item is not None and item.text() == MNE_BIDS_EEG.name
     assert Path(runtime.study.loaded_data_list[0].get_filepath()).resolve() == (
         MNE_BIDS_EEG.resolve()
     )

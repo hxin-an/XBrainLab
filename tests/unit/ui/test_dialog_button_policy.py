@@ -3,7 +3,6 @@
 import pytest
 from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QColor, QIcon, QPixmap
-from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QMessageBox, QPushButton
 
 
@@ -58,39 +57,25 @@ def test_dialog_button_policy_preserves_modal_confirmation_safe_cancel_default(
     from XBrainLab.ui.dialog_button_policy import install_dialog_button_policy
 
     install_dialog_button_policy(qapp)
-    dialog = ModalAlertDialog(
-        severity=AlertSeverity.WARNING,
-        title="Confirm action",
-        message="Continue with this action?",
-        confirm_text=confirm_text,
-        destructive=destructive,
-    )
-    qtbot.addWidget(dialog)
+    for key in (Qt.Key.Key_Enter, Qt.Key.Key_Escape):
+        dialog = ModalAlertDialog(
+            severity=AlertSeverity.WARNING,
+            title="Confirm action",
+            message="Continue with this action?",
+            confirm_text=confirm_text,
+            destructive=destructive,
+        )
+        qtbot.addWidget(dialog)
 
-    dialog.show()
-    qapp.processEvents()
+        dialog.show()
+        qapp.processEvents()
 
-    assert dialog.cancel_button is not None
-    assert dialog.cancel_button.isDefault()
-    assert dialog.cancel_button.autoDefault()
-    assert dialog.confirm_button is not None
-    assert dialog.confirm_button.isDefault() is False
+        assert dialog.cancel_button is not None
+        assert dialog.cancel_button.isDefault()
+        assert dialog.cancel_button.autoDefault()
+        assert dialog.confirm_button is not None
+        assert dialog.confirm_button.isDefault() is False
 
-    QTest.keyClick(dialog, Qt.Key.Key_Enter)
+        qtbot.keyClick(dialog, key)
 
-    assert dialog.result() == dialog.DialogCode.Rejected
-
-    escape_dialog = ModalAlertDialog(
-        severity=AlertSeverity.WARNING,
-        title="Confirm action",
-        message="Continue with this action?",
-        confirm_text=confirm_text,
-        destructive=destructive,
-    )
-    qtbot.addWidget(escape_dialog)
-    escape_dialog.show()
-    qapp.processEvents()
-
-    QTest.keyClick(escape_dialog, Qt.Key.Key_Escape)
-
-    assert escape_dialog.result() == escape_dialog.DialogCode.Rejected
+        assert dialog.result() == dialog.DialogCode.Rejected

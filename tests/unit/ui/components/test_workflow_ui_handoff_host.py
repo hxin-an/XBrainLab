@@ -266,7 +266,8 @@ def test_modal_decisions_route_without_supplying_choices(
     if command == "saliency":
         window.visualization_panel.sidebar.set_saliency.assert_not_called()
     if command == "apply_montage":
-        assert host._router.route_for(command).panel is WorkflowPanel.DATASET
+        route = host._router.route_for(command)
+        assert route is not None and route.panel is WorkflowPanel.DATASET
     if command in {"create_epoch", "apply_montage"}:
         window.statusBar.return_value.showMessage.assert_called_with(
             f"Opened {panel} panel."

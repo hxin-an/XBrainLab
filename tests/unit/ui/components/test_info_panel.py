@@ -1,4 +1,5 @@
 import ast
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -7,8 +8,10 @@ from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import QVBoxLayout, QWidget
 
 from tests.summary_data import EXPECTED_SUMMARY_LABELS
+from tests.unit.ui.panel_support import table_item
+from tests.unit.ui.publication_support import detached_publication
 from XBrainLab.ui.components.info_panel import AggregateInfoPanel, SidebarScrollArea
-from XBrainLab.ui.components.info_panel_service import summary_values
+from XBrainLab.ui.components.info_panel_service import InfoPanelService, summary_values
 from XBrainLab.ui.styles.theme import Theme
 
 
@@ -17,7 +20,9 @@ def test_sidebar_scroll_surface_keeps_the_shared_sidebar_background(qtbot):
     qtbot.addWidget(area)
 
     expected = Theme.BACKGROUND_MID.lower()
-    assert expected in area.viewport().styleSheet().lower()
+    viewport = area.viewport()
+    assert viewport is not None
+    assert expected in viewport.styleSheet().lower()
     assert expected in area.content.styleSheet().lower()
 
 
@@ -46,19 +51,36 @@ def panel(qtbot):
     return panel
 
 
+def _viewport(table):
+    viewport = table.viewport()
+    assert viewport is not None
+    return viewport
+
+
+def _assert_no_horizontal_scroll(area):
+    scrollbar = area.horizontalScrollBar()
+    assert scrollbar is not None and scrollbar.maximum() == 0
+
+
+def _column(panel, column):
+    return tuple(
+        table_item(panel.table, row, column).text()
+        for row in range(panel.table.rowCount())
+    )
+
+
+def _value(panel, name):
+    return table_item(panel.table, panel.row_map[name], 1).text()
+
+
 def test_init(panel):
     assert panel.title() == "Data Summary"
     assert panel.table.rowCount() == 13  # 13 keys
     assert panel.table.isHidden() is False
-    assert all(
-        panel.table.item(row, 1).text() == "-" for row in range(panel.table.rowCount())
-    )
+    assert _column(panel, 1) == ("-",) * panel.table.rowCount()
     assert panel.table.textElideMode() is Qt.TextElideMode.ElideRight
     assert panel.table.wordWrap() is True
-    assert (
-        tuple(panel.table.item(row, 0).text() for row in range(panel.table.rowCount()))
-        == EXPECTED_SUMMARY_LABELS
-    )
+    assert _column(panel, 0) == EXPECTED_SUMMARY_LABELS
 
 
 def test_empty_summary_keeps_fixed_table_skeleton_at_compact_high_dpi_width(
@@ -100,10 +122,8 @@ def test_info_panel_rows_fit_without_vertical_clipping(qtbot, panel):
     assert scrollbar is not None
     assert scrollbar.maximum() == 0
     last_row = panel.row_map["Training classes"]
-    item = panel.table.item(last_row, 0)
-    assert item is not None
-    viewport = panel.table.viewport()
-    assert viewport is not None
+    item = table_item(panel.table, last_row, 0)
+    viewport = _viewport(panel.table)
     assert panel.table.visualItemRect(item).bottom() <= viewport.height()
 
 
@@ -129,21 +149,21 @@ def test_info_panel_balances_key_and_value_columns_at_sidebar_width(qtbot, panel
     panel.show()
     qtbot.wait(0)
 
-    key_items = [panel.table.item(row, 0) for row in range(panel.table.rowCount())]
-    assert all(item is not None for item in key_items)
+    key_items = [
+        table_item(panel.table, row, 0) for row in range(panel.table.rowCount())
+    ]
     minimum_value_width = max(
-        panel.table.fontMetrics().horizontalAdvance(item.text())
+        panel.table.fontMetrics().horizontalAdvance(
+            table_item(panel.table, row, 1).text()
+        )
         for row in range(panel.table.rowCount())
         if not panel.table.isRowHidden(row)
-        and (item := panel.table.item(row, 1)) is not None
     )
     minimum_value_width += 16
-    viewport = panel.table.viewport()
-    assert viewport is not None
+    viewport = _viewport(panel.table)
     assert panel.table.columnWidth(0) <= viewport.width() - minimum_value_width
-    assert all(item is not None and item.toolTip() == item.text() for item in key_items)
-    epoch_length_item = panel.table.item(panel.row_map["EEG epoch duration"], 0)
-    assert epoch_length_item is not None
+    assert all(item.toolTip() == item.text() for item in key_items)
+    epoch_length_item = table_item(panel.table, panel.row_map["EEG epoch duration"], 0)
     epoch_rect = panel.table.visualItemRect(epoch_length_item)
     assert viewport.rect().contains(epoch_rect)
     assert epoch_length_item.toolTip() == epoch_length_item.text()
@@ -178,12 +198,9 @@ def test_info_panel_prioritizes_readable_keys_when_both_columns_fit(qtbot, panel
     qtbot.wait(0)
 
     row = panel.row_map["EEG epoch duration"]
-    key_item = panel.table.item(row, 0)
-    value_item = panel.table.item(row, 1)
-    assert key_item is not None
-    assert value_item is not None
-    viewport = panel.table.viewport()
-    assert viewport is not None
+    key_item = table_item(panel.table, row, 0)
+    value_item = table_item(panel.table, row, 1)
+    viewport = _viewport(panel.table)
     assert viewport.rect().contains(panel.table.visualItemRect(key_item))
     assert viewport.rect().contains(panel.table.visualItemRect(value_item))
     assert key_item.toolTip() == key_item.text()
@@ -221,16 +238,14 @@ def test_fixed_sidebar_fits_both_columns(qtbot, panel, width, height, wide):
     panel.show()
     qtbot.wait(0)
 
-    viewport = panel.table.viewport()
-    assert viewport is not None
+    viewport = _viewport(panel.table)
     assert panel.table.columnWidth(0) > 0
     assert panel.table.columnWidth(1) > 0
     assert panel.table.columnWidth(0) + panel.table.columnWidth(1) == viewport.width()
-    assert panel.table.horizontalScrollBar().maximum() == 0
+    _assert_no_horizontal_scroll(panel.table)
     for row in range(panel.table.rowCount()):
         for column in range(panel.table.columnCount()):
-            item = panel.table.item(row, column)
-            assert item is not None
+            item = table_item(panel.table, row, column)
             assert item.toolTip() == item.text()
 
 
@@ -251,12 +266,10 @@ def test_info_panel_recomputes_columns_when_a_hidden_page_is_shown_again(qtbot):
     host.show()
     qtbot.waitUntil(lambda: panel.table.columnWidth(0) > 20, timeout=1_000)
 
-    key_items = [panel.table.item(row, 0) for row in range(panel.table.rowCount())]
-    assert all(item is not None for item in key_items)
-    viewport = panel.table.viewport()
-    assert viewport is not None
+    assert _column(panel, 0) == EXPECTED_SUMMARY_LABELS
+    viewport = _viewport(panel.table)
     assert panel.table.columnWidth(0) + panel.table.columnWidth(1) == viewport.width()
-    assert panel.table.horizontalScrollBar().maximum() == 0
+    _assert_no_horizontal_scroll(panel.table)
 
 
 @pytest.mark.parametrize("host_kind", ["direct", "scroll"])
@@ -295,19 +308,12 @@ def test_info_panel_text_fits_shared_narrow_sidebar_layouts(
     qtbot.wait(0)
 
     assert not panel.table.isRowHidden(panel.row_map["Sessions"])
-    session_value_item = panel.table.item(panel.row_map["Sessions"], 1)
-    assert session_value_item is not None
-    assert session_value_item.text() == "-"
-    table_scrollbar = panel.table.horizontalScrollBar()
-    assert table_scrollbar is not None
-    assert table_scrollbar.maximum() == 0
+    assert _value(panel, "Sessions") == "-"
+    _assert_no_horizontal_scroll(panel.table)
     if scroll_area is not None:
-        sidebar_scrollbar = scroll_area.horizontalScrollBar()
-        assert sidebar_scrollbar is not None
-        assert sidebar_scrollbar.maximum() == 0
+        _assert_no_horizontal_scroll(scroll_area)
 
-    viewport = panel.table.viewport()
-    assert viewport is not None
+    viewport = _viewport(panel.table)
     metrics = panel.table.fontMetrics()
     wrap_flags = (
         int(Qt.AlignmentFlag.AlignLeft)
@@ -318,8 +324,7 @@ def test_info_panel_text_fits_shared_narrow_sidebar_layouts(
         if panel.table.isRowHidden(row):
             continue
         for column in range(panel.table.columnCount()):
-            item = panel.table.item(row, column)
-            assert item is not None
+            item = table_item(panel.table, row, column)
             cell_rect = panel.table.visualItemRect(item)
             assert cell_rect.left() >= 0
             assert cell_rect.right() < viewport.width()
@@ -355,11 +360,9 @@ def test_info_panel_visible_value_is_not_clipped_by_hidden_long_keys(qtbot, pane
     qtbot.wait(0)
 
     row = panel.row_map["Type"]
-    item = panel.table.item(row, 1)
-    assert item is not None
+    item = table_item(panel.table, row, 1)
     visual_rect = panel.table.visualItemRect(item)
-    viewport = panel.table.viewport()
-    assert viewport is not None
+    viewport = _viewport(panel.table)
     assert viewport.rect().contains(visual_rect)
     assert item.toolTip() == item.text()
     assert panel.table.textElideMode() is Qt.TextElideMode.ElideRight
@@ -385,36 +388,44 @@ def test_update_info_no_data(panel):
     assert all(
         not panel.table.isRowHidden(row) for row in range(panel.table.rowCount())
     )
-    assert all(
-        panel.table.item(row, 1).text() == "-" for row in range(panel.table.rowCount())
-    )
+    assert _column(panel, 1) == ("-",) * panel.table.rowCount()
 
 
 def test_update_info_fails_closed_for_live_domain_objects_without_scanning(panel):
+    accessed = []
+
     class LiveEegDomainObject:
         def __getattr__(self, name):
+            accessed.append(name)
             raise AssertionError(f"live EEG domain access is forbidden: {name}")
 
-    panel.render_summary(
-        summary_values(
-            [
-                {
-                    "subject": "subject-01",
-                    "is_raw": True,
-                    "n_channels": 22,
-                    "sampling_frequency": 250.0,
-                }
-            ]
-        )
+    service = InfoPanelService()
+    service.register(panel)
+    publication = replace(
+        detached_publication(),
+        data_summary_rows=(
+            {
+                "subject": "subject-01",
+                "is_raw": True,
+                "n_channels": 22,
+                "sampling_frequency": 250.0,
+            },
+        ),
     )
+    assert service.render_publication(publication)
     assert panel.has_data is True
 
-    panel.render_summary(summary_values([LiveEegDomainObject()]))
-
-    assert panel.has_data is False
-    assert all(
-        panel.table.item(row, 1).text() == "-" for row in range(panel.table.rowCount())
+    # Corrupt the next publication at the service boundary. Projection must
+    # explicitly reject the row, not clear the table through exception handling.
+    malformed = replace(
+        publication,
+        revision=publication.revision + 1,
+        data_summary_rows=(LiveEegDomainObject(),),
     )
+    assert service.render_publication(malformed)
+    assert not accessed
+    assert panel.has_data is False
+    assert _column(panel, 1) == ("-",) * panel.table.rowCount()
 
 
 def test_product_info_panel_has_no_live_eeg_domain_reader_calls():
@@ -461,11 +472,11 @@ def test_update_info_loaded_rows(panel):
     row = _detached_row()
     panel.render_summary(summary_values([row]))
 
-    assert panel.table.item(panel.row_map["Type"], 1).text() == "Continuous EEG"
-    assert panel.table.item(panel.row_map["EEG files"], 1).text() == "1"
-    assert panel.table.item(panel.row_map["Subjects"], 1).text() == "1"
-    assert panel.table.item(panel.row_map["Sampling rate"], 1).text() == "250 Hz"
-    assert panel.table.item(panel.row_map["EEG epochs"], 1).text() == "-"
+    assert _value(panel, "Type") == "Continuous EEG"
+    assert _value(panel, "EEG files") == "1"
+    assert _value(panel, "Subjects") == "1"
+    assert _value(panel, "Sampling rate") == "250 Hz"
+    assert _value(panel, "EEG epochs") == "-"
     assert panel.has_data is True
 
 
@@ -476,8 +487,8 @@ def test_update_info_uses_detached_event_summary(panel):
 
     panel.render_summary(summary_values([row]))
 
-    assert panel.table.item(panel.row_map["EEG events"], 1).text() == "7"
-    assert panel.table.item(panel.row_map["Training classes"], 1).text() == "2"
+    assert _value(panel, "EEG events") == "7"
+    assert _value(panel, "Training classes") == "2"
 
 
 def test_summary_displays_active_preprocessed_recording(panel):
@@ -495,9 +506,9 @@ def test_summary_displays_active_preprocessed_recording(panel):
     )
     panel.render_summary(summary_values([preprocessed_row]))
 
-    assert panel.table.item(panel.row_map["Type"], 1).text() == "Epochs"
-    assert panel.table.item(panel.row_map["Channels"], 1).text() == "16"
-    assert panel.table.item(panel.row_map["EEG epochs"], 1).text() == "100"
+    assert _value(panel, "Type") == "Epochs"
+    assert _value(panel, "Channels") == "16"
+    assert _value(panel, "EEG epochs") == "100"
     assert not panel.table.isRowHidden(panel.row_map["EEG epoch start"])
     assert not panel.table.isRowHidden(panel.row_map["EEG epoch duration"])
 
@@ -514,7 +525,7 @@ def test_summary_counts_loaded_subject_without_session(panel):
     )
     panel.render_summary(summary_values([loaded_row]))
 
-    assert panel.table.item(panel.row_map["Subjects"], 1).text() == "1"
+    assert _value(panel, "Subjects") == "1"
 
 
 def test_update_info_missing_detached_duration_inputs_show_placeholder(panel):
@@ -533,4 +544,4 @@ def test_update_info_missing_detached_duration_inputs_show_placeholder(panel):
 
     panel.render_summary(summary_values([row]))
 
-    assert panel.table.item(panel.row_map["EEG epoch duration"], 1).text() == "-"
+    assert _value(panel, "EEG epoch duration") == "-"

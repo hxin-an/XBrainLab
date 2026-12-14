@@ -1,11 +1,13 @@
 import ast
 import weakref
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from PyQt6 import sip
 
+from tests.unit.ui.panel_support import table_item
 from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.components.info_panel import AggregateInfoPanel
@@ -15,6 +17,12 @@ from XBrainLab.ui.components.info_panel_service import InfoPanelService
 @pytest.fixture
 def service():
     return InfoPanelService()
+
+
+@pytest.fixture
+def publication():
+    with closing(ApplicationService(Study())) as app:
+        return app.get_view_publication()
 
 
 @pytest.mark.parametrize(
@@ -27,16 +35,11 @@ def service():
     ],
 )
 def test_publication_updates_all_panels_and_replays_only_the_summary(
-    service, qtbot, empty, accepted
+    service, qtbot, empty, accepted, publication
 ):
-    app = ApplicationService(Study())
-    try:
-        publication = replace(
-            app.get_view_publication(),
-            data_summary_rows=({"is_raw": True, "n_channels": 22},),
-        )
-    finally:
-        app.close()
+    publication = replace(
+        publication, data_summary_rows=({"is_raw": True, "n_channels": 22},)
+    )
 
     def register():
         panel = AggregateInfoPanel()
@@ -50,31 +53,29 @@ def test_publication_updates_all_panels_and_replays_only_the_summary(
     late = register()
     for panel in (early, late):
         assert panel.has_data
-        assert panel.table.item(panel.row_map["Channels"], 1).text() == "22"
+        assert table_item(panel.table, panel.row_map["Channels"], 1).text() == "22"
     assert service.render_publication(replace(publication, **empty)) is accepted
     panels = early, late, register()
     for panel in panels:
         assert not panel.has_data
-        assert panel.table.item(panel.row_map["EEG files"], 1).text() == "-"
+        assert table_item(panel.table, panel.row_map["EEG files"], 1).text() == "-"
     assert service.render_publication(publication)
     assert all(panel.has_data for panel in panels)
 
 
-def test_deleted_panel_does_not_prevent_another_from_rendering(service, qtbot):
+def test_deleted_panel_does_not_prevent_another_from_rendering(
+    service, qtbot, publication
+):
     removed = AggregateInfoPanel()
     live = AggregateInfoPanel()
     qtbot.addWidget(live)
     service.register(removed)
     service.register(live)
     sip.delete(removed)
-    app = ApplicationService(Study())
-    try:
-        assert service.render_publication(
-            replace(app.get_view_publication(), data_summary_rows=({"is_raw": True},))
-        )
-        assert live.has_data and removed not in service._listeners
-    finally:
-        app.close()
+    assert service.render_publication(
+        replace(publication, data_summary_rows=({"is_raw": True},))
+    )
+    assert live.has_data and removed not in service._listeners
 
 
 def test_product_info_publication_has_one_owner_and_no_state_query_fallback():

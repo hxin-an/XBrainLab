@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from dataclasses import replace
 
 import pytest
 
-from XBrainLab.backend.training.state import TrainingRunIdentity
+from tests.unit.ui.publication_support import detached_publication
+from XBrainLab.backend.application.state import (
+    ApplicationStateSnapshot,
+    TrainingStateSnapshot,
+)
+from XBrainLab.backend.training.state import (
+    TrainingOutcomeState,
+    TrainingRunIdentity,
+    TrainingTerminalOutcome,
+)
 from XBrainLab.llm.agent.confirmation import AgentConfirmationRequest
 from XBrainLab.ui.components.agent_presentation_service import AgentPresentationService
 
@@ -32,10 +41,10 @@ def test_confirmation_context_warning_uses_reliable_publication_generation(
         destructive=False,
         publication_generation=request_generation,
     )
-    publication = SimpleNamespace(
-        usable=usable,
+    publication = detached_publication(
+        verified=usable,
         generation=generation,
-        state=SimpleNamespace(state_reliable=reliable),
+        state=replace(ApplicationStateSnapshot.empty(), state_reliable=reliable),
     )
 
     actual_changed = AgentPresentationService.confirmation_context_changed(
@@ -65,20 +74,18 @@ def test_stop_confirmation_warning_uses_reviewed_run(run_id, status, reliable, c
         publication_generation=4,
         expected_training_run=TrainingRunIdentity("trainer", 1),
     )
-    state = {
-        "state_reliable": reliable,
-        "training_liveness_reliable": True,
-        "training": {
-            "is_running": True,
-            "terminal_outcome": {
-                "state": status,
-                "run": {"trainer_id": "trainer", "run_id": run_id},
-            },
-        },
-    }
-    publication = SimpleNamespace(
-        usable=True, generation=5, state=SimpleNamespace(to_dict=lambda: state)
+    state = replace(
+        ApplicationStateSnapshot.empty(),
+        state_reliable=reliable,
+        training_liveness_reliable=True,
+        training=TrainingStateSnapshot(
+            is_running=True,
+            terminal_outcome=TrainingTerminalOutcome(
+                TrainingOutcomeState(status), run=TrainingRunIdentity("trainer", run_id)
+            ),
+        ),
     )
+    publication = detached_publication(generation=5, state=state)
     assert (
         AgentPresentationService.confirmation_context_changed(request, publication)
         is changed

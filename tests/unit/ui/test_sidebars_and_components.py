@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import patch
 
 import pytest
 from PyQt6.QtCore import Qt, QTimer
@@ -15,6 +15,8 @@ from PyQt6.QtWidgets import QApplication, QBoxLayout, QDialog, QGroupBox, QMainW
 from tests.integration.ui.modal_helpers import answer_dialogs
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from tests.unit.ui.data_split_test_support import split_config_payload
+from tests.unit.ui.panel_support import training_sidebar
+from tests.unit.ui.publication_support import PublicationPort
 from XBrainLab.backend.application import (
     ChangedState,
     ClearTrainingHistoryCommand,
@@ -35,34 +37,31 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.capabilities import CapabilityPolicy
 from XBrainLab.backend.application.commands import PreprocessOperation
 from XBrainLab.backend.application.epoch_context import EpochDialogContext
+from XBrainLab.backend.application.runtime import get_initialized_application_service
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
     CommandReviewContext,
-    application_ui_runtime,
     execute_application_command,
 )
 from XBrainLab.ui.components.modal_presentation import AlertSeverity
+from XBrainLab.ui.core.base_panel import BasePanel
 from XBrainLab.ui.dialogs.dataset.channel_selection_dialog import ChannelSelectionDialog
 from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import DataSplittingDialog
 from XBrainLab.ui.interaction_outcome import InteractionStatus
 from XBrainLab.ui.panels.dataset import sidebar as dataset
-from XBrainLab.ui.panels.dataset.sidebar import DatasetSidebar
+from XBrainLab.ui.panels.dataset.panel import DatasetPanel
 from XBrainLab.ui.panels.preprocess import sidebar as preprocess
-from XBrainLab.ui.panels.preprocess.sidebar import PreprocessSidebar
+from XBrainLab.ui.panels.preprocess.panel import PreprocessPanel
 from XBrainLab.ui.panels.training import sidebar as training
-from XBrainLab.ui.panels.training.sidebar import TrainingSidebar
-from XBrainLab.ui.status import show_status_message
+from XBrainLab.ui.panels.training.panel import TrainingPanel
 
 
 def _command_result(**diagnostics):
-    return SimpleNamespace(
-        ok=True,
-        failed=False,
-        message="ok",
-        diagnostics=diagnostics,
+    return CommandResult.success_result(
+        "sidebar", "ok", None, ChangedState(), diagnostics
     )
 
 
@@ -106,31 +105,29 @@ def _command_failure(command: CommandName, message: str):
     )
 
 
-def _sidebar_host(qtbot):
-    """Only the panel callbacks used by the standalone controls exist here."""
-
-    def unexpected_import():
-        pytest.fail("Sidebar unexpectedly started an import")
-
+@contextmanager
+def _standalone_sidebar(qtbot, panel_type):
+    """Start without a Study for missing-service checks and late attachment."""
     window = QMainWindow()
     qtbot.addWidget(window)
-    return SimpleNamespace(
-        main_window=window,
-        update_panel=Mock(),
-        import_is_finishing=lambda: False,
-        action_handler=SimpleNamespace(
-            import_data=unexpected_import,
-            reload_interpretation_recipe=unexpected_import,
-            _data_interpretation=SimpleNamespace(is_busy=False),
-        ),
-    )
+    try:
+        with closing(panel_type(parent=window)) as panel:
+            panel.main_window = window
+            yield panel.sidebar
+    finally:
+        study = getattr(window, "study", None)
+        if study is not None:
+            service = get_initialized_application_service(study)
+            if service is not None:
+                service.close()
 
 
 def _running_trainer():
     """Return a contract-valid trainer whose liveness reads as active."""
 
     trainer = Trainer([])
-    cast(Any, trainer).is_running = MagicMock(return_value=True)
+    with trainer._state_lock:
+        trainer._admit_locked()
     return trainer
 
 
@@ -151,17 +148,14 @@ def loaded_publication(sidebar):
     service = get_application_service(study)
     study.data_manager.loaded_data_list = [recording]
     service.get_state()
-    yield service.get_view_publication()
-    service.close()
+    return service.get_view_publication()
 
 
 class TestPreprocessSidebar:
     @pytest.fixture
     def sidebar(self, qtbot):
-        panel = _sidebar_host(qtbot)
-        sb = PreprocessSidebar(panel)
-        qtbot.addWidget(sb)
-        return sb
+        with _standalone_sidebar(qtbot, PreprocessPanel) as controls:
+            yield controls
 
     def test_import_pending_disables_preprocess_actions_without_a_warning_modal(
         self,
@@ -186,17 +180,15 @@ class TestPreprocessSidebar:
         from XBrainLab.ui.styles.stylesheets import Stylesheets
 
         sidebars = []
-        for sidebar_class in (
-            DatasetSidebar,
-            PreprocessSidebar,
-            TrainingSidebar,
-            ControlSidebar,
-        ):
-            panel = _sidebar_host(qtbot)
-            sidebar = sidebar_class(panel)
-            qtbot.addWidget(sidebar)
-            sidebars.append(sidebar)
-
+        for panel_type in (DatasetPanel, PreprocessPanel, TrainingPanel):
+            panel = panel_type()
+            qtbot.addWidget(panel)
+            sidebars.append(panel.sidebar)
+        host = BasePanel()
+        qtbot.addWidget(host)
+        controls = ControlSidebar(host)
+        qtbot.addWidget(controls)
+        sidebars.append(controls)
         for sidebar in sidebars:
             layout = sidebar.layout()
             assert isinstance(layout, QBoxLayout)
@@ -213,16 +205,13 @@ class TestPreprocessSidebar:
             )
 
     def test_update_sidebar_reads_one_atomic_capability_publication(self, sidebar):
-        publication = get_application_service(Study()).get_view_publication()
-
-        runtime = SimpleNamespace(get_view_publication=Mock(return_value=publication))
-        with patch(
-            "XBrainLab.ui.application_capabilities.application_ui_runtime",
-            return_value=runtime,
-        ):
+        sidebar.panel.main_window.study = Study()
+        service = get_application_service(sidebar.panel.main_window.study)
+        with patch.object(
+            service, "get_view_publication", wraps=service.get_view_publication
+        ) as read:
             sidebar.update_sidebar()
-
-        runtime.get_view_publication.assert_called_once_with()
+        read.assert_called_once_with()
 
     def test_open_filtering_dispatches_reviewed_parameters_asynchronously(
         self, sidebar, loaded_publication, allow_real_modals
@@ -357,23 +346,13 @@ class TestPreprocessSidebar:
         self, sidebar
     ):
         context = replace(_usable_epoch_dialog_context(), publication_generation=19)
-        requests = []
-
-        def read_context():
-            requests.append("read")
-            return context
-
-        def unexpected_command(*_args, **_kwargs):
-            pytest.fail("Cancelled setup must not synchronously execute a command")
-
-        runtime = SimpleNamespace(
-            get_epoch_dialog_context=read_context, execute=unexpected_command
-        )
+        sidebar.panel.main_window.study = Study()
+        service = get_application_service(sidebar.panel.main_window.study)
         with (
-            patch(
-                "XBrainLab.ui.application_capabilities.application_ui_runtime",
-                return_value=runtime,
-            ),
+            patch.object(
+                service, "get_epoch_dialog_context", return_value=context
+            ) as read,
+            patch.object(service, "execute") as sync,
             patch.object(preprocess, "EpochingDialog") as dialog,
             patch.object(preprocess, "execute_application_command_async") as schedule,
         ):
@@ -381,7 +360,8 @@ class TestPreprocessSidebar:
             outcome = sidebar.open_epoching()
 
         assert outcome.status is InteractionStatus.CANCELLED
-        assert requests == ["read"]
+        read.assert_called_once_with()
+        sync.assert_not_called()
         schedule.assert_not_called()
         dialog.assert_called_once_with(sidebar, epoch_context=context.epoch_setup)
 
@@ -504,31 +484,27 @@ class TestPreprocessSidebar:
         assert alert[1] is AlertSeverity.WARNING
         assert "temporarily unavailable" in alert[3]
 
-    def test_reset_preprocess(self, sidebar):
-        with (
-            patch.object(
-                preprocess,
-                "ask_confirmation",
-                return_value=True,
-            ),
-            patch.object(preprocess, "show_warning") as mock_warning,
-        ):
-            sidebar.reset_preprocess()
+    def test_reset_preprocess(self, sidebar, modal_alerts):
+        sidebar.reset_preprocess()
+        [alert] = modal_alerts
+        assert alert[:3] == (sidebar, AlertSeverity.WARNING, "Reset Blocked")
 
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Reset Blocked"
-
-    def test_reset_preprocess_binds_generation_and_stale_result_requires_review(
-        self,
-        sidebar,
-        modal_alerts,
-    ):
+    @pytest.fixture
+    def reset_study(self, sidebar):
         study = Study()
         raw = _minimal_raw(Path("sub-01_task-mi_raw.fif"))
         study.data_manager.loaded_data_list = [raw]
         study.data_manager.preprocessed_data_list = [raw]
         sidebar.panel.main_window.study = study
-        publication = get_application_service(study).get_view_publication()
+        return study
+
+    def test_reset_preprocess_binds_generation_and_stale_result_requires_review(
+        self,
+        sidebar,
+        modal_alerts,
+        reset_study,
+    ):
+        publication = get_application_service(reset_study).get_view_publication()
         stale_result = _stale_publication_result(
             CommandName.RESET_PREPROCESS, state=publication.state
         )
@@ -564,22 +540,19 @@ class TestPreprocessSidebar:
     def test_reset_preprocess_uses_reset_capability_when_preprocess_locked(
         self,
         sidebar,
+        reset_study,
+        modal_alerts,
     ):
-        study = Study()
         from tests.split_data import split_epochs
 
-        raw_data = _minimal_raw(Path("sub-01_task-mi_raw.fif"))
-        study.data_manager.loaded_data_list = [raw_data]
-        study.data_manager.preprocessed_data_list = [raw_data]
-        study.data_manager.epoch_data = split_epochs(stride=64)
-        sidebar.panel.main_window.study = study
+        reset_study.data_manager.epoch_data = split_epochs(stride=64)
         with (
             patch.object(
                 preprocess,
                 "ask_confirmation",
                 return_value=True,
             ) as mock_question,
-            patch.object(preprocess, "show_warning") as mock_warning,
+            patch.object(sidebar.panel, "update_panel") as update,
             patch.object(
                 preprocess,
                 "execute_application_command",
@@ -589,53 +562,41 @@ class TestPreprocessSidebar:
             sidebar.reset_preprocess()
 
         mock_question.assert_called_once()
-        mock_warning.assert_not_called()
+        assert not modal_alerts
 
         assert isinstance(mock_execute.call_args.args[1], ResetPreprocessCommand)
-        sidebar.panel.update_panel.assert_not_called()
+        update.assert_not_called()
 
     def test_reset_preprocess_blocked_by_reset_capability_before_confirm(
         self,
         sidebar,
+        modal_alerts,
     ):
         sidebar.panel.main_window.study = Study()
-        with (
-            patch.object(preprocess, "ask_confirmation") as mock_question,
-            patch.object(preprocess, "show_warning") as mock_warning,
-        ):
-            sidebar.reset_preprocess()
-
-        mock_question.assert_not_called()
-        mock_warning.assert_called_once_with(
-            sidebar,
-            "Reset Blocked",
-            "Load raw data before resetting preprocessing.",
-        )
-
-
-# ============ TrainingSidebar ============
+        sidebar.reset_preprocess()
+        assert modal_alerts == [
+            (
+                sidebar,
+                AlertSeverity.WARNING,
+                "Reset Blocked",
+                "Load raw data before resetting preprocessing.",
+            )
+        ]
 
 
 class TestTrainingSidebar:
     @pytest.fixture
     def sidebar(self, qtbot):
-        panel = _sidebar_host(qtbot)
-        # Explicit ports keep these component tests on the same publication/query/action boundary
-        # as MainWindow's production wiring; individual tests patch only the
-        # port-facing query or command seam they exercise.
-        study = Study()
-        panel.main_window.study = study
-        runtime = application_ui_runtime(panel.main_window)
-        assert runtime is not None
-        panel._publication_port = runtime
-        panel._action_port = runtime
-        panel._query_port = runtime
-        panel.show_status_message = Mock(
-            wraps=lambda message: show_status_message(panel, message)
-        )
-        sb = TrainingSidebar(panel)
-        qtbot.addWidget(sb)
-        return sb
+        with training_sidebar(qtbot, Study()) as controls:
+            yield controls
+
+    @pytest.fixture
+    def show_status(self, sidebar):
+        panel = sidebar.panel
+        with patch.object(
+            panel, "show_status_message", wraps=panel.show_status_message
+        ) as show:
+            yield show
 
     @pytest.mark.parametrize(
         ("suggestion", "model_id"),
@@ -743,7 +704,7 @@ class TestTrainingSidebar:
         assert not split_service.get_state().dataset.split_spec_saved
 
     def test_split_data_saves_reviewed_preview_without_replacing_training_data(
-        self, sidebar, modal_alerts, split_service, review_split
+        self, show_status, sidebar, modal_alerts, split_service, review_split
     ):
         from tests.split_data import materialized_dataset
         from XBrainLab.backend.application.dataset_split_preview import (
@@ -804,15 +765,13 @@ class TestTrainingSidebar:
         assert command.preview_receipt is receipt and receipt is not None
         assert callbacks["expected_publication_generation"] == generation
         assert callbacks["runtime"] is sidebar.panel._action_port
-        sidebar.panel.show_status_message.assert_not_called()
+        show_status.assert_not_called()
         result = callbacks["runtime"].execute(
             command, expected_publication_generation=generation
         )
         assert result.ok, result.message
         assert callbacks["on_result"](result).status is InteractionStatus.COMPLETED
-        sidebar.panel.show_status_message.assert_called_once_with(
-            "Data splitting configuration saved"
-        )
+        show_status.assert_called_once_with("Data splitting configuration saved")
         assert (
             sidebar.panel.main_window.statusBar().currentMessage()
             == "Data splitting configuration saved"
@@ -829,7 +788,7 @@ class TestTrainingSidebar:
 
     @pytest.mark.parametrize("failure", ["not-started", "stale", "failed"])
     def test_split_data_reports_dispatch_and_terminal_failures(
-        self, sidebar, modal_alerts, split_service, failure, review_split
+        self, show_status, sidebar, modal_alerts, split_service, failure, review_split
     ):
         generation = split_service.get_view_publication().generation
         observed = review_split()
@@ -881,7 +840,7 @@ class TestTrainingSidebar:
                 assert terminal.status is status
                 assert modal_alerts == [(sidebar, severity, title, result.message)]
         sync.assert_not_called()
-        sidebar.panel.show_status_message.assert_not_called()
+        show_status.assert_not_called()
 
     @staticmethod
     def _assert_split_blocked(sidebar, modal_alerts, message):
@@ -1090,6 +1049,7 @@ class TestTrainingSidebar:
     )
     def test_configuration_dispatch_and_result(
         self,
+        show_status,
         sidebar,
         modal_alerts,
         training_option,
@@ -1174,9 +1134,9 @@ class TestTrainingSidebar:
         else:
             assert not modal_alerts
             assert outcome.message == success
-            sidebar.panel.show_status_message.assert_called_once_with(success)
+            show_status.assert_called_once_with(success)
         if status is not InteractionStatus.COMPLETED:
-            sidebar.panel.show_status_message.assert_not_called()
+            show_status.assert_not_called()
             assert service.get_state().training == publication.state.training
         elif action == "training_setting":
             assert study.training_manager.training_option.epoch == 12
@@ -1192,24 +1152,24 @@ class TestTrainingSidebar:
         ],
     )
     def test_running_study_blocks_configuration_before_dialog(
-        self, sidebar, action, dialog_name
+        self, sidebar, action, dialog_name, modal_alerts
     ):
         study = sidebar.panel.main_window.study
         study.training_manager.trainer = _running_trainer()
         assert get_application_service(study).get_state().active_training.is_running
-        with (
-            patch.object(training, dialog_name) as dialog,
-            patch.object(training, "show_warning") as warning,
-        ):
+        with patch.object(training, dialog_name) as dialog:
             outcome = getattr(sidebar, action)()
 
         assert outcome.status is InteractionStatus.BLOCKED
         dialog.assert_not_called()
-        warning.assert_called_once_with(
-            sidebar,
-            "Training Configuration Blocked",
-            "Stop training before changing training configuration.",
-        )
+        assert modal_alerts == [
+            (
+                sidebar,
+                AlertSeverity.WARNING,
+                "Training Configuration Blocked",
+                "Stop training before changing training configuration.",
+            )
+        ]
 
     @pytest.mark.parametrize(
         ("action", "dialog_name", "title"),
@@ -1261,7 +1221,7 @@ class TestTrainingSidebar:
         sync.assert_not_called()
         dispatch.assert_not_called()
 
-    def test_stop_training_uses_backend_capability(self, sidebar):
+    def test_stop_training_uses_backend_capability(self, show_status, sidebar):
         study = sidebar.panel.main_window.study
         study.training_manager.trainer = _running_trainer()
         assert get_application_service(study).get_state().active_training.is_running
@@ -1276,9 +1236,7 @@ class TestTrainingSidebar:
 
         execute.assert_called_once()
         assert isinstance(execute.call_args.args[1], StopTrainingCommand)
-        sidebar.panel.show_status_message.assert_called_once_with(
-            "Training stop requested"
-        )
+        show_status.assert_called_once_with("Training stop requested")
         sidebar.on_training_stopped()
         assert not sidebar.btn_stop.isEnabled()
 
@@ -1294,22 +1252,16 @@ class TestTrainingSidebar:
         ],
     )
     def test_empty_study_blocks_training_controls_before_confirmation(
-        self, sidebar, action, title, reason
+        self, sidebar, action, title, reason, modal_alerts
     ):
-        with (
-            patch.object(training, "ask_confirmation") as confirm,
-            patch.object(training, "execute_application_command") as execute,
-            patch.object(training, "show_warning") as warning,
-        ):
+        with patch.object(training, "execute_application_command") as execute:
             getattr(sidebar, action)()
-
-        confirm.assert_not_called()
         execute.assert_not_called()
-        warning.assert_called_once_with(sidebar, title, reason)
+        assert modal_alerts == [(sidebar, AlertSeverity.WARNING, title, reason)]
 
     @pytest.mark.parametrize("response", ["cancelled", "stale", "cleared"])
     def test_clear_history_requires_confirmation_for_reviewed_generation(
-        self, sidebar, response
+        self, show_status, sidebar, response, modal_alerts
     ):
         command_name = CommandName.CLEAR_TRAINING_HISTORY
         capability = CommandCapability(
@@ -1323,9 +1275,7 @@ class TestTrainingSidebar:
             generation=43,
             capabilities=CapabilityPolicy({command_name: capability}),
         )
-        sidebar.panel._publication_port = SimpleNamespace(
-            get_view_publication=lambda: publication
-        )
+        sidebar.panel._publication_port = PublicationPort(publication)
         result = (
             _stale_publication_result(command_name)
             if response == "stale"
@@ -1342,7 +1292,6 @@ class TestTrainingSidebar:
                 "execute_application_command",
                 return_value=result,
             ) as execute,
-            patch.object(training, "show_warning") as warning,
         ):
             sidebar.clear_history()
 
@@ -1360,17 +1309,20 @@ class TestTrainingSidebar:
                 == publication.generation
             )
         if response == "stale":
-            warning.assert_called_once_with(
-                sidebar, "Review Clear History Again", result.message
-            )
+            assert modal_alerts == [
+                (
+                    sidebar,
+                    AlertSeverity.WARNING,
+                    "Review Clear History Again",
+                    result.message,
+                )
+            ]
         else:
-            warning.assert_not_called()
+            assert not modal_alerts
         if response == "cleared":
-            sidebar.panel.show_status_message.assert_called_once_with(
-                "Training history cleared"
-            )
+            show_status.assert_called_once_with("Training history cleared")
         else:
-            sidebar.panel.show_status_message.assert_not_called()
+            show_status.assert_not_called()
 
     @pytest.mark.parametrize(
         ("recoverable", "expected_status", "expected_title"),
@@ -1394,15 +1346,17 @@ class TestTrainingSidebar:
         suggestions = {"batch_size": "32"} if recoverable is None else None
         if recoverable is not None:
             expected_message = "Training state is unavailable."
-            failure = SimpleNamespace(
-                failed=True,
-                recoverable=recoverable,
-                message=expected_message,
-                diagnostics={},
+            failure = CommandResult.failure_result(
+                CommandName.QUERY_STATE.value,
+                expected_message,
+                None,
+                ChangedState(),
+                ErrorType.RUNTIME,
+                recoverable,
             )
-        query = MagicMock(return_value=failure)
-        sidebar.panel._query_port = SimpleNamespace(query_training_state=query)
+        service = get_application_service(sidebar.panel.main_window.study)
         with (
+            patch.object(service, "execute", return_value=failure) as query,
             patch.object(training, "TrainingSettingDialog") as dialog,
             patch.object(training, "execute_application_command") as execute,
         ):
@@ -1444,46 +1398,42 @@ class TestTrainingSidebar:
             "output_dir": "./suggested-output",
             "training_algorithm": "replacement",
         }
-        sidebar.panel._query_port = SimpleNamespace(
-            query_training_state=lambda **_: _command_result(
-                state={"training": {"training_option": snapshot}}
-            )
-        )
-        with patch.object(training, "TrainingSettingDialog") as dialog:
+        saved = snapshot.copy()
+        service = get_application_service(sidebar.panel.main_window.study)
+        with (
+            patch.object(
+                service,
+                "execute",
+                return_value=_command_result(
+                    state={"training": {"training_option": snapshot}}
+                ),
+            ),
+            patch.object(training, "TrainingSettingDialog") as dialog,
+        ):
             dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
             outcome = sidebar.training_setting(suggestions)
 
         assert outcome.status is InteractionStatus.CANCELLED
         initial_option = dialog.call_args.kwargs["initial_option"]
         assert initial_option == {
+            **saved,
             "epoch": "12",
             "batch_size": "64",
             "learning_rate": "0.0005",
             "repeat": "4",
             "optimizer": "SGD",
             "device": "cuda:0",
-            "checkpoint_epoch": 2,
-            "output_dir": "./saved-output",
-            "evaluation_option": "val_loss",
-            "validation_samples_available": False,
-            "validation_sample_count": 0,
         }
-        assert snapshot["epoch"] == 7
+        assert snapshot == saved
 
     def test_start_training_reports_real_empty_study_blocker_before_dispatch(
-        self, sidebar
+        self, sidebar, modal_alerts
     ):
-        with (
-            patch.object(training, "show_warning") as warning,
-            patch.object(training, "show_error") as error,
-            patch.object(training, "execute_application_command_async") as execute,
-        ):
+        with patch.object(training, "execute_application_command_async") as execute:
             sidebar.start_training_ui_action()
-
-        warning.assert_called_once()
-        assert warning.call_args.args[1] == "Training Not Ready"
-        assert "Load raw data before training" in warning.call_args.args[2]
-        error.assert_not_called()
+        [alert] = modal_alerts
+        assert alert[:3] == (sidebar, AlertSeverity.WARNING, "Training Not Ready")
+        assert "Load raw data before training" in alert[3]
         execute.assert_not_called()
 
     @pytest.mark.parametrize("scheduled", [True, False])
@@ -1543,10 +1493,8 @@ class TestTrainingSidebar:
 class TestDatasetSidebar:
     @pytest.fixture
     def sidebar(self, qtbot):
-        panel = _sidebar_host(qtbot)
-        sidebar = DatasetSidebar(panel)
-        qtbot.addWidget(sidebar)
-        return sidebar
+        with _standalone_sidebar(qtbot, DatasetPanel) as controls:
+            yield controls
 
     def test_update_sidebar_restores_published_import_actions(
         self, sidebar, loaded_publication
@@ -1611,6 +1559,7 @@ class TestDatasetSidebar:
 
         with (
             answer_dialogs((ChannelSelectionDialog, deselect_fz)),
+            patch.object(sidebar.panel, "update_panel") as update,
             patch.object(
                 dataset,
                 "execute_application_command",
@@ -1634,7 +1583,7 @@ class TestDatasetSidebar:
         assert boundary.publication_generation == loaded_publication.generation
         assert boundary.publication_revision == loaded_publication.revision
         assert boundary.state == loaded_publication.state
-        sidebar.panel.update_panel.assert_not_called()
+        update.assert_not_called()
         study = sidebar.panel.main_window.study
         if available:
             assert outcome.status is InteractionStatus.COMPLETED, outcome.message
