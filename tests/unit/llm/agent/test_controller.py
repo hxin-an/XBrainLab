@@ -94,6 +94,8 @@ from XBrainLab.product_language import tool_action_label
 
 from .controller_support import DeferredRagLifecycle, runtime_launch_spec
 
+_FIRST_TURN = AssistantTurnCorrelation(generation=1, turn_id=1)
+
 
 def _response(tool_name, parameters):
     return json.dumps({"tool_name": tool_name, "parameters": parameters})
@@ -101,18 +103,12 @@ def _response(tool_name, parameters):
 
 def _submit_user_turn(ctrl: Any, text: str) -> None:
     """Enter controller behavior through the host-admitted turn contract."""
-    correlation = AssistantTurnCorrelation(generation=1, turn_id=1)
-    ctrl.handle_user_turn(AssistantTurnRequest(correlation=correlation, text=text))
+    ctrl.handle_user_turn(AssistantTurnRequest(correlation=_FIRST_TURN, text=text))
 
 
 def _use_execution_study(ctrl: Any, study: object) -> None:
     """Replace the fixture's explicitly composed study dependency."""
     ctrl.study = study
-    _compose_tool_executor(ctrl)
-
-
-def _compose_tool_executor(ctrl: Any) -> None:
-    """Bind the real execution owner after replacing fixture collaborators."""
     ctrl._tool_execution_coordinator = ToolExecutionCoordinator(
         ctrl.study,
         ctrl.registry,
@@ -170,12 +166,6 @@ def _resolve_ui_handoff(
     return resolution
 
 
-def _pending_session(ctrl: Any) -> PendingInteractionCoordinator:
-    session = ctrl.pending_interactions
-    assert isinstance(session, PendingInteractionCoordinator)
-    return session
-
-
 def _begin_confirmation(
     ctrl: Any,
     decision: ToolAttemptDecision,
@@ -184,7 +174,7 @@ def _begin_confirmation(
     paired_request = (
         request or ctrl._tool_attempt_coordinator.build_confirmation_request(decision)
     )
-    return _pending_session(ctrl).begin_confirmation(decision, paired_request)
+    return ctrl.pending_interactions.begin_confirmation(decision, paired_request)
 
 
 def _assert_confirmation_prompt(
@@ -195,7 +185,7 @@ def _assert_confirmation_prompt(
     description: str,
     destructive: bool = False,
 ) -> ToolAttemptDecision:
-    pending_pair = _pending_session(ctrl).confirmation
+    pending_pair = ctrl.pending_interactions.confirmation
     assert isinstance(pending_pair, PendingConfirmation)
     pending = pending_pair.decision
     request = pending_pair.request
@@ -218,7 +208,16 @@ def _assert_confirmation_prompt(
     return pending
 
 
-def _answer_confirmation(ctrl, request, *, approved=True):
+def _answer_confirmation(
+    ctrl: Any,
+    request: AgentConfirmationRequest | None = None,
+    *,
+    approved: bool = True,
+) -> AgentConfirmationRequest:
+    if request is None:
+        pending = ctrl.pending_interactions.confirmation
+        assert isinstance(pending, PendingConfirmation)
+        request = pending.request
     status = (
         AgentConfirmationResolutionStatus.APPROVED
         if approved
@@ -227,14 +226,6 @@ def _answer_confirmation(ctrl, request, *, approved=True):
     ctrl.on_user_confirmation_resolved(
         AgentConfirmationResolution.for_request(request, status=status)
     )
-
-
-def _resolve_confirmation(ctrl: Any, *, approved: bool) -> AgentConfirmationRequest:
-    """Resolve the exact pending request through the typed product contract."""
-    pending_pair = _pending_session(ctrl).confirmation
-    assert isinstance(pending_pair, PendingConfirmation)
-    request = pending_pair.request
-    _answer_confirmation(ctrl, request, approved=approved)
     return request
 
 
@@ -300,12 +291,12 @@ def _enabled_tool_context(
 
 
 def _pending_decision(
-    tool_name: str, params: dict[str, Any], *, context: Any | None = None
+    tool_name: str, *, context: Any | None = None
 ) -> ToolAttemptDecision:
     return ToolAttemptDecision(
         action=ToolAttemptAction.CONFIRMATION_REQUIRED,
         command_name=tool_name,
-        params=params,
+        params={},
         context=context or _enabled_tool_context(tool_name),
         tool=BaseTool(tool_name, tool_name, requires_confirmation=True),
     )
@@ -334,6 +325,23 @@ def _training_resource_preflight(
     }
 
 
+def _training_warning(
+    preflight: dict[str, Any] | None = None,
+    *,
+    command_name: str = "train",
+    message: str = "Training may use most available memory.",
+) -> ToolCommandResult:
+    if preflight is None:
+        preflight = {"risk_level": "warning", "requires_confirmation": True}
+    return ToolCommandResult.failure(
+        "start_training",
+        message,
+        command_name=command_name,
+        error_type="confirmation_required",
+        diagnostics={"resource_preflight": preflight},
+    )
+
+
 def _pending_training_resource_confirmation(
     ctrl: Any, *, params: dict[str, Any] | None = None
 ) -> ToolAttemptDecision:
@@ -349,13 +357,7 @@ def _pending_training_resource_confirmation(
         context=context,
     )
     resource_preflight = _training_resource_preflight()
-    warning = ToolCommandResult.failure(
-        "start_training",
-        str(resource_preflight["message"]),
-        command_name="train",
-        error_type="confirmation_required",
-        diagnostics={"resource_preflight": resource_preflight},
-    )
+    warning = _training_warning(resource_preflight)
     pending = ctrl._tool_attempt_coordinator.resource_confirmation(
         initial,
         warning,
@@ -418,6 +420,7 @@ def idle_controller(qtbot, monkeypatch):
 
     c = _ObservedController(SimpleNamespace(), rag_lifecycle=EmptyRagLifecycle())
     try:
+        assert isinstance(c.pending_interactions, PendingInteractionCoordinator)
         # Disconnect model work before delivering any request. Shutdown stays wired.
         c.sig_initialize.disconnect()
         c.sig_reinit.disconnect()
@@ -466,9 +469,7 @@ def idle_controller(qtbot, monkeypatch):
 @pytest.fixture
 def ctrl(idle_controller):
     """Bind a host turn for tests entering at model response or tool delivery."""
-    idle_controller._turn_orchestrator.bind_correlation(
-        AssistantTurnCorrelation(generation=1, turn_id=1)
-    )
+    idle_controller._turn_orchestrator.bind_correlation(_FIRST_TURN)
     _set_context_reader(idle_controller)
     idle_controller.observed.turn_metrics = idle_controller.metrics.start_turn()
     return idle_controller
@@ -494,14 +495,18 @@ def _assert_no_execution(ctrl, *, prior_count=0):
     )
 
 
-def _assert_terminal(ctrl, outcome):
+def _assert_terminal(ctrl, outcome, *, correlation=_FIRST_TURN):
     assert ctrl.observed.processing_finished == [()]
-    assert ctrl.observed.turn_finished == [
-        AssistantTurnTerminal(
-            AssistantTurnCorrelation(generation=1, turn_id=1), outcome
-        )
-    ]
+    assert ctrl.observed.turn_finished == [AssistantTurnTerminal(correlation, outcome)]
+    assert ctrl._turn_orchestrator.correlation is None
     assert not ctrl.is_processing
+
+
+def _finish_generation(ctrl, generation, response):
+    ctrl.is_processing = True
+    ctrl._turn_orchestrator.active_generation_id = generation
+    ctrl.current_response = response
+    ctrl._on_generation_finished(generation, [])
 
 
 def test_runtime_snapshot_is_typed_and_republished(ctrl):
@@ -527,7 +532,7 @@ class TestHandleUserInput:
     def test_empty_turn_request_is_rejected(self):
         with pytest.raises(ValueError, match="must not be empty"):
             AssistantTurnRequest(
-                correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
+                correlation=_FIRST_TURN,
                 text="   ",
             )
 
@@ -769,11 +774,9 @@ class TestOnGenerationFinished:
         if user_input:
             ctrl._append_history("user", user_input)
         ctrl._turn_orchestrator.active_publication = PromptToolPublication.empty()
-        ctrl.current_response = _response("respond_to_user", {"message": message})
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.active_generation_id = generation
-
-        ctrl._on_generation_finished(generation, [])
+        _finish_generation(
+            ctrl, generation, _response("respond_to_user", {"message": message})
+        )
 
         assert not ctrl.is_processing
         assert ctrl.observed.generation_event == [
@@ -808,10 +811,7 @@ class TestOnGenerationFinished:
         assert len(ctrl.observed.response_presentation_ready) == 1
 
     def test_empty_response_emits_visible_error(self, ctrl):
-        ctrl.current_response = "   "
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.active_generation_id = 13
-        ctrl._on_generation_finished(13, [])
+        _finish_generation(ctrl, 13, "   ")
         assert len(ctrl.observed.error_occurred) == 1
         assert "empty response" in ctrl.observed.error_occurred[-1]
         presentation = ctrl.observed.response_presentation_ready[-1]
@@ -822,14 +822,10 @@ class TestOnGenerationFinished:
     def test_retry_exhausted_broken_tool_marker_finishes_without_raw_trace(
         self, ctrl, marker
     ):
-        ctrl.current_response = 'Sure, I will check.\n{"' + marker + '":'
         ctrl._tool_attempt_session.retry_count = (
             ctrl._strict_envelope_recovery_policy.max_recovery_attempts
         )
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.active_generation_id = 16
-
-        ctrl._on_generation_finished(16, [])
+        _finish_generation(ctrl, 16, 'Sure, I will check.\n{"' + marker + '":')
 
         visible = ctrl.observed.response_presentation_ready[-1].text
         assert "valid assistant action" in visible
@@ -842,16 +838,14 @@ class TestOnGenerationFinished:
         ctrl,
     ):
         malformed = '```json\n{"tool_name":"query_state"}\n```'
-        ctrl.is_processing = True
-
         retry_limit = ctrl._strict_envelope_recovery_policy.max_recovery_attempts
-        for attempt_index in range(retry_limit + 1):
-            generation_id = 20 + attempt_index
-            ctrl._turn_orchestrator.active_generation_id = generation_id
+        _finish_generation(ctrl, 20, malformed)
+        for retry in range(retry_limit):
+            assert ctrl.is_processing is True
+            generation_id = ctrl.observed.sig_generate[retry].generation_id
+            assert generation_id == ctrl._turn_orchestrator.active_generation_id
             ctrl.current_response = malformed
             ctrl._on_generation_finished(generation_id, [])
-            if attempt_index < retry_limit:
-                assert ctrl.is_processing is True
 
         _assert_terminal(ctrl, "invalid_action")
         _assert_no_execution(ctrl)
@@ -880,12 +874,8 @@ class TestOnGenerationFinished:
         ],
     )
     def test_non_contract_tool_output_never_reaches_execution(self, ctrl, response):
-        ctrl.current_response = response
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.active_generation_id = 31
-
         ctrl._turn_orchestrator.active_publication = PromptToolPublication.empty()
-        ctrl._on_generation_finished(31, [])
+        _finish_generation(ctrl, 31, response)
 
         _assert_no_execution(ctrl)
         assert ctrl._tool_attempt_session.retry_count == 1
@@ -1098,7 +1088,7 @@ class TestHandleToolResultLogic:
         )
         assert result
         request = ctrl.observed.panel_navigation_requested[-1]
-        assert request.correlation == ctrl._active_turn_correlation()
+        assert request.correlation == ctrl._turn_orchestrator.correlation
 
         ctrl.on_panel_navigation_resolved(request, success=True)
 
@@ -1114,7 +1104,7 @@ class TestHandleToolResultLogic:
         turn = ctrl.metrics.start_turn()
         request = AssistantPanelNavigationRequest(
             target=AssistantPanelTarget.TRAINING,
-            correlation=ctrl._active_turn_correlation(),
+            correlation=ctrl._turn_orchestrator.correlation,
         )
 
         current = request.correlation
@@ -1145,7 +1135,7 @@ class TestHandleToolResultLogic:
     def test_duplicate_navigation_terminal_cannot_finish_newer_metrics_turn(self, ctrl):
         request = AssistantPanelNavigationRequest(
             target=AssistantPanelTarget.TRAINING,
-            correlation=ctrl._active_turn_correlation(),
+            correlation=ctrl._turn_orchestrator.correlation,
         )
         ctrl.metrics.start_turn()
         ctrl.on_panel_navigation_resolved(request, success=True)
@@ -1156,7 +1146,7 @@ class TestHandleToolResultLogic:
         ctrl.on_panel_navigation_resolved(request, success=True)
 
         assert ctrl.metrics.current_turn is newer_turn
-        assert ctrl._active_turn_correlation() == newer_correlation
+        assert ctrl._turn_orchestrator.correlation == newer_correlation
 
     @pytest.mark.parametrize(
         "params",
@@ -1333,7 +1323,7 @@ class TestProcessToolCalls:
         context = _enabled_tool_context(command, generation=12)
         reads = _set_context_reader(ctrl, context)
         ctrl._tool_execution_coordinator.execute = MagicMock(return_value=outcome)
-        correlation = ctrl._active_turn_correlation()
+        correlation = ctrl._turn_orchestrator.correlation
         _publish_tool(ctrl, command, context.generation)
         ctrl._process_tool_call((command, params), _response(command, params))
 
@@ -1343,11 +1333,7 @@ class TestProcessToolCalls:
         assert reads == [command]
         assert not ctrl.observed.sig_generate
         assert not ctrl.observed.workflow_ui_handoff_requested
-        assert ctrl.observed.turn_finished == [
-            AssistantTurnTerminal(correlation=correlation, outcome=terminal)
-        ]
-        assert ctrl._active_turn_correlation() is None
-        assert not ctrl.is_processing
+        _assert_terminal(ctrl, terminal, correlation=correlation)
 
     def test_verification_rejected(self, ctrl, blocked_attempt):
         _publish_tool(ctrl, "resample_data")
@@ -1670,10 +1656,7 @@ class TestExecuteDebugTool:
         ctrl._append_history("user", "Set the EEG reference.")
         _publish_tool(ctrl, "set_reference", generation=17)
         _set_context_reader(ctrl, _enabled_tool_context("set_reference", generation=17))
-        ctrl.current_response = _response("set_reference", {"method": "average"})
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.active_generation_id = 127
-        ctrl._on_generation_finished(127, [])
+        _finish_generation(ctrl, 127, _response("set_reference", {"method": "average"}))
         _assert_no_execution(ctrl)
         assert "reference method" in ctrl.observed.response_presentation_ready[-1].text
 
@@ -1782,7 +1765,7 @@ class TestExecuteDebugTool:
         acknowledgement = ctrl.execute_debug_tool(request)
 
         assert acknowledgement.phase is AssistantTurnDeliveryPhase.ACCEPTED
-        pending = _pending_session(ctrl).confirmation
+        pending = ctrl.pending_interactions.confirmation
         assert isinstance(pending, PendingConfirmation)
         assert pending.decision.command_name == pending.request.command_name == name
         assert pending.request.publication_generation == generation
@@ -1833,8 +1816,8 @@ class TestExecuteDebugTool:
         ctrl._tool_execution_coordinator.execute = MagicMock(
             side_effect=[_tool_outcome(message) for message in messages]
         )
+        ctrl._turn_orchestrator.finish_host_turn()
         for index, (tool_name, params) in enumerate(calls, start=1):
-            ctrl._turn_orchestrator.correlation = None
             acknowledgement = ctrl.execute_debug_tool(
                 AssistantDebugToolRequest.from_params(
                     correlation=AssistantTurnCorrelation(
@@ -1851,6 +1834,10 @@ class TestExecuteDebugTool:
             item.text for item in ctrl.observed.response_presentation_ready
         ]
         assert visible_responses == messages
+        assert ctrl.observed.turn_finished == [
+            AssistantTurnTerminal(AssistantTurnCorrelation(index, index), "completed")
+            for index in range(1, len(calls) + 1)
+        ]
 
     @pytest.mark.parametrize("confirmation", [False, True])
     def test_blocked_debug_action_does_not_claim_that_it_is_running(
@@ -1875,10 +1862,7 @@ class TestExecuteDebugTool:
         )
 
         acknowledgement = ctrl.execute_debug_tool(request)
-        assert ctrl.observed.turn_finished == [
-            AssistantTurnTerminal(correlation=request.correlation, outcome="blocked")
-        ]
-
+        _assert_terminal(ctrl, "blocked", correlation=request.correlation)
         assert acknowledgement.phase is AssistantTurnDeliveryPhase.ACCEPTED
         visible_responses = [
             item.text for item in ctrl.observed.response_presentation_ready
@@ -2015,20 +1999,13 @@ class TestOnUserConfirmed:
         _begin_confirmation(ctrl, pending)
         if changed:
             preflight = _training_resource_preflight(batch_size=64, receipt_suffix="2")
-            warning = ToolCommandResult.failure(
-                "start_training",
-                str(preflight["message"]),
-                command_name="train",
-                error_type="confirmation_required",
-                diagnostics={"resource_preflight": preflight},
-            )
-            outcome = ToolExecutionOutcome(False, warning)
+            outcome = ToolExecutionOutcome(False, _training_warning(preflight))
         else:
             outcome = _tool_outcome("Training started.", tool_name="start_training")
         execute = ctrl._tool_execution_coordinator.execute = MagicMock(
             return_value=outcome
         )
-        _resolve_confirmation(ctrl, approved=True)
+        _answer_confirmation(ctrl)
         execute.assert_called_once_with(
             "start_training",
             {
@@ -2041,7 +2018,7 @@ class TestOnUserConfirmed:
             expected_publication_generation=context.generation,
         )
         if not changed:
-            assert ctrl.observed.turn_finished[-1].outcome == "completed"
+            _assert_terminal(ctrl, "completed")
             return
         refreshed = ctrl.pending_interactions.confirmation.decision
         assert isinstance(refreshed, ToolAttemptDecision)
@@ -2054,7 +2031,7 @@ class TestOnUserConfirmed:
         pending = _pending_training_resource_confirmation(ctrl)
         _begin_confirmation(ctrl, pending)
 
-        _resolve_confirmation(ctrl, approved=False)
+        _answer_confirmation(ctrl, approved=False)
 
         _assert_no_execution(ctrl)
         assert ctrl.pending_interactions.confirmation is None
@@ -2073,21 +2050,15 @@ class TestOnUserConfirmed:
     ):
         context = _enabled_tool_context("start_training", generation=33)
         _set_context_reader(ctrl, context)
-        resource_warning = ToolCommandResult(
-            ok=False,
-            tool_name="start_training",
+        resource_warning = _training_warning(
+            _training_resource_preflight(receipt_suffix="2"),
             command_name="start_training",
             message="Estimated RAM is near the available-memory limit.",
-            error_type="confirmation_required",
-            diagnostics={
-                "resource_preflight": _training_resource_preflight(receipt_suffix="2")
-            },
         )
         _begin_confirmation(
             ctrl,
             _pending_decision(
                 "start_training",
-                {},
                 context=context,
             ),
         )
@@ -2100,7 +2071,7 @@ class TestOnUserConfirmed:
                 ),
             ]
         )
-        _resolve_confirmation(ctrl, approved=True)
+        _answer_confirmation(ctrl)
 
         pending = ctrl.pending_interactions.confirmation.decision
         assert isinstance(pending, ToolAttemptDecision)
@@ -2117,7 +2088,7 @@ class TestOnUserConfirmed:
         assert not ctrl.observed.workflow_ui_handoff_requested
         assert not ctrl.observed.turn_finished
 
-        _resolve_confirmation(ctrl, approved=True)
+        _answer_confirmation(ctrl)
 
         assert ctrl.pending_interactions.confirmation is None
         assert ctrl._tool_execution_coordinator.execute.call_args_list == [
@@ -2138,7 +2109,7 @@ class TestOnUserConfirmed:
                 expected_publication_generation=context.generation,
             ),
         ]
-        assert ctrl.observed.turn_finished[-1].outcome == "completed"
+        _assert_terminal(ctrl, "completed")
 
     def test_resource_warning_without_receipt_fails_closed_before_second_confirmation(
         self,
@@ -2161,27 +2132,17 @@ class TestOnUserConfirmed:
         assert state.dataset.split_materialized is False
         _begin_confirmation(
             ctrl,
-            _pending_decision("start_training", {}, context=prompt_context),
+            _pending_decision("start_training", context=prompt_context),
         )
         _set_context_reader(ctrl, prompt_context)
-        resource_warning = ToolCommandResult(
-            ok=False,
-            tool_name="start_training",
-            command_name="train",
-            message="Estimated VRAM needs confirmation.",
-            error_type="confirmation_required",
-            diagnostics={
-                "resource_preflight": {
-                    "risk_level": "warning",
-                    "requires_confirmation": True,
-                }
-            },
+        resource_warning = _training_warning(
+            message="Estimated VRAM needs confirmation."
         )
         with patch(
             "XBrainLab.llm.agent.tool_execution_coordinator.execute_application_tool_command",
             return_value=resource_warning,
         ) as execute:
-            _resolve_confirmation(ctrl, approved=True)
+            _answer_confirmation(ctrl)
 
         execute.assert_called_once()
         assert not ctrl.observed.confirmation_requested
@@ -2210,11 +2171,11 @@ class TestOnUserConfirmed:
     ):
         context = _enabled_tool_context(command, generation=generation)
         reads = _set_context_reader(ctrl, context)
-        _begin_confirmation(ctrl, _pending_decision(command, {}, context=context))
+        _begin_confirmation(ctrl, _pending_decision(command, context=context))
         execute = ctrl._tool_execution_coordinator.execute = MagicMock(
             return_value=response
         )
-        request = _resolve_confirmation(ctrl, approved=True)
+        request = _answer_confirmation(ctrl)
         assert ctrl.pending_interactions.confirmation is None
         execute.assert_called_once_with(
             command,
@@ -2224,11 +2185,7 @@ class TestOnUserConfirmed:
         )
         _assert_terminal(ctrl, "completed" if response.success else "failed")
 
-        ctrl.on_user_confirmation_resolved(
-            AgentConfirmationResolution.for_request(
-                request, status=AgentConfirmationResolutionStatus.APPROVED
-            )
-        )
+        _answer_confirmation(ctrl, request)
         assert ctrl.observed.interaction_resolved == [
             AgentInteractionOutcome(
                 status=AgentInteractionStatus.CONFIRMED,
@@ -2247,12 +2204,12 @@ class TestOnUserConfirmed:
 
     def test_rejected_confirmation_emits_one_structured_terminal_outcome(self, ctrl):
         """Cancellation cannot reuse a stale tool summary or continue the turn."""
-        _begin_confirmation(ctrl, _pending_decision("reset_preprocess", {}))
+        _begin_confirmation(ctrl, _pending_decision("reset_preprocess"))
         ctrl._tool_attempt_session.last_tool_summary = (
             "The assistant completed a background action."
         )
 
-        request = _resolve_confirmation(ctrl, approved=False)
+        request = _answer_confirmation(ctrl, approved=False)
 
         assert ctrl.observed.interaction_resolved == [
             AgentInteractionOutcome(
@@ -2263,7 +2220,7 @@ class TestOnUserConfirmed:
         ]
         _assert_no_execution(ctrl)
         assert not ctrl.observed.sig_generate
-        assert ctrl.observed.processing_finished == [()]
+        _assert_terminal(ctrl, "cancelled")
         presentation = ctrl.observed.response_presentation_ready[-1]
         assert isinstance(presentation, AssistantResponsePresentation)
         assert presentation.text == (
@@ -2527,7 +2484,7 @@ class TestOnUserConfirmed:
     def test_invalid_confirmation_keeps_exact_pending_action(self, ctrl, untyped):
         generation = 51 if untyped else 52
         context = _enabled_tool_context("reset_preprocess", generation=generation)
-        pending = _pending_decision("reset_preprocess", {}, context=context)
+        pending = _pending_decision("reset_preprocess", context=context)
         request = _reset_request(generation)
         _begin_confirmation(ctrl, pending, request)
         stale = AgentConfirmationResolution.for_request(
@@ -2542,7 +2499,7 @@ class TestOnUserConfirmed:
 
     def test_confirmation_is_rejected_when_publication_generation_changes(self, ctrl):
         context = _enabled_tool_context("reset_preprocess", generation=53)
-        pending = _pending_decision("reset_preprocess", {}, context=context)
+        pending = _pending_decision("reset_preprocess", context=context)
         request = _reset_request(53)
         _begin_confirmation(ctrl, pending, request)
         _set_context_reader(
@@ -2608,7 +2565,7 @@ class TestOnUserConfirmed:
         current = replace(
             original, generation=54 if change == "progress" else 53, state=current_state
         )
-        pending = _pending_decision("stop_training", {}, context=original)
+        pending = _pending_decision("stop_training", context=original)
         request = AgentConfirmationRequest.for_action(
             command_name="stop_training",
             params={},
@@ -2640,7 +2597,7 @@ class TestOnUserConfirmed:
 
     def test_reset_conversation_clears_pending(self, ctrl):
         """reset_conversation should also clear any pending confirmation."""
-        pending = _pending_decision("reset_preprocess", {})
+        pending = _pending_decision("reset_preprocess")
         request = _reset_request(1)
         _begin_confirmation(ctrl, pending, request)
         ctrl._turn_orchestrator.correlation = None
@@ -2655,18 +2612,9 @@ class TestProcessToolCallsConfirmation:
     ):
         context = _enabled_tool_context("start_training", generation=39)
         tool = BaseTool("start_training", "Start training")
-        result = ToolCommandResult(
-            ok=False,
-            tool_name="start_training",
+        result = _training_warning(
             command_name="start_training",
             message="Estimated RAM is near the available-memory limit.",
-            error_type="confirmation_required",
-            diagnostics={
-                "resource_preflight": {
-                    "risk_level": "warning",
-                    "requires_confirmation": True,
-                }
-            },
         )
         ctrl._tool_execution_coordinator.execute = MagicMock(
             return_value=ToolExecutionOutcome(False, result)
@@ -2763,7 +2711,7 @@ class TestProcessToolCallsConfirmation:
         pending = ctrl.pending_interactions.confirmation.decision
         assert isinstance(pending, ToolAttemptDecision)
         assert pending.context is prompt_context
-        _resolve_confirmation(ctrl, approved=True)
+        _answer_confirmation(ctrl)
 
         assert reads == ["reset_preprocessing", "reset_preprocessing"]
         execution_kwargs = ctrl._tool_execution_coordinator.execute.call_args.kwargs
@@ -2802,7 +2750,7 @@ class TestProcessToolCallsConfirmation:
 
             # The attempt context claims this command is enabled. The empty real
             # Study must still win at the ApplicationService admission boundary.
-            _resolve_confirmation(ctrl, approved=True)
+            _answer_confirmation(ctrl)
 
         assert reads == ["start_training", "start_training"]
         execute_surface.assert_called_once()
