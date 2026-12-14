@@ -1,12 +1,12 @@
 from copy import deepcopy
 from datetime import datetime, timedelta
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import pytest
 from PIL import Image, ImageDraw
 from PyQt6.QtCore import QPoint
 from PyQt6.QtGui import QColor, QPixmap
-from PyQt6.QtWidgets import QAbstractButton, QApplication, QLabel, QTableWidget
+from PyQt6.QtWidgets import QAbstractButton, QApplication, QLabel, QTableWidget, QWidget
 
 from scripts.validation import capture_artifacts, capture_ui_polish_surfaces
 from scripts.validation.app_polish_capture_contract import (
@@ -63,6 +63,16 @@ from XBrainLab.llm.agent.assistant_activity import (
 from XBrainLab.ui.chat.presentation import present_assistant_activity
 from XBrainLab.ui.dialogs.training.model_selection_dialog import ModelSelectionDialog
 from XBrainLab.ui.styles.stylesheets import Stylesheets
+
+_Widget = TypeVar("_Widget", bound=QWidget)
+
+
+def _show(qtbot, widget: _Widget, *, height: int | None = None) -> _Widget:
+    qtbot.addWidget(widget)
+    if height is not None:
+        widget.resize(widget.width(), height)
+    widget.show()
+    return widget
 
 
 @pytest.fixture
@@ -142,8 +152,7 @@ def test_filter_capture_inventory_and_visible_states(
     assert filename in APP_POLISH_SURFACES
     dialog = dict(_capture_factories())[filename]()
     assert isinstance(dialog, capture_ui_polish_surfaces.FilteringDialog)
-    qtbot.addWidget(dialog)
-    dialog.show()
+    _show(qtbot, dialog)
     _assert_capture_geometry(filename, dialog)
     assert dialog.bandpass_check.isChecked() is bandpass
     assert dialog.notch_check.isChecked() is notch
@@ -177,9 +186,7 @@ def test_model_selection_capture_uses_compact_product_geometry(qtbot) -> None:
 def test_data_splitting_capture_rejects_core_control_beyond_horizontal_viewport(
     qtbot,
 ) -> None:
-    dialog = _data_splitting_dialog()
-    qtbot.addWidget(dialog)
-    dialog.show()
+    dialog = _show(qtbot, _data_splitting_dialog())
     qtbot.wait(20)
 
     scroll = dialog.content_scroll
@@ -204,9 +211,7 @@ def test_split_preview_capture_counts_pixels_after_inclusive_last_row(
     qtbot,
     unused_height,
 ) -> None:
-    dialog = data_split_capture_dialog()
-    qtbot.addWidget(dialog)
-    dialog.show()
+    dialog = _show(qtbot, data_split_capture_dialog())
     app = QApplication.instance()
     assert isinstance(app, QApplication)
     _settle_capture_widget(app, dialog)
@@ -287,9 +292,7 @@ def test_epoch_capture_contract_requires_complete_visible_controls(
     filename,
     scenario,
 ) -> None:
-    dialog = factory()
-    qtbot.addWidget(dialog)
-    dialog.show()
+    dialog = _show(qtbot, factory())
     qtbot.wait(20)
 
     _assert_capture_geometry(filename, dialog)
@@ -320,10 +323,7 @@ def test_epoch_capture_accepts_controls_reachable_through_the_owned_outer_scroll
     qtbot,
     tmp_path,
 ) -> None:
-    dialog = _epoching_internal_events_dialog()
-    qtbot.addWidget(dialog)
-    dialog.resize(dialog.width(), 560)
-    dialog.show()
+    dialog = _show(qtbot, _epoching_internal_events_dialog(), height=560)
     qtbot.wait(20)
 
     assert dialog.content_scroll is not None
@@ -342,9 +342,7 @@ def test_epoch_capture_accepts_controls_reachable_through_the_owned_outer_scroll
 
 
 def test_bids_epoch_capture_rejects_missing_primary_action(qtbot) -> None:
-    dialog = _epoching_bids_interval_duration_dialog()
-    qtbot.addWidget(dialog)
-    dialog.show()
+    dialog = _show(qtbot, _epoching_bids_interval_duration_dialog())
     primary = dialog.findChild(QAbstractButton, "EpochPrimaryButton")
     assert primary is not None
     primary.hide()
@@ -354,9 +352,7 @@ def test_bids_epoch_capture_rejects_missing_primary_action(qtbot) -> None:
 
 
 def test_assistant_setup_capture_is_a_valid_320px_state(qapp, qtbot) -> None:
-    panel = _assistant_panel("assistant-setup-required-narrow.png")
-    qtbot.addWidget(panel)
-    panel.show()
+    panel = _show(qtbot, _assistant_panel("assistant-setup-required-narrow.png"))
     _settle_capture_widget(qapp, panel)
 
     _assert_capture_geometry("assistant-setup-required-narrow.png", panel)
@@ -374,9 +370,7 @@ def test_assistant_setup_pixel_gate_accepts_transparent_composer_input(
     qtbot,
     tmp_path,
 ) -> None:
-    panel = _assistant_panel("assistant-setup-required-narrow.png")
-    qtbot.addWidget(panel)
-    panel.show()
+    panel = _show(qtbot, _assistant_panel("assistant-setup-required-narrow.png"))
 
     evidence = _capture(panel, tmp_path / "assistant-setup.png")
 
@@ -394,9 +388,7 @@ def test_assistant_setup_pixel_gate_accepts_transparent_composer_input(
 
 
 def test_assistant_active_turn_capture_is_ready_before_processing(qtbot) -> None:
-    panel = _assistant_panel("assistant-active-turn-narrow.png")
-    qtbot.addWidget(panel)
-    panel.show()
+    panel = _show(qtbot, _assistant_panel("assistant-active-turn-narrow.png"))
 
     assert panel.width() == 420
     assert panel._runtime_phase.value == "ready"
@@ -432,9 +424,7 @@ def test_assistant_active_turn_capture_is_ready_before_processing(qtbot) -> None
 def test_assistant_standard_runtime_captures_are_semantically_valid(
     qapp, qtbot, filename, title
 ):
-    panel = _assistant_panel(filename)
-    qtbot.addWidget(panel)
-    panel.show()
+    panel = _show(qtbot, _assistant_panel(filename))
     _settle_capture_widget(qapp, panel)
 
     _assert_capture_geometry(filename, panel)
@@ -460,9 +450,7 @@ def test_assistant_capture_rejects_setup_required_with_stop(qtbot) -> None:
 
 
 def test_assistant_capture_rejects_missing_setup_action(qtbot) -> None:
-    panel = _assistant_panel("assistant-setup-required-narrow.png")
-    qtbot.addWidget(panel)
-    panel.show()
+    panel = _show(qtbot, _assistant_panel("assistant-setup-required-narrow.png"))
     panel.setup_btn.hide()
 
     with pytest.raises(RuntimeError, match="Open Assistant Settings"):
@@ -474,9 +462,7 @@ def test_assistant_capture_rejects_missing_setup_action(qtbot) -> None:
 def test_assistant_pixel_gate_rejects_same_theme_erased_activity_and_stop(
     qtbot, tmp_path, erased
 ) -> None:
-    panel = _assistant_panel("assistant-active-turn-narrow.png")
-    qtbot.addWidget(panel)
-    panel.show()
+    panel = _show(qtbot, _assistant_panel("assistant-active-turn-narrow.png"))
     screenshot = tmp_path / "assistant-erased.png"
     evidence = _capture(panel, screenshot)
     assert isinstance(evidence["required_regions"], list)
@@ -497,9 +483,7 @@ def test_assistant_pixel_gate_rejects_same_theme_erased_activity_and_stop(
 def test_assistant_rejects_sibling_covering_transparent_control(
     qapp, qtbot, tmp_path, covered
 ):
-    panel = _assistant_panel("assistant-active-turn-narrow.png")
-    qtbot.addWidget(panel)
-    panel.show()
+    panel = _show(qtbot, _assistant_panel("assistant-active-turn-narrow.png"))
     screenshot = tmp_path / "assistant-overlay.png"
     _capture(panel, screenshot)
     control = getattr(panel, covered)
@@ -516,10 +500,7 @@ def test_assistant_rejects_sibling_covering_transparent_control(
 
 
 def test_evaluation_controls_capture_can_render_its_model_summary(qtbot) -> None:
-    panel = _evaluation_controls_panel()
-    qtbot.addWidget(panel)
-
-    panel.show()
+    panel = _show(qtbot, _evaluation_controls_panel())
     qtbot.waitUntil(panel.isVisible)
 
     assert isinstance(cast(Any, panel).summary_text.toPlainText(), str)
@@ -565,9 +546,7 @@ def test_training_history_capture_contract_is_coherent_and_readable(
     running,
 ) -> None:
     assert filename in APP_POLISH_SURFACES
-    panel = factory()
-    qtbot.addWidget(panel)
-    panel.show()
+    panel = _show(qtbot, factory())
     qtbot.wait(20)
 
     _assert_capture_geometry(filename, panel)
@@ -588,10 +567,7 @@ def test_training_history_capture_contract_is_coherent_and_readable(
 def test_training_history_settle_reveals_execution_actions_in_short_viewport(
     qtbot,
 ) -> None:
-    panel = _training_history_few_rows()
-    qtbot.addWidget(panel)
-    panel.resize(panel.width(), 520)
-    panel.show()
+    panel = _show(qtbot, _training_history_few_rows(), height=520)
     app = QApplication.instance()
     assert isinstance(app, QApplication)
 
@@ -635,8 +611,6 @@ def test_training_history_capture_releases_its_study_runtime_on_destroy(
 
 
 def test_reference_crop_scales_logical_widget_bounds_to_capture_pixels(qtbot) -> None:
-    from PyQt6.QtWidgets import QWidget
-
     owner = QWidget()
     qtbot.addWidget(owner)
     owner.resize(100, 50)
@@ -654,9 +628,7 @@ def test_reference_crop_scales_logical_widget_bounds_to_capture_pixels(qtbot) ->
 def test_training_history_pixel_gate_rejects_each_erased_surface(
     qtbot, tmp_path, surface
 ):
-    panel = _training_history_many_rows()
-    qtbot.addWidget(panel)
-    panel.show()
+    panel = _show(qtbot, _training_history_many_rows())
     qtbot.wait(20)
     screenshot = tmp_path / "training-history-many-rows-erased.png"
     assert panel.grab().save(str(screenshot))

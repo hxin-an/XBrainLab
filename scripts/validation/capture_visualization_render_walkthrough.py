@@ -287,6 +287,7 @@ def run_visualization_render_walkthrough(
     service: Any = None
     window: MainWindow | None = None
     window_closed = False
+    dismissal = QTimer()
     try:
         UNCAUGHT_EXCEPTIONS.clear()
         _install_uncaught_exception_capture()
@@ -361,7 +362,7 @@ def run_visualization_render_walkthrough(
 
         window = MainWindow(study)
         set_window_geometry(window)
-        _schedule_message_box_dismissal(payload)
+        _schedule_message_box_dismissal(dismissal, payload)
         window.show()
         settle_window_geometry_for_capture(app, window)
         panel = cast(
@@ -427,6 +428,7 @@ def run_visualization_render_walkthrough(
             if window is not None and not window_closed:
                 _close_window_for_capture(app, window)
         finally:
+            dismissal.stop()
             try:
                 if service is not None:
                     service.close()
@@ -2118,30 +2120,23 @@ def _shell_painted(image: Image.Image) -> bool:
     if not colors or _near_black_fraction(colors) >= 0.75:
         return False
     pixel_count = colors.total()
-    dominant_color, _ = colors.most_common(1)[0]
+    (base_r, base_g, base_b), _ = colors.most_common(1)[0]
     entropy_bits = -sum(
         (count / pixel_count) * math.log2(count / pixel_count)
         for count in colors.values()
     )
-    contrast_fraction = (
-        sum(
-            count
-            for pixel, count in colors.items()
-            if max(
-                abs(channel - base)
-                for channel, base in zip(pixel, dominant_color, strict=True)
-            )
-            >= 12
-        )
-        / pixel_count
-    )
-    luminances = [
-        0.2126 * red + 0.7152 * green + 0.0722 * blue for red, green, blue in colors
-    ]
+    contrast = 0
+    darkest, brightest = math.inf, -math.inf
+    for (r, g, b), count in colors.items():
+        if max(abs(r - base_r), abs(g - base_g), abs(b - base_b)) >= 12:
+            contrast += count
+        luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        darkest = min(darkest, luminance)
+        brightest = max(brightest, luminance)
     return (
         entropy_bits >= 0.03
-        and contrast_fraction >= 0.002
-        and max(luminances) - min(luminances) >= 12.0
+        and contrast / pixel_count >= 0.002
+        and brightest - darkest >= 12.0
     )
 
 
@@ -2222,13 +2217,47 @@ def _mask_runtime_values(value: Any) -> None:
             _mask_runtime_values(item)
 
 
-def _render_heading(render: dict[str, Any]) -> list[str]:
-    return [
+def _render_tab_markdown(group: str, render: dict[str, Any]) -> list[str]:
+    region = render.get("screenshot_region") or {}
+    heading = [
         f"### {render.get('tab', '')}",
         "",
         f"- status: `{'ok' if render.get('ok') else 'failed'}`",
         f"- screenshot: `{render.get('screenshot', '')}`",
         f"- screenshot SHA-256: `{render.get('screenshot_sha256', '')}`",
+    ]
+    if group == "renders":
+        return [
+            *heading,
+            f"- axes count: `{render.get('axes_count')}`",
+            f"- image count: `{render.get('image_count')}`",
+            f"- scientific context: {render.get('explanation_context', '')}",
+            f"- error visible: `{render.get('error_visible')}`",
+            f"- canvas visible: `{render.get('canvas_visible')}`",
+            f"- artist layout: `{'inside canvas' if (render.get('artist_layout') or {}).get('ok') else 'invalid'}`",
+            f"- canvas color count: `{region.get('unique_color_count')}`",
+            f"- canvas chromatic fraction: `{region.get('chromatic_fraction')}`",
+        ]
+    if group == "blocked_renders":
+        return [
+            *heading,
+            f"- plotter created: `{render.get('plotter_created')}`",
+            f"- terminal outcome: `{render.get('outcome')}`",
+            f"- blocked reason: {render.get('blocked_reason', '')}",
+            f"- message chromatic fraction: `{region.get('chromatic_fraction')}`",
+        ]
+    evidence = render.get("render_evidence") or {}
+    return [
+        *heading,
+        f"- capture method: `{render.get('capture_method', '')}`",
+        f"- terminal outcome: `{render.get('outcome')}`",
+        f"- plotter visible: `{render.get('plotter_visible')}`",
+        f"- VTK render completed: `{evidence.get('render_window_rendered')}`",
+        f"- actor count: `{evidence.get('actor_count')}`",
+        f"- render time seconds: `{evidence.get('last_render_seconds')}`",
+        f"- framebuffer color count: `{region.get('unique_color_count')}`",
+        f"- framebuffer chromatic fraction: `{region.get('chromatic_fraction')}`",
+        f"- unpainted pixel fraction: `{region.get('sentinel_fraction')}`",
     ]
 
 
@@ -2262,59 +2291,19 @@ def render_markdown(payload: dict[str, Any]) -> str:
         f"- uncaught exceptions: `{len(payload.get('uncaught_exceptions') or [])}`",
         f"- clean shutdown: `{bool((payload.get('shutdown') or {}).get('ok'))}`",
         "",
-        "## Rendered Tabs",
-        "",
     ]
-    for render in payload.get("renders", []):
-        lines.extend(
-            [
-                *_render_heading(render),
-                f"- axes count: `{render.get('axes_count')}`",
-                f"- image count: `{render.get('image_count')}`",
-                f"- scientific context: {render.get('explanation_context', '')}",
-                f"- error visible: `{render.get('error_visible')}`",
-                f"- canvas visible: `{render.get('canvas_visible')}`",
-                f"- artist layout: `{'inside canvas' if (render.get('artist_layout') or {}).get('ok') else 'invalid'}`",
-                f"- canvas color count: `{(render.get('screenshot_region') or {}).get('unique_color_count')}`",
-                f"- canvas chromatic fraction: `{(render.get('screenshot_region') or {}).get('chromatic_fraction')}`",
-                "",
-            ],
-        )
-
-    if payload.get("blocked_renders"):
-        lines.extend(["## Blocked Tabs", ""])
-        for render in payload.get("blocked_renders", []):
-            lines.extend(
-                [
-                    *_render_heading(render),
-                    f"- plotter created: `{render.get('plotter_created')}`",
-                    f"- terminal outcome: `{render.get('outcome')}`",
-                    f"- blocked reason: {render.get('blocked_reason', '')}",
-                    f"- message chromatic fraction: `{(render.get('screenshot_region') or {}).get('chromatic_fraction')}`",
-                    "",
-                ],
-            )
-
-    if payload.get("interactive_renders"):
-        lines.extend(["## Interactive 3D Renders", ""])
-        for render in payload.get("interactive_renders", []):
-            evidence = render.get("render_evidence") or {}
-            region = render.get("screenshot_region") or {}
-            lines.extend(
-                [
-                    *_render_heading(render),
-                    f"- capture method: `{render.get('capture_method', '')}`",
-                    f"- terminal outcome: `{render.get('outcome')}`",
-                    f"- plotter visible: `{render.get('plotter_visible')}`",
-                    f"- VTK render completed: `{evidence.get('render_window_rendered')}`",
-                    f"- actor count: `{evidence.get('actor_count')}`",
-                    f"- render time seconds: `{evidence.get('last_render_seconds')}`",
-                    f"- framebuffer color count: `{region.get('unique_color_count')}`",
-                    f"- framebuffer chromatic fraction: `{region.get('chromatic_fraction')}`",
-                    f"- unpainted pixel fraction: `{region.get('sentinel_fraction')}`",
-                    "",
-                ]
-            )
+    for group, title in (
+        ("renders", "Rendered Tabs"),
+        ("blocked_renders", "Blocked Tabs"),
+        ("interactive_renders", "Interactive 3D Renders"),
+    ):
+        renders = payload.get(group, [])
+        if group != "renders" and not renders:
+            continue
+        lines.extend([f"## {title}", ""])
+        for render in renders:
+            lines.extend(_render_tab_markdown(group, render))
+            lines.append("")
 
     final_state = payload.get("final_state") or {}
     visualization = _section(final_state, "visualization")
@@ -2385,7 +2374,7 @@ def _render_failure_reason(spec: dict[str, str], evidence: dict[str, Any]) -> st
     return ""
 
 
-def _schedule_message_box_dismissal(payload: dict[str, Any]) -> None:
+def _schedule_message_box_dismissal(timer: QTimer, payload: dict[str, Any]) -> None:
     def dismiss() -> None:
         for widget in QApplication.topLevelWidgets():
             if not isinstance(widget, QMessageBox) or not widget.isVisible():
@@ -2401,10 +2390,11 @@ def _schedule_message_box_dismissal(payload: dict[str, Any]) -> None:
                 ok_button.click()
             else:
                 widget.done(int(QMessageBox.StandardButton.Ok))
-        if payload.get("status") == "running":
-            QTimer.singleShot(100, dismiss)
+        timer.start(100)
 
-    QTimer.singleShot(0, dismiss)
+    timer.setSingleShot(True)
+    timer.timeout.connect(dismiss)
+    timer.start(0)
 
 
 def _process_events(app: QApplication, milliseconds: int) -> None:

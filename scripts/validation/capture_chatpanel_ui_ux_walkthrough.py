@@ -847,14 +847,23 @@ def _screen_evidence(
     if horizontal is None or viewport is None or vertical is None:
         raise RuntimeError("ChatPanel scroll-area geometry is unavailable.")
     buttons, outside_buttons = _button_evidence(panel)
-    message_kinds = [bubble.presentation_kind.value for bubble in bubbles]
-    state_labels = {
-        bubble.presentation_kind.value: str(bubble.kind_label.text())
-        for bubble in bubbles
-        if bubble.kind_label is not None and bubble.kind_label.isVisible()
-    }
+    message_kinds: list[str] = []
+    state_labels: dict[str, str] = {}
     bubble_bounds: list[dict[str, Any]] = []
+    prose_scroll_maxima: list[int] = []
+    code_scroll_maxima: list[int] = []
     for index, bubble in enumerate(bubbles):
+        kind = bubble.presentation_kind.value
+        message_kinds.append(kind)
+        if bubble.kind_label is not None and bubble.kind_label.isVisible():
+            state_labels[kind] = str(bubble.kind_label.text())
+        for views, maxima in (
+            (bubble.content_view.text_views, prose_scroll_maxima),
+            (bubble.code_blocks, code_scroll_maxima),
+        ):
+            for view in views:
+                if (scrollbar := view.horizontalScrollBar()) is not None:
+                    maxima.append(scrollbar.maximum())
         frame = bubble.bubble_frame
         if frame is None:
             continue
@@ -863,7 +872,7 @@ def _screen_evidence(
         bubble_bounds.append(
             {
                 "index": index,
-                "kind": bubble.presentation_kind.value,
+                "kind": kind,
                 "x": origin.x(),
                 "width": frame.width(),
                 "inside_viewport_horizontally": inside,
@@ -907,18 +916,6 @@ def _screen_evidence(
         ),
         "request_id": confirmation_card.request_id,
     }
-    prose_scroll_maxima = [
-        scrollbar.maximum()
-        for bubble in bubbles
-        for view in bubble.content_view.text_views
-        if (scrollbar := view.horizontalScrollBar()) is not None
-    ]
-    code_scroll_maxima = [
-        scrollbar.maximum()
-        for bubble in bubbles
-        for code_block in bubble.code_blocks
-        if (scrollbar := code_block.horizontalScrollBar()) is not None
-    ]
     evidence: dict[str, Any] = {
         "name": spec.name,
         "file": spec.filename,

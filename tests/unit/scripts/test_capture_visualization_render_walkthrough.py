@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -16,6 +17,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QScrollArea,
     QTabWidget,
     QVBoxLayout,
@@ -60,7 +62,7 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.montage_capability import (
     montage_geometry_capabilities,
 )
-from XBrainLab.backend.application.results import ErrorType
+from XBrainLab.backend.study import Study
 from XBrainLab.ui.interaction_outcome import InteractionOutcome
 
 
@@ -113,6 +115,28 @@ def test_failed_training_preparation_releases_real_service_and_exception_hook(
         for service in services:
             service.close()
         capture_script.sys.excepthook = original_hook
+
+
+def test_failed_capture_leaves_subsequent_dialogs_alone(
+    qtbot, qapp, tmp_path, monkeypatch
+):
+    def fail_layout(*_args):
+        raise RuntimeError("layout failed")
+
+    monkeypatch.setattr(capture_script, "_prepare_tiny_trained_state", lambda *_: True)
+    monkeypatch.setattr(
+        capture_script, "settle_window_geometry_for_capture", fail_layout
+    )
+    source = capture_script.write_training_ready_raw_fif(tmp_path / "test_raw.fif")
+    with pytest.raises(RuntimeError, match="layout failed"):
+        capture_script.run_visualization_render_walkthrough(
+            qapp, tmp_path, tmp_path / "training", 1, source_path=source
+        )
+    dialog = QMessageBox()
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.wait(200)
+    assert dialog.isVisible()
 
 
 def test_main_output_failure_preserves_exception_hook(tmp_path, monkeypatch):
@@ -257,31 +281,18 @@ def test_explanation_context_comes_from_information_control(qapp) -> None:
 
 def test_visualization_provenance_contract_requires_result_identity() -> None:
     aggregation = "True class · Mean over EEG epochs"
-    assert _provenance_context_matches(
-        "A01T.gdf +2 files · Fold 1 · Run 1 · " + aggregation,
-        aggregation,
-    )
-    assert not _provenance_context_matches(aggregation, aggregation)
-    assert not _provenance_context_matches(
-        "Fold 1 · Run 1 · " + aggregation,
-        aggregation,
-    )
-    assert _provenance_context_matches(
-        "A01T.gdf +2 files · Fold 1 (Subject-0-1) · Run 1 · " + aggregation,
-        aggregation,
-    )
-    assert not _provenance_context_matches(
-        "A01T.gdf +2 files · Fold 0 · Run 1 · " + aggregation,
-        aggregation,
-    )
-    assert not _provenance_context_matches(
-        "A01T.gdf +2 files · Fold 1 () · Run 1 · " + aggregation,
-        aggregation,
-    )
-    assert not _provenance_context_matches(
-        "A01T.gdf +2 files · Fold 1 (Subject-0-1) stale · Run 1 · " + aggregation,
-        aggregation,
-    )
+    for prefix, valid in (
+        ("A01T.gdf +2 files · Fold 1 · Run 1 · ", True),
+        ("A01T.gdf +2 files · Fold 1 (Subject-0-1) · Run 1 · ", True),
+        ("", False),
+        ("Fold 1 · Run 1 · ", False),
+        ("A01T.gdf +2 files · Fold 0 · Run 1 · ", False),
+        ("A01T.gdf +2 files · Fold 1 () · Run 1 · ", False),
+        ("A01T.gdf +2 files · Fold 1 (Subject-0-1) stale · Run 1 · ", False),
+    ):
+        assert (
+            _provenance_context_matches(prefix + aggregation, aggregation) is valid
+        ), prefix
 
 
 @pytest.fixture
@@ -1183,7 +1194,15 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
         tabs.setStyleSheet("QTabWidget::pane { border: 8px solid #3f7585; }")
         window.resize(1200, 800)
         tabs.setCurrentIndex(1)
-        qtbot.addWidget(window)
+        # Restoring the original width schedules one last delayed resize.
+        # Its timer can outlive the test until Qt processes deferred deletion.
+        timers: list[QTimer] = []
+
+        def stop_layout(_window):
+            for timer in timers:
+                timer.stop()
+
+        qtbot.addWidget(window, before_close_func=stop_layout)
         window.show()
         qapp.processEvents()
         samples = []
@@ -1232,6 +1251,7 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
             plotter.setGeometry(0, 0, 100, 30)
             if layout_delay_ms is not None:
                 timer = QTimer(plotter)
+                timers.append(timer)
                 timer.setSingleShot(True)
                 timer.timeout.connect(lambda: plotter.setGeometry(widget.rect()))
                 timer.start(layout_delay_ms)
@@ -1638,64 +1658,35 @@ def test_render_markdown_records_render_claim_boundary(payload):
     assert "3D" in markdown
 
 
-def test_visualization_training_walkthrough_confirms_training_boundary():
-    class FakeApp:
-        def processEvents(self):
-            pass
+def test_visualization_training_walkthrough_confirms_training_boundary(qapp, tmp_path):
+    study = Study()
+    service = capture_script.get_application_service(study)
+    try:
+        source = capture_script.write_training_ready_raw_fif(tmp_path / "tiny_raw.fif")
+        output = tmp_path / "training"
+        prepared = capture_script.prepare_training_dataset_ready_state(
+            study, source, output
+        )
+        assert prepared["ok"], prepared
+        payload = {"training": {"commands": []}}
+        with patch.object(service, "execute", wraps=service.execute) as execute:
+            assert _prepare_tiny_trained_state(
+                qapp, service, output, 60, time.monotonic(), payload
+            ), payload
+        commands = [call.args[0] for call in execute.call_args_list]
+    finally:
+        service.close()
 
-    class FakeService:
-        def __init__(self):
-            self.commands = []
-
-        def execute(self, command):
-            self.commands.append(command)
-            return SimpleNamespace(
-                command_name=command.name,
-                ok=True,
-                failed=False,
-                message="ok",
-                error_type=ErrorType.NONE,
-                diagnostics={},
-            )
-
-        def get_state(self):
-            return SimpleNamespace(
-                to_dict=lambda: {
-                    "training": {
-                        "has_trainer": True,
-                        "is_running": False,
-                        "finished_run_count": 1,
-                    },
-                    "evaluation": {"metrics_available": True},
-                    "visualization": {"saliency_available": True},
-                },
-            )
-
-    service = FakeService()
-    payload = {"training": {"commands": []}}
-
-    ok = _prepare_tiny_trained_state(
-        cast(Any, FakeApp()),
-        service,
-        training_output_dir=Path("/tmp/xbrainlab-viz-test"),
-        timeout_seconds=1,
-        started_at=time.monotonic(),
-        payload=payload,
-    )
-
-    assert ok is True
     saliency = next(
-        command for command in service.commands if isinstance(command, SaliencyCommand)
+        command for command in commands if isinstance(command, SaliencyCommand)
     )
     assert saliency.method == "Gradient"
     assert saliency.params == {}
-    assert isinstance(service.commands[-1], TrainCommand)
-    assert service.commands[-1].confirmed is True
-    assert service.commands[-1].interactive is False
+    assert isinstance(commands[-1], TrainCommand)
+    assert commands[-1].confirmed is True
+    assert commands[-1].interactive is False
     montage = next(
-        command
-        for command in service.commands
-        if isinstance(command, ApplyMontageCommand)
+        command for command in commands if isinstance(command, ApplyMontageCommand)
     )
     supports_topographic, supports_three_dimensional = montage_geometry_capabilities(
         tuple(tuple(position) for position in montage.positions),

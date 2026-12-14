@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QScrollArea,
+    QScrollBar,
     QStyle,
     QTextBrowser,
     QToolButton,
@@ -251,20 +252,25 @@ def test_assistant_capture_rejects_a_redirected_settings_path(monkeypatch, tmp_p
     assert host.read_bytes() == b"untouched host preferences"
 
 
+def _matrix_data(class_labels: dict[int, str]) -> EvaluationRenderData:
+    count = len(class_labels)
+    return EvaluationRenderData(
+        labels=np.arange(count),
+        outputs=np.eye(count),
+        metrics={},
+        class_labels=class_labels,
+        summary_identity=None,
+        evaluation_split="test",
+    )
+
+
 def _show_evaluation_readability_panel(qtbot, class_count):
     panel = EvaluationPanel()
     qtbot.addWidget(panel)
     panel.resize(1280, 920)
     panel.plot_stack.setCurrentIndex(0)
     panel.matrix_widget.update_plot(
-        EvaluationRenderData(
-            labels=np.arange(class_count),
-            outputs=np.eye(class_count),
-            metrics={},
-            class_labels={i: f"Class {i}" for i in range(class_count)},
-            summary_identity=None,
-            evaluation_split="test",
-        )
+        _matrix_data({i: f"Class {i}" for i in range(class_count)})
     )
     with qtbot.waitExposed(panel):
         panel.show()
@@ -273,24 +279,22 @@ def _show_evaluation_readability_panel(qtbot, class_count):
     return panel
 
 
-def _scrollbars(scroll: QScrollArea):
+def _scrollbars(scroll: QScrollArea) -> tuple[QScrollBar, QScrollBar]:
     horizontal, vertical = scroll.horizontalScrollBar(), scroll.verticalScrollBar()
     assert horizontal is not None and vertical is not None
     return horizontal, vertical
 
 
+def _measure_preserving_scroll(window, horizontal: QScrollBar, vertical: QScrollBar):
+    before = horizontal.value(), vertical.value()
+    evidence = evaluation_plot_readability_evidence(window)
+    assert (horizontal.value(), vertical.value()) == before
+    return evidence
+
+
 def test_narrow_evaluation_scroll_endpoint_survives_queued_control_reflow(qtbot):
     panel = _show_evaluation_readability_panel(qtbot, 2)
-    panel.matrix_widget.update_plot(
-        EvaluationRenderData(
-            labels=np.array([0, 1]),
-            outputs=np.eye(2),
-            metrics={},
-            class_labels={0: "Left hand", 1: "Right hand"},
-            summary_identity=None,
-            evaluation_split="test",
-        )
-    )
+    panel.matrix_widget.update_plot(_matrix_data({0: "Left hand", 1: "Right hand"}))
     # The plot allocation left by the 760x520 window and its Assistant dock.
     panel.resize(440, 448)
     for _ in range(10):
@@ -298,6 +302,7 @@ def test_narrow_evaluation_scroll_endpoint_survives_queued_control_reflow(qtbot)
     canvas = panel.matrix_widget.canvas
     assert canvas is not None
     scroll = panel.matrix_widget.findChild(QScrollArea)
+    assert scroll is not None
     bars = _scrollbars(scroll)
     assert all(bar.maximum() > 0 for bar in bars)
     assert panel._charts_are_tabbed
@@ -314,13 +319,11 @@ def test_narrow_evaluation_scroll_endpoint_survives_queued_control_reflow(qtbot)
             QPoint(canvas.width() - 1, canvas.height() - 1)
         )
 
-    original = tuple(bar.value() for bar in bars)
-    evidence = evaluation_plot_readability_evidence(
-        SimpleNamespace(evaluation_panel=panel)
+    evidence = _measure_preserving_scroll(
+        SimpleNamespace(evaluation_panel=panel), *bars
     )
     assert evidence["readable_reachable"]
     assert evidence["scroll_reachability"]["reachable"]
-    assert tuple(bar.value() for bar in bars) == original
 
 
 @pytest.mark.parametrize("class_count", [4, 20])
@@ -328,17 +331,10 @@ def test_evaluation_readability_measures_visible_viewport(qtbot, class_count):
     panel = _show_evaluation_readability_panel(qtbot, class_count)
     window = SimpleNamespace(evaluation_panel=panel)
     scroll = panel.matrix_widget.findChild(QScrollArea)
+    assert scroll is not None
     hbar, vbar = _scrollbars(scroll)
     hbar.setValue(hbar.maximum() // 2)
-    original = (
-        hbar.value(),
-        vbar.value(),
-    )
-    evidence = evaluation_plot_readability_evidence(window)
-    assert (
-        hbar.value(),
-        vbar.value(),
-    ) == original
+    evidence = _measure_preserving_scroll(window, hbar, vbar)
 
     if class_count == 20:
         assert hbar.maximum() > 0
@@ -428,17 +424,17 @@ def test_evaluation_scroll_readability_rejects_unreachable_or_clipped_content(
     canvas = panel.matrix_widget.canvas
     assert canvas is not None
     scroll = panel.matrix_widget.findChild(QScrollArea)
+    assert scroll is not None
     hbar, vbar = _scrollbars(scroll)
     assert hbar.maximum() > 0
-    if fault == "covered":
-        cover = QWidget(scroll.viewport())
-        cover.setGeometry(5, 5, 40, 40)
-        cover.setStyleSheet("background: red")
-        cover.show()
-        cover.raise_()
-    elif fault == "covered_bar":
-        cover = QWidget(hbar.parentWidget())
-        cover.setGeometry(hbar.geometry())
+    cover = None
+    if fault in {"covered", "covered_bar"}:
+        if fault == "covered":
+            cover = QWidget(scroll.viewport())
+            cover.setGeometry(5, 5, 40, 40)
+        else:
+            cover = QWidget(hbar.parentWidget())
+            cover.setGeometry(hbar.geometry())
         cover.setStyleSheet("background: red")
         cover.show()
         cover.raise_()
@@ -453,17 +449,13 @@ def test_evaluation_scroll_readability_rejects_unreachable_or_clipped_content(
         axis.set_title("Outside the figure", y=100)
     QApplication.processEvents()
     if fault == "covered_bar":
+        assert cover is not None
         parent = hbar.parentWidget()
         assert parent is not None and parent.childAt(hbar.geometry().center()) is cover
-    before = (hbar.value(), vbar.value())
-    evidence = evaluation_plot_readability_evidence(
-        SimpleNamespace(evaluation_panel=panel)
+    evidence = _measure_preserving_scroll(
+        SimpleNamespace(evaluation_panel=panel), hbar, vbar
     )
     assert not evidence["readable_reachable"]
-    assert (
-        hbar.value(),
-        vbar.value(),
-    ) == before
 
 
 def _tick(text, x0, x1, anchor, rotation):
@@ -966,16 +958,13 @@ def test_runtime_semantics_traverse_agent_manager_qt_signals(qtbot):
         app.processEvents()
         phases: list[dict[str, Any]] = []
 
-        def record(phase_name: str) -> None:
+        def record(phase_name: str) -> dict[str, Any]:
             app.processEvents()
+            runtime = assistant_runtime_evidence(panel)
             phases.append(
-                {
-                    "phase": phase_name,
-                    "notes": {
-                        "assistant_runtime": assistant_runtime_evidence(panel),
-                    },
-                }
+                {"phase": phase_name, "notes": {"assistant_runtime": runtime}}
             )
+            return runtime
 
         controller.publish_runtime("idle")
         record("assistant_runtime_idle")
@@ -985,18 +974,13 @@ def test_runtime_semantics_traverse_agent_manager_qt_signals(qtbot):
         record("assistant_runtime_failed")
         controller.publish_runtime("loading", activation_id=0)
         controller.publish_runtime("loading", activation_id=0)
-        record("assistant_runtime_recovery_loading")
+        recovery = record("assistant_runtime_recovery_loading")
         controller.publish_runtime("ready", activation_id=0)
         record("assistant_runtime_ready")
 
         review = build_assistant_runtime_contract_review(phases)
 
         assert review["passed"] is True, review["findings"]
-        recovery = next(
-            row["notes"]["assistant_runtime"]
-            for row in phases
-            if row["phase"] == "assistant_runtime_recovery_loading"
-        )
         assert recovery["inline_state_title"] == "Retrying local assistant"
         assert recovery["setup_action_visible"] is False
         assert recovery["panel_processing"] is False
@@ -1319,6 +1303,11 @@ def test_data_import_visual_evidence_checks_pixels_and_step_independently(
     ) == duplicate
 
 
+def _save_grab(widget: QWidget, path: Path) -> Path:
+    assert widget.grab().save(str(path))
+    return path
+
+
 @pytest.fixture
 def import_wizard(qtbot):
     from scripts.validation.data_import_capture_fixtures import main_dialog
@@ -1332,8 +1321,7 @@ def import_wizard(qtbot):
 
 def test_step_navigation_pixel_guard_rejects_unpainted_label(import_wizard, tmp_path):
     wizard = import_wizard
-    path = tmp_path / "stepper.png"
-    assert wizard.grab().save(str(path))
+    path = _save_grab(wizard, tmp_path / "stepper.png")
     _assert_step_navigation_rendered(wizard, path)
 
     first = wizard.step_labels[0]
@@ -1357,10 +1345,9 @@ def test_step_navigation_pixel_guard_rejects_unpainted_label(import_wizard, tmp_
 
 def test_import_review_primary_must_match_active_step(import_wizard, qapp, tmp_path):
     wizard = import_wizard
-    path = tmp_path / "footer.png"
 
     def check():
-        assert wizard.grab().save(str(path))
+        path = _save_grab(wizard, tmp_path / "footer.png")
         _assert_step_navigation_rendered(wizard, path)
 
     wizard.next_button.setText("Next: Match Labels")
@@ -1395,8 +1382,7 @@ def test_step_navigation_contract_rejects_missing_expected_controls(
         wizard.cancel_button.hide()
     else:
         wizard.next_button.hide()
-    path = tmp_path / f"missing-{missing}.png"
-    assert wizard.grab().save(str(path))
+    path = _save_grab(wizard, tmp_path / f"missing-{missing}.png")
     with pytest.raises(RuntimeError):
         _assert_step_navigation_rendered(wizard, path)
 
@@ -1407,8 +1393,7 @@ def test_import_review_rejects_missing_step_navigation_owner(qtbot, tmp_path) ->
     widget.setObjectName("DataImportWizardDialog")
     widget.resize(400, 200)
     widget.show()
-    screenshot = tmp_path / "missing-import-navigation.png"
-    assert widget.grab().save(str(screenshot))
+    screenshot = _save_grab(widget, tmp_path / "missing-import-navigation.png")
 
     with pytest.raises(RuntimeError, match="step navigation owner"):
         _assert_step_navigation_rendered(widget, screenshot)
@@ -1435,8 +1420,7 @@ def test_main_navigation_guard_uses_text_span_not_whole_button_area(
     widget.show()
     qtbot.wait(20)
 
-    complete = tmp_path / "complete-navigation.png"
-    assert widget.grab().save(str(complete))
+    complete = _save_grab(widget, tmp_path / "complete-navigation.png")
     _assert_main_navigation_rendered(widget, complete)
 
     partial = tmp_path / "partial-navigation.png"
@@ -1459,6 +1443,21 @@ def test_main_navigation_guard_uses_text_span_not_whole_button_area(
         _assert_main_navigation_rendered(widget, partial)
 
 
+def _paint_root(qtbot, *, size: tuple[int, int] | None = None) -> QWidget:
+    root = QWidget()
+    qtbot.addWidget(root)
+    if size is not None:
+        root.resize(*size)
+    root.setStyleSheet("background: #202020;")
+    return root
+
+
+def _check_painted(root: QWidget, frame: Path, control: QWidget, name: str) -> None:
+    walkthrough_module._assert_text_controls_rendered(
+        root, frame, [control], surface_name=name
+    )
+
+
 @pytest.mark.parametrize(
     "alignment",
     [
@@ -1473,9 +1472,7 @@ def test_text_paint_guard_honors_label_alignment_and_contents_margins(
     tmp_path,
     alignment: Qt.AlignmentFlag,
 ) -> None:
-    root = QWidget()
-    qtbot.addWidget(root)
-    root.setStyleSheet("background: #202020;")
+    root = _paint_root(qtbot)
     label = QLabel("Interpretation summary is ready for review.", root)
     label.setContentsMargins(32, 4, 24, 4)
     label_width = label.fontMetrics().horizontalAdvance(label.text()) + 56 + 16
@@ -1486,15 +1483,9 @@ def test_text_paint_guard_honors_label_alignment_and_contents_margins(
     root.show()
     qtbot.wait(20)
 
-    screenshot = tmp_path / f"aligned-{alignment.name}.png"
-    assert root.grab().save(str(screenshot))
+    screenshot = _save_grab(root, tmp_path / f"aligned-{alignment.name}.png")
 
-    walkthrough_module._assert_text_controls_rendered(
-        root,
-        screenshot,
-        [label],
-        surface_name="Aligned interpretation summary",
-    )
+    _check_painted(root, screenshot, label, "Aligned interpretation summary")
 
 
 def test_unwrapped_label_probe_uses_widget_logical_font_metrics(
@@ -1529,10 +1520,7 @@ def test_text_paint_guard_honors_word_wrap_and_rejects_real_label_clipping(
     qtbot,
     tmp_path,
 ) -> None:
-    root = QWidget()
-    qtbot.addWidget(root)
-    root.resize(460, 230)
-    root.setStyleSheet("background: #202020;")
+    root = _paint_root(qtbot, size=(460, 230))
     wrapped = QLabel(
         "Interpretation summary remains visible across wrapped evidence lines.",
         root,
@@ -1550,22 +1538,11 @@ def test_text_paint_guard_honors_word_wrap_and_rejects_real_label_clipping(
     root.show()
     qtbot.wait(20)
 
-    screenshot = tmp_path / "word-wrap-and-clipped.png"
-    assert root.grab().save(str(screenshot))
-    walkthrough_module._assert_text_controls_rendered(
-        root,
-        screenshot,
-        [wrapped],
-        surface_name="Wrapped interpretation summary",
-    )
+    screenshot = _save_grab(root, tmp_path / "word-wrap-and-clipped.png")
+    _check_painted(root, screenshot, wrapped, "Wrapped interpretation summary")
 
     with pytest.raises(RuntimeError, match=r"clipped|text width painted"):
-        walkthrough_module._assert_text_controls_rendered(
-            root,
-            screenshot,
-            [clipped],
-            surface_name="Clipped interpretation summary",
-        )
+        _check_painted(root, screenshot, clipped, "Clipped interpretation summary")
 
 
 @pytest.mark.usefixtures("capture_cli_style")
@@ -1573,10 +1550,7 @@ def test_text_paint_guard_validates_icon_only_controls_by_icon_and_accessible_na
     qtbot,
     tmp_path,
 ) -> None:
-    root = QWidget()
-    qtbot.addWidget(root)
-    root.resize(100, 80)
-    root.setStyleSheet("background: #202020;")
+    root = _paint_root(qtbot, size=(100, 80))
     button = QToolButton(root)
     button.setObjectName("AssistantSendButton")
     button.setText("Send")
@@ -1588,38 +1562,23 @@ def test_text_paint_guard_validates_icon_only_controls_by_icon_and_accessible_na
     button.setGeometry(30, 20, 38, 38)
     root.show()
     qtbot.wait(20)
-    screenshot = tmp_path / "icon-only-control.png"
-    assert root.grab().save(str(screenshot))
+    screenshot = _save_grab(root, tmp_path / "icon-only-control.png")
 
-    walkthrough_module._assert_text_controls_rendered(
-        root,
-        screenshot,
-        [button],
-        surface_name="Assistant primary action",
-    )
+    _check_painted(root, screenshot, button, "Assistant primary action")
 
     button.setIcon(QIcon())
     with pytest.raises(RuntimeError, match="not perceivable"):
-        walkthrough_module._assert_text_controls_rendered(
-            root,
-            screenshot,
-            [button],
-            surface_name="Assistant primary action",
-        )
+        _check_painted(root, screenshot, button, "Assistant primary action")
 
     transparent = QPixmap(18, 18)
     transparent.fill(Qt.GlobalColor.transparent)
     button.setIcon(QIcon(transparent))
     qtbot.wait(20)
-    transparent_screenshot = tmp_path / "transparent-icon-only-control.png"
-    assert root.grab().save(str(transparent_screenshot))
+    transparent_screenshot = _save_grab(
+        root, tmp_path / "transparent-icon-only-control.png"
+    )
     with pytest.raises(RuntimeError, match="not visibly painted"):
-        walkthrough_module._assert_text_controls_rendered(
-            root,
-            transparent_screenshot,
-            [button],
-            surface_name="Assistant primary action",
-        )
+        _check_painted(root, transparent_screenshot, button, "Assistant primary action")
 
 
 def test_main_window_rejects_missing_navigation_owner(qtbot, tmp_path) -> None:
@@ -1627,8 +1586,7 @@ def test_main_window_rejects_missing_navigation_owner(qtbot, tmp_path) -> None:
     qtbot.addWidget(window)
     window.resize(400, 200)
     window.show()
-    screenshot = tmp_path / "missing-main-navigation.png"
-    assert window.grab().save(str(screenshot))
+    screenshot = _save_grab(window, tmp_path / "missing-main-navigation.png")
 
     with pytest.raises(RuntimeError, match="missing navigation"):
         _assert_main_navigation_rendered(window, screenshot)
@@ -1660,8 +1618,7 @@ def test_workflow_sidebar_guard_requires_visible_painted_action(
     )
     widget = _show_right_panel(qtbot, action)
 
-    complete = tmp_path / "sidebar-complete.png"
-    assert widget.grab().save(str(complete))
+    complete = _save_grab(widget, tmp_path / "sidebar-complete.png")
     _assert_right_panels_rendered(widget, complete)
 
     blank = tmp_path / "sidebar-blank.png"
@@ -1682,8 +1639,7 @@ def test_right_panel_guard_accepts_declared_read_only_information(
         qtbot, QLabel("Aggregate Information"), QLabel("Total Files    3")
     )
 
-    screenshot = tmp_path / "read-only-right-panel.png"
-    assert widget.grab().save(str(screenshot))
+    screenshot = _save_grab(widget, tmp_path / "read-only-right-panel.png")
 
     _assert_right_panels_rendered(widget, screenshot)
 
@@ -1707,8 +1663,7 @@ def test_right_panel_guard_accepts_compact_main_window_layout(
     window.show()
     qtbot.wait(20)
 
-    screenshot = tmp_path / "compact-main-window.png"
-    assert window.grab().save(str(screenshot))
+    screenshot = _save_grab(window, tmp_path / "compact-main-window.png")
 
     _assert_right_panels_rendered(window, screenshot)
 
@@ -1728,8 +1683,7 @@ def test_assistant_loading_guard_requires_composer_and_send_to_be_painted(
     tmp_path,
 ) -> None:
     panel = ready_chat
-    complete = tmp_path / SCREENSHOT_NAMES["assistant_empty"]
-    assert panel.grab().save(str(complete))
+    complete = _save_grab(panel, tmp_path / SCREENSHOT_NAMES["assistant_empty"])
     with patch.object(Image, "open", wraps=Image.open) as decoded:
         walkthrough_module._assert_capture_frame_rendered(panel, complete)
     decoded.assert_called_once_with(complete)
@@ -1767,8 +1721,9 @@ def test_assistant_processing_guard_rejects_send_for_non_cancelable_work(
     assert ready_chat.send_btn.text() == "Working"
     ready_chat.send_btn.setText("Send")
     qtbot.wait(20)
-    screenshot = tmp_path / "assistant-processing-stale-send.png"
-    assert ready_chat.grab().save(str(screenshot))
+    screenshot = _save_grab(
+        ready_chat, tmp_path / "assistant-processing-stale-send.png"
+    )
     with pytest.raises(RuntimeError, match="expected Working"):
         _assert_assistant_dock_rendered(ready_chat, screenshot)
 
@@ -1787,8 +1742,7 @@ def test_assistant_processing_guard_accepts_typed_waiting_action(
     )
     qtbot.wait(20)
     assert ready_chat.send_btn.text() == "Waiting"
-    screenshot = tmp_path / "assistant-processing-waiting.png"
-    assert ready_chat.grab().save(str(screenshot))
+    screenshot = _save_grab(ready_chat, tmp_path / "assistant-processing-waiting.png")
     _assert_assistant_dock_rendered(ready_chat, screenshot)
 
 
@@ -1803,8 +1757,7 @@ def test_assistant_empty_capture_requires_visible_suggestions(qtbot, tmp_path):
     dock.show()
     for card in panel.suggestion_prompt_buttons:
         card.hide()
-    screenshot = tmp_path / SCREENSHOT_NAMES["assistant_empty"]
-    assert dock.grab().save(str(screenshot))
+    screenshot = _save_grab(dock, tmp_path / SCREENSHOT_NAMES["assistant_empty"])
     with pytest.raises(RuntimeError, match="visible suggestion cards"):
         _assert_assistant_dock_rendered(dock, screenshot)
 
