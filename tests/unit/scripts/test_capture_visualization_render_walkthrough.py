@@ -32,10 +32,8 @@ from scripts.validation.capture_artifacts import (
 )
 from scripts.validation.capture_visualization_render_walkthrough import (
     ROOT,
-    _artifact_metadata_for_runtime,
     _artifact_path,
     _capture_matplotlib_window,
-    _claim_boundary_for_runtime,
     _compose_native_framebuffer,
     _compute_saliency_for_capture,
     _control_label_pair_gaps,
@@ -44,6 +42,7 @@ from scripts.validation.capture_visualization_render_walkthrough import (
     _prepare_tiny_trained_state,
     _provenance_context_matches,
     _read_screenshot,
+    _runtime_claims,
     _screenshot_record,
     _screenshot_region_evidence,
     _three_d_runtime_contract,
@@ -89,24 +88,22 @@ def test_failed_training_preparation_releases_real_service_and_exception_hook(
         monkeypatch.setattr(
             capture_script, "prepare_training_dataset_ready_state", fail_preparation
         )
+
+    def capture():
+        return capture_script.run_visualization_render_walkthrough(
+            qapp,
+            tmp_path,
+            tmp_path / "training",
+            1,
+            source_path=tmp_path / "missing.fif",
+        )
+
     try:
         if unexpected:
             with pytest.raises(OSError, match="preparation failed"):
-                capture_script.run_visualization_render_walkthrough(
-                    qapp,
-                    tmp_path,
-                    tmp_path / "training",
-                    1,
-                    source_path=tmp_path / "missing.fif",
-                )
+                capture()
         else:
-            payload = capture_script.run_visualization_render_walkthrough(
-                qapp,
-                tmp_path,
-                tmp_path / "training",
-                1,
-                source_path=tmp_path / "missing.fif",
-            )
+            payload = capture()
             assert payload["status"] == "failed"
             assert payload["failure_reason"] == "Dataset preparation failed."
         assert services and all(service.is_closed for service in services)
@@ -239,26 +236,13 @@ def test_capture_saliency_uses_explicit_panel_action_and_waits_for_terminal(
             )
             return InteractionOutcome.accepted("Saliency computation started.")
 
-    class State:
-        @staticmethod
-        def to_dict():
-            return {
-                "visualization": {
-                    "saliency_available": (
-                        button.property("operationPhase") == "completed"
-                    )
-                }
-            }
+    def snapshot():
+        ready = button.property("operationPhase") == "completed"
+        return {"visualization": {"saliency_available": ready}}
 
     panel = Panel()
-    service = SimpleNamespace(get_state=lambda: State())
-
-    evidence = _compute_saliency_for_capture(
-        qapp,
-        panel,
-        service,
-        timeout_seconds=1,
-    )
+    service = SimpleNamespace(get_state=lambda: SimpleNamespace(to_dict=snapshot))
+    evidence = _compute_saliency_for_capture(qapp, panel, service, timeout_seconds=1)
 
     assert panel.compute_calls == 1
     assert evidence == {
@@ -607,10 +591,8 @@ def test_three_d_artifact_claims_follow_the_actual_runtime(platform_name) -> Non
         environment={"QT_QPA_PLATFORM": platform_name},
     )
 
-    blocked_metadata = _artifact_metadata_for_runtime(blocked)
-    interactive_metadata = _artifact_metadata_for_runtime(interactive)
-    blocked_boundary = _claim_boundary_for_runtime(blocked)
-    interactive_boundary = _claim_boundary_for_runtime(interactive)
+    blocked_metadata, blocked_boundary = _runtime_claims(blocked)
+    interactive_metadata, interactive_boundary = _runtime_claims(interactive)
 
     assert "offscreen" in blocked_metadata["environment"]
     assert "3D blocked state" in blocked_metadata["supports"]
@@ -627,43 +609,48 @@ def test_three_d_artifact_claims_follow_the_actual_runtime(platform_name) -> Non
     )
 
 
+class _Plotter(QWidget):
+    """Real widget geometry with a controlled VTK publication boundary."""
+
+    def __init__(self, parent: QWidget, *, rendered: bool):
+        super().__init__(parent)
+        self.rendered = rendered
+
+        def size():
+            return self.width(), self.height()
+
+        self.render_window = SimpleNamespace(
+            GetActualSize=size,
+            GetSize=size,
+            GetNeverRendered=lambda: int(not self.rendered),
+        )
+        actors = SimpleNamespace(GetNumberOfItems=lambda: 2 if self.rendered else 0)
+        self.renderer = SimpleNamespace(
+            GetActors=lambda: actors,
+            GetLastRenderTimeInSeconds=lambda: 0.01 if self.rendered else 0.0,
+        )
+
+    def overlay_viewport(self):
+        """Follow the live plotter when a delayed resize or replacement arrives."""
+        return (
+            1 - 128 / self.width(),
+            1 - 128 / self.height(),
+            1 - 16 / self.width(),
+            1 - 16 / self.height(),
+        )
+
+
 def test_wait_for_3d_capture_does_not_accept_plotter_creation_before_render(
     qapp,
+    qtbot,
 ) -> None:
-    class FakeRenderWindow:
-        never_rendered = 1
-
-        def GetNeverRendered(self):
-            return self.never_rendered
-
-        @staticmethod
-        def GetSize():
-            return (640, 480)
-
-    class FakeActors:
-        count = 0
-
-        def GetNumberOfItems(self):
-            return self.count
-
-    class FakeRenderer:
-        render_time = 0.0
-        actors = FakeActors()
-
-        def GetActors(self):
-            return self.actors
-
-        def GetLastRenderTimeInSeconds(self):
-            return self.render_time
-
     window = QWidget()
+    qtbot.addWidget(window)
     window.resize(800, 600)
     window.show()
-    plotter = cast(Any, QWidget(window))
+    plotter = _Plotter(window, rendered=False)
     plotter.setGeometry(20, 20, 640, 480)
     plotter.show()
-    plotter.render_window = FakeRenderWindow()
-    plotter.renderer = FakeRenderer()
     widget = cast(Any, QWidget(window))
     widget.setGeometry(0, 0, 800, 600)
     widget.show()
@@ -679,12 +666,7 @@ def test_wait_for_3d_capture_does_not_accept_plotter_creation_before_render(
     )
     assert incomplete["settled"] is False
 
-    def publish_render() -> None:
-        plotter.render_window.never_rendered = 0
-        plotter.renderer.actors.count = 2
-        plotter.renderer.render_time = 0.01
-
-    QTimer.singleShot(10, publish_render)
+    QTimer.singleShot(10, lambda: setattr(plotter, "rendered", True))
     terminal = _wait_for_3d_capture_terminal_state(
         qapp,
         widget,
@@ -1039,13 +1021,17 @@ def test_validate_visualization_payload_rejects_invalid_tab_evidence(
     assert expected_reason in reason
 
 
+def _render_group(payload, interactive_payload, group):
+    if group == "interactive_renders":
+        payload = interactive_payload()
+    return payload[group]
+
+
 @pytest.mark.parametrize("group", ["renders", "interactive_renders", "blocked_renders"])
 def test_saved_screenshot_rejects_erased_render_with_valid_digest(
     payload, tmp_path, group, interactive_payload
 ):
-    if group == "interactive_renders":
-        interactive_payload()
-    render = payload[group][0]
+    render = _render_group(payload, interactive_payload, group)[0]
     path = Path(render["screenshot"])
     rect = render["screenshot_region"]["pixel_rect"]
     box = (rect["x"], rect["y"], rect["x"] + rect["width"], rect["y"] + rect["height"])
@@ -1071,9 +1057,7 @@ def test_saved_screenshot_rejects_erased_render_with_valid_digest(
 def test_saved_3d_rejects_painted_crop_outside_widget(
     payload, interactive_payload, group, geometry
 ):
-    if group == "interactive_renders":
-        interactive_payload()
-    render = payload[group][0]
+    render = _render_group(payload, interactive_payload, group)[0]
     # Leave the PNG and its correctly measured painted crop intact.
     render[geometry] = {
         "ok": True,
@@ -1091,9 +1075,7 @@ def test_saved_3d_rejects_painted_crop_outside_widget(
 def test_failed_render_cannot_be_hidden_by_a_later_copy(
     payload, interactive_payload, group
 ):
-    if group == "interactive_renders":
-        interactive_payload()
-    records = payload[group]
+    records = _render_group(payload, interactive_payload, group)
     records.insert(0, {**records[0], "ok": False})
     assert "duplicate" in _rejection(payload).lower()
 
@@ -1126,6 +1108,17 @@ def test_interactive_frame_requires_orientation_binding_evidence(interactive_pay
     assert "orientation" in _rejection(payload).lower()
 
 
+def _orientation_scene(parent, window, viewport):
+    overlay = SimpleNamespace(GetViewport=viewport, GetRenderWindow=lambda: window)
+    representation = SimpleNamespace(GetRenderer=lambda: overlay)
+    return SimpleNamespace(
+        _orientation_widget=SimpleNamespace(
+            GetRepresentation=lambda: representation,
+            GetParentRenderer=lambda: parent,
+        )
+    )
+
+
 @pytest.mark.parametrize(
     ("overlay_viewport", "expected_ok"),
     [
@@ -1142,15 +1135,8 @@ def test_orientation_binding_measures_overlay_in_parent_viewport(
     parent = SimpleNamespace(
         GetViewport=lambda: (0, 0, 1, 1), GetRenderWindow=lambda: window
     )
-    overlay = SimpleNamespace(
-        GetViewport=lambda: overlay_viewport, GetRenderWindow=lambda: window
-    )
-    orientation = SimpleNamespace(
-        GetRepresentation=lambda: SimpleNamespace(GetRenderer=lambda: overlay),
-        GetParentRenderer=lambda: parent,
-    )
     widget = SimpleNamespace(
-        _saliency_scene=SimpleNamespace(_orientation_widget=orientation),
+        _saliency_scene=_orientation_scene(parent, window, lambda: overlay_viewport),
         plotter_widget=SimpleNamespace(renderer=parent),
     )
 
@@ -1209,39 +1195,18 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
         wait_budgets = []
 
         def create_plotter():
-            plotter = cast(Any, QWidget(widget))
+            plotter = _Plotter(widget, rendered=True)
             plotter.setGeometry(widget.rect().adjusted(20, 20, -80, -20))
-            render_window = SimpleNamespace(
-                GetActualSize=lambda: (plotter.width(), plotter.height()),
-                GetSize=lambda: (plotter.width(), plotter.height()),
-                GetNeverRendered=lambda: 0,
-            )
-            renderer = SimpleNamespace(
-                GetActors=lambda: SimpleNamespace(GetNumberOfItems=lambda: 2),
-                GetLastRenderTimeInSeconds=lambda: 0.01,
-            )
-            overlay = SimpleNamespace(
-                GetRenderWindow=lambda: render_window,
-                GetViewport=lambda: (0.0, 0.0, 1.0, 1.0)
+
+            widget._saliency_scene = _orientation_scene(
+                plotter.renderer,
+                plotter.render_window,
+                (lambda: (0.0, 0.0, 1.0, 1.0))
                 if invalid_overlay
-                else (
-                    1 - 128 / plotter.width(),
-                    1 - 128 / plotter.height(),
-                    1 - 16 / plotter.width(),
-                    1 - 16 / plotter.height(),
-                ),
+                else plotter.overlay_viewport,
             )
-            widget._saliency_scene = SimpleNamespace(
-                _orientation_widget=SimpleNamespace(
-                    GetRepresentation=lambda: SimpleNamespace(
-                        GetRenderer=lambda: overlay
-                    ),
-                    GetParentRenderer=lambda: renderer,
-                ),
-            )
-            plotter.renderer = renderer
-            plotter.render_window = render_window
-            plotter.render = lambda: None
+            # QWidget.render is a painter overload, unlike PyVista's no-arg render.
+            monkeypatch.setattr(plotter, "render", lambda: None)
             widget.plotter_widget = plotter
             plotter.show()
             plotters.append(plotter)
@@ -1290,19 +1255,18 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
                 pixels[:, :, 0] = np.arange(80)
                 return pixels
 
-            plotters[0].screenshot = framebuffer
-            result = capture_script._capture_3d_tab(
+            monkeypatch.setattr(plotters[0], "screenshot", framebuffer, raising=False)
+            evidence = capture_script._capture_3d_tab(
                 qapp,
                 window,
                 tmp_path,
                 blocked=False,
             )
-            assert result["ok"], result["failure_reason"]
-            assert Path(result["screenshot"]).name.startswith(
+            assert evidence["ok"], evidence["failure_reason"]
+            assert Path(evidence["screenshot"]).name.startswith(
                 "visualization-render-3d-interactive-"
             )
             assert frames == [(1200, plotters[0])]
-            evidence = result
         else:
             evidence = capture_script._capture_orientation_bindings(
                 qapp,
