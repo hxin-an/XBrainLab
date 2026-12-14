@@ -114,13 +114,11 @@ def _switch_page(qtbot, window: MainWindow, index: int, timeout=5_000) -> QWidge
     return ready[0]
 
 
-def _show_training(qtbot, window: MainWindow, *, wait_exposed=False, timeout=5_000):
-    window.show()
-    if wait_exposed:
-        qtbot.waitExposed(window)
+def _show_training(qtbot, study, service, own_runtime, *, size=None, timeout=5_000):
+    window = _show_runtime_window(qtbot, study, service, own_runtime, size)
     panel = _switch_page(qtbot, window, 2, timeout)
     assert isinstance(panel, TrainingPanel)
-    return panel
+    return window, panel
 
 
 def _prepare_training_runtime(tmp_path: Path):
@@ -177,10 +175,7 @@ def test_training_status_tracks_saved_commands_and_reset(
     qtbot, tmp_path, runtime_lifecycle
 ):
     study, service = _prepare_epoch_runtime(tmp_path)
-    window = MainWindow(study)
-    qtbot.addWidget(window)
-    runtime_lifecycle(window, service)
-    _show_training(qtbot, window)
+    window, _ = _show_training(qtbot, study, service, runtime_lifecycle)
     status = window.statusBar()
     assert status is not None
 
@@ -290,10 +285,7 @@ def test_settings_only_save_retains_only_matching_resource_adjustment_on_reopen(
 ):
     """The ordinary settings entry must carry its accepted backend preview."""
     study, service = _prepare_training_runtime(tmp_path)
-    window = MainWindow(study)
-    qtbot.addWidget(window)
-    runtime_lifecycle(window, service)
-    panel = _show_training(qtbot, window)
+    _window, panel = _show_training(qtbot, study, service, runtime_lifecycle)
     original_holder = service.training_runtime.resource_context().model_holder
     accepted_batches = []
 
@@ -359,6 +351,7 @@ def test_saved_split_reopens_for_real_preview_and_edit_before_training(
     qtbot,
     tmp_path: Path,
     allow_real_modals,
+    runtime_lifecycle,
 ) -> None:
     """A saved split remains editable until training actually starts.
 
@@ -375,10 +368,10 @@ def test_saved_split_reopens_for_real_preview_and_edit_before_training(
     )
 
     study, service = _prepare_epoch_runtime(tmp_path)
-    window = MainWindow(study)
-    qtbot.addWidget(window)
-    window.resize(1220, 820)
-    sidebar = _show_training(qtbot, window, wait_exposed=True).sidebar
+    _window, panel = _show_training(
+        qtbot, study, service, runtime_lifecycle, size=(1220, 820)
+    )
+    sidebar = panel.sidebar
 
     def _drive_split(
         *,
@@ -471,60 +464,54 @@ def test_saved_split_reopens_for_real_preview_and_edit_before_training(
             assert outcome.status.value == "accepted"
         return observed
 
-    try:
-        _drive_split()
-        _drive_split(edit_value="0.25")
-        qtbot.waitUntil(
-            lambda: service.get_view_publication().state.dataset.split_spec_saved,
-            timeout=10_000,
-        )
-        qtbot.waitUntil(
-            lambda: application_command_registry().active_count(sidebar) == 0,
-            timeout=10_000,
-        )
-        saved_before_reopen = (
-            service.get_view_publication().state.dataset.split_specification
-        )
-        reopened_then_cancelled = _drive_split()
-        expected_step_one = (
-            saved_before_reopen["train_type"],
-            saved_before_reopen["is_cross_validation"],
-            (
-                saved_before_reopen["val_splitters"][0]["split_type"]
-                if saved_before_reopen["val_splitters"]
-                else "Disable"
-            ),
-            saved_before_reopen["test_splitters"][0]["split_type"],
-        )
-        assert reopened_then_cancelled["step_one"] == expected_step_one
-        assert reopened_then_cancelled["step_two"] == (
-            saved_before_reopen["test_splitters"][0]["split_unit"],
-            saved_before_reopen["test_splitters"][0]["value"],
-        )
-        assert (
-            service.get_view_publication().state.dataset.split_specification
-            == saved_before_reopen
-        )
-        reopened_then_edited = _drive_split(
-            edit_value="0.4",
-            screenshot_dir=tmp_path,
-        )
-        assert reopened_then_edited["step_one"] == expected_step_one
-        assert reopened_then_edited["step_two"] == reopened_then_cancelled["step_two"]
-        qtbot.waitUntil(
-            lambda: application_command_registry().active_count(sidebar) == 0,
-            timeout=10_000,
-        )
-        saved = service.get_view_publication().state.dataset.split_specification
-        assert saved["test_splitters"][0]["value"] == "0.4"
-        training_state = service.get_view_publication().state.training
-        assert training_state.has_trainer is False
-        assert training_state.is_running is False
-    finally:
-        if not sip.isdeleted(window):
-            window.close()
-        service.wait_for_background_tasks(timeout=10.0)
-        service.close()
+    _drive_split()
+    _drive_split(edit_value="0.25")
+    qtbot.waitUntil(
+        lambda: service.get_view_publication().state.dataset.split_spec_saved,
+        timeout=10_000,
+    )
+    qtbot.waitUntil(
+        lambda: application_command_registry().active_count(sidebar) == 0,
+        timeout=10_000,
+    )
+    saved_before_reopen = (
+        service.get_view_publication().state.dataset.split_specification
+    )
+    reopened_then_cancelled = _drive_split()
+    expected_step_one = (
+        saved_before_reopen["train_type"],
+        saved_before_reopen["is_cross_validation"],
+        (
+            saved_before_reopen["val_splitters"][0]["split_type"]
+            if saved_before_reopen["val_splitters"]
+            else "Disable"
+        ),
+        saved_before_reopen["test_splitters"][0]["split_type"],
+    )
+    assert reopened_then_cancelled["step_one"] == expected_step_one
+    assert reopened_then_cancelled["step_two"] == (
+        saved_before_reopen["test_splitters"][0]["split_unit"],
+        saved_before_reopen["test_splitters"][0]["value"],
+    )
+    assert (
+        service.get_view_publication().state.dataset.split_specification
+        == saved_before_reopen
+    )
+    reopened_then_edited = _drive_split(
+        edit_value="0.4",
+        screenshot_dir=tmp_path,
+    )
+    assert reopened_then_edited["step_one"] == expected_step_one
+    assert reopened_then_edited["step_two"] == reopened_then_cancelled["step_two"]
+    qtbot.waitUntil(
+        lambda: application_command_registry().active_count(sidebar) == 0,
+        timeout=10_000,
+    )
+    saved = service.get_view_publication().state.dataset.split_specification
+    assert saved["test_splitters"][0]["value"] == "0.4"
+    training_state = service.get_view_publication().state.training
+    assert training_state.has_trainer is False
+    assert training_state.is_running is False
 
 
 @pytest.mark.parametrize("entrypoint", ["gui", "assistant"])
@@ -532,6 +519,7 @@ def test_first_split_save_after_cancelling_training_recommendation(
     qtbot,
     tmp_path: Path,
     allow_real_modals,
+    runtime_lifecycle,
     entrypoint: str,
 ) -> None:
     """Reading draft recommendations must not stale the next real split receipt."""
@@ -548,9 +536,10 @@ def test_first_split_save_after_cancelling_training_recommendation(
     )
 
     study, service = _prepare_epoch_runtime(tmp_path)
-    window = MainWindow(study)
-    qtbot.addWidget(window)
-    sidebar = _show_training(qtbot, window, timeout=10_000).sidebar
+    window, panel = _show_training(
+        qtbot, study, service, runtime_lifecycle, timeout=10_000
+    )
+    sidebar = panel.sidebar
     alerts: list[str] = []
     driver_errors: list[Exception] = []
     observed: list[str] = []
@@ -659,10 +648,6 @@ def test_first_split_save_after_cancelling_training_recommendation(
         assert window.grab().save(str(tmp_path / f"first-split-{entrypoint}-saved.png"))
     finally:
         alert_timer.stop()
-        if not sip.isdeleted(window):
-            window.close()
-        service.wait_for_background_tasks(timeout=10.0)
-        service.close()
 
 
 @pytest.fixture
@@ -716,9 +701,10 @@ def _show_runtime_window(qtbot, study, service, own_runtime, size):
     window = cast(Any, MainWindow(study))
     qtbot.addWidget(window)
     own_runtime(window, service)
-    window.resize(*size)
-    window.show()
-    qtbot.waitExposed(window)
+    if size is not None:
+        window.resize(*size)
+    with qtbot.waitExposed(window):
+        window.show()
     return window
 
 
