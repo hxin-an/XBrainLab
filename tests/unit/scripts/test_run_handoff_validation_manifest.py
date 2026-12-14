@@ -205,3 +205,17 @@ def test_failure_preserves_diagnostic_and_stops_publication(
     assert not (logs / "section-1-final-gate.stdout.log").exists()
     if stage in ("prepare", "checks"):
         assert not (evidence / "handoff-evidence.json").exists()
+
+
+def test_parallel_failures_are_reported_in_registry_order(monkeypatch, checkout):
+    _install_plan(
+        monkeypatch,
+        _gate("desktop-first", "raise SystemExit(1)", lane="desktop"),
+        _gate("checks-second", "raise SystemExit(2)", lane="checks"),
+        _gate("dashboard", lane="final"),
+    )
+    result = runner.run_handoff_manifest(**checkout)
+    assert not result["ok"] and not result["dossier_verified"]
+    assert result["completed_check_ids"] == ["desktop-first", "checks-second"]
+    assert result["reason"].startswith("desktop-first: ")
+    assert not (checkout["evidence_root"] / "handoff-evidence.json").exists()

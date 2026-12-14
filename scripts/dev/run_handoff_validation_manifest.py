@@ -25,9 +25,7 @@ from scripts.dev.handoff_evidence_recorder import (
     validate_handoff_dossier,
     withdraw_dashboard_latest,
 )
-from scripts.validation.capture_artifacts import (
-    collect_source_identity,
-)
+from scripts.validation.capture_artifacts import collect_source_identity
 
 
 class HandoffManifestError(RuntimeError):
@@ -36,9 +34,7 @@ class HandoffManifestError(RuntimeError):
 
 def _schedule(profile: str, required: tuple[str, ...]) -> dict[str, list[str]]:
     """The registry fixes both dossier order and order inside each worker."""
-    groups: dict[str, list[str]] = {
-        name: [] for name in ("serial", "prepare", *registry.PARALLEL_LANES, "final")
-    }
+    groups: dict[str, list[str]] = {name: [] for name in registry.EXECUTION_LANES}
     selected = []
     for key, gate in registry.HANDOFF_GATE_SPECS.items():
         if gate.profile in (None, profile):
@@ -75,10 +71,10 @@ def run_handoff_manifest(
     groups = _schedule(release_profile, required_check_ids)
     root = repo_root.expanduser().resolve()
     output_root = (root / evidence_root.expanduser()).resolve()
-    manifest_source_identity = collect_source_identity(root, refresh=True)
-    if manifest_source_identity.get("error"):
-        raise HandoffManifestError(str(manifest_source_identity["error"]))
-    if manifest_source_identity.get("dirty") is not False:
+    source = collect_source_identity(root, refresh=True)
+    if source.get("error"):
+        raise HandoffManifestError(str(source["error"]))
+    if source.get("dirty") is not False:
         raise HandoffManifestError(
             "Handoff manifest requires a clean full-source identity."
         )
@@ -95,6 +91,8 @@ def run_handoff_manifest(
         "allow_external_evidence_root": allow_external_evidence_root,
     }
 
+    recording = {**context, "manifest_source_identity": source}
+
     def run_lane(lane: str) -> list[dict[str, Any]]:
         records = []
         for key in groups[lane]:
@@ -104,9 +102,8 @@ def run_handoff_manifest(
                 flush=True,
             )
             record = record_handoff_command(
-                **context,
+                **recording,
                 check_id=key,
-                manifest_source_identity=manifest_source_identity,
                 defer_dossier_update=lane not in ("serial", "final"),
             )
             records.append(record)
@@ -128,21 +125,21 @@ def run_handoff_manifest(
         completed.extend(record["check_id"] for record in records)
         for record in records:
             if not record["passed"]:
-                return f"{record['check_id']}: {record.get('failure_reason') or 'gate did not pass'}"
+                reason = record.get("failure_reason") or "gate did not pass"
+                return f"{record['check_id']}: {reason}"
         return ""
 
     if reason := track_results(run_lane("serial")):
         return result(False, reason)
 
     deferred = run_lane("prepare")
-    if all(record["passed"] for record in deferred):
-        lanes = [lane for lane in registry.PARALLEL_LANES if groups[lane]]
-        if lanes:
-            with ThreadPoolExecutor(
-                max_workers=len(lanes), thread_name_prefix="handoff-lane"
-            ) as pool:
-                for records in pool.map(run_lane, lanes):
-                    deferred.extend(records)
+    lanes = [lane for lane in registry.PARALLEL_LANES if groups[lane]]
+    if lanes and all(record["passed"] for record in deferred):
+        with ThreadPoolExecutor(
+            max_workers=len(lanes), thread_name_prefix="handoff-lane"
+        ) as pool:
+            for records in pool.map(run_lane, lanes):
+                deferred.extend(records)
 
     # Prepare runs first, but its records occupy their registered section.
     order = {key: index for index, key in enumerate(required_check_ids)}
@@ -150,11 +147,7 @@ def run_handoff_manifest(
     if reason := track_results(deferred):
         return result(False, reason)
     if deferred:
-        persist_handoff_records(
-            **context,
-            records=deferred,
-            manifest_source_identity=manifest_source_identity,
-        )
+        persist_handoff_records(**recording, records=deferred)
     if reason := track_results(run_lane("final")):
         return result(False, reason)
 

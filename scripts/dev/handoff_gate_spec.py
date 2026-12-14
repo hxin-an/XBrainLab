@@ -22,6 +22,7 @@ _DASHBOARD_PRESERVED_PATHS = ("resource-calibration.json", "dashboard/history.js
 _PROFILES = ("handoff", "desktop-source")
 # Within a lane, run in registry order. Only these four lanes run concurrently.
 PARALLEL_LANES = ("checks", "desktop", "models", "data")
+EXECUTION_LANES = ("serial", "prepare", *PARALLEL_LANES, "final")
 _SAFE_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
 _SAFE_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _PYTEST_FORBIDDEN = (
@@ -115,7 +116,7 @@ class GateSpec:
     profile: str | None = None
 
     def __post_init__(self) -> None:
-        if self.lane not in ("serial", "prepare", *PARALLEL_LANES, "final"):
+        if self.lane not in EXECUTION_LANES:
             raise ValueError(f"Invalid execution lane for {self.check_id!r}.")
         if self.profile is not None and self.profile not in _PROFILES:
             raise ValueError(f"Invalid release profile for {self.check_id!r}.")
@@ -127,58 +128,42 @@ class GateSpec:
             raise ValueError(f"Gate {self.check_id!r} requires exact non-empty argv.")
         if self.timeout_seconds <= 0:
             raise ValueError(f"Gate {self.check_id!r} requires a positive timeout.")
+        self._validate_pytest_policy()
+        self._validate_artifacts()
+
+    def _validate_pytest_policy(self) -> None:
+        gate = f"Gate {self.check_id!r}"
+        selectors = self.required_pytest_selectors
         if self.outcome.require_pytest_attestation:
             if self.pytest_attestation_contract() is None:
-                raise ValueError(
-                    f"Gate {self.check_id!r} requires an attesting pytest entrypoint."
-                )
+                raise ValueError(f"{gate} requires an attesting pytest entrypoint.")
         elif self.pytest_attestation_path is not None:
-            raise ValueError(
-                f"Gate {self.check_id!r} registers pytest evidence without a policy."
-            )
-        if (
-            self.required_pytest_selectors
-            and not self.outcome.require_pytest_attestation
-        ):
-            raise ValueError(
-                f"Gate {self.check_id!r} requires pytest selectors without evidence."
-            )
-        if len(self.required_pytest_selectors) != len(
-            set(self.required_pytest_selectors)
-        ) or any(not selector for selector in self.required_pytest_selectors):
-            raise ValueError(
-                f"Gate {self.check_id!r} pytest selectors must be unique and non-empty."
-            )
-        if len(self.required_artifact_paths) != len(set(self.required_artifact_paths)):
-            raise ValueError(f"Gate {self.check_id!r} repeats an artifact path.")
-        if len(self.preserved_input_artifact_paths) != len(
-            set(self.preserved_input_artifact_paths)
-        ):
-            raise ValueError(
-                f"Gate {self.check_id!r} repeats a preserved input artifact path."
-            )
-        if not set(self.preserved_input_artifact_paths).issubset(
-            self.required_artifact_paths
-        ):
-            raise ValueError(
-                f"Gate {self.check_id!r} preserved inputs must also be required."
-            )
-        for artifact_path in self.required_artifact_paths:
+            raise ValueError(f"{gate} registers pytest evidence without a policy.")
+        elif selectors:
+            raise ValueError(f"{gate} requires pytest selectors without evidence.")
+        if len(selectors) != len(set(selectors)) or not all(selectors):
+            raise ValueError(f"{gate} pytest selectors must be unique and non-empty.")
+
+    def _validate_artifacts(self) -> None:
+        gate = f"Gate {self.check_id!r}"
+        required = self.required_artifact_paths
+        preserved = self.preserved_input_artifact_paths
+        if len(required) != len(set(required)):
+            raise ValueError(f"{gate} repeats an artifact path.")
+        if len(preserved) != len(set(preserved)):
+            raise ValueError(f"{gate} repeats a preserved input artifact path.")
+        if not set(preserved).issubset(required):
+            raise ValueError(f"{gate} preserved inputs must also be required.")
+        for artifact_path in required:
             path = PurePosixPath(artifact_path)
             if path.is_absolute() or not path.parts or ".." in path.parts:
-                raise ValueError(f"Gate {self.check_id!r} has an unsafe artifact path.")
-        if (
-            self.stdout_artifact_path is not None
-            and self.stdout_artifact_path not in self.required_artifact_paths
+                raise ValueError(f"{gate} has an unsafe artifact path.")
+        for label, output in (
+            ("stdout artifact", self.stdout_artifact_path),
+            ("pytest attestation", self.pytest_attestation_path),
         ):
-            raise ValueError(
-                f"Gate {self.check_id!r} stdout artifact must also be required."
-            )
-        if self.pytest_attestation_path is not None:
-            if self.pytest_attestation_path not in self.required_artifact_paths:
-                raise ValueError(
-                    f"Gate {self.check_id!r} pytest attestation must also be required."
-                )
+            if output is not None and output not in required:
+                raise ValueError(f"{gate} {label} must also be required.")
 
     def resolve_argv(self, evidence_root: Path) -> tuple[str, ...]:
         root = str(evidence_root.expanduser().resolve())

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -139,6 +140,25 @@ def test_required_pytest_selectors_require_attested_evidence() -> None:
             argv=(sys.executable, "-c", "raise SystemExit(0)"),
             timeout_seconds=30,
             required_pytest_selectors=("tests/unit/test_example.py",),
+        )
+
+
+@pytest.mark.parametrize(
+    ("required", "preserved", "reason"),
+    [
+        (("a", "a"), ("b", "b"), "repeats an artifact path"),
+        (("a",), ("b", "b"), "repeats a preserved input"),
+        (("../a",), ("b",), "preserved inputs must also be required"),
+        (("../a",), (), "unsafe artifact path"),
+        ((), (), "stdout artifact must also be required"),
+    ],
+)
+def test_artifact_contract_rejects_first_violation(required, preserved, reason):
+    with pytest.raises(ValueError, match=reason):
+        replace(
+            HANDOFF_GATE_SPECS["startup-smoke"],
+            required_artifact_paths=required,
+            preserved_input_artifact_paths=preserved,
         )
 
 

@@ -23,18 +23,21 @@ LINUX_PROVENANCE_PREFIX = "ci-source-provenance-"
 LINUX_PROVENANCE_ARTIFACT_PREFIX = "linux-source-provenance-"
 _GIT_OBJECT_RE = re.compile(r"[0-9a-f]{40}")
 
-_COMMON_IDENTITY_FIELDS = (
-    "event_name",
-    "repository",
-    "workflow",
-    "run_id",
-    "run_attempt",
+_SHA_FIELDS = (
     "github_sha",
     "expected_head_sha",
     "pull_request_head_sha",
     "pull_request_base_sha",
     "checked_out_head_sha",
     "checked_out_tree_sha",
+)
+_COMMON_IDENTITY_FIELDS = (
+    "event_name",
+    "repository",
+    "workflow",
+    "run_id",
+    "run_attempt",
+    *_SHA_FIELDS,
 )
 _CROSS_ATTEMPT_IDENTITY_FIELDS = tuple(
     field for field in _COMMON_IDENTITY_FIELDS if field != "run_attempt"
@@ -137,38 +140,38 @@ def validate_ci_source_provenance(
         return None, "CI source provenance schema is unsupported."
     if payload.get("job_key") != expected_job_key:
         return None, "CI source provenance job key does not match."
-    for field in (*_COMMON_IDENTITY_FIELDS, "github_job", "runner_os", "runner_arch"):
-        if not isinstance(payload.get(field), str):
-            return None, f"CI source provenance field {field!r} is malformed."
-    if re.fullmatch(r"[1-9][0-9]*", payload["run_attempt"]) is None:
-        return None, "CI source provenance run attempt is invalid."
-    if not payload["expected_head_sha"]:
-        return None, "CI source provenance expected head is missing."
-    for field in (
-        "github_sha",
-        "expected_head_sha",
-        "pull_request_head_sha",
-        "pull_request_base_sha",
-        "checked_out_head_sha",
-        "checked_out_tree_sha",
-    ):
-        value = payload[field]
-        if value and _GIT_OBJECT_RE.fullmatch(value) is None:
-            return None, f"CI source provenance field {field!r} is not a Git SHA."
-    if payload["checked_out_head_sha"] != payload["expected_head_sha"]:
-        return None, "CI source provenance checkout does not match its expected head."
-    if not payload["checked_out_tree_sha"]:
-        return None, "CI source provenance tree identity is missing."
-    if payload["event_name"] == "pull_request":
-        if payload["pull_request_head_sha"] != payload["expected_head_sha"]:
-            return None, "CI pull-request provenance head is inconsistent."
-        if not payload["pull_request_base_sha"]:
-            return None, "CI pull-request provenance base is missing."
+    if failure := _source_identity_error(payload):
+        return None, failure
     if expected_github_job is not None and payload["github_job"] != expected_github_job:
         return None, "CI source provenance producer job does not match."
     if expected_runner_os is not None and payload["runner_os"] != expected_runner_os:
         return None, "CI source provenance runner OS does not match."
     return payload, None
+
+
+def _source_identity_error(payload: Mapping[str, Any]) -> str | None:
+    """Check field types before comparing the checkout to its event."""
+    for field in (*_COMMON_IDENTITY_FIELDS, "github_job", "runner_os", "runner_arch"):
+        if not isinstance(payload.get(field), str):
+            return f"CI source provenance field {field!r} is malformed."
+    if re.fullmatch(r"[1-9][0-9]*", payload["run_attempt"]) is None:
+        return "CI source provenance run attempt is invalid."
+    if not payload["expected_head_sha"]:
+        return "CI source provenance expected head is missing."
+    for field in _SHA_FIELDS:
+        value = payload[field]
+        if value and _GIT_OBJECT_RE.fullmatch(value) is None:
+            return f"CI source provenance field {field!r} is not a Git SHA."
+    if payload["checked_out_head_sha"] != payload["expected_head_sha"]:
+        return "CI source provenance checkout does not match its expected head."
+    if not payload["checked_out_tree_sha"]:
+        return "CI source provenance tree identity is missing."
+    if payload["event_name"] == "pull_request":
+        if payload["pull_request_head_sha"] != payload["expected_head_sha"]:
+            return "CI pull-request provenance head is inconsistent."
+        if not payload["pull_request_base_sha"]:
+            return "CI pull-request provenance base is missing."
+    return None
 
 
 def verify_linux_source_provenance(
@@ -241,13 +244,12 @@ def verify_linux_source_provenance(
             payloads.append(payload)
 
     if expected_payload is not None:
-        reference = tuple(
-            expected_payload[field] for field in _CROSS_ATTEMPT_IDENTITY_FIELDS
-        )
         aggregate_attempt = int(expected_payload["run_attempt"])
         for payload in payloads:
-            identity = tuple(payload[field] for field in _CROSS_ATTEMPT_IDENTITY_FIELDS)
-            if identity != reference:
+            if any(
+                payload[field] != expected_payload[field]
+                for field in _CROSS_ATTEMPT_IDENTITY_FIELDS
+            ):
                 failures.append(
                     f"{payload['job_key']}: CI source provenance differs from "
                     "the aggregate job checkout."
