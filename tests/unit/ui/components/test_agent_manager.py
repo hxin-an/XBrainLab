@@ -8,7 +8,7 @@ from dataclasses import replace
 from threading import Thread
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock, Mock, call, patch
+from unittest.mock import DEFAULT, Mock, call, patch
 from weakref import ref
 
 import pytest
@@ -32,6 +32,11 @@ from PyQt6.QtWidgets import (
 )
 
 from tests.assistant_runtime import ready_local_runtime
+from tests.integration.agent.runtime_workflow_support import (
+    acknowledge_generation,
+    emit_runtime_ready,
+    local_test_launch_spec,
+)
 from tests.unit.ui.chat.support import ControllerSignals, admit_turn
 from tests.unit.ui.components.assistant_resolutions import reset_request
 from tests.unit.ui.publication_support import training_states
@@ -77,8 +82,6 @@ from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimeSnapshot,
 )
 from XBrainLab.llm.agent.turn import (
-    AssistantGenerationDispatchAcknowledgement,
-    AssistantGenerationDispatchPhase,
     AssistantTurnCorrelation,
     AssistantTurnTerminal,
 )
@@ -90,6 +93,7 @@ from XBrainLab.llm.agent.ui_handoff import (
 from XBrainLab.llm.agent.worker import AgentWorker
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
+    AssistantRuntimeLaunchResolution,
     AssistantRuntimeSelectionFailure,
     AssistantRuntimeSelectionFailureCode,
 )
@@ -136,12 +140,18 @@ def _handoff_resolution(
     )
 
 
-def _publish_waiting_handoff_activity(
-    agent_mgr: Any, request: WorkflowUiHandoffRequest
-) -> AssistantTurnCorrelation:
-    correlation = agent_mgr._assistant_turn_state.lease or admit_turn(
-        agent_mgr._assistant_turn_state
+def _waiting_handoff(agent_mgr, status, *, fields=(), stale=False):
+    request = WorkflowUiHandoffRequest.for_decision(
+        "create_epoch",
+        tool_name="create_epochs" if fields else "",
+        decision_fields=fields,
     )
+    result_request = (
+        WorkflowUiHandoffRequest.for_decision("create_epoch") if stale else request
+    )
+    resolution = _handoff_resolution(result_request, status)
+    agent_mgr._workflow_ui_handoff_host.open = Mock(return_value=resolution)
+    correlation = admit_turn(agent_mgr._assistant_turn_state)
     agent_mgr.on_assistant_activity_changed(
         AssistantTurnActivity(
             AssistantTurnActivityPhase.WAITING_FOR_DECISION,
@@ -155,18 +165,42 @@ def _publish_waiting_handoff_activity(
     if agent_mgr.chat_panel is not None:
         agent_mgr.chat_panel.show_notice.assert_called_once_with("")
         agent_mgr.chat_panel.show_notice.reset_mock()
-    return correlation
+    return request, resolution
 
 
 @pytest.fixture
-def agent_mgr(qtbot) -> Any:
-    # main_window must be a real QWidget (parent in super().__init__)
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = QPushButton(main_window)
-    qtbot.addWidget(main_window)
+def main_window(qtbot, monkeypatch):
+    window = QMainWindow()
+    qtbot.addWidget(window)
+    monkeypatch.setattr(window, "ai_btn", QPushButton(window), raising=False)
+    return window
 
+
+@pytest.fixture
+def settings_dialog():
+    with patch("XBrainLab.ui.components.agent_manager.ModelSettingsDialog") as dialog:
+        dialog.return_value.exec.return_value = True
+        yield dialog
+
+
+@pytest.fixture
+def missing_model(monkeypatch):
+    config = LLMConfig(local_runtime_notice_acknowledged=True)
+    monkeypatch.setattr(LLMConfig, "load_from_file", staticmethod(lambda: config))
+    return AssistantRuntimeLaunchResolution(
+        failure=AssistantRuntimeSelectionFailure(
+            code=AssistantRuntimeSelectionFailureCode.RUNTIME_UNAVAILABLE,
+            message="Model cache not found.",
+            requested_backend_id="local",
+            requested_model_id=config.model_name,
+        )
+    )
+
+
+@pytest.fixture
+def agent_mgr(main_window):
     study = Study()
-    runtime = MagicMock(spec=AssistantRuntimeLifecycle)
+    runtime = Mock(spec=AssistantRuntimeLifecycle)
     runtime.controller = ControllerSignals()
     runtime.initialized = False
     runtime.current = ready_local_runtime("test-model")
@@ -187,7 +221,7 @@ def agent_mgr(qtbot) -> Any:
             status=RuntimeCommandAdmissionStatus.ACCEPTED,
         )
     runtime.close.return_value = True
-    mgr: Any = AgentManager(main_window, study, runtime_lifecycle=runtime)
+    mgr = AgentManager(main_window, study, runtime_lifecycle=runtime)
 
     def accept_stop():
         lease = mgr._assistant_turn_state.lease
@@ -238,10 +272,8 @@ def notice_panel(ready_panel, monkeypatch):
 
 
 @pytest.fixture
-def local_manager(qtbot):
-    window = QMainWindow()
-    qtbot.addWidget(window)
-    manager = AgentManager(window, Study())
+def local_manager(main_window):
+    manager = AgentManager(main_window, Study())
     manager.init_ui()
     try:
         yield manager
@@ -523,13 +555,8 @@ class TestAgentManagerMethods:
     ):
         state = ApplicationStateSnapshot.empty()
         first = _status_publication(state)
-        stale = ApplicationViewPublication(
-            generation=4,
-            revision=9,
-            state=replace(state, state_reliable=False),
-            capabilities=build_capability_policy(
-                replace(state, state_reliable=False),
-            ),
+        stale = replace(
+            _status_publication(replace(state, state_reliable=False), revision=9),
             verified=False,
             stale=True,
             refresh_error="state refresh failed",
@@ -605,19 +632,11 @@ class TestAgentManagerMethods:
         self,
         agent_mgr,
         publication_retry,
-        standalone_panel,
+        status_panel,
     ):
         coordinator, publication, acknowledge = publication_retry
-        render = standalone_panel.set_product_status
-        attempts = []
-
-        def fail_first(**status):
-            attempts.append(status)
-            if len(attempts) == 1:
-                raise RuntimeError("transient render failure")
-            render(**status)
-
-        standalone_panel.set_product_status = fail_first
+        render = status_panel.set_product_status
+        render.side_effect = [RuntimeError("transient render failure"), DEFAULT]
         with pytest.raises(RuntimeError, match="transient render failure"):
             coordinator.deliver(publication)
 
@@ -627,8 +646,8 @@ class TestAgentManagerMethods:
         projection = agent_mgr.assistant_status_projection
         assert projection is not None
         assert projection.publication_revision == 8
-        assert coordinator._render_status.call_count == len(attempts) == 2
-        assert attempts[0] == attempts[1]
+        assert coordinator._render_status.call_count == render.call_count == 2
+        assert render.call_args_list[0] == render.call_args_list[1]
 
     def test_publication_recovers_after_bounded_local_retries(
         self,
@@ -782,7 +801,7 @@ class TestAgentManagerMethods:
         self,
         agent_mgr,
     ):
-        incomplete_controller = MagicMock(spec=ControllerSignals)
+        incomplete_controller = Mock(spec=ControllerSignals)
         incomplete_controller.workflow_ui_handoff_requested = None
         with (
             patch(
@@ -1129,18 +1148,13 @@ class TestAgentManagerMethods:
         assert history_seen_during_admission == [original_ids]
         correlation = agent_mgr._assistant_turn_state.lease
         assert correlation is not None
-        agent_mgr._handle_response_presentation(
-            AssistantResponsePresentation(
-                correlation=correlation,
-                text="The current workflow state is ready.",
+        for text in (
+            "The current workflow state is ready.",
+            "The next safe step is ready.",
+        ):
+            agent_mgr._handle_response_presentation(
+                AssistantResponsePresentation(correlation=correlation, text=text)
             )
-        )
-        agent_mgr._handle_response_presentation(
-            AssistantResponsePresentation(
-                correlation=correlation,
-                text="The next safe step is ready.",
-            )
-        )
         agent_mgr._on_assistant_turn_finished(
             AssistantTurnTerminal(correlation=correlation)
         )
@@ -1409,13 +1423,7 @@ class TestAgentManagerMethods:
         host, abandon = pending_handoff
 
         def emit_stopping_before_admission_returns():
-            agent_mgr.on_assistant_activity_changed(
-                AssistantTurnActivity(
-                    AssistantTurnActivityPhase.STOPPING,
-                    turn_id=correlation.turn_id,
-                    generation=correlation.generation,
-                )
-            )
+            _activity(agent_mgr, correlation, AssistantTurnActivityPhase.STOPPING)
             return RuntimeCommandAdmissionResult(
                 command_name="stop_generation",
                 status=RuntimeCommandAdmissionStatus.ACCEPTED,
@@ -1448,13 +1456,7 @@ class TestAgentManagerMethods:
         second = admit_turn(agent_mgr._assistant_turn_state, turn_id=80)
 
         agent_mgr._handle_response_presentation(late)
-        agent_mgr.on_assistant_activity_changed(
-            AssistantTurnActivity(
-                AssistantTurnActivityPhase.THINKING,
-                turn_id=second.turn_id,
-                generation=second.generation,
-            )
-        )
+        _activity(agent_mgr, second, AssistantTurnActivityPhase.THINKING)
 
         assert agent_mgr.chat_controller.get_typed_history() == ()
         assert agent_mgr._assistant_turn_state.lease == second
@@ -1536,7 +1538,7 @@ class TestAgentManagerMethods:
         publication = _status_publication(terminal, generation=9, revision=90)
         coordinator_state = agent_mgr._application_publication_coordinator
         if terminal_first:
-            agent_mgr.application_service.get_view_publication = MagicMock(
+            agent_mgr.application_service.get_view_publication = Mock(
                 return_value=publication
             )
             assert coordinator_state.deliver(publication) is True
@@ -1681,14 +1683,9 @@ class TestAgentManagerMethods:
             append_after_one_failure,
         )
         manager._on_application_command_completed(_training_start_result(running, 7))
-        publication = ApplicationViewPublication(
-            generation=8,
-            revision=80,
-            state=completed,
-            capabilities=build_capability_policy(completed),
-        )
+        publication = _status_publication(completed, generation=8, revision=80)
         coordinator = manager._application_publication_coordinator
-        assert manager._application_publication_coordinator.deliver(publication)
+        assert coordinator.deliver(publication)
         assert attempts == []
         assert coordinator._pending_training_terminal is not None
         # The queued turn terminal permits rendering; the first append fails.
@@ -1710,9 +1707,7 @@ class TestAgentManagerMethods:
             )
             == 1
         )
-        assert manager._application_publication_coordinator.deliver(
-            replace(publication, revision=81)
-        )
+        assert coordinator.deliver(replace(publication, revision=81))
         qtbot.wait(600)
         assert attempts == [message, message]
 
@@ -1886,7 +1881,7 @@ class TestAgentManagerMethods:
             request,
             WorkflowUiHandoffResolutionStatus.COMMAND_PENDING,
         )
-        agent_mgr._workflow_ui_handoff_host.open = MagicMock(return_value=resolution)
+        agent_mgr._workflow_ui_handoff_host.open = Mock(return_value=resolution)
         correlation = admit_turn(agent_mgr._assistant_turn_state)
         agent_mgr.on_assistant_activity_changed(
             AssistantTurnActivity(
@@ -1951,14 +1946,7 @@ class TestAgentManagerMethods:
     def test_typed_handoff_outcome_resolves_controller_lifecycle_once(
         self, agent_mgr, notice_panel, status, fields
     ):
-        request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-        if fields:
-            request = WorkflowUiHandoffRequest.for_decision(
-                "create_epoch", tool_name="create_epochs", decision_fields=fields
-            )
-        resolution = _handoff_resolution(request, status)
-        agent_mgr._workflow_ui_handoff_host.open = MagicMock(return_value=resolution)
-        _publish_waiting_handoff_activity(agent_mgr, request)
+        request, resolution = _waiting_handoff(agent_mgr, status, fields=fields)
 
         with patch.object(
             notice_panel, "set_turn_activity", wraps=notice_panel.set_turn_activity
@@ -1976,18 +1964,13 @@ class TestAgentManagerMethods:
         self,
         agent_mgr,
     ):
-        request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-        pending = _handoff_resolution(
-            request,
-            WorkflowUiHandoffResolutionStatus.COMMAND_PENDING,
+        request, pending = _waiting_handoff(
+            agent_mgr, WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
         )
         completed = _handoff_resolution(
-            request,
-            WorkflowUiHandoffResolutionStatus.COMPLETED,
+            request, WorkflowUiHandoffResolutionStatus.COMPLETED
         )
         host = agent_mgr._workflow_ui_handoff_host
-        host.open = Mock(return_value=pending)
-        _publish_waiting_handoff_activity(agent_mgr, request)
 
         agent_mgr.handle_workflow_ui_handoff(request)
         host.open.assert_called_once()
@@ -2015,12 +1998,9 @@ class TestAgentManagerMethods:
     def test_rejected_handoff_resolution_is_visible_to_the_user(
         self, agent_mgr, notice_panel
     ):
-        request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-        resolution = _handoff_resolution(
-            request,
-            WorkflowUiHandoffResolutionStatus.CANCELLED,
+        request, _ = _waiting_handoff(
+            agent_mgr, WorkflowUiHandoffResolutionStatus.CANCELLED
         )
-        agent_mgr._workflow_ui_handoff_host.open = MagicMock(return_value=resolution)
         agent_mgr._assistant_runtime.resolve_ui_handoff.return_value = (
             RuntimeCommandAdmissionResult(
                 command_name="resolve_ui_handoff",
@@ -2028,7 +2008,6 @@ class TestAgentManagerMethods:
                 message="Assistant runtime closed before the dialog returned.",
             )
         )
-        _publish_waiting_handoff_activity(agent_mgr, request)
 
         agent_mgr.handle_workflow_ui_handoff(request)
 
@@ -2116,7 +2095,7 @@ class TestAgentManagerMethods:
             publication_generation=4,
         )
         state = ApplicationStateSnapshot.empty()
-        read = agent_mgr.application_service.get_view_publication = MagicMock(
+        read = agent_mgr.application_service.get_view_publication = Mock(
             side_effect=[
                 _status_publication(state, generation=4),
                 _status_publication(state, generation=5),
@@ -2134,13 +2113,10 @@ class TestAgentManagerMethods:
     def test_rejected_handoff_does_not_consume_current_request(
         self, agent_mgr, notice_panel, invalid
     ):
-        request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-        _publish_waiting_handoff_activity(agent_mgr, request)
-        resolution = _handoff_resolution(
-            request, WorkflowUiHandoffResolutionStatus.COMPLETED
+        request, resolution = _waiting_handoff(
+            agent_mgr, WorkflowUiHandoffResolutionStatus.COMPLETED
         )
         host = agent_mgr._workflow_ui_handoff_host
-        host.open = Mock(return_value=resolution)
         resolve = agent_mgr.assistant_runtime.resolve_ui_handoff
 
         if invalid == "untyped":
@@ -2168,15 +2144,9 @@ class TestAgentManagerMethods:
     def test_mismatched_handoff_resolution_is_not_forwarded(
         self, agent_mgr, notice_panel
     ):
-        request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-        stale_request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-        agent_mgr._workflow_ui_handoff_host.open = MagicMock(
-            return_value=_handoff_resolution(
-                stale_request,
-                WorkflowUiHandoffResolutionStatus.COMPLETED,
-            )
+        request, _ = _waiting_handoff(
+            agent_mgr, WorkflowUiHandoffResolutionStatus.COMPLETED, stale=True
         )
-        _publish_waiting_handoff_activity(agent_mgr, request)
 
         agent_mgr.handle_workflow_ui_handoff(request)
 
@@ -2212,17 +2182,15 @@ class TestAgentManagerMethods:
 
     @pytest.mark.parametrize("accepted", [False, True])
     def test_settings_activates_saved_selection_only_on_accept(
-        self, agent_mgr, accepted
+        self, agent_mgr, accepted, settings_dialog
     ):
         runtime = agent_mgr._assistant_runtime
         runtime.activate_persisted.return_value = RuntimeActivationResult(
             RuntimeActivationStatus.SWITCHING, model_id="new-model"
         )
-        with patch(
-            "XBrainLab.ui.components.agent_manager.ModelSettingsDialog"
-        ) as dialog:
-            dialog.return_value.exec.return_value = accepted
-            agent_mgr.open_settings_dialog()
+        dialog = settings_dialog
+        dialog.return_value.exec.return_value = accepted
+        agent_mgr.open_settings_dialog()
 
         dialog.assert_called_once_with(
             agent_mgr.main_window,
@@ -2240,7 +2208,7 @@ class TestAgentManagerMethods:
         "outcome", ["started", "already_ready", "unavailable", "disabled", "busy"]
     )
     def test_activation_entrypoints_preserve_visible_notice_and_ready_differences(
-        self, agent_mgr, standalone_panel, entry, outcome
+        self, agent_mgr, standalone_panel, entry, outcome, settings_dialog
     ):
         panel = standalone_panel
         panel.set_runtime_state("idle")
@@ -2284,11 +2252,7 @@ class TestAgentManagerMethods:
         elif entry == "retry":
             agent_mgr.retry_local_assistant()
         else:
-            with patch(
-                "XBrainLab.ui.components.agent_manager.ModelSettingsDialog"
-            ) as dialog:
-                dialog.return_value.exec.return_value = True
-                agent_mgr.open_settings_dialog()
+            agent_mgr.open_settings_dialog()
 
         agent_mgr.refresh_backend_status.assert_called_once()
         if outcome == "disabled":
@@ -2356,13 +2320,10 @@ class TestAgentManagerMethods:
 
     def test_processing_publication_updates_real_ready_chat_panel_once(
         self,
-        qtbot,
+        local_manager,
         monkeypatch,
     ) -> None:
-        window = QMainWindow()
-        qtbot.addWidget(window)
-        agent_mgr = AgentManager(window, Study())
-        agent_mgr.init_ui()
+        agent_mgr = local_manager
         panel = agent_mgr.chat_panel
         assert panel is not None
         panel.set_runtime_state("ready")
@@ -2378,14 +2339,8 @@ class TestAgentManagerMethods:
             assert panel.send_btn.text() == "Send"
             assert panel.send_btn.isEnabled()
             assert not panel.is_processing
-        presentations = []
-        original = panel.set_turn_activity
-
-        def record_presentation(presentation):
-            presentations.append(presentation)
-            original(presentation)
-
-        monkeypatch.setattr(panel, "set_turn_activity", record_presentation)
+        render = Mock(wraps=panel.set_turn_activity)
+        monkeypatch.setattr(panel, "set_turn_activity", render)
 
         agent_mgr.chat_controller.set_processing(True)
 
@@ -2393,7 +2348,7 @@ class TestAgentManagerMethods:
         assert panel.send_btn.text() == "Working"
         assert panel.send_btn.isEnabled() is False
         assert panel.input_field.isEnabled() is False
-        assert len(presentations) == 1
+        assert render.call_count == 1
 
         agent_mgr.chat_controller.set_processing(False)
 
@@ -2401,8 +2356,7 @@ class TestAgentManagerMethods:
         assert panel.send_btn.text() == "Send"
         assert panel.send_btn.isEnabled() is True
         assert panel.input_field.isEnabled() is True
-        assert len(presentations) == 2
-        assert agent_mgr.close()
+        assert render.call_count == 2
 
     @pytest.mark.parametrize(
         ("first_run", "status"),
@@ -2412,7 +2366,9 @@ class TestAgentManagerMethods:
             (False, RuntimeActivationStatus.UNAVAILABLE),
         ],
     )
-    def test_toggle_first_open(self, agent_mgr, ready_panel, first_run, status):
+    def test_toggle_first_open(
+        self, agent_mgr, ready_panel, first_run, status, settings_dialog
+    ):
         runtime = agent_mgr.assistant_runtime
         runtime.initialized = False
         runtime.needs_first_run.return_value = first_run
@@ -2433,13 +2389,10 @@ class TestAgentManagerMethods:
                 "show_runtime_notice",
                 wraps=ready_panel.show_runtime_notice,
             ) as notice,
-            patch(
-                "XBrainLab.ui.components.agent_manager.ModelSettingsDialog"
-            ) as settings,
         ):
             agent_mgr.toggle()
 
-        settings.assert_not_called()
+        settings_dialog.assert_not_called()
         assert agent_mgr.chat_dock.isVisible()
         if first_run:
             runtime.activate.assert_not_called()
@@ -2506,20 +2459,15 @@ class TestAgentManagerMethods:
             "selected local model is missing" in ready_panel.runtime_state_detail.text()
         )
 
-    def test_inline_open_settings_never_activates(self, agent_mgr):
-        with (
-            patch.object(
-                agent_mgr, "open_settings_dialog", wraps=agent_mgr.open_settings_dialog
-            ) as open_settings,
-            patch(
-                "XBrainLab.ui.components.agent_manager.ModelSettingsDialog"
-            ) as dialog,
-        ):
-            dialog.return_value.exec.return_value = False
+    def test_inline_open_settings_never_activates(self, agent_mgr, settings_dialog):
+        settings_dialog.return_value.exec.return_value = False
+        with patch.object(
+            agent_mgr, "open_settings_dialog", wraps=agent_mgr.open_settings_dialog
+        ) as open_settings:
             agent_mgr._handle_inline_setup("open_settings")
 
         open_settings.assert_called_once_with()
-        dialog.return_value.exec.assert_called_once_with()
+        settings_dialog.return_value.exec.assert_called_once_with()
         agent_mgr._assistant_runtime.activate_persisted.assert_not_called()
         agent_mgr._assistant_runtime.activate.assert_not_called()
 
@@ -2554,59 +2502,39 @@ class TestAgentManagerMethods:
         agent_mgr._assistant_runtime.activate.assert_not_called()
 
     def test_settings_retry_ready_recovery_uses_runtime_publications(
-        self,
-        agent_mgr,
-        standalone_panel,
+        self, unstarted_manager, settings_dialog, missing_model, qtbot
     ):
-        missing_message = "Model cache not found."
-
-        def activation_sequence():
-            call_index = agent_mgr._assistant_runtime.activate_persisted.call_count
-            if call_index == 1:
-                agent_mgr._render_assistant_runtime(
-                    AssistantRuntimeSnapshot(
-                        phase=AssistantRuntimePhase.FAILED,
-                        initialized=False,
-                        error=missing_message,
-                    )
-                )
-                return RuntimeActivationResult(
-                    RuntimeActivationStatus.UNAVAILABLE,
-                    message=missing_message,
-                )
-            agent_mgr._render_assistant_runtime(
-                AssistantRuntimeSnapshot(
-                    phase=AssistantRuntimePhase.LOADING,
-                    initialized=False,
-                )
-            )
-            return RuntimeActivationResult(
-                RuntimeActivationStatus.STARTED,
-                model_id="test-model",
+        manager = unstarted_manager
+        runtime = manager.assistant_runtime
+        panel = manager.chat_panel
+        available = AssistantRuntimeLaunchResolution(
+            launch_spec=local_test_launch_spec()
+        )
+        with (
+            patch.object(
+                runtime, "preview_launch", side_effect=[missing_model, available]
+            ),
+            patch.object(
+                runtime, "activate_persisted", wraps=runtime.activate_persisted
+            ) as activate,
+            patch.object(
+                panel, "set_runtime_state", wraps=panel.set_runtime_state
+            ) as render,
+        ):
+            manager.open_settings_dialog()
+            assert runtime.current.phase is AssistantRuntimePhase.FAILED
+            manager.retry_local_assistant()
+            qtbot.waitUntil(
+                lambda: runtime.current.phase is AssistantRuntimePhase.READY
             )
 
-        standalone_panel.set_runtime_state = Mock(
-            wraps=standalone_panel.set_runtime_state
-        )
-        agent_mgr._assistant_runtime.activate_persisted.side_effect = (
-            activation_sequence
-        )
-        with patch(
-            "XBrainLab.ui.components.agent_manager.ModelSettingsDialog"
-        ) as MockDlg:
-            MockDlg.return_value.exec.return_value = True
-            agent_mgr.open_settings_dialog()
-
-        agent_mgr.retry_local_assistant()
-        agent_mgr._render_assistant_runtime(ready_local_runtime("test-model"))
-
-        rendered_phases = [
-            call_args.args[0]
-            for call_args in agent_mgr.chat_panel.set_runtime_state.call_args_list
+        assert [event.args[0] for event in render.call_args_list][-3:] == [
+            "failed",
+            "loading",
+            "ready",
         ]
-        assert rendered_phases[-3:] == ["failed", "loading", "ready"]
-        assert agent_mgr._assistant_runtime.activate_persisted.call_count == 2
-        assert agent_mgr._runtime_unavailable_notice is None
+        assert activate.call_count == 2
+        assert manager._runtime_unavailable_notice is None
 
     def test_failed_runtime_retry_uses_persisted_runtime_owner(self, agent_mgr):
         agent_mgr._assistant_runtime.current = AssistantRuntimeSnapshot(
@@ -2676,28 +2604,12 @@ class _ReplyWorker(AgentWorker):
 
     @pyqtSlot(object)
     def initialize_agent(self, launch):
-        self.runtime_snapshot_changed.emit(
-            AssistantRuntimeSnapshot(
-                phase=AssistantRuntimePhase.READY,
-                initialized=True,
-                backend_mode=launch.backend_mode,
-                model_id=launch.model_id,
-                activation_id=launch.activation_id,
-            )
-        )
+        emit_runtime_ready(self, launch)
 
     @pyqtSlot(object)
     def generate_from_messages(self, request):
         generation = request.generation_id
-        for phase in (
-            AssistantGenerationDispatchPhase.ACCEPTED,
-            AssistantGenerationDispatchPhase.STARTED,
-        ):
-            self.generation_dispatch_acknowledged.emit(
-                AssistantGenerationDispatchAcknowledgement(
-                    generation_id=generation, phase=phase
-                )
-            )
+        acknowledge_generation(self, generation)
         self.generation_chunk_received.emit(
             generation,
             json.dumps(
@@ -2713,27 +2625,24 @@ class _ReplyWorker(AgentWorker):
 
 
 @pytest.fixture
-def product_manager(qtbot):
-    from tests.integration.agent.runtime_workflow_support import local_test_launch_spec
-
+def unstarted_manager(qtbot):
+    """Real runtime with deterministic inference and no retriever."""
     window = QMainWindow()
     # This owner must survive the event loop while command-thread cleanup drains.
     study = Study()
-    runtime = AssistantRuntimeLifecycle(
-        study,
-        controller_factory=lambda owner: LLMController(
+    workers = []
+
+    def create_controller(owner):
+        controller = LLMController(
             owner, worker_factory=_ReplyWorker, rag_enabled=False
-        ),
-    )
+        )
+        workers.append((controller.worker, controller.worker_thread))
+        return controller
+
+    runtime = AssistantRuntimeLifecycle(study, controller_factory=create_controller)
     manager = AgentManager(window, study, runtime_lifecycle=runtime)
     manager.init_ui()
     try:
-        assert runtime.start(launch_spec=local_test_launch_spec())
-        controller = manager.agent_controller
-        assert controller is not None
-        worker, thread = controller.worker, controller.worker_thread
-        assert isinstance(worker, _ReplyWorker)
-        qtbot.waitUntil(lambda: runtime.current.phase is AssistantRuntimePhase.READY)
         yield manager
     finally:
         if not manager.close():
@@ -2745,10 +2654,23 @@ def product_manager(qtbot):
         manager.application_service.close()
         window.close()
         window.deleteLater()
+    ((worker, thread),) = workers
+    assert isinstance(worker, _ReplyWorker)
     qtbot.waitUntil(lambda: sip.isdeleted(worker), timeout=2000)
     qtbot.waitUntil(
         lambda: sip.isdeleted(thread) or not thread.isRunning(), timeout=2000
     )
+
+
+@pytest.fixture
+def product_manager(qtbot, unstarted_manager):
+    manager = unstarted_manager
+    runtime = manager.assistant_runtime
+    assert runtime.start(launch_spec=local_test_launch_spec())
+    assert manager.agent_controller is not None
+    assert isinstance(manager.agent_controller.worker, _ReplyWorker)
+    qtbot.waitUntil(lambda: runtime.current.phase is AssistantRuntimePhase.READY)
+    return manager
 
 
 class TestAgentManagerProductChatFlow:
@@ -2860,10 +2782,8 @@ class TestAgentManagerProductChatFlow:
         )
         desktop_renderer.cleanup()
 
-    def test_product_next_steps_use_data_interpretation_in_empty_state(self):
-        from XBrainLab.backend.application import ApplicationService
-
-        service = ApplicationService(Study())
+    def test_product_next_steps_use_data_interpretation_in_empty_state(self, agent_mgr):
+        service = agent_mgr.application_service
 
         projection = build_assistant_status_projection(
             service.get_view_publication(),
@@ -2874,10 +2794,6 @@ class TestAgentManagerProductChatFlow:
         assert "attach_labels" not in projection.tooltip
 
     def test_product_next_steps_leave_raw_preparation_choice_open(self):
-        from XBrainLab.backend.application.view_publication import (
-            ApplicationViewPublication,
-        )
-
         state = replace(
             ApplicationStateSnapshot.empty(),
             pipeline_stage="data_loaded",
@@ -2888,14 +2804,8 @@ class TestAgentManagerProductChatFlow:
                 has_raw_data=True,
             ),
         )
-        capabilities = build_capability_policy(state)
-
         projection = build_assistant_status_projection(
-            ApplicationViewPublication(
-                generation=1,
-                state=state,
-                capabilities=capabilities,
-            )
+            _status_publication(state, generation=1, revision=1)
         )
 
         assert "Suggested next action: none" in projection.tooltip
@@ -2953,32 +2863,13 @@ class TestAgentManagerProductChatFlow:
         assert composer.text() == "   "
         assert new_chat_requests == []
 
-    def test_local_unavailable_first_open_is_visible_with_real_panel(self, qtbot):
-        main_window = cast(Any, QMainWindow())
-        main_window.ai_btn = QPushButton(main_window)
-        qtbot.addWidget(main_window)
-        manager = cast(Any, AgentManager(main_window, Study()))
-        manager.init_ui()
+    def test_local_unavailable_first_open_is_visible_with_real_panel(
+        self, local_manager, missing_model
+    ):
+        manager = local_manager
         assert manager.chat_dock is not None
-
-        def fail_activation(*_args, **_kwargs):
-            manager._assistant_runtime.mark_unavailable("Model cache not found.")
-            return RuntimeActivationResult(
-                RuntimeActivationStatus.UNAVAILABLE,
-                message="Model cache not found.",
-            )
-
-        with (
-            patch.object(
-                manager._assistant_runtime,
-                "load_config",
-                return_value=LLMConfig(local_runtime_notice_acknowledged=True),
-            ),
-            patch.object(
-                manager._assistant_runtime,
-                "activate",
-                side_effect=fail_activation,
-            ),
+        with patch.object(
+            manager.assistant_runtime, "preview_launch", return_value=missing_model
         ):
             manager.toggle()
 
