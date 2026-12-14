@@ -39,6 +39,15 @@ def _split_config() -> DataSplittingConfig:
     )
 
 
+def _saved_trial_split(split_type, unit, value):
+    return {
+        "split_type": split_type.value,
+        "split_unit": unit.value,
+        "value": value,
+        "is_option": True,
+    }
+
+
 def _trial_window(qtbot, specification, *, validation=False, cross_validation=False):
     config = DataSplittingConfig(
         TrainingType.FULL,
@@ -194,12 +203,7 @@ def test_step_two_rehydrates_saved_test_unit_and_value(
             "is_cross_validation": False,
             "val_splitters": [],
             "test_splitters": [
-                {
-                    "split_type": SplitByType.TRIAL.value,
-                    "split_unit": split_unit.value,
-                    "value": value,
-                    "is_option": True,
-                }
+                _saved_trial_split(SplitByType.TRIAL, split_unit, value)
             ],
         }
     )
@@ -224,20 +228,10 @@ def test_step_two_rehydrates_saved_validation_unit_value_and_payload(
             "train_type": "Full Data",
             "is_cross_validation": False,
             "val_splitters": [
-                {
-                    "split_type": ValSplitByType.TRIAL.value,
-                    "split_unit": split_unit.value,
-                    "value": value,
-                    "is_option": True,
-                }
+                _saved_trial_split(ValSplitByType.TRIAL, split_unit, value)
             ],
             "test_splitters": [
-                {
-                    "split_type": SplitByType.TRIAL.value,
-                    "split_unit": "Ratio",
-                    "value": "0.2",
-                    "is_option": True,
-                }
+                _saved_trial_split(SplitByType.TRIAL, SplitUnit.RATIO, "0.2")
             ],
         }
     )

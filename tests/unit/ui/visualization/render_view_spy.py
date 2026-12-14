@@ -27,6 +27,7 @@ from XBrainLab.backend.application.state import (
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewStore
 from XBrainLab.backend.training.state import TrainingReadBoundary
+from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
 
 
 def method_coverage(
@@ -103,11 +104,11 @@ def render_publication(request):
     )
 
 
-def panel_render_service():
+def panel_render_service(render=render_publication):
     """Use application ownership and inject detached data in place of a trained model."""
     service = cast(Any, ApplicationService())
     service.get_view_publication = MagicMock(return_value=None)
-    service.get_saliency_render = MagicMock(side_effect=render_publication)
+    service.get_saliency_render = MagicMock(side_effect=render)
     service.saliency_render_work = SaliencyRenderWorkController(
         registry=service.owned_work, publish=service.get_saliency_render
     )
@@ -121,7 +122,6 @@ def _observed_view(widget):
         # A test can stage an in-flight native submission without Matplotlib or VTK.
         active_render_generation = None
         active_render_publication_generation = None
-        scene_ready = False
 
         def __init__(self, parent=None):
             super().__init__(parent)
@@ -201,12 +201,16 @@ class NativeInteractor(QWidget):
         super().__init__(widget.plot_container)
         widget.plot_layout.addWidget(self)
         widget.plotter_widget = self
+        self.camera_resets = 0
         self.close_calls = self.delete_later_calls = 0
         self.failure = failure
         self._closed = False
         self._RenderWindow = object()
         self.iren = object()
         self.renderer = object()
+
+    def reset_camera(self):
+        self.camera_resets += 1
 
     def release_handles(self):
         self._closed = True
@@ -225,3 +229,64 @@ class NativeInteractor(QWidget):
         if self.failure == "release":
             raise RuntimeError("wrapper release failed")
         super().deleteLater()
+
+
+def load_test_meshes(engine: Saliency3DEngine) -> None:
+    import pyvista as pv
+
+    head = pv.Sphere(radius=0.1)
+    brain = pv.Sphere(radius=0.08)
+    assert isinstance(head, pv.PolyData)
+    assert isinstance(brain, pv.PolyData)
+    engine.head_mesh = engine.head_scaled = head
+    engine.brain_mesh = engine.brain_scaled = brain
+
+
+class HeadPlotter:
+    def add_mesh(self, *_args, **_kwargs):
+        return object()
+
+    def add_scalar_bar(self, *_args, **_kwargs):
+        pass
+
+    def update_scalar_bar_range(self, *_args, **_kwargs):
+        pass
+
+    def add_slider_widget(self, **_kwargs):
+        raise AssertionError("The 3D slider belongs to Qt")
+
+    def show_bounds(self, *_args, **_kwargs):
+        raise AssertionError("3D saliency should not display debug bounds")
+
+
+class RecordingInteractor(QWidget, HeadPlotter):
+    """Exercise real scene preparation and Qt ownership up to the OpenGL boundary."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.frames: list[np.ndarray] = []
+        self.interactor = self
+
+    def Initialize(self):
+        pass
+
+    def add_mesh(self, mesh, **options):
+        if "scalars" in options:
+            self.frames.append(mesh[options["scalars"]].copy())
+        from vtkmodules.vtkRenderingCore import vtkActor
+
+        return vtkActor()
+
+    def clear(self):
+        pass
+
+    def render(self, *_args, **_kwargs):
+        pass
+
+    def clear_camera_widgets(self):
+        pass
+
+    def close(self) -> bool:
+        self._closed = True
+        self._RenderWindow = self.iren = None
+        return super().close()

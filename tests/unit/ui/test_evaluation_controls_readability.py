@@ -7,8 +7,10 @@ import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 
+from tests.unit.ui.button_pixels import assert_result_popup
 from tests.unit.ui.test_evaluation_panel_redesign import (
     _detached_render,
+    _evaluation_panel,
     _install_evaluation_read_side,
 )
 from XBrainLab.backend.application import EvaluationPlanIdentity
@@ -29,19 +31,10 @@ def panel_parent(qtbot):
 
 
 def test_long_labels_use_full_width_chart_tabs_and_restore_parallel_layout(
-    qtbot, monkeypatch, panel_parent
+    qtbot, motor_imagery_names, monkeypatch, panel_parent
 ):
     runtime = _install_evaluation_read_side(monkeypatch, second_run_finished=True)
-    names = dict(
-        enumerate(
-            [
-                "Left hand motor imagery",
-                "Right hand motor imagery",
-                "Both feet motor imagery",
-                "Tongue movement motor imagery",
-            ]
-        )
-    )
+    names = motor_imagery_names
 
     def render(request):
         result = _detached_render(request)
@@ -61,7 +54,7 @@ def test_long_labels_use_full_width_chart_tabs_and_restore_parallel_layout(
 
     monkeypatch.setattr(runtime.evaluation_render, "render", render)
     parent = panel_parent
-    panel = EvaluationPanel(parent=parent)
+    panel = _evaluation_panel(runtime, parent)
     layout = QVBoxLayout(parent)
     layout.addWidget(panel)
     parent.resize(1280, 920)
@@ -99,9 +92,11 @@ def test_long_labels_use_full_width_chart_tabs_and_restore_parallel_layout(
 def test_summary_requires_multiple_completed_runs(
     qtbot, monkeypatch, second_finished, panel_parent
 ):
-    _install_evaluation_read_side(monkeypatch, second_run_finished=second_finished)
+    runtime = _install_evaluation_read_side(
+        monkeypatch, second_run_finished=second_finished
+    )
     parent = panel_parent
-    panel = EvaluationPanel(parent=parent)
+    panel = _evaluation_panel(runtime, parent)
     panel.update_panel()
     qtbot.waitUntil(panel.evaluation_background_work_idle, timeout=2000)
     expected = ["Run 1", "Run 2", "Summary"] if second_finished else ["Run 1"]
@@ -152,48 +147,18 @@ def test_full_class_name_remains_available_in_metric_table(qtbot):
 @pytest.mark.parametrize("selector", ["model_combo", "run_combo", "split_combo"])
 @pytest.mark.parametrize("count", [2, 50])
 def test_evaluation_popup_edges_and_last_item(qtbot, qapp, tmp_path, selector, count):
-    previous_style = qapp.style().objectName()
-    qapp.setStyle("Fusion")
     panel = EvaluationPanel()
     qtbot.addWidget(panel)
-    combo = getattr(panel, selector)
-    combo.blockSignals(True)  # Only isolate result loading, not native popup painting.
-    combo.clear()
-    combo.addItems([f"Result {i + 1}" for i in range(count)])
-    combo.setEnabled(True)
-    combo.setMaxVisibleItems(8)
     panel.resize(1100, 700)
-    with qtbot.waitExposed(panel):
-        panel.show()
-    try:
-        combo.showPopup()
-        popup = combo.view().window()
-        qtbot.waitUntil(popup.isVisible)
-        QApplication.processEvents()
-        pixmap = popup.grab()
-        image = pixmap.toImage()
-        pixmap.save(str(tmp_path / f"{selector}-{count}.png"))
-        for y in (2, image.height() - 3):
-            colors = [image.pixelColor(x, y) for x in range(3, image.width() - 3)]
-            white = sum(min(c.red(), c.green(), c.blue()) >= 220 for c in colors)
-            assert white / len(colors) < 0.1, f"White band at {y}; capture: {tmp_path}"
-        qtbot.keyClick(combo.view(), Qt.Key.Key_End)
-        current = combo.view().currentIndex()
-        assert current.row() == count - 1
-        qtbot.waitUntil(
-            lambda: combo.view()
-            .viewport()
-            .rect()
-            .contains(combo.view().visualRect(current).center()),
-            timeout=1000,
-        )
-        qtbot.keyClick(combo.view(), Qt.Key.Key_Return)
-        assert combo.currentIndex() == count - 1
-        assert not popup.isVisible()
-    finally:
-        combo.hidePopup()
-        combo.blockSignals(False)
-        qapp.setStyle(previous_style)
+    assert_result_popup(
+        qtbot,
+        qapp,
+        panel,
+        selector,
+        count,
+        tmp_path / f"{selector}-{count}.png",
+        keys=[Qt.Key.Key_End],
+    )
 
 
 def test_queued_resize_cannot_reparent_charts_after_close(qtbot):

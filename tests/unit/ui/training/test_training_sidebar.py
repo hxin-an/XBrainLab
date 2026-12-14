@@ -5,15 +5,21 @@ from typing import Any, cast
 from unittest.mock import MagicMock, call, patch
 
 import pytest
-from PyQt6.QtWidgets import QGroupBox, QLabel, QMainWindow, QPushButton
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtWidgets import QApplication, QGroupBox, QLabel, QMainWindow, QPushButton
 
 from tests.unit.backend.application.application_test_support import _positive_epoch_data
+from tests.unit.ui.training.recommendations import (
+    recommendation as _recommended_settings,
+)
 from XBrainLab.backend.application import (
     ChangedState,
     CommandName,
     CommandResult,
     ConfigureTrainingCommand,
     ErrorType,
+    QueryStateCommand,
+    StopTrainingCommand,
 )
 from XBrainLab.backend.application.capabilities import (
     CapabilityPolicy,
@@ -44,7 +50,6 @@ from XBrainLab.backend.application.training_recommendation import (
     TrainingRecommendation,
     TrainingRecommendationField,
     TrainingRecommendationValues,
-    TrainingSettingProvenance,
 )
 from XBrainLab.backend.application.training_submission import (
     _HostConfigureTrainingCommand,
@@ -53,7 +58,10 @@ from XBrainLab.backend.application.training_submission import (
     training_submission_edited_fields,
     training_submission_resource_preview_receipt,
 )
-from XBrainLab.backend.model_base.model_catalog import get_model_spec
+from XBrainLab.backend.model_base.model_catalog import (
+    braindecode_provider_status,
+    get_model_spec,
+)
 from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.model_holder import ModelHolder
@@ -67,6 +75,7 @@ from XBrainLab.ui.application_capabilities import (
     DatasetSplitDialogBinding,
     get_dataset_split_dialog_binding,
 )
+from XBrainLab.ui.components.modal_presentation import AlertSeverity
 from XBrainLab.ui.interaction_outcome import InteractionStatus
 from XBrainLab.ui.panels.training import sidebar as sidebar_module
 from XBrainLab.ui.panels.training.panel import TrainingPanel
@@ -76,9 +85,19 @@ from XBrainLab.ui.styles.stylesheets import Stylesheets
 
 @pytest.fixture
 def sidebar(qtbot):
+    yield from _study_sidebar(qtbot, Study())
+
+
+@pytest.fixture
+def epoch_sidebar(qtbot):
+    study = Study()
+    study.data_manager.epoch_data = _positive_epoch_data()
+    yield from _study_sidebar(qtbot, study)
+
+
+def _study_sidebar(qtbot, study):
     window = QMainWindow()
     qtbot.addWidget(window)
-    study = Study()
     cast(Any, window).study = study
     service = get_application_service(study)
     panel = TrainingPanel(window)
@@ -496,8 +515,8 @@ def test_init_ui(sidebar):
 
 
 def test_model_selection_receives_typed_training_query_port(sidebar):
-    query_port = MagicMock()
-    sidebar.panel._query_port = query_port
+    query_port = sidebar.panel._query_port
+    assert query_port is not None
 
     with patch.object(
         sidebar_module,
@@ -621,14 +640,6 @@ def _enabled_review(command: CommandName, generation: int) -> CommandReviewConte
     return CommandReviewContext(
         capability=CommandCapability(command.value, enabled=True),
         publication_generation=generation,
-    )
-
-
-def _settings_review(generation):
-    return patch.object(
-        sidebar_module,
-        "get_command_review_context",
-        return_value=_enabled_review(CommandName.CONFIGURE_TRAINING, generation),
     )
 
 
@@ -772,102 +783,108 @@ def test_start_training_warning_is_confirmed_on_gui_then_redispatched(
         assert "Available VRAM: 8.0 GB" in message
 
 
+@pytest.fixture
+def review_settings(allow_real_modals, modal_alerts):
+    """Inspect the visible settings before the sidebar receives the decision."""
+    timer = QTimer()
+    timer.setSingleShot(True)
+
+    def schedule(inspect, *, accept=False):
+        def decide():
+            dialog = QApplication.activeModalWidget()
+            try:
+                assert isinstance(dialog, sidebar_module.TrainingSettingDialog)
+                inspect(dialog)
+                if accept:
+                    dialog.accept()
+            finally:
+                if dialog is not None and dialog.isVisible():
+                    dialog.close()
+
+        timer.timeout.connect(decide)
+        timer.start(0)
+
+    yield schedule
+    timer.stop()
+    assert not modal_alerts
+
+
 def test_training_settings_bind_snapshot_and_apply_to_one_reviewed_generation(
-    selected_option,
-    sidebar,
+    sidebar, review_settings
 ):
-    query_result = SimpleNamespace(
-        failed=False,
-        diagnostics={"state": {"training": {"training_option": {}}}},
+    service = get_application_service(sidebar.panel._query_port.study)
+    generation = service.get_view_publication().generation
+
+    def check_draft(dialog):
+        assert dialog.bs_entry.text() == "8"
+
+    review_settings(check_draft, accept=True)
+    with patch.object(service, "execute", wraps=service.execute) as execute:
+        outcome = sidebar.training_setting(suggested_values={"batch_size": "8"})
+
+    assert outcome.status is InteractionStatus.COMPLETED
+    [snapshot, commit] = execute.call_args_list
+    assert isinstance(snapshot.args[0], QueryStateCommand)
+    assert snapshot.kwargs["expected_publication_generation"] == generation
+    assert isinstance(commit.args[0], ConfigureTrainingCommand)
+    assert commit.kwargs["expected_publication_generation"] == generation
+    assert (
+        service.get_view_publication().state.training.training_option["batch_size"] == 8
     )
-    save_result = SimpleNamespace(failed=False, message="saved")
-    with (
-        _settings_review(71),
-        patch.object(sidebar, "_training_option_snapshot", return_value={}),
-        patch.object(sidebar_module, "TrainingSettingDialog") as dialog,
-        patch.object(
-            sidebar_module,
-            "execute_application_command",
-            side_effect=[query_result, save_result],
-        ) as execute,
-    ):
-        dialog.return_value.exec.return_value = True
-        dialog.return_value.get_result.return_value = selected_option
-        dialog.return_value.get_device_value.return_value = "cpu"
-        dialog.return_value.get_edited_recommendation_fields.return_value = frozenset()
-        dialog.return_value.get_applied_resource_preview_receipt.return_value = None
 
-        sidebar.training_setting()
 
-    assert isinstance(execute.call_args.args[1], ConfigureTrainingCommand)
-    assert execute.call_args.kwargs["expected_publication_generation"] == 71
+def _displayed_settings(dialog):
+    return {
+        "epoch": dialog.epoch_entry.text(),
+        "batch_size": dialog.bs_entry.text(),
+        "learning_rate": dialog.lr_entry.text(),
+        "optimizer": dialog.optim.__name__,
+    }
 
 
 def test_training_setting_prefills_backend_recommendation_then_explicit_proposal(
     sidebar,
+    review_settings,
 ):
-    values = TrainingRecommendationValues(
+    recommendation = _recommended_settings(
+        "sidebar-context",
+        optimizer="AdamW",
+        warnings=(),
         epochs=50,
         batch_size=8,
         learning_rate=0.001,
-        optimizer="AdamW",
-        evaluation_strategy="Best validation loss",
-    )
-    recommendation = TrainingRecommendation(
-        context_fingerprint="sidebar-context",
-        recommended_values=values,
-        values=values,
-        provenance={
-            field.value: TrainingSettingProvenance.RECOMMENDED
-            for field in TrainingRecommendationField
-        },
-        reasons=(),
-        warnings=(),
     ).with_user_values({TrainingRecommendationField.BATCH_SIZE: 12})
-    query_port = MagicMock()
-    query_port.query_training_state.return_value = SimpleNamespace(
-        failed=False,
-        diagnostics={
-            "state": {
-                "training": {
-                    "training_option": {
-                        "epoch": 7,
-                        "batch_size": 9,
-                        "learning_rate": 0.9,
-                        "optimizer": "Adam",
-                        "evaluation_option": "Last Epoch",
-                        "repeat": 3,
-                        "device": "cpu",
-                    }
-                }
-            }
-        },
+    service = get_application_service(sidebar.panel._query_port.study)
+    saved = service.execute(
+        ConfigureTrainingCommand(
+            epoch=7,
+            batch_size=9,
+            learning_rate=0.9,
+            optimizer="Adam",
+            evaluation_option="Last Epoch",
+            repeat=3,
+            device="cpu",
+        )
     )
-    query_port.get_training_recommendation.return_value = recommendation
-    sidebar.panel._query_port = query_port
+    assert saved.ok, saved.message
+    generation = service.get_view_publication().generation
     captured: dict[str, Any] = {}
     completed = SimpleNamespace(status="completed")
 
     def _capture_visible_fields(dialog):
         captured.update(
-            epoch=dialog.epoch_entry.text(),
-            batch_size=dialog.bs_entry.text(),
-            learning_rate=dialog.lr_entry.text(),
-            optimizer=dialog.optim.__name__,
+            **_displayed_settings(dialog),
             evaluation=dialog.evaluation_combo.currentData().value,
             repeat=dialog.repeat_entry.text(),
             use_cpu=dialog.use_cpu,
             manual_fields=dialog.get_recommendation().manual_fields,
         )
-        dialog.accept()
-        return dialog.result()
 
+    review_settings(_capture_visible_fields, accept=True)
     with (
-        _settings_review(71),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog.exec",
-            new=_capture_visible_fields,
-        ),
+        patch.object(
+            service, "get_training_recommendation", return_value=recommendation
+        ) as recommend,
         patch.object(
             sidebar, "_apply_training_configuration", return_value=completed
         ) as apply_configuration,
@@ -877,9 +894,7 @@ def test_training_setting_prefills_backend_recommendation_then_explicit_proposal
         )
 
     assert outcome is completed
-    query_port.get_training_recommendation.assert_called_once_with(
-        expected_publication_generation=71
-    )
+    recommend.assert_called_once_with(expected_publication_generation=generation)
     assert captured == {
         "epoch": "61",
         "batch_size": "12",
@@ -903,26 +918,22 @@ def test_training_setting_prefills_backend_recommendation_then_explicit_proposal
     )
 
 
-def test_training_setting_recommendation_unavailable_still_opens_dialog(sidebar):
-    query_port = MagicMock()
-    query_port.query_training_state.return_value = SimpleNamespace(
-        failed=False,
-        diagnostics={"state": {"training": {"training_option": {}}}},
-    )
-    query_port.get_training_recommendation.side_effect = PreconditionError(
-        "Recommendation context is changing."
-    )
-    sidebar.panel._query_port = query_port
-
-    with (
-        _settings_review(72),
-        patch.object(sidebar_module, "TrainingSettingDialog") as dialog,
-    ):
-        dialog.return_value.exec.return_value = False
+def test_training_setting_recommendation_unavailable_still_opens_dialog(
+    sidebar, review_settings
+):
+    service = get_application_service(sidebar.panel._query_port.study)
+    recommendations = []
+    review_settings(lambda dialog: recommendations.append(dialog.get_recommendation()))
+    with patch.object(
+        service,
+        "get_training_recommendation",
+        side_effect=PreconditionError("Recommendation context is changing."),
+    ) as recommend:
         outcome = sidebar.training_setting()
 
-    assert outcome.status.value == "cancelled"
-    assert dialog.call_args.kwargs["recommendation"] is None
+    assert outcome.status is InteractionStatus.CANCELLED
+    recommend.assert_called_once()
+    assert recommendations == [None]
 
 
 def test_device_recommendation_uses_same_detached_publication_context(sidebar):
@@ -975,81 +986,67 @@ def test_device_recommendation_uses_same_detached_publication_context(sidebar):
     ]
 
 
-def _select_conformer(model_dialog):
-    spec = get_model_spec("braindecode.eegconformer")
-    model_dialog.return_value.exec.return_value = True
-    model_dialog.return_value.get_result.return_value = ModelHolder(
-        spec.factory, {"n_filters_time": 40}, model_id=spec.model_id
-    )
+class _ChooseConformer(sidebar_module.ModelSelectionDialog):
+    """Drive the actual catalog without opening a nested modal event loop."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, provider_status=braindecode_provider_status(), **kwargs)
+
+    def exec(self):
+        self.search_input.setText("eegconformer")
+        [item] = [
+            item
+            for index in range(self.model_results.count())
+            if (item := self.model_results.item(index)) is not None
+            and not item.isHidden()
+        ]
+        assert item.data(Qt.ItemDataRole.UserRole) == "braindecode.eegconformer"
+        self.model_results.setCurrentItem(item)
+        assert self.confirm_btn.isEnabled()
+        self.confirm_btn.click()
+        return self.result()
 
 
 def test_configure_training_previews_selected_model_recommendation_before_commit(
     sidebar,
+    review_settings,
 ):
-    query_port = MagicMock()
-    query_port.query_training_state.return_value = SimpleNamespace(
-        failed=False,
-        diagnostics={"state": {"training": {"training_option": {}}}},
-    )
-    attention_values = TrainingRecommendationValues(
+    service = get_application_service(sidebar.panel._query_port.study)
+    before = service.get_view_publication()
+    attention_recommendation = _recommended_settings(
+        "prospective-attention",
+        optimizer="AdamW",
+        warnings=(),
         epochs=75,
         batch_size=16,
         learning_rate=0.0003,
-        optimizer="AdamW",
-        evaluation_strategy="Best validation loss",
     )
-    attention_recommendation = TrainingRecommendation(
-        context_fingerprint="prospective-attention",
-        recommended_values=attention_values,
-        values=attention_values,
-        provenance={
-            field.value: TrainingSettingProvenance.RECOMMENDED
-            for field in TrainingRecommendationField
-        },
-        reasons=(),
-        warnings=(),
-    )
-    query_port.get_training_recommendation.return_value = attention_recommendation
-    sidebar.panel._query_port = query_port
-    completed = SimpleNamespace(status="completed")
-    committed = False
     captured: dict[str, str] = {}
 
     def _capture_visible_fields(dialog):
-        assert committed is False
-        captured.update(
-            epoch=dialog.epoch_entry.text(),
-            batch_size=dialog.bs_entry.text(),
-            learning_rate=dialog.lr_entry.text(),
-            optimizer=dialog.optim.__name__,
-        )
-        dialog.accept()
-        return dialog.result()
+        assert service.get_view_publication().generation == before.generation
+        assert not service.get_view_publication().state.training.has_model
+        captured.update(_displayed_settings(dialog))
 
-    def _commit(*_args, **_kwargs):
-        nonlocal committed
-        committed = True
-        return completed
-
+    review_settings(_capture_visible_fields, accept=True)
     with (
-        _settings_review(73),
-        patch.object(sidebar_module, "ModelSelectionDialog") as model_dialog,
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog.exec",
-            new=_capture_visible_fields,
-        ),
         patch.object(
-            sidebar, "_apply_training_configuration", side_effect=_commit
-        ) as apply_configuration,
+            service,
+            "get_training_recommendation",
+            return_value=attention_recommendation,
+        ) as recommend,
+        patch.object(sidebar_module, "ModelSelectionDialog", _ChooseConformer),
+        patch.object(service, "execute", wraps=service.execute) as execute,
     ):
-        _select_conformer(model_dialog)
         outcome = sidebar.configure_training()
 
-    assert outcome is completed
-    query_port.get_training_recommendation.assert_called_once_with(
-        expected_publication_generation=73,
+    assert outcome.status is InteractionStatus.COMPLETED
+    params = get_model_spec("braindecode.eegconformer").default_parameters()
+    assert params["n_filters_time"] == 40
+    recommend.assert_called_once_with(
+        expected_publication_generation=before.generation,
         prospective_model_name="braindecode.eegconformer",
-        prospective_model_params={"n_filters_time": 40},
+        prospective_model_params=params,
     )
     assert captured == {
         "epoch": "75",
@@ -1057,7 +1054,18 @@ def test_configure_training_previews_selected_model_recommendation_before_commit
         "learning_rate": "0.0003",
         "optimizer": "AdamW",
     }
-    submitted = apply_configuration.call_args.args[0]
+    [commit] = [
+        entry
+        for entry in execute.call_args_list
+        if isinstance(entry.args[0], ConfigureTrainingCommand)
+    ]
+    assert commit.kwargs["expected_publication_generation"] == before.generation
+    submitted = commit.args[0]
+    assert submitted.model_params == params
+    saved = service.get_view_publication()
+    assert saved.generation > before.generation
+    assert saved.state.training.model_params == params
+    assert saved.state.training.training_option["batch_size"] == 16
     assert submitted.model_name == "braindecode.eegconformer"
     assert isinstance(submitted, _HostConfigureTrainingCommand)
     assert (submitted.epoch, submitted.batch_size, submitted.learning_rate) == (
@@ -1070,63 +1078,68 @@ def test_configure_training_previews_selected_model_recommendation_before_commit
 
 @pytest.mark.parametrize("combined", [False, True])
 def test_training_dialog_queries_keep_one_model_and_publication_draft(
-    sidebar, combined
+    epoch_sidebar, combined, review_settings
 ):
-    query_port = MagicMock()
-    query_port.query_training_state.return_value = SimpleNamespace(
-        failed=False,
-        diagnostics={"state": {"training": {"training_option": {"batch_size": 8}}}},
+    sidebar = epoch_sidebar
+    service = get_application_service(sidebar.panel._query_port.study)
+    result = service.execute(
+        ConfigureTrainingCommand(
+            model_name="EEGNet",
+            device="cpu",
+            epoch=10,
+            batch_size=8,
+            learning_rate=0.001,
+        )
     )
-    query_port.get_training_recommendation.return_value = None
-    sidebar.panel._query_port = query_port
-    publication = SimpleNamespace(
-        generation=73,
-        state=SimpleNamespace(
-            epoch=SimpleNamespace(available=True),
-            training=SimpleNamespace(model_name="EEGNet", model_params={}),
-        ),
+    assert result.ok, result.message
+    publication = service.get_view_publication()
+    assert publication.state.training.training_option["batch_size"] == 8
+    expected_name = "braindecode.eegconformer" if combined else "EEGNet (XBrainLab)"
+    expected_params = (
+        get_model_spec(expected_name).default_parameters() if combined else {}
     )
-    expected_name = "braindecode.eegconformer" if combined else "EEGNet"
-    expected_params = {"n_filters_time": 40} if combined else {}
+    if combined:
+        assert expected_params["n_filters_time"] == 40
     observed_requests = []
 
     def inspect_dialog(dialog):
         request = dialog._resource_preview_request_template
         assert request is not None
         observed_requests.append(request)
-        assert request.publication_generation == 73
+        assert request.publication_generation == publication.generation
         assert request.model_name == expected_name
         assert request.model_params == expected_params
         assert request.batch_size == 11
         dialog._device_recommendation_provider("cuda:0")
-        return False
 
+    review_settings(inspect_dialog)
     with (
-        _settings_review(73),
-        patch.object(sidebar, "_application_publication", return_value=publication),
-        patch.object(sidebar_module, "ModelSelectionDialog") as model_dialog,
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog.exec",
-            new=inspect_dialog,
-        ),
-        patch.object(sidebar, "_apply_training_configuration") as apply_configuration,
+        patch.object(
+            service, "get_training_recommendation", return_value=None
+        ) as recommend,
+        patch.object(sidebar_module, "ModelSelectionDialog", _ChooseConformer),
+        patch.object(
+            sidebar,
+            "_apply_training_configuration",
+            wraps=sidebar._apply_training_configuration,
+        ) as apply_configuration,
     ):
-        if combined:
-            _select_conformer(model_dialog)
         open_dialog = (
             sidebar.configure_training if combined else sidebar.training_setting
         )
         outcome = open_dialog(suggested_values={"batch_size": "11"})
 
-    if not combined:
-        model_dialog.assert_not_called()
-    context: dict[str, object] = {"expected_publication_generation": 73}
+    assert len(sidebar.findChildren(_ChooseConformer)) == int(combined)
+    assert service.get_view_publication().generation == publication.generation
+    context: dict[str, object] = {
+        "expected_publication_generation": publication.generation
+    }
     if combined:
         context.update(
             prospective_model_name=expected_name,
             prospective_model_params=expected_params,
         )
-    assert query_port.get_training_recommendation.call_args_list == [
+    assert recommend.call_args_list == [
         call(**context),
         call(**context, prospective_device="cuda:0"),
     ]
@@ -1226,18 +1239,15 @@ def test_stop_result_waits_for_stopped_publication_to_disable_control(sidebar):
     )
     sidebar.btn_stop.setEnabled(True)
 
-    with (
-        patch.object(
-            sidebar,
-            "_command_capability",
-            return_value=CommandCapability(
-                command_name=CommandName.STOP_TRAINING.value,
-                enabled=True,
-            ),
-        ),
-        patch.object(sidebar, "_execute_action", return_value=result),
-    ):
+    published = _availability(
+        sidebar, CommandCapability(CommandName.STOP_TRAINING.value, True)
+    )
+    sidebar.panel._publication_port = SimpleNamespace(
+        get_view_publication=lambda: published
+    )
+    with patch.object(sidebar, "_execute_action", return_value=result) as execute:
         sidebar.stop_training()
+    execute.assert_called_once_with(StopTrainingCommand())
 
     assert sidebar.btn_stop.isEnabled() is True
 
@@ -1356,6 +1366,7 @@ def test_unavailable_or_malformed_publication_disables_previously_enabled_button
 )
 def test_training_configuration_fails_before_dialog_without_product_review(
     sidebar,
+    modal_alerts,
     action_name,
     review_context,
 ):
@@ -1367,25 +1378,17 @@ def test_training_configuration_fails_before_dialog_without_product_review(
         ),
         patch.object(
             sidebar_module,
-            "ModelSelectionDialog",
-        ) as model_dialog,
-        patch.object(
-            sidebar_module,
-            "TrainingSettingDialog",
-        ) as settings_dialog,
-        patch.object(
-            sidebar_module,
             "execute_application_command",
         ) as execute,
-        patch.object(sidebar_module, "show_warning") as warning,
     ):
         outcome = getattr(sidebar, action_name)()
 
     assert outcome.status.value == "blocked"
-    model_dialog.assert_not_called()
-    settings_dialog.assert_not_called()
+    assert not sidebar.findChildren(sidebar_module.ModelSelectionDialog)
+    assert not sidebar.findChildren(sidebar_module.TrainingSettingDialog)
     execute.assert_not_called()
-    warning.assert_called_once()
+    [alert] = modal_alerts
+    assert alert[1] is AlertSeverity.WARNING
 
 
 @pytest.mark.parametrize(
@@ -1400,23 +1403,25 @@ def test_training_configuration_fails_before_dialog_without_product_review(
     ],
 )
 def test_missing_review_blocks_even_an_enabled_action(
-    sidebar, action, command, missing
+    sidebar, modal_alerts, action, command, missing
 ):
     enabled = CommandCapability(command.value, True)
+    published = _availability(sidebar, enabled)
+    sidebar.panel._publication_port = SimpleNamespace(
+        get_view_publication=lambda: published
+    )
+    assert published.effective_capabilities.get(command) == enabled
     with (
         patch.object(sidebar_module, missing, return_value=None),
-        patch.object(sidebar_module, "get_command_capability", return_value=enabled),
         patch.object(sidebar, "_dispatch_start_training") as dispatch,
-        patch.object(sidebar_module, "ask_confirmation") as question,
-        patch.object(sidebar_module, "show_warning") as warning,
         patch.object(sidebar_module, "execute_application_command") as execute,
     ):
         getattr(sidebar, action)()
 
-    question.assert_not_called()
     execute.assert_not_called()
     dispatch.assert_not_called()
-    warning.assert_called_once()
+    [alert] = modal_alerts
+    assert alert[1] is AlertSeverity.WARNING
 
 
 def test_dataset_split_dialog_binding_uses_typed_runtime_callbacks():
@@ -1515,8 +1520,8 @@ def test_split_data_passes_typed_detached_binding_to_dialog(
         label_count=2,
         trial_count=12,
     )
-    preview_provider = MagicMock()
-    preview_canceller = MagicMock()
+    preview_provider = sidebar.panel._query_port.get_dataset_split_preview
+    preview_canceller = sidebar.panel._query_port.cancel_dataset_split_preview
     saved_specification = DatasetSplitSpecification.from_payload(
         {
             "train_type": "Full Data",
@@ -1656,6 +1661,7 @@ def test_split_data_passes_typed_detached_binding_to_dialog(
 )
 def test_split_data_warns_and_allows_reconfigure_for_invalid_saved_specification(
     sidebar,
+    modal_alerts,
     saved_payload,
 ):
     from PyQt6.QtWidgets import QDialog
@@ -1668,33 +1674,33 @@ def test_split_data_warns_and_allows_reconfigure_for_invalid_saved_specification
     binding = DatasetSplitDialogBinding(
         split_context=DatasetSplitContext(epoch_available=True, trial_count=12),
         publication_generation=generation,
-        preview_provider=MagicMock(),
-        preview_canceller=MagicMock(),
+        preview_provider=sidebar.panel._query_port.get_dataset_split_preview,
+        preview_canceller=sidebar.panel._query_port.cancel_dataset_split_preview,
     )
 
     with (
         patch.object(sidebar, "_application_publication", return_value=publication),
         patch.object(sidebar, "_data_splitting_dialog_context", return_value=binding),
         patch.object(sidebar_module, "DataSplittingDialog") as dialog,
-        patch.object(sidebar_module, "show_warning") as warning,
     ):
         dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
         outcome = sidebar.split_data()
 
     assert outcome.status is InteractionStatus.CANCELLED
-    warning.assert_called_once_with(
-        sidebar,
-        "Reconfigure Data Splitting",
-        "The saved split configuration is no longer supported. Choose a new split configuration.",
-    )
+    assert modal_alerts == [
+        (
+            sidebar,
+            AlertSeverity.WARNING,
+            "Reconfigure Data Splitting",
+            "The saved split configuration is no longer supported. Choose a new split configuration.",
+        )
+    ]
     assert dialog.call_args.kwargs["initial_specification"] is None
 
 
-def test_split_confirmation_keeps_model_and_training_settings_responsive(sidebar):
-    from PyQt6.QtWidgets import QDialog
-
-    generation = 93
-    publication = _split_publication(generation)
+def test_split_confirmation_keeps_model_and_training_settings_responsive(epoch_sidebar):
+    sidebar = epoch_sidebar
+    generation = sidebar._application_publication().generation
     specification = DatasetSplitSpecification.from_payload(
         {
             "train_type": "Individual",
@@ -1721,12 +1727,15 @@ def test_split_confirmation_keeps_model_and_training_settings_responsive(sidebar
             ),
         ),
     ).receipt
-    binding = DatasetSplitDialogBinding(
-        split_context=DatasetSplitContext(epoch_available=True, trial_count=12),
-        publication_generation=generation,
-        preview_provider=MagicMock(),
-        preview_canceller=MagicMock(),
-    )
+
+    def accept_preview(dialog):
+        assert dialog.split_context.epoch_available
+        assert dialog.publication_generation == generation
+        dialog.split_result = specification.to_payload()
+        dialog.split_preview_receipt = receipt
+        dialog.accept()
+        return dialog.result()
+
     dispatched: list[tuple[Any, dict[str, Any]]] = []
 
     def dispatch(command, **kwargs):
@@ -1735,20 +1744,16 @@ def test_split_confirmation_keeps_model_and_training_settings_responsive(sidebar
         return True
 
     with (
-        patch.object(sidebar, "_application_publication", return_value=publication),
-        patch.object(sidebar, "_data_splitting_dialog_context", return_value=binding),
-        patch.object(sidebar_module, "DataSplittingDialog") as dialog,
+        patch.object(sidebar_module.DataSplittingDialog, "exec", accept_preview),
         patch.object(sidebar, "_execute_action_async", side_effect=dispatch),
     ):
-        dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-        dialog.return_value.get_result.return_value = specification.to_payload()
-        dialog.return_value.get_preview_receipt.return_value = receipt
         outcome = sidebar.split_data()
 
     assert len(dispatched) == 1
     assert outcome.message == "Data splitting settings will be saved."
     command, kwargs = dispatched[0]
     assert command.preview_receipt is receipt
+    assert kwargs["expected_publication_generation"] == generation
     assert kwargs["busy_target"] is sidebar
     assert sidebar.btn_start.isEnabled() is False
     assert sidebar.btn_model.isEnabled() is True

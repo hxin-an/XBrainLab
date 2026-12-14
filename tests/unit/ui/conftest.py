@@ -22,3 +22,109 @@ def lazy_window(qapp):
     if not sip.isdeleted(window):
         window.close()
         window.deleteLater()
+
+
+@pytest.fixture
+def modal_alerts(monkeypatch):
+    """Inspect the constructed alert and decline any unexpected confirmation."""
+    from XBrainLab.ui.components.modal_presentation import ModalAlertDialog
+
+    alerts = []
+    confirmations = []
+
+    def dismiss(dialog):
+        if dialog.is_confirmation:
+            confirmations.append(dialog.windowTitle())
+        alerts.append(
+            (
+                dialog.parentWidget(),
+                dialog._severity,
+                dialog.windowTitle(),
+                dialog.message_label.text(),
+            )
+        )
+        return dialog.DialogCode.Rejected
+
+    monkeypatch.setattr(ModalAlertDialog, "exec", dismiss)
+    yield alerts
+    assert not confirmations
+
+
+@pytest.fixture
+def motor_imagery_names():
+    return {
+        0: "Left hand motor imagery",
+        1: "Right hand motor imagery",
+        2: "Both feet motor imagery",
+        3: "Tongue movement motor imagery",
+    }
+
+
+@pytest.fixture
+def choose_standard_montage(tmp_path, monkeypatch):
+    """Drive the real mapping dialog, keeping its saved mapping local to the test."""
+    import numpy as np
+    from PyQt6.QtCore import QSettings
+    from PyQt6.QtWidgets import QComboBox
+
+    from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
+        PickMontageDialog,
+    )
+
+    def choose(dialog):
+        dialog.settings = QSettings(
+            str(tmp_path / "montage.ini"), QSettings.Format.IniFormat
+        )
+        dialog.show_mapping_page()
+        dialog.montage_combo.setCurrentText("standard_1020")
+        assert dialog.table is not None
+        for row, channel in enumerate(dialog.channel_names):
+            combo = dialog.table.cellWidget(row, 1)
+            assert isinstance(combo, QComboBox)
+            combo.setCurrentText(channel)
+        dialog.accept()
+        assert isinstance(dialog.get_result()[1], np.ndarray)
+        return dialog.result()
+
+    monkeypatch.setattr(PickMontageDialog, "exec", choose)
+
+
+@pytest.fixture
+def choose_eeg_file(monkeypatch):
+    """Exercise the real EEG chooser with a test file instead of a native picker."""
+    from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
+        EegSourceChooserDialog,
+    )
+
+    def choose(path):
+        def select(dialog):
+            assert isinstance(dialog._start_directory, str)
+            dialog._choose_files = lambda: (path,)
+            dialog.choose_files_button.click()
+            dialog.accept()
+            assert dialog.get_result() is not None
+            assert dialog.get_result().paths == (path,)
+            return dialog.result()
+
+        monkeypatch.setattr(EegSourceChooserDialog, "exec", select)
+
+    return choose
+
+
+@pytest.fixture
+def local_saliency_meshes(tmp_path, monkeypatch):
+    """Exercise production mesh lookup and scaling with local PLY files."""
+    import pyvista as pv
+
+    from XBrainLab.backend.visualization import saliency_3d_engine
+
+    models = tmp_path / "3Dmodel"
+    models.mkdir()
+    # Head coordinates use metres and brain coordinates use millimetres.
+    for filename, radius in (("head.ply", 0.125), ("brain.ply", 100.0)):
+        mesh = pv.Sphere(radius=radius)
+        assert mesh is not None
+        mesh.save(models / filename)
+    monkeypatch.setattr(
+        saliency_3d_engine, "__file__", str(tmp_path / "saliency_3d_engine.py")
+    )

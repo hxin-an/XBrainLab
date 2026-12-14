@@ -2006,15 +2006,20 @@ class TestChatPanelSendMessage:
 
         assert chat_panel.input_field.text() == ""
 
+    @staticmethod
+    def _begin_ime_preedit(chat_panel):
+        composer = chat_panel.input_field
+        composer.setFocus()
+        submit_requested = QSignalSpy(composer.submit_requested)
+        QApplication.sendEvent(composer, QInputMethodEvent("zhong", []))
+        return composer, submit_requested
+
     def test_composer_enter_does_not_submit_active_ime_preedit(
         self,
         chat_panel,
         qtbot,
     ):
-        composer = chat_panel.input_field
-        composer.setFocus()
-        submit_requested = QSignalSpy(composer.submit_requested)
-        QApplication.sendEvent(composer, QInputMethodEvent("zhong", []))
+        composer, submit_requested = self._begin_ime_preedit(chat_panel)
 
         with patch.object(QGuiApplication, "inputMethod") as input_method:
             qtbot.keyClick(composer, Qt.Key.Key_Return)
@@ -2031,10 +2036,7 @@ class TestChatPanelSendMessage:
         chat_panel,
         qtbot,
     ):
-        composer = chat_panel.input_field
-        composer.setFocus()
-        submit_requested = QSignalSpy(composer.submit_requested)
-        QApplication.sendEvent(composer, QInputMethodEvent("zhong", []))
+        composer, submit_requested = self._begin_ime_preedit(chat_panel)
 
         with patch.object(QGuiApplication, "inputMethod", return_value=None):
             qtbot.keyClick(composer, Qt.Key.Key_Return)

@@ -365,6 +365,34 @@ def test_chained_commands_keep_shared_busy_target_disabled_until_both_finish(
     assert busy_states == [True, False]
 
 
+def _blocked_query(
+    context,
+    registry,
+    worker_started,
+    worker_release,
+    *,
+    on_result,
+    on_error,
+    on_finished=None,
+):
+    def execute() -> CommandResult:
+        worker_started.set()
+        assert worker_release.wait(timeout=2.0)
+        return _result()
+
+    return QtApplicationCommandRunner(
+        context=context,
+        command=QueryStateCommand(),
+        execute=execute,
+        on_result=on_result,
+        on_error=on_error,
+        on_finished=on_finished,
+        busy_target=context,
+        allow_during_shutdown=False,
+        registry=registry,
+    )
+
+
 @pytest.mark.parametrize("teardown", ["deleted-owner", "shutdown"])
 def test_teardown_drops_screen_callback_and_settles_interaction_session(
     qtbot, teardown
@@ -390,21 +418,14 @@ def test_teardown_drops_screen_callback_and_settles_interaction_session(
         on_error=None,
     )
 
-    def execute() -> CommandResult:
-        worker_started.set()
-        assert worker_release.wait(timeout=2.0)
-        return _result()
-
-    runner = QtApplicationCommandRunner(
-        context=context,
-        command=QueryStateCommand(),
-        execute=execute,
+    runner = _blocked_query(
+        context,
+        registry,
+        worker_started,
+        worker_release,
         on_result=callbacks.on_result,
         on_error=callbacks.on_error,
         on_finished=callbacks.on_finished,
-        busy_target=context,
-        allow_during_shutdown=False,
-        registry=registry,
     )
 
     assert runner.start() is True
@@ -437,20 +458,13 @@ def test_shutdown_drops_result_and_still_clears_busy_state(qtbot) -> None:
     worker_release = threading.Event()
     delivered: list[CommandResult] = []
 
-    def execute() -> CommandResult:
-        worker_started.set()
-        assert worker_release.wait(timeout=2.0)
-        return _result()
-
-    runner = QtApplicationCommandRunner(
-        context=context,
-        command=QueryStateCommand(),
-        execute=execute,
+    runner = _blocked_query(
+        context,
+        registry,
+        worker_started,
+        worker_release,
         on_result=delivered.append,
         on_error=None,
-        busy_target=context,
-        allow_during_shutdown=False,
-        registry=registry,
     )
 
     assert runner.start() is True

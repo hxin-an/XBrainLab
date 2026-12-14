@@ -613,29 +613,26 @@ class TestDataSplittingDialog:
                 **kwargs,
             )
 
-    def test_preview_dialog_uses_frameless_summary_cards(self, qtbot):
+    @pytest.fixture
+    def trial_preview(self, qtbot):
         config = DataSplittingConfig(
             train_type=TrainingType.FULL,
             is_cross_validation=True,
             val_splitter_list=[DataSplitter(ValSplitByType.TRIAL)],
             test_splitter_list=[DataSplitter(SplitByType.TRIAL)],
         )
+        dialog = DataSplittingPreviewDialog(
+            None, "Data Splitting Step 2", config=config, **dialog_context_kwargs()
+        )
+        qtbot.addWidget(dialog)
+        if dialog.timer is not None:
+            dialog.timer.stop()
+        if dialog.preview_debounce_timer is not None:
+            dialog.preview_debounce_timer.stop()
+        return dialog
 
-        with patch("threading.Thread") as mock_thread:
-            mock_thread.return_value.is_alive.return_value = False
-            dlg = DataSplittingPreviewDialog(
-                None,
-                "Data Splitting Step 2",
-                config=config,
-                **dialog_context_kwargs(),
-            )
-
-        qtbot.addWidget(dlg)
-        if dlg.timer is not None:
-            dlg.timer.stop()
-        if dlg.preview_debounce_timer is not None:
-            dlg.preview_debounce_timer.stop()
-
+    def test_preview_dialog_uses_frameless_summary_cards(self, qtbot, trial_preview):
+        dlg = trial_preview
         summary_panels = [
             frame
             for frame in dlg.findChildren(QFrame)
@@ -704,31 +701,12 @@ class TestDataSplittingDialog:
     def test_data_splitting_buttons_do_not_render_enter_glyphs(
         self,
         qtbot,
+        trial_preview,
     ):
         dialog = DataSplittingDialog(None, **dialog_context_kwargs())
         qtbot.addWidget(dialog)
 
-        config = DataSplittingConfig(
-            train_type=TrainingType.FULL,
-            is_cross_validation=True,
-            val_splitter_list=[DataSplitter(ValSplitByType.TRIAL)],
-            test_splitter_list=[DataSplitter(SplitByType.TRIAL)],
-        )
-        with patch("threading.Thread") as mock_thread:
-            mock_thread.return_value.is_alive.return_value = False
-            preview = DataSplittingPreviewDialog(
-                None,
-                "Data Splitting Step 2",
-                config=config,
-                **dialog_context_kwargs(),
-            )
-        qtbot.addWidget(preview)
-        if preview.timer is not None:
-            preview.timer.stop()
-        if preview.preview_debounce_timer is not None:
-            preview.preview_debounce_timer.stop()
-
-        for button in (dialog.btn_confirm, preview.btn_confirm):
+        for button in (dialog.btn_confirm, trial_preview.btn_confirm):
             assert button is not None
             assert button.text() == "Confirm"
             assert not button.autoDefault()

@@ -4,13 +4,11 @@ from dataclasses import replace
 
 import pytest
 
+from tests.workflow_states import epoch_ready_state, pending_import, running_training
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.state import (
     ActiveDatasetSnapshot,
-    ActiveTrainingSnapshot,
     ApplicationStateSnapshot,
-    EpochStateSnapshot,
-    InterpretationStateSnapshot,
     PreprocessedStateSnapshot,
     TrainingStateSnapshot,
 )
@@ -165,26 +163,15 @@ def _publication(
     ("state", "command_name", "surface", "decision_fields"),
     [
         (
-            replace(
-                ApplicationStateSnapshot.empty(),
-                interpretation=InterpretationStateSnapshot(
-                    source_path="/datasets/demo",
-                    has_scan_result=True,
-                    has_candidate=True,
-                    has_validation_decision=True,
-                    validation_decision="needs_confirmation",
-                    pending_confirmation=True,
-                    action_items=[
-                        {
-                            "target_step": "Review Metadata",
-                            "severity": "needs_confirmation",
-                        },
-                        {
-                            "target_step": "Match Labels",
-                            "severity": "needs_confirmation",
-                        },
-                    ],
-                ),
+            pending_import(
+                {
+                    "target_step": "Review Metadata",
+                    "severity": "needs_confirmation",
+                },
+                {
+                    "target_step": "Match Labels",
+                    "severity": "needs_confirmation",
+                },
             ),
             "apply_interpretation",
             "Data Import",
@@ -205,25 +192,7 @@ def _publication(
             ("target_event", "epoch_window"),
         ),
         (
-            replace(
-                ApplicationStateSnapshot.empty(),
-                pipeline_stage="epoch_ready",
-                epoch=EpochStateSnapshot(
-                    available=True,
-                    exists=True,
-                    epoch_count=12,
-                    event_names=["left", "right"],
-                    event_ids={"left": 0, "right": 1},
-                ),
-                active_dataset=ActiveDatasetSnapshot(
-                    has_raw_data=True,
-                    has_preprocessed_data=True,
-                    has_epoch_data=True,
-                ),
-                interpretation=InterpretationStateSnapshot(
-                    has_applied_interpretation=True,
-                ),
-            ),
+            epoch_ready_state(epoch_count=12),
             "configure_dataset_split",
             "Dataset split",
             ("split_strategy", "training_mode"),
@@ -283,24 +252,8 @@ def test_status_projection_leaves_raw_preparation_choice_open() -> None:
 
 
 def test_status_projection_uses_recommended_command_blocker_not_train_blocker() -> None:
-    state = replace(
-        ApplicationStateSnapshot.empty(),
-        pipeline_stage="epoch_ready",
-        epoch=EpochStateSnapshot(available=True, exists=True, epoch_count=12),
-        active_dataset=ActiveDatasetSnapshot(
-            has_raw_data=True,
-            has_preprocessed_data=True,
-            has_epoch_data=True,
-        ),
-        interpretation=InterpretationStateSnapshot(
-            has_applied_interpretation=True,
-            epoch_handoff={
-                "supervised_ready": False,
-                "supervised_blockers": [
-                    "Resolve label mapping before training.",
-                ],
-            },
-        ),
+    state = epoch_ready_state(
+        epoch_count=12, blocker="Resolve label mapping before training."
     )
 
     projection = build_assistant_status_projection(_publication(state))
@@ -314,22 +267,7 @@ def test_status_projection_uses_recommended_command_blocker_not_train_blocker() 
 
 
 def test_status_projection_does_not_suggest_a_next_step_during_training() -> None:
-    state = replace(
-        ApplicationStateSnapshot.empty(),
-        pipeline_stage="training",
-        active_dataset=ActiveDatasetSnapshot(
-            has_raw_data=True,
-            has_preprocessed_data=True,
-            has_epoch_data=True,
-            has_datasets=True,
-        ),
-        active_training=ActiveTrainingSnapshot(
-            has_model=True,
-            has_training_option=True,
-            has_trainer=True,
-            is_running=True,
-        ),
-    )
+    state = running_training()
 
     projection = build_assistant_status_projection(_publication(state))
 

@@ -307,7 +307,7 @@ class TestEpochingDialog:
         assert footer.isVisibleTo(dialog)
 
     @staticmethod
-    def _bids_epoch_dialog(qtbot, events):
+    def _bids_epoch_dialog(qtbot, events, *, blockers=()):
         data = MagicMock()
         data.get_event_list.return_value = (None, events)
         data.get_runtime_detail.return_value = {
@@ -322,13 +322,15 @@ class TestEpochingDialog:
             "class_map": {"left": "Left hand", "right": "Right hand"},
         }
         handoff = {
-            "ready": True,
-            "supervised_ready": True,
+            "ready": not blockers,
+            "supervised_ready": not blockers,
             "default_epoch_events": ["Left hand", "Right hand"],
             "selected_event_names": ["Left hand", "Right hand"],
             "label_source": "bids_events",
             "placement_modes": ["interval"],
         }
+        if blockers:
+            handoff["supervised_blockers"] = list(blockers)
         dialog = EpochingDialog(
             None,
             epoch_context=build_epoching_context([data], epoch_handoff=handoff),
@@ -555,36 +557,11 @@ class TestEpochingDialog:
         assert dialog.get_result() is None
 
     def test_import_handoff_blockers_override_epoch_defaults(self, qtbot):
-        data = MagicMock()
-        data.get_event_list.return_value = (
-            None,
+        dialog = self._bids_epoch_dialog(
+            qtbot,
             {"Left hand": 1, "Right hand": 2, "Artifact": 99},
+            blockers=("No class labels were reviewed.",),
         )
-        data.get_runtime_detail.return_value = {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "label_field": "trial_type",
-            "time_field": "onset",
-            "duration_field": "duration",
-            "duration_stats": {"numeric_count": 0, "min": None, "max": None},
-            "placement_event_count": 3,
-            "unknown_duration_count": 3,
-            "class_map": {"left": "Left hand", "right": "Right hand"},
-        }
-        handoff = {
-            "ready": False,
-            "supervised_ready": False,
-            "default_epoch_events": ["Left hand", "Right hand"],
-            "selected_event_names": ["Left hand", "Right hand"],
-            "supervised_blockers": ["No class labels were reviewed."],
-            "label_source": "bids_events",
-            "placement_modes": ["interval"],
-        }
-        dialog = EpochingDialog(
-            None,
-            epoch_context=build_epoching_context([data], epoch_handoff=handoff),
-        )
-        qtbot.addWidget(dialog)
 
         assert dialog.event_list is not None
         assert dialog.handoff_label is not None

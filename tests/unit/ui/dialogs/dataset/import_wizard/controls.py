@@ -97,6 +97,17 @@ def _bids_scan(eeg_files, events, **metadata):
     }
 
 
+def _single_run_bids_scan(events_path, **metadata):
+    return _bids_scan(
+        ["/tmp/source/sub-01_task-mi_run-01_raw.fif"],
+        [events_path],
+        subjects=["01"],
+        tasks=["mi"],
+        runs=["01"],
+        **metadata,
+    )
+
+
 def _bids_events(path, **fields):
     """A BIDS trial table with onset times."""
     return _onset_table(path, "BIDS events", **fields)
@@ -283,3 +294,33 @@ def _show_step(dialog, title: str, qtbot=None) -> None:
 
 def _widget_left(widget, dialog) -> int:
     return widget.mapTo(dialog, widget.rect().topLeft()).x()
+
+
+def _embedded_choices():
+    return {
+        "label_carrier": "embedded_events",
+        "internal_event_selection": {
+            "label_event_codes": ["769", "770"],
+            "not_label_event_codes": ["768"],
+            "class_map": {"769": "left", "770": "right"},
+        },
+        "event_roles": {
+            "769": "class label",
+            "770": "class label",
+            "768": "not a label",
+        },
+        "class_map": {"769": "left", "770": "right"},
+    }
+
+
+def _interval_preview(events_path):
+    return {
+        "label_carrier_preview": [
+            _bids_events(
+                events_path,
+                bids_event_columns=["onset", "duration", "trial_type"],
+                selected_duration_field="duration",
+                placement_method="interval",
+            ),
+        ],
+    }

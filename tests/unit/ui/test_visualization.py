@@ -14,6 +14,9 @@ from PyQt6.QtCore import QObject, Qt, pyqtSignal
 from PyQt6.QtWidgets import QLabel, QPushButton
 
 from tests.unit.ui.visualization.render_view_spy import (
+    HeadPlotter,
+    RecordingInteractor,
+    load_test_meshes,
     method_coverage,
     single_channel_publication,
 )
@@ -47,17 +50,6 @@ from XBrainLab.ui.panels.visualization.saliency_views.topomap_view import (
 )
 
 # ============ Saliency3DEngine ============
-
-
-def _load_test_meshes(engine: Saliency3DEngine) -> None:
-    import pyvista as pv
-
-    head = pv.Sphere(radius=0.1)
-    brain = pv.Sphere(radius=0.08)
-    assert isinstance(head, pv.PolyData)
-    assert isinstance(brain, pv.PolyData)
-    engine.head_mesh = engine.head_scaled = head
-    engine.brain_mesh = engine.brain_scaled = brain
 
 
 def _three_channel_render_data(method, values):
@@ -154,7 +146,7 @@ class TestSaliency3DEngine:
         assert np.allclose(translated, np.array([0.09, 0.22, 0.33]))
 
     def test_process_data_maps_tuple_montage_positions_without_type_error(self):
-        with patch.object(Saliency3DEngine, "_load_models", _load_test_meshes):
+        with patch.object(Saliency3DEngine, "_load_models", load_test_meshes):
             engine = Saliency3DEngine()
             data = _three_channel_render_data("Gradient", np.ones((2, 3, 5)))
             channel_count = engine.process_data(data, "769")
@@ -164,7 +156,7 @@ class TestSaliency3DEngine:
         assert engine.pos_on_3d.shape == (3, 3)
 
     def test_process_data_uses_selected_method_and_absolute_value(self):
-        with patch.object(Saliency3DEngine, "_load_models", _load_test_meshes):
+        with patch.object(Saliency3DEngine, "_load_models", load_test_meshes):
             engine = Saliency3DEngine()
             values = np.array(
                 [
@@ -226,44 +218,39 @@ def test_2d_saliency_views_reject_invalid_publication(qtbot, view_type):
 
 
 class TestSaliencyMapWidget:
-    def test_update_plot_renders_off_the_gui_thread_and_replaces_canvas(self, qtbot):
+    def test_update_plot_renders_off_the_gui_thread_and_replaces_canvas(
+        self, qtbot, monkeypatch
+    ):
         from threading import get_ident
 
-        from matplotlib.figure import Figure
+        from XBrainLab.backend.visualization.saliency_map import SaliencyMapViz
 
         w = SaliencyMapWidget()
         qtbot.addWidget(w)
         w.set_saliency_coverage(method_coverage())
-
         publication = single_channel_publication()
-
-        visualizer = MagicMock()
-        new_fig = Figure(figsize=(4, 3), dpi=100)
         gui_thread = get_ident()
-        render_threads = []
+        renders = []
+        render = SaliencyMapViz.get_plt
 
-        def render(**kwargs):
-            render_threads.append(get_ident())
-            return new_fig
+        def observe(visualizer, **options):
+            figure = render(visualizer, **options)
+            renders.append((get_ident(), visualizer.render_data, options, figure))
+            return figure
 
-        visualizer.get_plt.side_effect = render
-
-        with patch(
-            "XBrainLab.ui.panels.visualization.saliency_views.map_view.SaliencyMapViz"
-        ) as visualizer_type:
-            visualizer_type.return_value = visualizer
-            w.update_plot(publication, False)
-            qtbot.waitUntil(lambda: w.fig is new_fig, timeout=3000)
-
-            visualizer_type.assert_called_once_with(publication.data)
-            visualizer.get_plt.assert_called_once_with(
-                method="Gradient",
-                absolute=False,
-                selected_label_key=None,
-                display_mode="all",
-            )
-        assert len(render_threads) == 1 and render_threads[0] != gui_thread
-        assert w.fig is new_fig
+        monkeypatch.setattr(SaliencyMapViz, "get_plt", observe)
+        w.update_plot(publication, False)
+        qtbot.waitUntil(lambda: bool(renders) and w.fig is renders[0][-1], timeout=3000)
+        [(thread, data, options, figure)] = renders
+        assert thread != gui_thread
+        assert data is publication.data
+        assert options == {
+            "method": "Gradient",
+            "absolute": False,
+            "selected_label_key": None,
+            "display_mode": "all",
+        }
+        np.testing.assert_array_equal(figure.axes[0].images[0].get_array(), [[1, 1, 1]])
         assert w.canvas is not None
         assert w._canvas_scroll_area is not None
         assert w.canvas.parent() is w._canvas_scroll_area.viewport()
@@ -404,7 +391,12 @@ class TestSaliencySpectrogramWidget:
         self,
         qtbot,
         changed_identity,
+        monkeypatch,
     ):
+        from XBrainLab.backend.visualization.saliency_spectrogram_map import (
+            SaliencySpectrogramMapViz,
+        )
+
         widget = SaliencySpectrogramWidget()
         qtbot.addWidget(widget)
         widget.set_saliency_coverage(method_coverage())
@@ -453,80 +445,52 @@ class TestSaliencySpectrogramWidget:
                 data=replace(publication.data, method="Gradient * Input"),
             )
 
-        with patch.object(widget, "_render_figure_async") as render_async:
-            widget.update_plot(
-                publication,
-                False,
-                display_normalized=False,
-                selected_label_key=0,
-                display_mode="single",
-            )
-            widget.update_plot(
-                publication,
-                False,
-                display_normalized=True,
-                selected_label_key=0,
-                display_mode="single",
-            )
-            widget.set_saliency_coverage(
-                method_coverage(changed_publication.data.method)
-            )
-            widget.update_plot(
-                changed_publication,
-                False,
-                display_normalized=False,
-                selected_label_key=0,
-                display_mode="single",
-            )
+        rendered = []
+        prepared = []
+        prepare = SaliencySpectrogramMapViz._prepare_spectrogram
+        render = SaliencySpectrogramMapViz.get_plt
 
-        assert render_async.call_count == 3
-        render_callables = [call.args[0] for call in render_async.call_args_list]
-        assert all(
-            render_callable.args[1] is widget._preparation_cache
-            for render_callable in render_callables
+        def observe_preparation(renderer, *args, **kwargs):
+            prepared.append(renderer.render_data)
+            return prepare(renderer, *args, **kwargs)
+
+        def observe_plot(renderer, **options):
+            figure = render(renderer, **options)
+            rendered.append((figure, options))
+            return figure
+
+        monkeypatch.setattr(
+            SaliencySpectrogramMapViz, "_prepare_spectrogram", observe_preparation
         )
-        preparation_keys = [call.args[2] for call in render_callables]
-        assert preparation_keys[0] == preparation_keys[1]
-        assert preparation_keys[2] != preparation_keys[0]
-        assert len(set(preparation_keys)) == 2
-        assert [render_callable.args[3] for render_callable in render_callables] == [
-            False,
-            True,
-            False,
-        ]
-        assert [render_callable.args[4] for render_callable in render_callables] == [
-            0,
-            0,
-            0,
-        ]
-        assert [render_callable.args[5] for render_callable in render_callables] == [
-            "single",
-            "single",
-            "single",
-        ]
+        monkeypatch.setattr(SaliencySpectrogramMapViz, "get_plt", observe_plot)
+        keys = []
+        for index, (current, normalized) in enumerate(
+            [(publication, False), (publication, True), (changed_publication, False)]
+        ):
+            widget.set_saliency_coverage(method_coverage(current.data.method))
+            widget.update_plot(
+                current,
+                False,
+                display_normalized=normalized,
+                selected_label_key=0,
+                display_mode="single",
+            )
+            qtbot.waitUntil(
+                lambda i=index: len(rendered) > i and widget.fig is rendered[i][0],
+                timeout=3000,
+            )
+            figure, options = rendered[index]
+            assert options["preparation_cache"] is widget._preparation_cache
+            assert options["display_normalized"] is normalized
+            assert options["selected_label_key"] == 0
+            assert options["display_mode"] == "single"
+            assert figure.axes[0].get_title() == "left"
+            keys.append(options["preparation_key"])
 
-
-# ============ SaliencyTopographicMapWidget ============
-
-
-# ============ Saliency3DPlotWidget ============
-
-
-class _HeadPlotter:
-    def add_mesh(self, *_args, **_kwargs):
-        return object()
-
-    def add_scalar_bar(self, *_args, **_kwargs):
-        pass
-
-    def update_scalar_bar_range(self, *_args, **_kwargs):
-        pass
-
-    def add_slider_widget(self, **_kwargs):
-        raise AssertionError("The 3D slider belongs to Qt")
-
-    def show_bounds(self, *_args, **_kwargs):
-        raise AssertionError("3D saliency should not display debug bounds")
+        assert keys[0] == keys[1] != keys[2]
+        assert len(prepared) == 2
+        assert prepared[0] is publication.data
+        assert prepared[1] is changed_publication.data
 
 
 def _head_scene(plotter):
@@ -569,12 +533,14 @@ class TestSaliency3DPlotWidget:
         widget = Saliency3DPlotWidget(parent=None)
         qtbot.addWidget(widget)
         widget._saliency_scene = scene
-        electrode = MagicMock()
+        import pyvista as pv
+
+        electrode = pv.Actor()
         scene.channelActor = [electrode]
         widget._toggle_electrodes(False)
-        electrode.SetVisibility.assert_called_with(False)
+        assert not electrode.GetVisibility()
         widget._toggle_electrodes(True)
-        electrode.SetVisibility.assert_called_with(True)
+        assert electrode.GetVisibility()
         head_actor = scene.headActor
         widget._toggle_head(False)
         plotter.remove_actor.assert_called_once_with(head_actor)
@@ -826,11 +792,9 @@ class TestSaliency3DPlotWidget:
 
     @pytest.mark.parametrize("probe_ok", [False, True], ids=["blocked", "ready"])
     def test_wayland_probe_gates_scene_and_toggle_reuses_interactor(
-        self, qtbot, monkeypatch, probe_ok
+        self, qtbot, monkeypatch, probe_ok, local_saliency_meshes
     ):
         import sys
-
-        from PyQt6.QtWidgets import QWidget
 
         monkeypatch.setenv("QT_QPA_PLATFORM", "wayland")
         monkeypatch.setenv("DISPLAY", ":0")
@@ -849,40 +813,24 @@ class TestSaliency3DPlotWidget:
             staticmethod(lambda: "wayland"),
         )
 
-        def probe(*_args, **_kwargs):
+        probes = []
+
+        def probe(*_args, **kwargs):
+            probes.append(kwargs["env"]["QT_QPA_PLATFORM"])
             return SimpleNamespace(
                 returncode=0 if probe_ok else 1,
                 stdout="plotter_created=True" if probe_ok else "",
                 stderr="" if probe_ok else "BadWindow",
             )
 
-        interactors: list[QWidget] = []
-        rendered: list[np.ndarray] = []
-
-        def add_mesh(mesh, **options):
-            if "scalars" in options:
-                rendered.append(mesh[options["scalars"]].copy())
-            return mesh
+        interactors = []
 
         def create_interactor(parent):
-            # Keep Qt ownership and capture the mesh sent to the OpenGL boundary.
-            plotter = QWidget(parent)
+            plotter = RecordingInteractor(parent)
             interactors.append(plotter)
-            monkeypatch.setattr(plotter, "add_mesh", add_mesh, raising=False)
-            for method in (
-                "clear",
-                "render",
-                "add_scalar_bar",
-                "update_scalar_bar_range",
-                "clear_camera_widgets",
-            ):
-                monkeypatch.setattr(
-                    plotter, method, lambda *_a, **_k: None, raising=False
-                )
             return plotter
 
         monkeypatch.setattr(plot_3d_view, "subprocess", SimpleNamespace(run=probe))
-        monkeypatch.setattr(Saliency3DEngine, "_load_models", _load_test_meshes)
         monkeypatch.setattr(plot_3d_view.pyvistaqt, "QtInteractor", create_interactor)
         widget = plot_3d_view.Saliency3DPlotWidget(parent=None)
         qtbot.addWidget(widget)
@@ -919,6 +867,7 @@ class TestSaliency3DPlotWidget:
                 ),
                 timeout=3000,
             )
+            assert probes == ["wayland"]
             assert not interactors
             assert not widget.scene_ready
             return
@@ -926,14 +875,15 @@ class TestSaliency3DPlotWidget:
         qtbot.waitUntil(assert_visible_scene, timeout=3000)
         [interactor] = interactors
         assert widget.plotter_widget is interactor
-        [signed] = rendered
+        [signed] = interactor.frames
         np.testing.assert_allclose(signed, [-2.0] * 3)
 
         widget.update_plot(publication, True)
         qtbot.waitUntil(assert_visible_scene, timeout=3000)
+        assert probes == ["wayland"]
         assert interactors == [interactor]
         assert widget.plotter_widget is interactor
-        _, absolute = rendered
+        _, absolute = interactor.frames
         np.testing.assert_allclose(absolute, [2.0] * 3)
 
     def test_do_3d_plot_reports_scene_failure_without_raw_details(self, qtbot):
@@ -1119,7 +1069,7 @@ class TestSaliency3DPlotWidget:
             def SquareResize(self):
                 self.square_resize_count += 1
 
-        class PlotterStub(_HeadPlotter):
+        class PlotterStub(HeadPlotter):
             def __init__(self):
                 self.interactor = object()  # Qt wrapper must never reach VTK.
                 self.iren = SimpleNamespace(interactor=object())
@@ -1196,7 +1146,7 @@ class TestSaliency3DPlotWidget:
             def zoom(self, amount):
                 self.calls.append(("camera.zoom", amount))
 
-        class PlotterStub(_HeadPlotter):
+        class PlotterStub(HeadPlotter):
             def __init__(self):
                 self.calls: list[tuple[str, str | float | None]] = []
                 self.camera = CameraStub(self.calls)

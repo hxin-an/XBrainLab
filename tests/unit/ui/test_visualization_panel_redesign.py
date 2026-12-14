@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
 )
 
 from tests.unit.ui.visualization.render_view_spy import (
+    NativeInteractor,
     isolated_render_views,
     method_coverage,
     panel_render_service,
@@ -57,7 +58,7 @@ from XBrainLab.backend.training.state import (
 )
 from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.async_command_runner import application_command_registry
-from XBrainLab.ui.components.modal_presentation import AlertSeverity
+from XBrainLab.ui.components.modal_presentation import AlertSeverity, ModalAlertDialog
 from XBrainLab.ui.interaction_outcome import (
     InteractionCompletionSession,
     InteractionCompletionStatus,
@@ -245,6 +246,18 @@ def test_visualization_controls_remain_readable_through_live_resize(
             _assert_visualization_controls_fit(panel)
 
 
+def _open_3d_scene(qtbot, panel):
+    panel.tabs.setCurrentWidget(panel.tab_3d)
+    qtbot.waitUntil(lambda: panel.native_render_work_idle())
+    view = panel.tab_3d
+    plotter = NativeInteractor(view)
+    scene = SimpleNamespace(show_electrodes=True, show_head=True, update=MagicMock())
+    view._saliency_scene = scene
+    assert view.scene_ready
+    view.scene_controls_changed.emit()
+    return plotter, scene
+
+
 def test_sidebar_reset_view_follows_detail_and_3d_scene_context(
     qtbot, subject_panel
 ) -> None:
@@ -259,21 +272,18 @@ def test_sidebar_reset_view_follows_detail_and_3d_scene_context(
         panel.sidebar.btn_reset_view.click()
         reset.assert_called_once_with()
 
-    cast(Any, panel.tab_3d).scene_ready = True
-    cast(Any, panel.tab_3d)._reset_camera = MagicMock()
-    cast(Any, panel.tab_3d)._toggle_electrodes = MagicMock()
-    cast(Any, panel.tab_3d)._toggle_head = MagicMock()
-    panel.tabs.setCurrentWidget(panel.tab_3d)
-
+    plotter, scene = _open_3d_scene(qtbot, panel)
     assert not panel.sidebar.btn_reset_view.isHidden()
     assert not panel.sidebar.btn_3d_electrodes.isHidden()
     assert not panel.sidebar.btn_3d_head_surface.isHidden()
     panel.sidebar.btn_reset_view.click()
-    cast(Any, panel.tab_3d)._reset_camera.assert_called_once_with()
+    assert plotter.camera_resets == 1
     panel.sidebar.btn_3d_electrodes.click()
-    cast(Any, panel.tab_3d)._toggle_electrodes.assert_called_with(False)
+    assert not scene.show_electrodes
+    assert scene.show_head
     panel.sidebar.btn_3d_head_surface.click()
-    cast(Any, panel.tab_3d)._toggle_head.assert_called_with(False)
+    assert not scene.show_head
+    assert scene.update.called
 
     panel.tabs.setCurrentWidget(panel.tab_map)
 
@@ -284,8 +294,7 @@ def test_sidebar_reset_view_follows_detail_and_3d_scene_context(
 
 def test_sidebar_3d_actions_fit_the_fixed_width_sidebar(qtbot) -> None:
     panel = _make_panel(qtbot)
-    cast(Any, panel.tab_3d).scene_ready = True
-    panel.tabs.setCurrentWidget(panel.tab_3d)
+    _open_3d_scene(qtbot, panel)
     panel.resize(640, 600)
     panel.show()
     qtbot.waitExposed(panel)
@@ -2216,9 +2225,18 @@ def _request_saliency(qtbot, monkeypatch, *, approve=False, **extra_params):
     params = {"profile": "recommended", "methods": ["Gradient"], **extra_params}
     assert panel.stage_saliency_params(params, reviewed_generation=generation)
     submit = MagicMock(return_value=True)
-    question = MagicMock(return_value=approve)
+    question = []
+
+    def answer(dialog):
+        question.append(dialog.message_label.text())
+        assert dialog.confirm_button.text() == "Continue"
+        assert dialog.cancel_button.text() == "Cancel"
+        button = dialog.confirm_button if approve else dialog.cancel_button
+        button.click()
+        return dialog.result()
+
     monkeypatch.setattr(panel_module, "execute_application_command_async", submit)
-    monkeypatch.setattr(panel_module, "ask_confirmation", question)
+    monkeypatch.setattr(ModalAlertDialog, "exec", answer)
     panel.compute_saliency_btn.click()
 
     submit.assert_called_once()
@@ -2228,7 +2246,7 @@ def _request_saliency(qtbot, monkeypatch, *, approve=False, **extra_params):
     assert initial.resource_preflight_token is None
     assert submit.call_args.kwargs["expected_publication_generation"] == generation
     assert panel.compute_saliency_btn.text() == "Computing..."
-    question.assert_not_called()
+    assert not question
     return panel, submit, question
 
 
@@ -2258,7 +2276,7 @@ def test_saliency_resource_preflight_safe_dispatches_once_without_confirmation(
     )
     assert outcome.status is InteractionStatus.COMPLETED
     submit.assert_called_once()
-    question.assert_not_called()
+    assert not question
 
 
 @pytest.mark.parametrize("risk_level", ["warning", "unknown"])
@@ -2293,13 +2311,13 @@ def test_saliency_resource_preflight_approval_uses_host_receipt_not_param_token(
         submit.call_args.kwargs["expected_publication_generation"]
         == panel.saliency_settings_generation()
     )
-    question.assert_called_once()
-    assert resource_message in question.call_args.kwargs["message"]
+    assert len(question) == 1
+    assert resource_message in question[0]
 
     terminal = submit.call_args.kwargs["on_result"](_saliency_success())
     assert terminal.status is InteractionStatus.COMPLETED
     assert submit.call_count == 2
-    question.assert_called_once()
+    assert len(question) == 1
 
 
 def test_saliency_resource_preflight_cancel_never_dispatches_confirmed_command(
@@ -2310,7 +2328,7 @@ def test_saliency_resource_preflight_cancel_never_dispatches_confirmed_command(
         _saliency_resource_failure("warning", receipt_id="cancel-receipt")
     )
     assert outcome.status is InteractionStatus.CANCELLED
-    question.assert_called_once()
+    assert len(question) == 1
     submit.assert_called_once()
     assert not panel._saliency_compute_in_progress
     assert panel.compute_saliency_btn.isEnabled()
@@ -2328,7 +2346,7 @@ def test_saliency_resource_preflight_blocking_does_not_dispatch_confirmation(
         )
     assert outcome.status is InteractionStatus.BLOCKED
     submit.assert_called_once()
-    question.assert_not_called()
+    assert not question
     critical.assert_called_once_with(
         panel,
         severity=AlertSeverity.CRITICAL,
@@ -2349,7 +2367,7 @@ def test_saliency_resource_preflight_rejects_mismatched_host_challenge(
     assert outcome.status is InteractionStatus.FAILED
     assert "could not be confirmed safely" in outcome.message.lower()
     submit.assert_called_once()
-    question.assert_not_called()
+    assert not question
 
 
 def test_saliency_confirmation_replays_the_reviewed_settings_after_dispatch_mutation(
@@ -2387,7 +2405,7 @@ def test_saliency_resource_preflight_rejected_receipt_never_retries_twice(
     assert rejected.status is InteractionStatus.FAILED
     assert "no longer valid" in rejected.message.lower()
     assert submit.call_count == 2
-    question.assert_called_once()
+    assert len(question) == 1
     assert not panel._saliency_compute_in_progress
 
 

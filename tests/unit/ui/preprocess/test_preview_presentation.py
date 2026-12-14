@@ -123,6 +123,17 @@ def test_preprocess_signal_legend_only_appears_for_loaded_preview(
     assert not widget.signal_legend.isVisible()
 
 
+def _assert_legend_labels_fit(widget):
+    for label in (
+        widget.loaded_signal_legend_text,
+        widget.current_signal_legend_text,
+        widget.event_legend_text,
+        widget.excluded_legend_text,
+    ):
+        assert label.isVisibleTo(widget)
+        assert label.fontMetrics().horizontalAdvance(label.text()) <= label.width()
+
+
 def test_preprocess_signal_legend_fits_constrained_preview_width(
     qtbot,
     preview_widget,
@@ -146,14 +157,7 @@ def test_preprocess_signal_legend_fits_constrained_preview_width(
     )
     assert legend_bottom_right.x() <= widget.plot_content.contentsRect().right()
     assert widget.legend_wrap_row.isVisibleTo(widget)
-    for label in (
-        widget.loaded_signal_legend_text,
-        widget.current_signal_legend_text,
-        widget.event_legend_text,
-        widget.excluded_legend_text,
-    ):
-        assert label.isVisibleTo(widget)
-        assert label.fontMetrics().horizontalAdvance(label.text()) <= label.width()
+    _assert_legend_labels_fit(widget)
 
 
 def test_preprocess_signal_legend_shares_the_control_row_when_space_allows(
@@ -197,14 +201,7 @@ def test_preprocess_signal_legend_shares_the_control_row_when_space_allows(
             widget.signal_legend.rect().center(),
         ).y()
         assert abs(control_center - legend_center) <= 2
-    for label in (
-        widget.loaded_signal_legend_text,
-        widget.current_signal_legend_text,
-        widget.event_legend_text,
-        widget.excluded_legend_text,
-    ):
-        assert label.isVisibleTo(widget)
-        assert label.fontMetrics().horizontalAdvance(label.text()) <= label.width()
+    _assert_legend_labels_fit(widget)
 
 
 def test_preprocess_psd_hides_time_only_event_legends(

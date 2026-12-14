@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from threading import Event
 from time import monotonic
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from PyQt6 import sip
@@ -17,6 +17,7 @@ from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import QApplication, QMainWindow
 
 from tests.unit.ui.chat.support import ControllerSignals, admit_turn
+from XBrainLab.backend.application import ChangedState, CommandName, CommandResult
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantTurnActivity,
@@ -252,7 +253,14 @@ class _BlockingApplicationCommandController(_ThreadedAgentController):
         self.application_command_started.emit()
         self.command_started.set()
         self.command_release.wait(timeout=2.0)
-        self.application_command_completed.emit(MagicMock(changed_state=None))
+        self.application_command_completed.emit(
+            CommandResult.success_result(
+                command_name=CommandName.QUERY_STATE.value,
+                message="State read.",
+                changed_state=ChangedState(),
+                state=None,
+            )
+        )
         self.is_processing = False
         self.turn_finished.emit(AssistantTurnTerminal(correlation=request.correlation))
 
@@ -495,13 +503,14 @@ def test_typed_panel_navigation_signal_reaches_existing_main_window(qtbot):
 
     with _ready_manager_runtime(qtbot, controller) as manager:
         main_window = manager.main_window
-        main_window.switch_page = MagicMock()
+        pages = []
+        main_window.switch_page = pages.append
         controller.panel_navigation_requested.emit(
             AssistantPanelNavigationRequest(AssistantPanelTarget.TRAINING)
         )
 
-        qtbot.waitUntil(lambda: main_window.switch_page.call_count == 1, timeout=2000)
-        main_window.switch_page.assert_called_once_with(2)
+        qtbot.waitUntil(lambda: bool(pages), timeout=2000)
+        assert pages == [2]
 
 
 @pytest.mark.parametrize("kind", ["handoff", "confirmation"])

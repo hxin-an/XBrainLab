@@ -165,14 +165,7 @@ def test_summary_rows_keep_the_count_table_horizontal_at_compact_widths(qtbot, w
     assert dialog.tree.horizontalScrollBar().maximum() == 0
 
 
-def test_narrow_success_keeps_vertical_flow_and_footer_visible(qtbot):
-    dialog, _center_before = _make_dialog(qtbot, row_count=5)
-    dialog.resize(719, dialog.height())
-    qtbot.wait(10)
-
-    assert dialog.content_layout is not None
-    assert dialog.btn_confirm is not None
-    assert dialog.content_layout.direction() == QBoxLayout.Direction.TopToBottom
+def _assert_footer_fits_screen(dialog):
     assert dialog.screen() is not None
     assert dialog.height() <= dialog.screen().availableGeometry().height() - 48
 
@@ -182,6 +175,17 @@ def test_narrow_success_keeps_vertical_flow_and_footer_visible(qtbot):
     )
     assert confirm_bottom_right.x() < dialog.width()
     assert confirm_bottom_right.y() < dialog.height()
+
+
+def test_narrow_success_keeps_vertical_flow_and_footer_visible(qtbot):
+    dialog, _center_before = _make_dialog(qtbot, row_count=5)
+    dialog.resize(719, dialog.height())
+    qtbot.wait(10)
+
+    assert dialog.content_layout is not None
+    assert dialog.btn_confirm is not None
+    assert dialog.content_layout.direction() == QBoxLayout.Direction.TopToBottom
+    _assert_footer_fits_screen(dialog)
 
 
 def test_more_than_eight_rows_keeps_dialog_bounded_and_scrolls_tree(qtbot):
@@ -191,15 +195,7 @@ def test_more_than_eight_rows_keeps_dialog_bounded_and_scrolls_tree(qtbot):
     assert dialog.btn_confirm is not None
     assert dialog.tree.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
     assert dialog.tree.verticalScrollBar().maximum() > 0
-    assert dialog.screen() is not None
-    assert dialog.height() <= dialog.screen().availableGeometry().height() - 48
-
-    confirm_bottom_right = dialog.btn_confirm.mapTo(
-        dialog,
-        dialog.btn_confirm.rect().bottomRight(),
-    )
-    assert confirm_bottom_right.x() < dialog.width()
-    assert confirm_bottom_right.y() < dialog.height()
+    _assert_footer_fits_screen(dialog)
 
 
 def test_more_than_fifty_rows_remains_complete_and_scrollable(qtbot):

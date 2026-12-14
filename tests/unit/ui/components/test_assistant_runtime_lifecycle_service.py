@@ -679,6 +679,14 @@ def synthetic_models(monkeypatch):
         monkeypatch.setattr(module, "local_model_policy_error", check_policy)
 
 
+def _activate_ready_model(lifecycle, primary_model):
+    started = lifecycle.activate(_ready_config(primary_model))
+    assert started.launch_spec is not None
+    _publish_ready(
+        lifecycle, model_id=primary_model, activation_id=started.activation_id
+    )
+
+
 def _ready_config(model_id: str | None = None) -> LLMConfig:
     model_id = model_id or LLMConfig.default_local_model_id()
     config = LLMConfig(model_name=model_id, device="cpu")
@@ -1339,11 +1347,7 @@ def test_model_switch_registers_expected_activation_before_dispatch(
         dispatcher=dispatcher,
         config_loader=lambda: _ready_config(target_model),
     )
-    started = lifecycle.activate(_ready_config(primary_model))
-    assert started.launch_spec is not None
-    _publish_ready(
-        lifecycle, model_id=primary_model, activation_id=started.activation_id
-    )
+    _activate_ready_model(lifecycle, primary_model)
 
     switched = lifecycle.activate(_ready_config(target_model))
 
@@ -1365,11 +1369,7 @@ def test_failed_activation_can_retry_without_rebuilding_controller(
         dispatcher=dispatcher,
         config_loader=lambda: _ready_config(target_model),
     )
-    started = lifecycle.activate(_ready_config(primary_model))
-    assert started.launch_spec is not None
-    _publish_ready(
-        lifecycle, model_id=primary_model, activation_id=started.activation_id
-    )
+    _activate_ready_model(lifecycle, primary_model)
 
     failed = lifecycle.activate(_ready_config(target_model))
     assert failed.launch_spec is not None
@@ -1533,11 +1533,7 @@ def test_stale_same_model_completion_does_not_finish_new_activation(
         dispatcher=_Dispatcher(),
         config_loader=lambda: _ready_config(target_model),
     )
-    started = lifecycle.activate(_ready_config(primary_model))
-    assert started.launch_spec is not None
-    _publish_ready(
-        lifecycle, model_id=primary_model, activation_id=started.activation_id
-    )
+    _activate_ready_model(lifecycle, primary_model)
     first = lifecycle.activate(_ready_config(target_model))
     lifecycle.accept_runtime_snapshot(
         AssistantRuntimeSnapshot(
@@ -1932,16 +1928,15 @@ def test_activate_closed_lifecycle_reports_unavailable_instead_of_started() -> N
 
 
 def test_agent_manager_keeps_runtime_state_out_of_its_instance(qtbot) -> None:
-    from unittest.mock import MagicMock
+    from PyQt6.QtWidgets import QMainWindow, QPushButton
 
-    from PyQt6.QtWidgets import QMainWindow
-
+    from XBrainLab.backend.study import Study
     from XBrainLab.ui.components.agent_manager import AgentManager
 
     main_window = QMainWindow()
-    main_window.ai_btn = MagicMock()  # type: ignore[attr-defined]
+    main_window.ai_btn = QPushButton(main_window)  # type: ignore[attr-defined]
     qtbot.addWidget(main_window)
-    manager = AgentManager(main_window, MagicMock())
+    manager = AgentManager(main_window, Study())
 
     assert "agent_controller" not in manager.__dict__
     assert "agent_initialized" not in manager.__dict__

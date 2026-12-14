@@ -358,7 +358,7 @@ def test_confirmation_keeps_cancel_as_default_and_escape_returns_rejected(qtbot)
     assert dialog.result() == dialog.DialogCode.Rejected
 
 
-def test_confirmation_cancel_stays_default_after_show(qtbot):
+def _shown_delete_confirmation(qtbot):
     dialog = ModalAlertDialog(
         severity=AlertSeverity.WARNING,
         title="Delete model",
@@ -368,6 +368,11 @@ def test_confirmation_cancel_stays_default_after_show(qtbot):
     )
     qtbot.addWidget(dialog)
     dialog.show()
+    return dialog
+
+
+def test_confirmation_cancel_stays_default_after_show(qtbot):
+    dialog = _shown_delete_confirmation(qtbot)
     qtbot.waitUntil(dialog.isVisible)
 
     assert dialog.cancel_button is not None
@@ -375,15 +380,7 @@ def test_confirmation_cancel_stays_default_after_show(qtbot):
 
 
 def test_destructive_confirmation_click_accepts(qtbot):
-    dialog = ModalAlertDialog(
-        severity=AlertSeverity.WARNING,
-        title="Delete model",
-        message="Delete this model from this device?",
-        confirm_text="Delete Model",
-        destructive=True,
-    )
-    qtbot.addWidget(dialog)
-    dialog.show()
+    dialog = _shown_delete_confirmation(qtbot)
 
     assert dialog.confirm_button is not None
     QTest.mouseClick(dialog.confirm_button, Qt.MouseButton.LeftButton)

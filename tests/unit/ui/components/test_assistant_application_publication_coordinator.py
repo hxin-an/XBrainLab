@@ -75,6 +75,17 @@ def test_publication_retry_coalesces_to_latest_and_enters_recovery_interval(
     assert observed.revisions == [8, 9, 9, 9, 9, 9]
 
 
+def _training_started(running):
+    return ToolCommandResult(
+        ok=True,
+        tool_name="start_training",
+        command_name="train",
+        message="Training started.",
+        state=running.to_dict(),
+        diagnostics={"training_handoff_generation": 7},
+    )
+
+
 @pytest.mark.parametrize("ending", ["deliver", "clear", "close"])
 def test_training_terminal_keeps_exact_assistant_run_until_rendered(
     delivery,
@@ -87,14 +98,7 @@ def test_training_terminal_keeps_exact_assistant_run_until_rendered(
     running, completed = training_states(
         run, TrainingTerminalOutcome(state=TrainingOutcomeState.COMPLETED, run=run)
     )
-    result = ToolCommandResult(
-        ok=True,
-        tool_name="start_training",
-        command_name="train",
-        message="Training started.",
-        state=running.to_dict(),
-        diagnostics={"training_handoff_generation": 7},
-    )
+    result = _training_started(running)
     publication = ApplicationViewPublication(
         generation=8,
         revision=80,
@@ -157,14 +161,7 @@ def test_training_terminal_requires_the_watched_run_identity(
     running, terminal = training_states(
         watched_run, TrainingTerminalOutcome(state=outcome, run=published_run)
     )
-    result = ToolCommandResult(
-        ok=True,
-        tool_name="start_training",
-        command_name="train",
-        message="Training started.",
-        state=running.to_dict(),
-        diagnostics={"training_handoff_generation": 7},
-    )
+    result = _training_started(running)
 
     assert coordinator.begin_training_watch(
         result,

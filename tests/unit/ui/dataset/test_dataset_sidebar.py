@@ -3,14 +3,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import numpy as np
 import pytest
-from PyQt6.QtWidgets import QComboBox, QLabel, QPushButton, QWidget
+from PyQt6.QtWidgets import QLabel, QPushButton, QWidget
 
-from tests.unit.backend.application.preprocess_test_support import _minimal_raw
+from tests.unit.backend.application.preprocess_test_support import (
+    _minimal_raw,
+    settle_montage_after_capture,
+)
 from XBrainLab.backend.application import (
     ApplyMontageCommand,
     ChangedState,
+    CommandCapability,
     CommandName,
     CommandResult,
     ErrorType,
@@ -19,6 +22,7 @@ from XBrainLab.backend.application import (
     get_application_service,
 )
 from XBrainLab.backend.study import Study
+from XBrainLab.ui.components.modal_presentation import AlertSeverity
 from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import PickMontageDialog
 from XBrainLab.ui.interaction_outcome import InteractionStatus
 from XBrainLab.ui.panels.dataset.sidebar import (
@@ -65,39 +69,51 @@ def test_init_ui(sidebar):
     )
 
 
+def _record_bids_layout_commands(monkeypatch, layout, channels):
+    state = {
+        "electrode_layout": layout,
+        "interpretation": {"source_kind": "bids"},
+        "raw": {"channels": channels},
+        "active_training": {"has_trainer": False},
+    }
+    dispatched = []
+
+    def execute(_widget, command, **_kwargs):
+        dispatched.append(command)
+        return CommandResult.success_result(
+            command_name=command.name.value,
+            message="Layout available",
+            state=None,
+            changed_state=ChangedState(),
+            diagnostics={"state": state},
+        )
+
+    monkeypatch.setattr(
+        "XBrainLab.ui.panels.dataset.sidebar.get_command_capability",
+        lambda *_: CommandCapability(CommandName.APPLY_MONTAGE.value, True),
+    )
+    monkeypatch.setattr(
+        "XBrainLab.ui.panels.dataset.sidebar.execute_application_command", execute
+    )
+    return dispatched
+
+
 @pytest.mark.parametrize("status", ["ready", "limited"])
 def test_bids_layout_opens_the_same_dialog_summary_without_dispatching_apply(
     sidebar, monkeypatch, status
 ):
-    dispatched = []
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.sidebar.get_command_capability",
-        lambda *_: SimpleNamespace(enabled=True),
-    )
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.sidebar.execute_application_command",
-        lambda _widget, command, **_kwargs: (
-            dispatched.append(command)
-            or SimpleNamespace(
-                failed=False,
-                diagnostics={
-                    "state": {
-                        "electrode_layout": {
-                            "source": "bids",
-                            "status": status,
-                            "positioned_channel_count": 3,
-                            "channel_count": 4,
-                            "coordinate_summary": "head",
-                            "channel_names": ["C3"],
-                            "electrode_names": ["C3"],
-                        },
-                        "interpretation": {"source_kind": "bids"},
-                        "raw": {"channels": ["C3", "C4", "P3", "P4"]},
-                        "active_training": {"has_trainer": False},
-                    }
-                },
-            )
-        ),
+    dispatched = _record_bids_layout_commands(
+        monkeypatch,
+        {
+            "source": "bids",
+            "status": status,
+            "positioned_channel_count": 3,
+            "channel_count": 4,
+            "coordinate_summary": "head",
+            "channel_names": ["C3"],
+            "electrode_names": ["C3"],
+        },
+        ["C3", "C4", "P3", "P4"],
     )
     opened = []
 
@@ -142,27 +158,14 @@ def test_bids_layout_opens_the_same_dialog_summary_without_dispatching_apply(
 
 
 def test_bids_layout_restore_dispatches_only_the_restore_command(sidebar, monkeypatch):
-    dispatched = []
-    state = {
-        "electrode_layout": {
+    dispatched = _record_bids_layout_commands(
+        monkeypatch,
+        {
             "source": "manual",
             "status": "ready",
             "bids_restore_available": True,
         },
-        "interpretation": {"source_kind": "bids"},
-        "raw": {"channels": ["C3"]},
-        "active_training": {"has_trainer": False},
-    }
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.sidebar.get_command_capability",
-        lambda *_: SimpleNamespace(enabled=True),
-    )
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.sidebar.execute_application_command",
-        lambda _widget, command, **_kwargs: (
-            dispatched.append(command)
-            or SimpleNamespace(failed=False, diagnostics={"state": state})
-        ),
+        ["C3"],
     )
 
     class RestoreDialog:
@@ -193,7 +196,7 @@ def test_bids_layout_restore_dispatches_only_the_restore_command(sidebar, monkey
 
 @pytest.mark.parametrize("restore_bids", [False, True])
 def test_electrode_layout_review_is_generation_fenced_before_replace_or_restore(
-    sidebar, monkeypatch, restore_bids
+    sidebar, monkeypatch, restore_bids, modal_alerts
 ):
     """A changed dataset rejects either reviewed layout submission for re-review."""
     reviewed_generation = 41
@@ -204,14 +207,9 @@ def test_electrode_layout_review_is_generation_fenced_before_replace_or_restore(
         "active_training": {"has_trainer": False},
     }
     calls = []
-    warnings = []
     monkeypatch.setattr(
         "XBrainLab.ui.panels.dataset.sidebar.get_application_view_publication",
         lambda *_: SimpleNamespace(generation=reviewed_generation),
-    )
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.sidebar.get_command_capability",
-        lambda *_: SimpleNamespace(enabled=True),
     )
 
     def execute(_widget, command, **kwargs):
@@ -226,10 +224,6 @@ def test_electrode_layout_review_is_generation_fenced_before_replace_or_restore(
 
     monkeypatch.setattr(
         "XBrainLab.ui.panels.dataset.sidebar.execute_application_command", execute
-    )
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.sidebar.show_warning",
-        lambda *_args: warnings.append(_args[1:]),
     )
 
     class ReviewedDialog:
@@ -266,8 +260,10 @@ def test_electrode_layout_review_is_generation_fenced_before_replace_or_restore(
     assert isinstance(calls[0][0], QueryStateCommand)
     assert isinstance(calls[1][0], ApplyMontageCommand)
     assert calls[1][0].restore_bids is restore_bids
-    assert warnings == [
+    assert modal_alerts == [
         (
+            sidebar,
+            AlertSeverity.WARNING,
             "Review Electrode Layout Again",
             "Nothing was applied. Review the latest dataset and try again.",
         )
@@ -275,7 +271,7 @@ def test_electrode_layout_review_is_generation_fenced_before_replace_or_restore(
 
 
 def test_replace_layout_accepts_numpy_positions_from_the_real_picker(
-    sidebar, qtbot, monkeypatch
+    sidebar, monkeypatch, choose_standard_montage
 ):
     """A reviewed picker result reaches the command spine instead of truth-testing ndarray."""
 
@@ -284,39 +280,9 @@ def test_replace_layout_accepts_numpy_positions_from_the_real_picker(
         "C4": (0.04, 0.0, 0.08),
         "Cz": (0.0, 0.04, 0.08),
     }
-    with (
-        patch(
-            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_builtin_montages",
-            return_value=["standard_1020"],
-        ),
-        patch(
-            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
-            return_value={"ch_pos": montage_positions},
-        ),
-    ):
-        dialog = PickMontageDialog(
-            sidebar,
-            ["C3", "C4", "Cz"],
-            is_bids_source=True,
-            current_layout={"source": "bids", "status": "ready"},
-        )
-    qtbot.addWidget(dialog)
-    dialog.show_mapping_page()
-    assert dialog.table is not None
-    for row in range(dialog.table.rowCount()):
-        combo = dialog.table.cellWidget(row, 1)
-        assert isinstance(combo, QComboBox)
-        combo.setCurrentIndex(row + 1)
-    dialog.accept()
-    assert isinstance(dialog.get_result()[1], np.ndarray)
-    monkeypatch.setattr(dialog, "exec", lambda: True)
     monkeypatch.setattr(
-        "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.PickMontageDialog",
-        lambda *_args, **_kwargs: dialog,
-    )
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.sidebar.get_command_capability",
-        lambda *_: SimpleNamespace(enabled=True),
+        "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
+        lambda _name: {"ch_pos": montage_positions},
     )
     dispatched = []
     state = {
@@ -336,7 +302,7 @@ def test_replace_layout_accepts_numpy_positions_from_the_real_picker(
         "XBrainLab.ui.panels.dataset.sidebar.execute_application_command", execute
     )
 
-    outcome = sidebar.open_electrode_layout()
+    outcome = sidebar.open_electrode_layout(default_montage="standard_1020")
 
     assert outcome.status is InteractionStatus.COMPLETED
     assert isinstance(dispatched[0], QueryStateCommand)
@@ -596,25 +562,18 @@ def test_open_channel_selection_refuses_real_study_preflight_fallback(qtbot):
 @pytest.fixture
 def reviewed_channels(qtbot):
     study = Study()
-    raw = MagicMock()
-    raw.get_filename.return_value = "sub-01_task-mi_raw.fif"
-    study.data_manager.loaded_data_list = [raw]
+    raw = _minimal_raw(Path("sub-01_task-mi_raw.fif"), channel_names=("C3", "C4"))
+    study.set_loaded_data_list([raw], force_update=True)
     widget = _study_sidebar(qtbot, study)
     publication = get_application_service(study).get_view_publication()
-    return widget, raw, publication
+    yield widget, publication
+    get_application_service(study).close()
 
 
 def _select_reviewed_channels(reviewed_channels, result):
-    widget, raw, publication = reviewed_channels
+    widget, publication = reviewed_channels
 
     def execute(_context, command, **kwargs):
-        if isinstance(command, QueryStateCommand):
-            assert kwargs["expected_publication_generation"] == publication.generation
-            return MagicMock(
-                failed=False,
-                diagnostics={"loaded_data_list": [raw]},
-                runtime={},
-            )
         assert isinstance(command, PreprocessCommand)
         assert kwargs["expected_publication_generation"] == publication.generation
         boundary = kwargs["reviewed_preprocess_boundary"]
@@ -631,26 +590,29 @@ def _select_reviewed_channels(reviewed_channels, result):
             "XBrainLab.ui.panels.dataset.sidebar.execute_application_command",
             side_effect=execute,
         ),
-        patch("XBrainLab.ui.panels.dataset.sidebar.show_warning") as warning,
-        patch("XBrainLab.ui.panels.dataset.sidebar.show_error") as critical,
         patch.object(widget, "_show_status") as show_status,
     ):
         dialog.return_value.exec.return_value = True
         dialog.return_value.get_result.return_value = ["C3", "C4"]
         widget.open_channel_selection()
 
-    critical.assert_not_called()
-    return warning, show_status
+    return show_status
 
 
 def test_channel_selection_binds_reviewed_publication_without_false_warning(
-    reviewed_channels,
+    reviewed_channels, modal_alerts
 ):
-    widget, _, _ = reviewed_channels
-    warning, show_status = _select_reviewed_channels(
-        reviewed_channels, MagicMock(failed=False)
+    widget, _ = reviewed_channels
+    show_status = _select_reviewed_channels(
+        reviewed_channels,
+        CommandResult.success_result(
+            command_name="preprocess",
+            message="done",
+            state=None,
+            changed_state=ChangedState(),
+        ),
     )
-    warning.assert_not_called()
+    assert not modal_alerts
     show_status.assert_called_once_with("Channel selection applied")
     widget.panel.update_panel.assert_not_called()
 
@@ -658,38 +620,17 @@ def test_channel_selection_binds_reviewed_publication_without_false_warning(
 def test_channel_selection_uses_captured_channels_when_montage_settles(
     qtbot,
 ):
-    from XBrainLab.backend.application.bids_montage_preparation import (
-        MontagePreparationSnapshot,
-    )
-
     study = Study()
     raw = _minimal_raw(Path("channels.fif"), channel_names=("C3", "C4"))
     study.set_loaded_data_list([raw], force_update=True)
     widget = _study_sidebar(qtbot, study)
     service = get_application_service(study)
-    montage_status = [
-        MontagePreparationSnapshot.pending(
-            generation=1,
-            recording_paths=("channels.fif",),
-        )
-    ]
-    service.state_snapshot.montage_snapshot_provider = lambda: montage_status[0]
-    reviewed = service._view_coordinator.refresh_opportunistic()
-
-    def capture_then_settle(_context):
-        montage_status[0] = MontagePreparationSnapshot(
-            state="ready",
-            generation=1,
-            requested_recording_paths=("channels.fif",),
-        )
-        current = service._view_coordinator.refresh_opportunistic()
-        assert current.generation > reviewed.generation
-        return reviewed
+    reviewed = settle_montage_after_capture(service)
 
     with (
         patch(
             "XBrainLab.ui.panels.dataset.sidebar.get_application_view_publication",
-            side_effect=capture_then_settle,
+            return_value=reviewed,
         ),
         patch(
             "XBrainLab.ui.dialogs.dataset.channel_selection_dialog.ChannelSelectionDialog",
@@ -714,9 +655,9 @@ def test_channel_selection_uses_captured_channels_when_montage_settles(
     ids=["metadata", "prepared-preprocess", "channels", "source"],
 )
 def test_channel_selection_warns_about_changed_review(
-    reviewed_channels, stale_diagnostic, raw_change, warning_subject
+    reviewed_channels, modal_alerts, stale_diagnostic, raw_change, warning_subject
 ):
-    widget, _, publication = reviewed_channels
+    widget, publication = reviewed_channels
     state = publication.state
     if raw_change:
         state = replace(state, raw=replace(state.raw, **raw_change))
@@ -730,12 +671,15 @@ def test_channel_selection_warns_about_changed_review(
         diagnostics={stale_diagnostic: True},
     )
 
-    warning, show_status = _select_reviewed_channels(reviewed_channels, stale_result)
-    warning.assert_called_once_with(
-        widget,
-        f"{warning_subject} Changed",
-        f"Nothing was applied. Review the latest {warning_subject.lower()} and try again.",
-    )
+    show_status = _select_reviewed_channels(reviewed_channels, stale_result)
+    assert modal_alerts == [
+        (
+            widget,
+            AlertSeverity.WARNING,
+            f"{warning_subject} Changed",
+            f"Nothing was applied. Review the latest {warning_subject.lower()} and try again.",
+        )
+    ]
     show_status.assert_not_called()
 
 

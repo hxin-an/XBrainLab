@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import QWidget
 from tests.unit.ui.publication_support import PublicationPort, check_render_retry
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+    ErrorType,
     QueryStateCommand,
     get_application_service,
 )
@@ -213,12 +214,17 @@ def test_dataset_query_failure_retries_without_reporting_empty_data(
     port = _PublicationPort()
     panel = DatasetPanel(publication_port=port)
     qtbot.addWidget(panel)
-    panel.sidebar.update_sidebar = MagicMock()
     revision = port.publication.revision + 2
-    result = MagicMock(failed=True, diagnostics=diagnostics)
+    result = CommandResult.failure_result(
+        command_name="query_state",
+        message=message or "query unavailable",
+        state=None,
+        changed_state=ChangedState(),
+        error_type=ErrorType.RUNTIME,
+        recoverable=bool(message),
+        diagnostics=diagnostics,
+    )
     if message:
-        result.recoverable = True
-        result.message = message
         panel.table.setRowCount(1)
         panel.data_surface.setCurrentWidget(panel.table)
     caplog.set_level(logging.ERROR)
@@ -241,8 +247,13 @@ def test_dataset_query_failure_retries_without_reporting_empty_data(
         assert panel.data_surface.currentWidget() is panel.empty_state
         assert panel.empty_state_title.text() == "Dataset view unavailable"
 
-    result.failed = False
-    result.diagnostics = {"raw_rows": []}
+    execute.return_value = CommandResult.success_result(
+        command_name="query_state",
+        message="ok",
+        state=None,
+        changed_state=ChangedState(),
+        diagnostics={"raw_rows": []},
+    )
     qtbot.waitUntil(lambda: panel._last_application_revision == revision)
     assert panel._application_render_ledger.pending_publication is None
     assert panel.empty_state_title.text() == "No EEG data loaded"
@@ -281,7 +292,13 @@ def test_preprocess_render_uses_queued_publication_for_filtering_readiness(
         "XBrainLab.ui.panels.preprocess.sidebar.get_application_view_publication",
         lambda _context: transient,
     )
-    monkeypatch.setattr(panel, "_query_render_publication", lambda: None)
+
+    def read_render():
+        if retry:
+            raise RuntimeError("forced render retry")
+
+    retry = False
+    monkeypatch.setattr(panel, "_query_render_publication", read_render)
 
     port.publish(ready)
 
@@ -295,11 +312,7 @@ def test_preprocess_render_uses_queued_publication_for_filtering_readiness(
     assert panel.sidebar.btn_filter.isEnabled() is True
 
     pending_ready = replace(ready, revision=ready.revision + 1)
-    monkeypatch.setattr(
-        panel,
-        "_query_render_publication",
-        MagicMock(side_effect=RuntimeError("forced render retry")),
-    )
+    retry = True
     port.publish(pending_ready)
     qtbot.waitUntil(
         lambda: (

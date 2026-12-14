@@ -6,6 +6,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 
+from tests.unit.backend.application.analysis_data import gradient_maps
 from XBrainLab.backend.application.saliency_render import SaliencyRenderData
 from XBrainLab.backend.visualization.saliency_spectrogram_map import (
     SaliencySpectrogramMapViz,
@@ -19,25 +20,7 @@ from XBrainLab.ui.panels.visualization.saliency_views.spectrogram_view import (
 
 
 def _four_class_render_data() -> SaliencyRenderData:
-    rng = np.random.default_rng(43)
-    return SaliencyRenderData(
-        method="Gradient",
-        saliency_by_class={
-            label: rng.standard_normal((4, 4, 64), dtype=np.float32)
-            for label in range(4)
-        },
-        class_map=tuple((label, f"class-{label}") for label in range(4)),
-        event_ids={f"class-{label}": label for label in range(4)},
-        channel_names=("C3", "C4", "Cz", "Pz"),
-        channel_positions=(
-            (-0.04, 0.0, 0.08),
-            (0.04, 0.0, 0.08),
-            (0.0, 0.03, 0.09),
-            (0.0, -0.04, 0.07),
-        ),
-        sfreq=128.0,
-        tmin=-0.2,
-    )
+    return gradient_maps(*(f"class-{i}" for i in range(4)), seed=43)
 
 
 def _four_class_spectrogram() -> Figure:
@@ -222,6 +205,26 @@ def test_spectrogram_cache_tracks_subject_selection(qtbot, monkeypatch):
         figure.clear()
 
 
+def _attribution_axis(figure):
+    axis = figure.add_subplot(111)
+    axis.imshow(np.arange(640).reshape(4, 160), aspect="auto")
+    axis.set_xlabel("Time (s)")
+    axis.set_ylabel("Channel")
+    axis.set_title("Subject attribution")
+    return axis
+
+
+def _assert_attribution_fits(axis, renderer, physical_width, physical_height):
+    plot = axis.get_window_extent(renderer)
+    labels = axis.get_tightbbox(renderer)
+    assert plot.width >= physical_width * 0.70
+    assert plot.height >= physical_height * 0.65
+    assert labels.x0 >= -1
+    assert labels.y0 >= -1
+    assert labels.x1 <= physical_width + 1
+    assert labels.y1 <= physical_height + 1
+
+
 def test_qtagg_subplot_uses_available_area_at_native_dpi_after_resize(qtbot):
     from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import (
         BaseSaliencyView,
@@ -233,11 +236,7 @@ def test_qtagg_subplot_uses_available_area_at_native_dpi_after_resize(qtbot):
     view.show()
     qtbot.waitExposed(view)
     figure = Figure(figsize=(8, 5), dpi=100)
-    axis = figure.add_subplot(111)
-    axis.imshow(np.arange(640).reshape(4, 160), aspect="auto")
-    axis.set_xlabel("Time (s)")
-    axis.set_ylabel("Channel")
-    axis.set_title("Subject attribution")
+    axis = _attribution_axis(figure)
     assert view._replace_figure(figure)
     for width in (800, 560, 800):
         view.resize(width, 550)
@@ -248,14 +247,7 @@ def test_qtagg_subplot_uses_available_area_at_native_dpi_after_resize(qtbot):
         assert canvas.device_pixel_ratio == pytest.approx(canvas.devicePixelRatioF())
         physical_width = canvas.width() * canvas.devicePixelRatioF()
         physical_height = canvas.height() * canvas.devicePixelRatioF()
-        plot = axis.get_window_extent(renderer)
-        labels = axis.get_tightbbox(renderer)
-        assert plot.width >= physical_width * 0.70
-        assert plot.height >= physical_height * 0.65
-        assert labels.x0 >= -1
-        assert labels.y0 >= -1
-        assert labels.x1 <= physical_width + 1
-        assert labels.y1 <= physical_height + 1
+        _assert_attribution_fits(axis, renderer, physical_width, physical_height)
 
 
 @pytest.mark.parametrize("pixel_ratio", (1.0, 1.25, 1.5, 2.0))
@@ -263,23 +255,12 @@ def test_agg_subplot_preserves_plot_area_at_scaled_pixel_ratio(pixel_ratio):
     figure = Figure(figsize=(8, 5), dpi=100)
     canvas = FigureCanvasAgg(figure)
     canvas._set_device_pixel_ratio(pixel_ratio)
-    axis = figure.add_subplot(111)
-    axis.imshow(np.arange(640).reshape(4, 160), aspect="auto")
-    axis.set_xlabel("Time (s)")
-    axis.set_ylabel("Channel")
-    axis.set_title("Subject attribution")
+    axis = _attribution_axis(figure)
     for width_inches in (8.0, 5.6, 8.0):
         figure.set_size_inches(width_inches, 5.5, forward=False)
         fit_figure_subplots_to_canvas(figure, canvas)
         canvas.draw()
         renderer = canvas.get_renderer()
         physical_width, physical_height = figure.get_size_inches() * figure.dpi
-        plot = axis.get_window_extent(renderer)
-        labels = axis.get_tightbbox(renderer)
-        assert plot.width >= physical_width * 0.70
-        assert plot.height >= physical_height * 0.65
-        assert labels.x0 >= -1
-        assert labels.y0 >= -1
-        assert labels.x1 <= physical_width + 1
-        assert labels.y1 <= physical_height + 1
+        _assert_attribution_fits(axis, renderer, physical_width, physical_height)
     figure.clear()

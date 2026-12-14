@@ -18,7 +18,8 @@ from PyQt6.QtWidgets import QWidget
 
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
-    settle_reviewed_montage,
+    _reviewed_boundary,
+    settle_montage_after_capture,
 )
 from XBrainLab.backend.application import (
     ApplicationViewPublication,
@@ -230,19 +231,10 @@ def test_saved_preview_callback_resolves_current_desktop_service():
 
 def test_ui_capability_helper_returns_application_policy(qtbot):
     study = Study()
-    widget = QWidget()
-    main_window = MagicMock()
-    main_window.study = study
-    cast(Any, widget).main_window = main_window
-    qtbot.addWidget(widget)
-
+    widget = _study_widget(qtbot, study)
     ui_capability = get_command_capability(widget, CommandName.TRAIN)
     backend_capability = (
-        get_application_service(study)
-        .get_capabilities()
-        .get(
-            CommandName.TRAIN,
-        )
+        get_application_service(study).get_capabilities().get(CommandName.TRAIN)
     )
 
     assert ui_capability is not None
@@ -432,22 +424,22 @@ def test_ui_capability_helper_ignores_non_product_study(qtbot):
     assert get_command_capability(widget, CommandName.TRAIN) is None
 
 
-def test_application_publication_read_failure_fails_closed(qtbot):
-    widget = QWidget()
-    qtbot.addWidget(widget)
-    runtime = _ApplicationRuntimeFake()
-    runtime.get_view_publication = MagicMock(
-        side_effect=RuntimeError("authoritative publication unavailable")
-    )
+def test_application_publication_read_failure_fails_closed(qtbot, monkeypatch):
+    study = Study()
+    widget = _study_widget(qtbot, study)
+    service = get_application_service(study)
+
+    def unavailable():
+        raise RuntimeError("authoritative publication unavailable")
+
+    monkeypatch.setattr(service, "get_view_publication", unavailable)
 
     publication = application_capabilities.get_application_view_publication(
         widget,
-        runtime=runtime,
     )
     capability = get_command_capability(
         widget,
         CommandName.TRAIN,
-        runtime=runtime,
     )
 
     assert publication is None
@@ -457,8 +449,7 @@ def test_application_publication_read_failure_fails_closed(qtbot):
 def test_invalid_application_publication_shape_fails_closed(qtbot):
     widget = QWidget()
     qtbot.addWidget(widget)
-    runtime = _ApplicationRuntimeFake()
-    runtime.get_view_publication = MagicMock(return_value={"verified": True})
+    runtime = _ApplicationRuntimeFake(publication=cast(Any, {"verified": True}))
 
     publication = application_capabilities.get_application_view_publication(
         widget,
@@ -466,13 +457,14 @@ def test_invalid_application_publication_shape_fails_closed(qtbot):
     )
 
     assert publication is None
+    assert runtime.publication_reads == 1
 
 
 def test_epoch_dialog_context_delegates_one_typed_runtime_read(qtbot):
     widget = QWidget()
     qtbot.addWidget(widget)
     expected = EpochDialogContext(
-        capability=MagicMock(),
+        capability=CommandCapability(CommandName.CREATE_EPOCH.value, True),
         epoch_handoff={"ready": True},
         epoch_setup={"available_events": [{"name": "Left hand", "count": 2}]},
         publication_generation=7,
@@ -510,15 +502,21 @@ def test_training_model_signal_context_delegates_detached_runtime_read(qtbot):
     assert runtime.commands == []
 
 
-def test_epoch_dialog_context_returns_typed_unavailable_on_runtime_error(qtbot):
-    widget = QWidget()
-    qtbot.addWidget(widget)
-    runtime = _ApplicationRuntimeFake()
-    runtime.get_epoch_dialog_context = MagicMock(
-        side_effect=RuntimeError("authoritative context read failed")
-    )
+def test_epoch_dialog_context_returns_typed_unavailable_on_runtime_error(
+    qtbot, monkeypatch
+):
+    study = Study()
+    widget = _study_widget(qtbot, study)
+    service = get_application_service(study)
+    reads = []
 
-    context = get_epoch_dialog_context(widget, runtime=runtime)
+    def unavailable():
+        reads.append(True)
+        raise RuntimeError("authoritative context read failed")
+
+    monkeypatch.setattr(service, "get_epoch_dialog_context", unavailable)
+
+    context = get_epoch_dialog_context(widget)
 
     assert isinstance(context, EpochDialogContext)
     assert context.usable is False
@@ -528,19 +526,18 @@ def test_epoch_dialog_context_returns_typed_unavailable_on_runtime_error(qtbot):
     assert context.unavailable_reason == PUBLIC_VIEW_UNAVAILABLE_MESSAGE
     with pytest.raises(PreconditionError, match=PUBLIC_VIEW_UNAVAILABLE_MESSAGE):
         context.require_usable()
-    runtime.get_epoch_dialog_context.assert_called_once_with()
+    assert reads == [True]
 
 
 def test_epoch_dialog_context_rejects_invalid_runtime_value(qtbot):
     widget = QWidget()
     qtbot.addWidget(widget)
-    runtime = _ApplicationRuntimeFake()
-    runtime.get_epoch_dialog_context = MagicMock(return_value={"usable": True})
+    runtime = _ApplicationRuntimeFake(epoch_dialog_context=cast(Any, {"usable": True}))
 
     context = get_epoch_dialog_context(widget, runtime=runtime)
 
     assert context.usable is False
-    runtime.get_epoch_dialog_context.assert_called_once_with()
+    assert runtime.epoch_dialog_context_reads == 1
 
 
 def test_epoch_dialog_context_resolves_runtime_before_service_is_cached(
@@ -559,16 +556,21 @@ def test_epoch_dialog_context_resolves_runtime_before_service_is_cached(
         usable=True,
         unavailable_reason=None,
     )
-    read_context = MagicMock(return_value=expected)
-    service = SimpleNamespace(get_epoch_dialog_context=read_context)
-    locate_service = MagicMock(return_value=service)
+    service = _ApplicationRuntimeFake(epoch_dialog_context=expected)
+    requests = []
+
+    def locate_service(owner, /):
+        requests.append(owner)
+        return service
+
+    assert get_initialized_application_service(study) is None
     monkeypatch.setattr(application_runtime, "get_application_service", locate_service)
 
     context = get_epoch_dialog_context(widget)
 
     assert context is expected
-    locate_service.assert_called_once_with(study)
-    read_context.assert_called_once_with()
+    assert requests == [study]
+    assert service.epoch_dialog_context_reads == 1
 
 
 def test_execute_application_command_forwards_expected_publication_generation(
@@ -581,11 +583,15 @@ def test_execute_application_command_forwards_expected_publication_generation(
     widget = _study_widget(qtbot, study)
     command = QueryStateCommand()
     result = _query_result()
-    service = SimpleNamespace(execute=MagicMock(return_value=result))
+    calls = []
+
+    def execute(received, /, *, expected_publication_generation):
+        calls.append((received, expected_publication_generation))
+        return result
+
+    service = SimpleNamespace(execute=execute)
     monkeypatch.setattr(
-        application_runtime,
-        "get_application_service",
-        MagicMock(return_value=service),
+        application_runtime, "get_application_service", lambda _study: service
     )
 
     observed = execute_application_command(
@@ -595,9 +601,7 @@ def test_execute_application_command_forwards_expected_publication_generation(
     )
 
     assert observed is result
-    service.execute.assert_called_once()
-    assert service.execute.call_args.args == (command,)
-    assert service.execute.call_args.kwargs["expected_publication_generation"] == 37
+    assert calls == [(command, 37)]
 
 
 def test_execute_application_command_preserves_reviewed_preprocess_boundary(qtbot):
@@ -606,7 +610,7 @@ def test_execute_application_command_preserves_reviewed_preprocess_boundary(qtbo
     study.set_loaded_data_list([raw], force_update=True)
     widget = _study_widget(qtbot, study)
     service = get_application_service(study)
-    reviewed_boundary = settle_reviewed_montage(service)
+    reviewed_boundary = _reviewed_boundary(settle_montage_after_capture(service))
 
     result = execute_application_command(
         widget,
@@ -633,20 +637,10 @@ def test_ui_stale_publication_rejection_does_not_execute_handler(qtbot):
     widget = _study_widget(qtbot, study)
     service = get_application_service(study)
     reviewed_publication = service.get_view_publication()
-    changed_state = replace(
-        reviewed_publication.state,
-        pipeline_stage="raw_loaded",
-        raw=replace(reviewed_publication.state.raw, loaded=True, count=1),
-        active_dataset=replace(
-            reviewed_publication.state.active_dataset,
-            has_raw_data=True,
-        ),
-    )
-    cast(Any, service).state_snapshot.build = MagicMock(
-        return_value=changed_state,
-    )
-    handler = MagicMock(return_value="Session reset.")
-    cast(Any, service)._command_handlers[CommandName.RESET_SESSION] = handler
+    raw = _minimal_raw(Path("stale.fif"), channel_names=("C3", "C4"))
+    study.set_loaded_data_list([raw], force_update=True)
+    handler = MagicMock(wraps=service._command_handlers[CommandName.RESET_SESSION])
+    service._command_handlers[CommandName.RESET_SESSION] = handler
     service.get_state()
     current_publication = service.get_view_publication()
 
@@ -666,6 +660,7 @@ def test_ui_stale_publication_rejection_does_not_execute_handler(qtbot):
         current_publication.generation
     )
     handler.assert_not_called()
+    assert study.loaded_data_list == [raw]
 
 
 def test_ui_state_query_uses_unified_application_command_surface(
@@ -693,11 +688,19 @@ def test_ui_state_query_uses_unified_application_command_surface(
     assert runtime.commands == [QueryStateCommand(query="state")]
 
 
+@pytest.mark.parametrize("deleted", [False, True])
 def test_execute_application_command_async_runs_service_off_gui_call_stack(
     qtbot,
+    deleted,
     monkeypatch,
 ):
-    widget, busy_states = _busy_widget(qtbot)
+    if deleted:
+        widget = QWidget()
+        cast(Any, widget).main_window = SimpleNamespace(study=Study())
+        busy_states: list[bool] = []
+        cast(Any, widget).set_busy = busy_states.append
+    else:
+        widget, busy_states = _busy_widget(qtbot)
     result = _query_result(raw_changed=True)
     callbacks: list[CommandResult] = []
     started_workers = _capture_queued_workers(monkeypatch)
@@ -718,12 +721,15 @@ def test_execute_application_command_async_runs_service_off_gui_call_stack(
     assert application_command_registry().active_count(widget) == 1
     assert runtime.begun_operations == [("operation-1", QueryStateCommand())]
 
+    if deleted:
+        widget.deleteLater()
+        qtbot.waitUntil(lambda: sip.isdeleted(widget), timeout=1000)
     started_workers[0].run()
 
-    assert callbacks == [result]
+    assert callbacks == ([] if deleted else [result])
     assert runtime.commands == [QueryStateCommand()]
     assert runtime.publication_reads == 0
-    assert busy_states == [True, False]
+    assert busy_states == ([True] if deleted else [True, False])
     assert application_command_registry().active_count(widget) == 0
     assert runtime.operation_ids == ["operation-1"]
 
@@ -758,13 +764,58 @@ def test_async_operation_identity_is_visible_and_cancel_uses_runtime(
     assert runtime.operation_ids == ["operation-1"]
 
 
-def test_async_preprocess_uses_python_owned_worker_instead_of_qt_pool(
-    qtbot,
-    monkeypatch,
+def _check_python_worker(
+    qtbot, monkeypatch, command, result, thread_name, *, check_heartbeat=False
 ):
-    widget = QWidget()
-    qtbot.addWidget(widget)
-    cast(Any, widget).set_busy = lambda _busy: None
+    widget, busy = _busy_widget(qtbot)
+
+    def unexpected_pool():
+        pytest.fail(f"{thread_name} used the Qt thread pool")
+
+    monkeypatch.setattr(
+        async_command_runner.QThreadPool, "globalInstance", unexpected_pool
+    )
+    release = threading.Event()
+    threads: list[threading.Thread] = []
+    callbacks: list[CommandResult] = []
+
+    def execute(received_command: Command) -> CommandResult:
+        assert received_command is command
+        threads.append(threading.current_thread())
+        if check_heartbeat and not release.wait(timeout=1.0):
+            raise TimeoutError("training admission was not released")
+        return result
+
+    try:
+        assert (
+            execute_application_command_async(
+                widget,
+                command,
+                on_result=callbacks.append,
+                runtime=_ApplicationRuntimeFake(execute=execute),
+            )
+            is True
+        )
+        if check_heartbeat:
+            qtbot.waitUntil(lambda: len(threads) == 1, timeout=1_000)
+            QCoreApplication.instance().processEvents()
+            heartbeat: list[bool] = []
+            QTimer.singleShot(0, lambda: heartbeat.append(True))
+            qtbot.waitUntil(lambda: heartbeat == [True], timeout=1_000)
+            assert callbacks == []
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: callbacks == [result], timeout=2_000)
+    [worker] = threads
+    assert worker is not threading.main_thread()
+    assert worker.name == thread_name
+    assert busy == [True, False]
+    assert application_command_registry().active_count(widget) == 0
+
+
+def test_async_preprocess_uses_python_owned_worker_instead_of_qt_pool(
+    qtbot, monkeypatch
+):
     command = PreprocessCommand(
         operation=PreprocessOperation.BANDPASS,
         low_freq=1.0,
@@ -776,42 +827,12 @@ def test_async_preprocess_uses_python_owned_worker_instead_of_qt_pool(
         state=None,
         changed_state=ChangedState(preprocessed_changed=True),
     )
-    execution_threads: list[threading.Thread] = []
-    callbacks: list[CommandResult] = []
-
-    def execute(received_command: Command) -> CommandResult:
-        assert received_command is command
-        execution_threads.append(threading.current_thread())
-        return result
-
-    monkeypatch.setattr(
-        async_command_runner.QThreadPool,
-        "globalInstance",
-        MagicMock(side_effect=AssertionError("preprocess used the Qt thread pool")),
-    )
-
-    started = execute_application_command_async(
-        widget,
-        command,
-        on_result=callbacks.append,
-        runtime=_ApplicationRuntimeFake(execute=execute),
-    )
-
-    assert started is True
-    qtbot.waitUntil(lambda: callbacks == [result], timeout=2_000)
-    assert len(execution_threads) == 1
-    assert execution_threads[0] is not threading.main_thread()
-    assert execution_threads[0].name == "XBrainLab-preprocess"
-    assert application_command_registry().active_count(widget) == 0
+    _check_python_worker(qtbot, monkeypatch, command, result, "XBrainLab-preprocess")
 
 
 def test_async_training_uses_python_owned_worker_and_keeps_gui_responsive(
-    qtbot,
-    monkeypatch,
+    qtbot, monkeypatch
 ):
-    widget = QWidget()
-    qtbot.addWidget(widget)
-    cast(Any, widget).set_busy = lambda _busy: None
     command = TrainCommand(confirmed=True, append=False)
     result = CommandResult.success_result(
         command_name=command.name.value,
@@ -819,41 +840,14 @@ def test_async_training_uses_python_owned_worker_and_keeps_gui_responsive(
         state=None,
         changed_state=ChangedState(training_changed=True),
     )
-    release_execution = threading.Event()
-    execution_threads: list[threading.Thread] = []
-    callbacks: list[CommandResult] = []
-    heartbeat: list[bool] = []
-
-    def execute(received_command: Command) -> CommandResult:
-        assert received_command is command
-        execution_threads.append(threading.current_thread())
-        if not release_execution.wait(timeout=1.0):
-            raise TimeoutError("training admission was not released")
-        return result
-
-    monkeypatch.setattr(
-        async_command_runner.QThreadPool,
-        "globalInstance",
-        MagicMock(side_effect=AssertionError("training used the Qt thread pool")),
-    )
-
-    started = execute_application_command_async(
-        widget,
+    _check_python_worker(
+        qtbot,
+        monkeypatch,
         command,
-        on_result=callbacks.append,
-        runtime=_ApplicationRuntimeFake(execute=execute),
+        result,
+        "XBrainLab-training-start",
+        check_heartbeat=True,
     )
-
-    assert started is True
-    qtbot.waitUntil(lambda: len(execution_threads) == 1, timeout=1_000)
-    QCoreApplication.instance().processEvents()
-    QTimer.singleShot(0, lambda: heartbeat.append(True))
-    qtbot.waitUntil(lambda: heartbeat == [True], timeout=1_000)
-    release_execution.set()
-    qtbot.waitUntil(lambda: callbacks == [result], timeout=2_000)
-    assert execution_threads[0] is not threading.main_thread()
-    assert execution_threads[0].name == "XBrainLab-training-start"
-    assert application_command_registry().active_count(widget) == 0
 
 
 def test_execute_application_command_async_forwards_expected_publication_generation(
@@ -966,7 +960,7 @@ def test_real_worker_command_mismatch_fails_handoff_once(qtbot) -> None:
     widget = QWidget()
     qtbot.addWidget(widget)
     terminal = []
-    screen_callback = MagicMock()
+    screen_results = []
     mismatched = CommandResult.success_result(
         command_name="configure_dataset_split",
         message="Unexpected dataset result.",
@@ -984,7 +978,7 @@ def test_real_worker_command_mismatch_fails_handoff_once(qtbot) -> None:
         started = execute_application_command_async(
             widget,
             QueryStateCommand(),
-            on_result=screen_callback,
+            on_result=screen_results.append,
             runtime=runtime,
         )
 
@@ -997,7 +991,7 @@ def test_real_worker_command_mismatch_fails_handoff_once(qtbot) -> None:
 
     assert len(terminal) == 1
     assert terminal[0].status is InteractionCompletionStatus.FAILED
-    screen_callback.assert_not_called()
+    assert screen_results == []
 
 
 def test_async_worker_ownership_is_released_only_after_finished(qtbot, monkeypatch):
@@ -1129,40 +1123,6 @@ def test_async_pool_failure_releases_all_ui_ownership(qtbot, monkeypatch, failur
     assert runtime.failed_operations == [
         ("operation-1", "The interface worker could not be scheduled."),
     ]
-
-
-def test_execute_application_command_async_ignores_result_after_widget_deleted(
-    qtbot,
-    monkeypatch,
-):
-    study = Study()
-    widget = QWidget()
-    cast(Any, widget).main_window = SimpleNamespace(study=study)
-    busy_states: list[bool] = []
-    cast(Any, widget).set_busy = lambda busy: busy_states.append(bool(busy))
-    result = _query_result(raw_changed=True)
-    callbacks: list[CommandResult] = []
-    started_workers = _capture_queued_workers(monkeypatch)
-
-    runtime = _ApplicationRuntimeFake(execute=lambda _command: result)
-
-    started = execute_application_command_async(
-        widget,
-        QueryStateCommand(),
-        on_result=callbacks.append,
-        runtime=runtime,
-    )
-    assert started is True
-
-    widget.deleteLater()
-    qtbot.waitUntil(lambda: sip.isdeleted(widget), timeout=1_000)
-    started_workers[0].run()
-
-    assert busy_states == [True]
-    assert callbacks == []
-    assert runtime.commands == [QueryStateCommand()]
-    assert runtime.publication_reads == 0
-    assert application_command_registry().active_count(widget) == 0
 
 
 @pytest.mark.parametrize("teardown", ["delete", "window_closing"])

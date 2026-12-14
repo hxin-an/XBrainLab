@@ -306,12 +306,10 @@ def test_saliency_render_coalesces_queued_requests_to_latest(qtbot):
     assert view._render_cleanup_owner.active_worker is None
 
 
-def test_close_does_not_wait_for_render_and_late_figure_is_closed(qtbot):
-    view = BaseSaliencyView()
-    qtbot.addWidget(view)
+@pytest.fixture
+def delayed_figure():
     figure_created = threading.Event()
     release_render = threading.Event()
-    pending_started = threading.Event()
     rendered_figure_ref: list[weakref.ReferenceType[Figure]] = []
     published: list[Figure] = []
 
@@ -323,9 +321,25 @@ def test_close_does_not_wait_for_render_and_late_figure_is_closed(qtbot):
         assert release_render.wait(timeout=3.0)
         return figure
 
-    with patch.object(view, "_replace_figure", side_effect=published.append):
-        view._render_figure_async(render, error_context="close")
+    def start(view, context):
+        view._render_figure_async(render, error_context=context)
         assert figure_created.wait(timeout=1.0)
+
+    try:
+        yield start, release_render, rendered_figure_ref, published
+    finally:
+        release_render.set()
+
+
+def test_close_does_not_wait_for_render_and_late_figure_is_closed(
+    qtbot, delayed_figure
+):
+    render, release_render, rendered_figure_ref, published = delayed_figure
+    view = BaseSaliencyView()
+    qtbot.addWidget(view)
+    pending_started = threading.Event()
+    with patch.object(view, "_replace_figure", side_effect=published.append):
+        render(view, "close")
         view._render_figure_async(
             lambda: pending_started.set() or Figure(),
             error_context="pending",
@@ -355,28 +369,15 @@ def test_close_does_not_wait_for_render_and_late_figure_is_closed(qtbot):
     assert not pending_started.is_set()
 
 
-def test_qt_teardown_drops_late_result_and_releases_figure(qtbot):
+def test_qt_teardown_drops_late_result_and_releases_figure(qtbot, delayed_figure):
+    render, release_render, rendered_figure_ref, published = delayed_figure
     view = BaseSaliencyView()
-    figure_created = threading.Event()
-    release_render = threading.Event()
-    rendered_figure_ref: list[weakref.ReferenceType[Figure]] = []
-    published: list[Figure] = []
-
-    def render() -> Figure:
-        figure = Figure()
-        figure.add_subplot(111)
-        rendered_figure_ref.append(weakref.ref(figure))
-        figure_created.set()
-        assert release_render.wait(timeout=3.0)
-        return figure
-
     with patch.object(
         BaseSaliencyView,
         "_replace_figure",
         side_effect=published.append,
     ):
-        view._render_figure_async(render, error_context="delete")
-        assert figure_created.wait(timeout=1.0)
+        render(view, "delete")
         owner = view._render_cleanup_owner
         assert owner.thread() is view.thread()
         worker = owner.active_worker
@@ -657,30 +658,30 @@ def test_saliency_render_start_failure_is_actionable_released_and_retryable(
     """A setup failure must not strand the 2D view in its loading state."""
     view = BaseSaliencyView()
     qtbot.addWidget(view)
-    original_worker = base_saliency_view.Worker
 
-    if failure_stage == "constructor":
+    with monkeypatch.context() as failure:
+        if failure_stage == "constructor":
 
-        def fail_worker(*_args, **_kwargs):
-            raise RuntimeError("worker construction failed")
+            def fail_worker(*_args, **_kwargs):
+                raise RuntimeError("worker construction failed")
 
-        monkeypatch.setattr(base_saliency_view, "Worker", fail_worker)
-    else:
+            failure.setattr(base_saliency_view, "Worker", fail_worker)
+        else:
 
-        class FailingPool:
-            def start(self, _worker):
-                raise RuntimeError("thread pool start failed")
+            class FailingPool:
+                def start(self, _worker):
+                    raise RuntimeError("thread pool start failed")
 
-            def clear(self) -> None:
-                pass
+                def clear(self) -> None:
+                    pass
 
-        monkeypatch.setattr(
-            view._render_cleanup_owner,
-            "_thread_pool",
-            FailingPool(),
-        )
+            failure.setattr(
+                view._render_cleanup_owner,
+                "_thread_pool",
+                FailingPool(),
+            )
 
-    view._render_figure_async(lambda: Figure(), error_context="test")
+        view._render_figure_async(lambda: Figure(), error_context="test")
 
     assert view._render_cleanup_owner.active_worker is None
     assert "Rendering saliency..." not in view.error_label.text()
@@ -688,21 +689,7 @@ def test_saliency_render_start_failure_is_actionable_released_and_retryable(
     assert "RuntimeError" not in view.error_label.text()
     assert "Try again" in view.error_label.text()
 
-    class RunningPool:
-        def start(self, worker):
-            worker.run()
-
-        def clear(self) -> None:
-            pass
-
     rendered = Figure()
-    monkeypatch.setattr(base_saliency_view, "Worker", original_worker)
-    monkeypatch.setattr(
-        view._render_cleanup_owner,
-        "_thread_pool",
-        RunningPool(),
-    )
-
     view._render_figure_async(lambda: rendered, error_context="retry")
 
     qtbot.waitUntil(lambda: view.fig is rendered, timeout=1_000)

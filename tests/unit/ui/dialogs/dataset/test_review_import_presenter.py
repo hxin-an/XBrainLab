@@ -131,6 +131,11 @@ def test_needs_confirmation_decision_with_blocked_action_fails_closed():
     )
 
 
+_BLOCKED_SUBMISSION = SubmissionProjection(
+    can_submit_for_backend_review=False, recheck_kind=None
+)
+
+
 @pytest.mark.parametrize(
     ("facts", "expected"),
     [
@@ -143,10 +148,7 @@ def test_needs_confirmation_decision_with_blocked_action_fails_closed():
         ),
         (
             _submission_facts(has_unresolved_required_decisions=True),
-            SubmissionProjection(
-                can_submit_for_backend_review=False,
-                recheck_kind=None,
-            ),
+            _BLOCKED_SUBMISSION,
         ),
         (
             _submission_facts(
@@ -164,10 +166,7 @@ def test_needs_confirmation_decision_with_blocked_action_fails_closed():
                 decision="blocked",
                 has_complete_remap_choices=False,
             ),
-            SubmissionProjection(
-                can_submit_for_backend_review=False,
-                recheck_kind=None,
-            ),
+            _BLOCKED_SUBMISSION,
         ),
         (
             _submission_facts(
@@ -185,10 +184,7 @@ def test_needs_confirmation_decision_with_blocked_action_fails_closed():
                 event_values_ready_for_recheck=True,
                 has_unresolved_required_decisions=True,
             ),
-            SubmissionProjection(
-                can_submit_for_backend_review=False,
-                recheck_kind=None,
-            ),
+            _BLOCKED_SUBMISSION,
         ),
         (
             _submission_facts(

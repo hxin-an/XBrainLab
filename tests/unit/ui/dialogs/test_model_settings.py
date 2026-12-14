@@ -576,6 +576,11 @@ class TestModelSettingsInit:
         assert dialog.btn_cancel.icon().isNull()
         assert dialog.btn_activate.icon().isNull()
 
+    @staticmethod
+    def _assert_footer_fits(dialog):
+        for button in (dialog.btn_activate, dialog.btn_cancel):
+            assert dialog.rect().contains(button.mapTo(dialog, button.rect().center()))
+
     def test_collapsed_settings_fit_all_primary_controls_before_scrolling(
         self,
         dialog,
@@ -592,12 +597,7 @@ class TestModelSettingsInit:
                 dialog.advanced_toggle.rect().center(),
             )
         )
-        assert dialog.rect().contains(
-            dialog.btn_activate.mapTo(dialog, dialog.btn_activate.rect().center())
-        )
-        assert dialog.rect().contains(
-            dialog.btn_cancel.mapTo(dialog, dialog.btn_cancel.rect().center())
-        )
+        self._assert_footer_fits(dialog)
 
     def test_dialog_supports_reasonable_resize_without_fixed_geometry(
         self,
@@ -682,12 +682,7 @@ class TestModelSettingsInit:
                 dialog.max_tokens_spin.rect().center(),
             )
         )
-        assert dialog.rect().contains(
-            dialog.btn_activate.mapTo(dialog, dialog.btn_activate.rect().center())
-        )
-        assert dialog.rect().contains(
-            dialog.btn_cancel.mapTo(dialog, dialog.btn_cancel.rect().center())
-        )
+        self._assert_footer_fits(dialog)
 
     def test_collapsing_advanced_restores_primary_content_to_viewport(
         self,

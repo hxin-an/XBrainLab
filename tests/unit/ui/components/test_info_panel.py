@@ -6,6 +6,7 @@ from PyQt6.QtCore import QRect, Qt
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import QVBoxLayout, QWidget
 
+from tests.summary_data import EXPECTED_SUMMARY_LABELS
 from XBrainLab.ui.components.info_panel import AggregateInfoPanel, SidebarScrollArea
 from XBrainLab.ui.components.info_panel_service import summary_values
 from XBrainLab.ui.styles.theme import Theme
@@ -54,23 +55,10 @@ def test_init(panel):
     )
     assert panel.table.textElideMode() is Qt.TextElideMode.ElideRight
     assert panel.table.wordWrap() is True
-    assert [
-        panel.table.item(row, 0).text() for row in range(panel.table.rowCount())
-    ] == [
-        "Type",
-        "EEG files",
-        "Subjects",
-        "Sessions",
-        "Epochs",
-        "Events",
-        "Channels",
-        "Sample rate",
-        "Epoch start",
-        "Epoch length",
-        "High pass",
-        "Low pass",
-        "Classes",
-    ]
+    assert (
+        tuple(panel.table.item(row, 0).text() for row in range(panel.table.rowCount()))
+        == EXPECTED_SUMMARY_LABELS
+    )
 
 
 def test_empty_summary_keeps_fixed_table_skeleton_at_compact_high_dpi_width(

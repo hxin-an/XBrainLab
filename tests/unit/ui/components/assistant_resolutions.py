@@ -12,8 +12,8 @@ from XBrainLab.llm.agent.ui_handoff import (
 )
 
 
-def cancelled_confirmation() -> AgentConfirmationResolution:
-    request = AgentConfirmationRequest.for_action(
+def reset_request() -> AgentConfirmationRequest:
+    return AgentConfirmationRequest.for_action(
         command_name="reset_preprocess",
         params={},
         action_label="Clear dataset",
@@ -21,8 +21,11 @@ def cancelled_confirmation() -> AgentConfirmationResolution:
         destructive=True,
         publication_generation=1,
     )
+
+
+def cancelled_confirmation() -> AgentConfirmationResolution:
     return AgentConfirmationResolution.for_request(
-        request,
+        reset_request(),
         status=AgentConfirmationResolutionStatus.CANCELLED,
     )
 

@@ -19,16 +19,17 @@ from XBrainLab.ui.dialogs.dataset.converted_label_table_dialog import (
 
 from .controls import (
     _bids_events,
-    _bids_scan,
     _event,
     _gdf_scan,
     _group_text,
+    _interval_preview,
     _make_dialog,
     _metadata,
     _onset_table,
     _show_step,
     _show_wizard,
     _single_issue,
+    _single_run_bids_scan,
     _source_scan,
     _visible_group_titles,
     _visible_step_text,
@@ -978,23 +979,8 @@ def test_load_labels_removing_bids_events_refreshes_active_bids_state(qtbot):
     events_path = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_bids_scan(
-            ["/tmp/source/sub-01_task-mi_run-01_raw.fif"],
-            [events_path],
-            subjects=["01"],
-            tasks=["mi"],
-            runs=["01"],
-        ),
-        preview={
-            "label_carrier_preview": [
-                _bids_events(
-                    events_path,
-                    bids_event_columns=["onset", "duration", "trial_type"],
-                    selected_duration_field="duration",
-                    placement_method="interval",
-                ),
-            ],
-        },
+        scan_result=_single_run_bids_scan(events_path),
+        preview=_interval_preview(events_path),
         decision="needs_confirmation",
     )
     _open_labels(qtbot, dialog)

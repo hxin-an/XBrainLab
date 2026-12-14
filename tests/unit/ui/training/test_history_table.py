@@ -152,18 +152,14 @@ def test_test_accuracy_distinguishes_pending_unavailable_and_completed(
     assert history_table.item(2, 9).text() == "87.50%"
 
 
-def test_key_columns_expand_for_group_run_model_and_status_text(
-    history_table,
-    qtbot,
-):
-    history_table.resize(640, 320)
+def _show_completed_run(history_table, qtbot, *, width, group, run):
+    history_table.resize(width, 320)
     history_table.show()
-
     history_table.update_history(
         [
             _history_row(
-                group_name="Motor imagery group 01",
-                run_name="Repeated run 12",
+                group_name=group,
+                run_name=run,
                 model_name="ShallowConvNet",
                 status="Completed",
                 epoch=12,
@@ -172,6 +168,19 @@ def test_key_columns_expand_for_group_run_model_and_status_text(
         ]
     )
     qtbot.wait(0)
+
+
+def test_key_columns_expand_for_group_run_model_and_status_text(
+    history_table,
+    qtbot,
+):
+    _show_completed_run(
+        history_table,
+        qtbot,
+        width=640,
+        group="Motor imagery group 01",
+        run="Repeated run 12",
+    )
 
     for column in (0, 1, 2, 3):
         item = history_table.item(0, column)
@@ -188,21 +197,7 @@ def test_standard_history_width_keeps_all_metrics_reachable(
     history_table,
     qtbot,
 ):
-    history_table.resize(980, 320)
-    history_table.show()
-    history_table.update_history(
-        [
-            _history_row(
-                group_name="Group 01",
-                run_name="Run 01",
-                model_name="ShallowConvNet",
-                status="Completed",
-                epoch=12,
-                max_epochs=12,
-            )
-        ]
-    )
-    qtbot.wait(0)
+    _show_completed_run(history_table, qtbot, width=980, group="Group 01", run="Run 01")
 
     scrollbar = history_table.horizontalScrollBar()
     last_index = history_table.model().index(0, history_table.columnCount() - 1)

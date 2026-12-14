@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from tests.interpretation_choices import embedded_run_choices
 from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
     DataInterpretationPreviewDialog,
 )
@@ -20,9 +21,11 @@ from .controls import (
     _bids_events,
     _bids_scan,
     _click_button,
+    _embedded_choices,
     _event,
     _external_labels_dialog,
     _gdf_scan,
+    _interval_preview,
     _label_text,
     _make_dialog,
     _mat_trials,
@@ -32,6 +35,7 @@ from .controls import (
     _show_step,
     _show_wizard,
     _single_issue,
+    _single_run_bids_scan,
     _source_scan,
     _validation_decision,
     _visible_class_editors,
@@ -414,20 +418,7 @@ def _embedded_event_dialog(qtbot, *, mapped=True):
             "Match Labels",
             "Confirm which EEG events become training labels.",
         ),
-        choices={
-            "label_carrier": "embedded_events",
-            "internal_event_selection": {
-                "label_event_codes": ["769", "770"],
-                "not_label_event_codes": ["768"],
-                "class_map": {"769": "left", "770": "right"},
-            },
-            "event_roles": {
-                "769": "class label",
-                "770": "class label",
-                "768": "not a label",
-            },
-            "class_map": {"769": "left", "770": "right"},
-        },
+        choices=_embedded_choices(),
     )
     dialog.show()
     _show_step(dialog, "Match Labels", qtbot)
@@ -556,17 +547,7 @@ def test_cancelled_physionet_revalidation_restores_staged_event_draft(qtbot):
     """A cancelled recheck must render the exact T1/T2 draft over its baseline."""
     source = "/tmp/physionet-eegmmidb-S008R04.edf"
     class_map = {"T1": "left fist", "T2": "right fist"}
-    staged_choices = {
-        "label_carrier": "embedded_events",
-        "class_map": class_map,
-        "internal_event_selection": {
-            "label_event_codes": ["T1", "T2"],
-            "class_map": class_map,
-        },
-        "run_event_mappings": {
-            Path(source).name: class_map,
-        },
-    }
+    staged_choices = embedded_run_choices(Path(source).name, class_map)
     dialog = _make_dialog(
         qtbot,
         scan_result=_source_scan([source], source=source),
@@ -939,7 +920,7 @@ def test_bids_present_sidecar_without_selected_field_levels_requests_class_revie
     )
 
 
-def test_bids_value_decisions_are_returned_to_backend_choices(qtbot):
+def test_bids_value_decisions_are_returned_to_backend_choices(qtbot, monkeypatch):
     events_path = "/tmp/source/sub-01_task-mi_events.tsv"
     dialog = _bids_value_dialog(
         qtbot,
@@ -958,17 +939,26 @@ def test_bids_value_decisions_are_returned_to_backend_choices(qtbot):
         assert not dialog.rule_use_as_combo.isVisibleTo(dialog)
 
     assert dialog.event_value_editor is not None
-    dialog.event_value_editor.set_value_decision(
-        "left",
-        role="stimulus",
-        use="class",
-        class_name="Left hand",
-    )
-    dialog.event_value_editor.set_value_decision(
-        "button_press",
-        role="response",
-        use="ignore",
-    )
+    _show_step(dialog, "Match Labels", qtbot)
+    with monkeypatch.context() as hidden:
+        hidden.setattr(
+            dialog,
+            "_refresh_review",
+            lambda *_: pytest.fail("Rebuilt a hidden review while editing labels"),
+        )
+        dialog.event_value_editor.set_value_decision(
+            "left",
+            role="stimulus",
+            use="class",
+            class_name="Left hand",
+        )
+        dialog.event_value_editor.set_value_decision(
+            "button_press",
+            role="response",
+            use="ignore",
+        )
+
+    assert dialog.apply_button.isEnabled()
 
     result = dialog.get_result()
     choices = result["choices"]["label_carrier_choices"][events_path]
@@ -1100,16 +1090,7 @@ def test_regular_folder_events_tsv_uses_general_label_flow(qtbot):
                 "events_files": [events_path],
             },
         },
-        preview={
-            "label_carrier_preview": [
-                _bids_events(
-                    events_path,
-                    bids_event_columns=["onset", "duration", "trial_type"],
-                    selected_duration_field="duration",
-                    placement_method="interval",
-                ),
-            ],
-        },
+        preview=_interval_preview(events_path),
         validation_decision=_validation_decision("safe"),
     )
     _show_wizard(qtbot, dialog, 1040, 820)
@@ -1137,14 +1118,7 @@ def test_bids_preset_uses_compact_actionable_first_layer(qtbot):
     events_path = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_bids_scan(
-            ["/tmp/source/sub-01_task-mi_run-01_raw.fif"],
-            [events_path],
-            subjects=["01"],
-            tasks=["mi"],
-            runs=["01"],
-            has_participants_tsv=False,
-        ),
+        scan_result=_single_run_bids_scan(events_path, has_participants_tsv=False),
         preview={
             "source_selection": "BIDS folder",
             "metadata_preview": [

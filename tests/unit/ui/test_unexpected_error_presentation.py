@@ -7,6 +7,7 @@ import logging
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -171,12 +172,23 @@ def test_training_start_unexpected_exception_is_private_and_actionable(
 ) -> None:
     sidebar = _training_widget(qtbot)
     monkeypatch.setattr(
-        training_sidebar,
-        "get_command_capability",
+        sidebar,
+        "_command_review_context",
         _raise_unexpected,
     )
 
     _assert_training_failure_is_private(sidebar, alert, caplog)
+
+
+def _dispatch_worker_failure(_context, _command, *, on_error, **_kwargs) -> bool:
+    on_error(
+        (
+            RuntimeError,
+            RuntimeError(_SENTINEL),
+            f"Traceback (worker):\nRuntimeError: {_SENTINEL}",
+        )
+    )
+    return True
 
 
 def test_training_start_async_exception_is_private_and_logged(
@@ -187,25 +199,17 @@ def test_training_start_async_exception_is_private_and_logged(
 ) -> None:
     sidebar = _training_widget(qtbot)
     monkeypatch.setattr(
-        training_sidebar,
-        "get_command_capability",
-        lambda *_args, **_kwargs: SimpleNamespace(enabled=True, reasons=[]),
+        sidebar,
+        "_command_review_context",
+        lambda _command: SimpleNamespace(
+            capability=SimpleNamespace(enabled=True), publication_generation=1
+        ),
     )
-
-    def dispatch(_context, _command, *, on_error, **_kwargs) -> bool:
-        on_error(
-            (
-                RuntimeError,
-                RuntimeError(_SENTINEL),
-                f"Traceback (worker):\nRuntimeError: {_SENTINEL}",
-            )
-        )
-        return True
 
     monkeypatch.setattr(
         training_sidebar,
         "execute_application_command_async",
-        dispatch,
+        _dispatch_worker_failure,
     )
 
     _assert_training_failure_is_private(sidebar, alert, caplog)
@@ -213,34 +217,15 @@ def test_training_start_async_exception_is_private_and_logged(
 
 def test_data_import_unexpected_exception_keeps_failed_outcome_without_leaking(
     qtbot,
+    choose_eeg_file,
     monkeypatch,
     alert,
     caplog,
 ) -> None:
-    from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
-        EegSourceSelection,
-    )
-
-    class _AcceptedChooser:
-        def __init__(self, _parent, *, start_directory=""):
-            assert isinstance(start_directory, str)
-
-        def exec(self):
-            return True
-
-        def get_result(self):
-            return EegSourceSelection(
-                kind="files",
-                paths=("/selected/source.edf",),
-            )
-
+    choose_eeg_file("/selected/source.edf")
     panel = _StudyWindow()
     qtbot.addWidget(panel)
     handler = DatasetActionHandler(panel)
-    monkeypatch.setattr(
-        "XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog.EegSourceChooserDialog",
-        _AcceptedChooser,
-    )
     monkeypatch.setattr(
         handler._data_interpretation,
         "_run_data_interpretation_import",
@@ -299,11 +284,13 @@ def test_data_import_review_payload_failure_is_private_and_stays_failed(
 
 
 def test_recipe_reload_worker_failure_is_private_and_logged(
+    qtbot,
     monkeypatch,
     alert,
     caplog,
 ) -> None:
-    panel = MagicMock()
+    panel = QMainWindow()
+    qtbot.addWidget(panel)
     handler = DatasetActionHandler(panel)
     monkeypatch.setattr(
         "XBrainLab.ui.application_capabilities.get_command_review_context",
@@ -319,14 +306,7 @@ def test_recipe_reload_worker_failure_is_private_and_logged(
 
     def dispatch(_panel, command, *, on_error, **_kwargs) -> bool:
         assert isinstance(command, ReloadInterpretationRecipeCommand)
-        on_error(
-            (
-                RuntimeError,
-                RuntimeError(_SENTINEL),
-                f"Traceback (worker):\nRuntimeError: {_SENTINEL}",
-            )
-        )
-        return True
+        return _dispatch_worker_failure(_panel, command, on_error=on_error)
 
     monkeypatch.setattr(
         "XBrainLab.ui.application_capabilities.execute_application_command_async",
@@ -354,20 +334,10 @@ def test_preprocess_async_exception_is_private_and_logged(
 ) -> None:
     sidebar, _study = _product_preprocess_widget(qtbot)
 
-    def dispatch(_context, _command, *, on_error, **_kwargs) -> bool:
-        on_error(
-            (
-                RuntimeError,
-                RuntimeError(_SENTINEL),
-                f"Traceback (worker):\nRuntimeError: {_SENTINEL}",
-            )
-        )
-        return True
-
     monkeypatch.setattr(
         preprocess_sidebar,
         "execute_application_command_async",
-        dispatch,
+        _dispatch_worker_failure,
     )
 
     with _capture_public_xbrainlab_logs(caplog):
@@ -623,38 +593,28 @@ def test_saliency_settings_unexpected_exception_uses_stable_warning(
 
 def test_dataset_sidebar_electrode_layout_exception_returns_stable_outcome(
     qtbot,
+    choose_standard_montage,
     monkeypatch,
     alert,
     caplog,
 ) -> None:
     from XBrainLab.ui.panels.dataset import sidebar as dataset_sidebar
 
-    panel = MagicMock()
-    panel.action_handler._data_interpretation.is_busy = False
-    panel.main_window = QMainWindow()
-    qtbot.addWidget(panel.main_window)
+    window = QMainWindow()
+    qtbot.addWidget(window)
+    panel = QtWidgets.QWidget(window)
+    cast(Any, panel).main_window = window
+    cast(Any, panel).action_handler = DatasetActionHandler(panel)
     sidebar = dataset_sidebar.DatasetSidebar(panel)
     qtbot.addWidget(sidebar)
     query_result = SimpleNamespace(
         failed=False,
-        diagnostics={"state": {"raw": {"channels": ["C3"]}}},
-    )
-    monkeypatch.setattr(
-        dataset_sidebar,
-        "get_command_capability",
-        lambda *_args, **_kwargs: None,
+        diagnostics={"state": {"raw": {"channels": ["C3", "C4", "Fz"]}}},
     )
     monkeypatch.setattr(
         dataset_sidebar,
         "execute_application_command",
         lambda *_args, **_kwargs: query_result,
-    )
-    montage_dialog = MagicMock()
-    montage_dialog.exec.return_value = True
-    montage_dialog.get_result.return_value = (["C3"], [[0.0, 0.0, 0.0]])
-    monkeypatch.setattr(
-        "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.PickMontageDialog",
-        lambda *_args, **_kwargs: montage_dialog,
     )
     monkeypatch.setattr(
         dataset_sidebar,
@@ -663,7 +623,7 @@ def test_dataset_sidebar_electrode_layout_exception_returns_stable_outcome(
     )
 
     with _capture_public_xbrainlab_logs(caplog):
-        outcome = sidebar.open_electrode_layout()
+        outcome = sidebar.open_electrode_layout(default_montage="standard_1020")
 
     assert outcome.status is InteractionStatus.FAILED
     assert outcome.message == "Electrode layout could not be applied."

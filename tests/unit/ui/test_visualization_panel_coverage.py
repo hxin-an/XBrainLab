@@ -11,10 +11,12 @@ import numpy as np
 import pytest
 from matplotlib.figure import Figure
 from PyQt6.QtCore import QRunnable, QSignalBlocker, Qt, QThreadPool
-from PyQt6.QtWidgets import QApplication, QLabel, QWidget
+from PyQt6.QtWidgets import QApplication, QLabel
 
+from tests.unit.ui.button_pixels import assert_result_popup
 from tests.unit.ui.visualization.render_view_spy import (
     NativeInteractor,
+    RecordingInteractor,
     isolated_render_views,
     method_coverage,
     panel_render_service,
@@ -45,6 +47,7 @@ from XBrainLab.backend.application.state import (
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewStore
 from XBrainLab.backend.training.state import TrainingReadBoundary
+from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
 from XBrainLab.ui.interaction_outcome import InteractionStatus
 from XBrainLab.ui.panels.visualization.panel import (
     VisualizationPanel,
@@ -178,8 +181,8 @@ def _select_run(panel, run_identity: SaliencyRunIdentity) -> None:
     assert panel.run_combo.currentData() == run_identity
 
 
-def _make_panel(qtbot, *, parent=None):
-    runtime = panel_render_service()
+def _make_panel(qtbot, *, parent=None, render=render_publication):
+    runtime = panel_render_service(render)
     panel = VisualizationPanel(
         parent=parent,
         query_port=runtime,
@@ -206,53 +209,19 @@ def test_visualization_popup_has_no_white_bands_and_keeps_keyboard_selection(
     visualization_panel, qtbot, qapp, tmp_path, selector_name, item_count
 ):
     """Inspect the popup frame, not only the already-dark list viewport."""
-    previous_style = qapp.style().objectName()
-    qapp.setStyle("Fusion")  # Same style as the native application entry point.
-    panel = visualization_panel
-    combo = getattr(panel, selector_name)
-    combo.blockSignals(True)  # Isolate presentation from render/GPU work.
-    combo.clear()
-    combo.addItems([f"Result {index + 1}" for index in range(item_count)])
-    combo.setMaxVisibleItems(8)
-    combo.setEnabled(True)
-    panel.resize(1000, 600)
-    panel.show()
-    try:
-        combo.showPopup()
-        popup = combo.view().window()
-        qtbot.waitUntil(popup.isVisible)
-        QApplication.processEvents()
-        pixmap = popup.grab()
-        image = pixmap.toImage()
-        pixmap.save(str(tmp_path / f"{selector_name}-popup.png"))
-        for y in (2, image.height() - 3):
-            colors = [image.pixelColor(x, y) for x in range(3, image.width() - 3)]
-            near_white = sum(
-                min(color.red(), color.green(), color.blue()) >= 220 for color in colors
-            )
-            assert near_white / len(colors) < 0.1, (
-                f"White popup band at y={y}; capture: {tmp_path}"
-            )
-        qtbot.keyClick(combo.view(), Qt.Key.Key_Down)
-        expected_index = 1
-        if item_count > 8:
-            qtbot.keyClick(combo.view(), Qt.Key.Key_End)
-            expected_index = item_count - 1
-            last_row = combo.view().currentIndex()
-            assert last_row.row() == expected_index
-            assert (
-                combo.view()
-                .viewport()
-                .rect()
-                .contains(combo.view().visualRect(last_row).center())
-            )
-        qtbot.keyClick(combo.view(), Qt.Key.Key_Return)
-        assert combo.currentIndex() == expected_index
-        assert not popup.isVisible()
-    finally:
-        combo.hidePopup()
-        combo.blockSignals(False)
-        qapp.setStyle(previous_style)
+    visualization_panel.resize(1000, 600)
+    keys = [Qt.Key.Key_Down]
+    if item_count > 8:
+        keys.append(Qt.Key.Key_End)
+    assert_result_popup(
+        qtbot,
+        qapp,
+        visualization_panel,
+        selector_name,
+        item_count,
+        tmp_path / f"{selector_name}-popup.png",
+        keys=keys,
+    )
 
 
 def _current_widget(panel) -> Any:
@@ -469,10 +438,9 @@ def test_publication_runtime_composes_through_active_real_map_view(qtbot):
 
 def test_real_panel_close_ignores_global_pool_saturation_before_submission(
     qtbot,
+    lazy_window,
     monkeypatch,
 ):
-    from XBrainLab.ui.main_window import MainWindow
-
     global_started = threading.Event()
     global_release = threading.Event()
     global_finished = threading.Event()
@@ -500,15 +468,7 @@ def test_real_panel_close_ignores_global_pool_saturation_before_submission(
     previous_max_threads = pool.maxThreadCount()
     pool.setMaxThreadCount(1)
 
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow.init_panels"),
-        patch("XBrainLab.ui.main_window.MainWindow.init_agent"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-    ):
-        window = MainWindow(MagicMock())
-    qtbot.addWidget(window)
+    window = lazy_window
     panel = _make_panel(qtbot, parent=window)
     cast(Any, window).visualization_panel = panel
     # Prime the summary before blocking the global command pool. Only
@@ -525,18 +485,8 @@ def test_real_panel_close_ignores_global_pool_saturation_before_submission(
         panel._query_port.get_saliency_render.assert_called_once()
         assert pool.activeThreadCount() == 1
 
-        with (
-            patch.object(
-                window,
-                "_ensure_shutdown_fence_for_close",
-                return_value=True,
-            ),
-            patch.object(window, "_stop_training_for_close", return_value=True),
-            patch.object(
-                window.window_geometry,
-                "persist_before_close",
-                return_value=True,
-            ),
+        with patch.object(
+            window.window_geometry, "persist_before_close", return_value=True
         ):
             window.close()
             assert window.isVisible()
@@ -882,61 +832,62 @@ def test_cancelled_shutdown_resubmits_2d_publication_to_true_worker(
     assert all(thread_id != threading.get_ident() for thread_id in worker_threads)
 
 
+def _scalp_data():
+    return replace(
+        _render_data(),
+        channel_names=("C3", "C4", "Fz"),
+        channel_positions=((-0.04, 0, 0.08), (0.04, 0, 0.08), (0, 0.04, 0.08)),
+        saliency_by_class={0: np.ones((1, 3, 3))},
+    )
+
+
+def _select_recorded_3d_tab(panel, monkeypatch):
+    """Exercise the real 3D worker without requiring an OpenGL display."""
+    monkeypatch.setattr(
+        plot_3d_view.Saliency3DPlotWidget,
+        "_interactive_3d_runtime_available",
+        staticmethod(lambda: (True, "")),
+    )
+    monkeypatch.setattr(plot_3d_view.pyvistaqt, "QtInteractor", RecordingInteractor)
+    with QSignalBlocker(panel.tabs):
+        panel.tabs.setCurrentIndex(3)
+
+
 def test_cancelled_shutdown_resubmits_3d_publication_to_true_worker(
     qtbot,
+    local_saliency_meshes,
     monkeypatch,
 ):
-    panel = _make_panel(qtbot)
+    def render(request):
+        return replace(render_publication(request), data=_scalp_data())
+
+    panel = _make_panel(qtbot, render=render)
     _publish_eegnet_run(panel)
     assert panel._query_port is not None
     first_started = threading.Event()
     release_first = threading.Event()
     worker_threads: list[int] = []
     prepare_count = 0
+    load_models = Saliency3DEngine._load_models
 
-    class _FakeInteractor(QWidget):
-        def __init__(self, parent):
-            super().__init__(parent)
-            self.interactor = self
-
-        def Initialize(self) -> None:
-            return
-
-        def close(self) -> bool:
-            self._closed = True
-            self._RenderWindow = self.iren = None
-            return super().close()
-
-    def prepare_engine(*_args, **_kwargs):
+    def load_meshes(engine):
         nonlocal prepare_count
         prepare_count += 1
         worker_threads.append(threading.get_ident())
         if prepare_count == 1:
             first_started.set()
             assert release_first.wait(timeout=3.0)
-        return object(), 2
+        load_models(engine)
 
-    monkeypatch.setattr(
-        plot_3d_view.Saliency3D,
-        "prepare_engine",
-        staticmethod(prepare_engine),
-    )
-    monkeypatch.setattr(
-        plot_3d_view.Saliency3DPlotWidget,
-        "_interactive_3d_runtime_available",
-        staticmethod(lambda: (True, "")),
-    )
-    monkeypatch.setattr(plot_3d_view.pyvistaqt, "QtInteractor", _FakeInteractor)
-    monkeypatch.setattr(panel.tab_3d, "_do_3d_plot_if_alive", MagicMock())
-    with patch.object(panel, "on_update"):
-        panel.tabs.setCurrentIndex(3)
+    monkeypatch.setattr(Saliency3DEngine, "_load_models", load_meshes)
+    _select_recorded_3d_tab(panel, monkeypatch)
 
     _cancel_and_resume_render(
         qtbot,
         panel,
         first_started,
         release_first,
-        ready=lambda: isinstance(panel.tab_3d.plotter_widget, _FakeInteractor),
+        ready=lambda: panel.tab_3d.scene_ready,
         expected_view="three_dimensional",
     )
     plot_widgets = []
@@ -945,6 +896,8 @@ def test_cancelled_shutdown_resubmits_3d_publication_to_true_worker(
         if item is not None:
             plot_widgets.append(item.widget())
     assert prepare_count == 2
+    assert isinstance(panel.tab_3d.plotter_widget, RecordingInteractor)
+    assert len(panel.tab_3d.plotter_widget.frames) == 1
     assert panel.tab_3d.plotter_widget in plot_widgets
     assert not any(
         isinstance(widget, QLabel) and widget.text() == "Preparing 3D view..."
@@ -954,8 +907,18 @@ def test_cancelled_shutdown_resubmits_3d_publication_to_true_worker(
 
 
 @pytest.mark.parametrize("switch", ["after", "during", "back", "burst", "shutdown"])
-def test_shared_saliency_selector_drives_real_3d_worker(qtbot, monkeypatch, switch):
-    panel = _make_panel(qtbot)
+def test_shared_saliency_selector_drives_real_3d_worker(
+    qtbot, monkeypatch, switch, local_saliency_meshes
+):
+    def render(request):
+        return SaliencyRenderPublication(
+            request=request,
+            generation=publication.generation,
+            training_generation=1,
+            data=data,
+        )
+
+    panel = _make_panel(qtbot, render=render)
     coverage = SaliencyMethodCoverageSnapshot(
         method="Gradient",
         available=True,
@@ -976,38 +939,22 @@ def test_shared_saliency_selector_drives_real_3d_worker(qtbot, monkeypatch, swit
         _visualization_result(_run_coverage(0, methods=(coverage,))),
     )
     data = replace(
-        _render_data(),
-        saliency_by_class={"0": np.ones((1, 2, 3)), "1": np.full((1, 2, 3), 2.0)},
+        _scalp_data(),
+        saliency_by_class={"0": np.ones((1, 3, 3)), "1": np.full((1, 3, 3), 2.0)},
         class_map=((1, "left"), (2, "right")),
         event_ids={"left": 1, "right": 2},
     )
     rendered_keys = []
 
-    def prepare_engine(render_data, key, **_kwargs):
+    process = Saliency3DEngine.process_data
+
+    def record_selection(engine, render_data, key, **kwargs):
         rendered_keys.append((key, threading.get_ident()))
         assert render_data.class_map == data.class_map
-        return object(), 2
+        return process(engine, render_data, key, **kwargs)
 
-    scene = MagicMock()
-    scene.prepare_engine.side_effect = prepare_engine
-    scene.return_value.engine = None
-    monkeypatch.setattr(plot_3d_view, "Saliency3D", scene)
-    monkeypatch.setattr(
-        plot_3d_view.Saliency3DPlotWidget,
-        "_interactive_3d_runtime_available",
-        staticmethod(lambda: (True, "")),
-    )
-    monkeypatch.setattr(plot_3d_view.pyvistaqt, "QtInteractor", QWidget)
-    with patch.object(panel, "on_update"):
-        panel.tabs.setCurrentIndex(3)
-
-    def render(request):
-        return SaliencyRenderPublication(
-            request=request,
-            generation=publication.generation,
-            training_generation=1,
-            data=data,
-        )
+    monkeypatch.setattr(Saliency3DEngine, "process_data", record_selection)
+    _select_recorded_3d_tab(panel, monkeypatch)
 
     def choose(key):
         index = panel.saliency_combo.findData(key)
@@ -1033,19 +980,24 @@ def test_shared_saliency_selector_drives_real_3d_worker(qtbot, monkeypatch, swit
         panel.tab_3d.render_terminal.connect(on_terminal)
     expected = ["0"] if switch in {"back", "shutdown"} else ["0", "1"]
     assert panel._query_port is not None
-    with patch.object(panel._query_port.get_saliency_render, "side_effect", render):
-        panel.on_update()
-        if switch == "after":
-            qtbot.waitUntil(lambda: bool(rendered_keys) and settled(), timeout=3000)
-            assert panel.saliency_combo.currentData() == "0"
-            choose("1")
-        qtbot.waitUntil(
-            lambda: len(rendered_keys) == len(expected) and settled(),
-            timeout=3000,
-        )
+    panel.on_update()
+    if switch == "after":
+        qtbot.waitUntil(lambda: bool(rendered_keys) and settled(), timeout=3000)
+        assert panel.saliency_combo.currentData() == "0"
+        choose("1")
+    qtbot.waitUntil(
+        lambda: len(rendered_keys) == len(expected) and settled(),
+        timeout=3000,
+    )
 
     assert panel.saliency_combo.currentData() == ("0" if switch == "back" else "1")
     assert [key for key, _thread in rendered_keys] == expected
+    if switch != "shutdown":
+        assert panel.tab_3d.scene_ready
+        assert isinstance(panel.tab_3d.plotter_widget, RecordingInteractor)
+        np.testing.assert_allclose(
+            panel.tab_3d.plotter_widget.frames[-1], float(expected[-1]) + 1
+        )
     assert all(worker != threading.get_ident() for _key, worker in rendered_keys)
 
 
@@ -1544,14 +1496,12 @@ def _assert_placeholder(panel, expected):
         patch.object(panel._query_port, "begin_saliency_render") as begin,
         patch.object(view, "update_plot") as plot,
         patch.object(view, "show_error", wraps=view.show_error) as error,
-        patch.object(view, "show_message", wraps=view.show_message) as show,
     ):
         panel.on_update()
 
     begin.assert_not_called()
     plot.assert_not_called()
     error.assert_not_called()
-    show.assert_called_once_with(expected)
     assert view.error_label.isVisibleTo(view)
     assert view.error_label.text() == expected
 

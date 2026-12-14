@@ -132,17 +132,10 @@ def test_confusion_matrix_is_square_large_and_horizontally_centered(qtbot, chart
     assert abs((bounds.x0 + bounds.x1) / 2 - chart.fig.bbox.width / 2) < 1
 
 
-def test_four_ordinary_eeg_names_fit_the_actual_panel_viewport(qtbot, chart):
-    names = dict(
-        enumerate(
-            [
-                "Left hand motor imagery",
-                "Right hand motor imagery",
-                "Both feet motor imagery",
-                "Tongue movement motor imagery",
-            ]
-        )
-    )
+def test_four_ordinary_eeg_names_fit_the_actual_panel_viewport(
+    qtbot, motor_imagery_names, chart
+):
+    names = motor_imagery_names
     # A full-width tab now protects the matrix's square shape and readable size.
     if isinstance(chart, ConfusionMatrixWidget):
         chart.resize(850, 520)

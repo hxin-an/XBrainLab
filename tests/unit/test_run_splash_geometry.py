@@ -94,19 +94,19 @@ class _WindowLifetimeStub:
         self.attributes.append((attribute, enabled))
 
 
-def test_splash_pixmap_contains_branded_loading_text(qapp):
-    pixmap = _create_splash_pixmap()
-    image = pixmap.toImage()
+def _assert_splash_branding(image):
     background = image.pixelColor(20, 20)
-    changed_pixels = 0
-
-    for x in range(image.width()):
-        for y in range(image.height()):
-            if image.pixelColor(x, y) != background:
-                changed_pixels += 1
-
+    changed_pixels = sum(
+        image.pixelColor(x, y) != background
+        for x in range(image.width())
+        for y in range(image.height())
+    )
     assert changed_pixels > 1000
     assert image.pixelColor(image.width() // 2, 3) == QColor("#0e7ac4")
+
+
+def test_splash_pixmap_contains_branded_loading_text(qapp):
+    _assert_splash_branding(_create_splash_pixmap().toImage())
 
 
 def test_splash_is_centered_before_show(qapp, qtbot, monkeypatch):
@@ -146,16 +146,7 @@ def test_splash_window_grab_contains_branding(qapp, qtbot):
 
     _show_centered_splash(qapp, splash, paint_wait_ms=0)
 
-    image = splash.grab().toImage()
-    background = image.pixelColor(20, 20)
-    changed_pixels = 0
-    for x in range(image.width()):
-        for y in range(image.height()):
-            if image.pixelColor(x, y) != background:
-                changed_pixels += 1
-
-    assert changed_pixels > 1000
-    assert image.pixelColor(image.width() // 2, 3) == QColor("#0e7ac4")
+    _assert_splash_branding(splash.grab().toImage())
 
 
 def test_main_window_is_presented_after_splash_finishes(qapp, qtbot, monkeypatch):

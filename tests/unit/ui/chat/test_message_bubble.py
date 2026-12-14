@@ -448,10 +448,8 @@ class TestMessageBubble:
 
         _assert_scrollable_code_height(bubble.code_blocks[0])
 
-    def test_cjk_before_tabs_uses_qt_layout_at_scroll_threshold(
-        self,
-        qtbot,
-    ) -> None:
+    @pytest.fixture
+    def cjk_code_block(self, qtbot):
         bubble = MessageBubble(
             "```text\nA資料\tB資料\tC\nsecond line\n```",
             is_user=False,
@@ -460,6 +458,14 @@ class TestMessageBubble:
         bubble.show()
         qtbot.wait(20)
         code_block = bubble.content_view.code_blocks[0]
+        yield code_block
+
+    def test_cjk_before_tabs_uses_qt_layout_at_scroll_threshold(
+        self,
+        cjk_code_block,
+        qtbot,
+    ) -> None:
+        code_block = cjk_code_block
         qt_layout_width = _rendered_code_width(code_block)
         assert code_block.natural_content_width() == qt_layout_width
 
@@ -469,15 +475,10 @@ class TestMessageBubble:
 
         _assert_scrollable_code_height(code_block)
 
-    def test_cjk_tab_measurement_tracks_a_live_font_change(self, qtbot) -> None:
-        bubble = MessageBubble(
-            "```text\nA資料\tB資料\tC\nsecond line\n```",
-            is_user=False,
-        )
-        qtbot.addWidget(bubble)
-        bubble.show()
-        qtbot.wait(20)
-        code_block = bubble.content_view.code_blocks[0]
+    def test_cjk_tab_measurement_tracks_a_live_font_change(
+        self, qtbot, cjk_code_block
+    ) -> None:
+        code_block = cjk_code_block
         enlarged = QFont(code_block.font())
         enlarged.setPointSize(max(enlarged.pointSize() + 4, 14))
 

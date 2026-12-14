@@ -343,31 +343,33 @@ def test_evaluation_requeries_when_only_saved_split_changes(qtbot, change):
     assert port.query_calls == 2
 
 
+def _assert_unchanged_evaluation(qtbot, port, **changes):
+    panel = _panel(qtbot, port)
+    panel.update_panel()
+    renders = _track_updates(panel, port)
+    port.publication = _publication(
+        generation=5, revision=5, evaluation_marker=4, **changes
+    )
+    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
+    qtbot.wait(25)
+    assert renders == []
+    assert panel._last_application_revision == 5
+    assert panel._application_generation == 5
+    return panel
+
+
 def test_evaluation_ignores_new_revision_when_only_last_error_changes(
     qtbot,
 ) -> None:
     port = _EvaluationApplicationPort()
-    panel = _panel(qtbot, port)
-    panel.update_panel()
-
-    renders: list[int] = []
-    panel.update_panel = lambda: renders.append(port.publication.revision)
-    port.publication = _publication(
-        generation=5,
-        revision=5,
-        evaluation_marker=4,
+    panel = _assert_unchanged_evaluation(
+        qtbot,
+        port,
         last_error=ErrorSnapshot(
             error_type="TrainingError",
             message="Private backend failure detail.",
         ),
     )
-
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    qtbot.wait(25)
-
-    assert renders == []
-    assert panel._last_application_revision == 5
-    assert panel._application_generation == 5
 
     requested_generations: list[int] = []
 
@@ -396,27 +398,14 @@ def test_evaluation_ignores_progress_only_application_revision(qtbot) -> None:
         trainer_identity="trainer-1",
         training_boundary_generation=2,
     )
-    panel = _panel(qtbot, port)
-    panel.update_panel()
-
-    renders: list[int] = []
-    panel.update_panel = lambda: renders.append(port.publication.revision)
-    port.publication = _publication(
-        generation=5,
-        revision=5,
-        evaluation_marker=4,
+    _assert_unchanged_evaluation(
+        qtbot,
+        port,
         is_running=True,
         progress_message="Epoch 12 of 40",
         trainer_identity="trainer-1",
         training_boundary_generation=4,
     )
-
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    qtbot.wait(25)
-
-    assert renders == []
-    assert panel._last_application_revision == 5
-    assert panel._application_generation == 5
 
 
 @pytest.mark.parametrize(

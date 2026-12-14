@@ -51,7 +51,7 @@ def test_set_busy(panel):
 
 def test_set_busy_ignores_deleted_panel(qtbot):
     panel = ConcretePanel()
-    qtbot.addWidget(panel)
+    # The test owns destruction. QtBot must not close a deleted wrapper.
     panel.deleteLater()
     qtbot.waitUntil(lambda: sip.isdeleted(panel), timeout=1_000)
     panel.set_busy(False)

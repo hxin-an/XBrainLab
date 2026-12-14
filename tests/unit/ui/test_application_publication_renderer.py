@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from PyQt6.QtCore import QObject
@@ -43,11 +43,23 @@ def desktop(service):
         renderer.cleanup()
 
 
+@pytest.fixture
+def aggregate_render():
+    info = InfoPanelService()
+    rendered = []
+
+    def render(publication):
+        rendered.append(publication)
+        return info.render_publication(publication)
+
+    return render, rendered
+
+
 def test_initial_revision_requires_visible_renderer_acknowledgement(
-    qtbot, service, desktop
+    qtbot, service, desktop, aggregate_render
 ) -> None:
     initial = service.get_view_publication()
-    render = MagicMock(return_value=True)
+    render, rendered = aggregate_render
 
     assert (
         service._view_event_publisher.has_delivered_revision(initial.revision) is False
@@ -59,7 +71,7 @@ def test_initial_revision_requires_visible_renderer_acknowledgement(
     assert (
         service._view_event_publisher.has_delivered_revision(initial.revision) is True
     )
-    render.assert_called_once_with(initial)
+    assert rendered == [initial]
 
 
 @pytest.mark.parametrize("success", [True, None])
@@ -71,13 +83,18 @@ def test_panel_ledger_retries_deferred_render_without_logging_failure(
 ) -> None:
     initial = service.get_view_publication()
     publication = replace(initial, revision=initial.revision + 1)
-    render = MagicMock(side_effect=[False, success])
-    commit = MagicMock()
+    attempted = []
+    committed = []
+
+    def render(candidate):
+        attempted.append(candidate)
+        return False if len(attempted) == 1 else success
+
     owner = QObject()
     ledger = ApplicationPublicationRenderLedger(
         panel_name="Dataset",
         render_publication=render,
-        commit_publication=commit,
+        commit_publication=committed.append,
         parent=owner,
     )
 
@@ -85,6 +102,7 @@ def test_panel_ledger_retries_deferred_render_without_logging_failure(
     ledger.timer.stop()
     ledger._attempt_render()
 
+    assert committed == []
     assert ledger.pending_publication == publication
     assert ledger.timer.isActive() is True
     assert "application publication render failed" not in caplog.text
@@ -94,7 +112,8 @@ def test_panel_ledger_retries_deferred_render_without_logging_failure(
 
     assert ledger.pending_publication is None
     assert ledger.last_rendered_revision == publication.revision
-    commit.assert_called_once_with(publication)
+    assert attempted == [publication, publication]
+    assert committed == [publication]
     ledger.cleanup()
 
 
@@ -102,9 +121,11 @@ def test_false_acknowledgements_retain_revision_through_recovery_until_success(
     qtbot,
     service,
     desktop,
+    aggregate_render,
+    monkeypatch,
 ) -> None:
     publication = service.get_view_publication()
-    render = MagicMock(return_value=True)
+    render, rendered = aggregate_render
     acknowledge = service.acknowledge_view_publication_delivery
     acknowledgement_attempts = 0
 
@@ -115,8 +136,8 @@ def test_false_acknowledgements_retain_revision_through_recovery_until_success(
             return False
         return acknowledge(revision, owner=owner)
 
-    service.acknowledge_view_publication_delivery = MagicMock(
-        side_effect=fail_until_recovery
+    monkeypatch.setattr(
+        service, "acknowledge_view_publication_delivery", fail_until_recovery
     )
     renderer = desktop(render)
 
@@ -140,7 +161,7 @@ def test_false_acknowledgements_retain_revision_through_recovery_until_success(
     assert renderer.pending_publication is None
     assert renderer.retry_timer.isActive() is False
     assert service._view_event_publisher.has_delivered_revision(publication.revision)
-    assert render.call_count == DESKTOP_PUBLICATION_RENDER_MAX_ATTEMPTS + 1
+    assert rendered == [publication] * (DESKTOP_PUBLICATION_RENDER_MAX_ATTEMPTS + 1)
 
 
 @pytest.mark.parametrize(
@@ -154,7 +175,16 @@ def test_false_acknowledgements_retain_revision_through_recovery_until_success(
 def test_render_failure_is_observable_and_recovers(service, desktop, failure, success):
     initial = service.get_view_publication()
     publication = replace(initial, revision=initial.revision + 1)
-    render = MagicMock(side_effect=[failure, success])
+    attempts = []
+
+    def render(candidate):
+        attempts.append(candidate)
+        if len(attempts) == 1:
+            if isinstance(failure, RuntimeError):
+                raise failure
+            return failure
+        return success
+
     renderer = desktop(render)
     delivered = service._view_event_publisher.has_delivered_revision
     with patch("XBrainLab.ui.application_publication_renderer.logger.error") as error:
@@ -173,6 +203,7 @@ def test_render_failure_is_observable_and_recovers(service, desktop, failure, su
     assert renderer.pending_publication is None
     assert not renderer.retry_timer.isActive()
     assert delivered(publication.revision)
+    assert attempts == [publication, publication]
 
 
 def test_aggregate_render_runtime_error_does_not_acknowledge_revision(
@@ -206,8 +237,8 @@ def test_retry_budget_never_abandons_unacknowledged_revision(
 ) -> None:
     initial = service.get_view_publication()
     publication = replace(initial, revision=initial.revision + 1)
-    render = MagicMock(return_value=deferred)
-    renderer = desktop(render)
+    outcome = deferred
+    renderer = desktop(lambda _publication: outcome)
 
     assert renderer._render_and_acknowledge(publication) is not True
     for _ in range(DESKTOP_PUBLICATION_RENDER_MAX_ATTEMPTS + 2):
@@ -220,7 +251,7 @@ def test_retry_budget_never_abandons_unacknowledged_revision(
         is False
     )
 
-    render.return_value = True
+    outcome = True
     assert renderer._attempt_pending_render() is True
     assert (
         service._view_event_publisher.has_delivered_revision(publication.revision)
@@ -230,19 +261,24 @@ def test_retry_budget_never_abandons_unacknowledged_revision(
 
 @pytest.mark.parametrize("other_observer", [False, True])
 def test_shutdown_pause_blocks_render_and_acknowledgement(
-    qtbot, service, desktop, other_observer
+    qtbot, service, desktop, other_observer, aggregate_render
 ):
-    non_owner = MagicMock(return_value=True)
+    observed = []
+
+    def non_owner(candidate):
+        observed.append(candidate)
+        return True
+
     if other_observer:
         service.subscribe("view_publication_changed", non_owner)
-    render = MagicMock(return_value=True)
+    render, rendered = aggregate_render
     renderer = desktop(render)
     publication = _next_publication(service.get_view_publication())
     renderer.pause_for_shutdown()
 
     assert service._view_event_publisher.publish(publication) is False
     if other_observer:
-        non_owner.assert_called_once_with(publication)
+        assert observed == [publication]
         assert (
             service.acknowledge_view_publication_delivery(publication.revision) is False
         )
@@ -251,7 +287,7 @@ def test_shutdown_pause_blocks_render_and_acknowledgement(
         service._view_event_publisher.has_delivered_revision(publication.revision)
         is False
     )
-    render.assert_not_called()
+    assert rendered == []
     assert renderer.pending_publication == publication
     assert not renderer.retry_timer.isActive()
 
@@ -263,9 +299,9 @@ def _next_publication(previous):
 
 
 def test_cancelled_shutdown_resumes_and_acknowledges_latest_publication(
-    qtbot, service, desktop
+    qtbot, service, desktop, aggregate_render
 ) -> None:
-    render = MagicMock(return_value=True)
+    render, rendered = aggregate_render
     renderer = desktop(render)
     first = _next_publication(service.get_view_publication())
     latest = _next_publication(first)
@@ -276,6 +312,6 @@ def test_cancelled_shutdown_resumes_and_acknowledges_latest_publication(
 
     renderer.resume_after_cancelled_shutdown()
 
-    render.assert_called_once_with(latest)
+    assert rendered == [latest]
     assert service._view_event_publisher.has_delivered_revision(latest.revision)
     assert renderer.pending_publication is None

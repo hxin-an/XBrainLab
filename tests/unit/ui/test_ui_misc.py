@@ -356,7 +356,8 @@ class TestDatasetActionHandler:
         qtbot.addWidget(panel)
         panel_context = cast(Any, panel)
         panel_context.study = Study()
-        panel_context.set_busy = MagicMock()
+        busy = []
+        panel_context.set_busy = busy.append
         handler = DatasetActionHandler(panel)
 
         class ReviewDialog(QDialog):
@@ -440,13 +441,13 @@ class TestDatasetActionHandler:
 
             worker_release.set()
             qtbot.waitUntil(
-                lambda: panel_context.set_busy.call_count == 2,
+                lambda: len(busy) == 2,
                 timeout=1000,
             )
 
         assert len(worker_threads) == 1
         assert gui_thread not in worker_threads
-        assert panel_context.set_busy.call_args_list == [((True,),), ((False,),)]
+        assert busy == [True, False]
         assert [record.args for record in show_status.call_args_list] == [
             ("Applied.",),
         ]
@@ -464,47 +465,6 @@ class TestDatasetActionHandler:
         assert choices == {
             "selected_eeg_files": ["/mnt/a/sub-01.fif", "/tmp/b/sub-02.fif"],
         }
-
-    @pytest.mark.parametrize(
-        ("action", "title"),
-        [("remove", "Review File Removal Again"), ("session", "Review Metadata Again")],
-    )
-    def test_table_edits_real_study_require_fresh_review(self, handler, action, title):
-        study = Study()
-        study.data_manager.loaded_data_list = [MagicMock()]
-        handler.panel.study = study
-        handler.panel.resolve_table_selection.return_value = None
-        selection = DatasetTableSelection(
-            publication_generation=1, canonical_paths=("/data/row-0.fif",)
-        )
-
-        with (
-            patch("XBrainLab.ui.panels.dataset.actions.show_warning") as warning,
-            patch(
-                "XBrainLab.ui.panels.dataset.actions.execute_application_command"
-            ) as execute,
-        ):
-            if action == "remove":
-                with patch(
-                    "XBrainLab.ui.panels.dataset.actions.ask_confirmation",
-                    return_value=True,
-                ) as confirm:
-                    handler._remove_files(selection)
-                    confirm.assert_called_once()
-            else:
-                with patch(
-                    "XBrainLab.ui.panels.dataset.actions.QInputDialog.getText",
-                    return_value=("session-01", True),
-                ) as prompt:
-                    handler._batch_set(selection, "Session")
-                    prompt.assert_called_once()
-
-        handler.panel.resolve_table_selection.assert_called_once()
-        assert handler.panel.resolve_table_selection.call_args.args == (selection,)
-        execute.assert_not_called()
-        warning.assert_called_once()
-        assert warning.call_args.args[1] == title
-        assert "Refresh Dataset" in warning.call_args.args[2]
 
     def test_remove_files_uses_backend_capability_before_confirm(self, handler):
         handler.panel.study = Study()

@@ -66,15 +66,9 @@ class TestSaliencySettingInit:
         }
 
     def test_ok_cancel_buttons_have_no_icons(self, dialog):
-        buttons = dialog.findChild(QDialogButtonBox)
-        assert buttons is not None
-        for standard in (
-            QDialogButtonBox.StandardButton.Ok,
-            QDialogButtonBox.StandardButton.Cancel,
-        ):
-            button = buttons.button(standard)
-            assert button is not None
-            assert button.icon().isNull()
+        from tests.unit.ui.button_pixels import assert_iconless_dialog_buttons
+
+        buttons = assert_iconless_dialog_buttons(dialog)
         assert buttons.button(QDialogButtonBox.StandardButton.Ok).objectName() == (
             "PrimaryConfirmButton"
         )

@@ -38,6 +38,7 @@ from XBrainLab.backend.application.state import ApplicationStateSnapshot
 from XBrainLab.backend.application.view_publication import ApplicationViewStore
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import TrainingReadBoundary, TrainingStateToken
+from XBrainLab.ui.application_capabilities import ApplicationUiRuntime
 from XBrainLab.ui.panels.evaluation.confusion_matrix import ConfusionMatrixWidget
 from XBrainLab.ui.panels.evaluation.metrics_bar_chart import MetricsBarChartWidget
 from XBrainLab.ui.panels.evaluation.metrics_table import MetricsTableWidget
@@ -695,6 +696,7 @@ class _EvaluationRenderFixture:
 
     def __init__(self, **_ports):
         self.render = _detached_render
+        self.publication = _application_publication()
 
     def publish(self, request):
         return self.render(request)
@@ -744,36 +746,48 @@ def _application_publication(
 
 
 def _install_evaluation_read_side(monkeypatch, execute=None, *, host=None, **catalog):
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.service.EvaluationRenderPublisher",
-        _EvaluationRenderFixture,
-    )
     study = host.study if host is not None else Study()
-    if host is None:
-        monkeypatch.setattr(EvaluationPanel, "study", study, raising=False)
-    service = get_application_service(study)
-    publication = MagicMock(return_value=_application_publication())
+    # The service binds the publisher once, when constructing its owned worker.
+    with monkeypatch.context() as setup:
+        setup.setattr(
+            "XBrainLab.backend.application.service.EvaluationRenderPublisher",
+            _EvaluationRenderFixture,
+        )
+        service = get_application_service(study)
+    source = service.evaluation_render
+    assert isinstance(source, _EvaluationRenderFixture)
 
     def query(command, **kwargs):
         if execute is not None:
             return execute(None, command, **kwargs)
         return _serialized_evaluation_result(
-            generation=publication.return_value.generation, **catalog
+            generation=source.publication.generation, **catalog
         )
 
     monkeypatch.setattr(service, "execute", query)
-    monkeypatch.setattr(service, "get_view_publication", publication)
+    monkeypatch.setattr(service, "get_view_publication", lambda: source.publication)
     return service
 
 
 def _publish_revision(runtime, generation, **changes):
     publication = _application_publication(generation=generation, **changes)
-    runtime.get_view_publication.return_value = publication
+    runtime.evaluation_render.publication = publication
     runtime.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, publication)
 
 
-def _open_evaluation(qtbot, parent=None):
-    panel = EvaluationPanel(parent=parent)
+def _evaluation_panel(service, parent=None):
+    port = ApplicationUiRuntime(service.study)
+    return EvaluationPanel(
+        parent=parent, query_port=port, publication_port=port, action_port=port
+    )
+
+
+def _open_evaluation(qtbot, service=None, *, parent=None):
+    panel = (
+        _evaluation_panel(service, parent)
+        if service is not None
+        else EvaluationPanel(parent=parent)
+    )
     qtbot.addWidget(panel)
     panel.update_panel()
     return panel
@@ -786,11 +800,7 @@ def _summary_identity(plan_index, run_index):
     )
 
 
-def test_evaluation_panel_logic_uses_detached_identity_bound_render(
-    qtbot,
-    monkeypatch,
-):
-    """The panel stores identities and renders only detached publication data."""
+def _record_evaluation_queries(monkeypatch):
     calls = []
 
     def fake_execute(_panel, command, **_kwargs):
@@ -798,6 +808,15 @@ def test_evaluation_panel_logic_uses_detached_identity_bound_render(
         return _serialized_evaluation_result()
 
     runtime = _install_evaluation_read_side(monkeypatch, fake_execute)
+    return runtime, calls
+
+
+def test_evaluation_panel_logic_uses_detached_identity_bound_render(
+    qtbot,
+    monkeypatch,
+):
+    """The panel stores identities and renders only detached publication data."""
+    runtime, calls = _record_evaluation_queries(monkeypatch)
     main_thread_id = threading.get_ident()
     render_thread_ids: list[int] = []
 
@@ -806,7 +825,7 @@ def test_evaluation_panel_logic_uses_detached_identity_bound_render(
         return _detached_render(request)
 
     runtime.evaluation_render.render = capture_render_thread
-    panel = _open_evaluation(qtbot)
+    panel = _open_evaluation(qtbot, runtime)
     qtbot.waitUntil(lambda: panel.metrics_table.rowCount() == 3, timeout=1_000)
 
     assert panel.model_combo.count() == 3
@@ -851,7 +870,7 @@ def _record_selection_requests(qtbot, monkeypatch, *, second_run_finished=False)
         return _detached_render(request)
 
     runtime.evaluation_render.render = capture_render
-    panel = _open_evaluation(qtbot)
+    panel = _open_evaluation(qtbot, runtime)
     return panel, requests
 
 
@@ -892,10 +911,11 @@ def test_same_trainer_append_preserves_selected_cross_fold_round(
     runtime = _install_evaluation_read_side(
         monkeypatch,
         lambda *_args, **_kwargs: _serialized_evaluation_result(
-            generation=runtime.get_view_publication.return_value.generation, **catalog
+            generation=runtime.get_view_publication().generation, **catalog
         ),
     )
-    runtime.get_view_publication.return_value = _application_publication(
+    assert isinstance(runtime.evaluation_render, _EvaluationRenderFixture)
+    runtime.evaluation_render.publication = _application_publication(
         trainer_identity="trainer-1"
     )
     requests: list[EvaluationRenderRequest] = []
@@ -905,7 +925,7 @@ def test_same_trainer_append_preserves_selected_cross_fold_round(
         return _detached_render(request)
 
     runtime.evaluation_render.render = capture_render
-    panel = _open_evaluation(qtbot)
+    panel = _open_evaluation(qtbot, runtime)
     panel.model_combo.setCurrentIndex(panel.model_combo.findText("All Folds"))
     qtbot.waitUntil(
         lambda: bool(requests)
@@ -969,7 +989,7 @@ def test_all_folds_preparation_keeps_gui_responsive_and_drops_stale_result(
         return _detached_render(request)
 
     runtime.evaluation_render.render = delayed_cross_fold_render
-    panel = _open_evaluation(qtbot)
+    panel = _open_evaluation(qtbot, runtime)
 
     rendered_summaries = []
     original_update_plot = panel.matrix_widget.update_plot
@@ -1025,7 +1045,7 @@ def _block_cross_fold_render(monkeypatch):
 
 def _show_blocked_fold(qtbot, monkeypatch, *, host=None, visible=True):
     runtime, started, release = _block_cross_fold_render(monkeypatch)
-    panel = EvaluationPanel(parent=host)
+    panel = _evaluation_panel(runtime, host)
     if host is not None:
         host.setCentralWidget(panel)
     qtbot.addWidget(host or panel)
@@ -1149,14 +1169,9 @@ def test_all_folds_worker_requeues_active_request_after_discarded_result(
     )
     different_request = replace(request, split="validation")
 
-    with monkeypatch.context() as patch_context:
-        patch_context.setattr(
-            panel,
-            "_current_evaluation_render_request",
-            lambda: different_request,
-        )
-        panel._on_evaluation_render_ready(job, _detached_render(request))
-
+    current = different_request
+    monkeypatch.setattr(panel, "_current_evaluation_render_request", lambda: current)
+    panel._on_evaluation_render_ready(job, _detached_render(request))
     assert panel._render_job.result_seen is True
     assert panel._evaluation_render is None
 
@@ -1164,16 +1179,12 @@ def test_all_folds_worker_requeues_active_request_after_discarded_result(
 
     assert panel._render_job.pending == request
 
-    request_render = MagicMock()
-    monkeypatch.setattr(panel, "_request_evaluation_render", request_render)
-    monkeypatch.setattr(
-        panel,
-        "_current_evaluation_render_request",
-        lambda: request,
-    )
+    current = request
+    submissions = []
+    monkeypatch.setattr(panel, "_request_evaluation_render", submissions.append)
     panel._on_evaluation_render_finished(job)
 
-    request_render.assert_called_once_with(request)
+    assert submissions == [request]
 
 
 def test_previous_evaluation_worker_cannot_publish_or_release_replacement(
@@ -1195,8 +1206,8 @@ def test_previous_evaluation_worker_cannot_publish_or_release_replacement(
 
 
 def _active_evaluation_render(qtbot, monkeypatch, *, selection=None):
-    _install_evaluation_read_side(monkeypatch)
-    panel = EvaluationPanel()
+    runtime = _install_evaluation_read_side(monkeypatch)
+    panel = _evaluation_panel(runtime)
     qtbot.addWidget(panel)
     request = EvaluationRenderRequest(
         publication_generation=4,
@@ -1300,10 +1311,10 @@ def test_aggregate_offers_only_splits_saved_for_every_finished_run(
     qtbot,
     monkeypatch,
 ):
-    _install_evaluation_read_side(
+    runtime = _install_evaluation_read_side(
         monkeypatch, second_run_finished=True, second_run_splits=("test",)
     )
-    panel = _open_evaluation(qtbot)
+    panel = _open_evaluation(qtbot, runtime)
     qtbot.waitUntil(panel.evaluation_background_work_idle, timeout=1_000)
 
     panel.split_combo.setCurrentIndex(panel.split_combo.findData("validation"))
@@ -1339,8 +1350,10 @@ def test_evaluation_selectors_hide_incomplete_runs_and_folds(qtbot, monkeypatch)
     mark_incomplete(plans[1])
     result.diagnostics["cross_fold_choices"] = []
 
-    _install_evaluation_read_side(monkeypatch, lambda *_args, **_kwargs: result)
-    panel = _open_evaluation(qtbot)
+    runtime = _install_evaluation_read_side(
+        monkeypatch, lambda *_args, **_kwargs: result
+    )
+    panel = _open_evaluation(qtbot, runtime)
     qtbot.waitUntil(panel.evaluation_background_work_idle, timeout=1_000)
 
     assert panel.model_combo.count() == 1
@@ -1366,8 +1379,8 @@ def test_evaluation_selectors_hide_incomplete_runs_and_folds(qtbot, monkeypatch)
 
 
 def _rendered_evaluation_panel(qtbot, monkeypatch):
-    _install_evaluation_read_side(monkeypatch)
-    panel = _open_evaluation(qtbot)
+    runtime = _install_evaluation_read_side(monkeypatch)
+    panel = _open_evaluation(qtbot, runtime)
     qtbot.waitUntil(
         lambda: panel._evaluation_render is not None
         and panel.evaluation_background_work_idle(),
@@ -1421,7 +1434,7 @@ def test_noop_publication_keeps_visible_matrix_percentage_toggle_working(
         return _detached_render(request)
 
     runtime.evaluation_render.render = render
-    panel = _open_evaluation(qtbot)
+    panel = _open_evaluation(qtbot, runtime)
     qtbot.waitUntil(
         lambda: panel._evaluation_render is not None
         and panel.evaluation_background_work_idle(),
@@ -1433,25 +1446,24 @@ def test_noop_publication_keeps_visible_matrix_percentage_toggle_working(
         for column in range(panel.metrics_table.columnCount())
     ]
     request_count = len(requests)
-    old_publication = runtime.get_view_publication.return_value
-    runtime.get_view_publication.return_value = replace(
+    old_publication = runtime.get_view_publication()
+    assert isinstance(runtime.evaluation_render, _EvaluationRenderFixture)
+    current = replace(
         old_publication,
         generation=old_publication.generation + 1,
         revision=old_publication.revision + 1,
     )
+    runtime.evaluation_render.publication = current
     if delivery == "notification":
         runtime.notify(
             APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-            runtime.get_view_publication.return_value,
+            current,
         )
     else:
         # A queued revision can become equivalent after an earlier render commits.
-        panel._application_render_ledger.queue(
-            runtime.get_view_publication.return_value
-        )
+        panel._application_render_ledger.queue(current)
     qtbot.waitUntil(
-        lambda: panel._last_application_revision
-        == runtime.get_view_publication.return_value.revision,
+        lambda: panel._last_application_revision == current.revision,
     )
 
     for checked, expected_cells in (
@@ -1489,7 +1501,7 @@ def test_evaluation_panel_blocks_non_held_out_render_without_retrying(
 
     runtime = _install_evaluation_read_side(monkeypatch, fake_execute)
     runtime.evaluation_render.render = unavailable_render
-    panel = _open_evaluation(qtbot)
+    panel = _open_evaluation(qtbot, runtime)
 
     assert panel.plot_stack.currentIndex() == 1
     qtbot.waitUntil(
@@ -1622,7 +1634,7 @@ def test_evaluation_panel_requests_identity_bound_model_summary(qtbot, monkeypat
             else None,
         )
 
-    _install_evaluation_read_side(monkeypatch, fake_execute)
+    runtime = _install_evaluation_read_side(monkeypatch, fake_execute)
 
     def fake_execute_async(_panel, command, *, on_result, **_kwargs):
         on_result(fake_execute(_panel, command))
@@ -1632,7 +1644,7 @@ def test_evaluation_panel_requests_identity_bound_model_summary(qtbot, monkeypat
         "XBrainLab.ui.panels.evaluation.panel.execute_application_command_async",
         fake_execute_async,
     )
-    panel = _open_evaluation(qtbot, parent=StudyHost())
+    panel = _open_evaluation(qtbot, runtime, parent=StudyHost())
 
     assert panel.model_combo.count() == 3
     assert panel.model_combo.itemText(0) == "Fold 1 (Plan A)"
@@ -1658,7 +1670,7 @@ def test_evaluation_panel_ignores_reversed_stale_model_summary_callback(
 ):
     """A late A callback must not replace the selected B model summary."""
 
-    _install_evaluation_read_side(monkeypatch)
+    runtime = _install_evaluation_read_side(monkeypatch)
     callbacks = []
 
     def capture_async(_panel, command, *, on_result, **_kwargs):
@@ -1669,7 +1681,7 @@ def test_evaluation_panel_ignores_reversed_stale_model_summary_callback(
         "XBrainLab.ui.panels.evaluation.panel.execute_application_command_async",
         capture_async,
     )
-    panel = _open_evaluation(qtbot, parent=StudyHost())
+    panel = _open_evaluation(qtbot, runtime, parent=StudyHost())
     panel.bottom_tabs.setCurrentWidget(panel.summary_tab)
 
     panel.model_combo.setCurrentIndex(1)
@@ -1702,7 +1714,7 @@ def test_evaluation_panel_keeps_empty_model_summary_pending_until_artifact_arriv
 ):
     """An unpublished model artifact is pending, not a terminal load failure."""
 
-    _install_evaluation_read_side(
+    runtime = _install_evaluation_read_side(
         monkeypatch,
         lambda _panel, command, **_kwargs: _serialized_evaluation_result(
             model_summary=(command.summary_identity, "")
@@ -1731,7 +1743,7 @@ def test_evaluation_panel_keeps_empty_model_summary_pending_until_artifact_arriv
         fake_execute_async,
     )
 
-    panel = _open_evaluation(qtbot, parent=StudyHost())
+    panel = _open_evaluation(qtbot, runtime, parent=StudyHost())
     panel.bottom_tabs.setCurrentWidget(panel.summary_tab)
 
     visible = panel.summary_text.toPlainText()
@@ -1752,19 +1764,13 @@ def test_evaluation_panel_does_not_sync_load_model_summary_when_worker_unavailab
 ):
     """Model Summary must not block the UI by falling back to sync service calls."""
 
-    calls = []
-
-    def fake_execute(_panel, command, **_kwargs):
-        calls.append(command)
-        return _serialized_evaluation_result()
-
-    _install_evaluation_read_side(monkeypatch, fake_execute)
+    runtime, calls = _record_evaluation_queries(monkeypatch)
     monkeypatch.setattr(
         "XBrainLab.ui.panels.evaluation.panel.execute_application_command_async",
         lambda *_args, **_kwargs: False,
     )
 
-    panel = _open_evaluation(qtbot, parent=StudyHost())
+    panel = _open_evaluation(qtbot, runtime, parent=StudyHost())
     panel.bottom_tabs.setCurrentWidget(panel.summary_tab)
 
     assert len(calls) == 1
@@ -1865,7 +1871,7 @@ def test_evaluation_panel_clears_stale_plans_on_new_application_revision(
 ):
     """A new application revision clears stale evaluation plan selections."""
     runtime = _install_evaluation_read_side(monkeypatch)
-    panel = _open_evaluation(qtbot)
+    panel = _open_evaluation(qtbot, runtime)
     assert panel.model_combo.count() == 3
     assert panel.model_combo.itemText(0) == "Fold 1 (Plan A)"
 
@@ -1889,7 +1895,7 @@ def test_evaluation_selection_survives_revision_only_within_generation(
     qtbot, monkeypatch, generation, expected_plan, expected_run
 ):
     runtime = _install_evaluation_read_side(monkeypatch, second_run_finished=True)
-    panel = _open_evaluation(qtbot)
+    panel = _open_evaluation(qtbot, runtime)
     panel.model_combo.setCurrentIndex(1)
     panel.run_combo.setCurrentIndex(panel.run_combo.findText("Summary"))
     assert panel.model_combo.currentText() == "Fold 2 (Plan B)"
@@ -1913,8 +1919,8 @@ def test_evaluation_panel_adds_a_newly_completed_repeat_on_new_revision(
             second_run_finished=second_run_finished,
         )
 
-    _runtime = _install_evaluation_read_side(monkeypatch, execute)
-    panel = _open_evaluation(qtbot)
+    runtime = _install_evaluation_read_side(monkeypatch, execute)
+    panel = _open_evaluation(qtbot, runtime)
     assert panel.run_combo.findText("Run 2") == -1
     target_identity = EvaluationRunIdentity(
         plan=EvaluationPlanIdentity(plan_index=0),

@@ -16,6 +16,8 @@ from PyQt6.QtWidgets import (
     QScrollArea,
 )
 
+from tests.unit.ui.button_pixels import assert_iconless_dialog_buttons
+from tests.unit.ui.training.recommendations import recommendation as _recommendation
 from XBrainLab.backend.application.commands import ConfigureTrainingCommand
 from XBrainLab.backend.application.resource_guard import (
     RISK_UNKNOWN,
@@ -26,9 +28,7 @@ from XBrainLab.backend.application.resource_guard import (
 )
 from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.application.training_recommendation import (
-    TrainingRecommendation,
     TrainingRecommendationField,
-    TrainingRecommendationValues,
     TrainingSettingProvenance,
 )
 from XBrainLab.backend.application.training_submission import training_configuration
@@ -42,38 +42,6 @@ from XBrainLab.ui.dialogs.training import (
     OptimizerSettingDialog,
     TrainingSettingDialog,
 )
-
-
-def _recommendation(
-    fingerprint: str,
-    *,
-    epochs: int,
-    batch_size: int,
-    learning_rate: float,
-    optimizer: str = "Adam",
-    evaluation_strategy: str = "Best validation loss",
-) -> TrainingRecommendation:
-    values = TrainingRecommendationValues(
-        epochs=epochs,
-        batch_size=batch_size,
-        learning_rate=learning_rate,
-        optimizer=optimizer,
-        evaluation_strategy=evaluation_strategy,
-    )
-    return TrainingRecommendation(
-        context_fingerprint=fingerprint,
-        recommended_values=values,
-        values=values,
-        provenance={
-            field.value: TrainingSettingProvenance.RECOMMENDED
-            for field in TrainingRecommendationField
-        },
-        reasons=(),
-        warnings=(
-            "These values are a conservative starting point, not a claim of best "
-            "parameters.",
-        ),
-    )
 
 
 def _preview_request(
@@ -509,15 +477,7 @@ class TestTrainingSetting:
         )
 
     def test_ok_cancel_buttons_have_no_icons(self, window):
-        buttons = window.findChild(QDialogButtonBox)
-        assert buttons is not None
-        for standard in (
-            QDialogButtonBox.StandardButton.Ok,
-            QDialogButtonBox.StandardButton.Cancel,
-        ):
-            button = buttons.button(standard)
-            assert button is not None
-            assert button.icon().isNull()
+        assert_iconless_dialog_buttons(window)
 
     def test_footer_renders_cancel_left_and_ok_rightmost(self, window, qtbot):
         window.show()

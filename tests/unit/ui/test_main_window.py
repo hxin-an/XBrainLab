@@ -6,6 +6,7 @@ import pytest
 from PyQt6.QtCore import QObject, Qt, pyqtSignal
 from PyQt6.QtWidgets import QApplication
 
+from tests.summary_data import raw_summary_row
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import (
@@ -156,11 +157,15 @@ def test_mainwindow_replays_initial_publication_after_deferred_startup(
 
 def test_mainwindow_rebinds_dataset_publication_after_service_reinitialization(
     main_window,
+    qtbot,
 ) -> None:
     """A replacement Study service must not leave Dataset on a stale port."""
     original_renderer = main_window._application_publication_renderer
     assert original_renderer is not None
+    from PyQt6 import sip
+
     original_service = original_renderer.service
+    previous = main_window.dataset_panel._application_render_ledger
 
     main_window.study._application_service = None
     replacement_renderer = main_window._ensure_application_publication_renderer()
@@ -169,6 +174,7 @@ def test_mainwindow_rebinds_dataset_publication_after_service_reinitialization(
     assert replacement_renderer is not original_renderer
     assert replacement_renderer.service is not original_service
     assert original_renderer._disposed is True
+    qtbot.waitUntil(lambda: sip.isdeleted(previous), timeout=1000)
     dataset_port = main_window.dataset_panel._publication_port
     assert dataset_port is not None
     assert (
@@ -210,23 +216,10 @@ def test_mainwindow_does_not_rebuild_or_rebind_publication_while_unavailable(
 
 
 def test_mainwindow_typed_dataset_import_does_not_require_legacy_controller(
-    monkeypatch,
+    choose_eeg_file,
     deferred_window: MainWindow,
 ):
-    from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
-        EegSourceSelection,
-    )
-
-    class _AcceptedChooser:
-        def __init__(self, _parent, *, start_directory=""):
-            assert isinstance(start_directory, str)
-
-        def exec(self):
-            return True
-
-        def get_result(self):
-            return EegSourceSelection(kind="files", paths=("/tmp/example.edf",))
-
+    choose_eeg_file("/tmp/example.edf")
     window = deferred_window
     renderer = window._ensure_application_publication_renderer()
     assert renderer is not None
@@ -238,10 +231,6 @@ def test_mainwindow_typed_dataset_import_does_not_require_legacy_controller(
     )
 
     handler = dataset.action_handler
-    monkeypatch.setattr(
-        "XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog.EegSourceChooserDialog",
-        _AcceptedChooser,
-    )
     expected = InteractionOutcome.accepted("Review started")
     with (
         patch.object(
@@ -281,9 +270,7 @@ def test_mainwindow_typed_preprocess_sidebar_uses_publication_without_controller
     assert panel.sidebar.btn_epoch.isEnabled() is False
 
 
-def test_mainwindow_renderer_delays_terminal_until_qt_render(main_window, qtbot):
-    main_window.show()
-    qtbot.waitUntil(main_window.isVisible)
+def _observe_training_terminal(main_window):
     service = get_application_service(main_window.study)
     trainer = Trainer([])
     service.study.training_manager.trainer = trainer
@@ -293,6 +280,13 @@ def test_mainwindow_renderer_delays_terminal_until_qt_render(main_window, qtbot)
         "training_terminal_published",
         terminal_events.append,
     )
+    return service, terminal_events
+
+
+def test_mainwindow_renderer_delays_terminal_until_qt_render(main_window, qtbot):
+    main_window.show()
+    qtbot.waitUntil(main_window.isVisible)
+    service, terminal_events = _observe_training_terminal(main_window)
     results = []
     worker = Thread(
         target=lambda: results.append(
@@ -318,15 +312,7 @@ def test_mainwindow_renderer_delays_terminal_until_qt_render(main_window, qtbot)
 
 
 def test_mainwindow_failed_render_keeps_terminal_retryable(main_window, qtbot):
-    service = get_application_service(main_window.study)
-    trainer = Trainer([])
-    service.study.training_manager.trainer = trainer
-    trainer.run(interact=False)
-    terminal_events = []
-    service.training.subscribe(
-        "training_terminal_published",
-        terminal_events.append,
-    )
+    service, terminal_events = _observe_training_terminal(main_window)
     renderer = main_window._application_publication_renderer
     render = renderer._render_publication
     renderer._render_publication = lambda _publication: False
@@ -380,21 +366,7 @@ def test_mainwindow_application_publication_updates_registered_data_summary(
     panel = AggregateInfoPanel(main_window)
     publication = replace(
         get_application_service(main_window.study).get_view_publication(),
-        data_summary_rows=(
-            {
-                "filepath": "/data/sub-01.edf",
-                "filename": "sub-01.edf",
-                "subject": "01",
-                "session": "baseline",
-                "n_channels": 22,
-                "sampling_frequency": 250.0,
-                "epochs_length": 0,
-                "is_raw": True,
-                "event": {"count": 48, "labels": ["left", "right"]},
-                "highpass": 1.0,
-                "lowpass": 40.0,
-            },
-        ),
+        data_summary_rows=(raw_summary_row(),),
     )
 
     assert panel.has_data is False

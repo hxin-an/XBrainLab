@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -17,11 +16,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from tests.summary_data import detached_summary_row
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.application_capabilities import application_ui_runtime
 from XBrainLab.ui.chat.panel import ChatPanel
 from XBrainLab.ui.components.info_panel_service import InfoPanelService, summary_values
+from XBrainLab.ui.components.modal_presentation import AlertSeverity
 from XBrainLab.ui.panels.dataset.actions import (
     DatasetActionHandler,
 )
@@ -73,24 +74,6 @@ def loaded_data_stub(filename: str) -> MagicMock:
         }
     )
     return data
-
-
-def detached_summary_row(**overrides: object) -> dict[str, object]:
-    row: dict[str, object] = {
-        "subject": "S01",
-        "session": "session-01",
-        "epochs_length": 120,
-        "is_raw": False,
-        "event": {"labels": ["left", "right"], "count": 120},
-        "n_channels": 64,
-        "sampling_frequency": 250.0,
-        "epoch_duration_samples": 250,
-        "tmin": -0.2,
-        "highpass": 0.5,
-        "lowpass": 40.0,
-    }
-    row.update(overrides)
-    return row
 
 
 def dataset_shell_with_assistant(
@@ -868,44 +851,38 @@ def test_dataset_panel_metadata_edit_refuses_real_study_controller_fallback(qtbo
     mock_update.assert_called_once()
 
 
+def _readonly_metadata_items(panel):
+    subject = panel.table.item(0, 1)
+    session = panel.table.item(0, 2)
+    assert subject is not None
+    assert session is not None
+    assert not subject.flags() & Qt.ItemFlag.ItemIsEditable
+    assert not session.flags() & Qt.ItemFlag.ItemIsEditable
+    return subject, session
+
+
 def test_dataset_panel_metadata_cells_use_backend_update_capability(qtbot):
     """Locked real Study paths should show metadata as read-only."""
-    from XBrainLab.backend.study import Study
+    from pathlib import Path
+
+    from tests.unit.backend.application.application_test_support import (
+        _positive_epoch_data,
+    )
+    from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 
     window = QMainWindow()
     qtbot.addWidget(window)
     study = Study()
     cast(Any, window).study = study
-    mock_data = MagicMock()
-    mock_data.configure_mock(
-        **{
-            "get_filepath.return_value": "/path/test.set",
-            "get_filename.return_value": "test.set",
-            "get_subject_name.return_value": "Sub01",
-            "get_session_name.return_value": "Sess01",
-            "get_event_list.return_value": ([], {}),
-            "get_epochs_length.return_value": 0,
-            "get_nchan.return_value": 0,
-            "get_sfreq.return_value": 100,
-            "is_raw.return_value": True,
-            "has_event.return_value": False,
-            "is_labels_imported.return_value": False,
-        },
+    study.set_loaded_data_list(
+        [_minimal_raw(Path("/path/test.set"))], force_update=True
     )
-    study.data_manager.loaded_data_list = [mock_data]
-    study.data_manager.epoch_data = MagicMock()
+    study.data_manager.epoch_data = _positive_epoch_data()
 
     panel = DatasetPanel(parent=window)
     qtbot.addWidget(panel)
     panel.update_panel()
-
-    subject_item = panel.table.item(0, 1)
-    session_item = panel.table.item(0, 2)
-
-    assert subject_item is not None
-    assert session_item is not None
-    assert not subject_item.flags() & Qt.ItemFlag.ItemIsEditable
-    assert not session_item.flags() & Qt.ItemFlag.ItemIsEditable
+    subject_item, session_item = _readonly_metadata_items(panel)
     assert "Reset the session before changing raw files" in subject_item.toolTip()
     assert subject_item.toolTip() == session_item.toolTip()
 
@@ -932,46 +909,33 @@ def test_dataset_panel_clears_state_when_product_publication_is_missing(qtbot):
 
 def test_dataset_panel_metadata_cells_and_edits_fail_closed_without_product_capability(
     qtbot,
+    modal_alerts,
 ):
     """Real Study metadata cells stay read-only when capability truth is absent."""
     window = QMainWindow()
     qtbot.addWidget(window)
-    cast(Any, window).study = Study()
-    data = loaded_data_stub("sub-01_task-mi_raw.fif")
-    publication = SimpleNamespace(
-        usable=True,
-        generation=41,
-        effective_capabilities={},
-        state=SimpleNamespace(active_dataset=None),
+    from dataclasses import replace
+    from pathlib import Path
+
+    from tests.unit.backend.application.preprocess_test_support import _minimal_raw
+    from tests.unit.ui.publication_support import PublicationPort
+    from XBrainLab.backend.application.capabilities import CapabilityPolicy
+
+    study = Study()
+    cast(Any, window).study = study
+    study.set_loaded_data_list(
+        [_minimal_raw(Path("sub-01_task-mi_raw.fif"))], force_update=True
     )
-    panel = DatasetPanel(parent=window)
+    runtime = application_ui_runtime(window)
+    assert runtime is not None
+    publication = replace(
+        runtime.get_view_publication(), capabilities=CapabilityPolicy({})
+    )
+    panel = DatasetPanel(parent=window, publication_port=PublicationPort(publication))
     qtbot.addWidget(panel)
+    panel.update_panel()
 
-    with (
-        patch.object(panel.sidebar, "update_sidebar"),
-        patch.object(
-            panel,
-            "_query_loaded_data_list_for_render",
-            return_value=SimpleNamespace(
-                rows=[data],
-                retryable=False,
-                message="",
-            ),
-        ),
-        patch.object(
-            panel,
-            "_read_application_publication",
-            return_value=publication,
-        ),
-    ):
-        panel.update_panel()
-
-    subject_item = panel.table.item(0, 1)
-    session_item = panel.table.item(0, 2)
-    assert subject_item is not None
-    assert session_item is not None
-    assert not subject_item.flags() & Qt.ItemFlag.ItemIsEditable
-    assert not session_item.flags() & Qt.ItemFlag.ItemIsEditable
+    subject_item, session_item = _readonly_metadata_items(panel)
     assert subject_item.toolTip() == (
         "Metadata editing availability is unavailable right now."
     )
@@ -989,14 +953,17 @@ def test_dataset_panel_metadata_cells_and_edits_fail_closed_without_product_capa
             "XBrainLab.ui.panels.dataset.panel.execute_application_command",
         ) as execute,
         patch.object(panel, "update_panel"),
-        patch("XBrainLab.ui.panels.dataset.panel.show_warning") as warning,
     ):
         panel.on_item_changed(subject_item)
 
     resolve_selection.assert_not_called()
     execute.assert_not_called()
-    warning.assert_called_once_with(
-        panel,
-        "Metadata blocked",
-        "Metadata editing availability is unavailable right now.",
-    )
+    assert modal_alerts == [
+        (
+            panel,
+            AlertSeverity.WARNING,
+            "Metadata blocked",
+            "Metadata editing availability is unavailable right now.",
+        )
+    ]
+    runtime.close()

@@ -26,10 +26,14 @@ from PyQt6.QtWidgets import (
     QDockWidget,
     QMainWindow,
     QPushButton,
+    QStackedWidget,
+    QTabWidget,
+    QWidget,
 )
 
 from tests.assistant_runtime import ready_local_runtime
 from tests.unit.ui.chat.support import ControllerSignals, admit_turn
+from tests.unit.ui.components.assistant_resolutions import reset_request
 from tests.unit.ui.publication_support import training_states
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
@@ -163,7 +167,7 @@ def agent_mgr(qtbot) -> Any:
 
     study = Study()
     runtime = MagicMock(spec=AssistantRuntimeLifecycle)
-    runtime.controller = MagicMock()
+    runtime.controller = ControllerSignals()
     runtime.initialized = False
     runtime.current = ready_local_runtime("test-model")
     runtime.submit.return_value = RuntimeCommandAdmissionResult(
@@ -200,6 +204,22 @@ def agent_mgr(qtbot) -> Any:
     finally:
         mgr.close()
         mgr.application_service.close()
+
+
+@pytest.fixture
+def standalone_panel(agent_mgr, qtbot):
+    """Keep chat rendering live without connecting transcript history signals."""
+    panel = ChatPanel()
+    qtbot.addWidget(panel)
+    agent_mgr.chat_panel = panel
+    return panel
+
+
+@pytest.fixture
+def status_panel(standalone_panel):
+    panel = standalone_panel
+    panel.set_product_status = Mock(wraps=panel.set_product_status)
+    return panel
 
 
 @pytest.fixture
@@ -306,7 +326,7 @@ class TestAgentManagerInit:
             command_name="restart",
             status=RuntimeCommandAdmissionStatus.ACCEPTED,
         )
-        agent_mgr._assistant_runtime.request_restart = MagicMock(return_value=expected)
+        agent_mgr._assistant_runtime.request_restart.return_value = expected
         assert agent_mgr.request_assistant_restart() is expected
         agent_mgr._assistant_runtime.request_restart.assert_called_once_with()
 
@@ -478,11 +498,9 @@ class TestAgentManagerInit:
 
 class TestAgentManagerMethods:
     def test_refresh_failure_preserves_visible_tooltip_with_real_panel(
-        self, agent_mgr, qtbot
+        self, agent_mgr, standalone_panel
     ):
-        panel = ChatPanel()
-        qtbot.addWidget(panel)
-        agent_mgr.chat_panel = panel
+        panel = standalone_panel
         statuses: list[str] = []
         agent_mgr.status_message_received.connect(statuses.append)
         with patch.object(
@@ -501,8 +519,8 @@ class TestAgentManagerMethods:
     def test_backend_publication_events_ignore_only_old_or_equal_revisions(
         self,
         agent_mgr,
+        status_panel,
     ):
-        agent_mgr.chat_panel = MagicMock()
         state = ApplicationStateSnapshot.empty()
         first = _status_publication(state)
         stale = ApplicationViewPublication(
@@ -518,33 +536,28 @@ class TestAgentManagerMethods:
         )
 
         assert agent_mgr._application_publication_coordinator.deliver(first) is True
-        agent_mgr.chat_panel.set_product_status.reset_mock()
+        status_panel.set_product_status.reset_mock()
         assert agent_mgr._application_publication_coordinator.deliver(first) is True
-        agent_mgr.chat_panel.set_product_status.assert_not_called()
+        status_panel.set_product_status.assert_not_called()
 
         assert agent_mgr._application_publication_coordinator.deliver(stale) is True
 
         assert agent_mgr.assistant_status_projection.publication_revision == 9
         assert agent_mgr.assistant_status_projection.usable is False
-        agent_mgr.chat_panel.set_product_status.assert_called_once()
+        status_panel.set_product_status.assert_called_once()
 
     def test_backend_publication_is_not_acknowledged_before_chat_panel_exists(
         self,
         agent_mgr,
+        publication_retry,
     ):
-        agent_mgr.chat_panel = None
-        state = ApplicationStateSnapshot.empty()
-        publication = _status_publication(state)
-        agent_mgr.application_service.acknowledge_view_publication_delivery = (
-            MagicMock()
+        coordinator, publication, acknowledge = publication_retry
+        assert agent_mgr.chat_panel is None
+        assert coordinator.deliver(publication) is False
+        acknowledge.assert_not_called()
+        assert not agent_mgr.application_service._view_event_publisher.has_delivered_revision(
+            publication.revision
         )
-
-        assert (
-            agent_mgr._application_publication_coordinator.deliver(publication) is False
-        )
-        (
-            agent_mgr.application_service.acknowledge_view_publication_delivery
-        ).assert_not_called()
 
     def test_malformed_backend_publication_returns_false(self, agent_mgr):
         assert agent_mgr._application_publication_coordinator.deliver(object()) is False
@@ -552,47 +565,59 @@ class TestAgentManagerMethods:
     def test_pull_and_push_of_one_publication_render_exactly_once(
         self,
         agent_mgr,
+        status_panel,
     ):
-        agent_mgr.chat_panel = MagicMock()
         state = ApplicationStateSnapshot.empty()
         first = _status_publication(state)
         second = replace(first, generation=5, revision=9)
 
-        agent_mgr.application_service.get_view_publication = MagicMock(
-            return_value=first
+        with patch.object(
+            agent_mgr.application_service,
+            "get_view_publication",
+            side_effect=[first, second],
+        ):
+            agent_mgr._application_publication_coordinator.deliver(first)
+            agent_mgr.refresh_backend_status()
+            assert status_panel.set_product_status.call_count == 1
+            status_panel.set_product_status.reset_mock()
+            agent_mgr.refresh_backend_status()
+            agent_mgr._application_publication_coordinator.deliver(second)
+            assert status_panel.set_product_status.call_count == 1
+        assert (
+            agent_mgr.assistant_status_projection.publication_revision
+            == second.revision
         )
-        agent_mgr._application_publication_coordinator.deliver(first)
-        agent_mgr.refresh_backend_status()
-
-        assert agent_mgr.chat_panel.set_product_status.call_count == 1
-
-        agent_mgr.chat_panel.set_product_status.reset_mock()
-        agent_mgr.application_service.get_view_publication.return_value = second
-        agent_mgr.refresh_backend_status()
-        agent_mgr._application_publication_coordinator.deliver(second)
-
-        assert agent_mgr.chat_panel.set_product_status.call_count == 1
 
     @pytest.fixture
     def publication_retry(self, agent_mgr):
-        agent_mgr.chat_panel = MagicMock()
         publication = _status_publication(ApplicationStateSnapshot.empty())
-        acknowledge = MagicMock()
-        agent_mgr.application_service.acknowledge_view_publication_delivery = (
-            acknowledge
-        )
-        return agent_mgr._application_publication_coordinator, publication, acknowledge
+        coordinator = agent_mgr._application_publication_coordinator
+        coordinator._render_status = Mock(wraps=coordinator._render_status)
+        service = agent_mgr.application_service
+        with patch.object(
+            service,
+            "acknowledge_view_publication_delivery",
+            wraps=service.acknowledge_view_publication_delivery,
+        ) as acknowledge:
+            yield coordinator, publication, acknowledge
 
     def test_failed_publication_render_can_retry_the_same_revision(
         self,
         agent_mgr,
         publication_retry,
+        standalone_panel,
     ):
         coordinator, publication, acknowledge = publication_retry
-        coordinator._render_status = MagicMock(
-            side_effect=(RuntimeError("transient render failure"), True),
-        )
+        render = standalone_panel.set_product_status
+        attempts = []
 
+        def fail_first(**status):
+            attempts.append(status)
+            if len(attempts) == 1:
+                raise RuntimeError("transient render failure")
+            render(**status)
+
+        standalone_panel.set_product_status = fail_first
         with pytest.raises(RuntimeError, match="transient render failure"):
             coordinator.deliver(publication)
 
@@ -602,16 +627,17 @@ class TestAgentManagerMethods:
         projection = agent_mgr.assistant_status_projection
         assert projection is not None
         assert projection.publication_revision == 8
-        assert coordinator._render_status.call_count == 2
+        assert coordinator._render_status.call_count == len(attempts) == 2
+        assert attempts[0] == attempts[1]
 
-    def test_false_publication_render_retries_are_bounded_and_local(
+    def test_publication_recovers_after_bounded_local_retries(
         self,
         agent_mgr,
         publication_retry,
         qtbot,
     ):
         coordinator, publication, acknowledge = publication_retry
-        coordinator._render_status = MagicMock(return_value=False)
+        assert agent_mgr.chat_panel is None
 
         assert coordinator.deliver(publication) is False
         assert agent_mgr.assistant_status_projection is None
@@ -624,18 +650,10 @@ class TestAgentManagerMethods:
         assert coordinator._render_status.call_count == 4
         acknowledge.assert_not_called()
 
-    def test_publication_recovers_after_fast_retry_window_is_exhausted(
-        self,
-        agent_mgr,
-        publication_retry,
-        qtbot,
-    ):
-        coordinator, publication, acknowledge = publication_retry
-        coordinator._render_status = MagicMock(
-            side_effect=(False, False, False, False, True),
-        )
-
-        assert coordinator.deliver(publication) is False
+        # After fast retries stop, the next slow retry must recover the same revision.
+        assert agent_mgr.assistant_status_projection is None
+        agent_mgr.chat_panel = ChatPanel()
+        qtbot.addWidget(agent_mgr.chat_panel)
         qtbot.waitUntil(
             lambda: agent_mgr.assistant_status_projection is not None,
             timeout=2_000,
@@ -656,22 +674,20 @@ class TestAgentManagerMethods:
     ):
         coordinator, first, acknowledge = publication_retry
         second = replace(first, generation=5, revision=9)
-        rendered_revisions: list[int] = []
-
-        def render_latest(projection):
-            rendered_revisions.append(projection.publication_revision)
-            return len(rendered_revisions) == 3
-
-        coordinator._render_status = render_latest
-
+        assert agent_mgr.chat_panel is None
         assert coordinator.deliver(first) is False
         assert coordinator.deliver(second) is False
+        agent_mgr.chat_panel = ChatPanel()
+        qtbot.addWidget(agent_mgr.chat_panel)
         qtbot.waitUntil(
             lambda: agent_mgr.assistant_status_projection is not None,
             timeout=1_000,
         )
 
-        assert rendered_revisions == [8, 9, 9]
+        assert [
+            entry.args[0].publication_revision
+            for entry in coordinator._render_status.call_args_list
+        ] == [8, 9, 9]
         assert agent_mgr.assistant_status_projection.publication_revision == 9
         acknowledge.assert_not_called()
 
@@ -679,7 +695,7 @@ class TestAgentManagerMethods:
         self, agent_mgr, qtbot, publication_retry
     ):
         coordinator, publication, acknowledge = publication_retry
-        coordinator._render_status = MagicMock(return_value=False)
+        assert agent_mgr.chat_panel is None
 
         assert coordinator.deliver(publication) is False
         agent_mgr.close()
@@ -717,8 +733,9 @@ class TestAgentManagerMethods:
     def test_debug_admission_without_correlation_releases_its_reservation(
         self,
         agent_mgr,
+        ready_panel,
     ):
-        agent_mgr.chat_panel = MagicMock()
+        ready_panel.reject_debug_step = Mock(wraps=ready_panel.reject_debug_step)
         agent_mgr._assistant_runtime.debug.side_effect = None
         agent_mgr._assistant_runtime.debug.return_value = RuntimeCommandAdmissionResult(
             command_name="debug",
@@ -817,6 +834,7 @@ class TestAgentManagerMethods:
     def test_unadmitted_full_history_is_byte_stable_and_does_not_rebuild_ui(
         self,
         agent_mgr,
+        standalone_panel,
         status,
         reason,
         phase,
@@ -837,7 +855,9 @@ class TestAgentManagerMethods:
         for index in range(499):
             controller.add_user_message(f"History row {index}")
         controller.add_agent_message("Keep this visible response.")
-        agent_mgr.chat_panel = MagicMock()
+        standalone_panel.reject_composer_submission = Mock(
+            wraps=standalone_panel.reject_composer_submission
+        )
         agent_mgr._assistant_runtime.submit.return_value = admission
         serialized_before = json.dumps(
             controller.get_history(),
@@ -858,6 +878,8 @@ class TestAgentManagerMethods:
         agent_mgr.chat_panel.reject_composer_submission.assert_called_once_with(
             text, expected_notice or reason
         )
+        assert standalone_panel.input_field.text() == text
+        assert standalone_panel.notice_label.text() == (expected_notice or reason)
         assert not controller.is_processing
         assert result.accepted is False
         assert result.correlation is None
@@ -1025,8 +1047,18 @@ class TestAgentManagerMethods:
             callbacks.append(on_ready)
             return False
 
-        agent_mgr.main_window.switch_page = MagicMock(side_effect=_switch_page)
-        agent_mgr._switch_sub_view = MagicMock()
+        window = agent_mgr.main_window
+        window.switch_page = _switch_page
+        window.stack = QStackedWidget(window)
+        for _ in range(4):
+            window.stack.addWidget(QWidget())
+        panel = cast(Any, QWidget())
+        window.stack.addWidget(panel)
+        panel.tabs = QTabWidget(panel)
+        for label in ("Saliency", "Spectrogram", "Topography", "3D"):
+            panel.tabs.addTab(QWidget(), label)
+        changes = QSignalSpy(panel.tabs.currentChanged)
+        agent_mgr._switch_sub_view = Mock(wraps=agent_mgr._switch_sub_view)
 
         agent_mgr.handle_panel_navigation(
             AssistantPanelNavigationRequest(
@@ -1042,7 +1074,11 @@ class TestAgentManagerMethods:
         assert len(callbacks) == 1
         assert callbacks[0] is not None
 
-        callbacks[0](object())
+        assert len(changes) == 0
+        callbacks[0](panel)
+        assert len(changes) == 1
+        assert changes[0] == [3]
+        assert panel.tabs.currentIndex() == 3
 
         agent_mgr._switch_sub_view.assert_called_once_with(4, "3d_plot")
         assert agent_mgr.main_window.statusBar().currentMessage() == (
@@ -1056,12 +1092,13 @@ class TestAgentManagerMethods:
     def test_turn_admission_prunes_old_rows_before_runtime_capacity_blocks(
         self,
         agent_mgr,
+        standalone_panel,
         existing_rows: int,
     ) -> None:
         controller = agent_mgr.chat_controller
         for index in range(existing_rows):
             controller.add_user_message(f"History row {index}")
-        agent_mgr.chat_panel = MagicMock()
+        standalone_panel.show_notice = Mock(wraps=standalone_panel.show_notice)
         agent_mgr._assistant_runtime.submit.reset_mock()
         original_ids = [row.message_id for row in controller.get_typed_history()]
         history_seen_during_admission: list[list[str]] = []
@@ -1276,9 +1313,8 @@ class TestAgentManagerMethods:
 
     @pytest.mark.parametrize("diagnostic", [False, True])
     def test_mismatched_runtime_generation_releases_only_its_submission(
-        self, agent_mgr, diagnostic
+        self, agent_mgr, ready_panel, diagnostic
     ):
-        agent_mgr.chat_panel = MagicMock()
         reply = RuntimeCommandAdmissionResult(
             command_name="debug" if diagnostic else "submit",
             status=RuntimeCommandAdmissionStatus.ACCEPTED,
@@ -1288,12 +1324,21 @@ class TestAgentManagerMethods:
         if diagnostic:
             agent_mgr._assistant_runtime.debug.side_effect = None
             agent_mgr._assistant_runtime.debug.return_value = reply
-            agent_mgr._handle_debug_tool_requested("test_tool", {})
-            agent_mgr.chat_panel.reject_debug_step.assert_called_once()
+            with patch.object(
+                ready_panel, "reject_debug_step", wraps=ready_panel.reject_debug_step
+            ) as reject:
+                agent_mgr._handle_debug_tool_requested("test_tool", {})
+            reject.assert_called_once()
         else:
             agent_mgr._assistant_runtime.submit.return_value = reply
-            assert not agent_mgr.handle_user_input("hello").accepted
-            agent_mgr.chat_panel.reject_composer_submission.assert_called_once()
+            with patch.object(
+                ready_panel,
+                "reject_composer_submission",
+                wraps=ready_panel.reject_composer_submission,
+            ) as reject:
+                assert not agent_mgr.handle_user_input("hello").accepted
+            reject.assert_called_once()
+            assert ready_panel.input_field.text() == "hello"
         assert agent_mgr.chat_controller.get_typed_history() == ()
         assert agent_mgr._assistant_turn_state.lease is None
         assert agent_mgr._assistant_turn_state.submission is None
@@ -1301,8 +1346,11 @@ class TestAgentManagerMethods:
     def test_superseded_admission_preserves_newer_submission_without_transcript(
         self,
         agent_mgr,
+        ready_panel,
     ) -> None:
-        agent_mgr.chat_panel = MagicMock()
+        ready_panel.reject_composer_submission = Mock(
+            wraps=ready_panel.reject_composer_submission
+        )
         newer_submission = None
 
         def supersede_during_submit(_text: str, *, generation: int):
@@ -1319,6 +1367,7 @@ class TestAgentManagerMethods:
 
         agent_mgr.handle_user_input("stale accepted admission")
 
+        assert ready_panel.input_field.text() == "stale accepted admission"
         assert agent_mgr._assistant_turn_state.submission == newer_submission
         assert agent_mgr._assistant_turn_state.lease is None
         assert agent_mgr.chat_controller.get_typed_history() == ()
@@ -1327,13 +1376,37 @@ class TestAgentManagerMethods:
             "The assistant could not correlate this request. Try again.",
         )
 
+    @pytest.fixture
+    def pending_handoff(self, agent_mgr):
+        host = agent_mgr._workflow_ui_handoff_host
+        request = WorkflowUiHandoffRequest.for_decision(
+            "create_epoch", decision_fields=("epoch_window",)
+        )
+        callbacks = []
+
+        def prepare(index, *, on_ready, on_failed):
+            assert index == 1
+            callbacks.append(on_ready)
+            return False
+
+        agent_mgr.main_window.switch_page = prepare
+        assert (
+            host.open(request).status
+            is WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
+        )
+        assert host.active_request is request
+        assert len(callbacks) == 1
+        with patch.object(host, "abandon_active", wraps=host.abandon_active) as abandon:
+            yield host, abandon
+
     def test_synchronous_stopping_activity_completes_stop_admission_once(
         self,
         agent_mgr,
+        pending_handoff,
         ready_panel,
     ) -> None:
         correlation = admit_turn(agent_mgr._assistant_turn_state, turn_id=75)
-        agent_mgr._workflow_ui_handoff_host.abandon_active = MagicMock()
+        host, abandon = pending_handoff
 
         def emit_stopping_before_admission_returns():
             agent_mgr.on_assistant_activity_changed(
@@ -1357,7 +1430,8 @@ class TestAgentManagerMethods:
         agent_mgr.stop_generation()
 
         assert agent_mgr._assistant_turn_state.phase is AssistantUiTurnPhase.STOPPING
-        agent_mgr._workflow_ui_handoff_host.abandon_active.assert_called_once_with()
+        abandon.assert_called_once_with()
+        assert host.active_request is None
         visible = ready_panel._turn_presentation
         assert visible.phase is ChatTurnPresentationPhase.STOPPING
 
@@ -1388,15 +1462,17 @@ class TestAgentManagerMethods:
     def test_stop_does_not_claim_to_cancel_an_active_application_command(
         self,
         agent_mgr,
+        pending_handoff,
         ready_panel,
     ):
-        agent_mgr._workflow_ui_handoff_host.abandon_active = MagicMock()
+        host, abandon = pending_handoff
         agent_mgr._on_application_command_started()
 
         agent_mgr.stop_generation()
 
         agent_mgr._assistant_runtime.stop_generation.assert_not_called()
-        agent_mgr._workflow_ui_handoff_host.abandon_active.assert_not_called()
+        abandon.assert_not_called()
+        assert host.active_request is not None
         assert ready_panel.notice_label.text() == (
             "This action has already started and cannot be stopped safely. "
             "Wait for it to finish."
@@ -1407,7 +1483,14 @@ class TestAgentManagerMethods:
         agent_mgr,
     ):
         agent_mgr._on_application_command_started()
-        agent_mgr._on_application_command_completed(MagicMock())
+        agent_mgr._on_application_command_completed(
+            ToolCommandResult(
+                ok=True,
+                tool_name="inspect_state",
+                command_name="query_state",
+                message="State read.",
+            )
+        )
 
         agent_mgr.stop_generation()
 
@@ -1536,8 +1619,9 @@ class TestAgentManagerMethods:
     def test_training_terminal_typed_renderer_prunes_capacity_before_retry(
         self,
         agent_mgr,
+        standalone_panel,
     ) -> None:
-        agent_mgr.chat_panel = MagicMock()
+        standalone_panel.show_notice = Mock(wraps=standalone_panel.show_notice)
         presentation = AssistantResponsePresentation(
             text="Training completed. Results are ready in Evaluation.",
             correlation=AssistantTurnCorrelation(generation=4, turn_id=8),
@@ -1830,7 +1914,11 @@ class TestAgentManagerMethods:
         agent_mgr,
         notice_panel,
     ):
-        agent_mgr._open_assistant_panel_target = MagicMock()
+        pages = []
+        agent_mgr.main_window.switch_page = pages.append
+        agent_mgr._open_assistant_panel_target = Mock(
+            wraps=agent_mgr._open_assistant_panel_target
+        )
         request = AssistantPanelNavigationRequest(target=AssistantPanelTarget.TRAINING)
 
         with patch.object(
@@ -1841,6 +1929,7 @@ class TestAgentManagerMethods:
         agent_mgr._open_assistant_panel_target.assert_called_once_with(
             AssistantPanelTarget.TRAINING
         )
+        assert pages == [2]
         activity.assert_not_called()
         notice_panel.show_notice.assert_not_called()
 
@@ -1913,13 +2002,15 @@ class TestAgentManagerMethods:
     def test_stop_abandons_host_handoff_session_after_runtime_accepts_stop(
         self,
         agent_mgr,
+        pending_handoff,
     ):
-        agent_mgr._workflow_ui_handoff_host.abandon_active = MagicMock()
+        host, abandon = pending_handoff
         admit_turn(agent_mgr._assistant_turn_state)
 
         agent_mgr.stop_generation()
 
-        agent_mgr._workflow_ui_handoff_host.abandon_active.assert_called_once_with()
+        abandon.assert_called_once_with()
+        assert host.active_request is None
 
     def test_rejected_handoff_resolution_is_visible_to_the_user(
         self, agent_mgr, notice_panel
@@ -1964,14 +2055,7 @@ class TestAgentManagerMethods:
                 publication_generation=4,
             )
         else:
-            request = AgentConfirmationRequest.for_action(
-                command_name="reset_preprocess",
-                params={},
-                action_label="Clear dataset",
-                description="Clear the current dataset.",
-                destructive=True,
-                publication_generation=1,
-            )
+            request = reset_request()
             # The decision must work even if the dock reference has been detached.
             agent_mgr.chat_dock = None
             runtime.confirm.return_value = RuntimeCommandAdmissionResult(
@@ -2107,7 +2191,11 @@ class TestAgentManagerMethods:
         agent_mgr,
         notice_panel,
     ):
-        agent_mgr._open_assistant_panel_target = MagicMock()
+        pages = []
+        agent_mgr.main_window.switch_page = pages.append
+        agent_mgr._open_assistant_panel_target = Mock(
+            wraps=agent_mgr._open_assistant_panel_target
+        )
         params = {
             "panel": "preprocess",
             "tool_name": "create_epoch",
@@ -2117,6 +2205,7 @@ class TestAgentManagerMethods:
         agent_mgr.handle_panel_navigation(params)
 
         agent_mgr._open_assistant_panel_target.assert_not_called()
+        assert pages == []
         notice_panel.show_notice.assert_called_once_with(
             "The requested XBrainLab view could not be opened."
         )
@@ -2151,16 +2240,14 @@ class TestAgentManagerMethods:
         "outcome", ["started", "already_ready", "unavailable", "disabled", "busy"]
     )
     def test_activation_entrypoints_preserve_visible_notice_and_ready_differences(
-        self, agent_mgr, qtbot, entry, outcome
+        self, agent_mgr, standalone_panel, entry, outcome
     ):
-        panel = ChatPanel()
-        qtbot.addWidget(panel)
+        panel = standalone_panel
         panel.set_runtime_state("idle")
         original_detail = panel.runtime_state_detail.text()
-        agent_mgr.chat_panel = panel
-        agent_mgr.chat_dock = MagicMock()
-        agent_mgr.chat_dock.isVisible.return_value = False
-        agent_mgr.refresh_backend_status = MagicMock()
+        agent_mgr.chat_dock = QDockWidget(agent_mgr.main_window)
+        assert not agent_mgr.chat_dock.isVisible()
+        agent_mgr.refresh_backend_status = Mock(wraps=agent_mgr.refresh_backend_status)
         runtime = agent_mgr.assistant_runtime
         runtime.initialized = False
         runtime.needs_first_run.return_value = False
@@ -2367,24 +2454,30 @@ class TestAgentManagerMethods:
         ("failure", "cache_ready"), [(None, True), (object(), False)]
     )
     def test_inline_setup_projects_catalog_label_memory_and_preview(
-        self, agent_mgr, failure, cache_ready
+        self, agent_mgr, failure, cache_ready, standalone_panel
     ):
-        config = MagicMock(model_name="ibm-granite/granite-4.0-micro")
+        config = LLMConfig(model_name="ibm-granite/granite-4.0-micro", device="cpu")
         preview = agent_mgr._assistant_runtime.preview_launch
         preview.return_value.failure = failure
         agent_mgr.chat_panel = None
         agent_mgr._show_inline_setup(config)
         preview.assert_not_called()
 
-        agent_mgr.chat_panel = MagicMock()
+        agent_mgr.chat_panel = standalone_panel
         agent_mgr._show_inline_setup(config)
 
         preview.assert_called_once_with(config)
-        detail = agent_mgr.chat_panel.show_inline_setup.call_args.args[0]
-        assert detail == "Granite 4.0 Micro 3B (Recommended)\nEstimated 8 GB VRAM"
         assert (
-            agent_mgr.chat_panel.show_inline_setup.call_args.kwargs["cache_ready"]
-            is cache_ready
+            standalone_panel.runtime_state_detail.text()
+            == "Granite 4.0 Micro 3B (Recommended)\nEstimated 8 GB VRAM"
+        )
+        expected = "Enable Assistant" if cache_ready else "Set up model"
+        assert (
+            standalone_panel.retry_runtime_btn.property("assistantFullLabel")
+            == expected
+        )
+        assert standalone_panel._runtime_primary_action == (
+            "enable" if cache_ready else "open_settings"
         )
 
     def test_inline_enable_reloads_choice_and_surfaces_activation_failure(
@@ -2414,11 +2507,20 @@ class TestAgentManagerMethods:
         )
 
     def test_inline_open_settings_never_activates(self, agent_mgr):
-        agent_mgr.open_settings_dialog = MagicMock()
+        with (
+            patch.object(
+                agent_mgr, "open_settings_dialog", wraps=agent_mgr.open_settings_dialog
+            ) as open_settings,
+            patch(
+                "XBrainLab.ui.components.agent_manager.ModelSettingsDialog"
+            ) as dialog,
+        ):
+            dialog.return_value.exec.return_value = False
+            agent_mgr._handle_inline_setup("open_settings")
 
-        agent_mgr._handle_inline_setup("open_settings")
-
-        agent_mgr.open_settings_dialog.assert_called_once_with()
+        open_settings.assert_called_once_with()
+        dialog.return_value.exec.assert_called_once_with()
+        agent_mgr._assistant_runtime.activate_persisted.assert_not_called()
         agent_mgr._assistant_runtime.activate.assert_not_called()
 
     def test_inline_setup_save_failure_is_visible_without_runtime_activation(
@@ -2454,6 +2556,7 @@ class TestAgentManagerMethods:
     def test_settings_retry_ready_recovery_uses_runtime_publications(
         self,
         agent_mgr,
+        standalone_panel,
     ):
         missing_message = "Model cache not found."
 
@@ -2482,7 +2585,9 @@ class TestAgentManagerMethods:
                 model_id="test-model",
             )
 
-        agent_mgr.chat_panel = MagicMock()
+        standalone_panel.set_runtime_state = Mock(
+            wraps=standalone_panel.set_runtime_state
+        )
         agent_mgr._assistant_runtime.activate_persisted.side_effect = (
             activation_sequence
         )
@@ -2524,6 +2629,7 @@ class TestAgentManagerMethods:
     def test_handle_user_input_reports_runtime_reason_when_controller_missing(
         self,
         agent_mgr,
+        standalone_panel,
     ):
         agent_mgr._assistant_runtime.controller = None
         agent_mgr._assistant_runtime.activate_persisted.return_value = (
@@ -2532,7 +2638,9 @@ class TestAgentManagerMethods:
                 message="Model cache not found.",
             )
         )
-        agent_mgr.chat_panel = MagicMock()
+        standalone_panel.show_runtime_notice = Mock(
+            wraps=standalone_panel.show_runtime_notice
+        )
 
         agent_mgr.handle_user_input("train")
 
@@ -2652,7 +2760,9 @@ class TestAgentManagerProductChatFlow:
         manager = product_manager
         service = manager.application_service
         publication = service.get_view_publication()
-        service.acknowledge_view_publication_delivery = MagicMock()
+        service.acknowledge_view_publication_delivery = Mock(
+            wraps=service.acknowledge_view_publication_delivery
+        )
 
         delivery = service.notify_delivery(
             APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
@@ -2845,7 +2955,7 @@ class TestAgentManagerProductChatFlow:
 
     def test_local_unavailable_first_open_is_visible_with_real_panel(self, qtbot):
         main_window = cast(Any, QMainWindow())
-        main_window.ai_btn = MagicMock()
+        main_window.ai_btn = QPushButton(main_window)
         qtbot.addWidget(main_window)
         manager = cast(Any, AgentManager(main_window, Study()))
         manager.init_ui()
@@ -2862,7 +2972,7 @@ class TestAgentManagerProductChatFlow:
             patch.object(
                 manager._assistant_runtime,
                 "load_config",
-                return_value=MagicMock(),
+                return_value=LLMConfig(local_runtime_notice_acknowledged=True),
             ),
             patch.object(
                 manager._assistant_runtime,

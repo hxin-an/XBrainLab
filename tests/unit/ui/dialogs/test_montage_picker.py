@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import numpy as np
@@ -68,17 +69,25 @@ def montage_positions():
     }
 
 
-@pytest.fixture
-def dialog(qtbot, channel_names, montage_positions):
+@contextmanager
+def _montage_catalog(montage_positions, names):
     with (
         patch(
             "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_builtin_montages",
-            return_value=["standard_1020", "standard_1005", "biosemi64"],
+            return_value=names,
         ),
         patch(
             "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
             return_value={"ch_pos": montage_positions},
         ),
+    ):
+        yield
+
+
+@pytest.fixture
+def dialog(qtbot, channel_names, montage_positions):
+    with _montage_catalog(
+        montage_positions, ["standard_1020", "standard_1005", "biosemi64"]
     ):
         dlg = PickMontageDialog(
             parent=None,
@@ -286,15 +295,9 @@ class TestPickMontageInit:
         assert "QAbstractItemView" in stylesheet
 
     def test_ok_cancel_buttons_have_no_icons(self, dialog):
-        buttons = dialog.findChild(QDialogButtonBox)
-        assert buttons is not None
-        for standard in (
-            QDialogButtonBox.StandardButton.Ok,
-            QDialogButtonBox.StandardButton.Cancel,
-        ):
-            button = buttons.button(standard)
-            assert button is not None
-            assert button.icon().isNull()
+        from tests.unit.ui.button_pixels import assert_iconless_dialog_buttons
+
+        assert_iconless_dialog_buttons(dialog)
 
     def test_bids_summary_expands_and_returns_without_persisting_changes(
         self, dialog, qtbot, channel_names
@@ -772,16 +775,7 @@ class TestPickMontageInit:
         montage_positions,
     ):
         """A short channel list must not leave a large empty table viewport."""
-        with (
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_builtin_montages",
-                return_value=["standard_1020"],
-            ),
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
-                return_value={"ch_pos": montage_positions},
-            ),
-        ):
+        with _montage_catalog(montage_positions, ["standard_1020"]):
             dlg = PickMontageDialog(
                 parent=None,
                 channel_names=["F3", "F4", "C3", "C4", "P3"],

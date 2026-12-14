@@ -218,17 +218,22 @@ def widget(qtbot, monkeypatch):
 
 
 def _fail_start(widget, monkeypatch, stage, kind):
+    failed = []
     if stage == "constructor":
-        error = RuntimeError(f"{kind} worker construction failed")
-        monkeypatch.setattr(plot_3d_view, "Worker", MagicMock(side_effect=error))
-        return None
 
-    worker = Worker(lambda: None)
-    monkeypatch.setattr(plot_3d_view, "Worker", MagicMock(return_value=worker))
-    pool = _CollectingPool()
-    pool.start = MagicMock(side_effect=RuntimeError(f"{kind} thread pool start failed"))
-    monkeypatch.setattr(widget._worker_pool_owner, "_thread_pool", pool)
-    return worker
+        def fail_worker(*_args, **_kwargs):
+            raise RuntimeError(f"{kind} worker construction failed")
+
+        monkeypatch.setattr(plot_3d_view, "Worker", fail_worker)
+    else:
+
+        class FailingPool(_CollectingPool):
+            def start(self, worker):
+                failed.append(worker)
+                raise RuntimeError(f"{kind} thread pool start failed")
+
+        monkeypatch.setattr(widget._worker_pool_owner, "_thread_pool", FailingPool())
+    return failed
 
 
 @pytest.mark.parametrize("failure_stage", ["constructor", "pool_start"])
@@ -238,7 +243,7 @@ def test_3d_engine_start_failure_releases_worker_and_allows_retry(
     failure_stage,
 ):
     publication = single_channel_publication(method="SmoothGrad", generation=7)
-    failed_worker = _fail_start(widget, monkeypatch, failure_stage, "engine")
+    failed_workers = _fail_start(widget, monkeypatch, failure_stage, "engine")
 
     failed_request_id = _start_engine_for_publication(widget, publication)
 
@@ -252,13 +257,15 @@ def test_3d_engine_start_failure_releases_worker_and_allows_retry(
     assert all("RuntimeError" not in message for message in messages)
     assert any("Try again" in message for message in messages)
 
-    if failed_worker is not None:
+    assert len(failed_workers) == int(failure_stage == "pool_start")
+    if failed_workers:
+        [failed_worker] = failed_workers
         with patch.object(
             plot_3d_view.pyvistaqt,
             "QtInteractor",
             side_effect=AssertionError("failed starts must not retain callbacks"),
         ):
-            failed_worker.signals.result.emit((MagicMock(), 1))
+            failed_worker.signals.result.emit((object(), 1))
         assert widget._engine_worker is None
 
     workers, pool, worker_calls = _install_manual_workers(widget, monkeypatch)
@@ -350,9 +357,13 @@ def test_failed_final_3d_render_allows_retry_of_the_same_scene(
         "initial_time_seconds": -0.2,
         "sample_index_for_time": lambda _time: 0,
     }
+
+    def fail_render(*_args, **_kwargs):
+        raise RuntimeError("head plot failed")
+
     failed_scene = SimpleNamespace(
         engine=SimpleNamespace(**engine_contract),
-        get_3d_head_plot=MagicMock(side_effect=RuntimeError("head plot failed")),
+        get_3d_head_plot=fail_render,
     )
     rendered_scene = SimpleNamespace(
         engine=SimpleNamespace(**engine_contract),
@@ -463,7 +474,7 @@ def test_3d_runtime_probe_start_failure_releases_worker_and_allows_retry(
     failure_stage,
 ):
     publication = single_channel_publication(generation=11)
-    failed_worker = _fail_start(widget, monkeypatch, failure_stage, "probe")
+    failed_workers = _fail_start(widget, monkeypatch, failure_stage, "probe")
 
     widget._start_interactive_3d_runtime_probe(
         publication,
@@ -478,7 +489,9 @@ def test_3d_runtime_probe_start_failure_releases_worker_and_allows_retry(
     assert all("RuntimeError" not in message for message in messages)
     assert any("Try again" in message for message in messages)
 
-    if failed_worker is not None:
+    assert len(failed_workers) == int(failure_stage == "pool_start")
+    if failed_workers:
+        [failed_worker] = failed_workers
         with patch.object(widget, "update_plot") as update_plot:
             failed_worker.signals.result.emit((True, ""))
         update_plot.assert_not_called()
@@ -831,7 +844,7 @@ def test_close_invalidates_engine_completion_before_geometry_initialization(
         patch.object(widget, "_do_3d_plot_if_alive") as render,
         patch.object(widget, "show_error") as show_error,
     ):
-        old_worker.signals.result.emit((MagicMock(), 1))
+        old_worker.signals.result.emit((object(), 1))
         old_worker.signals.error.emit(
             (RuntimeError, RuntimeError("late close failure"), ""),
         )
@@ -903,25 +916,19 @@ def test_deleted_3d_widget_does_not_receive_worker_callbacks(
     monkeypatch,
     worker_kind,
 ):
-    monkeypatch.setattr(plot_3d_view, "pyvistaqt", MagicMock())
     instance = Saliency3DPlotWidget(parent=None)
     publication = single_channel_publication(generation=71)
     workers, _pool, _worker_calls = _install_manual_workers(instance, monkeypatch)
+    # Result and error deliveries must both claim the callback on a live
+    # receiver. Finished is independent and must release only the pool owner.
     callbacks = MagicMock()
-    # Both completion paths first release the worker on the live receiver.
     monkeypatch.setattr(instance, "_release_worker", callbacks.finished)
+    monkeypatch.setattr(instance, "_claim_worker_callback", callbacks.claim)
+    callbacks.claim.return_value = False
     if worker_kind == "engine":
-        monkeypatch.setattr(instance, "_on_3d_engine_ready", callbacks.result)
-        monkeypatch.setattr(instance, "_on_3d_engine_error", callbacks.error)
         _start_engine_for_publication(instance, publication)
-        result = (MagicMock(), 1)
+        result = (object(), 1)
     else:
-        monkeypatch.setattr(
-            instance, "_on_interactive_3d_runtime_probe_result", callbacks.result
-        )
-        monkeypatch.setattr(
-            instance, "_on_interactive_3d_runtime_probe_error", callbacks.error
-        )
         instance._start_interactive_3d_runtime_probe(publication, False)
         result = (False, "unavailable")
     worker = workers[0]

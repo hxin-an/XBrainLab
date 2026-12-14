@@ -28,6 +28,7 @@ from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
 )
 from XBrainLab.ui.async_command_runner import application_command_registry
+from XBrainLab.ui.components.modal_presentation import AlertSeverity
 from XBrainLab.ui.dialogs.preprocess import RereferenceDialog
 from XBrainLab.ui.panels.preprocess.data_query import (
     PreprocessRenderDataUnavailableError,
@@ -139,9 +140,8 @@ def test_preprocess_import_finishing_fails_closed_when_owned_work_is_unavailable
     assert panel.import_is_finishing() is True
 
 
-def test_preprocess_sidebar_fences_real_import_operations_until_terminal_refresh(
-    qtbot, monkeypatch
-) -> None:
+@pytest.fixture
+def loaded_panel(qtbot):
     study = Study()
     raw = Raw(
         "memory.fif",
@@ -156,24 +156,29 @@ def test_preprocess_sidebar_fences_real_import_operations_until_terminal_refresh
     window.study = study
     panel = PreprocessPanel(parent=window)
     qtbot.addWidget(window)
-    warning = MagicMock()
-    monkeypatch.setattr("XBrainLab.ui.panels.preprocess.sidebar.show_warning", warning)
     try:
-        sidebar = panel.sidebar
-        sidebar.update_sidebar(publication=service.get_view_publication())
-        assert sidebar.btn_filter.isEnabled()
-        review = service.owned_work.begin(OwnedWorkKind.IMPORT_REVIEW, cancellable=True)
-        sidebar.update_sidebar(publication=service.get_view_publication())
-        assert not sidebar.btn_filter.isEnabled()
-        sidebar.btn_filter.click()
-        assert warning.call_count == 0
-        service.owned_work.complete(review.operation_id)
-        sidebar.update_sidebar(publication=service.get_view_publication())
-        assert sidebar.btn_filter.isEnabled()
+        panel.sidebar.update_sidebar(publication=service.get_view_publication())
+        assert panel.sidebar.btn_filter.isEnabled()
+        yield panel, service
     finally:
         panel.close()
         window.close()
         service.close()
+
+
+def test_preprocess_sidebar_fences_real_import_operations_until_terminal_refresh(
+    loaded_panel, modal_alerts
+) -> None:
+    panel, service = loaded_panel
+    sidebar = panel.sidebar
+    review = service.owned_work.begin(OwnedWorkKind.IMPORT_REVIEW, cancellable=True)
+    sidebar.update_sidebar(publication=service.get_view_publication())
+    assert not sidebar.btn_filter.isEnabled()
+    sidebar.btn_filter.click()
+    assert not modal_alerts
+    service.owned_work.complete(review.operation_id)
+    sidebar.update_sidebar(publication=service.get_view_publication())
+    assert sidebar.btn_filter.isEnabled()
 
 
 def test_preprocess_sidebar_fails_closed_without_publication(
@@ -458,31 +463,30 @@ def test_filtering_dialog_uses_lowest_published_sampling_rate(qtbot) -> None:
     assert query.call_args.kwargs["expected_publication_generation"] == 3
 
 
-def test_preprocess_async_schedule_failure_never_uses_sync_command(qtbot) -> None:
-    panel = PreprocessPanel()
-    qtbot.addWidget(panel)
+def test_preprocess_async_schedule_failure_never_uses_sync_command(
+    loaded_panel, modal_alerts
+) -> None:
+    panel, service = loaded_panel
+    generation = service.get_view_publication().generation
     with (
-        patch(
-            "XBrainLab.ui.panels.preprocess.sidebar.get_command_review_context",
-            return_value=SimpleNamespace(
-                publication_generation=3, capability=SimpleNamespace(enabled=True)
-            ),
-        ),
         patch("XBrainLab.ui.panels.preprocess.sidebar.FilteringDialog") as dialog,
         patch(
             "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command_async",
             return_value=False,
-        ),
+        ) as submit,
         patch(
             "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command"
         ) as sync_command,
-        patch("XBrainLab.ui.panels.preprocess.sidebar.show_warning") as warning,
     ):
         dialog.return_value.exec.return_value = True
         dialog.return_value.get_result.return_value = (1.0, 40.0, [50.0])
         panel.sidebar.open_filtering()
+    submit.assert_called_once()
+    assert submit.call_args.kwargs["expected_publication_generation"] == generation
     sync_command.assert_not_called()
-    assert warning.call_args.args[2] == CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
+    [alert] = modal_alerts
+    assert alert[1] is AlertSeverity.WARNING
+    assert alert[3] == CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
 
 
 def test_unusable_publication_overrides_stale_epoch_state(qtbot) -> None:
