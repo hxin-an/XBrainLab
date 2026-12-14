@@ -77,6 +77,7 @@ def test_recovery_cases_publish_expected_action_without_oracle_in_request():
         "TEST-A15-02-V1",
     ]
     for case in cases:
+        assert isinstance(case, runner.TargetEvalCase)
         assembler, _ = runner._case_assembler(case, registry)
         messages, _ = runner._assemble_messages(case, assembler, None)
         assert assembler.latest_tool_publication.permits(case.expected_tool)
@@ -292,22 +293,14 @@ def test_cli_passes_the_selected_cases_to_existing_runner(
 
 
 def test_comparison_report_identifies_actual_cases_without_certifying_core(monkeypatch):
+    from XBrainLab.llm.core.backends.local import LocalBackend
     from XBrainLab.llm.core.config import LLMConfig
 
-    class Engine:
-        def __init__(self, _config):
-            pass
+    def generate(self, messages, *, options):
+        yield '{"tool_name":"respond_to_user","parameters":{"message":"Done."}}'
 
-        def load_model(self):
-            pass
-
-        def generate_stream(self, _messages, **_kwargs):
-            yield '{"tool_name":"respond_to_user","parameters":{"message":"Done."}}'
-
-        def close(self):
-            return True
-
-    monkeypatch.setattr(runner, "LLMEngine", Engine)
+    monkeypatch.setattr(LocalBackend, "load", lambda self: None)
+    monkeypatch.setattr(LocalBackend, "generate_stream", generate)
     cases = runner.load_eval_profile("english")
     report = runner.run_eval(LLMConfig(device="cpu"), cases, rag_mode="off")
     assert report["case_set_identity"]["case_ids"] == [case.case_id for case in cases]

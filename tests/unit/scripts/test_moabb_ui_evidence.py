@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 from PIL import Image
@@ -37,29 +38,34 @@ def _write_png(
 def _source_file(path: Path, content: bytes) -> dict[str, object]:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content)
+    digest = file_sha256(path)
     return {
         "path": str(path.resolve()),
         "size_bytes": len(content),
-        "sha256": file_sha256(path),
-        "expected_checksum": {"algorithm": "sha256", "value": file_sha256(path)},
+        "sha256": digest,
+        "expected_checksum": {"algorithm": "sha256", "value": digest},
         "url": "https://example.test/source",
     }
 
 
-def _dataset_record(root: Path, dataset_id: str) -> dict[str, object]:
+class _DatasetRecord(TypedDict):
+    dataset_id: str
+    dataset_revision: str
+    exact_source: dict[str, object]
+    execution: dict[str, object]
+    stages: dict[str, dict[str, object]]
+    limitations: list[str]
+
+
+def _dataset_record(root: Path, dataset_id: str) -> _DatasetRecord:
     dataset_dir = root / dataset_id
     source = _source_file(dataset_dir / "source.edf", dataset_id.encode())
     evidence_path = dataset_dir / "journey-evidence.json"
     evidence_path.write_text('{"status":"completed"}\n', encoding="utf-8")
-    import_shot = _write_png(
-        dataset_dir / "import-review.png", (24, 80, 120), relative_to=root
-    )
-    evaluation_shot = _write_png(
-        dataset_dir / "evaluation.png", (80, 120, 24), relative_to=root
-    )
-    saliency_shot = _write_png(
-        dataset_dir / "saliency.png", (120, 24, 80), relative_to=root
-    )
+
+    def shot(filename: str, color: tuple[int, int, int]):
+        return _write_png(dataset_dir / filename, color, relative_to=root)
+
     return {
         "dataset_id": dataset_id,
         "dataset_revision": hashlib.sha256(dataset_id.encode()).hexdigest(),
@@ -76,13 +82,16 @@ def _dataset_record(root: Path, dataset_id: str) -> dict[str, object]:
             "quality_evidence_status": "pending",
         },
         "stages": capture_stages(
-            import_shot, evaluation_shot, saliency_shot, sample_count=8
+            shot("import-review.png", (24, 80, 120)),
+            shot("evaluation.png", (80, 120, 24)),
+            shot("saliency.png", (120, 24, 80)),
+            sample_count=8,
         ),
         "limitations": [],
     }
 
 
-def _records(root: Path) -> list[dict[str, object]]:
+def _records(root: Path) -> list[_DatasetRecord]:
     return [_dataset_record(root, dataset_id) for dataset_id in DATASET_IDS]
 
 
@@ -121,6 +130,7 @@ def test_capture_metadata_must_describe_the_same_bytes_as_the_digest(
 ):
     records = _records(tmp_path)
     shot = records[0]["stages"]["evaluation"]["screenshot"]
+    assert isinstance(shot, dict) and isinstance(shot["path"], str)
     path = (tmp_path / shot["path"]).resolve()
     shot["dimensions"] = [16, 16]
     manifest = _manifest(records)

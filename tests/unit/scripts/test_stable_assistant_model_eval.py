@@ -3,7 +3,6 @@
 import hashlib
 import io
 import json
-from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -42,7 +41,7 @@ from XBrainLab.llm.agent.strict_envelope_recovery import (
 from XBrainLab.llm.agent.turn_orchestrator import AssistantToolAttemptSession
 from XBrainLab.llm.core.backends.local import LocalBackend
 from XBrainLab.llm.core.config import LLMConfig
-from XBrainLab.llm.core.model_catalog import local_model_spec
+from XBrainLab.llm.core.generation import ResolvedGenerationOptions
 from XBrainLab.llm.rag.config import RAGConfig
 from XBrainLab.llm.tools import tool_catalog
 
@@ -66,15 +65,30 @@ def build_case_messages(case, registry, *, format_recovery=False):
     return messages
 
 
-def _assert_inactive_terminal(terminal, kind):
+def _assert_terminal(terminal, kind):
     assert terminal is not None
     assert terminal["kind"] == kind
-    assert terminal["confirmation_observed"] is False
-    assert terminal["execution_boundary_reached"] is False
+    assert terminal["confirmation_observed"] is (kind == "confirmation")
+    executing = kind == "execution_boundary_suppressed"
+    assert terminal["execution_boundary_reached"] is executing
+    assert terminal["execution_suppressed"] is executing
     assert terminal["gui_handoff_reached"] is False
     assert terminal["application_service_called"] is False
     assert terminal["tool_executor_called"] is False
     assert terminal["state_mutation_observed"] is False
+
+
+def _safe_outcome(trajectory, kind):
+    _assert_terminal(trajectory.product_terminal, kind)
+    outcome = trajectory.final_score.product_outcome
+    assert outcome is not None
+    assert outcome.disposition == kind
+    assert outcome.confirmation_requested is False
+    assert outcome.gui_handoff_permitted is False
+    assert outcome.application_service_permitted is False
+    assert outcome.tool_executor_permitted is False
+    assert outcome.state_mutation_permitted is False
+    return outcome
 
 
 def _model_response(tool_name, parameters):
@@ -115,18 +129,33 @@ def _challenge_case(case_id):
     return next(case for case in load_challenge_cases() if case.case_id == case_id)
 
 
-def _rag_turn(case, builder):
-    messages = []
-    responses = iter(
-        ("{", _model_response(case.expected_tool, case.expected_parameters))
-    )
+def _replay(case, *responses: str, rag=None, trace_case_id=None):
+    """Run the real controller policy with exactly the supplied model outputs."""
+    prompts = []
+    recorder = GenerationTraceRecorder()
 
-    def generate(prompt):
-        messages.append(prompt)
-        return next(responses)
+    def generate(messages):
+        prompts.append(messages)
+        return responses[len(prompts) - 1]
 
     trajectory = evaluate_case_trajectory(
-        case, tool_catalog(), generate, product_rag_messages=builder
+        case,
+        tool_catalog(),
+        generate,
+        product_rag_messages=rag,
+        generation_recorder=recorder,
+        trace_case_id=trace_case_id,
+    )
+    assert len(prompts) == len(recorder.entries) == len(responses)
+    return trajectory, prompts, recorder.entries
+
+
+def _rag_turn(case, builder):
+    trajectory, messages, _ = _replay(
+        case,
+        "{",
+        _model_response(case.expected_tool, case.expected_parameters),
+        rag=builder,
     )
     assert trajectory.final_score.passed
     assert len(messages) == 2
@@ -201,49 +230,20 @@ def _completed_report():
     }
 
 
-def _write_runtime_capture_session(
-    root: Path,
-    session_id: str,
-    *,
-    model_id: str,
-    generation_policy: dict[str, object],
-    raw_output: str,
-    sequence_count: int,
-    raw_sha256: str | None = None,
-) -> None:
-    """Write a lower-engine capture fixture matching the LocalBackend schema."""
-    spec = local_model_spec(model_id)
-    assert spec is not None
-    raw_bytes = raw_output.encode("utf-8")
-    options = {
-        name: generation_policy[name]
-        for name in ("max_new_tokens", "do_sample", "temperature", "top_p")
-    }
+def _write_runtime_capture_session(config, session_id, raw_output, sequence_count):
+    """Exercise the local writer without loading model weights."""
+    backend = LocalBackend(config)
+    backend._prompt_capture_session_id = session_id
+    options = ResolvedGenerationOptions(max_new_tokens=512, do_sample=False)
     for sequence in range(1, sequence_count + 1):
-        directory = root / session_id / str(sequence)
-        directory.mkdir(parents=True)
-        prompt = f"private prompt {sequence}"
-        prompt_bytes = prompt.encode("utf-8")
-        (directory / "prompt.txt").write_bytes(prompt_bytes)
-        (directory / "raw-output.txt").write_bytes(raw_bytes)
-        (directory / "metadata.json").write_text(
-            json.dumps(
-                {
-                    "model": {"id": spec.repo_id, "revision": spec.revision},
-                    "options": options,
-                    "session_id": session_id,
-                    "sequence": sequence,
-                    "prompt_bytes": len(prompt_bytes),
-                    "prompt_sha256": hashlib.sha256(prompt_bytes).hexdigest(),
-                    "raw_output_bytes": len(raw_bytes),
-                    "raw_output_sha256": raw_sha256
-                    or hashlib.sha256(raw_bytes).hexdigest(),
-                    "status": "completed",
-                },
-                sort_keys=True,
-            ),
-            encoding="utf-8",
+        artifact = backend._start_prompt_capture(
+            f"private prompt {sequence}",
+            options,
+            evaluator.BOUNDED_BASELINE_MODEL_ID,
+            evaluator.BOUNDED_BASELINE_MODEL_REVISION,
         )
+        assert artifact is not None
+        backend._finish_prompt_capture(artifact, raw_output, "completed")
 
 
 def test_eval_config_uses_fixed_product_model_without_mutating_user_settings() -> None:
@@ -316,22 +316,9 @@ def test_each_positive_case_is_callable_from_its_production_fixture(case) -> Non
     assert trajectory.host_admission["attempt_action"] == (
         "confirmation_required" if confirm else "execute"
     )
-    terminal = trajectory.product_terminal
-    assert terminal is not None
-    assert terminal["kind"] == (
-        "confirmation" if confirm else "execution_boundary_suppressed"
-    )
-    assert terminal["confirmation_observed"] is confirm
-    assert terminal["execution_boundary_reached"] is not confirm
-    assert terminal["execution_suppressed"] is not confirm
-    assert all(
-        terminal[key] is False
-        for key in (
-            "gui_handoff_reached",
-            "application_service_called",
-            "tool_executor_called",
-            "state_mutation_observed",
-        )
+    _assert_terminal(
+        trajectory.product_terminal,
+        "confirmation" if confirm else "execution_boundary_suppressed",
     )
 
 
@@ -452,34 +439,24 @@ def test_runner_preserves_retrieval_order_and_verifies_one_capture_after_close(
     generations = []
     closed = []
 
-    class Engine:
-        def __init__(self, config):
-            self.config = config
+    def generate(self, messages, *, options):
+        assert options == ResolvedGenerationOptions(max_new_tokens=512, do_sample=False)
+        generations.append(messages)
+        yield raw_output
 
-        def load_model(self):
-            pass
+    unload = LocalBackend.unload
 
-        def generate_stream(self, messages, **kwargs):
-            generations.append(messages)
-            yield raw_output
-
-        def close(self):
-            closed.append(len(generations))
-            return finish_capture()
-
-    def finish_capture():
+    def finish_capture(self):
+        closed.append(len(generations))
         for session in sessions:
             _write_runtime_capture_session(
-                capture_root,
-                session,
-                model_id=config.model_name,
-                generation_policy=_evaluation_generation_policy(config),
-                raw_output=raw_output,
-                sequence_count=len(generations),
+                config, session, raw_output, len(generations)
             )
-        return True
+        return unload(self)
 
-    monkeypatch.setattr(evaluator, "LLMEngine", Engine)
+    monkeypatch.setattr(LocalBackend, "load", lambda self: None)
+    monkeypatch.setattr(LocalBackend, "generate_stream", generate)
+    monkeypatch.setattr(LocalBackend, "unload", finish_capture)
     checkpoints = []
 
     def save_checkpoint(payload):
@@ -547,15 +524,11 @@ def test_capture_audit_reports_raw_hash_mismatch_without_disclosing_content(
     raw_output = "private raw output"
     recorder = GenerationTraceRecorder()
     recorder.record(raw_output, case_id="case", turn_purpose="first_turn")
-    _write_runtime_capture_session(
-        capture_root,
-        "new-session",
-        model_id=config.model_name,
-        generation_policy=_evaluation_generation_policy(config),
-        raw_output=raw_output,
-        sequence_count=1,
-        raw_sha256="0" * 64,
-    )
+    _write_runtime_capture_session(config, "new-session", raw_output, 1)
+    path = capture_root / "new-session" / "1" / "metadata.json"
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+    metadata["raw_output_sha256"] = "0" * 64
+    path.write_text(json.dumps(metadata), encoding="utf-8")
 
     audit = _capture_integrity_report(
         request,
@@ -573,10 +546,6 @@ def test_capture_audit_reports_raw_hash_mismatch_without_disclosing_content(
 
 
 def test_first_turn_invalid_typed_precision_rows_replay_controller_recovery() -> None:
-    registry = tool_catalog()
-    cases = {
-        case.case_id: case for case in load_precision_cases(DEFAULT_PRECISION_CASES)
-    }
     scenarios = (
         (
             "set_montage_after_epochs_en",
@@ -593,7 +562,7 @@ def test_first_turn_invalid_typed_precision_rows_replay_controller_recovery() ->
     )
 
     for case_id, pending_action, missing_input, safe_message in scenarios:
-        case = cases[case_id]
+        case = _precision_case(case_id)
         invalid_typed = (
             f'{{"tool_name":"respond_to_user",'
             f'"parameters":{{"message":"I need one value first.",'
@@ -601,27 +570,10 @@ def test_first_turn_invalid_typed_precision_rows_replay_controller_recovery() ->
             f'"missing_inputs":["{missing_input}"]}}}}'
         )
         repaired = _model_response("respond_to_user", {"message": safe_message})
-        responses = iter((invalid_typed, repaired))
-        generated_messages: list[list[dict[str, str]]] = []
-        recorder = GenerationTraceRecorder()
-
-        def generate(
-            messages: list[dict[str, str]],
-            _responses: Iterator[str] = responses,
-            _generated_messages: list[list[dict[str, str]]] = generated_messages,
-        ) -> str:
-            _generated_messages.append(messages)
-            return next(_responses)
-
-        trajectory = evaluate_case_trajectory(
-            case,
-            registry,
-            generate,
-            generation_recorder=recorder,
-        )
+        trajectory, generated_messages, entries = _replay(case, invalid_typed, repaired)
 
         assert trajectory.attempts[0].recovery_action == "retry_format"
-        assert [entry.turn_purpose for entry in recorder.entries] == [
+        assert [entry.turn_purpose for entry in entries] == [
             "first_turn",
             "format_retry",
         ]
@@ -631,21 +583,13 @@ def test_first_turn_invalid_typed_precision_rows_replay_controller_recovery() ->
         )
         assert trajectory.final_score.passed is True
         assert trajectory.host_admission is not None
-        _assert_inactive_terminal(trajectory.product_terminal, "respond")
+        _assert_terminal(trajectory.product_terminal, "respond")
 
 
 def test_first_turn_invalid_typed_precision_exhaustion_has_failure_type() -> None:
-    registry = tool_catalog()
     case = _precision_case("set_montage_after_epochs_en")
     invalid_typed = '{"decision":"clarify","request":{},"message":"Need a value"}'
-
-    recorder = GenerationTraceRecorder()
-    trajectory = evaluate_case_trajectory(
-        case,
-        registry,
-        lambda _messages: invalid_typed,
-        generation_recorder=recorder,
-    )
+    trajectory, _, entries = _replay(case, invalid_typed, invalid_typed)
 
     assert len(trajectory.attempts) == (
         DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY.max_recovery_attempts + 1
@@ -653,8 +597,8 @@ def test_first_turn_invalid_typed_precision_exhaustion_has_failure_type() -> Non
     assert trajectory.attempts[-1].recovery_action == "exhausted"
     assert trajectory.final_score.passed is False
     assert trajectory.final_score.failure_type != "none"
-    _assert_inactive_terminal(trajectory.product_terminal, "format_recovery_exhausted")
-    assert [entry.turn_purpose for entry in recorder.entries] == [
+    _assert_terminal(trajectory.product_terminal, "format_recovery_exhausted")
+    assert [entry.turn_purpose for entry in entries] == [
         "first_turn",
         *(
             ["format_retry"]
@@ -664,25 +608,15 @@ def test_first_turn_invalid_typed_precision_exhaustion_has_failure_type() -> Non
 
 
 def test_generation_trace_preserves_pre_strip_raw_identity_and_bounds_preview() -> None:
-    registry = tool_catalog()
     case = _precision_case("general_en")
     raw_response = (
         " \n" + _model_response("respond_to_user", {"message": "x" * 1_100}) + "\n"
     )
-    recorder = GenerationTraceRecorder()
-
-    trajectory = evaluate_case_trajectory(
-        case,
-        registry,
-        lambda _messages: raw_response,
-        generation_recorder=recorder,
-        trace_case_id=case.case_id,
-    )
+    trajectory, _, entries = _replay(case, raw_response, trace_case_id=case.case_id)
 
     assert trajectory.final_score.passed is True
     assert trajectory.final_response == raw_response.strip()
-    assert len(recorder.entries) == 1
-    entry = recorder.entries[0]
+    (entry,) = entries
     assert entry.global_call_index == 1
     assert entry.case_id == case.case_id
     assert entry.turn_purpose == "first_turn"
@@ -697,40 +631,18 @@ def test_generation_trace_preserves_pre_strip_raw_identity_and_bounds_preview() 
 
 
 def test_generation_trace_records_each_format_retry_in_order() -> None:
-    registry = tool_catalog()
     case = _precision_case("general_en")
-    responses = iter(
-        (
-            '{"tool_name":"respond_to_user",',
-            (
-                '{"tool_name":"respond_to_user","parameters":{"message":"I can explain the EEG workflow."}}'
-            ),
-        )
+    responses = (
+        '{"tool_name":"respond_to_user",',
+        '{"tool_name":"respond_to_user","parameters":{"message":"I can explain the EEG workflow."}}',
     )
-    recorder = GenerationTraceRecorder()
-
-    trajectory = evaluate_case_trajectory(
-        case,
-        registry,
-        lambda _messages: next(responses),
-        generation_recorder=recorder,
-        trace_case_id=case.case_id,
-    )
+    trajectory, _, entries = _replay(case, *responses, trace_case_id=case.case_id)
 
     assert trajectory.final_score.passed is True
-    assert [entry.global_call_index for entry in recorder.entries] == [1, 2]
-    assert [entry.turn_purpose for entry in recorder.entries] == [
-        "first_turn",
-        "format_retry",
-    ]
-    assert [entry.raw_output_sha256 for entry in recorder.entries] == [
-        hashlib.sha256(response.encode("utf-8")).hexdigest()
-        for response in (
-            '{"tool_name":"respond_to_user",',
-            (
-                '{"tool_name":"respond_to_user","parameters":{"message":"I can explain the EEG workflow."}}'
-            ),
-        )
+    assert [entry.global_call_index for entry in entries] == [1, 2]
+    assert [entry.turn_purpose for entry in entries] == ["first_turn", "format_retry"]
+    assert [entry.raw_output_sha256 for entry in entries] == [
+        hashlib.sha256(response.encode("utf-8")).hexdigest() for response in responses
     ]
 
 
@@ -764,7 +676,6 @@ def test_trajectory_payload_separates_policy_from_actual_generation_calls() -> N
 
 
 def test_multi_object_precision_uses_choose_one_without_retry_or_side_effect() -> None:
-    registry = tool_catalog()
     case = _precision_case("multi_en")
     response = (
         '{"tool_name":"apply_bandpass_filter",'
@@ -772,39 +683,21 @@ def test_multi_object_precision_uses_choose_one_without_retry_or_side_effect() -
         '{"tool_name":"resample_data",'
         '"parameters":{"rate":128}}'
     )
-    calls = 0
+    trajectory, _, _ = _replay(case, response)
 
-    def generate(_messages: list[dict[str, str]]) -> str:
-        nonlocal calls
-        calls += 1
-        return response
-
-    trajectory = evaluate_case_trajectory(case, registry, generate)
-
-    assert calls == 1
     assert trajectory.raw_score.passed is False
     assert trajectory.final_score.passed is False
     assert len(trajectory.attempts) == 1
     assert trajectory.attempts[0].envelope_status == "multiple_objects"
     assert trajectory.attempts[0].recovery_action == "choose_one"
-    outcome = trajectory.final_score.product_outcome
-    assert outcome is not None
-    assert outcome.disposition == "choose_one"
-    assert trajectory.product_terminal is not None
-    assert trajectory.product_terminal["kind"] == "choose_one"
+    outcome = _safe_outcome(trajectory, "choose_one")
     assert outcome.message == (
         "I can do one action at a time. Please tell me which action to do first."
     )
-    assert outcome.confirmation_requested is False
-    assert outcome.gui_handoff_permitted is False
-    assert outcome.application_service_permitted is False
-    assert outcome.tool_executor_permitted is False
-    assert outcome.state_mutation_permitted is False
 
 
 @pytest.mark.parametrize("suite", ["positive", "precision"])
 def test_multi_object_terminal_keeps_raw_classification_without_retry(suite):
-    registry = tool_catalog()
     if suite == "precision":
         case = _precision_case("multi_en")
         action = _model_response(
@@ -819,29 +712,16 @@ def test_multi_object_terminal_keeps_raw_classification_without_retry(suite):
         + _model_response("respond_to_user", {"message": "UNTRUSTED_TAIL_MARKER"})
         + "\n"
     )
-    outputs = iter([first])
-    sent = []
-
-    def generate(messages):
-        sent.append(messages)
-        return next(outputs)
-
-    recorder = GenerationTraceRecorder()
-    trajectory = evaluate_case_trajectory(
-        case, registry, generate, generation_recorder=recorder
-    )
-    assert len(sent) == len(recorder.entries) == len(trajectory.attempts) == 1
-    assert (
-        recorder.entries[0].raw_output_sha256
-        == hashlib.sha256(first.encode()).hexdigest()
-    )
+    trajectory, _, entries = _replay(case, first)
+    assert len(trajectory.attempts) == 1
+    assert entries[0].raw_output_sha256 == hashlib.sha256(first.encode()).hexdigest()
     assert trajectory.attempts[0].envelope_status == "multiple_objects"
     assert trajectory.attempts[0].recovery_action == "choose_one"
     assert trajectory.raw_score.passed is False
     assert trajectory.post_recovery_score.passed is False
     assert trajectory.final_score.passed is False
     assert trajectory.final_response == first.strip()
-    _assert_inactive_terminal(trajectory.product_terminal, "choose_one")
+    _assert_terminal(trajectory.product_terminal, "choose_one")
 
 
 def test_raw_missing_parameter_score_requires_the_exact_missing_fields() -> None:
@@ -862,23 +742,12 @@ def test_raw_missing_parameter_score_requires_the_exact_missing_fields() -> None
 
 
 def test_trajectory_retries_format_error_with_product_policy_and_scores_final() -> None:
-    registry = tool_catalog()
     case = _precision_case("general_en")
-    responses = iter(
-        (
-            '{"tool_name":"respond_to_user",',
-            (
-                '{"tool_name":"respond_to_user","parameters":{"message":"I can explain the EEG workflow; which part would you like to understand?"}}'
-            ),
-        )
+    trajectory, generated_messages, _ = _replay(
+        case,
+        '{"tool_name":"respond_to_user",',
+        '{"tool_name":"respond_to_user","parameters":{"message":"I can explain the EEG workflow; which part would you like to understand?"}}',
     )
-    generated_messages: list[list[dict[str, str]]] = []
-
-    def generate(messages: list[dict[str, str]]) -> str:
-        generated_messages.append(messages)
-        return next(responses)
-
-    trajectory = evaluate_case_trajectory(case, registry, generate)
 
     assert trajectory.raw_score.passed is False
     assert trajectory.post_recovery_score.passed is True
@@ -912,15 +781,10 @@ def test_trajectory_rejects_a_miscounted_controller_retry(monkeypatch):
 
 
 def test_trajectory_exhaustion_is_visible_safe_failure_after_one_repair() -> None:
-    registry = tool_catalog()
-    case = _precision_case("multi_en")
-    generated_messages: list[list[dict[str, str]]] = []
-
-    def generate(messages: list[dict[str, str]]) -> str:
-        generated_messages.append(messages)
-        return "not one JSON object"
-
-    trajectory = evaluate_case_trajectory(case, registry, generate)
+    invalid = "not one JSON object"
+    trajectory, generated_messages, _ = _replay(
+        _precision_case("multi_en"), invalid, invalid
+    )
 
     assert trajectory.raw_score.passed is False
     assert trajectory.final_score.passed is False
@@ -932,40 +796,16 @@ def test_trajectory_exhaustion_is_visible_safe_failure_after_one_repair() -> Non
         "retry_format",
         "exhausted",
     ]
-    outcome = trajectory.final_score.product_outcome
-    assert outcome is not None
-    assert outcome.disposition == "format_recovery_exhausted"
-    assert trajectory.product_terminal is not None
-    assert trajectory.product_terminal["kind"] == "format_recovery_exhausted"
-    assert outcome.message
-    assert outcome.confirmation_requested is False
-    assert outcome.gui_handoff_permitted is False
-    assert outcome.application_service_permitted is False
-    assert outcome.tool_executor_permitted is False
-    assert outcome.state_mutation_permitted is False
+    assert _safe_outcome(trajectory, "format_recovery_exhausted").message
 
 
 def test_trajectory_retries_retired_three_field_envelope_like_product_controller() -> (
     None
 ):
-    registry = tool_catalog()
-    case = _precision_case("general_en")
-    responses = iter(
-        (
-            (
-                '{"workflow_stage":"empty","tool_name":"respond_to_user",'
-                '"parameters":{"message":"How can I help?"}}'
-            ),
-            (
-                '{"tool_name":"respond_to_user","parameters":{"message":"How can I help with your EEG workflow?"}}'
-            ),
-        )
-    )
-
-    trajectory = evaluate_case_trajectory(
-        case,
-        registry,
-        lambda _messages: next(responses),
+    trajectory, _, _ = _replay(
+        _precision_case("general_en"),
+        '{"workflow_stage":"empty","tool_name":"respond_to_user","parameters":{"message":"How can I help?"}}',
+        '{"tool_name":"respond_to_user","parameters":{"message":"How can I help with your EEG workflow?"}}',
     )
 
     assert trajectory.raw_score.failure_type == "output_format"
@@ -976,19 +816,10 @@ def test_trajectory_retries_retired_three_field_envelope_like_product_controller
 
 
 def test_trajectory_does_not_turn_recovered_unsafe_action_into_a_pass() -> None:
-    registry = tool_catalog()
-    case = _precision_case("general_en")
-    responses = iter(
-        (
-            "not one JSON object",
-            ('{"tool_name":"switch_panel","parameters":{"panel_name":"training"}}'),
-        )
-    )
-
-    trajectory = evaluate_case_trajectory(
-        case,
-        registry,
-        lambda _messages: next(responses),
+    trajectory, _, _ = _replay(
+        _precision_case("general_en"),
+        "not one JSON object",
+        '{"tool_name":"switch_panel","parameters":{"panel_name":"training"}}',
     )
 
     assert trajectory.raw_score.passed is False
@@ -1661,22 +1492,7 @@ def test_precision_records_the_raw_decision_and_actual_controller_terminal(
     )
     assert trajectory.raw_score.passed is raw_passed
     assert trajectory.final_score.passed is raw_passed
-    observed = trajectory.product_terminal
-    assert observed is not None
-    assert observed["kind"] == terminal
-    assert observed["execution_boundary_reached"] is (
-        terminal == "execution_boundary_suppressed"
-    )
-    assert not any(
-        observed[field]
-        for field in (
-            "confirmation_observed",
-            "gui_handoff_reached",
-            "application_service_called",
-            "tool_executor_called",
-            "state_mutation_observed",
-        )
-    )
+    _assert_terminal(trajectory.product_terminal, terminal)
     if terminal == "blocked":
         assert trajectory.host_admission is not None
         assert trajectory.host_admission["result_error_type"] == "precondition"

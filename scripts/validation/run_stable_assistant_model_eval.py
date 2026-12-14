@@ -688,7 +688,7 @@ class _EvaluatorControllerHarness:
 
     def _finalize_turn(self, response_text: str) -> None:
         self._controller_finalize(response_text)
-        self._record_terminal("respond")
+        self._observed_terminal = self._terminal("respond", self._message)
 
     def _arbitrate_generation_terminal(self, generation_id: int, _phase: Any) -> bool:
         """Keep controller generation correlation without a Qt event surface."""
@@ -737,7 +737,9 @@ class _EvaluatorControllerHarness:
         if decision.action is StrictEnvelopeRecoveryAction.EXHAUSTED:
             if self.is_processing or self._observed_terminal is not None:
                 raise RuntimeError("Controller failed to finish exhausted recovery.")
-            self._record_terminal("format_recovery_exhausted")
+            self._observed_terminal = self._terminal(
+                "format_recovery_exhausted", self._message
+            )
         return ModelGenerationAttempt(
             attempt_number=attempt_number,
             response_preview=response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
@@ -748,22 +750,24 @@ class _EvaluatorControllerHarness:
         )
 
     @staticmethod
-    def _empty_effects() -> dict[str, Any]:
+    def _terminal(
+        kind: str,
+        message: str | None = None,
+        *,
+        confirmation: bool = False,
+        execution: bool = False,
+    ) -> dict[str, Any]:
+        """Report the callback reached while keeping all execution suppressed."""
         return {
-            "confirmation_observed": False,
-            "execution_boundary_reached": False,
-            "execution_suppressed": False,
+            "kind": kind,
+            "message": message,
+            "confirmation_observed": confirmation,
+            "execution_boundary_reached": execution,
+            "execution_suppressed": execution,
             "gui_handoff_reached": False,
             "application_service_called": False,
             "tool_executor_called": False,
             "state_mutation_observed": False,
-        }
-
-    def _record_terminal(self, kind: str) -> None:
-        self._observed_terminal = {
-            "kind": kind,
-            "message": self._message,
-            **self._empty_effects(),
         }
 
     def begin_turn(
@@ -776,7 +780,7 @@ class _EvaluatorControllerHarness:
         self._turn_orchestrator.active_publication = publication
 
     def _handle_tool_attempt_blocked(self, *_args: Any, **_kwargs: Any) -> None:
-        self._record_terminal("blocked")
+        self._observed_terminal = self._terminal("blocked", self._message)
 
     def _present_tool_attempt_boundary(self, decision: ToolAttemptDecision) -> bool:
         self._observed_decision = decision
@@ -786,27 +790,18 @@ class _EvaluatorControllerHarness:
         self,
         decision: ToolAttemptDecision,
     ) -> None:
-        self._observed_terminal = {
-            "kind": "confirmation",
-            "message": None,
-            **self._empty_effects(),
-            "confirmation_observed": True,
-        }
+        self._observed_terminal = self._terminal("confirmation", confirmation=True)
 
     def _execute_tool_attempt(
         self, _decision: ToolAttemptDecision, **_kwargs: Any
     ) -> None:
         """Stop at the controller execution boundary; never invoke a tool."""
-        self._observed_terminal = {
-            "kind": "execution_boundary_suppressed",
-            "message": None,
-            **self._empty_effects(),
-            "execution_boundary_reached": True,
-            "execution_suppressed": True,
-        }
+        self._observed_terminal = self._terminal(
+            "execution_boundary_suppressed", execution=True
+        )
 
     def _finalize_turn_after_tool(self, _outcome: str = "completed") -> None:
-        self._record_terminal("proposal_not_selected")
+        self._observed_terminal = self._terminal("proposal_not_selected", self._message)
 
     def observed_controller_outcome(
         self,
@@ -830,11 +825,7 @@ class _EvaluatorControllerHarness:
             if result is not None
             else None,
         }
-        terminal = self._observed_terminal or {
-            "kind": "unobserved",
-            "message": None,
-            **self._empty_effects(),
-        }
+        terminal = self._observed_terminal or self._terminal("unobserved")
         if recovery_action == "choose_one" and terminal["kind"] == "respond":
             # The controller publishes the trusted reply through its normal
             # response terminal; the shared recovery decision owns this

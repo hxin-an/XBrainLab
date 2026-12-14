@@ -5,6 +5,7 @@ import json
 import pytest
 
 from scripts.validation import run_stable_assistant_model_eval as runner
+from XBrainLab.llm.core.backends.local import LocalBackend
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.tools import tool_catalog
 
@@ -17,13 +18,14 @@ def test_manifest_fixed_twenty_preserves_reused_inputs_and_oracles():
         for case in (*runner.load_target_cases(), *runner.load_precision_cases())
     }
     for case in cases:
-        if case.case_id in existing:
-            assert case.user_input == existing[case.case_id].user_input
-            if isinstance(case, runner.TargetEvalCase):
-                assert (
-                    case.expected_parameters
-                    == existing[case.case_id].expected_parameters
-                )
+        original = existing.get(case.case_id)
+        if original is None:
+            continue
+        assert case.user_input == original.user_input
+        if isinstance(case, runner.TargetEvalCase):
+            assert isinstance(original, runner.TargetEvalCase)
+            assert case.expected_tool == original.expected_tool
+            assert case.expected_parameters == original.expected_parameters
     assert cases[-1].user_input == "Apply a bandpass filter from 7 to 30 Hz."
 
 
@@ -62,6 +64,7 @@ def test_valid_wrong_decision_never_retries_or_gets_host_rescued():
     assert not result.raw_score.passed
     assert not result.post_recovery_score.passed
     assert not result.final_score.passed
+    assert result.product_terminal is not None
     assert result.product_terminal["execution_boundary_reached"]
     assert result.product_terminal["execution_suppressed"]
     assert not result.product_terminal["gui_handoff_reached"]
@@ -84,27 +87,24 @@ def test_one_format_repair_keeps_wrong_raw_separate_from_correct_final():
     assert len(result.attempts) == 2
     assert not result.raw_score.passed
     assert result.post_recovery_score.passed
+    assert result.product_terminal is not None
     assert result.product_terminal["execution_suppressed"]
 
 
 def test_run_report_does_not_promote_any_reply_to_semantic_pass(monkeypatch):
     closed = []
+    unload = LocalBackend.unload
 
-    class Engine:
-        def __init__(self, _config):
-            pass
+    def generate(self, messages, *, options):
+        yield '{"tool_name":"respond_to_user","parameters":{"message":"A reply."}}'
 
-        def load_model(self):
-            pass
+    def close(self):
+        closed.append(unload(self))
+        return closed[-1]
 
-        def generate_stream(self, _messages, **_kwargs):
-            yield '{"tool_name":"respond_to_user","parameters":{"message":"A reply."}}'
-
-        def close(self):
-            closed.append(True)
-            return True
-
-    monkeypatch.setattr(runner, "LLMEngine", Engine)
+    monkeypatch.setattr(LocalBackend, "load", lambda self: None)
+    monkeypatch.setattr(LocalBackend, "generate_stream", generate)
+    monkeypatch.setattr(LocalBackend, "unload", close)
     case = next(
         case for case in runner.load_single_turn_cases() if case.case_id == "E10a"
     )
@@ -121,8 +121,6 @@ def test_run_report_does_not_promote_any_reply_to_semantic_pass(monkeypatch):
 @pytest.fixture(scope="module")
 def scored_report(tmp_path_factory):
     """Run the actual scorer and capture writer with only local inference replaced."""
-    from XBrainLab.llm.core.backends.local import LocalBackend
-
     cases = runner.load_single_turn_cases()
 
     def responses():
