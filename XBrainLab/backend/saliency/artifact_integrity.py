@@ -14,7 +14,12 @@ import numpy as np
 import torch
 
 from XBrainLab import __version__ as xbrainlab_version
-from XBrainLab.backend.saliency.methods import SALIENCY_METHOD_STORE_NAMES
+from XBrainLab.backend.saliency.methods import (
+    ADVANCED_SALIENCY_METHODS,
+    ALL_SALIENCY_METHODS,
+    SALIENCY_METHOD_STORE_NAMES,
+    default_noise_parameters,
+)
 
 from .provenance import (
     SaliencyArtifactContext,
@@ -28,13 +33,7 @@ SALIENCY_ARTIFACT_MANIFEST_SCHEMA_VERSION: Final = 1
 SALIENCY_PAYLOAD_IDENTITY_SCHEMA_VERSION: Final = 1
 SALIENCY_RUNTIME_CONTRACT_SCHEMA_VERSION: Final = 1
 
-_SALIENCY_METHOD_ORDER: Final = tuple(SALIENCY_METHOD_STORE_NAMES)
-_NOISE_METHODS: Final = frozenset({"SmoothGrad", "SmoothGrad_Squared", "VarGrad"})
-_NOISE_DEFAULTS: Final[dict[str, object]] = {
-    "nt_samples": 5,
-    "nt_samples_batch_size": None,
-    "stdevs": 1.0,
-}
+_NOISE_DEFAULTS: Final = default_noise_parameters()
 _MANIFEST_KEYS: Final = frozenset(
     {
         "schema_version",
@@ -85,14 +84,8 @@ class SaliencyArtifactIntegrityError(SaliencyContextError):
         self.reason = reason
 
 
-def _fail(
-    reason: SaliencyIntegrityReason,
-    message: str,
-) -> NoReturn:
-    raise SaliencyArtifactIntegrityError(
-        reason,
-        message,
-    )
+def _fail(reason: SaliencyIntegrityReason, message: str) -> NoReturn:
+    raise SaliencyArtifactIntegrityError(reason, message)
 
 
 def _package_version(package: str) -> str:
@@ -154,7 +147,7 @@ def normalize_saliency_method_parameters(
             f"Saliency parameter names for {method} must be strings.",
         )
     raw_dict = cast(dict[str, object], raw)
-    if method not in _NOISE_METHODS:
+    if method not in ADVANCED_SALIENCY_METHODS:
         if raw_dict:
             _fail(
                 SaliencyIntegrityReason.PARAMETER_MISMATCH,
@@ -172,12 +165,12 @@ def normalize_saliency_method_parameters(
     nt_samples = normalized["nt_samples"]
     batch_size = normalized["nt_samples_batch_size"]
     stdevs = normalized["stdevs"]
-    if isinstance(nt_samples, bool) or not isinstance(nt_samples, int):
-        _fail(
-            SaliencyIntegrityReason.PARAMETER_MISMATCH,
-            f"{method} nt_samples must be a positive integer.",
-        )
-    if nt_samples <= 0:
+    # Persisted counts have no command admission cap. Larger historic runs are valid.
+    if (
+        isinstance(nt_samples, bool)
+        or not isinstance(nt_samples, int)
+        or nt_samples <= 0
+    ):
         _fail(
             SaliencyIntegrityReason.PARAMETER_MISMATCH,
             f"{method} nt_samples must be a positive integer.",
@@ -191,29 +184,22 @@ def normalize_saliency_method_parameters(
             SaliencyIntegrityReason.PARAMETER_MISMATCH,
             f"{method} nt_samples_batch_size must be positive or null.",
         )
-    if isinstance(stdevs, bool) or not isinstance(stdevs, (int, float)):
-        _fail(
-            SaliencyIntegrityReason.PARAMETER_MISMATCH,
-            f"{method} stdevs must be a finite non-negative number.",
-        )
-    normalized_stdevs = float(stdevs)
-    if not math.isfinite(normalized_stdevs) or normalized_stdevs < 0:
-        _fail(
-            SaliencyIntegrityReason.PARAMETER_MISMATCH,
-            f"{method} stdevs must be a finite non-negative number.",
-        )
-    return {
-        "nt_samples": nt_samples,
-        "nt_samples_batch_size": batch_size,
-        "stdevs": normalized_stdevs,
-    }
+    if isinstance(stdevs, (int, float)) and not isinstance(stdevs, bool):
+        stdevs = float(stdevs)
+        if math.isfinite(stdevs) and stdevs >= 0:
+            normalized["stdevs"] = stdevs
+            return normalized
+    _fail(
+        SaliencyIntegrityReason.PARAMETER_MISMATCH,
+        f"{method} stdevs must be a finite non-negative number.",
+    )
 
 
 def _active_method_stores(
     stores: Mapping[str, object],
 ) -> dict[str, Mapping[object, object]]:
     active: dict[str, Mapping[object, object]] = {}
-    for method in _SALIENCY_METHOD_ORDER:
+    for method in ALL_SALIENCY_METHODS:
         value = stores.get(method, {})
         if type(value) is not dict:
             _fail(
@@ -257,7 +243,7 @@ def _normalized_contracts(
             SaliencyIntegrityReason.PARAMETER_MISMATCH,
             "Saliency method parameter coverage does not match payload methods.",
         )
-    expected_noise_methods = set(methods) & _NOISE_METHODS
+    expected_noise_methods = set(methods).intersection(ADVANCED_SALIENCY_METHODS)
     if set(seeds_dict) != expected_noise_methods:
         _fail(
             SaliencyIntegrityReason.NOISE_SEED_MISMATCH,
@@ -265,15 +251,12 @@ def _normalized_contracts(
         )
 
     normalized_parameters = {
-        method: normalize_saliency_method_parameters(
-            method,
-            parameters_dict[method],
-        )
+        method: normalize_saliency_method_parameters(method, parameters_dict[method])
         for method in methods
     }
     normalized_seeds: dict[str, int] = {}
     for method in methods:
-        if method not in _NOISE_METHODS:
+        if method not in ADVANCED_SALIENCY_METHODS:
             continue
         seed = seeds_dict[method]
         if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 2**64:
@@ -290,7 +273,6 @@ def _class_payloads(
     store: Mapping[object, object],
     context: SaliencyArtifactContext,
 ) -> tuple[tuple[int, object, str, object], ...]:
-    expected_indices = set(range(len(context.class_map)))
     normalized_store: dict[int, object] = {}
     for raw_key, value in store.items():
         if isinstance(raw_key, bool) or not isinstance(raw_key, (int, np.integer)):
@@ -308,19 +290,14 @@ def _class_payloads(
                 f"{method} contains ambiguous normalized class keys.",
             )
         normalized_store[class_index] = value
-    if set(normalized_store) != expected_indices:
+    if set(normalized_store) != set(range(len(context.class_map))):
         _fail(
             SaliencyIntegrityReason.PARTIAL_COVERAGE,
             f"{method} saliency does not cover every trained class.",
         )
     return tuple(
-        (
-            class_index,
-            context.class_map[class_index][0],
-            context.class_map[class_index][1],
-            normalized_store[class_index],
-        )
-        for class_index in sorted(normalized_store)
+        (index, *context.class_map[index], normalized_store[index])
+        for index in sorted(normalized_store)
     )
 
 
@@ -341,10 +318,7 @@ def _describe_payload(
             reason = SaliencyIntegrityReason.UNSUPPORTED_DTYPE
         else:
             reason = SaliencyIntegrityReason.MALFORMED_MANIFEST
-        _fail(
-            reason,
-            message,
-        )
+        _fail(reason, message)
     element_count = descriptor["element_count"]
     if type(element_count) is not int:
         _fail(
@@ -363,32 +337,7 @@ def _manifest_core(manifest: Mapping[str, object]) -> dict[str, object]:
     return {key: manifest[key] for key in _MANIFEST_KEYS if key != "manifest_sha256"}
 
 
-def build_saliency_artifact_manifest(
-    stores: Mapping[str, object],
-    *,
-    context: SaliencyArtifactContext,
-    method_parameters: object,
-    noise_seeds: object,
-    runtime_contract: object | None = None,
-) -> dict[str, object]:
-    """Build a complete manifest without materializing full attribution arrays."""
-    if not isinstance(context, SaliencyArtifactContext):
-        _fail(
-            SaliencyIntegrityReason.PRODUCER_MISMATCH,
-            "Saliency identity context is required for artifact integrity.",
-        )
-    active_stores = _active_method_stores(stores)
-    methods = tuple(active_stores)
-    if not methods:
-        _fail(
-            SaliencyIntegrityReason.PARTIAL_COVERAGE,
-            "A saliency manifest requires at least one attribution method.",
-        )
-    parameters, seeds = _normalized_contracts(
-        methods,
-        method_parameters,
-        noise_seeds,
-    )
+def _runtime_contract(runtime_contract: object | None) -> dict[str, object]:
     runtime = (
         current_saliency_runtime_contract()
         if runtime_contract is None
@@ -414,7 +363,51 @@ def build_saliency_artifact_manifest(
             SaliencyIntegrityReason.RUNTIME_CONTRACT_MISMATCH,
             "Saliency runtime contract is missing or malformed.",
         )
+    return canonical_runtime
 
+
+def _seal_manifest(
+    header: dict[str, object],
+    methods: tuple[str, ...],
+    parameters: Mapping[str, object],
+    seeds: Mapping[str, object],
+    entries: list[dict[str, object]],
+) -> dict[str, object]:
+    """Hash the same envelope for new and composed results, including entry order."""
+    manifest = {
+        **header,
+        "methods": list(methods),
+        "method_parameters": parameters,
+        "noise_seeds": seeds,
+        "entries": entries,
+    }
+    manifest["manifest_sha256"] = fingerprint_saliency_identity(manifest)
+    return manifest
+
+
+def build_saliency_artifact_manifest(
+    stores: Mapping[str, object],
+    *,
+    context: SaliencyArtifactContext,
+    method_parameters: object,
+    noise_seeds: object,
+    runtime_contract: object | None = None,
+) -> dict[str, object]:
+    """Build a complete manifest without materializing full attribution arrays."""
+    if not isinstance(context, SaliencyArtifactContext):
+        _fail(
+            SaliencyIntegrityReason.PRODUCER_MISMATCH,
+            "Saliency identity context is required for artifact integrity.",
+        )
+    active_stores = _active_method_stores(stores)
+    methods = tuple(active_stores)
+    if not methods:
+        _fail(
+            SaliencyIntegrityReason.PARTIAL_COVERAGE,
+            "A saliency manifest requires at least one attribution method.",
+        )
+    parameters, seeds = _normalized_contracts(methods, method_parameters, noise_seeds)
+    canonical_runtime = _runtime_contract(runtime_contract)
     producer_contract = {
         "context_fingerprint": context.context_fingerprint,
         "producer_fingerprint": context.producer_identity.fingerprint,
@@ -422,20 +415,14 @@ def build_saliency_artifact_manifest(
     entries: list[dict[str, object]] = []
     for method, store in active_stores.items():
         for class_index, class_key, class_name, payload in _class_payloads(
-            method,
-            store,
-            context,
+            method, store, context
         ):
             target = {
                 "class_index": class_index,
                 "class_key": canonicalize_saliency_identity(class_key),
                 "class_name": class_name,
             }
-            array = _describe_payload(
-                payload,
-                method=method,
-                class_index=class_index,
-            )
+            array = _describe_payload(payload, method=method, class_index=class_index)
             identity_payload = {
                 "schema_version": SALIENCY_PAYLOAD_IDENTITY_SCHEMA_VERSION,
                 "method": method,
@@ -453,20 +440,20 @@ def build_saliency_artifact_manifest(
                 }
             )
 
-    manifest: dict[str, object] = {
+    header: dict[str, object] = {
         "schema_version": SALIENCY_ARTIFACT_MANIFEST_SCHEMA_VERSION,
-        "payload_identity_schema_version": (SALIENCY_PAYLOAD_IDENTITY_SCHEMA_VERSION),
+        "payload_identity_schema_version": SALIENCY_PAYLOAD_IDENTITY_SCHEMA_VERSION,
         "hash_algorithm": "sha256",
         "logical_order": "C",
         **producer_contract,
         "runtime_contract": canonical_runtime,
-        "methods": list(methods),
-        "method_parameters": parameters,
-        "noise_seeds": seeds,
-        "entries": entries,
     }
-    manifest["manifest_sha256"] = fingerprint_saliency_identity(manifest)
-    return manifest
+    return _seal_manifest(header, methods, parameters, seeds, entries)
+
+
+def _entry_class_index(entry: Mapping[str, object]) -> int:
+    target = cast(Mapping[str, object], entry["target"])
+    return cast(int, target["class_index"])
 
 
 def compose_saliency_artifact_manifest(
@@ -482,16 +469,8 @@ def compose_saliency_artifact_manifest(
     """
     fresh = dict(fresh_manifest)
     retained = dict(retained_manifest)
-    retained_methods = tuple(
-        method
-        for method in cast(list[str], retained["methods"])
-        if method not in recomputed_methods
-    )
-    methods = tuple(
-        method
-        for method in _SALIENCY_METHOD_ORDER
-        if method in recomputed_methods or method in retained_methods
-    )
+    included = recomputed_methods.union(cast(list[str], retained["methods"]))
+    methods = tuple(method for method in ALL_SALIENCY_METHODS if method in included)
     if not methods:
         _fail(
             SaliencyIntegrityReason.PARTIAL_COVERAGE,
@@ -504,10 +483,10 @@ def compose_saliency_artifact_manifest(
     seeds: dict[str, object] = {}
     entries: list[dict[str, object]] = []
     for method in methods:
-        source = fresh if method in recomputed_methods else retained
-        source_entries = (
-            fresh_entries if method in recomputed_methods else retained_entries
-        )
+        if method in recomputed_methods:
+            source, source_entries = fresh, fresh_entries
+        else:
+            source, source_entries = retained, retained_entries
         source_parameters = cast(dict[str, object], source["method_parameters"])
         source_seeds = cast(dict[str, object], source["noise_seeds"])
         parameters[method] = source_parameters[method]
@@ -518,34 +497,19 @@ def compose_saliency_artifact_manifest(
             for entry in source_entries
             if entry["method"] == method
         ]
-        entries.extend(
-            sorted(
-                method_entries,
-                key=lambda entry: cast(
-                    int,
-                    cast(Mapping[str, object], entry["target"])["class_index"],
-                ),
-            )
-        )
+        entries.extend(sorted(method_entries, key=_entry_class_index))
 
-    manifest = {
-        key: copy.deepcopy(fresh[key])
-        for key in _MANIFEST_KEYS
-        if key
-        not in {
-            "methods",
-            "method_parameters",
-            "noise_seeds",
-            "entries",
-            "manifest_sha256",
-        }
+    replaced = {
+        "methods",
+        "method_parameters",
+        "noise_seeds",
+        "entries",
+        "manifest_sha256",
     }
-    manifest["methods"] = list(methods)
-    manifest["method_parameters"] = parameters
-    manifest["noise_seeds"] = seeds
-    manifest["entries"] = entries
-    manifest["manifest_sha256"] = fingerprint_saliency_identity(manifest)
-    return manifest
+    header = {
+        key: copy.deepcopy(fresh[key]) for key in _MANIFEST_KEYS if key not in replaced
+    }
+    return _seal_manifest(header, methods, parameters, seeds, entries)
 
 
 def _validate_manifest_envelope(manifest: object) -> dict[str, object]:
@@ -644,6 +608,25 @@ def _verified_identity_fingerprint(
         _fail(reason, f"{message}: {exc}")
 
 
+def _verify_contract(
+    expected: object,
+    actual: object,
+    *,
+    name: str,
+    reason: SaliencyIntegrityReason,
+    mismatch: str,
+) -> None:
+    """Report malformed manifest data before examining the artifact's metadata."""
+    recorded = _verified_identity_fingerprint(
+        expected, reason=reason, message=f"Saliency manifest {name} are malformed"
+    )
+    supplied = _verified_identity_fingerprint(
+        actual, reason=reason, message=f"Saliency artifact {name} are malformed"
+    )
+    if recorded != supplied:
+        _fail(reason, mismatch)
+
+
 def verify_saliency_artifact_manifest(
     manifest: object,
     stores: Mapping[str, object],
@@ -665,34 +648,20 @@ def verify_saliency_artifact_manifest(
             "Saliency manifest does not match its producer identity.",
         )
 
-    expected_parameters = expected.get("method_parameters")
-    if _verified_identity_fingerprint(
-        expected_parameters,
-        reason=SaliencyIntegrityReason.PARAMETER_MISMATCH,
-        message="Saliency manifest parameters are malformed",
-    ) != _verified_identity_fingerprint(
+    _verify_contract(
+        expected.get("method_parameters"),
         method_parameters,
+        name="parameters",
         reason=SaliencyIntegrityReason.PARAMETER_MISMATCH,
-        message="Saliency artifact parameters are malformed",
-    ):
-        _fail(
-            SaliencyIntegrityReason.PARAMETER_MISMATCH,
-            "Saliency method parameters do not match the integrity manifest.",
-        )
-    expected_seeds = expected.get("noise_seeds")
-    if _verified_identity_fingerprint(
-        expected_seeds,
-        reason=SaliencyIntegrityReason.NOISE_SEED_MISMATCH,
-        message="Saliency manifest noise seeds are malformed",
-    ) != _verified_identity_fingerprint(
+        mismatch="Saliency method parameters do not match the integrity manifest.",
+    )
+    _verify_contract(
+        expected.get("noise_seeds"),
         noise_seeds,
+        name="noise seeds",
         reason=SaliencyIntegrityReason.NOISE_SEED_MISMATCH,
-        message="Saliency artifact noise seeds are malformed",
-    ):
-        _fail(
-            SaliencyIntegrityReason.NOISE_SEED_MISMATCH,
-            "Saliency noise seeds do not match the integrity manifest.",
-        )
+        mismatch="Saliency noise seeds do not match the integrity manifest.",
+    )
 
     runtime_contract = expected.get("runtime_contract")
     try:

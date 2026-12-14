@@ -378,30 +378,23 @@ def _read_montage_fingerprint(
     epoch_data: Any,
     channel_names: tuple[str, ...],
 ) -> str | None:
+    invalid_shape = (
+        "Montage positions must contain one x/y/z coordinate per EEG channel."
+    )
     getter = getattr(epoch_data, "get_montage_position", None)
     positions: Any = (
-        getter()
-        if callable(getter)
-        else getattr(
-            epoch_data,
-            "channel_position",
-            None,
-        )
+        getter() if callable(getter) else getattr(epoch_data, "channel_position", None)
     )
     if positions is None:
         return None
     try:
         position_rows = tuple(positions)
     except TypeError as exc:
-        raise SaliencyContextError(
-            "Montage positions must contain one x/y/z coordinate per EEG channel."
-        ) from exc
+        raise SaliencyContextError(invalid_shape) from exc
     if not position_rows:
         return None
     if len(position_rows) != len(channel_names):
-        raise SaliencyContextError(
-            "Montage positions must contain one x/y/z coordinate per EEG channel."
-        )
+        raise SaliencyContextError(invalid_shape)
     payload: list[list[object]] = []
     for name, raw_position in zip(channel_names, position_rows, strict=True):
         if raw_position is None:
@@ -410,16 +403,12 @@ def _read_montage_fingerprint(
         try:
             position = tuple(float(coordinate) for coordinate in raw_position)
         except (TypeError, ValueError) as exc:
-            raise SaliencyContextError(
-                "Montage positions must contain one x/y/z coordinate per EEG channel."
-            ) from exc
+            raise SaliencyContextError(invalid_shape) from exc
         if len(position) != 3:
-            raise SaliencyContextError(
-                "Montage positions must contain one x/y/z coordinate per EEG channel."
-            )
-        if not all(math.isfinite(coordinate) for coordinate in position):
+            raise SaliencyContextError(invalid_shape)
+        if not all(map(math.isfinite, position)):
             raise SaliencyContextError("Montage positions must contain finite values.")
-        payload.append([name, *[coordinate.hex() for coordinate in position]])
+        payload.append([name, *map(float.hex, position)])
     canonical = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -611,6 +600,11 @@ class SaliencyProducerIdentity:
         return tuple(differences)
 
 
+def _same_axis_value(left: float, right: float) -> bool:
+    """Apply the same absolute tolerance to stored and current EEG axes."""
+    return math.isclose(left, right, rel_tol=0.0, abs_tol=1e-9)
+
+
 @dataclass(frozen=True, slots=True)
 class SaliencyArtifactContext:
     """Immutable EEG identity required to interpret class-indexed saliency."""
@@ -780,7 +774,7 @@ class SaliencyArtifactContext:
             raise SaliencyContextError(
                 "Saliency identity context is incomplete or malformed."
             ) from exc
-        context = cls(
+        return cls(
             class_map=class_map,
             channel_names=channel_names,
             sampling_frequency_hz=sfreq,
@@ -793,7 +787,6 @@ class SaliencyArtifactContext:
             context_fingerprint=context_fingerprint,
             schema_version=version,
         )
-        return context
 
     def _validate_self(self) -> None:
         if self.schema_version != SALIENCY_CONTEXT_SCHEMA_VERSION:
@@ -841,12 +834,7 @@ class SaliencyArtifactContext:
             self.epoch_start_seconds
             + (self.epoch_sample_count - 1) / self.sampling_frequency_hz
         )
-        if not math.isclose(
-            self.epoch_end_seconds,
-            expected_end,
-            rel_tol=0.0,
-            abs_tol=1e-9,
-        ):
+        if not _same_axis_value(self.epoch_end_seconds, expected_end):
             raise SaliencyContextError(
                 "Saliency epoch window is internally inconsistent."
             )
@@ -861,26 +849,16 @@ class SaliencyArtifactContext:
                 differences.append("channel order")
             else:
                 differences.append("channel names")
-        if not math.isclose(
-            self.sampling_frequency_hz,
-            current.sampling_frequency_hz,
-            rel_tol=0.0,
-            abs_tol=1e-9,
+        if not _same_axis_value(
+            self.sampling_frequency_hz, current.sampling_frequency_hz
         ):
             differences.append("sampling frequency")
-        if self.epoch_sample_count != current.epoch_sample_count or not (
-            math.isclose(
-                self.epoch_start_seconds,
-                current.epoch_start_seconds,
-                rel_tol=0.0,
-                abs_tol=1e-9,
+        if (
+            self.epoch_sample_count != current.epoch_sample_count
+            or not _same_axis_value(
+                self.epoch_start_seconds, current.epoch_start_seconds
             )
-            and math.isclose(
-                self.epoch_end_seconds,
-                current.epoch_end_seconds,
-                rel_tol=0.0,
-                abs_tol=1e-9,
-            )
+            or not _same_axis_value(self.epoch_end_seconds, current.epoch_end_seconds)
         ):
             differences.append("epoch window")
         if self.montage_fingerprint is not None and (

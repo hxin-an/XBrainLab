@@ -16,6 +16,11 @@ ADVANCED_SALIENCY_METHODS = ("SmoothGrad", "SmoothGrad_Squared", "VarGrad")
 ALL_SALIENCY_METHODS = tuple(SALIENCY_METHOD_STORE_NAMES)
 
 
+def default_noise_parameters() -> dict[str, object]:
+    """Return a fresh copy so command settings cannot mutate artifact defaults."""
+    return {"nt_samples": 5, "nt_samples_batch_size": None, "stdevs": 1.0}
+
+
 def has_saliency_data(value: Any) -> bool:
     """Check a record store or its trial axis without testing ndarray truthiness."""
     try:

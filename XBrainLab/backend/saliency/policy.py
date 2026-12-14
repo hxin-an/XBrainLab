@@ -10,13 +10,10 @@ from XBrainLab.backend.saliency.methods import (
     ADVANCED_SALIENCY_METHODS,
     ALL_SALIENCY_METHODS,
     RECOMMENDED_SALIENCY_METHODS,
+    default_noise_parameters,
 )
 
-DEFAULT_ADVANCED_SALIENCY_PARAMS: dict[str, Any] = {
-    "nt_samples": 5,
-    "nt_samples_batch_size": None,
-    "stdevs": 1.0,
-}
+DEFAULT_ADVANCED_SALIENCY_PARAMS: dict[str, Any] = default_noise_parameters()
 # This bounds request amplification independently of runtime telemetry. The
 # shape- and device-aware resource admission applies the tighter effective cap.
 MIN_SALIENCY_NT_SAMPLES = 1
@@ -92,11 +89,7 @@ def normalize_saliency_params(
 ) -> tuple[dict[str, Any], str | None]:
     """Normalize agent/UI-friendly saliency args to evaluator-required keys."""
     raw = dict(params or {})
-    unknown_names = sorted(set(raw).difference(_SALIENCY_TOP_LEVEL_NAMES))
-    if unknown_names:
-        raise ValueError(
-            f"Unsupported saliency parameter: {unknown_names[0]}",
-        )
+    _reject_unknown_names(raw, _SALIENCY_TOP_LEVEL_NAMES)
 
     embedded_method = raw.pop("method", None)
     if method is not None and embedded_method is not None and method != embedded_method:
@@ -113,61 +106,55 @@ def normalize_saliency_params(
         raise ValueError(f"Unsupported saliency profile: {profile}")
 
     explicit_methods = _validated_saliency_methods(raw.pop("methods", None))
-    configured_method_keys = [key for key in ADVANCED_SALIENCY_METHODS if key in raw]
-    configured_params: dict[str, dict[str, Any]] = {}
-    for key in configured_method_keys:
-        value = raw.pop(key)
-        if not isinstance(value, Mapping):
-            raise ValueError(f"Saliency parameters for {key} must be an object.")
-        configured_params[key] = _validated_noise_params(value)
+    # Validate nested settings in method order, before flat parameters or conflicts.
+    normalized: dict[str, Any] = {}
+    configured: list[str] = []
+    for name in ADVANCED_SALIENCY_METHODS:
+        normalized[name] = DEFAULT_ADVANCED_SALIENCY_PARAMS.copy()
+        if name in raw:
+            value = raw.pop(name)
+            if not isinstance(value, Mapping):
+                raise ValueError(f"Saliency parameters for {name} must be an object.")
+            normalized[name].update(_validated_noise_params(value))
+            configured.append(name)
 
-    flat_params = {
-        key: raw.pop(key) for key in tuple(raw) if key in _SALIENCY_NOISE_PARAM_NAMES
-    }
-    flat_params = _validated_noise_params(flat_params)
-    normalized: dict[str, Any] = {
-        key: dict(DEFAULT_ADVANCED_SALIENCY_PARAMS) for key in ADVANCED_SALIENCY_METHODS
-    }
-    for key, values in configured_params.items():
-        normalized[key].update(values)
-
+    # All remaining keys are flat noise settings. They override nested values.
+    flat_params = _validated_noise_params(raw)
     selected_methods = select_saliency_methods(
         requested_method=requested_method,
         profile=profile,
         explicit_methods=explicit_methods,
-        configured_method_keys=configured_method_keys,
+        configured_method_keys=configured,
     )
-    if requested_method is not None and requested_method not in selected_methods:
-        raise ValueError("Saliency method/profile conflict.")
-    if profile == "recommended" and selected_methods != list(
-        RECOMMENDED_SALIENCY_METHODS
-    ):
-        raise ValueError("Saliency method/profile conflict.")
-    if profile == "advanced" and any(
-        method not in ADVANCED_SALIENCY_METHODS for method in selected_methods
+    if (
+        (requested_method is not None and requested_method not in selected_methods)
+        or (
+            profile == "recommended"
+            and tuple(selected_methods) != RECOMMENDED_SALIENCY_METHODS
+        )
+        or (
+            profile == "advanced"
+            and any(name not in ADVANCED_SALIENCY_METHODS for name in selected_methods)
+        )
     ):
         raise ValueError("Saliency method/profile conflict.")
     if flat_params:
-        flat_targets = [
-            selected
-            for selected in selected_methods
-            if selected in ADVANCED_SALIENCY_METHODS
-        ]
-        if len(flat_targets) != 1 or len(selected_methods) != 1:
+        if (
+            len(selected_methods) != 1
+            or selected_methods[0] not in ADVANCED_SALIENCY_METHODS
+        ):
             if requested_method in RECOMMENDED_SALIENCY_METHODS:
                 raise ValueError(
-                    f"{requested_method} does not accept noise parameters.",
+                    f"{requested_method} does not accept noise parameters."
                 )
             raise ValueError(
-                "Noise parameters require exactly one advanced saliency method.",
+                "Noise parameters require exactly one advanced saliency method."
             )
-        normalized[flat_targets[0]].update(flat_params)
+        normalized[selected_methods[0]].update(flat_params)
 
-    unselected_configurations = set(configured_method_keys).difference(
-        selected_methods,
-    )
-    if unselected_configurations:
-        name = sorted(unselected_configurations)[0]
+    unselected = set(configured).difference(selected_methods)
+    if unselected:
+        name = min(unselected)
         raise ValueError(
             f"Saliency parameters were provided for unselected method {name}."
         )
@@ -208,44 +195,43 @@ def _validated_saliency_methods(value: Any) -> list[str]:
     return methods
 
 
-def _validated_noise_params(params: Mapping[str, Any]) -> dict[str, Any]:
-    unknown_names = sorted(set(params).difference(_SALIENCY_NOISE_PARAM_NAMES))
-    if unknown_names:
-        raise ValueError(
-            f"Unsupported saliency parameter: {unknown_names[0]}",
-        )
+def _reject_unknown_names(params: Mapping[str, Any], allowed: frozenset[str]) -> None:
+    unknown = sorted(set(params).difference(allowed))
+    if unknown:
+        raise ValueError(f"Unsupported saliency parameter: {unknown[0]}")
 
+
+def _validated_noise_params(params: Mapping[str, Any]) -> dict[str, Any]:
+    _reject_unknown_names(params, _SALIENCY_NOISE_PARAM_NAMES)
     validated: dict[str, Any] = {}
     for key, value in params.items():
-        normalized_value = value
-        if key == "nt_samples":
-            if type(value) is not int or value < MIN_SALIENCY_NT_SAMPLES:
-                raise ValueError("nt_samples must be a positive integer.")
-            if value > MAX_SALIENCY_NT_SAMPLES:
-                raise ValueError(
-                    f"nt_samples must not exceed {MAX_SALIENCY_NT_SAMPLES}.",
-                )
-        elif key == "nt_samples_batch_size":
-            if value is not None and (
-                type(value) is not int or value < MIN_SALIENCY_NT_SAMPLES_BATCH_SIZE
-            ):
-                raise ValueError(
-                    "nt_samples_batch_size must be a positive integer or null.",
-                )
-            if value is not None and value > MAX_SALIENCY_NT_SAMPLES_BATCH_SIZE:
-                raise ValueError(
-                    "nt_samples_batch_size must not exceed "
-                    f"{MAX_SALIENCY_NT_SAMPLES_BATCH_SIZE}.",
-                )
-        elif key == "stdevs":
+        if key == "stdevs":
             if (
                 type(value) not in {int, float}
                 or not math.isfinite(float(value))
                 or value < 0
             ):
                 raise ValueError("stdevs must be a finite non-negative number.")
-            normalized_value = float(value)
-        validated[key] = normalized_value
+            validated[key] = float(value)
+            continue
+        if key == "nt_samples":
+            if type(value) is not int or value < MIN_SALIENCY_NT_SAMPLES:
+                raise ValueError("nt_samples must be a positive integer.")
+            if value > MAX_SALIENCY_NT_SAMPLES:
+                raise ValueError(
+                    f"nt_samples must not exceed {MAX_SALIENCY_NT_SAMPLES}."
+                )
+        elif key == "nt_samples_batch_size" and value is not None:
+            if type(value) is not int or value < MIN_SALIENCY_NT_SAMPLES_BATCH_SIZE:
+                raise ValueError(
+                    "nt_samples_batch_size must be a positive integer or null."
+                )
+            if value > MAX_SALIENCY_NT_SAMPLES_BATCH_SIZE:
+                raise ValueError(
+                    "nt_samples_batch_size must not exceed "
+                    f"{MAX_SALIENCY_NT_SAMPLES_BATCH_SIZE}."
+                )
+        validated[key] = value
     return validated
 
 
@@ -265,6 +251,4 @@ def select_saliency_methods(
         return configured_method_keys or list(ADVANCED_SALIENCY_METHODS)
     if requested_method in ALL_SALIENCY_METHODS:
         return [requested_method]
-    if configured_method_keys:
-        return configured_method_keys
-    return list(ALL_SALIENCY_METHODS)
+    return configured_method_keys or list(ALL_SALIENCY_METHODS)
