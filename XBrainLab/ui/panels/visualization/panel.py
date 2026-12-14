@@ -281,16 +281,20 @@ class VisualizationPanel(BasePanel):
         )
         self.init_ui()
 
-    def _queue_application_publication(
+    def _apply_publication_inline(
         self, publication: ApplicationViewPublication
     ) -> bool:
-        if (
-            publication.revision
-            <= self._application_render_ledger.last_rendered_revision
-        ):
-            return True
-        signature = self._visualization_publication_signature(publication)
-        accepted = self._accept_application_publication(publication)
+        changed = (
+            self._visualization_publication_signature(publication)
+            != self._last_visualization_publication_signature
+        )
+        try:
+            accepted = self._accept_application_publication(publication)
+        except Exception:
+            # A retry must not commit the previous catalog under a new revision.
+            if changed:
+                self._mark_application_summaries_dirty()
+            raise
         explicit_status = publication.state.visualization.post_training_saliency
         if (
             accepted
@@ -302,14 +306,10 @@ class VisualizationPanel(BasePanel):
             # rebuilding every saliency view; the generation-bound terminal
             # publication below still performs the result render.
             self._show_saliency_action_bar(self._saliency_compute_method_name())
-            return self._application_render_ledger.record_rendered(publication)
-        if signature == self._last_visualization_publication_signature:
-            return self._application_render_ledger.record_rendered(publication)
-        pending = self._application_render_ledger.pending_publication
-        # Redelivery during rendering keeps the ledger's existing retry.
-        if pending is None or pending.revision != publication.revision:
+            return True
+        if changed:
             self._mark_application_summaries_dirty()
-        return self._application_render_ledger.queue(publication)
+        return not changed
 
     def _render_application_publication(
         self,
@@ -2730,7 +2730,7 @@ class VisualizationPanel(BasePanel):
         request = object()
         self._active_application_summary_request = request
 
-        def accept_result(result: CommandResult) -> InteractionOutcome | None:
+        def accept_result(result: CommandResult | None) -> InteractionOutcome | None:
             if self._active_application_summary_request is not request:
                 if on_ready is not None:
                     return InteractionOutcome.cancelled(
@@ -2757,10 +2757,8 @@ class VisualizationPanel(BasePanel):
         def accept_error(error: tuple) -> None:
             if self._active_application_summary_request is not request:
                 return
-            self._active_application_summary_request = None
-            self._settle_application_query_failure(publication)
             logger.error("Visualization background query raised: %s", error)
-            self.update_panel()
+            accept_result(None)
 
         started = execute_application_command_async(
             self,
@@ -2795,17 +2793,22 @@ class VisualizationPanel(BasePanel):
 
     def _accept_application_query_result(
         self,
-        result: CommandResult,
+        result: CommandResult | None,
         publication: ApplicationViewPublication,
     ) -> bool:
         """Accept only a summary coherently paired with its publication."""
         self._refresh_application_publication()
         current = self._application_view_publication
-        if result.failed:
-            if not is_stale_publication_result(result):
-                # Keep the actionable product error for ordinary command rejections.
-                self.last_application_query = result
-                return True
+        if result is None or result.failed:
+            # A rejection or worker error belongs to the requested generation.
+            # It cannot settle a newer catalog that still needs its own read.
+            if current is None or current.generation == publication.generation:
+                if result is None:
+                    self._settle_application_query_failure(publication)
+                    return True
+                if not is_stale_publication_result(result):
+                    self.last_application_query = result
+                    return True
         else:
             generation = (getattr(result, "diagnostics", None) or {}).get(
                 "visualization_publication_generation"

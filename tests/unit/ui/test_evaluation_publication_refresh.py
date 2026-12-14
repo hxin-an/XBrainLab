@@ -497,7 +497,12 @@ def test_evaluation_coalesces_multiple_semantic_revisions_to_the_latest(qtbot) -
     renders = _track_updates(panel, port)
     port.publish(_publication(generation=5, revision=5))
     port.publish(_publication(generation=6, revision=6))
+    port.notify(
+        APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+        _publication(generation=5, revision=5),
+    )
 
+    assert panel._application_view_publication == port.publication
     assert renders == []
     qtbot.waitUntil(lambda: renders == [6])
     assert port.query_calls == 2

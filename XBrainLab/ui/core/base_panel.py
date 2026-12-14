@@ -69,14 +69,16 @@ class BasePanel(QWidget):
                 type(self).__name__.removesuffix("Panel"),
             )
             return False
-        return self._queue_application_publication(
-            cast(ApplicationViewPublication, publication)
+        return self._application_render_ledger.queue(
+            cast(ApplicationViewPublication, publication),
+            apply_inline=self._apply_publication_inline,
         )
 
-    def _queue_application_publication(
+    def _apply_publication_inline(
         self, publication: ApplicationViewPublication
     ) -> bool:
-        return self._application_render_ledger.queue(publication)
+        """Return True only if the panel needs no further rendering."""
+        return False
 
     def _render_application_publication(
         self, publication: ApplicationViewPublication

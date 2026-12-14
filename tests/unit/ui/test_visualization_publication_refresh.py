@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import QWidget
 
 from tests.unit.ui.publication_support import PublicationPort, check_render_retry
 from XBrainLab.backend.application import (
+    ErrorType,
     SaliencyCommand,
     SaliencyCrossFoldIdentity,
     VisualizeCommand,
@@ -87,6 +88,7 @@ class _VisualizationApplicationPort(PublicationPort):
         super().__init__(_publication(generation=4, revision=4))
         self.publication_after_visualize: ApplicationViewPublication | None = None
         self.notify_after_visualize = False
+        self.superseded_outcome = "success"
         self.visualization_diagnostics_by_generation: dict[int, dict[str, object]] = {}
         self.visualize_gate: Event | None = None
         self.visualize_entered: Event | None = None
@@ -138,6 +140,17 @@ class _VisualizationApplicationPort(PublicationPort):
                     assert self.result_after_notification_gate.wait(timeout=2), (
                         "P2's GUI render did not release the held P1 result."
                     )
+            if self.superseded_outcome == "exception":
+                raise RuntimeError("P1 failed after P2")
+            if self.superseded_outcome == "rejection":
+                return CommandResult.failure_result(
+                    command.name.value,
+                    "P1 failed after P2",
+                    result_publication.state,
+                    ChangedState(),
+                    ErrorType.PRECONDITION,
+                    True,
+                )
         return CommandResult.success_result(
             command_name=command.name.value,
             message="Visualization summary ready.",
@@ -171,6 +184,52 @@ def _panel(
 def _prime_panel(panel: VisualizationPanel, qtbot) -> None:
     panel.update_panel()
     qtbot.waitUntil(lambda: panel.last_application_query is not None)
+
+
+def test_inline_failure_refreshes_the_new_catalog_before_committing(qtbot):
+    port = _VisualizationApplicationPort()
+    panel = _panel(qtbot, port)
+    _prime_panel(panel, qtbot)
+    assert panel.last_application_query is not None
+    assert (
+        panel.last_application_query.diagnostics["visualization_publication_generation"]
+        == 4
+    )
+
+    port.publication = _publication(generation=5, revision=5)
+    with (
+        patch.object(
+            panel,
+            "_refresh_explanation_context",
+            side_effect=RuntimeError("update failed"),
+        ),
+        pytest.raises(RuntimeError, match="update failed"),
+    ):
+        panel._on_application_view_publication_changed(port.publication)
+
+    qtbot.waitUntil(lambda: panel._last_application_revision == 5)
+    assert panel.last_application_query is not None
+    assert (
+        panel.last_application_query.diagnostics["visualization_publication_generation"]
+        == 5
+    )
+
+
+def test_delayed_notification_cannot_discard_current_saliency_settings(qtbot):
+    port = _VisualizationApplicationPort()
+    panel = _panel(qtbot, port)
+    port.publish(_publication(generation=6, revision=6))
+    panel._pending_saliency_generation = 6
+
+    port.notify(
+        APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+        _publication(generation=5, revision=5),
+    )
+
+    assert panel._pending_saliency_generation == 6
+    assert not panel._saliency_settings_review_required
+    qtbot.waitUntil(lambda: panel._last_application_revision == 6)
+    assert panel._application_view_publication == port.publication
 
 
 def test_visualization_redelivery_during_summary_render_settles_once(qtbot) -> None:
@@ -408,9 +467,11 @@ def test_visualization_summary_failure_settles_once_publicly(
 
 
 @pytest.mark.parametrize("refresh_method", ("on_update", "update_panel"))
+@pytest.mark.parametrize("superseded_outcome", ["success", "exception", "rejection"])
 def test_visualization_retries_cross_fold_summary_after_terminal_publication(
     qtbot,
     refresh_method,
+    superseded_outcome,
 ) -> None:
     """A selected Fold Set automatically renders P2, never P1's placeholder."""
     members = [
@@ -486,6 +547,7 @@ def test_visualization_retries_cross_fold_summary_after_terminal_publication(
     selected = panel.run_combo.currentData()
     assert isinstance(selected, SaliencyCrossFoldIdentity)
 
+    port.superseded_outcome = superseded_outcome
     port.publication_after_visualize = p2
     port.notify_after_visualize = True
     result_gate = Event()

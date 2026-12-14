@@ -156,16 +156,14 @@ class TrainingPanel(BasePanel):
         self.training_completed_shown = False
         self._training_outcome_unverified_shown = False
 
-    def _queue_application_publication(
+    def _apply_publication_inline(
         self, publication: ApplicationViewPublication
     ) -> bool:
-        if publication.revision <= self._last_application_revision:
-            return True
         self._application_view_publication = publication
-        signature = self._training_publication_signature(publication)
-        if signature == self._last_training_publication_signature:
-            return self._application_render_ledger.record_rendered(publication)
-        return self._application_render_ledger.queue(publication)
+        return (
+            self._training_publication_signature(publication)
+            == self._last_training_publication_signature
+        )
 
     def _commit_application_publication(
         self,

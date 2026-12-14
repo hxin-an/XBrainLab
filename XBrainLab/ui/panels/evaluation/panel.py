@@ -204,18 +204,16 @@ class EvaluationPanel(BasePanel):
         self._subscribe_to_publications(self._publication_port)
         self.init_ui()
 
-    def _queue_application_publication(
+    def _apply_publication_inline(
         self, publication: ApplicationViewPublication
     ) -> bool:
-        if publication.revision <= self._last_application_revision:
-            return True
         self._application_view_publication = publication
         signature = self._evaluation_publication_signature(publication)
         if signature == self._last_evaluation_publication_signature:
             self._application_generation = publication.generation
-            return self._application_render_ledger.record_rendered(publication)
+            return True
         self.mark_refresh_dirty()
-        return self._application_render_ledger.queue(publication)
+        return False
 
     def _render_application_publication(
         self,

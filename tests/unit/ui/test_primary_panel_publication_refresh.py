@@ -147,6 +147,12 @@ def test_primary_panel_coalesces_pending_revisions_to_newest(
     _publish_revision(port, first_revision)
     _publish_revision(port, newest_revision)
     _publish_revision(port, newest_revision)
+    port.notify(
+        APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+        replace(port.publication, revision=first_revision),
+    )
+    if isinstance(panel, TrainingPanel):
+        assert panel._application_view_publication == port.publication
 
     assert renders == []
     qtbot.waitUntil(lambda: renders == [newest_revision])

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from threading import Thread
 from unittest.mock import patch
 
 import pytest
-from PyQt6.QtCore import QObject
+from PyQt6.QtCore import QCoreApplication, QObject
 
 from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.study import Study
@@ -315,3 +316,69 @@ def test_cancelled_shutdown_resumes_and_acknowledges_latest_publication(
     assert rendered == [latest]
     assert service._view_event_publisher.has_delivered_revision(latest.revision)
     assert renderer.pending_publication is None
+
+
+def test_delayed_worker_publication_does_not_rewind_desktop(
+    service, desktop, aggregate_render
+):
+    render, rendered = aggregate_render
+    renderer = desktop(render)
+    queued = _next_publication(service.get_view_publication())
+    latest = _next_publication(queued)
+    publisher = service._view_event_publisher
+
+    worker = Thread(target=publisher.publish, args=(queued,))
+    worker.start()
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert not rendered and not publisher.has_delivered_revision(queued.revision)
+
+    publisher.publish(latest)
+    assert rendered == [latest]
+    QCoreApplication.processEvents()
+    assert rendered == [latest]
+    assert publisher.has_delivered_revision(latest.revision)
+    assert renderer.pending_publication is None
+
+
+@pytest.mark.parametrize(
+    "during_apply", ["newer", "cleanup", "raise", "commit_failure"]
+)
+def test_inline_panel_update_preserves_reentrant_work(service, during_apply):
+    first = service.get_view_publication()
+    latest = _next_publication(first)
+    owner = QObject()
+    committed = []
+    inline = True
+
+    def commit(publication):
+        if inline and during_apply == "commit_failure":
+            raise RuntimeError("inline commit failed")
+        committed.append(publication)
+
+    ledger = ApplicationPublicationRenderLedger(
+        panel_name="Training",
+        render_publication=lambda _: True,
+        commit_publication=commit,
+        parent=owner,
+    )
+
+    def apply(publication):
+        if during_apply == "raise":
+            raise RuntimeError("inline update failed")
+        if during_apply == "cleanup":
+            ledger.cleanup()
+        elif during_apply == "newer":
+            ledger.queue(latest)
+        return during_apply == "commit_failure"
+
+    if during_apply == "raise":
+        with pytest.raises(RuntimeError, match="inline update failed"):
+            ledger.queue(first, apply_inline=apply)
+    else:
+        ledger.queue(first, apply_inline=apply)
+    inline = False
+    assert ledger.timer.isActive() == (during_apply != "cleanup")
+    ledger._attempt_render()
+    expected = latest if during_apply == "newer" else first
+    assert committed == ([] if during_apply == "cleanup" else [expected])
