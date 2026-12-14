@@ -293,6 +293,13 @@ class ApplicationUiRuntime:
     def _desktop_host(self) -> Any | None:
         return self.desktop_host_ref() if self.desktop_host_ref is not None else None
 
+    def _existing_service(self) -> ApplicationService | None:
+        from XBrainLab.backend.application.runtime import (  # noqa: PLC0415
+            get_initialized_application_service,
+        )
+
+        return get_initialized_application_service(self.study)
+
     def _service(self) -> ApplicationService:
         host = self._desktop_host()
         ensure_renderer = getattr(
@@ -306,11 +313,7 @@ class ApplicationUiRuntime:
             if service is not None:
                 return service
         if bool(getattr(host, "_closing_in_progress", False)):
-            from XBrainLab.backend.application.runtime import (  # noqa: PLC0415
-                get_initialized_application_service,
-            )
-
-            service = get_initialized_application_service(self.study)
+            service = self._existing_service()
             if service is not None:
                 return service
             raise RuntimeError(
@@ -429,10 +432,6 @@ class ApplicationUiRuntime:
         self._service().subscribe(event_name, callback)
 
     def unsubscribe(self, event_name: str, callback: Callable[..., Any]) -> None:
-        from XBrainLab.backend.application.runtime import (  # noqa: PLC0415
-            get_initialized_application_service,
-        )
-
         host = self._publication_host(event_name)
         cancel_deferred = getattr(
             host,
@@ -441,29 +440,17 @@ class ApplicationUiRuntime:
         )
         if callable(cancel_deferred) and cancel_deferred(event_name, callback):
             return
-        service = get_initialized_application_service(self.study)
+        service = self._existing_service()
         if service is not None:
             service.unsubscribe(event_name, callback)
 
     def wait_for_background_tasks(self, timeout: float | None = None) -> bool:
-        host = self._desktop_host()
-        if bool(getattr(host, "_closing_in_progress", False)):
-            from XBrainLab.backend.application.runtime import (  # noqa: PLC0415
-                get_initialized_application_service,
-            )
-
-            service = get_initialized_application_service(self.study)
-            if service is None:
-                return True
-            return service.wait_for_background_tasks(timeout=timeout)
-        return self._service().wait_for_background_tasks(timeout=timeout)
+        """Observe owned work without starting a service or binding a renderer."""
+        service = self._existing_service()
+        return service is None or service.wait_for_background_tasks(timeout=timeout)
 
     def close(self) -> bool:
-        from XBrainLab.backend.application.runtime import (  # noqa: PLC0415
-            get_initialized_application_service,
-        )
-
-        service = get_initialized_application_service(self.study)
+        service = self._existing_service()
         if service is None:
             return True
         service.close()

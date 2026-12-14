@@ -4,7 +4,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from PyQt6.QtCore import QObject, Qt, pyqtSignal
-from PyQt6.QtWidgets import QApplication
 
 from tests.summary_data import raw_summary_row
 from XBrainLab.backend.application.runtime import get_application_service
@@ -19,20 +18,10 @@ from XBrainLab.ui.main_window import MainWindow
 from XBrainLab.ui.product_language import workflow_stage_hint
 
 
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-    yield app
-
-
 @pytest.fixture
-def main_window(qapp, qtbot):
-    study = Study()
-    window = MainWindow(study)
+def main_window(make_main_window):
+    window = make_main_window()
     assert window._ensure_application_publication_renderer() is not None
-    qtbot.addWidget(window)
     return window
 
 
@@ -50,7 +39,7 @@ def test_mainwindow_owns_publication_renderer_before_assistant_init(main_window)
     assert renderer.parent() is main_window
 
 
-def test_assistant_first_start_installs_desktop_publication_owner(qapp, qtbot):
+def test_assistant_first_start_installs_desktop_publication_owner(make_main_window):
     observations = {}
 
     class RecordingAgentManager(QObject):
@@ -76,7 +65,6 @@ def test_assistant_first_start_installs_desktop_publication_owner(qapp, qtbot):
         def connect_visualization_monitor(self):
             return None
 
-    study = Study()
     with (
         patch.object(MainWindow, "_schedule_startup_prewarm"),
         patch(
@@ -84,8 +72,7 @@ def test_assistant_first_start_installs_desktop_publication_owner(qapp, qtbot):
             return_value=RecordingAgentManager,
         ),
     ):
-        window = MainWindow(study)
-        qtbot.addWidget(window)
+        window = make_main_window()
         assert window._application_publication_renderer is None
 
         window.init_agent()
@@ -108,11 +95,10 @@ def _dataset_panel(window: MainWindow):
 
 
 @pytest.fixture
-def deferred_window(qapp, qtbot) -> MainWindow:
+def deferred_window(make_main_window) -> MainWindow:
     study = Study()
     with patch.object(MainWindow, "_schedule_startup_prewarm"):
-        window = MainWindow(study)
-    qtbot.addWidget(window)
+        window = make_main_window(study)
     assert window.study is study
     return window
 

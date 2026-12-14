@@ -6,10 +6,32 @@ import pytest
 
 
 @pytest.fixture
-def lazy_window(qapp):
+def make_main_window(qtbot):
+    """Release each real desktop's commands before the next test starts."""
     from PyQt6 import sip
 
     from XBrainLab.backend.study import Study
+    from XBrainLab.ui.async_command_runner import application_command_registry
+    from XBrainLab.ui.main_window import MainWindow
+
+    windows = []
+
+    def create(study=None, window_type=MainWindow):
+        window = window_type(Study() if study is None else study)
+        windows.append(window)
+        return window
+
+    yield create
+    registry = application_command_registry()
+    for window in windows:
+        if not sip.isdeleted(window):
+            window.close()
+            window.deleteLater()
+        qtbot.waitUntil(lambda owner=window: registry.active_count(owner) == 0)
+
+
+@pytest.fixture
+def lazy_window(make_main_window):
     from XBrainLab.ui.main_window import MainWindow
 
     with (
@@ -17,11 +39,7 @@ def lazy_window(qapp):
         patch.object(MainWindow, "_schedule_initial_panel_load"),
         patch.object(MainWindow, "apply_vscode_theme"),
     ):
-        window = MainWindow(Study())
-    yield window
-    if not sip.isdeleted(window):
-        window.close()
-        window.deleteLater()
+        return make_main_window()
 
 
 @pytest.fixture
