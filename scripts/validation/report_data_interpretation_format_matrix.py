@@ -612,48 +612,45 @@ PUBLIC_FIXTURE_FACT_CONTRACTS: dict[str, dict[str, Any]] = {
 }
 REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS = frozenset(PUBLIC_FIXTURE_FACT_CONTRACTS)
 
+
+def _internal_signature(
+    classes: dict[str, str], excluded: list[str], *, run: str | None = None
+) -> dict[str, Any]:
+    """Expected applied labels and optional run override, independent of preview."""
+    return {
+        "label_event_codes": list(classes),
+        "not_label_event_codes": excluded,
+        "class_map": classes,
+        "run_event_mappings": {run: classes.copy()} if run else {},
+    }
+
+
 EXPECTED_INTERNAL_CHOICE_SIGNATURES = {
-    "public_physionet_motor_edf": {
-        "label_event_codes": ["T1", "T2"],
-        "not_label_event_codes": ["T0"],
-        "class_map": {"T1": "left fist", "T2": "right fist"},
-        "run_event_mappings": {
-            "physionet-eegmmidb-S008R04.edf": {
-                "T1": "left fist",
-                "T2": "right fist",
-            }
-        },
-    },
-    "public_bbci_gdf": {
-        "label_event_codes": ["769", "770"],
-        "not_label_event_codes": ["768", "781", "783", "785"],
-        "class_map": {"769": "769", "770": "770"},
-        "run_event_mappings": {},
-    },
-    "public_sccn_eeglab": {
-        "label_event_codes": [],
-        "not_label_event_codes": ["rt", "square"],
-        "class_map": {},
-        "run_event_mappings": {},
-    },
-    "public_mne_cnt": {
-        "label_event_codes": ["7"],
-        "not_label_event_codes": ["0", "109"],
-        "class_map": {"7": "7"},
-        "run_event_mappings": {},
-    },
+    "public_physionet_motor_edf": _internal_signature(
+        {"T1": "left fist", "T2": "right fist"},
+        ["T0"],
+        run="physionet-eegmmidb-S008R04.edf",
+    ),
+    "public_bbci_gdf": _internal_signature(
+        {"769": "769", "770": "770"}, ["768", "781", "783", "785"]
+    ),
+    "public_sccn_eeglab": _internal_signature({}, ["rt", "square"]),
+    "public_mne_cnt": _internal_signature({"7": "7"}, ["0", "109"]),
 }
 
 
 def _external_signature(
-    field: str,
     anchor: str,
     placement: str,
-    time_model: str,
-    classes: dict[str, str],
+    time_model: str = "seconds",
+    *,
+    field: str = "label",
+    classes: dict[str, str] | None = None,
     **details: Any,
 ) -> dict[str, Any]:
     """Specify expected applied choices independently of the submitted preview."""
+    if classes is None:
+        classes = {"left": "Left", "right": "Right"}
     return {
         "selected_label_field": field,
         "selected_anchor": anchor,
@@ -668,27 +665,24 @@ def _external_signature(
     }
 
 
-def _event_order_signature(field: str, classes: dict[str, str]) -> dict[str, Any]:
+def _event_order_signature(field: str, *names: str) -> dict[str, Any]:
     return _external_signature(
-        field,
         "768",
         "eeg_event",
         "trial_order",
-        classes,
+        field=field,
+        classes={str(index): name for index, name in enumerate(names, start=1)},
         selected_target_event_codes=["768"],
     )
 
 
 EXPECTED_EXTERNAL_CHOICE_SIGNATURES = {
-    "checked_in_graz_gdf_mat": _event_order_signature(
-        "classlabel", {"1": "1", "2": "2", "3": "3", "4": "4"}
-    ),
+    "checked_in_graz_gdf_mat": _event_order_signature("classlabel", "1", "2", "3", "4"),
     "public_mne_bids_eeg": _external_signature(
-        "trial_type",
         "onset",
         "interval",
-        "seconds",
-        {"show_stimulus": "show stimulus"},
+        field="trial_type",
+        classes={"show_stimulus": "show stimulus"},
         selected_duration_field="duration",
         value_decisions={
             "show_stimulus": {
@@ -705,35 +699,20 @@ EXPECTED_EXTERNAL_CHOICE_SIGNATURES = {
             },
         },
     ),
-    "generated_csv_event_order": _event_order_signature(
-        "label", {"1": "Left", "2": "Right"}
-    ),
+    "generated_csv_event_order": _event_order_signature("label", "Left", "Right"),
     "generated_csv_sample_time": _external_signature(
-        "label",
         "sample",
         "time_field",
         "sample_index",
-        {"left": "Left", "right": "Right"},
         sample_index_base="zero_based",
         sample_index_origin="recording_relative",
     ),
     "generated_tsv_interval": _external_signature(
-        "label",
-        "onset",
-        "interval",
-        "seconds",
-        {"left": "Left", "right": "Right"},
-        selected_duration_field="duration",
+        "onset", "interval", selected_duration_field="duration"
     ),
-    "generated_csv_event_code": _external_signature(
-        "label",
-        "event_code",
-        "event_code",
-        "seconds",
-        {"left": "Left", "right": "Right"},
-    ),
+    "generated_csv_event_code": _external_signature("event_code", "event_code"),
     "generated_txt_event_order": _event_order_signature(
-        "line label sequence", {"1": "Left", "2": "Right"}
+        "line label sequence", "Left", "Right"
     ),
 }
 
@@ -1591,15 +1570,12 @@ def _workflow_choices(
 ) -> dict[str, Any]:
     if case.choice_profile == "a01t_external_labels":
         label_path = (repo_root / "tests/fixtures/data/label/A01T.mat").resolve()
-        return {
-            "label_carrier_choices": {
-                str(label_path): {
-                    "label_field": "classlabel",
-                    "placement_method": "eeg_event",
-                    "target_event_codes": ["768"],
-                }
-            }
+        choice: dict[str, Any] = {
+            "label_field": "classlabel",
+            "placement_method": "eeg_event",
+            "target_event_codes": ["768"],
         }
+        return {"label_carrier_choices": {str(label_path): choice}}
     if case.choice_profile in _INTERNAL_EVENTS:
         classes, excluded, mappings = reviewed_internal_events(
             case.choice_profile, source_path.name
@@ -1619,25 +1595,24 @@ def _workflow_choices(
         stem = "sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest"
         eeg_path = source_path / f"{stem}_eeg.vhdr"
         events_path = source_path / f"{stem}_events.tsv"
+        choice = {
+            "label_field": "trial_type",
+            "anchor": "onset",
+            "duration_field": "duration",
+            "time_model": "seconds",
+            "placement_method": "interval",
+            "value_decisions": {
+                "start_experiment": {
+                    "role": "system",
+                    "keep_event": False,
+                    "use_as_class": False,
+                },
+                **_class_value_decisions({"show_stimulus": "show stimulus"}),
+            },
+        }
         return {
             "selected_eeg_files": [str(eeg_path)],
-            "label_carrier_choices": {
-                str(events_path): {
-                    "label_field": "trial_type",
-                    "anchor": "onset",
-                    "duration_field": "duration",
-                    "time_model": "seconds",
-                    "placement_method": "interval",
-                    "value_decisions": {
-                        "start_experiment": {
-                            "role": "system",
-                            "keep_event": False,
-                            "use_as_class": False,
-                        },
-                        **_class_value_decisions({"show_stimulus": "show stimulus"}),
-                    },
-                }
-            },
+            "label_carrier_choices": {str(events_path): choice},
         }
     if fixture := _GENERATED_LABELS.get(case.choice_profile):
         label_path = source_path / fixture.filename

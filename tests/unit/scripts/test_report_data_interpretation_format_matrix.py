@@ -31,26 +31,20 @@ def test_source_entry_resolution_rewrites_only_repo_public_fixture_prefix(
 ) -> None:
     monkeypatch.setenv("XBRAINLAB_DATA_DIR", str(tmp_path))
 
+    resolve = format_matrix._resolve_source_entry
+    repo = format_matrix.ROOT
+    generated = tmp_path / "generated-workflows"
     assert (
-        format_matrix._resolve_source_entry(
-            "tests/fixtures/data/public/example.edf",
-            format_matrix.ROOT,
-        )
+        resolve("tests/fixtures/data/public/example.edf", repo)
         == (tmp_path / "datasets/public-fixtures/example.edf").resolve()
     )
     assert (
-        format_matrix._resolve_source_entry(
-            "tests/fixtures/data/A01T.gdf",
-            format_matrix.ROOT,
-        )
-        == (format_matrix.ROOT / "tests/fixtures/data/A01T.gdf").resolve()
+        resolve("tests/fixtures/data/A01T.gdf", repo)
+        == (repo / "tests/fixtures/data/A01T.gdf").resolve()
     )
     assert (
-        format_matrix._resolve_source_entry(
-            "generated_csv_event_order",
-            tmp_path / "generated-workflows",
-        )
-        == (tmp_path / "generated-workflows/generated_csv_event_order").resolve()
+        resolve("generated_csv_event_order", generated)
+        == (generated / "generated_csv_event_order").resolve()
     )
 
 
@@ -129,6 +123,22 @@ def test_empty_synthetic_matrix_cannot_vacuously_pass(
     assert snapshot["summary"]["all_expected_capabilities_match"] is False
 
 
+def _run_local_fixture(fixture: Path, case_id: str, title: str, report_services):
+    case = RealWorkflowCase(
+        case_id=case_id,
+        title=title,
+        evidence_scope="test",
+        dataset_source_id="unit-test-source",
+        source_family="unit test",
+        format_name=fixture.suffix[1:].upper(),
+        tier_category="Generic EEG files with internal events / annotations",
+        source_entry=fixture.name,
+    )
+    result = run_real_workflow_case(case, fixture.parent)
+    assert len(report_services) == 1 and report_services[0].is_closed
+    return result
+
+
 def test_real_workflow_case_proves_scan_preview_validate_and_apply(
     tmp_path: Path, report_services
 ):
@@ -136,19 +146,9 @@ def test_real_workflow_case_proves_scan_preview_validate_and_apply(
     info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
     raw = mne.io.RawArray(np.zeros((1, 500)), info, verbose="ERROR")
     raw.save(fixture, overwrite=True, verbose="ERROR")
-    case = RealWorkflowCase(
-        case_id="tiny_fif",
-        title="Tiny real FIF lifecycle",
-        evidence_scope="test",
-        dataset_source_id="unit-test-source",
-        source_family="unit test",
-        format_name="FIF",
-        tier_category="Generic EEG files with internal events / annotations",
-        source_entry="tiny_raw.fif",
+    result = _run_local_fixture(
+        fixture, "tiny_fif", "Tiny real FIF lifecycle", report_services
     )
-
-    result = run_real_workflow_case(case, tmp_path)
-    assert len(report_services) == 1 and report_services[0].is_closed
 
     assert result["status"] == "passed"
     assert result["evidence_level"] == "real_application_workflow"
@@ -191,19 +191,9 @@ def test_nonempty_fake_fixture_does_not_count_as_real_workflow_evidence(
 ):
     fixture = tmp_path / "looks-real.edf"
     fixture.write_bytes(b"not an EDF file")
-    case = RealWorkflowCase(
-        case_id="invalid_edf",
-        title="Invalid EDF must fail lifecycle",
-        evidence_scope="test",
-        dataset_source_id="unit-test-source",
-        source_family="unit test",
-        format_name="EDF",
-        tier_category="Generic EEG files with internal events / annotations",
-        source_entry=fixture.name,
+    result = _run_local_fixture(
+        fixture, "invalid_edf", "Invalid EDF must fail lifecycle", report_services
     )
-
-    result = run_real_workflow_case(case, tmp_path)
-    assert len(report_services) == 1 and report_services[0].is_closed
 
     assert result["status"] == "failed"
     assert result["failed_stage"] in {"preview", "apply"}
@@ -425,9 +415,7 @@ def test_passed_contract_numerator_excludes_nonrequired_contracts():
 
 
 def test_sccn_review_marks_rt_and_square_as_non_class_events():
-    case = next(
-        case for case in REAL_WORKFLOW_CASES if case.case_id == "public_sccn_eeglab"
-    )
+    case = format_matrix.PUBLIC_WORKFLOWS["public_sccn_eeglab"]
     choices = _workflow_choices(case, Path.cwd() / case.source_entry, Path.cwd())
 
     assert case.expected_supervised_ready is False
