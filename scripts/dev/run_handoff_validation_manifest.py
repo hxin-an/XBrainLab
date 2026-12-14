@@ -5,8 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
-import subprocess
 import sys
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -75,10 +73,30 @@ def _deferred_records(
     return sorted(deferred, key=lambda record: order[record["check_id"]])
 
 
+def _candidate_paths(
+    root: Path, evidence_root: Path | None
+) -> tuple[dict[str, Any], Path]:
+    """Bind the output location to the same clean source identity used by all gates."""
+    source = collect_source_identity(root, refresh=True)
+    if source.get("error"):
+        raise HandoffManifestError(str(source["error"]))
+    if source.get("dirty") is not False:
+        raise HandoffManifestError(
+            "Handoff manifest requires a clean full-source identity."
+        )
+    if evidence_root is None:
+        # Name the dossier after the exact checkout observed for these records.
+        commit = source.get("commit_sha")
+        if not isinstance(commit, str) or not commit:
+            raise HandoffManifestError("Could not resolve candidate commit.")
+        evidence_root = Path("build") / "handoff-evidence" / commit
+    return source, (root / evidence_root.expanduser()).resolve()
+
+
 def run_handoff_manifest(
     *,
     repo_root: Path,
-    evidence_root: Path,
+    evidence_root: Path | None = None,
     model_cache_dir: Path,
     rag_cache_dir: Path,
     expected_branch: str = DEFAULT_BRANCH,
@@ -89,14 +107,7 @@ def run_handoff_manifest(
     """Record all required gates in order, then verify the complete dossier."""
     required_check_ids, groups = _schedule(release_profile)
     root = repo_root.expanduser().resolve()
-    output_root = (root / evidence_root.expanduser()).resolve()
-    source = collect_source_identity(root, refresh=True)
-    if source.get("error"):
-        raise HandoffManifestError(str(source["error"]))
-    if source.get("dirty") is not False:
-        raise HandoffManifestError(
-            "Handoff manifest requires a clean full-source identity."
-        )
+    source, output_root = _candidate_paths(root, evidence_root)
     completed: list[str] = []
 
     context: dict[str, Any] = {
@@ -166,24 +177,6 @@ def run_handoff_manifest(
     return result(ok, reason)
 
 
-def _git_head(repo_root: Path) -> str:
-    git = shutil.which("git")
-    if git is None:
-        raise HandoffManifestError("git executable is unavailable.")
-    completed = subprocess.run(  # noqa: S603 - fixed git identity query.
-        [git, "rev-parse", "HEAD"],
-        cwd=repo_root,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or completed.stdout.strip()
-        raise HandoffManifestError(f"Could not resolve candidate commit: {detail}")
-    return completed.stdout.strip()
-
-
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=ROOT)
@@ -205,12 +198,9 @@ def main() -> int:
     args = _build_parser().parse_args()
     try:
         root = args.repo_root.expanduser().resolve(strict=True)
-        evidence_root = args.evidence_root
-        if evidence_root is None:
-            evidence_root = root / "build" / "handoff-evidence" / _git_head(root)
         result = run_handoff_manifest(
             repo_root=root,
-            evidence_root=evidence_root,
+            evidence_root=args.evidence_root,
             model_cache_dir=args.model_cache_dir,
             rag_cache_dir=args.rag_cache_dir,
             expected_branch=args.expected_branch,

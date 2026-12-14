@@ -235,7 +235,8 @@ _PYTEST_RUNNER = (*_NATIVE_PYTHON, "-m", "scripts.dev.run_required_pytest_gate")
 _REGRESSION_ATTESTATION = "pytest-attestations/complete-regression.json"
 _REGRESSION_ARGV = (
     *_NATIVE_PYTHON,
-    "scripts/dev/run_local_handoff_regression.py",
+    "scripts/dev/run_tests.py",
+    "all",
     "--evidence-dir",
     f"{EVIDENCE_ROOT_TOKEN}/complete-regression-shards",
     "--result-json",
@@ -701,7 +702,8 @@ _GATE_SPECS = (
             "-a",
             *_POETRY_EXEC,
             "python",
-            "scripts/validation/run_startup_smoke.py",
+            "scripts/validation/run_native_platform_product_smoke.py",
+            "--startup",
         ),
         timeout_seconds=120,
         environment=_QT_XCB_MNE,

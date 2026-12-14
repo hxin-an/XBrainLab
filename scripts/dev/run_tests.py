@@ -16,8 +16,11 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,7 +28,10 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(ROOT))
 
 from scripts.dev.ci_source_provenance import verify_linux_source_provenance
-from scripts.dev.handoff_gate_spec import COMPLETE_REGRESSION_OUTCOME
+from scripts.dev.handoff_gate_spec import (
+    COMPLETE_REGRESSION_OUTCOME,
+    required_pytest_args,
+)
 from scripts.dev.owned_process_group import spawn_owned_process, terminate_and_collect
 from scripts.dev.pytest_completion_attestation import (
     REQUIRED_PYTEST_RUNNER_ID,
@@ -44,6 +50,7 @@ from scripts.dev.test_runtime_paths import (
     explicit_basetemp,
     matplotlib_cache_root,
     remove_owned_pytest_temp_root,
+    select_test_temp_root,
 )
 
 _Shard = tuple[str, tuple[str, ...]]
@@ -264,7 +271,6 @@ PRE_TIMEOUT_STACK_RESERVE_SECONDS = 30.0
 LOCAL_COVERAGE_SUMMARY_PATH = (
     ROOT / "build" / "dev-artifacts" / "coverage" / "coverage.json"
 )
-PYTEST_ALLOWED_SKIP_MARKERS = (OPTIONAL_PUBLIC_FIXTURE_SKIP_MARKER,)
 
 
 @dataclass(frozen=True)
@@ -289,34 +295,23 @@ def _required_pytest_command(
     result_path: Path,
     args: Sequence[str],
     *,
-    faulthandler_timeout: float | None = None,
+    timeout_seconds: int,
 ) -> list[str]:
-    command = [
+    """Request a Python stack dump before the runner terminates a stalled shard."""
+    reserve = min(PRE_TIMEOUT_STACK_RESERVE_SECONDS, timeout_seconds / 2)
+    return [
         sys.executable,
         "-m",
         "scripts.dev.run_required_pytest_gate",
         "--result-json",
         str(result_path),
+        "--allow-skip-marker",
+        OPTIONAL_PUBLIC_FIXTURE_SKIP_MARKER,
+        "--faulthandler-timeout",
+        str(max(timeout_seconds - reserve, 0.1)),
+        "--",
+        *args,
     ]
-    for marker in PYTEST_ALLOWED_SKIP_MARKERS:
-        command.extend(("--allow-skip-marker", marker))
-    if faulthandler_timeout is not None:
-        command.extend(("--faulthandler-timeout", str(faulthandler_timeout)))
-    command.extend(("--", *args))
-    return command
-
-
-def _pre_timeout_stack_seconds(timeout_seconds: int) -> float:
-    """Leave a bounded diagnostic window before the existing shard timeout."""
-    reserve = min(PRE_TIMEOUT_STACK_RESERVE_SECONDS, timeout_seconds / 2)
-    return max(timeout_seconds - reserve, 0.1)
-
-
-def _shard_diagnostic_env() -> dict[str, str]:
-    """Configure fault diagnostics only for the owned pytest process tree."""
-    environment = os.environ.copy()
-    environment["PYTHONFAULTHANDLER"] = "1"
-    return environment
 
 
 def _process_exit_diagnostic(return_code: int) -> str | None:
@@ -349,9 +344,7 @@ def run_pytest_attested(args: Sequence[str]) -> AttestedPytestRun:
         )
     )
     python_cmd = _required_pytest_command(
-        result_path,
-        args,
-        faulthandler_timeout=_pre_timeout_stack_seconds(timeout_seconds),
+        result_path, args, timeout_seconds=timeout_seconds
     )
     prlimit = shutil.which("prlimit") if os.name == "posix" else None
     cmd = [prlimit, "--core=0", "--", *python_cmd] if prlimit else python_cmd
@@ -362,7 +355,7 @@ def run_pytest_attested(args: Sequence[str]) -> AttestedPytestRun:
         if explicit_basetemp(args)
         else create_owned_pytest_temp_root(test_temp_root)
     )
-    environment = _shard_diagnostic_env()
+    environment = dict(os.environ, PYTHONFAULTHANDLER="1")
     if owned_temp_root is not None:
         for variable in ("XBRAINLAB_TEST_TMPDIR", "TMPDIR", "TEMP", "TMP"):
             environment[variable] = str(owned_temp_root)
@@ -468,6 +461,21 @@ def _group_outcome_failure(
     )
 
 
+def _write_group_attestation(
+    result_path: Path, command: str, exit_code: int, attestations: list[dict[str, Any]]
+) -> None:
+    write_attestation(
+        result_path,
+        build_attestation(
+            runner=SHARDED_PYTEST_RUNNER_ID,
+            command_args=(command,),
+            exit_code=exit_code,
+            counts=aggregate_counts(attestations),
+            outcomes=aggregate_outcomes(attestations),
+        ),
+    )
+
+
 def verify_linux_ci_evidence(
     evidence_dir: Path,
     result_path: Path,
@@ -531,38 +539,29 @@ def verify_linux_ci_evidence(
             expected_args=(command,),
             expected_exit_code=0,
         )
-        if failure is None and attestation is not None:
-            failure = _group_outcome_failure(attestation, shards, windows=windows)
-        if failure is not None:
-            failures.append(f"{command}: {failure}")
-        elif attestation is not None:
+        if attestation is None or failure is not None:
+            failures.append(f"{command}: {failure or 'missing attestation'}")
+        elif problem := _group_outcome_failure(attestation, shards, windows=windows):
+            failures.append(f"{command}: {problem}")
+        else:
             attestations.append(attestation)
 
     exit_code = 1 if failures else 0
-    write_attestation(
-        result_path,
-        build_attestation(
-            runner=SHARDED_PYTEST_RUNNER_ID,
-            command_args=("all",),
-            exit_code=exit_code,
-            counts=aggregate_counts(attestations),
-            outcomes=aggregate_outcomes(attestations),
-        ),
-    )
-    if failures:
-        for failure in failures:
-            print(f"Linux CI evidence failed: {failure}", file=sys.stderr)
-    else:
+    _write_group_attestation(result_path, "all", exit_code, attestations)
+    for failure in failures:
+        print(f"Linux CI evidence failed: {failure}", file=sys.stderr)
+    if not failures:
         print(f"Verified {len(attestations)} authoritative Linux CI groups.")
     return exit_code
 
 
-def _coverage_count(totals: dict[str, Any], key: str) -> int | None:
-    """Return one non-negative integer from a coverage JSON aggregate."""
-    value = totals.get(key)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return None
-    return value
+def _coverage_pair(
+    totals: dict[str, Any], covered: str, total: str
+) -> tuple[int, int] | None:
+    hits, count = totals.get(covered), totals.get(total)
+    if type(hits) is int and type(count) is int and 0 <= hits <= count:
+        return hits, count
+    return None
 
 
 def verify_coverage_summary(coverage_json: Path) -> int:
@@ -588,30 +587,24 @@ def verify_coverage_summary(coverage_json: Path) -> int:
         )
         return 1
 
-    statements = _coverage_count(totals, "num_statements")
-    covered_lines = _coverage_count(totals, "covered_lines")
-    branches = _coverage_count(totals, "num_branches")
-    covered_branches = _coverage_count(totals, "covered_branches")
-    if (
-        statements is None
-        or covered_lines is None
-        or branches is None
-        or covered_branches is None
-        or statements == 0
-        or covered_lines > statements
-        or covered_branches > branches
-    ):
+    lines = _coverage_pair(totals, "covered_lines", "num_statements")
+    branches = _coverage_pair(totals, "covered_branches", "num_branches")
+    if lines is None or branches is None or lines[1] == 0:
         print(
             "Coverage summary is missing usable line or branch aggregate evidence.",
             file=sys.stderr,
         )
         return 1
 
+    covered_lines, statements = lines
+    covered_branches, branch_count = branches
     line_coverage = covered_lines / statements * 100
-    branch_coverage = 100.0 if branches == 0 else covered_branches / branches * 100
+    branch_coverage = (
+        100.0 if branch_count == 0 else covered_branches / branch_count * 100
+    )
     print(
         f"Line coverage: {line_coverage:.2f}% ({covered_lines}/{statements}); "
-        f"branch baseline: {branch_coverage:.2f}% ({covered_branches}/{branches})."
+        f"branch baseline: {branch_coverage:.2f}% ({covered_branches}/{branch_count})."
     )
     if line_coverage < LINE_COVERAGE_FLOOR:
         print(
@@ -703,9 +696,7 @@ def _run_shards(
         print(f"\n=== {gate_name} shard: {label} ===", flush=True)
         inner_plugin_args = ("-p", "no:forked") if label == "assistant-runtime" else ()
         args = (
-            "--capture=sys",
-            *paths,
-            "-q",
+            *required_pytest_args(paths),
             *inner_plugin_args,
             *_shard_runtime_args(gate_name=gate_name, label=label),
         )
@@ -735,6 +726,140 @@ def _configure_linux_ci_coverage(command: str) -> bool:
     return True
 
 
+MAX_PARALLEL_GROUPS = 3
+GROUP_TIMEOUT_SECONDS = 2400
+TERMINATION_GRACE_SECONDS = 5
+FIXED_PHASES = (LINUX_CI_COMMANDS[:5], LINUX_CI_COMMANDS[5:])
+# Queue longer tasks first. Serializing backend and the spawn-sensitive
+# unit-rest probes on one worker avoids child startup starvation.
+_PHASE_LANES = (
+    (
+        ("linux-unit-scripts",),
+        ("linux-unit-ui",),
+        ("linux-unit-backend", "linux-unit-rest"),
+        ("linux-unit-llm-agent",),
+    ),
+    (
+        ("linux-integration-ui",),
+        ("linux-integration-rest",),
+        ("linux-integration-agent-timing",),
+    ),
+)
+for phase, lanes in zip(FIXED_PHASES, _PHASE_LANES, strict=True):
+    if sorted(command for lane in lanes for command in lane) != sorted(phase):
+        raise RuntimeError(
+            "Local handoff phases drifted from the Linux test partition."
+        )
+
+
+def _execute_group(command: str, *, evidence_dir: Path) -> int:
+    """Run one canonical test group with process-owned temp and log paths."""
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    result_path = evidence_dir / f"{command}.json"
+    log_path = evidence_dir / f"{command}.log"
+    temp_base = select_test_temp_root(ROOT)
+    temp_base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix=f"handoff-{command}-", dir=temp_base
+    ) as temp_name:
+        temp_root = Path(temp_name)
+        cache_root = temp_root / "matplotlib"
+        cache_root.mkdir(parents=True, exist_ok=True)
+        environment = dict(
+            os.environ,
+            XBRAINLAB_TEST_TMPDIR=str(temp_root),
+            MPLCONFIGDIR=str(cache_root),
+            XBL_SHARED_CI_RUNNER="1",
+        )
+        for name in ("COVERAGE_PROCESS_START", "XBL_TEST_COVERAGE"):
+            environment.pop(name, None)
+        if command in LINUX_CI_UNCOVERED_COMMANDS:
+            environment.pop("COVERAGE_FILE", None)
+        else:
+            environment["COVERAGE_FILE"] = str(evidence_dir / f".coverage.{command}")
+        argv = (
+            sys.executable,
+            "-m",
+            "scripts.dev.run_tests",
+            command,
+            "--result-json",
+            str(result_path),
+        )
+        deadline = monotonic() + GROUP_TIMEOUT_SECONDS
+        with log_path.open("w", encoding="utf-8") as log:
+            process, owner = spawn_owned_process(
+                argv,
+                nested=True,
+                cwd=ROOT,
+                env=environment,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            try:
+                remaining = deadline - monotonic()
+                if remaining > 0:
+                    with suppress(subprocess.TimeoutExpired):
+                        return process.wait(timeout=remaining)
+                terminate_and_collect(
+                    process, owner, grace_seconds=TERMINATION_GRACE_SECONDS
+                )
+                log.write(f"\nGroup exceeded {GROUP_TIMEOUT_SECONDS} seconds.\n")
+                return 124
+            finally:
+                owner.close(grace_seconds=TERMINATION_GRACE_SECONDS)
+
+
+def _run_phase(
+    lanes: tuple[tuple[str, ...], ...], *, evidence_dir: Path
+) -> dict[str, int]:
+    def run_lane(commands: tuple[str, ...]) -> dict[str, int]:
+        return {
+            command: _execute_group(command, evidence_dir=evidence_dir)
+            for command in commands
+        }
+
+    with ThreadPoolExecutor(max_workers=MAX_PARALLEL_GROUPS) as executor:
+        return {
+            name: code
+            for result in executor.map(run_lane, lanes)
+            for name, code in result.items()
+        }
+
+
+def run_local_handoff_regression(
+    *,
+    evidence_dir: Path,
+    result_path: Path,
+) -> int:
+    """Execute both fixed phases and aggregate canonical pytest attestations."""
+    evidence_root = evidence_dir.expanduser().resolve()
+    evidence_root.mkdir(parents=True, exist_ok=False)
+    result = result_path.expanduser().resolve()
+    result.parent.mkdir(parents=True, exist_ok=True)
+    failed = False
+    for phase_index, (commands, lanes) in enumerate(
+        zip(FIXED_PHASES, _PHASE_LANES, strict=True), start=1
+    ):
+        print(
+            f"[complete-regression] phase {phase_index}: {', '.join(commands)}",
+            flush=True,
+        )
+        outcomes = _run_phase(lanes, evidence_dir=evidence_root)
+        for command, code in outcomes.items():
+            if code:
+                failed = True
+                print(
+                    f"{command} failed with exit {code}; see its registered log.",
+                    file=sys.stderr,
+                )
+        if failed:
+            break
+    # Always publish the aggregate. A failed process cannot be rescued by JSON.
+    verified = verify_linux_ci_evidence(evidence_root, result)
+    return 1 if failed else verified
+
+
 def _parse_cli(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -749,7 +874,11 @@ def _parse_cli(argv: Sequence[str]) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--result-json", type=Path)
-    parser.add_argument("--evidence-dir", type=Path)
+    parser.add_argument(
+        "--evidence-dir",
+        type=Path,
+        help="Run all as phased handoff groups here, or verify downloaded Linux groups.",
+    )
     parser.add_argument("--provenance-dir", type=Path)
     parser.add_argument("--expected-provenance", type=Path)
     parser.add_argument("--coverage-json", type=Path)
@@ -787,10 +916,40 @@ def _dispatch(
     _run_shards(gate_name=gate_name, shards=shards, attestation_sink=attestation_sink)
 
 
+def _run_suite(command: str, attestations: list[dict[str, Any]] | None) -> int:
+    """Report coverage locally only after every selected domain completed."""
+    linux_group = command in LINUX_CI_COMMANDS
+    covered = (
+        _configure_linux_ci_coverage(command)
+        if linux_group
+        else os.environ.get("XBL_TEST_COVERAGE") == "1"
+    )
+    if covered and (failure := _run_coverage_command("erase")):
+        return failure
+    try:
+        _dispatch(command, attestations)
+    except SystemExit as error:
+        if error.code:
+            return int(error.code)
+    if covered and not linux_group:
+        return (
+            _run_coverage_command("report", "--fail-under=0")
+            or _verify_local_coverage_summary()
+        )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one isolated suite and optionally attest aggregate completion."""
     parsed = _parse_cli(sys.argv[1:] if argv is None else argv)
     result_path: Path | None = parsed.result_json
+    if parsed.command == "all" and parsed.evidence_dir is not None:
+        if result_path is None:
+            print("Local handoff requires --result-json.", file=sys.stderr)
+            return 2
+        return run_local_handoff_regression(
+            evidence_dir=parsed.evidence_dir, result_path=result_path
+        )
     if parsed.command == "verify-linux-ci":
         if (
             result_path is None
@@ -819,34 +978,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if result_path is not None:
         result_path.unlink(missing_ok=True)
     attestations: list[dict[str, Any]] | None = [] if result_path else None
-    exit_code = 0
-    linux_ci_command = parsed.command in LINUX_CI_COMMANDS
-    if linux_ci_command:
-        coverage_enabled = _configure_linux_ci_coverage(parsed.command)
-    else:
-        coverage_enabled = os.environ.get("XBL_TEST_COVERAGE") == "1"
-    if coverage_enabled:
-        exit_code = _run_coverage_command("erase")
-    if exit_code == 0:
-        try:
-            _dispatch(parsed.command, attestations)
-        except SystemExit as error:
-            exit_code = int(error.code or 0)
-    if coverage_enabled and exit_code == 0 and not linux_ci_command:
-        exit_code = _run_coverage_command("report", "--fail-under=0")
-    if coverage_enabled and exit_code == 0 and not linux_ci_command:
-        exit_code = _verify_local_coverage_summary()
+    exit_code = _run_suite(parsed.command, attestations)
     if result_path is not None and attestations is not None:
-        write_attestation(
-            result_path,
-            build_attestation(
-                runner=SHARDED_PYTEST_RUNNER_ID,
-                command_args=(parsed.command,),
-                exit_code=exit_code,
-                counts=aggregate_counts(attestations),
-                outcomes=aggregate_outcomes(attestations),
-            ),
-        )
+        _write_group_attestation(result_path, parsed.command, exit_code, attestations)
     return exit_code
 
 

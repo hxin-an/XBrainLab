@@ -90,6 +90,9 @@ def test_profile_runs_selected_commands_and_verifies_their_evidence(
         _gate("dashboard", lane="final", profile="handoff"),
         _gate("desktop-dashboard", lane="final", profile="desktop-source"),
     )
+    evidence_root = checkout["evidence_root"]
+    if profile == "handoff":
+        del checkout["evidence_root"]  # Default must use the captured source commit.
     result = runner.run_handoff_manifest(**checkout, release_profile=profile)
     selected = ["first-gate", "second-gate"] + (
         ["bounded", "desktop-dashboard"]
@@ -104,9 +107,7 @@ def test_profile_runs_selected_commands_and_verifies_their_evidence(
         "release_profile": profile,
         "dossier_verified": True,
     }
-    dossier = json.loads(
-        (checkout["evidence_root"] / "handoff-evidence.json").read_bytes()
-    )
+    dossier = json.loads((evidence_root / "handoff-evidence.json").read_bytes())
     assert dossier["profile"] == profile
     assert dossier["execution_order"] == selected
     assert set(dossier["checks"]) == set(selected)

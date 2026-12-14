@@ -547,7 +547,7 @@ jobs:
         env:
           MNE_DONTWRITE_HOME: "true"
         run: >-
-          poetry run -- python scripts/validation/run_startup_smoke.py
+          poetry run -- python scripts/validation/run_native_platform_product_smoke.py --startup
           --expected-platform ${{ matrix.qt_platform }}
           --root "${{ runner.temp }}/XBrainLab Native 測試"
           --output test-results/native-platform-smoke.json

@@ -169,7 +169,8 @@ def test_complete_regression_uses_the_bounded_fail_closed_full_runner() -> None:
     assert spec.section == "2"
     assert spec.argv == (
         *NATIVE_PYTHON,
-        "scripts/dev/run_local_handoff_regression.py",
+        "scripts/dev/run_tests.py",
+        "all",
         "--evidence-dir",
         f"{EVIDENCE_ROOT_TOKEN}/complete-regression-shards",
         "--result-json",
@@ -292,7 +293,10 @@ def test_startup_and_visual_baseline_are_explicit_pre_dashboard_gates() -> None:
     baseline = HANDOFF_GATE_SPECS["ui-visual-baseline"]
     dashboard = HANDOFF_GATE_SPECS["handoff-dashboard"]
 
-    assert startup.argv[-1] == "scripts/validation/run_startup_smoke.py"
+    assert startup.argv[-2:] == (
+        "scripts/validation/run_native_platform_product_smoke.py",
+        "--startup",
+    )
     assert startup.required_artifact_paths == ("startup-smoke.json",)
     assert startup.stdout_artifact_path == "startup-smoke.json"
     assert baseline.argv[-2:] == (

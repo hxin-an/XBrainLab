@@ -3,7 +3,9 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from scripts.validation import run_startup_smoke as smoke
+import pytest
+
+from scripts.validation import run_native_platform_product_smoke as smoke
 from scripts.validation.run_native_platform_product_smoke import (
     REQUIRED_ISOLATED_ENV,
     build_isolated_environment,
@@ -82,17 +84,21 @@ def test_startup_smoke_rejects_initialized_app_that_remains_running(
     assert owner.closed is True
 
 
-def test_startup_smoke_accepts_clean_native_close(monkeypatch) -> None:
-    process = _CompletedProcess()
+@pytest.fixture
+def startup(monkeypatch):
     owner = _Owner()
     captured_environment: dict[str, str] = {}
 
     def spawn(*_args, **kwargs):
         captured_environment.update(kwargs["env"])
-        return process, owner
+        return _CompletedProcess(), owner
 
     monkeypatch.setattr(smoke, "spawn_owned_process", spawn)
+    return owner, captured_environment
 
+
+def test_startup_smoke_accepts_clean_native_close(startup) -> None:
+    owner, captured_environment = startup
     result = smoke.run_startup_smoke(expected_platform="windows")
 
     assert result["passed"] is True
@@ -115,36 +121,29 @@ def test_startup_smoke_accepts_clean_native_close(monkeypatch) -> None:
     assert owner.closed is True
 
 
-def test_startup_smoke_rejects_wrong_native_platform(monkeypatch) -> None:
-    process = _CompletedProcess()
-    owner = _Owner()
-    monkeypatch.setattr(
-        smoke,
-        "spawn_owned_process",
-        lambda *_args, **_kwargs: (process, owner),
-    )
-
-    result = smoke.run_startup_smoke(expected_platform="cocoa")
-
+@pytest.mark.parametrize(
+    ("platform", "quiescent"), [("cocoa", True), ("windows", False)]
+)
+def test_startup_smoke_requires_platform_and_child_exit(startup, platform, quiescent):
+    owner, _ = startup
+    owner.quiescent = quiescent
+    result = smoke.run_startup_smoke(expected_platform=platform)
     assert result["passed"] is False
     assert result["qt_platform"] == "windows"
+    assert result["timed_out"] is False
+    assert result["return_code"] == 0
+    assert result["process_tree_quiescent"] is quiescent
+    assert owner.closed is True
 
 
-def test_startup_smoke_preserves_explicit_ci_isolation(monkeypatch, tmp_path) -> None:
-    process = _CompletedProcess()
-    owner = _Owner()
+def test_startup_smoke_preserves_explicit_ci_isolation(
+    monkeypatch, tmp_path, startup
+) -> None:
+    owner, captured_environment = startup
     isolated_root = tmp_path / "Native 測試"
     isolated_environment = build_isolated_environment(isolated_root)
     for name, value in isolated_environment.items():
         monkeypatch.setenv(name, value)
-    captured_environment: dict[str, str] = {}
-
-    def spawn(*_args, **kwargs):
-        captured_environment.update(kwargs["env"])
-        return process, owner
-
-    monkeypatch.setattr(smoke, "spawn_owned_process", spawn)
-
     result = smoke.run_startup_smoke(
         expected_platform="windows",
         expected_isolated_root=isolated_root,
@@ -156,24 +155,6 @@ def test_startup_smoke_preserves_explicit_ci_isolation(monkeypatch, tmp_path) ->
     assert isolated_root.exists()
     for name, value in isolated_environment.items():
         assert captured_environment[name] == value
-    assert owner.closed is True
-
-
-def test_startup_smoke_rejects_owned_child_that_survives_parent(monkeypatch) -> None:
-    process = _CompletedProcess()
-    owner = _Owner(quiescent=False)
-    monkeypatch.setattr(
-        smoke,
-        "spawn_owned_process",
-        lambda *_args, **_kwargs: (process, owner),
-    )
-
-    result = smoke.run_startup_smoke(expected_platform="windows")
-
-    assert result["passed"] is False
-    assert result["timed_out"] is False
-    assert result["return_code"] == 0
-    assert result["process_tree_quiescent"] is False
     assert owner.closed is True
 
 

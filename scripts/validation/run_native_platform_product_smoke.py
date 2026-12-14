@@ -7,16 +7,28 @@ import argparse
 import json
 import os
 import platform
+import re
+import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.dev.evidence_io import write_json_atomic
+from scripts.dev.owned_process_group import spawn_owned_process, terminate_and_collect
 
+ROOT = Path(__file__).resolve().parents[2]
+TIMEOUT_SECONDS = 25
+TERMINATION_GRACE_SECONDS = 5
+QUIESCENCE_GRACE_SECONDS = 5
+INITIALIZED_MARKER = "MainWindow initialized"
+CLOSE_REQUESTED_MARKER = "XBrainLab startup smoke close requested"
+PLATFORM_MARKER = "XBrainLab startup smoke platform:"
+STARTUP_CLOSE_DELAY_MS = "1000"
 _RELATIVE_PATHS = {
     "TMPDIR": "temp",
     "TEMP": "temp",
@@ -248,37 +260,134 @@ def run_native_product_smoke(
     }
 
 
-def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--expected-platform", required=True)
-    parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument(
-        "--panel-timeout-ms",
-        type=int,
-        default=PANEL_TIMEOUT_MS,
+def run_startup_smoke(
+    *,
+    expected_platform: str | None = None,
+    expected_isolated_root: str | Path | None = None,
+) -> dict[str, object]:
+    """Launch the real entrypoint and stop only its owned process tree."""
+    if expected_isolated_root is None:
+        with TemporaryDirectory(prefix="XBrainLab Native 測試 ") as directory:
+            root = Path(directory).resolve()
+            return _probe_entrypoint(
+                expected_platform, root, build_isolated_environment(root)
+            )
+    root = Path(expected_isolated_root).expanduser().resolve()
+    return _probe_entrypoint(
+        expected_platform, root, validate_isolated_environment(root)
     )
-    parser.add_argument("--output", type=Path, required=True)
-    return parser.parse_args()
+
+
+def _probe_entrypoint(
+    expected_platform: str | None,
+    isolated_root: Path,
+    isolated_environment: dict[str, str],
+) -> dict[str, object]:
+    argv = (sys.executable, "run.py")
+    environment = os.environ.copy()
+    environment.update(isolated_environment)
+    environment["XBRAINLAB_STARTUP_SMOKE_CLOSE_MS"] = STARTUP_CLOSE_DELAY_MS
+    process, owner = spawn_owned_process(
+        argv,
+        cwd=ROOT,
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    timed_out = False
+    process_tree_quiescent = False
+    try:
+        stdout, stderr = process.communicate(timeout=TIMEOUT_SECONDS)
+        process_tree_quiescent = owner.wait_for_exit(QUIESCENCE_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        stdout, stderr = terminate_and_collect(
+            process,
+            owner,
+            grace_seconds=TERMINATION_GRACE_SECONDS,
+        )
+    finally:
+        owner.close(grace_seconds=TERMINATION_GRACE_SECONDS)
+    return_code = 124 if timed_out else int(process.returncode or 0)
+    combined_output = f"{stdout}\n{stderr}"
+    saw_initialized = INITIALIZED_MARKER in combined_output
+    saw_close_requested = CLOSE_REQUESTED_MARKER in combined_output
+    platform_match = re.search(
+        rf"{re.escape(PLATFORM_MARKER)}\s*([^\s]+)", combined_output
+    )
+    qt_platform = platform_match.group(1) if platform_match is not None else ""
+    platform_matches = expected_platform is None or qt_platform == expected_platform
+    passed = (
+        saw_initialized
+        and saw_close_requested
+        and bool(qt_platform)
+        and platform_matches
+        and not timed_out
+        and process_tree_quiescent
+        and return_code == 0
+    )
+    return {
+        "schema_version": 1,
+        "artifact_type": "xbrainlab.startup_smoke",
+        "command": list(argv),
+        "timeout_seconds": TIMEOUT_SECONDS,
+        "timed_out": timed_out,
+        "return_code": return_code,
+        "process_tree_quiescent": process_tree_quiescent,
+        "saw_main_window_initialized": saw_initialized,
+        "saw_close_requested": saw_close_requested,
+        "qt_platform": qt_platform,
+        "expected_qt_platform": expected_platform,
+        "isolated_root": str(isolated_root),
+        "isolated_environment": isolated_environment,
+        "passed": passed,
+        "stdout_tail": stdout[-4_000:],
+        "stderr_tail": stderr[-4_000:],
+    }
 
 
 def main() -> int:
-    args = _parse_args()
-    try:
-        os.environ.update(build_isolated_environment(args.root))
-        result = run_native_product_smoke(
-            expected_platform=args.expected_platform,
-            expected_isolated_root=args.root,
-            panel_timeout_ms=args.panel_timeout_ms,
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--startup",
+        action="store_true",
+        help="Exercise run.py in an isolated child process.",
+    )
+    mode.add_argument("--panel-timeout-ms", type=int, default=PANEL_TIMEOUT_MS)
+    parser.add_argument("--expected-platform")
+    parser.add_argument("--root", type=Path)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    if args.startup:
+        if args.root is not None:
+            os.environ.update(build_isolated_environment(args.root))
+        result = run_startup_smoke(
+            expected_platform=args.expected_platform, expected_isolated_root=args.root
         )
-    except BaseException as error:
-        result = {
-            "schema_version": 1,
-            "artifact_type": "xbrainlab.native_platform_product_smoke",
-            "passed": False,
-            "error_type": type(error).__name__,
-            "error": str(error),
-        }
-    write_json_atomic(args.output, result)
+    else:
+        if args.root is None or args.output is None or args.expected_platform is None:
+            parser.error(
+                "The product probe requires --expected-platform, --root and --output."
+            )
+        try:
+            os.environ.update(build_isolated_environment(args.root))
+            result = run_native_product_smoke(
+                expected_platform=args.expected_platform,
+                expected_isolated_root=args.root,
+                panel_timeout_ms=args.panel_timeout_ms,
+            )
+        except BaseException as error:
+            result = {
+                "schema_version": 1,
+                "artifact_type": "xbrainlab.native_platform_product_smoke",
+                "passed": False,
+                "error_type": type(error).__name__,
+                "error": str(error),
+            }
+    if args.output is not None:
+        write_json_atomic(args.output, result)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if result.get("passed") is True else 1
 

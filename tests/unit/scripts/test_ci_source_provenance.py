@@ -6,12 +6,15 @@ from pathlib import Path
 import pytest
 
 from scripts.dev import ci_source_provenance
-from tests.unit.scripts.handoff_checkout import git_output, make_handoff_checkout
+from tests.unit.scripts.handoff_checkout import (
+    git_output,
+    linux_provenance,
+    make_handoff_checkout,
+)
 
 JOBS = ("linux-a", "linux-b")
 HEAD_SHA = "a" * 40
 BASE_SHA = "b" * 40
-TREE_SHA = "c" * 40
 OTHER_TREE_SHA = "d" * 40
 MERGE_SHA = "e" * 40
 
@@ -81,34 +84,6 @@ def test_build_provenance_rejects_a_merge_ref_checkout(checkout, environment) ->
         )
 
 
-def _payload(
-    job_key: str,
-    *,
-    tree: str = TREE_SHA,
-    github_job: str = "linux-shard",
-    run_id: str = "123",
-    run_attempt: str = "1",
-) -> dict[str, str]:
-    return {
-        "schema": ci_source_provenance.CI_SOURCE_PROVENANCE_SCHEMA,
-        "job_key": job_key,
-        "event_name": "pull_request",
-        "repository": "hxin-an/XBrainLab",
-        "workflow": "CI",
-        "github_job": github_job,
-        "run_id": run_id,
-        "run_attempt": run_attempt,
-        "runner_os": "Linux",
-        "runner_arch": "X64",
-        "github_sha": MERGE_SHA,
-        "expected_head_sha": HEAD_SHA,
-        "pull_request_head_sha": HEAD_SHA,
-        "pull_request_base_sha": BASE_SHA,
-        "checked_out_head_sha": HEAD_SHA,
-        "checked_out_tree_sha": tree,
-    }
-
-
 def _write_payload(path: Path, payload: dict[str, str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload), encoding="utf-8")
@@ -126,10 +101,10 @@ def _member(root: Path, job: str) -> Path:
 @pytest.fixture
 def linux_set(tmp_path) -> Path:
     for job in JOBS:
-        _write_payload(_member(tmp_path, job), _payload(job))
+        _write_payload(_member(tmp_path, job), linux_provenance(job))
     _write_payload(
         tmp_path / "linux-test.json",
-        _payload("linux-test", github_job="linux-test"),
+        linux_provenance("linux-test", github_job="linux-test"),
     )
     return tmp_path
 
@@ -154,7 +129,7 @@ def test_linux_provenance_requires_exact_checked_in_job_set(linux_set) -> None:
 def _verify_linux_retry(root, linux_b_payload):
     _write_payload(
         root / "linux-test.json",
-        _payload("linux-test", github_job="linux-test", run_attempt="2"),
+        linux_provenance("linux-test", github_job="linux-test", run_attempt="2"),
     )
     _write_payload(_member(root, "linux-b"), linux_b_payload)
     return _verify_linux(root)
@@ -164,7 +139,7 @@ def test_linux_provenance_accepts_earlier_attempt_from_same_run_and_source(
     linux_set,
 ) -> None:
     aggregate, failures = _verify_linux_retry(
-        linux_set, _payload("linux-b", run_attempt="2")
+        linux_set, linux_provenance("linux-b", run_attempt="2")
     )
 
     assert failures == ()
@@ -181,7 +156,7 @@ def test_linux_provenance_rejects_other_run_or_future_attempt(
     field,
     value,
 ) -> None:
-    payload = _payload("linux-b")
+    payload = linux_provenance("linux-b")
     payload[field] = value
     aggregate, failures = _verify_linux_retry(linux_set, payload)
 
@@ -201,13 +176,13 @@ def test_linux_provenance_rejects_incomplete_or_inconsistent_sets(
     if failure_kind == "missing":
         member.unlink()
     elif failure_kind == "unknown":
-        _write_payload(_member(linux_set, "linux-c"), _payload("linux-c"))
+        _write_payload(_member(linux_set, "linux-c"), linux_provenance("linux-c"))
     elif failure_kind == "duplicate-content":
-        _write_payload(member.with_name("duplicate.json"), _payload("linux-b"))
+        _write_payload(member.with_name("duplicate.json"), linux_provenance("linux-b"))
     elif failure_kind == "different-tree":
-        _write_payload(member, _payload("linux-b", tree=OTHER_TREE_SHA))
+        _write_payload(member, linux_provenance("linux-b", tree=OTHER_TREE_SHA))
     elif failure_kind == "wrong-producer":
-        _write_payload(member, _payload("linux-b", github_job="linux-test"))
+        _write_payload(member, linux_provenance("linux-b", github_job="linux-test"))
 
     aggregate_path = linux_set / "aggregate.json"
     aggregate_path.write_text("stale", encoding="utf-8")
@@ -221,7 +196,9 @@ def test_linux_provenance_rejects_members_that_are_consistently_stale(
     linux_set,
 ) -> None:
     for job in JOBS:
-        _write_payload(_member(linux_set, job), _payload(job, tree=OTHER_TREE_SHA))
+        _write_payload(
+            _member(linux_set, job), linux_provenance(job, tree=OTHER_TREE_SHA)
+        )
     aggregate, failures = _verify_linux(linux_set)
     assert aggregate is None
     assert len(failures) == len(JOBS)
@@ -232,18 +209,21 @@ def test_linux_provenance_rejects_members_that_are_consistently_stale(
     ("payload", "reason"),
     [
         ([], "is malformed"),
-        (_payload("linux-b"), "job key does not match"),
-        (_payload("linux-a", run_attempt="0"), "run attempt is invalid"),
+        (linux_provenance("linux-b"), "job key does not match"),
+        (linux_provenance("linux-a", run_attempt="0"), "run attempt is invalid"),
         (
-            _payload("linux-a", tree="bad"),
+            linux_provenance("linux-a", tree="bad"),
             "field 'checked_out_tree_sha' is not a Git SHA",
         ),
-        (_payload("linux-a", tree=""), "tree identity is missing"),
+        (linux_provenance("linux-a", tree=""), "tree identity is missing"),
         (
-            dict(_payload("linux-a", run_attempt="0"), runner_arch=1),
+            dict(linux_provenance("linux-a", run_attempt="0"), runner_arch=1),
             "field 'runner_arch' is malformed",
         ),
-        (_payload("linux-a", run_attempt="0", tree="bad"), "run attempt is invalid"),
+        (
+            linux_provenance("linux-a", run_attempt="0", tree="bad"),
+            "run attempt is invalid",
+        ),
     ],
 )
 def test_validate_provenance_rejects_malformed_or_wrong_job(

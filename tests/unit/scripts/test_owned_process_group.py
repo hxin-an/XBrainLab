@@ -399,7 +399,7 @@ run_tests.run_pytest_attested(["--basetemp=unused"])
     local = """
 import sys
 from pathlib import Path
-from scripts.dev import owned_process_group, run_local_handoff_regression as regression
+from scripts.dev import owned_process_group, run_tests as regression
 regression.GROUP_TIMEOUT_SECONDS = 10
 regression.spawn_owned_process = lambda argv, **kw: owned_process_group.spawn_owned_process(
     [sys.executable, "-c", *sys.argv[1:]], **kw

@@ -12,13 +12,14 @@ from pathlib import Path
 import pytest
 import yaml
 
-from scripts.dev import ci_source_provenance, run_tests
+from scripts.dev import run_tests
 from scripts.dev.pytest_completion_attestation import (
     REQUIRED_PYTEST_RUNNER_ID,
     SHARDED_PYTEST_RUNNER_ID,
     build_attestation,
     write_attestation,
 )
+from tests.unit.scripts.handoff_checkout import linux_provenance
 
 PRODUCT_COVERAGE = f"--cov={Path(__file__).resolve().parents[3] / 'XBrainLab'}"
 
@@ -109,7 +110,6 @@ def test_attested_runner_never_deletes_explicit_basetemp(
     "script",
     [
         "run_tests.py",
-        "run_local_handoff_regression.py",
         "verify_required_ci_artifacts.py",
     ],
 )
@@ -136,7 +136,7 @@ def test_ci_suites_resolve_from_checkout_with_only_stdlib(tmp_path) -> None:
             "-S",
             "-c",
             "import json, sys; sys.path.insert(0, sys.argv[1]); "
-            "from scripts.dev import ci_source_provenance, run_tests; "
+            "from scripts.dev import run_tests; "
             "print(json.dumps(run_tests._SUITES))",
             str(run_tests.ROOT),
         ],
@@ -262,6 +262,7 @@ def test_generic_runner_explicitly_allows_only_optional_public_fixture_skips() -
     command = run_tests._required_pytest_command(
         result_path,
         ("tests/example.py", "-q"),
+        timeout_seconds=1200,
     )
 
     assert command == [
@@ -272,6 +273,8 @@ def test_generic_runner_explicitly_allows_only_optional_public_fixture_skips() -
         str(result_path),
         "--allow-skip-marker",
         "optional_public_fixture",
+        "--faulthandler-timeout",
+        "1170.0",
         "--",
         "tests/example.py",
         "-q",
@@ -511,9 +514,13 @@ def test_ci_group_preserves_declared_process_boundaries(command, shards, pytest_
 
 
 def _write_linux_ci_evidence(
-    root: Path, *, damage=None, windows=sys.platform == "win32"
+    root: Path,
+    *,
+    damage=None,
+    windows=sys.platform == "win32",
+    groups=run_tests.LINUX_CI_GROUPS,
 ) -> None:
-    for command, shards in run_tests.LINUX_CI_GROUPS:
+    for command, shards in groups:
         outcomes = {
             f"{path.as_posix()}::test_example": "passed"
             for _, paths in shards
@@ -602,6 +609,40 @@ def test_linux_ci_evidence_verifier_aggregates_every_required_group(
     assert not (tmp_path / "all-linux-source-provenance.json").exists()
 
 
+@pytest.mark.parametrize(
+    "failure", [None, "linux-unit-backend", "linux-integration-ui"]
+)
+def test_handoff_aggregates_completed_groups_and_stops_on_failed_phase(
+    monkeypatch, tmp_path, failure
+):
+    groups = dict(run_tests.LINUX_CI_GROUPS)
+    calls = []
+    evidence = tmp_path / "groups"
+    result = tmp_path / "complete.json"
+
+    def execute(command, *, evidence_dir):
+        calls.append(command)
+        if command == failure:
+            return 1
+        _write_linux_ci_evidence(evidence_dir, groups=[(command, groups[command])])
+        return 0
+
+    monkeypatch.setattr(run_tests, "_execute_group", execute)
+    status = run_tests.main(
+        ["all", "--evidence-dir", str(evidence), "--result-json", str(result)]
+    )
+    expected = (
+        run_tests.FIXED_PHASES[0]
+        if failure == "linux-unit-backend"
+        else run_tests.LINUX_CI_COMMANDS
+    )
+    assert Counter(calls) == Counter(expected)
+    aggregate = json.loads(result.read_bytes())
+    assert aggregate["command_args"] == ["all"]
+    assert aggregate["counts"]["passed"] > 0
+    assert status == aggregate["exit_code"] == int(failure is not None)
+
+
 def _write_remote_linux_provenance(
     root: Path,
     *,
@@ -610,33 +651,10 @@ def _write_remote_linux_provenance(
     provenance_root = (
         root / "p"
     )  # Keep both real artifact names below Windows MAX_PATH.
-    common = {
-        "schema": ci_source_provenance.CI_SOURCE_PROVENANCE_SCHEMA,
-        "event_name": "pull_request",
-        "repository": "hxin-an/XBrainLab",
-        "workflow": "CI",
-        "run_id": "123",
-        "run_attempt": "1",
-        "runner_os": "Linux",
-        "runner_arch": "X64",
-        "github_sha": "e" * 40,
-        "expected_head_sha": "a" * 40,
-        "pull_request_head_sha": "a" * 40,
-        "pull_request_base_sha": "b" * 40,
-        "checked_out_head_sha": "a" * 40,
-    }
     for command in run_tests.LINUX_CI_COMMANDS:
-        artifact_dir = (
-            provenance_root
-            / f"{ci_source_provenance.LINUX_PROVENANCE_ARTIFACT_PREFIX}{command}"
-        )
+        artifact_dir = provenance_root / f"linux-source-provenance-{command}"
         artifact_dir.mkdir(parents=True)
-        payload = {
-            **common,
-            "job_key": command,
-            "github_job": "linux-shard",
-            "checked_out_tree_sha": member_tree,
-        }
+        payload = linux_provenance(command, tree=member_tree)
         (artifact_dir / f"ci-source-provenance-{command}.json").write_text(
             json.dumps(payload), encoding="utf-8"
         )
@@ -645,14 +663,7 @@ def _write_remote_linux_provenance(
     expected_path = root / "aggregate" / "linux-test-source-provenance.json"
     expected_path.parent.mkdir()
     expected_path.write_text(
-        json.dumps(
-            {
-                **common,
-                "job_key": "linux-test",
-                "github_job": "linux-test",
-                "checked_out_tree_sha": "c" * 40,
-            }
-        ),
+        json.dumps(linux_provenance("linux-test", github_job="linux-test")),
         encoding="utf-8",
     )
     return provenance_root, expected_path
